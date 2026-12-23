@@ -441,12 +441,55 @@ impl Drop for Load {
     }
 }
 
-/// A batch on its way into the log: its ack, to wait for (COPY, `/append`) or to read in order (Kafka and Flight
-/// pipeline theirs, and send a batch again when the one after it overtook it: `Log::sent_again`), with what it was.
+/// A batch on its way into the log: its ack, to wait for (COPY, `/append`), whose rows sent back for a parent's sake were looked
+/// up and sent again by the time it answers (`looked_again`), or to read in order (Kafka and Flight pipeline theirs, and send
+/// a batch again when the one after it overtook it: `in_order`), with what it was.
 pub struct Queued {
     pub ack: Pin<Box<dyn Future<Output = Result<Ack>> + Send>>,
     pub src: Src,
     pub rows: Shaped,
+}
+
+/// `said`, an append's answer; but rows sent back since a parent of theirs let a key go after they read it (`Ack::stale`) are looked up
+/// in their parents again, as they are now, and sent again as the same producer and seq, three times at most, after which their
+/// sender is told (40001). What was sent back isn't in, so nothing goes in twice. A key that is gone by now is refused as the
+/// first look refuses one (23503). Rows whose table's rules changed are their sender's to shape again. `placed`: the order
+/// their INSERT put its values by (`log::placed`), which whoever waits for the answer may not have in scope.
+async fn looked_again(app: &App, table: &str, src: &Src, rows: &Shaped, placed: Option<(String, u64)>, mut said: Result<Ack>) -> Result<Ack> {
+    let mut rows = std::borrow::Cow::Borrowed(rows);
+    for _ in 0..3 {
+        if !holds(&rows) || !said.as_ref().is_err_and(|e| crate::codes::of(e) == "40001") {
+            return said;
+        }
+        crate::landing::goes_on().await; // (nothing was written: a stop that waited for it stops it here)
+        crate::write::seen_here(app).await; // (a follower waits for what its leader had when it sent them back)
+        let Some(m) = app.lake.cat.meta(&crate::store::table_key(table)).await? else { return said };
+        if !crate::rules::Table::same(rows.table(), &m.rules()?) {
+            return said;
+        }
+        let own: crate::links::Own = [(table.to_string(), crate::links::as_kept(&m, &[], std::slice::from_ref(rows.rows()))?)].into();
+        let parents = Box::pin(crate::links::again(&app.lake, &own)).await?.remove(table).unwrap_or_default();
+        let again = rows.into_owned().read_at(parents);
+        said = crate::log::placed_as(placed.clone(), app.log()?.append_shaped(table.to_string(), src.clone(), again.clone())).await;
+        rows = std::borrow::Cow::Owned(again);
+        // (a client that numbers its batches with no `prev` may have had a later one in meanwhile, whose mark answers for this one,
+        // which isn't in: never told it is)
+        if src.door && src.prev.is_none() && said.as_ref().is_ok_and(|a| a.duplicate) {
+            return Err(crate::codes::coded("40001", crate::log::stale(table)));
+        }
+    }
+    said
+}
+
+/// Do the rows' table's FOREIGN KEYs hold them to a parent (an enforced one)?
+fn holds(rows: &Shaped) -> bool { rows.table().links.iter().any(|l| l.enforced) }
+
+/// The answer of a batch at a door that pipelines (Kafka's, Flight's), read in the order they were sent: one overtaken on its way
+/// to the leader by the batch after it goes again (`Log::sent_again`), and is looked up again if it is sent back then (`looked_again`).
+#[cfg(feature = "doors")]
+pub async fn in_order(app: &App, said: Result<Ack>, table: &str, src: &Src, rows: &Shaped) -> Result<Ack> {
+    let said = app.log()?.sent_again(said, table, src, rows).await;
+    looked_again(app, table, src, rows, None, said).await
 }
 
 /// What a writer asks of its caller's rights on its table.
@@ -701,9 +744,20 @@ impl Writer {
             let ack = Box::pin(crate::write::flush_there(other, table, &self.meta, &shaped, src.clone(), placed)).await.map_err(|e| Refused::Log(self.said_of(e)))?;
             return Ok(Queued { ack: Box::pin(std::future::ready(Ok(ack))), src, rows: shaped });
         }
-        let log = self.app.log().map_err(Refused::Log)?;
+        let (log, placed) = (self.app.log().map_err(Refused::Log)?, crate::log::placed());
         let ack = log.queue_shaped(self.table.clone(), src.clone(), shaped.clone()).await.map_err(Refused::Log)?;
-        Ok(Queued { ack: Box::pin(ack), src, rows: shaped })
+        // (rows held to a parent look it up again by themselves; a change's are worked out again whole by their statement, `txn::autocommit`)
+        let ack: Pin<Box<dyn Future<Output = Result<Ack>> + Send>> = match holds(&shaped) && !matches!(self.how, How::Change) {
+            true => {
+                let (app, table, src, rows) = (self.app.clone(), self.table.clone(), src.clone(), shaped.clone());
+                Box::pin(async move {
+                    let said = ack.await;
+                    looked_again(&app, &table, &src, &rows, placed, said).await
+                })
+            }
+            false => Box::pin(ack),
+        };
+        Ok(Queued { ack, src, rows: shaped })
     }
 
     /// A bulk write's end, beside `queue`: `query` runs here in `ctx`, each batch is shaped as a load's (`write::write_rows`,

@@ -15659,17 +15659,16 @@ mod tests {
                 assert_eq!(crate::codes::of(&e), "23503", "{sql}: {e:#}");
                 assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": there}]), "{sql}");
             }
-            // (a bulk write's files, written before the key went and recorded after it)
+            // (a bulk write's files, written before the key went and recorded after it: looked at again under the lake's lock, so both go in)
             let seq = app.seq.clone().expect("the leader's sequencer");
             for (job, goes) in [("bulk-1", true), ("bulk-2", false)] {
                 let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(70000 AS BIGINT) AS id, CAST(1 AS BIGINT) AS pid", job, None).await.unwrap().expect("files");
                 if goes {
                     let_go("let-go-2").await;
                 }
-                let got = crate::write::record(&app.lake, files, &seq).await;
-                assert_eq!(got.err().map(|e| crate::codes::of(&e).to_string()), goes.then(|| "40001".to_string()), "{job}");
+                crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("{job}: {e:#}"));
             }
-            assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_002}]), "the second bulk write alone");
+            assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_003}]), "both bulk writes");
             // (a transaction's rows, checked as they were made and sent at its COMMIT: a COMMIT that looked before the key went is looked at
             // again, and the parent still holds the key, so both go in)
             for goes in [true, false] {
@@ -15684,7 +15683,7 @@ mod tests {
                 assert_eq!(got.err().map(|e| crate::codes::of(&e).to_string()), None::<String>, "a transaction");
             }
             assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 3}]), "both transactions");
-            // (a door's numbered batch: sent back it isn't in, so that sent again it is no duplicate, and a third time it is)
+            // (a door's numbered batch: sent back it is looked up again and in, once; a third time it is a duplicate)
             let batch = RecordBatch::try_from_iter([("id", std::sync::Arc::new(Int64Array::from(vec![60])) as ArrayRef), ("pid", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
             let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: true, for_table: None, by: None, keys: None };
             let w = crate::writer::Writer::open_load(&app, node.clone(), "a").await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
@@ -15700,8 +15699,8 @@ mod tests {
                     Err(e) => crate::codes::of(&e).to_string(),
                 });
             }
-            assert_eq!(answers, ["40001", "in", "in already"]);
-            assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_003}]));
+            assert_eq!(answers, ["in", "in already", "in already"]);
+            assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_004}]));
             marks.abort();
         }
         .await
@@ -16603,6 +16602,173 @@ mod tests {
             node_write(&app, &node, "INSERT INTO c VALUES (1, 1)", None).await.unwrap();
             let words = refused(crate::write::on_node(&app, crate::write::parse("DELETE FROM p WHERE id = 1").unwrap(), None, &who(&["delete"])).await, "23503");
             assert!(!words.contains("\"c\"") && !words.contains("c_pid_fkey"), "{words}");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// `p` with the keys 1 to 9, and `a` and `c`, each a child of it through a plain REFERENCES (enforced): where the tests of
+    /// piece 3c begin, a parent that may let a key go while its children's rows are on their way.
+    async fn parent_with_children(app: &crate::app::App, node: &crate::auth::Principal) {
+        node_write(app, node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
+        node_write(app, node, "INSERT INTO p VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9)", None).await.unwrap();
+        node_write(app, node, "CREATE TABLE a (id BIGINT, pid BIGINT REFERENCES p)", None).await.unwrap();
+        node_write(app, node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p)", None).await.unwrap();
+    }
+
+    /// One row (`id`, `pid`) shaped by `w` as a door's rows are: its table's rules and DEFAULTs as they are when it is shaped.
+    async fn shaped_row(w: &crate::writer::Writer, id: i64, pid: i64) -> crate::rules::Shaped {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        let cols = [("id", std::sync::Arc::new(Int64Array::from(vec![id])) as ArrayRef), ("pid", std::sync::Arc::new(Int64Array::from(vec![pid])) as ArrayRef)];
+        let batch = RecordBatch::try_from_iter(cols).unwrap();
+        w.shape(crate::rules::Rows::Named(batch, crate::rules::LeftOut::None)).await.unwrap_or_else(|e| panic!("shape: {:#}", anyhow::Error::from(e)))
+    }
+
+    /// A door's `Src` for producer `producer`, numbered `seq` and after `prev` (as a client that numbers its batches sends them).
+    fn door_at(producer: &str, seq: u64, prev: Option<u64>) -> crate::log::Src {
+        crate::log::Src { producer: producer.into(), seq, prev, door: true, for_table: None, by: None, keys: None }
+    }
+
+    /// `shaped` queued by `w` as `src`: its refusal, if any, is an error the test can read (`Writer::queue`).
+    async fn queue(w: &crate::writer::Writer, shaped: crate::rules::Shaped, src: crate::log::Src) -> anyhow::Result<crate::writer::Queued> {
+        w.queue(shaped, src).await.map_err(anyhow::Error::from)
+    }
+
+    /// A door's rows that a parent let a key go after they read it are looked up again by their node and go in, as the parent is
+    /// now (`writer::looked_again`, `writer::in_order`): sent back (40001) only when no more can be had, and never in twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_doors_rows_are_looked_up_again_when_a_parent_let_a_key_go() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            parent_with_children(&app, &node).await;
+            let w = crate::writer::Writer::open_load(&app, node.clone(), "a").await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
+            // (seq 1: in once, and the same batch sent again is a duplicate)
+            let s1 = shaped_row(&w, 1, 1).await;
+            node_write(&app, &node, "DELETE FROM p WHERE id = 9", None).await.unwrap();
+            let first = queue(&w, s1.clone(), door_at("d1", 1, None)).await.unwrap().ack.await.unwrap();
+            assert!(!first.duplicate, "seq 1 is in");
+            let again = queue(&w, s1, door_at("d1", 1, None)).await.unwrap().ack.await.unwrap();
+            assert!(again.duplicate, "seq 1 sent again is a duplicate");
+            assert_eq!(count_of(&app, "a").await, "1");
+            // (seq 2: a child of 8 is refused once 8 is gone, nothing lands, and the same seq with 1 is in: the refusal didn't move its mark)
+            let s2 = shaped_row(&w, 2, 8).await;
+            node_write(&app, &node, "DELETE FROM p WHERE id = 8", None).await.unwrap();
+            let words = refused(queue(&w, s2, door_at("d1", 2, Some(1))).await.unwrap().ack.await.map(|_| ()), "23503");
+            assert!(words.contains(r#"Key (pid)=(8) is not present in table "p""#), "{words}");
+            assert_eq!(count_of(&app, "a").await, "1", "the refused batch isn't in");
+            let second = queue(&w, shaped_row(&w, 1, 1).await, door_at("d1", 2, Some(1))).await.unwrap().ack.await.unwrap();
+            assert!(!second.duplicate, "seq 2 with a row of 1 is in");
+            // (seq 3 and 4 pipelined: both queued before either answer is read, each answered in order, each in once)
+            let (s3, s4) = (shaped_row(&w, 1, 1).await, shaped_row(&w, 1, 1).await);
+            node_write(&app, &node, "DELETE FROM p WHERE id = 6", None).await.unwrap();
+            let q3 = queue(&w, s3, door_at("d1", 3, Some(2))).await.unwrap();
+            let q4 = queue(&w, s4, door_at("d1", 4, Some(3))).await.unwrap();
+            let a3 = crate::writer::in_order(&app, q3.ack.await, "a", &q3.src, &q3.rows).await.unwrap_or_else(|e| panic!("seq 3: {e:#}"));
+            let a4 = crate::writer::in_order(&app, q4.ack.await, "a", &q4.src, &q4.rows).await.unwrap_or_else(|e| panic!("seq 4: {e:#}"));
+            assert!(!a3.duplicate && !a4.duplicate, "seq 3 and 4 are each in once");
+            assert_eq!(count_of(&app, "a").await, "4", "each row there once");
+            // (a numbered client with no prev: seq 6 lands, and seq 5, sent back after it, is 40001 and never Ok)
+            let (s5, s6) = (shaped_row(&w, 1, 1).await, shaped_row(&w, 1, 1).await);
+            let six = queue(&w, s6, door_at("d1", 6, None)).await.unwrap().ack.await.unwrap();
+            assert!(!six.duplicate, "seq 6 is in");
+            let e = crate::writer::in_order(&app, Err(crate::codes::coded("40001", crate::log::stale("a"))), "a", &door_at("d1", 5, None), &s5).await;
+            refused(e.map(|_| ()), "40001");
+            // (through a writer of `c`: a marked row names nothing, so its 7, gone by now, doesn't refuse the batch)
+            let wc = crate::writer::Writer::open_load(&app, node.clone(), "c").await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
+            let mixed = datafusion::arrow::record_batch::RecordBatch::try_from_iter([
+                ("id", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![3, 4])) as datafusion::arrow::array::ArrayRef),
+                ("pid", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![1, 7])) as datafusion::arrow::array::ArrayRef),
+                ("_deleted", std::sync::Arc::new(datafusion::arrow::array::BooleanArray::from(vec![false, true])) as datafusion::arrow::array::ArrayRef),
+            ]).unwrap();
+            let sc = wc.shape(crate::rules::Rows::Named(mixed, crate::rules::LeftOut::None)).await.unwrap_or_else(|e| panic!("shape: {:#}", anyhow::Error::from(e)));
+            node_write(&app, &node, "DELETE FROM p WHERE id = 7", None).await.unwrap();
+            let ackc = queue(&wc, sc, door_at("d2", 1, None)).await.unwrap().ack.await.unwrap();
+            assert!(!ackc.duplicate, "a marked row names nothing: in");
+            // (an answer lost says nothing of the rows: 08006 back, and nothing written)
+            let before = count_of(&app, "a").await;
+            let lost = crate::log::Refusal { why: "gone".into(), lost: true }.told("d1");
+            let got = crate::writer::in_order(&app, Err(lost), "a", &door_at("d1", 7, Some(6)), &shaped_row(&w, 1, 1).await).await;
+            refused(got.map(|_| ()), "08006");
+            assert_eq!(count_of(&app, "a").await, before, "an answer lost writes nothing");
+            // (a 40001 for rows of a table with no enforced key comes back as it is, and nothing is written)
+            node_write(&app, &node, "CREATE TABLE x (id BIGINT, pid BIGINT)", None).await.unwrap();
+            let wx = crate::writer::Writer::open_load(&app, node.clone(), "x").await.unwrap_or_else(|e| panic!("open: {:#}", anyhow::Error::from(e)));
+            let sx = shaped_row(&wx, 1, 1).await;
+            let e = crate::writer::in_order(&app, Err(crate::codes::coded("40001", crate::log::stale("x"))), "x", &door_at("d3", 1, None), &sx).await;
+            refused(e.map(|_| ()), "40001");
+            assert_eq!(count_of(&app, "x").await, "0", "nothing written");
+            // (a row shaped, then a column added to `a`: its 40001 comes back as it is, its sender shapes it anew)
+            let s8 = shaped_row(&w, 1, 1).await;
+            node_write(&app, &node, "ALTER TABLE a ADD COLUMN n BIGINT DEFAULT 1", None).await.unwrap();
+            let before = count_of(&app, "a").await;
+            let e = crate::writer::in_order(&app, Err(crate::codes::coded("40001", crate::log::stale("a"))), "a", &door_at("d1", 8, Some(7)), &s8).await;
+            refused(e.map(|_| ()), "40001");
+            assert_eq!(count_of(&app, "a").await, before, "nothing written after the column was added");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A bulk write's files that a parent let a key go after they read it are looked up again under the lake's lock, and go in; a
+    /// key that is gone by then is refused (23503) with that key in its words, and nothing of it lands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulk_writes_files_are_looked_up_again_when_a_parent_let_a_key_go() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            parent_with_children(&app, &node).await;
+            let seq = app.seq.clone().expect("the leader's sequencer");
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(1 + i % 2 AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b1", None).await.unwrap().expect("files");
+            node_write(&app, &node, "DELETE FROM p WHERE id = 9", None).await.unwrap();
+            crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b1: {e:#}"));
+            assert_eq!(count_of(&app, "a").await, "20000", "20,000 rows in");
+            // (a file naming 8 in one row, and 8 gone before it is recorded: refused with that key, and none of it lands)
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(CASE WHEN i = 777 THEN 8 ELSE 1 END AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b2", None).await.unwrap().expect("files");
+            node_write(&app, &node, "DELETE FROM p WHERE id = 8", None).await.unwrap();
+            let words = refused(crate::write::record(&app.lake, files, &seq).await.map(|_| ()), "23503");
+            assert!(words.contains(r#"Key (pid)=(8) is not present in table "p""#), "{words}");
+            assert_eq!(orphans(&app, "a", "pid", "p", "id").await, 0, "no row of it there");
+            // (the same job written again with 1 alone is in: the refused one was never recorded, so it is no duplicate)
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(777 AS BIGINT) AS id, CAST(1 AS BIGINT) AS pid", "b2", None).await.unwrap().expect("files");
+            crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b2 again: {e:#}"));
+            assert_eq!(count_of(&app, "a").await, "20001", "the same job with 1 alone is in");
+            // (a file whose every pid is NULL is in)
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(NULL AS BIGINT) AS pid FROM generate_series(1, 5) AS s(i)", "b3", None).await.unwrap().expect("files");
+            crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b3: {e:#}"));
+            assert_eq!(count_of(&app, "a").await, "20006", "NULL keys are in");
+            // (a child of two columns that name q's key, a NULL in one of them in some rows: in)
+            node_write(&app, &node, "CREATE TABLE q (x BIGINT, y BIGINT, PRIMARY KEY (x, y))", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO q VALUES (1, 1), (2, 2)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE d (id BIGINT, x BIGINT, y BIGINT, FOREIGN KEY (x, y) REFERENCES q (x, y))", None).await.unwrap();
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "d", "SELECT CAST(i AS BIGINT) AS id, CAST(1 AS BIGINT) AS x, CAST(CASE WHEN i % 2 = 0 THEN NULL ELSE 1 END AS BIGINT) AS y FROM generate_series(1, 4) AS s(i)", "b4", None).await.unwrap().expect("files");
+            node_write(&app, &node, "DELETE FROM q WHERE x = 2", None).await.unwrap();
+            crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b4: {e:#}"));
+            assert_eq!(count_of(&app, "d").await, "4", "a NULL in one of two columns is in");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A plain INSERT that names a parent's key, at once with the delete of that parent's key made for its round, 100 times: each
+    /// INSERT goes in, none is sent back. (A COPY's chunk waits for the same ack, `Writer::queue`'s.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_inserts_rows_are_looked_up_again_when_a_parent_let_a_key_go() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            parent_with_children(&app, &node).await;
+            for r in 0..100u64 {
+                node_write(&app, &node, &format!("INSERT INTO p VALUES ({})", 1000 + r), None).await.unwrap();
+                let (ins, del) = tokio::join!(
+                    node_write(&app, &node, &format!("INSERT INTO a VALUES ({r}, 1)"), None),
+                    node_write(&app, &node, &format!("DELETE FROM p WHERE id = {}", 1000 + r), None)
+                );
+                ins.unwrap_or_else(|e| panic!("round {r}: insert: {e:#}"));
+                del.unwrap_or_else(|e| panic!("round {r}: delete: {e:#}"));
+            }
+            assert_eq!(count_of(&app, "a").await, "100", "every INSERT is in");
             marks.abort();
         }
         .await

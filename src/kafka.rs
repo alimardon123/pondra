@@ -739,18 +739,19 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
     // (half the producer's wait, counted from here: an answer sent at the end of it can still reach the producer before it
     // gives up and bumps its epoch, after which a batch sent again could go in twice; 11-10 audit L15)
     let until = Instant::now() + timeout / 2;
+    let app = app.clone();
     async move {
         let mut first = None;
         for (ack, src, rows) in acks {
-            // (overtaken on its way to the leader by the batch after it, it goes again: `Log::sent_again`.
+            // (overtaken on its way to the leader by the batch after it, it goes again: `writer::in_order`.
             // Answered out of order, an idempotent producer stops for good: librdkafka's "sequence desynchronization")
-            let mut ack = log.sent_again(ack.await, &table, &src, &rows).await;
+            let mut ack = crate::writer::in_order(&app, ack.await, &table, &src, &rows).await;
             // (an idempotent producer's batch whose answer was lost: again, until it is answered or its time is up)
             let (mut lost, mut pause) = (false, Duration::from_millis(10));
             while src.prev.is_some() && in_doubt(&mut lost, &ack) && Instant::now() + pause < until {
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_secs(1));
-                ack = log.sent_again(log.append_shaped(table.clone(), src.clone(), rows.clone()).await, &table, &src, &rows).await;
+                ack = crate::writer::in_order(&app, log.append_shaped(table.clone(), src.clone(), rows.clone()).await, &table, &src, &rows).await;
             }
             match ack {
                 Ok(Ack { conflict: true, .. }) => return (OUT_OF_ORDER_SEQUENCE, -1, None),

@@ -14,14 +14,15 @@ use crate::ddl::Ddl;
 use crate::rules::{keys, Expected, Link, Table};
 use crate::store::json;
 use crate::table_record::{Constraint, Kind};
-use crate::store::{table_key, Lake, TableMeta};
+use crate::store::{table_key, DataFile, Lake, TableMeta};
 use crate::text::quoted;
 use crate::write::Stmt;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use datafusion::arrow::array::{Array, AsArray, BooleanArray, RecordBatch};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{ident, SessionContext};
+use futures::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -326,14 +327,46 @@ pub(crate) async fn again(lake: &Lake, own: &Own) -> Result<BTreeMap<String, BTr
             if asked.num_rows() == 0 {
                 continue;
             }
-            let held = crate::rules::links::look(l, asked.clone(), &mut found, &crate::defaults::Node::of_node(lake)).await?;
-            if let Some(i) = (0..held.len()).find(|&i| !(held.is_valid(i) && held.value(i))) {
-                return Err(crate::rules::links::not_present(name, l, &keys::shown(asked.columns(), i)));
-            }
+            all_held(lake, name, l, asked, &mut found).await?;
         }
         out.insert(name.clone(), found.parents);
     }
     Ok(out)
+}
+
+/// Refused (23503) unless the parent of link `l` of table `name` holds each of `asked`; `found` says as of which commit it was read.
+async fn all_held(lake: &Lake, name: &str, l: &Link, asked: RecordBatch, found: &mut Expected) -> Result<()> {
+    let held = crate::rules::links::look(l, asked.clone(), found, &crate::defaults::Node::of_node(lake)).await?;
+    match (0..held.len()).find(|&i| !(held.is_valid(i) && held.value(i))) {
+        Some(i) => Err(crate::rules::links::not_present(name, l, &keys::shown(asked.columns(), i))),
+        None => Ok(()),
+    }
+}
+
+/// `again`, for a bulk write's rows, which are in `files` of table `name`: each distinct key its enforced FOREIGN KEYs name is
+/// asked of its parent. It reads the keys' columns of those files alone. (No file goes into a table that names itself: the key
+/// it names is an enforced one, whose table's rows its leader checks, `constraints::door`.)
+pub(crate) async fn files_met(lake: &Lake, name: &str, files: &[DataFile]) -> Result<BTreeMap<String, u64>> {
+    let m = lake.cat.meta(&table_key(name)).await?.with_context(|| format!("no table {name}"))?;
+    let (t, files, ctx, mut found) = (m.rules()?, files.iter().collect::<Vec<_>>(), lake.session(), Expected::default());
+    for l in t.links.iter().filter(|l| l.enforced) {
+        let (mut fields, mut columns) = (Vec::<Field>::new(), vec![]);
+        for (i, n) in l.columns.iter().enumerate() {
+            let stored = &t.column(n).with_context(|| format!("no column {n}"))?.stored; // (the files hold stored names)
+            if !fields.iter().any(|f| f.name() == stored) {
+                fields.push(Field::new(stored, t.schema.field_with_name(n)?.data_type().clone(), true));
+            }
+            columns.push(ident(stored).alias(format!("__c{i}")));
+        }
+        let whole = fields.iter().map(|f| ident(f.name()).is_not_null()).reduce(|a, b| a.and(b)).context("a link has columns")?;
+        let schema: SchemaRef = Arc::new(Schema::new(fields));
+        let rows = crate::query::files_once(lake, &ctx, &files, &m, &schema).await?;
+        let mut keys = rows.filter(whole)?.select(columns)?.distinct()?.execute_stream().await?;
+        while let Some(b) = keys.next().await {
+            all_held(lake, name, l, crate::rules::links::named(&l.keys, b?.columns().to_vec())?, &mut found).await?;
+        }
+    }
+    Ok(found.parents)
 }
 
 /// Does `stmt` make an enforced FOREIGN KEY: a CREATE TABLE that says one, or an ALTER TABLE that adds one?

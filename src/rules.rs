@@ -144,6 +144,14 @@ impl Shaped {
         self
     }
 
+    /// These rows, their enforced FOREIGN KEYs' parents looked up again as of `parents` (`links::again`). The rows are the
+    /// ones shaped before, so only what the parents held of them changes: a sender sent back for a key let go is not shaped again.
+    #[cfg(feature = "lake")]
+    pub(crate) fn read_at(mut self, parents: BTreeMap<String, u64>) -> Shaped {
+        self.expected.parents = parents;
+        self
+    }
+
     /// The table the rows were shaped for.
     pub fn table(&self) -> &Arc<Table> { &self.table }
 }
