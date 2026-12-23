@@ -5368,8 +5368,8 @@ impl Catalog {
     }
 
     /// Leader: the catalog as it stands, written to the bucket as one object (`kv::snapshot`) that a reader of one view (a
-    /// `pondra sql` SELECT, with no node) opens the lake from in a few requests, while nothing newer is there. Only with
-    /// nothing in flight, every write made committed and in the bucket (else the next try), and only when it changed since
+    /// `pondra sql` SELECT, with no node) opens the lake from in a few requests, with the log's changes after it laid over.
+    /// Only with nothing in flight, every write made committed and in the bucket (else the next try), and only when it changed since
     /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
     /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
     pub async fn snapshot(&self, term: u64) -> Result<bool> {

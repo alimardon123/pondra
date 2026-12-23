@@ -2,9 +2,9 @@
 //! new object), so nothing cached can go stale: no invalidation, ever.
 //!
 //! * `Disk`, the local SSD tier: whole objects (Parquet files, log segments) on this node's disk.
-//!   Filled three ways — a node keeps what it writes, fetches whole what it reads (a statement at most a quarter of it,
-//!   `CachedStore::admit`: a big scan reads through), and prefetches
-//!   what every commit brings in (see `Lake::prefetch`) — so recent data is read from local disk
+//!   Filled three ways — a node keeps what it writes, fetches whole what it reads, or keeps the read's own bytes
+//!   when they are the whole file (a statement at most a quarter of it, `CachedStore::admit`: a big scan reads through), and
+//!   prefetches what every commit brings in (see `Lake::prefetch`) — so recent data is read from local disk
 //!   on every node, not from the bucket. The bucket stays the only durable copy.
 //! * `CachedStore`, what DataFusion reads through: byte ranges in memory, then the SSD tier, then
 //!   the bucket. It also serves DataFusion's object-store interface (object_store 0.13) from our
@@ -67,6 +67,10 @@ const BOOT: &str = ".boot";
 
 /// How long before the newest file one was surely on the disk itself: the system writes a file's bytes out within about 35 s.
 const SETTLED: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A whole file of this many bytes or less is written to the tier before its read returns (`Disk::keep_later`); a bigger one
+/// is written in the background.
+const WHOLE_PUT: usize = 1 << 20;
 
 impl Disk {
     /// Open (and index) the tier; what an earlier run left there is still good. But a machine that lost its power may have
@@ -216,6 +220,29 @@ impl Disk {
             disk.fetch_now(key).await;
         });
         true
+    }
+
+    /// Keep `bytes` as the whole object `key`, with no request: a whole file a read has (`CachedStore::admit`). Up to
+    /// `WHOLE_PUT` bytes it is written here and now, so a program that ends right after its answer has kept it; a bigger one
+    /// in the background. True when it started to keep it; false when it is there, or on its way (as `fetch_later`).
+    pub fn keep_later(self: &Arc<Self>, key: String, bytes: Bytes) -> bool {
+        if self.get(&key).is_some() || !self.busy.lock().unwrap().insert(key.clone()) {
+            return false;
+        }
+        match bytes.len() <= WHOLE_PUT {
+            true => self.put_claimed(&key, &bytes),
+            false => {
+                let disk = self.clone();
+                self.background(async move { disk.put_claimed(&key, &bytes) });
+            }
+        }
+        true
+    }
+
+    /// `put` of a key that `keep_later` has claimed: the claim is let go of once the bytes are written.
+    fn put_claimed(&self, key: &str, bytes: &[u8]) {
+        self.put(key, bytes);
+        self.busy.lock().unwrap().remove(key);
     }
 
     /// Fetch a whole object into the tier, one slot of the 4 while it comes, unless it is already here or on its way; the
@@ -536,12 +563,7 @@ impl CachedStore {
     async fn on_disk(&self, location: &Path, options: &GetOptions) -> Option<Entry> {
         let (disk, key) = self.tier_of(location)?;
         let (file, size) = disk.get(&key)?;
-        let range = match options.range.clone() {
-            Some(GetRange::Bounded(r)) => r.start..r.end.min(size),
-            Some(GetRange::Offset(o)) => o..size,
-            Some(GetRange::Suffix(n)) => size.saturating_sub(n)..size,
-            None => 0..size,
-        };
+        let range = asked(options, size);
         let bytes = match options.head {
             true => Bytes::new(),
             false => match disk.read(file, range.clone()).await {
@@ -561,18 +583,26 @@ impl CachedStore {
     /// A file fetched for a read goes to the SSD tier whole, as the statement's share allows: a statement's fetches stay
     /// within a quarter of the tier (`SHARE`), past that the file is read through and remembered in `seen`, and the next
     /// read by ANOTHER statement keeps it, whatever that statement's share. Work with no statement (the node's own) fetches as before.
-    fn admit(&self, location: &Path, size: u64) {
+    /// A whole file the read has (`whole_file`) is kept from its bytes, with no request (`Disk::keep_later`).
+    fn admit(&self, location: &Path, entry: &Entry, head: bool) {
         let Some((disk, key)) = self.tier_of(location) else { return };
+        let size = entry.1.size;
+        let whole = whole_file(entry, head).then(|| entry.0.clone());
+        // (the one place that fills the tier under a key: from the bytes read, or by a fetch)
+        let fill = |k: String| match &whole {
+            Some(bytes) => disk.keep_later(k, bytes.clone()),
+            None => disk.fetch_later(k),
+        };
         let Some(statement) = crate::requests::current() else {
-            disk.fetch_later(key); // (the node's own work: as before)
+            fill(key); // (the node's own work: as before)
             return;
         };
         let again = self.seen.lock().unwrap().peek(&key).is_some_and(|id| *id != statement.id()); // (another statement read it through)
         if again {
             self.seen.lock().unwrap().pop(&key); // (ByteLru::pop keeps its byte count right)
-            disk.fetch_later(key);
+            fill(key);
         } else if statement.admit(size, disk.limit() / SHARE) {
-            if !disk.fetch_later(key) {
+            if !fill(key) {
                 statement.give_back(size); // (there already, or on its way: not this statement's)
             }
         } else if disk.get(&key).is_none() {
@@ -591,12 +621,17 @@ impl CachedStore {
     /// others wait for it and take its bytes. (li1030/A1: with 4 TPC-H clients started cold on a bucket paced like R2, a
     /// quarter of the bytes fetched were a range already on its way; one client alone, 5%.) A fetch that fails is
     /// tried again by the next one waiting, as each tried its own before.
-    async fn in_flight<F: std::future::Future<Output = Result<Entry>>>(&self, key: String, fetch: impl FnOnce() -> F) -> Result<Entry> {
+    async fn in_flight<F: std::future::Future<Output = Result<Entry>>>(&self, location: &Path, key: String, head: bool, fetch: impl FnOnce() -> F) -> Result<Entry> {
         let flight = self.flights.lock().unwrap().entry(key.clone()).or_default().clone();
         let got = flight
             .get_or_try_init(|| async {
                 let entry = fetch().await?;
-                self.keep(key.clone(), entry.clone()); // (before the flight ends: a miss after it finds the bytes kept)
+                // (a whole file is kept under its whole key, so each of its ranges is cut from it: `cut`)
+                let kept = match whole_file(&entry, head) {
+                    true => whole_key(location),
+                    false => key.clone(),
+                };
+                self.keep(kept, entry.clone()); // (before the flight ends: a miss after it finds the bytes kept)
                 Ok::<_, Error>(entry)
             })
             .await
@@ -632,6 +667,44 @@ impl CachedStore {
 fn result((bytes, meta, range): Entry) -> GetResult {
     let payload = GetResultPayload::Stream(stream::once(async move { Ok(bytes) }).boxed());
     GetResult { payload, meta, range, attributes: Default::default() }
+}
+
+/// The key of a lake file's read in the memory cache: its location, its range and whether it is a HEAD. Every key of the
+/// cache is made here, the whole GET's (`whole_key`) too.
+fn cache_key(location: &Path, range: &Option<GetRange>, head: bool) -> String { format!("{location}|{range:?}|{head}") }
+
+/// The key of a whole GET of a lake file: a whole file is kept under it, and every range of it is cut from that entry.
+fn whole_key(location: &Path) -> String { cache_key(location, &None, false) }
+
+/// The range of a file of `size` bytes that `options` asks for, cut to the file's end. The SSD tier and the memory cut
+/// answer a read with it.
+fn asked(options: &GetOptions, size: u64) -> Range<u64> {
+    match &options.range {
+        Some(GetRange::Bounded(r)) => r.start..r.end.min(size),
+        Some(GetRange::Offset(o)) => *o..size,
+        Some(GetRange::Suffix(n)) => size.saturating_sub(*n)..size,
+        None => 0..size,
+    }
+}
+
+/// The answer to a read that the whole file's entry `whole` covers, as `options` asks for it (`asked`), its bytes cut from the
+/// entry's. None where the bucket must answer: an empty or reversed range (`Bytes::slice` would panic on it). A HEAD gets the
+/// entry's meta, with no bytes and the whole range.
+fn cut(whole: &Entry, options: &GetOptions) -> Option<Entry> {
+    let size = whole.1.size;
+    if options.head {
+        return Some((Bytes::new(), whole.1.clone(), 0..size));
+    }
+    let range = asked(options, size);
+    match range.start < range.end && range.end <= whole.0.len() as u64 {
+        true => Some((whole.0.slice(range.start as usize..range.end as usize), whole.1.clone(), range)),
+        false => None,
+    }
+}
+
+/// Is `entry` a whole file: its range is all of the file, and its bytes are all of it. A HEAD's entry has no bytes, so it is not.
+fn whole_file(entry: &Entry, head: bool) -> bool {
+    !head && entry.2.start == 0 && entry.2.end == entry.1.size && entry.0.len() as u64 == entry.1.size
 }
 
 /// May this object of a lake's `data/` be written again under its name? A published table's Delta log and Iceberg's numbered
@@ -678,15 +751,20 @@ impl ObjectStore for CachedStore {
         if !self.in_lake(location, "data/") || renewed(location.as_ref()) {
             return crate::bridge::Bridge(self.inner.clone()).get_opts(location, options).await; // (the lake's other objects: its own client's)
         }
-        let key = format!("{location}|{:?}|{}", options.range, options.head);
-        let hit = self.cache.lock().unwrap().get(&key).cloned();
+        let key = cache_key(location, &options.range, options.head);
+        // (the exact key first; else the file's whole entry, if it is kept, cut to what is asked, both under one lock.
+        // A repeated read of the whole file takes both lookups; its bytes are kept once, under the whole key.)
+        let hit = {
+            let mut cache = self.cache.lock().unwrap();
+            cache.get(&key).cloned().or_else(|| cut(cache.get(&whole_key(location))?, &options))
+        };
         let (from, entry) = match hit {
             Some(entry) => (crate::requests::From::Memory, entry),
             None => match self.on_disk(location, &options).await {
                 Some(entry) => (crate::requests::From::Ssd, entry),
                 None => {
-                    let entry = self.in_flight(key, || self.fetch(location, options.range, options.head)).await?;
-                    self.admit(location, entry.1.size);
+                    let entry = self.in_flight(location, key, options.head, || self.fetch(location, options.range, options.head)).await?;
+                    self.admit(location, &entry, options.head);
                     (crate::requests::From::Bucket, entry)
                 }
             },
@@ -1044,6 +1122,47 @@ mod tests {
         .await;
         assert_eq!((m.counts().bucket, m.counts().memory), (FILE, FILE));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A lake file read whole once is not asked of the bucket again: a middle range, a suffix and a HEAD are cut from its bytes,
+    /// and the SSD tier takes the file from that read with no request. A second store on the folder reads it from the tier.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_file_read_once_is_not_asked_again() -> Result<()> {
+        use object_store::ObjectStoreExt as _;
+        use object_store_df::ObjectStoreExt as _;
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        let data: Vec<u8> = (0..FILE).map(|i| (i * 13 % 251) as u8).collect();
+        inner.put(&object_store::path::Path::from("lk/data/t/w.parquet"), data.clone().into()).await.unwrap();
+        let metrics: Arc<crate::metrics::Metrics> = Default::default();
+        let reads = |m: &crate::metrics::Metrics| m.object_reads.load(std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("pondra-whole-{}", uuid::Uuid::new_v4().simple()));
+        let open = || {
+            let folder = crate::store::counted(Arc::new(object_store::prefix::PrefixStore::new(inner.clone(), "lk")), &metrics);
+            Disk::open(dir.clone(), Some(1 << 20), folder, crate::node_state::NodeState::unhosted()).unwrap()
+        };
+        let bucket = crate::store::counted(inner.clone(), &metrics);
+        let disk = open();
+        let store = CachedStore::new(bucket.clone(), 64 << 20, Some((disk.clone(), "lk".into())), "lk");
+        let path = Path::from("lk/data/t/w.parquet");
+
+        assert_eq!(store.get_range(&path, 0..FILE).await?, Bytes::copy_from_slice(&data));
+        assert_eq!(reads(&metrics), 1, "the whole file, one request");
+        assert!(disk.get("data/t/w.parquet").is_some(), "on the tier from that read, with no request of its own");
+
+        assert_eq!(store.get_range(&path, 100..200).await?, Bytes::copy_from_slice(&data[100..200]), "a middle range");
+        let suffix = store.get_opts(&path, GetOptions { range: Some(GetRange::Suffix(50)), ..Default::default() }).await?;
+        let range = suffix.range.clone();
+        assert_eq!(range, FILE - 50..FILE);
+        assert_eq!(own(&range, suffix.into_stream()).await?, Bytes::copy_from_slice(&data[(FILE - 50) as usize..]), "a suffix");
+        let head = store.get_opts(&path, GetOptions { head: true, ..Default::default() }).await?;
+        assert_eq!((head.meta.size, head.range), (FILE, 0..FILE), "a HEAD: the file's size and range");
+        assert_eq!(reads(&metrics), 1, "the middle range, the suffix and the HEAD are cut from the file: no request");
+
+        let again = CachedStore::new(bucket.clone(), 0, Some((open(), "lk".into())), "lk"); // (another store on the folder, no memory)
+        assert_eq!(again.get_range(&path, 0..FILE).await?, Bytes::copy_from_slice(&data));
+        assert_eq!(reads(&metrics), 1, "the tier answers the second store");
+        std::fs::remove_dir_all(&dir).unwrap();
+        Ok(())
     }
 
     /// A base's files go on the base's own SSD tier (`add_lake`'s), a lake's on its own, and a lake with no tier on neither.
