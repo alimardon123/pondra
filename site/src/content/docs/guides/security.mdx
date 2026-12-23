@@ -256,8 +256,9 @@ ann.sql("SELECT id, name FROM salaries ORDER BY id").rows()
 [{'id': 1, 'name': 'ann'}, {'id': 2, 'name': 'bob'}]
 ```
 
-A column, a table or a write she isn't granted is refused, saying which, as Postgres says it; a filter
-on a column she may not read is refused too, since its answer would tell:
+A column, a table or a write she isn't granted is refused, saying which, as Postgres says it (a column only
+where her statement names it: `*` tells her none of the others); a filter on a column she may not read is
+refused too, since its answer would tell:
 
 ```python
 def attempt_as(db, sql):
@@ -273,7 +274,7 @@ print(attempt_as(ann, "INSERT INTO notes VALUES (2, 'second')"))
 ```
 
 ```text
-Error during planning: permission denied: SELECT (pay) on salaries
+Error during planning: permission denied: SELECT on salaries
 Error during planning: permission denied: SELECT (pay) on salaries
 permission denied: INSERT on notes
 ```

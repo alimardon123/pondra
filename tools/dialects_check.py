@@ -176,7 +176,7 @@ CASES = [
     ("snowflake", "SHOW TABLES LIKE 'ORD%' IN SCHEMA PUBLIC", ("0A000", "SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's")),
     ("snowflake", "DESC TABLE customers", ("0A000", "DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers")),
     ("snowflake", "EXPLAIN USING TEXT SELECT * FROM orders WHERE amount > 10", ("0A000", "EXPLAIN USING TEXT is Snowflake's")),
-    ("snowflake", "SET min_amount = 20"),
+    ("snowflake", "SET min_amount = 20", ("42704", "a variable is $min_amount = …")),
     ("snowflake", "GRANT SELECT ON ALL TABLES IN SCHEMA PUBLIC TO ROLE analyst"),
     ("snowflake", "SELECT COUNT(*) FROM orders AT(OFFSET => -60*5)", ("22023", "it has no past before that")),  # (orders, keyed, keeps its past from its making, a moment ago)
     ("snowflake", "CREATE OR REPLACE FUNCTION double_it(x NUMBER) RETURNS NUMBER AS 'x * 2'"),
@@ -356,10 +356,10 @@ CASES = [
     ("mysql", "SET NAMES utf8mb4"),
     ("mysql", "SET NAMES latin1", ("22023", "UTF-8")),
     ("mysql", "SET autocommit = 0", ("22023", "BEGIN")),
-    ("mysql", "SET sql_safe_updates = 1, autocommit = 1"),
+    ("mysql", "SET sql_safe_updates = 1, autocommit = 1", ("42704", "sql_safe_updates")),
     ("mysql", "SET @region = 'eu'", ("0A000", "$region = …")),
     ("snowflake", "SET (lo, hi) = (1, 10)", ("0A000", "$lo = 1")),
-    ("snowflake", "SELECT count(*) FROM orders WHERE amount > $min_amount", ("42P02", "$min_amount = 20 makes one")),
+    ("snowflake", "SELECT count(*) FROM orders WHERE amount > $min_amount", ("42P02", "DECLARE $min_amount = …")),
 ]
 
 

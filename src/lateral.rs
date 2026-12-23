@@ -1215,6 +1215,14 @@ mod tests {
             ("SELECT u.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u LEFT JOIN t ON t.id = u.id WHERE t.n <> 1", &["1,6", "3,3"]),
             ("SELECT t.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u RIGHT JOIN t ON u.id = t.id WHERE t.n <> 1", &["1,6", "3,3"]),
             ("SELECT u.id, (SELECT count(*) FROM generate_series(1, 6 / (t.n - 1)) AS k) FROM t AS u LEFT JOIN t ON t.id = u.id + 10 WHERE t.n <> 1 OR t.n IS NULL", &["1,0", "2,0", "3,0"]),
+            // (a list's length is NULL over a NULL list, whose rows are none: `generate_subscripts(t.xs, 1)`, as `pg_functions::subscripts` writes it)
+            ("SELECT t.id, (SELECT sum(t.xs[k]) FROM unnest(generate_series(1, CAST(array_length(t.xs, 1) AS BIGINT))) AS k(k)) FROM t", &["1,6", "2,", "3,"]),
+            // (a subquery of the FROM that only lists the function's rows is written as the function is: Rails reads a key's columns so)
+            ("SELECT t.id, (SELECT max(x.e) FROM (SELECT k, t.xs[k] AS e FROM generate_series(1, t.n) AS k) x) FROM t", &["1,2", "2,", "3,"]),
+            ("SELECT t.id, (SELECT max(x.n + x.k) FROM (SELECT k, t.n FROM generate_series(1, t.n) AS k) x) FROM t", &["1,4", "2,2", "3,6"]),
+            // (what an inner join's ON says of the outer row stands in the WHERE: DataFusion lost the join's own columns beside one)
+            ("SELECT t.id, (SELECT max(u.id * 10 + x.j) FROM (SELECT k AS j FROM generate_series(1, t.n) AS k) x JOIN t AS u ON u.id = x.j AND u.n = t.n) FROM t", &["1,11", "2,", "3,33"]),
+            ("SELECT t.id, (SELECT max(u.id * 10 + k) FROM generate_series(1, t.n) AS k INNER JOIN t AS u ON (u.id = k OR u.id = 9) AND u.n = t.n) FROM t", &["1,11", "2,", "3,33"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
         }

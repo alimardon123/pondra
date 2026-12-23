@@ -427,7 +427,7 @@ print(db.sql(load, job="load-2026-09-29"))    # a retry: nothing is written
 ```
 
 ### COPY FROM STDIN
-With the Postgres port on, `COPY … FROM STDIN` loads text or CSV rows from psql, from psycopg and from any client that speaks the protocol. [Postgres port](/pondra/reference/postgres/)
+With the Postgres port on, `COPY … FROM STDIN` loads text, CSV or binary rows from psql, from psycopg and from any client that speaks the protocol. [Postgres port](/pondra/reference/postgres/)
 
 ```bash
 printf 'cy,4,2026-09-29 12:20:00\n' | psql -h localhost -p 5432 -c "COPY events FROM STDIN (FORMAT csv)"

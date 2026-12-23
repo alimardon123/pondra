@@ -510,6 +510,7 @@ pub struct Writer {
     rules: Arc<crate::rules::Table>,
     how: How,
     ask: Ask,
+    at: Option<chrono::DateTime<chrono::Utc>>, // `now()` in a DEFAULT; none: each batch's own
 }
 
 /// A table's rules for a row door or Kafka's produce, or why its rows don't go through Pondra's log, by name (12-13 audit L12).
@@ -554,8 +555,11 @@ impl Writer {
     pub fn with(app: &App, who: Principal, table: &str, meta: Arc<TableMeta>, rules: Arc<crate::rules::Table>, how: How, ask: Ask) -> Result<Writer, Refused> {
         ask.asked(&who, &crate::auth::catalog_name(table), Some(&meta), false).map_err(Refused::Rights)?;
         crate::history::resolved(table, &meta.object_id.0); // (the table it writes, as its statement's history keeps it: `write_ids`)
-        Ok(Writer { app: app.clone(), who, table: table.to_string(), there: None, meta, rules, how, ask })
+        Ok(Writer { app: app.clone(), who, table: table.to_string(), there: None, meta, rules, how, ask, at: None })
     }
+
+    /// The same, with `now()` in a DEFAULT `at`: for a statement that writes its rows in several batches (`replace::copy_rows`).
+    pub(crate) fn at(self, at: Option<chrono::DateTime<chrono::Utc>>) -> Writer { Writer { at, ..self } }
 
     /// `open`, for a row door's load (Flight's DoPut, `/append`): its rows by name (`How::Load`), and a load's rights
     /// (`Ask::Load`: DELETE asked of a batch that marks a row `_deleted`).
@@ -584,6 +588,14 @@ impl Writer {
         match &self.there {
             Some((other, local)) => (&**other, local.as_str()),
             None => (&*self.app.lake, self.table.as_str()),
+        }
+    }
+
+    /// `e`, a row's or the log's refusal: of another database's table where that is the writer's (`codes::there`).
+    fn said_of(&self, e: anyhow::Error) -> anyhow::Error {
+        match &self.there {
+            Some(_) => crate::codes::there(e, self.table.split('.').next().unwrap_or_default()),
+            None => e,
         }
     }
 
@@ -639,10 +651,14 @@ impl Writer {
         // (its DEFAULTs run for its scope, so an identity's or a default's `nextval` moves its sequence for whoever may move
         // it, `seq::may_move`: the writer's, given in hand, not read off the task; a door that holds its caller in hand, as
         // Postgres's COPY between its messages does, has it here)
-        // (another database's table: its DEFAULTs' and identities' sequences are that database's, by the table's name there)
+        // (another database's table: its DEFAULTs' and identities' sequences are that database's, moved by the caller's grants on
+        // its tables here)
         let (lake, table) = self.placed();
-        let node = crate::defaults::Node::new(lake, &self.who.scope);
-        let shaped = crate::rules::shape(&self.rules, table, rows, self.how, &node).await.map_err(Refused::Rows)?;
+        let mut node = crate::defaults::Node::at(lake, &self.who.scope, self.at);
+        if self.there.is_some() {
+            node = node.of_database(&self.app.lake, self.table.split('.').next().unwrap_or_default());
+        }
+        let shaped = crate::rules::shape(&self.rules, table, rows, self.how, &node).await.map_err(|e| Refused::Rows(self.said_of(e)))?;
         let name = crate::auth::catalog_name(&self.table);
         if let Ask::Load { .. } = self.ask {
             let marked = shaped.rows().column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>()).is_some_and(|d| d.true_count() > 0);
@@ -681,7 +697,7 @@ impl Writer {
             // (another database's: through its leader's log, answered once in, so its ack is ready)
             let placed = crate::log::placed_for(&self.table); // (a COPY's without a column list: by the order of the columns there)
             // (its future on the heap: 66 KB, which every door's write would hold for this rare one)
-            let ack = Box::pin(crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec())).await.map_err(Refused::Log)?;
+            let ack = Box::pin(crate::write::flush_there(other, table, &self.meta, shaped.rows().clone(), src.clone(), placed, shaped.derived().to_vec())).await.map_err(|e| Refused::Log(self.said_of(e)))?;
             return Ok(Queued { ack: Box::pin(std::future::ready(Ok(ack))), src, rows: shaped });
         }
         let log = self.app.log().map_err(Refused::Log)?;

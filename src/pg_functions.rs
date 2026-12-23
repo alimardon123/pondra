@@ -1,7 +1,7 @@
 //! Postgres's functions that BI tools and drivers send through every door, not only in catalog queries:
 //! array bounds (Grafana, pgjdbc), `format` (Metabase), `quote_*` and `parse_ident` (Grafana),
 //! `to_char`, `to_date` and `to_timestamp` with Postgres's templates (Superset, Metabase), and
-//! `generate_series` over any integers (DataFusion's takes only BIGINT). Registered in every session
+//! `generate_series` over any integers and numerics (DataFusion's takes only BIGINT). Registered in every session
 //! (`engine::session`); the catalog's own are `pg_catalog.rs`'s. The text and templates follow Postgres 16
 //! (`pg_text.rs`, `pg_formats.rs`); this file is only how they meet DataFusion.
 
@@ -13,11 +13,11 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array}
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNanoType, IntervalUnit, Schema, TimeUnit};
 use datafusion::catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{exec_err, Result, ScalarValue};
+use datafusion::common::{exec_err, Result, ScalarValue, UnnestOptions};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::MemTable;
+use datafusion::datasource::{MemTable, ViewTable};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::logical_expr::{async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl}, ColumnarValue, Expr, LogicalPlanBuilder, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast;
 use std::ops::ControlFlow;
@@ -46,8 +46,10 @@ pub(crate) fn follows_json(name: &'static str, signature: Signature, returns: fn
 
 /// A field marked with a Postgres type, where it has one.
 fn as_marked(field: Field, mark: Option<&str>) -> Field {
-    match mark.and_then(crate::column_types::named) {
-        Some(t) => crate::column_types::mark(field, t),
+    match mark.map(|m| (m, crate::column_types::named(m))) {
+        Some((_, Some(t))) => crate::column_types::mark(field, t),
+        // (no column's type: a catalog query's `regclass`, an oid that is shown by name, `pg_catalog::Shown`)
+        Some((m, None)) => field.with_metadata(std::collections::HashMap::from([(MARK.to_string(), m.to_string())])),
         None => field,
     }
 }
@@ -85,7 +87,7 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
 pub fn register(ctx: &SessionContext) {
     for name in ["generate_series", "range"] {
         if let Ok(f) = ctx.table_function(name) {
-            ctx.register_udtf(name, Arc::new(Widened(f.function().clone())));
+            ctx.register_udtf(name, Arc::new(Series { name, inner: f.function().clone() }));
         }
     }
     let pure = |n: usize| Signature::any(n, Volatility::Immutable);
@@ -105,7 +107,7 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(AsyncScalarUDF::new(Arc::new(Sleep(Signature::any(1, Volatility::Volatile)))).into_scalar_udf());
     for (name, kind) in [("to_char", Kind::Char), ("to_date", Kind::Date), ("to_timestamp", Kind::Timestamp)] {
         if let Ok(inner) = ctx.udf(name) {
-            ctx.register_udf(templated(inner, kind));
+            ctx.register_udf(templated(inner, kind, crate::zones::elsewhere(ctx.copied_config().options())));
         }
     }
     if let Ok(inner) = ctx.udf("date_trunc") {
@@ -134,11 +136,26 @@ pub fn register(ctx: &SessionContext) {
 /// `generate_series(1, array_upper(…, 1))`: DataFusion's series take only BIGINT literals, and Postgres's
 /// clients pass INTEGER ones (pgjdbc's type cache, Grafana's schema lookups), so any integer literal is
 /// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Its timestamps take only nanoseconds,
-/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone.
+/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone. What it hasn't is the list the
+/// function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an
+/// interval of parts both ways (`1 day -01:00`), which it took as one going back and gave no rows.
 #[derive(Debug)]
-struct Widened(Arc<dyn TableFunctionImpl>);
+struct Series {
+    name: &'static str,
+    inner: Arc<dyn TableFunctionImpl>,
+}
 
-impl TableFunctionImpl for Widened {
+impl Series {
+    /// The rows of the list that the function of this name makes of `args`; none where it is NULL.
+    fn listed(&self, args: Vec<Expr>, session: &dyn datafusion::catalog::Session) -> Result<Arc<dyn TableProvider>> {
+        let Some(list) = session.scalar_functions().get(self.name) else { return exec_err!("{} takes no such arguments in a FROM", self.name) };
+        let row = LogicalPlanBuilder::empty(true).project([list.call(args).alias("value")])?;
+        let rows = row.unnest_column_with_options("value", UnnestOptions::new().with_preserve_nulls(false))?.build()?;
+        Ok(Arc::new(ViewTable::new(rows, None))) // (its plan is read in its place)
+    }
+}
+
+impl TableFunctionImpl for Series {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
         let widened = args.exprs().iter().map(|e| match e {
             Expr::Literal(v, _) if v.data_type().is_integer() && (v.is_null() || v.data_type() != DataType::Int64) => {
@@ -150,7 +167,24 @@ impl TableFunctionImpl for Widened {
             }
             e => Ok(e.clone()),
         }).collect::<Result<Vec<_>>>()?;
-        self.0.call_with_args(TableFunctionArgs::new(&widened, args.session()))
+        let step = match widened.get(2) {
+            Some(Expr::Literal(ScalarValue::IntervalMonthDayNano(Some(v)), _)) => [v.months.into(), v.days.into(), v.nanoseconds],
+            Some(Expr::Literal(ScalarValue::Int64(Some(n)), _)) => [0, 0, *n],
+            _ => [0, 0, 1], // (none, a NULL, or one the function reads itself)
+        };
+        if step == [0; 3] {
+            return Err(crate::duck_lists::no_step());
+        }
+        let both_ways = step.iter().any(|n| *n < 0) && step.iter().any(|n| *n > 0);
+        if both_ways || widened.iter().any(|e| matches!(e, Expr::Literal(v, _) if v.data_type().is_decimal())) {
+            // (a FROM's series over DATEs is of TIMESTAMPs, where the list is of DATEs)
+            let dated = widened.into_iter().map(|e| match e {
+                Expr::Literal(v, _) if v.data_type() == DataType::Date32 => Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))?, None)),
+                e => Ok(e),
+            });
+            return self.listed(dated.collect::<Result<Vec<_>>>()?, args.session());
+        }
+        self.inner.call_with_args(TableFunctionArgs::new(&widened, args.session()))
     }
 }
 
@@ -229,9 +263,9 @@ fn parse_ident(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
 /// `pg_sleep(seconds)`, which tools, tests and health checks call: waits each row's seconds in turn, as Postgres does
 /// (`pg_sleep(x) FROM t` waits their sum; a NULL, a negative or a NaN waits nothing), and answers Postgres's `void` as the
 /// empty text it sends (NULL for NULL). Asynchronous, so a wait holds no thread; a statement stopped while it waits (its
-/// statement_timeout, a cancel) drops the wait with its plan. A client that goes doesn't stop it, as in Postgres, whose
-/// `client_connection_check_interval` is off by default: `pg_sleep('infinity')` from a client gone waits until its
-/// statement_timeout, if it has one (12-20 audit L7). A page waits on the page's timer.
+/// statement_timeout, a cancel, a client that went: `pg::messages`' `gone`) drops the wait with its plan. Postgres, whose
+/// `client_connection_check_interval` is off by default, lets a `pg_sleep('infinity')` from a client gone wait on, and so
+/// did this door, on one of its node's turns (12-20 audit L7). A page waits on the page's timer.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Sleep(Signature);
 
@@ -289,12 +323,14 @@ struct Templated {
     inner: Arc<ScalarUDF>,
     signature: Signature,
     kind: Kind,
+    /// The session's zone where it isn't UTC: a template writes a zoned timestamp's wall clock there, and reads one.
+    zone: Option<String>,
 }
 
-/// `inner`, reading Postgres's templates.
-fn templated(inner: Arc<ScalarUDF>, kind: Kind) -> ScalarUDF {
+/// `inner`, reading Postgres's templates on `zone`'s clock.
+fn templated(inner: Arc<ScalarUDF>, kind: Kind, zone: Option<String>) -> ScalarUDF {
     let signature = Signature::user_defined(inner.signature().volatility);
-    ScalarUDF::new_from_impl(Templated { inner, signature, kind })
+    ScalarUDF::new_from_impl(Templated { inner, signature, kind, zone })
 }
 
 impl ScalarUDFImpl for Templated {
@@ -317,9 +353,10 @@ impl ScalarUDFImpl for Templated {
         }
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { self.inner.return_field_from_args(args) }
     fn with_updated_config(&self, config: &ConfigOptions) -> Option<ScalarUDF> {
-        let inner = self.inner.inner().with_updated_config(config)?;
-        Some(templated(Arc::new(inner), self.kind))
+        let inner = self.inner.inner().with_updated_config(config).map_or_else(|| self.inner.clone(), Arc::new);
+        Some(templated(inner, self.kind, crate::zones::elsewhere(config)))
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         if self.kind == Kind::Char && args.args[0].data_type().is_numeric() {
@@ -341,9 +378,19 @@ impl ScalarUDFImpl for Templated {
         let values = args.args[0].to_array(args.number_rows)?;
         let out = match self.kind {
             Kind::Char if is_span(values.data_type()) => span_to_char(&values, &templates)?,
-            Kind::Char => to_char(&values, &templates)?,
+            Kind::Char => to_char(&values, &templates, self.zone.as_deref())?,
             Kind::Date => read(&values, &templates, |s, t| Ok(pg_formats::to_date(s, t)?.signed_duration_since(epoch()).num_days()), DataType::Date32)?,
-            Kind::Timestamp => read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?,
+            Kind::Timestamp => {
+                let read = read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?;
+                match &self.zone {
+                    // (what a template with no TZH reads is the session's clock, as in Postgres)
+                    Some(z) if !templates.iter().flatten().any(|t| crate::zones::names_zone(t)) => {
+                        let clock = cast(&read, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+                        crate::zones::given_in(&clock, z, &want)?
+                    }
+                    _ => read,
+                }
+            }
         };
         let out = ColumnarValue::Array(out);
         if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
@@ -361,14 +408,22 @@ fn is_moment(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Da
 
 fn epoch() -> chrono::NaiveDate { chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("1970-01-01 is a date") }
 
-/// `to_char` over dates and timestamps (in UTC, the session's zone).
-fn to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<ArrayRef> {
-    let micros = cast(values, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-    let micros = micros.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
+/// `to_char` over dates and timestamps: a zoned one as its clock in the session's zone (`zone`, where it isn't UTC) and that
+/// clock's offset (OF, TZH, TZM, TZ), and a DATE there as its midnight's, which is a TIMESTAMPTZ to Postgres's `to_char`.
+fn to_char(values: &ArrayRef, templates: &[Option<String>], zone: Option<&str>) -> Result<ArrayRef> {
+    use datafusion::arrow::datatypes::TimestampMicrosecondType;
+    let instants = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
+    let there = match zone {
+        Some(z) if !matches!(values.data_type(), DataType::Timestamp(_, None)) => Some((cast(&crate::zones::given_in(values, z, &instants)?, &instants)?, crate::zones::offsets(z)?)),
+        _ => None,
+    };
+    let micros = crate::zones::clock(there.as_ref().map_or(values, |(at, _)| at), zone)?;
+    let micros = micros.as_primitive::<TimestampMicrosecondType>();
     let rows = (0..values.len()).map(|i| match (micros.is_valid(i), &templates[i]) {
         (true, Some(t)) => {
             let Some(at) = chrono::DateTime::from_timestamp_micros(micros.value(i)) else { return exec_err!("to_char: a time out of range") };
-            pg_formats::to_char(at.naive_utc(), t).map(Some).or_else(|e| exec_err!("to_char: {e}"))
+            let offset = || there.as_ref().map_or((0, String::new()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
+            pg_formats::to_char(at.naive_utc(), t, &offset).map(Some).or_else(|e| exec_err!("to_char: {e}"))
         }
         _ => Ok(None),
     });
@@ -490,14 +545,14 @@ impl TableFunctionImpl for PartitionTree {
     }
 }
 
-/// The set functions of Postgres's that `from_calls` writes (JSON's are `pg_json_sets`'): the one list of them.
-pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "pg_options_to_table", "pg_partition_tree"];
+/// The set functions of Postgres's that `from_calls` writes (JSON's and a text's are `pg_json_sets`'): the one list of them.
+pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_subscripts", "pg_options_to_table", "pg_partition_tree"];
 
-/// Whether a function of Postgres's set (a JSON set function, or one of the FROM calls `from_calls` writes) is named `n`.
+/// Whether a function of Postgres's set (one of `pg_json_sets`', or of the FROM calls `from_calls` writes) is named `n`.
 fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
 
 /// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
-/// in place (before the passes that read bare names and `UNNEST`). Four steps, each for a call of one of Postgres's set
+/// in place (before the passes that read bare names and `UNNEST`). Five steps, each for a call of one of Postgres's set
 /// functions, in a FROM item, the LATERAL form too:
 /// 1. `pg_catalog.f(…)` is `f(…)`: DataFusion reads the first name part as the function's, so a schema is refused.
 /// 2. `unnest(…)` with plain arguments is sqlparser's own `UNNEST`: a function named `unnest` is a table function DataFusion
@@ -506,8 +561,10 @@ fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_C
 /// 4. `pg_options_to_table(x)` is an `UNNEST` of `pondra_options(x, 'name')` and `pondra_options(x, 'value')`, its two
 ///    columns side by side (named `option_name` and `option_value` unless the alias names its columns); `WITH ORDINALITY`
 ///    numbers its rows as it numbers unnest's lists (`lateral::functions`), in a column named `ordinality`.
+/// 5. `generate_subscripts(x, 1)` is the places of `x`'s elements (`subscripts`).
 ///
-/// Another argument count stays as written. Whether anything changed.
+/// Another argument count stays as written. A lambda's `regexp_matches` is no set (`friendly::lambda_matches`), which
+/// `pg_json_sets`, next, would read it as. Whether anything changed.
 pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
     struct FromCalls {
         changed: bool,
@@ -522,14 +579,55 @@ pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
             }
             ControlFlow::Continue(())
         }
+
+        fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+            self.changed |= crate::friendly::lambda_matches(e);
+            ControlFlow::Continue(())
+        }
     }
     let mut v = FromCalls { changed: false };
     let _ = crate::walk::visit_mut(s, &mut v);
     v.changed
 }
 
+/// `generate_subscripts(x, 1)` in a FROM as an `UNNEST` of the numbers it gives, one for each element of `x`: from 1, or from 0 where
+/// `x` is a catalog's vector (`vector`: `pg_catalog.rs`). Its column is named as Postgres names it: by the alias, or by the function
+/// where it has none. Another dimension than the first, or an order, stays as written.
+pub(crate) fn subscripts(f: &ast::TableFactor, vector: impl Fn(&ast::Expr) -> bool) -> Option<ast::TableFactor> {
+    let (name, args, alias, with_ordinality) = match f {
+        ast::TableFactor::Table { name, args: Some(a), alias, with_ordinality, .. } => (name, &a.args, alias, *with_ordinality),
+        ast::TableFactor::Function { name, args, alias, with_ordinality, .. } => (name, args, alias, *with_ordinality),
+        _ => return None,
+    };
+    if !["generate_subscripts", "pg_catalog.generate_subscripts"].contains(&name.to_string().to_lowercase().as_str()) {
+        return None;
+    }
+    let [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(list)), dimension] = args.as_slice() else { return None };
+    if crate::text::print(dimension) != "1" {
+        return None;
+    }
+    let number = |n: &str| ast::Expr::value(ast::Value::Number(n.into(), false));
+    // (the length of its first dimension: `cardinality` counts a nested list's innermost elements)
+    let count = Box::new(crate::text::function("array_length", vec![list.clone(), number("1")]));
+    let count = ast::Expr::Cast { kind: ast::CastKind::Cast, expr: count, data_type: ast::DataType::BigInt(None), array: false, format: None };
+    let places = match vector(list) {
+        true => vec![number("0"), ast::Expr::BinaryOp { left: Box::new(count), op: ast::BinaryOperator::Minus, right: Box::new(number("1")) }],
+        false => vec![number("1"), count],
+    };
+    let mut alias = alias.clone().unwrap_or(ast::TableAlias { explicit: true, name: ast::Ident::new("generate_subscripts"), columns: vec![], at: None });
+    if alias.columns.is_empty() {
+        alias.columns = vec![ast::TableAliasColumnDef { name: alias.name.clone(), data_type: None }];
+    }
+    let array_exprs = vec![crate::text::function("generate_series", places)];
+    Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs, with_offset: false, with_offset_alias: None, with_ordinality })
+}
+
 /// The FROM item `f` becomes under `from_calls`, when one of its steps applies.
 fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
+    // (5. first: it says its own name whole)
+    if let Some(places) = subscripts(f, |_| false) {
+        return Some(places);
+    }
     let (name, mut args, alias, with_ordinality, function) = match f {
         ast::TableFactor::Table { name, args: Some(a), alias, with_ordinality, .. } => (name, a.args.clone(), alias.clone(), *with_ordinality, false),
         ast::TableFactor::Function { name, args, alias, with_ordinality, .. } => (name, args.clone(), alias.clone(), *with_ordinality, true),
@@ -665,7 +763,7 @@ mod tests {
             Expr::Literal(ScalarValue::TimestampMicrosecond(Some(day + 86_400_000_000), None), None),
             Expr::Literal(step, None),
         ];
-        let rows = Widened(series).call_with_args(TableFunctionArgs::new(&exprs, &state)).unwrap();
+        let rows = Series { name: "generate_series", inner: series }.call_with_args(TableFunctionArgs::new(&exprs, &state)).unwrap();
         ctx.register_table("s", rows).unwrap();
         let batches = ctx.sql("SELECT count(*) AS n FROM s").await.unwrap().collect().await.unwrap();
         let b = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
@@ -699,11 +797,25 @@ mod tests {
         assert!(changed && s.contains("FROM UNNEST(ARRAY[1, 2]) AS u (x)"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM pg_options_to_table(ARRAY['a=1']) AS o");
         assert!(changed && s.contains("FROM UNNEST(pondra_options(ARRAY['a=1'], 'name'), pondra_options(ARRAY['a=1'], 'value')) AS o (option_name, option_value)"), "{s}");
+        // (the places of a list's elements; another dimension's, or in another order, isn't one of these)
+        let (s, changed) = from_sql("SELECT k FROM t, LATERAL pg_catalog.generate_subscripts(t.xs, 1) AS k");
+        assert!(changed && s.contains("UNNEST(generate_series(1, CAST(array_length(t.xs, 1) AS BIGINT))) AS k (k)"), "{s}");
+        assert!(from_sql("SELECT * FROM generate_subscripts(ARRAY[4, 5], 1)").0.ends_with("AS BIGINT))) AS generate_subscripts (generate_subscripts)"));
+        assert!(!from_sql("SELECT * FROM generate_subscripts(t.xs, 2)").1 && !from_sql("SELECT * FROM generate_subscripts(t.xs, 1, true)").1);
         assert_eq!(from_sql("SELECT * FROM pg_catalog.pg_partition_tree(c.oid) AS t"), ("SELECT * FROM pg_partition_tree() AS t".to_string(), true));
         let (s, changed) = from_sql("SELECT * FROM t LEFT JOIN LATERAL pg_catalog.pg_options_to_table(t.opts) AS o ON true");
         assert!(changed && s.contains("LEFT JOIN UNNEST(pondra_options(t.opts, 'name'), pondra_options(t.opts, 'value')) AS o (option_name, option_value) ON true"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM pg_options_to_table(ARRAY['a=1']) WITH ORDINALITY");
         assert!(changed && s.contains("pondra_options(ARRAY['a=1'], 'value')) WITH ORDINALITY AS pg_options_to_table (option_name, option_value)"), "{s}");
+        assert_eq!(from_sql("SELECT m[1] FROM t, pg_catalog.regexp_matches(t.s, '(a)', 'g') AS m"), ("SELECT m[1] FROM t, regexp_matches(t.s, '(a)', 'g') AS m".to_string(), true));
+    }
+
+    /// In a lambda, DuckDB's, `regexp_matches` is DuckDB's: a condition. Its body takes the ANDs after it, which come beside it.
+    #[test]
+    fn a_lambdas_regexp_matches_is_a_condition() {
+        assert_eq!(from_sql("SELECT min(COLUMNS(c -> regexp_matches(c, 'a') AND NOT regexp_matches(c, 'b'))) FROM t").0, "SELECT min(COLUMNS(c -> regexp_like(c, 'a') AND NOT regexp_like(c, 'b'))) FROM t");
+        assert_eq!(from_sql("SELECT regexp_matches(s, 'a'), list_filter(l, x -> regexp_matches(x, s)) FROM t").0, "SELECT regexp_matches(s, 'a'), list_filter(l, x -> regexp_like(x, s)) FROM t");
+        assert!(!from_sql("SELECT upper(regexp_matches(s, 'a')), doc -> 'a' FROM t").1);
     }
 
     #[tokio::test]

@@ -285,6 +285,19 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a WAL file, so a one-off writer, an older release or a crashed leader's last commits shut it out whoever wrote them.
    Anything else, or any failure, opens SlateDB as before. The newest two are kept. Two round trips where SlateDB's open
    waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+506. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
+   log or for the sequencer, in the catalog's order, posted to the leader, put as another engine's next file) until its answer
+   is in, a cancel request, a timeout and the memory watch wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
+   commit over holds a `landing::UnderWay` (`landing::post` to a leader, `landing::commit` for one made in one call), a new way
+   to stop a statement goes through `landing::unless`, a task a statement waits for is `landing::carried`, and a statement that
+   goes on to another commit says so first (`landing::goes_on`): there a stop that waited stops it. A RETURNING's rows are
+   no more than its answer (`landing::ended`, `reads_on`), and what runs on once they are handed over keeps its mark (`panics::rest`). A leader stops a post its
+   sender's statement was stopped in (`/cluster/stop/{name}`) by the same rule. A wait that comes after a commit hears the
+   stop itself (`landing::asked`) and says what stands (40003, `statement::durably`). A COMMIT, or a landing, stopped before
+   its commit is queued lets go of its row locks; one that is queued keeps them (`txn::CommitLocks`). A client that saw 57014 wrote
+   its row again (H7). `cargo test --lib a_cancel_request_ends_a_landings_wait_and_lets_go_of_its_rows`, `cargo test -p pondra-catalog landing::`, `cargo test --lib a_write_its_timeout_stopped_was_never_written` (the sim's
+   leader and follower), `a_stop_while_a_commit_is_on_its_way_hears_what_it_answers`, `a_returnings_rows_are_heard` (the Postgres
+   port's), `a_stop_takes_a_stoppable_request`, `a_page_stops_no_write` (the memory watch's).
 531. **Whoever takes the lake's lock reads the lake with every write asked for under it before, though its asker went away**
    (`lake_lock::Left`, `LakeLock::settled`; the sequencer's own loop too, `Catalog::settled`). A caller's future may be
    dropped at any await (a follower died, a timeout, a client closed its connection): its guards go at once, and a flush in the
@@ -300,3 +313,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
    such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.
    Test: `replica::tests::a_copy_from_before_the_last_leader_is_not_recovered`.
+559. **A table's rows are numbered in the order its flushes came** (`log::Inline::seal`, `log::parted`, ADR-092): a key's newest row
+   is the one with the highest number. The small flushes of a batch share one segment, which ends before a flush of its own segment, or
+   a file commit, that writes a table it holds; and a flush that waits for a pause has those behind it that share a table wait too.
+   The shared segment was numbered last, over a later flush's rows of the same key.
+   Test: `a_batchs_flushes_of_a_table_are_numbered_as_they_came`, `paused_flushes_go_in_as_they_came`.

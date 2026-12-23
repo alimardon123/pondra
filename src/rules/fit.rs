@@ -38,12 +38,38 @@ pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Resul
 }
 
 /// `strict_to`, from a column of field `from`: text or a date marked with a zone (`casts::ZONE_MARK`, what a Spark session's
-/// write gives) going into a TIMESTAMP column is its instant there (`casts::zoned`); anything else as `strict_to` casts it.
+/// write gives) going into a TIMESTAMP column is its instant there (`casts::zoned`), and a value marked with the zone of the
+/// session whose statement gave it (`zones::given`) is read there (`zones::given_in`: a text or a date for a TIMESTAMPTZ
+/// column, as Postgres reads one); anything else as `strict_to` casts it.
 pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
-    match crate::casts::zoned(c, from, f.data_type()) {
-        Some(read) => read,
-        None => strict_to(c, f),
+    if let Some(read) = crate::casts::zoned(c, from, f.data_type()) {
+        return read;
     }
+    let Some(zone) = from.metadata().get(crate::zones::GIVEN_IN) else { return strict_to(c, f) };
+    // (a list's text, `{2024-03-01 00:00}`, first as the list of texts it writes)
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
+    let listed = text(c.data_type()) && !matches!(f.data_type(), DataType::Timestamp(..)) && crate::zones::holds_instants(f.data_type());
+    let c = if listed { &lists(c)? } else { c };
+    strict_to(&crate::zones::given_in(c, zone, f.data_type())?, f)
+}
+
+/// Text meant as lists, each read as a list's text (`casts::list_literal`): Postgres's `{1,2}`, or pgvector's and
+/// DuckDB's `[1,2,3]`, a VECTOR's text form. A list of text, which `casts::into` casts to the column's (refusing a list of
+/// another length for a VECTOR's, in pgvector's words). Arrow's cast made a list of one value of the whole text.
+fn lists(c: &ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::array::{ListBuilder, StringBuilder};
+    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
+    let mut out = ListBuilder::new(StringBuilder::new());
+    for s in text.as_string::<i32>() {
+        match s {
+            Some(s) => {
+                out.values().extend(crate::casts::list_literal(s)?);
+                out.append(true);
+            }
+            None => out.append_null(),
+        }
+    }
+    Ok(Arc::new(out.finish()) as ArrayRef)
 }
 
 /// The columns an INSERT without a column list fills, as Postgres takes them: the first `width` of the table's (all of
@@ -184,7 +210,7 @@ pub fn of_type(v: datafusion::logical_expr::ColumnarValue, n: usize, t: &DataTyp
 
 /// `e` as the analyzer leaves it in a query over `schema`: DataFusion's rules and Pondra's (`optimize::analyzer_rules`),
 /// which planning an expression alone (`create_physical_expr`) doesn't run.
-pub(super) fn analyzed(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
+pub(crate) fn analyzed(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
     use datafusion::logical_expr::{EmptyRelation, LogicalPlan, Projection};
     use datafusion::optimizer::analyzer::Analyzer;
     static ANALYZER: std::sync::LazyLock<Analyzer> = std::sync::LazyLock::new(|| Analyzer::with_rules(crate::optimize::analyzer_rules()));
@@ -336,6 +362,19 @@ mod tests {
         let iv = iv.as_primitive::<datafusion::arrow::datatypes::IntervalMonthDayNanoType>();
         assert_eq!((iv.value(0), iv.value(1), iv.is_null(2)), (IntervalMonthDayNano::new(0, 0, 5_000_000_000), IntervalMonthDayNano::new(0, 1, 7_200_000_000_000), true));
         assert_eq!(crate::codes::of(&strict(&text(&[Some("soon")]), &DataType::Interval(IntervalUnit::MonthDayNano)).unwrap_err()), "22007");
+    }
+
+    #[test]
+    fn text_into_a_date_or_a_time_column_drops_its_zone() {
+        use datafusion::arrow::util::display::array_value_to_string;
+        let read = |xs: Vec<&str>, t: DataType| -> Vec<String> {
+            let c = strict(&(Arc::new(StringArray::from(xs.clone())) as ArrayRef), &t).unwrap();
+            (0..xs.len()).map(|i| array_value_to_string(&c, i).unwrap()).collect()
+        };
+        // (pgjdbc's setDate, the day the text writes, not UTC's; beside one with no zone)
+        assert_eq!(read(vec!["2026-01-31 +00", "2026-01-31 23:00:00-02", "2026-02-01"], DataType::Date32), ["2026-01-31", "2026-01-31", "2026-02-01"]);
+        assert_eq!(read(vec!["10:11:12+02", "10:11:13"], DataType::Time64(datafusion::arrow::datatypes::TimeUnit::Microsecond)), ["10:11:12", "10:11:13"]);
+        assert!(strict(&(Arc::new(StringArray::from(vec!["2026-01-31 soon"])) as ArrayRef), &DataType::Date32).is_err(), "what isn't a zone is no date");
     }
 
     #[test]

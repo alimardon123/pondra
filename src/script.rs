@@ -522,9 +522,10 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
         r.settle().await.map_err(|e| e.context(format!("line {}", line(sql, r.at))))?; // (what it started with ASYNC ends before it does)
         Ok(r.last.answer())
     };
-    let ran = match crate::vars::scoped() || one && steps[0].1.plain().is_some() {
-        true => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
-        false => crate::vars::local(go).await, // (no session: the script's variables are its own)
+    let ran = match (one && steps[0].1.plain().is_some(), crate::vars::scoped()) {
+        (true, _) => go.await, // (a lone DECLARE with no session is refused: nothing would read it)
+        (false, true) => crate::txn::in_block(app, go).await, // (several: what they SET LOCAL holds to the last, and an error undoes what they SET)
+        (false, false) => crate::vars::local(crate::txn::in_block(app, go)).await, // (no session: the script's variables are its own)
     };
     ran.map_err(|e| if wrote.load(Relaxed) > 0 && !again { stands(e) } else { e })
 }
@@ -555,6 +556,10 @@ tokio::task_local! {
 pub async fn unshown<T>(go: impl std::future::Future<Output = T>) -> T { UNSHOWN.scope((), go).await }
 
 fn quoted() -> bool { UNSHOWN.try_with(|_| ()).is_err() }
+
+/// The statement being run as whoever runs it wrote it (`authored::text`), whose names they know already: none of a text made
+/// from it, whose passes wrote every column a `*` stands for, nor of a procedure's they aren't shown (`unshown`).
+pub(crate) fn asked() -> std::sync::Arc<str> { crate::authored::text().filter(|_| quoted()).unwrap_or_else(|| std::sync::Arc::from("")) }
 
 /// The `i`th statement, as an error names it: its number and its first 80 characters (its number alone inside `unshown`).
 fn statement(i: usize, s: &str) -> String { if quoted() { format!("statement {}: {}", i + 1, short(s)) } else { format!("statement {}", i + 1) } }

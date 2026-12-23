@@ -149,6 +149,7 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
 | `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `COMMIT PREPARED 'order-5'` | `COMMIT PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write COMMIT in the session that began it` (`0A000`) |
 | `CREATE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE DASHBOARD` | `CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `CREATE EXTENSION IF NOT EXISTS pg_trgm` | `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (`0A000`) |
@@ -199,6 +200,7 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
 | `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ROLLBACK PREPARED 'order-5'` | `ROLLBACK PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write ROLLBACK in the session that began it` (`0A000`) |
 | `SET @min_amount = 50` | `SET @min_amount is MySQL's for a variable: here a variable is $min_amount = …, and $min_amount reads it` (`0A000`) |
 | `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `SHOW CREATE PIPELINE` | `SHOW CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
@@ -212,7 +214,6 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
 | `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
 | `SHOW VOLUMES IN main.raw` | `SHOW VOLUMES is Databricks': here a volume's files are the lake's own (files/), SELECT * FROM files() lists them, and SELECT * FROM pondra.dropped WHERE kind = 'file' those deleted, with the UNDROP FILE that brings each back` (`0A000`) |
-| `UNLISTEN` | `UNLISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `UPSERT INTO orders VALUES (1, 'new')` | `UPSERT is CockroachDB's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
 
 A `42501` means your token or role may not do it: don't look for a way around it; say what you needed.

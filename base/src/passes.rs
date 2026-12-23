@@ -64,6 +64,10 @@ pub enum Hook {
     Infix { next: fn(&Parser) -> Option<u8>, read: fn(&mut Parser, &Expr) -> Option<Result<Expr, ParserError>>, settle: fn(&mut Statement) },
 }
 
+/// A mark's piece that stands for a name: its parts quoted or not, with dots between them (`"s".t`), so that a mark can say
+/// what comes after a table (`insert into <a name> as`).
+pub const NAME: &str = "\0name";
+
 /// A pass: its name (`module.look`), its place (its run's phase, and its order in it: no two passes of a phase share
 /// one), its trigger, and what it runs.
 pub struct Pass {
@@ -74,7 +78,7 @@ pub struct Pass {
     /// whitespace between (and anywhere in a text with a comment, which may stand between).
     pub words: Vec<&'static str>,
     /// Marks, each a trigger anywhere (case aside): pieces in a row, with any whitespace (or none) between two pieces,
-    /// as `&[")", "."]` is `)` then `.` (`) .x`). One piece is a plain run: `&["::"]`.
+    /// as `&[")", "."]` is `)` then `.` (`) .x`). One piece is a plain run: `&["::"]`. A piece after the first may be `NAME`.
     pub marks: Vec<&'static [&'static str]>,
     /// Whether its look reads inside string literals. A pass that doesn't (false) has its words and marks matched in the
     /// text's shape, each literal's content taken out (`text::Shape`), and its `Wants` look reads the shape: a bulk
@@ -463,7 +467,38 @@ fn follows(sql: &str, at: usize, rest: &[&str]) -> bool {
     if tail.starts_with("/*") {
         return closed(tail).into_iter().flatten().any(|end| follows(sql, at + end, rest));
     }
+    if *piece == NAME {
+        return named(tail).is_some_and(|n| follows(sql, at + n, more));
+    }
     sql.get(at..at + piece.len()).is_some_and(|s| s.eq_ignore_ascii_case(piece)) && follows(sql, at + piece.len(), more)
+}
+
+/// Where the name at the start of `s` ends (`NAME`): its last part, a quoted one read to its own quote, a doubled one inside it.
+fn named(s: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let part = &s[at..];
+        let end = match part.chars().next()? {
+            q @ ('"' | '`') => {
+                let mut end = 1;
+                loop {
+                    end += part[end..].find(q)? + 1;
+                    if !part[end..].starts_with(q) {
+                        break end;
+                    }
+                    end += 1;
+                }
+            }
+            _ => part.find(|c: char| !c.is_alphanumeric() && !"_$#@".contains(c)).unwrap_or(part.len()),
+        };
+        if end == 0 {
+            return None;
+        }
+        match part[end..].trim_start().strip_prefix('.') {
+            Some(more) => at = s.len() - more.trim_start().len(),
+            None => return Some(at + end),
+        }
+    }
 }
 
 /// Where a `/* … */` comment at the start of `c` ends, read flat (its first `*/`) and nested (Postgres's): a dialect
@@ -545,6 +580,22 @@ pub mod tests {
         for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage"] {
             assert!(!fired(sql), "{sql}");
         }
+    }
+
+    /// A mark's `NAME` is a table's name however it is written, so `insert into <a name> as` triggers on an alias and on no
+    /// other INSERT, however long (each fired one over 64 KB is parsed once more).
+    #[test]
+    fn a_marks_name_is_one_however_it_is_written() {
+        let mut s = Passes::default();
+        s.add(pass("a.alias", Phase::Wants, 1, &[], &[&["insert", "into", NAME, "as"]]));
+        let fired = |sql: &str| s.fired(sql).has(0);
+        for sql in ["INSERT INTO t AS x VALUES (1)", "insert into s.t\n as x", "INSERT INTO \"s\" . \"a \"\" b.c\"AS x", "INSERT INTO `t` AS x", "INSERT INTO /* a */ été -- b\n AS x", "EXPLAIN INSERT INTO t1 AS x", "SELECT 1; INSERT INTO t AS x"] {
+            assert!(fired(sql), "{sql}");
+        }
+        for sql in ["INSERT INTO t VALUES (1)", "INSERT INTO t (a, as_b) VALUES ('t as x')", "INSERT INTO t SELECT a AS b FROM u", "INSERT INTO", "INSERT INTO \"t AS x", "INSERT INTO t.", "INSERT INTO (SELECT 1) AS x", "UPDATE t AS x SET a = 1"] {
+            assert!(!fired(sql), "{sql}");
+        }
+        assert!(!fired(&format!("INSERT INTO {} VALUES (1)", "a.".repeat(100_000))), "a long name is read in a loop");
     }
 
     /// Two passes of one phase can't share an order, so no extension's pass lands where no one put it.

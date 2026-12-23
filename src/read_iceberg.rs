@@ -110,7 +110,7 @@ pub async fn commit_file(lake: &Lake, url: &str, at: &str, next: &Value, scope: 
     let n = number.with_context(|| format!("{at}: which version is this metadata?"))? + 1;
     let file = if hinted { format!("v{n}.metadata.json") } else { format!("{n:05}-{}.metadata.json", uuid::Uuid::new_v4()) };
     let dir = &at[..at.len() - name.len()];
-    if !crate::write_outside::put_new(lake, &format!("{dir}{file}"), serde_json::to_vec_pretty(next)?, scope).await? {
+    if !crate::landing::commit(crate::write_outside::put_new(lake, &format!("{dir}{file}"), serde_json::to_vec_pretty(next)?, scope)).await? {
         return Ok(None);
     }
     if hinted {
@@ -255,12 +255,15 @@ pub async fn rest_commit(lake: &Lake, url: &str, options: &BTreeMap<String, Stri
         "requirements": [{"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": after}],
         "updates": [{"action": "add-snapshot", "snapshot": snapshot}, {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snapshot["snapshot-id"]}],
     });
-    let (status, answer) = r.send(reqwest::Method::POST, &r.table(options), Some(&body)).await?;
-    if status.as_u16() == 409 {
-        return Ok(false);
-    }
-    ensure!(status.is_success(), "{url}: the commit was refused ({status}: {})", answer["error"]["message"].as_str().unwrap_or(""));
-    Ok(true)
+    crate::landing::commit(async {
+        let (status, answer) = r.send(reqwest::Method::POST, &r.table(options), Some(&body)).await?;
+        if status.as_u16() == 409 {
+            return Ok(false);
+        }
+        ensure!(status.is_success(), "{url}: the commit was refused ({status}: {})", answer["error"]["message"].as_str().unwrap_or(""));
+        Ok(true)
+    })
+    .await
 }
 
 /// A table of an Iceberg REST catalog at `url`: its metadata as the catalog gives it, and the

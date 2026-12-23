@@ -4378,6 +4378,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "toml",
  "tonic",
  "tower",

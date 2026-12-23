@@ -506,6 +506,14 @@ impl VisitorMut for Turn<'_> {
 
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
         self.as_written -= u32::from(matches!(t, TableFactor::Derived { lateral: true, .. }));
+        if let TableFactor::Table { name, .. } = &mut *t {
+            // (a table named `only`, which Spark has no other use for: Pondra's SQL reads the bare word before a name as Postgres's ONLY)
+            if let [ast::ObjectNamePart::Identifier(only)] = &mut name.0[..] {
+                if only.quote_style.is_none() && only.value.eq_ignore_ascii_case("only") {
+                    *only = ast::Ident::with_quote('"', "only");
+                }
+            }
+        }
         let TableFactor::Table { name, args: Some(args), alias, .. } = &*t else { return ControlFlow::Continue(()) };
         if crate::text::object(name) != "range" || args.args.is_empty() || args.args.len() > 4 {
             return ControlFlow::Continue(());

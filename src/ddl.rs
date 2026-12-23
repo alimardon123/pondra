@@ -462,6 +462,11 @@ pub async fn new_name(lake: &Lake, name: &str) -> Result<String> {
     Ok(join(s, t))
 }
 
+/// What a `DROP … IF EXISTS` says of each of `names` that isn't there, in the words of Postgres's notice.
+pub(crate) fn skipping(what: &str, names: &[String]) -> String {
+    names.iter().map(|n| format!("{what} \"{n}\" does not exist, skipping")).collect::<Vec<_>>().join("; ")
+}
+
 /// Sequences and indexes share names with tables and views (as in Postgres's `pg_class`): a table
 /// or view can't take a name one of them has.
 pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {
@@ -588,6 +593,29 @@ pub enum Change {
     Default(Option<String>), // SET DEFAULT expr (Some), DROP DEFAULT (None): `defaults::alter`
     NotNull(bool),           // SET NOT NULL (true), DROP NOT NULL (false): `defaults::alter`
     Place(Place),            // FIRST, AFTER b: where SQL lists it (`TableMeta::set_order`)
+    Identity { always: bool, declared: Vec<crate::seq::Opt>, sequence: Option<String> }, // ADD GENERATED … AS IDENTITY (SEQUENCE NAME …): `defaults::alter`
+    Fill(Box<Filled>),       // ADD COLUMN with a value for the rows there, of a table that has none: `defaults::alter`
+}
+
+/// `ADD COLUMN c type` that owes the rows there a value (ADR-090): NOT NULL, a DEFAULT, or both. A file has no value for a
+/// column that came after it, and reads as NULL in it. So a table with no rows takes the column in its entry alone
+/// (`defaults::fill`, `txn::Alter::Fill`), and one with rows is made again with it, each row given its value
+/// (`replace::add_filled`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)] // (`txn::Commit::sent`)
+pub struct Filled {
+    pub column: String,
+    pub sql_type: String,
+    #[serde(default)]
+    pub not_null: bool,
+    #[serde(default)]
+    pub default: Option<String>, // (none where it is NULL)
+    #[serde(default)]
+    pub place: Option<Place>,
+    /// What the table's entry says of it (`TableMeta::filled`), so a write shaped before the column came is sent again: given
+    /// where the ALTER is carried out, once, so a transaction's own rows are held to the id its COMMIT writes.
+    #[serde(default)]
+    pub id: String,
 }
 
 /// Where a column goes among a table's columns as SQL lists them: `ALTER COLUMN c FIRST | AFTER b`, `ADD COLUMN … FIRST |
@@ -1606,6 +1634,8 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
                 Change::Type(_) => true, // (the same names either way)
                 Change::Default(d) => m.stored(column).is_none_or(|s| m.col(s).and_then(|c| c.default.as_ref()) == d.as_ref()),
                 Change::NotNull(on) => m.stored(column).is_none_or(|s| m.col(s).is_some_and(|c| c.not_null) == *on),
+                Change::Identity { .. } => m.stored(column).is_none_or(|s| m.col(s).is_some_and(|c| c.identity.is_some())),
+                Change::Fill(_) => m.stored(column).is_some(),
                 Change::Place(p) => {
                     let order: Vec<String> = m.sql_names();
                     m.stored(column).is_none() || p.put(&order, column).is_ok_and(|o| o == order) // (put again, nothing moves)
@@ -1771,7 +1801,7 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
     };
     let mut d = dropping(lake, name, &meta, purge, with, by).await?;
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
-    Ok(d.dropped(lake).await)
+    Ok(d.dropped(lake, &[]).await)
 }
 
 /// The checks every DROP TABLE meets, as the leader drops the table (`dropping`) and as a transaction's DROP TABLE comes
@@ -1825,12 +1855,12 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
 
 impl Dropping {
     /// Its commit is in: its published copies' objects go, and a table not kept to be undropped lets its identity's sequences
-    /// go. The drop's answer.
-    pub(crate) async fn dropped(self, lake: &Lake) -> Value {
+    /// go, under the names that commit gave them (`swaps`: `seq::again`). The drop's answer.
+    pub(crate) async fn dropped(self, lake: &Lake, swaps: &[(String, String)]) -> Value {
         self.copies.delete(lake).await;
         if !self.kept {
             // (a table kept to be undropped keeps its identity's sequences)
-            crate::write::landed(&format!("dropping {}'s sequences", self.name), crate::seq::drop_owned(lake, &self.meta).await);
+            crate::write::landed(&format!("dropping {}'s sequences", self.name), crate::seq::drop_owned(lake, &self.meta, swaps).await);
         }
         left_shares(j!({"table": self.name, "dropped": true}), self.from)
     }
@@ -2913,8 +2943,9 @@ pub(crate) async fn moved(lake: &Lake, renames: &[(&str, &str)], dropped: &[&str
     Ok((puts, gone, carried.labels, carried.producers))
 }
 
-/// `m`'s links follow renames: each one whose parent is a renamed table (`renames`: from, to) names its `to`.
-fn follow(m: &mut TableMeta, renames: &[(&str, &str)]) {
+/// `m`'s links follow renames: each one whose parent is a renamed table (`renames`: from, to) names its `to`. (A
+/// transaction's reads its tables' links so too, until its COMMIT: `txn::Kept::named`.)
+pub(crate) fn follow(m: &mut TableMeta, renames: &[(&str, &str)]) {
     for c in m.constraints.iter_mut().filter(|c| c.is_link()) {
         if let Some((parent, _)) = c.references.as_mut() {
             if let Some((_, to)) = renames.iter().find(|(from, _)| *from == parent.as_str()) {
@@ -3531,7 +3562,7 @@ pub(crate) async fn seen_edges(lake: &Lake, scope: &crate::rights::Scope) -> Res
                 k
             }
         };
-        if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) {
+        if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) || reader_kind == "index" && !scope.whole() && crate::index::unread(lake, reader, scope).await? {
             continue;
         }
         rows.push(SeenEdge { name: e.name, kind, reader: reader.to_string(), reader_kind, how: e.how });
@@ -3557,7 +3588,7 @@ pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scop
 /// view or materialized view when the scope may read it, `sees` or `sees_named` for another lake's; a function or task for anyone,
 /// as `pondra.objects` lists them to every scope; nothing it can't name a kind for, unless it may read it as a table), and its
 /// reader the same way (a view or materialized view by `sees`; a share for a whole scope only, as `pondra.objects` shows a share's
-/// tables to the lake's admin; an index is its table's, which the name is).
+/// tables to the lake's admin; an index is its table's, which the name is, and `seen_edges` asks of its columns).
 fn depends_seen(lake: &Lake, scope: &crate::rights::Scope, name: Option<&str>, kind: Option<&str>, reader: &str, reader_kind: &str) -> bool {
     use crate::rights::Object;
     let name_seen = name.is_none_or(|n| seen_by(lake, scope, n, kind));
@@ -3632,11 +3663,15 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         return Err(TableMeta::kept_elsewhere(&name, f, "its columns are Iceberg's: ALTER COLUMN would change only Pondra's record"));
     }
     column_alterable(lake, &name, column).await?;
-    if let c @ (Change::Default(_) | Change::NotNull(_)) = change {
+    if let c @ (Change::Default(_) | Change::NotNull(_) | Change::Identity { .. } | Change::Fill(_)) = change {
         return crate::defaults::alter(lake, &name, column, c).await; // (no name or type changes: a view that reads the table doesn't stop it)
     }
     if let Change::Place(place) = change {
         return place_column(lake, &name, m, column, &place).await;
+    }
+    let dropped = matches!(change, Change::Drop { .. });
+    if dropped {
+        crate::seq::droppable(lake, &name, &m, column).await?;
     }
     let had = m.expect.clone();
     let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
@@ -3644,6 +3679,9 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     puts.extend(carried);
     puts.extend(deleted_follows(lake, &name, &m).await?);
     lake.cat.commit(puts, &crate::rules::whole::gone(&had, &m.expect)).await?; // (a dropped column's whole-table rules' totals go with them)
+    if dropped {
+        crate::seq::drop_owned(lake, &m, &[]).await?; // (an identity's sequence goes with its column, as in Postgres)
+    }
     if !m.publish.is_empty() {
         crate::outside::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
@@ -3784,7 +3822,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
         }
-        Change::Default(_) | Change::NotNull(_) | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
+        Change::Default(_) | Change::NotNull(_) | Change::Identity { .. } | Change::Fill(_) | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
     };
     Ok(Some((what, puts)))
 }
@@ -4745,7 +4783,7 @@ async fn outputs_over_body(lake: &Lake, sql: &str, over: &[(String, Vec<(String,
     }
     // (a plain view was planned with the session, over the tables as they were: planned again, over these)
     let views = crate::query::stored_views(lake, &planned, false, node).await?.into_iter().filter(|(v, _)| !over.iter().any(|(t, _)| t == v)).collect();
-    crate::query::register_views(&ctx, views, false, false).await?;
+    crate::query::register_views(&ctx, views, &[], vec![], false, false).await?;
     let df = crate::engine::sql(&ctx, &planned).await?;
     Ok(df.schema().fields().iter().map(|f| f.name().clone()).collect())
 }

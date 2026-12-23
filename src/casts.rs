@@ -28,7 +28,7 @@
 use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, PrimitiveArray, StringArray, StringBuilder};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type, TimeUnit};
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, FieldRef, Float32Type, Float64Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
@@ -41,6 +41,8 @@ use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
 use crate::type_names::INET_BYTES;
 use crate::united::items;
+use pondra_base::pg_numbers::past_range;
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 /// Can a value of this type hold a fraction that a cast to an integer would drop: a float, or a
@@ -93,7 +95,87 @@ pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
         return Ok(c.clone());
     }
     let c = if t.is_integer() && fractional(c.data_type()) { whole(c)? } else { c.clone() };
-    cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))
+    let out = cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))?;
+    in_range(&c, &out)?;
+    Ok(out)
+}
+
+/// Whether a value of type `from` may be past the range of the float type `to`: none but a text's is past a DOUBLE's, and no
+/// integer's past a REAL's.
+fn may_pass(from: &DataType, to: &DataType) -> bool {
+    match to {
+        DataType::Float64 => from.is_string(),
+        DataType::Float32 => from.is_string() || from.is_numeric() && !from.is_integer(),
+        _ => false,
+    }
+}
+
+/// The places in `out`, a float column, that hold a zero or an infinity: what Arrow reads a value past the type's range as.
+/// (Most columns have none: nothing is made for them.)
+fn ends<T: ArrowPrimitiveType>(out: &ArrayRef) -> Vec<(usize, f64)>
+where
+    f64: From<T::Native>,
+{
+    let end = |(i, x): (usize, Option<T::Native>)| Some((i, f64::from(x?))).filter(|(_, x)| *x == 0.0 || x.is_infinite());
+    out.as_primitive::<T>().iter().enumerate().filter_map(end).collect()
+}
+
+/// Refuses the first value of `c`, cast to the floats `out`, that is past their type's range, which Arrow made an infinity or a
+/// zero: a text by what it writes (`pg_numbers::past_range`), a number where a DOUBLE holds it as another. Only a zero and an
+/// infinity are looked at again.
+pub(crate) fn in_range(c: &ArrayRef, out: &ArrayRef) -> Result<()> {
+    if !may_pass(c.data_type(), out.data_type()) {
+        return Ok(());
+    }
+    let ends = if *out.data_type() == DataType::Float32 { ends::<Float32Type>(out) } else { ends::<Float64Type>(out) };
+    if ends.is_empty() {
+        return Ok(());
+    }
+    let given = cast(c, if c.data_type().is_string() { &DataType::Utf8 } else { &DataType::Float64 })?;
+    let past = |i: usize, x: f64| match given.as_string_opt::<i32>() {
+        Some(texts) => past_range(texts.value(i), x),
+        None => given.as_primitive::<Float64Type>().value(i) != x,
+    };
+    let Some((i, _)) = ends.into_iter().find(|&(i, x)| past(i, x)) else { return Ok(()) };
+    let text = cast(&c.slice(i, 1), &DataType::Utf8)?;
+    Err(external(format!("\"{}\" is out of range for type {}", text.as_string::<i32>().value(0).trim(), pg_name(out.data_type()).unwrap_or_default()), "22003"))
+}
+
+/// The refusal of `e`, a constant cast to a float type whose range it is past: `'1e400'::float8`, `1e40::real`, and the cast a
+/// comparison or an INSERT's value gets. (A text that is no number is the cast's own to refuse.)
+fn past_float(e: &Expr) -> Option<DataFusionError> {
+    let (Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field })) = e else { return None };
+    if !field.data_type().is_floating() {
+        return None;
+    }
+    let v = constant(expr)?;
+    if !may_pass(&v.data_type(), field.data_type()) {
+        return None;
+    }
+    let c = v.to_array().ok()?;
+    let out = cast_with_options(&c, field.data_type(), &CastOptions { safe: false, ..Default::default() }).ok()?;
+    in_range(&c, &out).err()
+}
+
+/// The value of a literal, or of a cast of one (`'1e300'::float8`, before it is a REAL).
+fn constant(e: &Expr) -> Option<Cow<'_, ScalarValue>> {
+    match e {
+        Expr::Literal(v, _) => Some(Cow::Borrowed(v)),
+        Expr::Cast(c) => {
+            let v = into(&constant(&c.expr)?.to_array().ok()?, c.field.data_type()).ok()?;
+            ScalarValue::try_from_array(&v, 0).ok().map(Cow::Owned)
+        }
+        _ => None,
+    }
+}
+
+/// `e`, refused where it is a constant past its float type's range (`past_float`), or NULL under a TRY_CAST.
+fn ranged(e: Expr) -> Result<Transformed<Expr>> {
+    let Some(refusal) = past_float(&e) else { return Ok(Transformed::no(e)) };
+    match matches!(e, Expr::TryCast(_)) {
+        true => Ok(Transformed::yes(recast(e, |_| Expr::Literal(ScalarValue::Utf8(None), None)))),
+        false => Err(refusal),
+    }
 }
 
 /// The refusal of a value that the CSV reader couldn't parse as its column's type, from the text of the error (Arrow's
@@ -218,7 +300,7 @@ fn has_nan(c: &ArrayRef) -> bool {
 /// The refusal of a number that won't go into `t`: Postgres's range words for the integer types it has (smallint, integer,
 /// bigint, NaN and the infinities too), 22003 for a decimal, and Arrow's words, as 22003, for an integer Postgres has no
 /// type for (Int8, the unsigned ones). Any other target keeps Arrow's error.
-fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
+pub(crate) fn number_refusal(t: &DataType, e: ArrowError) -> DataFusionError {
     match t {
         DataType::Int16 => external("smallint out of range", "22003"),
         DataType::Int32 => external("integer out of range", "22003"),
@@ -379,7 +461,7 @@ impl ScalarUDFImpl for Text {
 }
 
 /// Is a value of this type a list, a struct or a map: one whose text `nested_text` writes.
-fn nested(t: &DataType) -> bool {
+pub(crate) fn nested(t: &DataType) -> bool {
     matches!(t, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) | DataType::Struct(_) | DataType::Map(..))
 }
 
@@ -405,9 +487,8 @@ pub fn nested_text(a: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// The text Postgres's array_out writes for an array whose items are `items` (a list row's values, `concat`'s): `{a,"b c",NULL}`.
-/// Its leaves are written as a cast writes them (`leaf`), but a float's infinities and NaN as Postgres writes them and a
-/// boolean `t` or `f`; an item is quoted as array_out quotes one (`array_quoted`). A nested list's text is its own,
-/// unquoted; a struct's or a map's is a cast's, quoted.
+/// Its leaves are written as Postgres writes each (`postgres_leaf`), quoted as array_out quotes one (`array_quoted`). A nested
+/// list's text is its own, unquoted; a struct's or a map's is a cast's, quoted.
 pub(crate) fn array_out(items: &ArrayRef) -> Result<String> {
     let writer = Writer::of(items.as_ref(), Style::Postgres)?;
     let mut s = String::from("{");
@@ -418,6 +499,22 @@ pub(crate) fn array_out(items: &ArrayRef) -> Result<String> {
         writer.write(i, &mut s)?;
     }
     s.push('}');
+    Ok(s)
+}
+
+/// Row `i` of `a` as Postgres's output functions write the value alone (a key's, in an error's DETAIL: `rules::keys::shown`):
+/// a list as its array text, any other as `postgres_leaf`, unquoted. A struct or a map, which Postgres has not, is as a cast
+/// writes it, and a NULL is `null`, as a DETAIL says one.
+pub(crate) fn postgres_text(a: &ArrayRef, i: usize) -> Result<String> {
+    if a.is_null(i) {
+        return Ok("null".into());
+    }
+    let writer = Writer::of(a.as_ref(), Style::Postgres)?;
+    if let Kind::Leaf(f) = &writer.kind {
+        return postgres_leaf(a.as_ref(), f, i);
+    }
+    let mut s = String::new();
+    writer.body(i, &mut s)?;
     Ok(s)
 }
 
@@ -471,8 +568,7 @@ impl<'a> Writer<'a> {
         let a = self.array;
         if self.style == Style::Postgres {
             match &self.kind {
-                Kind::Leaf(_) if a.data_type() == &DataType::Boolean => s.push(if a.as_boolean().value(i) { 't' } else { 'f' }),
-                Kind::Leaf(f) => array_quoted(&postgres_float(a, leaf(a, f, i)?), s),
+                Kind::Leaf(f) => array_quoted(&postgres_leaf(a, f, i)?, s),
                 Kind::Struct(_) | Kind::Map(..) => {
                     let mut text = String::new();
                     self.body(i, &mut text)?;
@@ -620,22 +716,40 @@ fn short_offset(mut text: String) -> String {
 }
 
 /// Row `i` of a leaf array (`f`, its formatter) as its text: `leaf_text`'s, or an interval's as Postgres writes it
-/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), or an INET's address.
+/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), the time between two instants too,
+/// or an INET's address.
 fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
-    use datafusion::arrow::datatypes::{IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType};
-    let interval = match a.data_type() {
-        DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().value(i),
-        DataType::Interval(IntervalUnit::YearMonth) => IntervalMonthDayNano::new(a.as_primitive::<IntervalYearMonthType>().value(i), 0, 0),
-        DataType::Interval(IntervalUnit::DayTime) => {
-            let v = a.as_primitive::<IntervalDayTimeType>().value(i);
-            IntervalMonthDayNano::new(0, v.days, i64::from(v.milliseconds) * 1_000_000)
-        }
-        // (the difference of two timestamps: the interval Postgres and DuckDB make of it)
-        DataType::Duration(_) => crate::interval_math::of_duration(&a.slice(i, 1))?.as_primitive::<IntervalMonthDayNanoType>().value(0),
-        DataType::FixedSizeBinary(INET_BYTES) => return Ok(crate::column_types::inet::text(a.as_fixed_size_binary().value(i))),
-        _ => return Ok(leaf_text(a, f.value(i).try_to_string()?)),
-    };
-    Ok(crate::interval_text::write(interval))
+    if let DataType::FixedSizeBinary(INET_BYTES) = a.data_type() {
+        return Ok(crate::column_types::inet::text(a.as_fixed_size_binary().value(i)));
+    }
+    match crate::interval_text::at(a, i)? {
+        Some(interval) => Ok(crate::interval_text::write(interval)),
+        None => Ok(leaf_text(a, f.value(i).try_to_string()?)),
+    }
+}
+
+/// Row `i` of a leaf array, not NULL, as Postgres's output function for its type writes it: a boolean `t` or `f`, a bytea's hex
+/// after `\x`, a float's shortest digits in Postgres's notation (`1`, `1e+20`, `Infinity`; a cast's text here has DuckDB's
+/// `1.0`), any other as `leaf` writes it.
+fn postgres_leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
+    Ok(match a.data_type() {
+        DataType::Boolean => String::from(if a.as_boolean().value(i) { "t" } else { "f" }),
+        DataType::Float32 => float_out(a.as_primitive::<Float32Type>().value(i), 6),
+        DataType::Float64 => float_out(a.as_primitive::<Float64Type>().value(i), 15),
+        t if crate::engine::bytes(t) => format!("\\x{}", f.value(i).try_to_string()?),
+        _ => leaf(a, f, i)?,
+    })
+}
+
+/// A float as Postgres's float4out (`whole` 6) or float8out (15) writes it (`pg_json_make::float_text`).
+fn float_out<T: std::fmt::LowerExp + Copy + Into<f64>>(v: T, whole: i32) -> String {
+    let x: f64 = v.into();
+    match x {
+        f64::INFINITY => "Infinity".into(),
+        f64::NEG_INFINITY => "-Infinity".into(),
+        _ if x.is_nan() => "NaN".into(),
+        _ => crate::pg_json_make::float_text(&format!("{v:e}"), whole),
+    }
 }
 
 /// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
@@ -681,12 +795,17 @@ fn postgres_float(a: &dyn Array, text: String) -> String {
     }
 }
 
-/// An item's text as it sits in Postgres's array text: as it is when a bare word reads back the same, else in double quotes
-/// with each `"` and `\` inside after a `\`. Bare is not empty, not NULL (any case), and holds no quote, backslash, brace,
-/// comma or ASCII white space (a vertical tab too).
-fn array_quoted(t: &str, s: &mut String) {
-    let special = |c: char| matches!(c, '"' | '\\' | '{' | '}' | ',') || c.is_ascii_whitespace() || c == '\x0B';
-    if !t.is_empty() && !t.eq_ignore_ascii_case("NULL") && !t.chars().any(special) {
+/// Does an item's text read back the same as a bare word in Postgres's array text: it is not empty, not NULL (any case), and
+/// holds no quote, backslash, brace, comma or ASCII white space (a vertical tab too).
+pub(crate) fn array_bare(t: &[u8]) -> bool {
+    let special = |b: &u8| matches!(b, b'"' | b'\\' | b'{' | b'}' | b',' | b'\x0B') || b.is_ascii_whitespace();
+    !t.is_empty() && !t.eq_ignore_ascii_case(b"NULL") && !t.iter().any(special)
+}
+
+/// An item's text as it sits in Postgres's array text: as it is when it may be bare (`array_bare`), else in double quotes
+/// with each `"` and `\` inside after a `\`.
+pub(crate) fn array_quoted(t: &str, s: &mut String) {
+    if array_bare(t.as_bytes()) {
         s.push_str(t);
         return;
     }
@@ -827,9 +946,9 @@ pub fn register(ctx: &SessionContext) {
 pub struct Rounds;
 
 /// Whether an expression casts to an integer, to text, to an INTERVAL, a DATE, a TIME or a timestamp, to a decimal,
-/// to a BOOLEAN or to a nested type, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
+/// to a BOOLEAN or to a nested type, a constant past a float's range to it, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e)
+    to_integer(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e) || past_float(e).is_some()
 }
 
 impl Looks for Rounds {
@@ -850,14 +969,14 @@ impl AnalyzerRule for Rounds {
                 return Ok(Transformed::no(plan));
             }
             let schema = plan_schema(&plan)?;
-            crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| called(e)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::column_sql::read(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
+            crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| ranged(e)?.transform_data(called)?.transform_data(|e| rounded(e, &schema))?.transform_data(|e| listed(e, &schema))?.transform_data(|e| keyed(e, &schema))?.transform_data(|e| crate::leaves::spelled(e, &schema))?.transform_data(|e| crate::column_sql::read(e, &schema))?.transform_data(|e| crate::radix::read(e, &schema))?.transform_data(|e| truth(e, &schema))?.transform_data(|e| crate::narrowed::rounded(e, &schema))?.transform_data(|e| crate::leaves::read(e, &schema))))
         })
         .data()
     }
 }
 
 /// The schema a plan's expressions are over: its inputs' columns, and a table scan's own (its filters name them).
-fn plan_schema(plan: &LogicalPlan) -> Result<DFSchema> {
+pub(crate) fn plan_schema(plan: &LogicalPlan) -> Result<DFSchema> {
     let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
     if let LogicalPlan::TableScan(ts) = plan {
         schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
@@ -894,17 +1013,11 @@ impl crate::registry::Section for CastReaders {
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
-/// Whether the session's clock is its zone's wall clock (`zones::udf`): a zone other than UTC. `TextCasts`' look and its
-/// rewrite both ask it.
-fn wall_on(config: &ConfigOptions) -> bool {
-    !crate::zones::is_utc(config.execution.time_zone.as_deref())
-}
-
 impl Looks for TextCasts {
-    /// Whether an expression casts to text, or is a cast an extension's reader takes, or a zoned timestamp's cast to a plain one
-    /// where the wall clock is on (asked last: it reads the zone). Its look, and the rule's skip, ask it of each expression.
-    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
-        to_text(e) || joins(e) || self.0.iter().any(|r| (r.takes)(e)) || (to_local(e) && wall_on(config))
+    /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of each
+    /// expression.
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
+        to_text(e) || joins(e) || self.0.iter().any(|r| (r.takes)(e))
     }
 }
 
@@ -914,8 +1027,6 @@ impl AnalyzerRule for TextCasts {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        // (a session in UTC keeps Arrow's cast: a zoned timestamp's clock is UTC's already; another zone's is `zones`' clock)
-        let wall = wall_on(config).then(|| crate::zones::udf(config));
         let mut retyped = false; // (a step's columns are of another type or mark by now, so the steps above it are typed again)
         crate::optimize::plans_told(plan, &mut |plan| {
             let plan = if retyped { reschema(plan)? } else { plan };
@@ -925,13 +1036,7 @@ impl AnalyzerRule for TextCasts {
             }
             let (schema, before) = (plan_schema(&plan)?, plan.schema().clone());
             let read = crate::optimize::named_exprs(plan, &mut |e| {
-                crate::optimize::expr_up(e, &mut |e| {
-                    let e = match &wall {
-                        Some(w) => wall_cast(e, &schema, w)?,
-                        None => Transformed::no(e),
-                    };
-                    self.0.iter().try_fold(e.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema)))
-                })
+                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
             if !read.transformed {
                 return Ok(read);
@@ -944,32 +1049,13 @@ impl AnalyzerRule for TextCasts {
     }
 }
 
-/// A cast of a zoned timestamp to a plain TIMESTAMP as a cast of `pondra_at_time_zone(x)` (`zones::udf` for the session's zone):
-/// the wall clock in the session's zone, as Postgres gives it. A cast to microseconds needs no cast after the function.
-fn wall_cast(e: Expr, schema: &DFSchema, wall: &ScalarUDF) -> Result<Transformed<Expr>> {
-    let plain = match &e {
-        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) => match field.data_type() {
-            DataType::Timestamp(unit, None) if expr.get_type(schema).is_ok_and(|t| matches!(t, DataType::Timestamp(_, Some(_)))) => Some((expr.as_ref().clone(), *unit)),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some((value, unit)) = plain else { return Ok(Transformed::no(e)) };
-    let clock = wall.call(vec![value]);
-    if unit == TimeUnit::Microsecond {
-        return Ok(Transformed::yes(clock));
-    }
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(clock), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(clock), c.field)),
-        e => e,
-    }))
-}
-
 /// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval, a Duration or an INET), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
-    matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
+    interval(t) || matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
+
+/// Whether `t` is an interval, or the time between two instants (`ts - ts`), which Postgres calls one.
+fn interval(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_)) }
 
 /// Whether a value of type `t` has a text of its own (`texts`), not Arrow's: a leaf `leaf_written` says, a list, a struct or a map.
 pub(crate) fn own_text(t: &DataType) -> bool { leaf_written(t) || nested(t) }
@@ -1037,12 +1123,7 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !of.as_ref().is_ok_and(|f| leaf_written(f.data_type())) {
         return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f)) { plain_text(e) } else { Transformed::no(e) });
     }
-    let text = |v: Expr| Box::new(WHOLE[3].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))))
 }
 
 /// A cast to text of a jsonb, as text and no more: `doc::text` sorts and compares as text. DataFusion hands a cast's column
@@ -1056,11 +1137,12 @@ fn plain_text(e: Expr) -> Transformed<Expr> {
     }
 }
 
-/// Is `e` a cast to a TIMESTAMP with no zone?
-fn to_local(e: &Expr) -> bool {
+/// `e`, a cast or a TRY_CAST, as the same cast of `f` of its value.
+pub(crate) fn recast(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
     match e {
-        Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) => matches!(field.data_type(), DataType::Timestamp(_, None)),
-        _ => false,
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(Box::new(f(*c.expr)), c.field)),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(Box::new(f(*c.expr)), c.field)),
+        e => e,
     }
 }
 
@@ -1149,21 +1231,19 @@ fn to_text(e: &Expr) -> bool {
 
 /// A list, a struct or a map cast to text (a `VECTOR(3)`'s `v::text` too) as a cast of its `pondra_nested_text`: Arrow
 /// writes a list's NULL as nothing, refuses a struct, a map and a fixed-size list (one of size 1 it casts as its one value).
+/// An interval's, which coercion casts (`i || ' ago'`), as a cast of its `pondra_leaf_text`: Arrow writes `5.000000000 secs`.
 fn listed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
         Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
-    if !value.get_type(schema).is_ok_and(|t| nested(&t)) {
-        return Ok(Transformed::no(e));
-    }
-    let text = |v: Expr| Box::new(WHOLE[2].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(text(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(text(*c.expr), c.field)),
-        e => e,
-    }))
+    let text = match value.get_type(schema) {
+        Ok(t) if nested(&t) => &WHOLE[2],
+        Ok(t) if interval(&t) => &WHOLE[3],
+        _ => return Ok(Transformed::no(e)),
+    };
+    Ok(Transformed::yes(recast(e, |v| text.call(vec![v]))))
 }
 
 /// Is `e` a call of one of these functions: a value already cut, as `spark_sql('…')`'s casts arrive. Its
@@ -1182,12 +1262,7 @@ fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if already_cut(value) || !value.get_type(schema).is_ok_and(|v| fractional(&v)) {
         return Ok(Transformed::no(e));
     }
-    let cut = |v: Expr| Box::new(WHOLE[0].call(vec![v]));
-    Ok(Transformed::yes(match e {
-        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(cut(*c.expr), c.field)),
-        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(cut(*c.expr), c.field)),
-        e => e,
-    }))
+    Ok(Transformed::yes(recast(e, |v| WHOLE[0].call(vec![v]))))
 }
 
 /// The mark on a written value's field that says its text or date is wall-clock time in a zone, the zone its value (a region,
@@ -1263,6 +1338,7 @@ mod tests {
     use datafusion::arrow::array::{Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{Int32Type, Int64Type};
     use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::SessionConfig;
 
@@ -1416,6 +1492,19 @@ mod tests {
         assert_eq!(refusal(&float_nan, &DataType::Int64).0, "22003", "a NaN into an integer is still out of range");
         let junk: ArrayRef = Arc::new(StringArray::from(vec![Some("12abc")]));
         assert_eq!(refusal(&junk, &DataType::Decimal128(3, 1)).0, "22P02", "text that Rust doesn't read as a number is 22P02");
+        for (text, t, name) in [("1e400", DataType::Float64, "double precision"), (" 1e-400", DataType::Float64, "double precision"), ("-1e40", DataType::Float32, "real")] {
+            let past: ArrayRef = Arc::new(StringArray::from(vec![Some("0"), None, Some("-inf"), Some(text)]));
+            assert_eq!(refusal(&past, &t), ("22003", format!("\"{}\" is out of range for type {name}", text.trim())));
+            assert_eq!(into(&past.slice(0, 3), &t).unwrap().null_count(), 1, "a zero, a NULL and an infinity are what they say");
+        }
+        // (a number is refused as a text is, and a DOUBLE holds it)
+        for (text, t) in [(format!("9{}", "0".repeat(38)), DataType::Decimal256(76, 0)), (format!("0.{}1", "0".repeat(49)), DataType::Decimal256(76, 50)), ("1e300".to_string(), DataType::Float64)] {
+            let past = cast(&(Arc::new(StringArray::from(vec!["0", text.as_str()])) as ArrayRef), &t).unwrap();
+            assert_eq!(refusal(&past, &DataType::Float32), ("22003", format!("\"{text}\" is out of range for type real")));
+            assert!(into(&past, &DataType::Float64).is_ok());
+        }
+        let held: ArrayRef = Arc::new(Float64Array::from(vec![Some(-0.0), None, Some(f64::NEG_INFINITY), Some(f64::NAN), Some(1e-45)]));
+        assert_eq!(into(&held, &DataType::Float32).unwrap().null_count(), 1, "an infinity stays one, and the least REAL is one");
         let word: ArrayRef = Arc::new(StringArray::from(vec![Some("abc")]));
         assert_eq!(refusal(&word, &DataType::Decimal128(3, 1)), ("22P02", "invalid input syntax for type numeric: \"abc\"".to_string()));
         assert_eq!(refusal(&word, &DataType::Date32), ("22P02", "invalid input syntax for type date: \"abc\"".to_string()));
@@ -1525,6 +1614,89 @@ mod tests {
             let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
             assert_eq!(got, text, "{sql}");
         }
+    }
+
+    /// A zone in a DATE's or a TIME's text is dropped, as a TIMESTAMP's is: the day and the time it writes, whatever the zone.
+    #[tokio::test]
+    async fn a_dates_and_a_times_text_drop_the_zone_they_name() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (sql, text) in [
+            ("SELECT CAST(CAST('2026-01-31 +00' AS DATE) AS VARCHAR)", "2026-01-31"),
+            ("SELECT CAST(DATE '2026-01-31 23:11:12-02' AS VARCHAR)", "2026-01-31"),
+            ("SELECT CAST(TIME '10:11:12+02' AS VARCHAR)", "10:11:12"),
+            ("SELECT CAST(TRY_CAST('10:11:12Z' AS TIME) AS VARCHAR)", "10:11:12"),
+            ("SELECT CAST(CAST('2026-01-31 +00' AS TIMESTAMP) AS VARCHAR)", "2026-01-31 00:00:00"),
+        ] {
+            let batches = ctx.sql(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
+        }
+    }
+
+    /// A time's text with no seconds is one, a column's as a literal's; and a list's items are read as lone texts are, under a
+    /// cast and a TRY_CAST (Postgres 16.15's answers).
+    #[tokio::test]
+    async fn a_times_text_is_read_the_same_in_a_column_and_a_list() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (value, text) in [
+            ("CAST(x AS TIMESTAMP)", "2024-01-01 10:00:00"),
+            ("CAST(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05'] AS TIMESTAMP[])[2]", "2024-01-02 11:30:00"),
+            ("CAST(ARRAY[x, NULL] AS TIMESTAMP[])[1]", "2024-01-01 10:00:00"),
+            ("CAST(ARRAY['2024-01-01 10:00', '2024-01-02 11:30+05'] AS TIMESTAMPTZ[])[2]", "2024-01-02 06:30:00+00"),
+            ("CAST(ARRAY[x] AS TIMESTAMPTZ[])[1]", "2024-01-01 10:00:00+00"),
+            ("CAST(ARRAY['1 day', '03:04'] AS INTERVAL[])[2]", "03:04:00"),
+            ("CAST(ARRAY[ARRAY['1 day'], ARRAY['03:04']] AS INTERVAL[][])[2][1]", "03:04:00"),
+            ("coalesce(CAST(TRY_CAST(ARRAY['1 day', 'soon'] AS INTERVAL[])[2] AS VARCHAR), 'none')", "none"),
+        ] {
+            let sql = format!("SELECT CAST({value} AS VARCHAR) FROM (VALUES ('2024-01-01 10:00')) AS v(x)");
+            let batches = ctx.sql(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(array_value_to_string(batches[0].column(0), 0).unwrap(), text, "{sql}");
+        }
+    }
+
+    /// A cast that keeps no order (`disorders`) leaves out no rows, whoever wrote it (`arrow_cast` too), and sorts what it is
+    /// asked to; one that keeps it still prunes. A plan analyzed twice holds one mark a cast.
+    #[tokio::test]
+    async fn a_cast_that_keeps_no_order_leaves_no_rows_out() {
+        use datafusion::common::{pruning::PrunableStatistics, stats::Precision, tree_node::{TreeNode, TreeNodeRecursion}, ColumnStatistics, Statistics};
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let rows = "SELECT * FROM (VALUES (TIMESTAMP '2024-03-01 09:00:00', -5), (TIMESTAMP '2024-03-01 10:00:00', 0), (TIMESTAMP '2024-03-02 08:00:00', 5)) v(ts, n)";
+        let rows = ctx.sql(rows).await.unwrap().collect().await.unwrap().remove(0);
+        ctx.register_batch("t", rows.clone()).unwrap();
+        let at = |c: usize, i: usize| Precision::Exact(ScalarValue::try_from_array(rows.column(c), i).unwrap());
+        let ends = |c: usize| ColumnStatistics { min_value: at(c, 0), max_value: at(c, 2), null_count: Precision::Exact(0), ..ColumnStatistics::new_unknown() };
+        let file = Statistics { num_rows: Precision::Exact(3), total_byte_size: Precision::Absent, column_statistics: vec![ends(0), ends(1)] };
+        let stats = PrunableStatistics::new(vec![Arc::new(file)], rows.schema());
+        for (filter, kept, count) in [
+            ("ts::time = '10:00:00'", true, 1),
+            ("ts::time >= '09:00:00'", true, 2),
+            ("TRY_CAST(ts AS TIME) = '10:00:00'", true, 1),
+            ("arrow_cast(ts, 'Time64(Microsecond)') = '10:00:00'", true, 1),
+            ("n::boolean IS NOT DISTINCT FROM false", true, 1),
+            ("ts::date = '2024-03-01'", true, 2),
+            ("ts::date = '2024-03-03'", false, 0),
+            ("n::double > 5.5", false, 0),
+        ] {
+            let df = ctx.sql(&format!("SELECT * FROM t WHERE {filter}")).await.unwrap_or_else(|e| panic!("{filter}: {e}"));
+            let mut asked = vec![];
+            df.clone().into_optimized_plan().unwrap().apply(|p| {
+                if let LogicalPlan::Filter(f) = p {
+                    asked.push(f.predicate.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            }).unwrap();
+            assert_eq!(asked.len(), 1, "{filter}");
+            assert_eq!(crate::scan::may_match(&stats, &asked, &rows.schema()), [kept], "{filter}: {}", asked[0]);
+            assert_eq!(df.count().await.unwrap(), count, "{filter}");
+        }
+        let sorted = ctx.sql("SELECT n FROM (SELECT * FROM t ORDER BY ts LIMIT 3) ORDER BY ts::time").await.unwrap().collect().await.unwrap();
+        let sorted: Vec<i64> = sorted.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();
+        assert_eq!(sorted, [5, -5, 0], "by the time of day, not as the rows stood");
+        let (state, mut plan) = (ctx.state(), ctx.sql("SELECT n FROM t WHERE ts::time = '10:00:00'").await.unwrap().into_unoptimized_plan());
+        for _ in 0..2 {
+            plan = Rounds.analyze(plan, state.config_options()).unwrap();
+        }
+        let text = plan.display_indent().to_string();
+        assert_eq!(text.matches("pondra_narrowed").count(), 1, "{text}");
     }
 
     /// DuckDB's `MAP(K, V)` as a cast's type (`column_sql::Named`), typed as `MAP {…}` types one, and a map's value a map too.

@@ -1,5 +1,6 @@
 //! Macros, views, files, other engines' tables and FROM first, expanded in a statement's syntax tree: the front's middle pass, in every build.
 use crate::text::{args, ident, object};
+use crate::using::Whose;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, TableFactor, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
@@ -74,8 +75,16 @@ impl Options {
     fn is_empty(&self) -> bool { *self == Options::default() }
 }
 
+impl Param {
+    /// Its name, if it has one (Postgres's unnamed parameters are numbered here).
+    pub fn named(&self) -> Option<&str> { Some(self.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())) }
+}
+
 impl Routine {
     pub fn python(&self) -> bool { self.language == "python" }
+
+    /// Is its body one SQL expression, `RETURN x * 2`, not a query or a program in a string?
+    pub(crate) fn is_expression(&self) -> bool { self.kind == Kind::Macro && !self.python() && parse_expr(&self.body).is_ok() }
 
     /// What SQL calls it: a function (a macro, if made as one) or a procedure.
     pub fn what(&self) -> &'static str {
@@ -191,7 +200,7 @@ pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()
 
 /// `sql` read as one expression, and nothing after it: `1) OR (1` is refused, never read as `1` with the rest left over.
 pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
-    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
+    let mut p = crate::parsed::part(sql)?;
     let e = crate::parsed::next_expression(&mut p)?;
     ensure!(p.peek_token().token == Token::EOF, "{sql}: more than one expression");
     Ok(e)
@@ -203,12 +212,11 @@ pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*crate::parsed::
 /// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
 /// columns, so an INSERT's rows were all NULL (12-01: `INSERT INTO t FROM (SELECT 2 AS id)` wrote a row of NULLs).
 pub(crate) static FROM_FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(concat!(
+    crate::text::look(concat!(
         r#"(?is)(?:^|[(;]|\bas|\b(?:union|intersect|except)(?:\s+(?:all|distinct))?"#,
         r#"|\binsert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*(?:\s*\([^()]*\))?)"#,
         r"\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*from\b"
     ))
-    .expect("a regex")
 });
 
 /// DuckDB's `FROM t` with no SELECT is `SELECT * FROM t` (DataFusion took it as no columns at all).
@@ -608,8 +616,17 @@ pub(crate) struct Expander<'a> {
     pub(crate) scopes: Vec<Option<Scope<'a>>>, // (each query's FROM around a call, innermost last; None: a UNION's)
 }
 
-/// A FROM's relations, and the columns its joins' USING (or NATURAL: `*`) make one.
-type Scope<'a> = (Vec<Relation<'a>>, Vec<String>);
+/// A FROM's relations, and its joins by their columns' names.
+type Scope<'a> = (Vec<Relation<'a>>, Vec<ByNames>);
+
+/// A join by names: its right relation's place in the FROM, the names (None: NATURAL's, all the two sides have), and which
+/// side's the one column of each is.
+#[derive(Clone)]
+pub(crate) struct ByNames {
+    right: usize,
+    names: Option<Vec<String>>,
+    whose: Whose,
+}
 
 /// A relation in a FROM: the name its columns go by, and its columns if it is one of the lake's
 /// tables (a view, a subquery or a CTE: not known before planning).
@@ -652,35 +669,59 @@ impl<'a> Expander<'a> {
             }
             _ => (None, None),
         };
-        use ast::{JoinConstraint as C, JoinOperator as J};
-        let merged = |j: &ast::Join| match &j.join_operator {
-            J::Join(c) | J::Inner(c) | J::Left(c) | J::LeftOuter(c) | J::Right(c) | J::RightOuter(c) | J::FullOuter(c) | J::Semi(c) | J::LeftSemi(c) | J::RightSemi(c) | J::Anti(c) | J::LeftAnti(c) | J::RightAnti(c) => match c {
-                C::Using(names) => names.iter().map(object).collect(),
-                C::Natural => vec!["*".to_string()],
-                _ => vec![],
-            },
-            _ => vec![],
-        };
-        let relations = from.iter().flat_map(|t| std::iter::once(one(&t.relation)).chain(t.joins.iter().map(|j| one(&j.relation)))).collect();
-        (relations, from.iter().flat_map(|t| &t.joins).flat_map(merged).collect())
+        let (mut relations, mut joins) = (vec![], vec![]);
+        for t in from {
+            relations.push(one(&t.relation));
+            for j in &t.joins {
+                let names = match crate::pg_trace::constraint(&j.join_operator) {
+                    Some(ast::JoinConstraint::Using(names)) => Some(Some(names.iter().map(object).collect())),
+                    Some(ast::JoinConstraint::Natural) => Some(None),
+                    _ => None,
+                };
+                joins.extend(names.map(|names| ByNames { right: relations.len(), names, whose: crate::using::whose(&j.join_operator) }));
+                relations.push(one(&j.relation));
+            }
+        }
+        (relations, joins)
     }
 
     /// The relation a column of an argument is from, as SQL finds it: the innermost query whose
     /// FROM has it. One that might (a view, a subquery) stops the search, unless it is all its
-    /// query reads.
-    fn owner(&self, c: &str) -> Result<Option<ast::ObjectName>> {
+    /// query reads. More than one: a FULL JOIN's one column, the first of theirs that isn't NULL
+    /// (`using.rs`). None: it isn't known, or has no name.
+    fn owner(&self, c: &str) -> Result<Vec<ast::ObjectName>> {
         for scope in self.scopes.iter().rev() {
-            let Some((scope, merged)) = scope else { return Ok(None) };
-            let has: Vec<_> = scope.iter().filter(|(_, cols)| cols.is_some_and(|cols| cols.iter().any(|x| x == c))).collect();
-            match (&has[..], &scope[..]) {
-                ([(q, _)], _) | ([], [(q, None)]) => return Ok(q.clone()),
-                ([(q, _), ..], _) if merged.iter().any(|m| m == c || m == "*") => return Ok(q.clone()), // (USING's one column: the first side's)
-                ([a, b, ..], _) => bail!("{c} is a column of {} and {}: name it with its table", a.0.as_ref().map(|n| n.to_string()).unwrap_or_default(), b.0.as_ref().map(|n| n.to_string()).unwrap_or_default()),
-                ([], s) if s.iter().any(|(_, cols)| cols.is_none()) => return Ok(None),
-                _ => {}
+            let Some((relations, joins)) = scope else { return Ok(vec![]) };
+            let unknown = |upto: usize| relations[..upto].iter().filter(|(_, cols)| cols.is_none()).map(|(name, _)| name).collect::<Vec<_>>();
+            let mut of = vec![];
+            for (i, (name, cols)) in relations.iter().enumerate() {
+                let join = joins.iter().find(|j| j.right == i && j.names.as_ref().is_none_or(|names| names.iter().any(|n| n == c)));
+                let using = join.is_some_and(|j| j.names.is_some());
+                if !using && !cols.is_some_and(|cols| cols.iter().any(|x| x == c)) {
+                    continue;
+                }
+                if using && of.is_empty() {
+                    of = unknown(i); // (the join's left side has it too)
+                    if of.len() != 1 {
+                        return Ok(vec![]);
+                    }
+                }
+                match (join.map(|j| j.whose), of.first()) {
+                    (_, None) | (Some(Whose::Both), _) => of.push(name),
+                    (Some(Whose::Right | Whose::RightAlone), _) => of = vec![name],
+                    (Some(_), _) => {}
+                    (None, Some(first)) => bail!("{c} is a column of {} and {}: name it with its table", first.as_ref().map(|n| n.to_string()).unwrap_or_default(), name.as_ref().map(|n| n.to_string()).unwrap_or_default()),
+                }
+            }
+            let unknown = unknown(relations.len());
+            if of.is_empty() && relations.len() == 1 {
+                of.clone_from(&unknown);
+            }
+            if !of.is_empty() || !unknown.is_empty() {
+                return Ok(of.into_iter().cloned().collect::<Option<Vec<_>>>().unwrap_or_default());
             }
         }
-        Ok(None)
+        Ok(vec![])
     }
 
     /// An argument's columns named with their tables (`id` → `orders.id`), for a body that reads
@@ -694,8 +735,8 @@ impl<'a> Expander<'a> {
         let _ = crate::walk::visit_expressions_mut(e, |x| {
             if let Expr::Identifier(i) = x {
                 match self.owner(&ident(i)) {
-                    Ok(Some(q)) => *x = Expr::CompoundIdentifier(q.0.iter().filter_map(|p| p.as_ident().cloned()).chain([i.clone()]).collect()),
-                    Ok(None) => {}
+                    Ok(of) if of.is_empty() => {}
+                    Ok(of) => *x = crate::using::value(&of.iter().map(|q| Expr::CompoundIdentifier(q.0.iter().filter_map(|p| p.as_ident().cloned()).chain([i.clone()]).collect())).collect::<Vec<_>>()),
                     Err(e) => {
                         out = Err(e);
                         return ControlFlow::Break(());
@@ -712,15 +753,45 @@ impl<'a> Expander<'a> {
         self.all.get(&name).filter(|r| r.kind == kind).map(|r| (name, r))
     }
 
+    /// A Python function's call as its DataFusion function takes it: every argument, in order, cast
+    /// to its parameter's type, under the name it is registered by.
+    fn whole(&self, name: &str, r: &Routine, args: &[FunctionArg]) -> Result<(ast::ObjectName, Vec<FunctionArg>)> {
+        let values = typed(r, arguments_by(name, r, args, |d| self.default(name, r, d))?)?;
+        let args = r.params.iter().map(|p| FunctionArg::Unnamed(FunctionArgExpr::Expr(values[&p.name].clone()))).collect();
+        let name = match r.kind {
+            Kind::Table => ast::Ident::new(name), // (DataFusion looks a table function up by its name as written)
+            _ => ast::Ident::with_quote('"', name),
+        };
+        Ok((ast::ObjectName::from(vec![name]), args))
+    }
+
+    /// A parameter's default, taken where a call gives it no value: the functions it calls put in, as those of a value the call
+    /// gives are by then.
+    fn default(&self, name: &str, r: &Routine, d: &str) -> Result<Expr> {
+        let mut e = parse_expr(d)?;
+        self.within(name, r, &mut e, vec![])?;
+        Ok(e)
+    }
+
+    /// `part` of the function `name`, `r` (its body, a parameter's default), with the functions it calls put in: a lake
+    /// function's are the lake's, whatever the session made, and one of the session's own calls its own too.
+    fn within<T: ast::VisitMut>(&self, name: &str, r: &Routine, part: &mut T, scopes: Vec<Option<Scope<'a>>>) -> Result<()> {
+        let all = if std::ptr::eq(self.all, self.lake) || self.lake.get(name) == Some(r) { self.lake } else { self.all };
+        match crate::walk::visit_mut(part, &mut Expander { all, depth: self.depth + 1, scopes, ..*self }) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
     /// The body with the arguments in its parameters' places (`p`, or `$1`), cast to their types,
     /// its own function calls expanded; and the arguments.
     fn call<T: ast::VisitMut + ast::Visit>(&self, name: &str, r: &Routine, args: &[FunctionArg], mut body: T) -> Result<(T, Vec<Expr>)> {
         ensure!(self.depth < 16, "{name}: functions calling functions 16 deep (a loop?)");
-        let mut values = arguments(name, r, args)?;
+        let mut values = arguments_by(name, r, args, |d| self.default(name, r, d))?;
         if crate::text::mentions(&r.body, "from") {
             let theirs = names_in(&body);
             for v in values.values_mut() {
-                self.qualify(v).map_err(|e| e.context(format!("{name}'s argument {v}")))?;
+                self.qualify(v).map_err(|e| e.context(format!("{name}'s argument {}", crate::text::print(&*v))))?;
                 // A column named by a relation the body names too would be read as the body's.
                 let mut clash = None;
                 let _ = crate::walk::visit_expressions(v, |x| {
@@ -730,7 +801,7 @@ impl<'a> Expander<'a> {
                     ControlFlow::<()>::Continue(())
                 });
                 if let Some(q) = clash.filter(|_| !queries_in(v)) {
-                    bail!("{name}'s argument {v} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)");
+                    bail!("{name}'s argument {} is a column of {q}, and {name} reads {q} too: name it otherwise in the query (FROM {q} AS x)", crate::text::print(&*v));
                 }
             }
         }
@@ -761,11 +832,7 @@ impl<'a> Expander<'a> {
             }
             ControlFlow::<()>::Continue(())
         });
-        // (a lake function's body calls the lake's functions, whatever the session made: one of its own calls its own too)
-        let all = if std::ptr::eq(self.all, self.lake) || self.lake.get(name) == Some(r) { self.lake } else { self.all };
-        if let ControlFlow::Break(e) = crate::walk::visit_mut(&mut body, &mut Expander { all, depth: self.depth + 1, scopes: self.scopes.clone(), ..*self }) {
-            return Err(e);
-        }
+        self.within(name, r, &mut body, self.scopes.clone())?;
         // (a body calling functions several times grows as theirs do: four calls, ten deep, are a
         // million expressions, which took the node's memory before anything was planned)
         let mut n = 0;
@@ -898,18 +965,6 @@ pub(crate) fn filled(template: &str, parts: &[Expr], each: fn(Expr) -> Expr) -> 
     Ok(e)
 }
 
-/// A Python function's call as its DataFusion function takes it: every argument, in order, cast
-/// to its parameter's type, under the name it is registered by.
-fn whole(name: &str, r: &Routine, args: &[FunctionArg]) -> Result<(ast::ObjectName, Vec<FunctionArg>)> {
-    let values = typed(r, arguments(name, r, args)?)?;
-    let args = r.params.iter().map(|p| FunctionArg::Unnamed(FunctionArgExpr::Expr(values[&p.name].clone()))).collect();
-    let name = match r.kind {
-        Kind::Table => ast::Ident::new(name), // (DataFusion looks a table function up by its name as written)
-        _ => ast::Ident::with_quote('"', name),
-    };
-    Ok((ast::ObjectName::from(vec![name]), args))
-}
-
 impl VisitorMut for Expander<'_> {
     type Break = anyhow::Error;
 
@@ -978,7 +1033,7 @@ impl VisitorMut for Expander<'_> {
             _ => vec![],
         };
         if r.python() {
-            return match whole(&name, r, &args) {
+            return match self.whole(&name, r, &args) {
                 Ok((n, args)) => {
                     f.name = n;
                     f.args = FunctionArguments::List(ast::FunctionArgumentList { duplicate_treatment: None, args, clauses: vec![] });
@@ -1062,7 +1117,7 @@ impl VisitorMut for Expander<'_> {
         let TableFactor::Table { name, alias, args: Some(args), .. } = t else { return ControlFlow::Continue(()) };
         let Some((found, r)) = self.find(name, Kind::Table) else { return ControlFlow::Continue(()) };
         if r.python() {
-            return match whole(&found, r, &args.args) {
+            return match self.whole(&found, r, &args.args) {
                 Ok((n, a)) => {
                     (*name, args.args) = (n, a);
                     if alias.is_none() {
@@ -1095,7 +1150,10 @@ impl VisitorMut for Expander<'_> {
 
 /// Each parameter's argument: by position, then by name (`rate := 0.3`, `rate => 0.3`), then its
 /// default.
-pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Result<HashMap<String, Expr>> {
+pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Result<HashMap<String, Expr>> { arguments_by(name, r, given, parse_expr) }
+
+/// `arguments`, a default read by `default`.
+fn arguments_by(name: &str, r: &Routine, given: &[FunctionArg], default: impl Fn(&str) -> Result<Expr>) -> Result<HashMap<String, Expr>> {
     let a = args(name, given)?;
     let mut out = HashMap::new();
     for (i, e) in a.given.into_iter().enumerate() {
@@ -1109,7 +1167,7 @@ pub(crate) fn arguments(name: &str, r: &Routine, given: &[FunctionArg]) -> Resul
     for p in &r.params {
         if !out.contains_key(&p.name) {
             let d = p.default.as_deref().with_context(|| format!("{name}: no value for {}", p.name))?;
-            out.insert(p.name.clone(), parse_expr(d)?);
+            out.insert(p.name.clone(), default(d)?);
         }
     }
     Ok(out)
@@ -1136,6 +1194,37 @@ mod tests {
         }
         for s in ["SELECT a FROM t", "DELETE FROM t", "UPDATE t SET a = 1 FROM u", "INSERT INTO t SELECT a FROM u", "INSERT INTO t (a) SELECT a FROM u", "SELECT * EXCEPT (a) FROM t"] {
             assert!(!seen(s), "{s}");
+        }
+    }
+
+    /// An argument's column is named with the relation it is read from, so that a body's own table can't take it; the one
+    /// column a join by names makes with the side's Postgres reads.
+    #[test]
+    fn an_arguments_column_is_named_as_the_side_a_join_reads_it_from() {
+        let columns = HashMap::from([("l", "k a"), ("r", "k b"), ("c", "k c")].map(|(t, cols)| (t.to_string(), cols.split(' ').map(String::from).collect::<Vec<_>>())));
+        let (all, views) = (HashMap::new(), HashMap::new());
+        for (from, want) in [
+            ("l", "l.k"),
+            ("l JOIN r USING (k)", "l.k"),
+            ("l LEFT JOIN r AS q USING (k)", "l.k"),
+            ("l RIGHT JOIN r AS q USING (k)", "q.k"),
+            ("l NATURAL RIGHT JOIN r", "r.k"),
+            ("l FULL JOIN r USING (k)", "COALESCE(l.k, r.k)"),
+            ("l FULL JOIN r USING (k) JOIN c USING (k)", "COALESCE(l.k, r.k)"),
+            ("l FULL JOIN r USING (k) RIGHT JOIN c USING (k)", "c.k"),
+            ("l RIGHT JOIN (SELECT 1 AS k) AS s USING (k)", "s.k"),
+            ("(SELECT 1 AS k) AS s LEFT JOIN r USING (k)", "s.k"),
+            ("(SELECT 1 AS k) AS s, (SELECT 2 AS m) AS t LEFT JOIN r USING (k)", "k"), // (it may be either's)
+            ("(SELECT 1 AS k) AS s", "s.k"),
+            ("l JOIN r ON true", "k is a column of l and r: name it with its table"),
+        ] {
+            let mut ex = Expander { name: "", all: &all, lake: &all, views: &views, outside: &[], formats: &[], depth: 0, own: 0, columns: &columns, scopes: vec![] };
+            let q = parse_query(&format!("SELECT 1 FROM {from}")).unwrap();
+            let ast::SetExpr::Select(s) = &*q.body else { unreachable!() };
+            ex.scopes = vec![Some(ex.relations(&s.from, &[]))];
+            let mut e = parse_expr("k").unwrap();
+            let said = ex.qualify(&mut e).map_or_else(|why| why.to_string(), |_| e.to_string());
+            assert_eq!(said, want, "{from}");
         }
     }
 

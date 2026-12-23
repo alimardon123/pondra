@@ -746,6 +746,13 @@ fn guarded(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, 
     Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns: scope.columns(name), why: None, shown: false, asked: asked.clone(), rows }))
 }
 
+/// The table or view `name`, which its reader doesn't know is there (`guarded`), as the views over it are planned against it:
+/// a read of it is refused, and says neither its name nor its columns to them.
+fn beneath(name: &str, t: Arc<dyn TableProvider>) -> Arc<dyn TableProvider> {
+    let why = "permission denied: SELECT on what a view here reads: its reader needs a grant on each table and view it reads (an admin sees which)";
+    Arc::new(Guarded { inner: t, name: name.to_string(), columns: None, why: Some(why.to_string()), shown: false, asked: Arc::from(""), rows: None })
+}
+
 /// Does `guarded` hide the table `name` from `scope` (a statement or a listing of this caller's)?
 fn guard_hides(scope: &crate::rights::Scope, name: &str, listing: bool) -> bool {
     !scope.whole() && !scope.sees(crate::rights::Object::Table(name)) && (listing || !scope.knows(name))
@@ -778,7 +785,8 @@ fn across(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, l
 /// A table as a user granted some of it reads it (`users.rs`): planned as the table is, so that a statement naming a
 /// column it may not read is refused for that column, not told it isn't there; a scan of such a column is refused, the
 /// columns its filters use included, and every scan, if it may read none (or `why` not). The refusal names the columns
-/// the statement (`asked`) names itself: of `SELECT *` none, for they may be ones it is shown nowhere, as Postgres names
+/// its asker named (`asked`: the statement as they wrote it, `script::asked`): of `SELECT *` none, nor those a pass wrote
+/// where `to_json(t)`, `COLUMNS('…')` or an UPDATE stood, for they may be ones it is shown nowhere, as Postgres names
 /// none. `shown`: as a statement that shows its columns sees it (DESCRIBE, SHOW COLUMNS, `information_schema`: `shown`),
 /// with only the columns it may read.
 #[derive(Debug, Clone)]
@@ -791,6 +799,16 @@ struct Guarded {
     asked: Arc<str>,
     rows: Option<crate::row_scan::Rows>, // (its grant's filter on its rows: step 6 piece 5b, `row_scan`)
 }
+
+/// The table `scan` reads, where its asker may read only some of its columns, or none: what `told_of` asks. None: every column.
+pub fn in_part(scan: &datafusion::logical_expr::TableScan) -> Option<Arc<dyn TableProvider>> {
+    let p = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+    p.downcast_ref::<Guarded>().is_some_and(|g| !matches!(g.columns, Some(None))).then_some(p)
+}
+
+/// May a statement's history name `column` of this table (`in_part`'s; `history::named_columns`)? One its asker may read or
+/// named themselves: a `*` is every column in a plan, the rest too.
+pub fn told_of(table: &Arc<dyn TableProvider>, column: &str) -> bool { table.downcast_ref::<Guarded>().is_none_or(|g| g.reads(column) || names_column(&g.asked, column)) }
 
 /// Does `sql` name `column` itself: a word of it, not inside a string?
 fn names_column(sql: &str, column: &str) -> bool {
@@ -851,12 +869,7 @@ impl Guarded {
     /// projection if so; refused as `SELECT` of the columns it may not read if not. Asked as a plan is run (`scan`) and as
     /// it is only described (`described`), so describing a query is refused as running it is.
     fn checked(&self, projection: Option<&Vec<usize>>, filters: &[Expr]) -> datafusion::error::Result<Option<Vec<usize>>> {
-        let denied = |not: &[String]| {
-            let named: Vec<&str> = not.iter().filter(|c| names_column(&self.asked, c)).map(String::as_str).collect(); // (the ones it asked for by name)
-            let what = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
-            datafusion::error::DataFusionError::Plan(self.why.clone().unwrap_or_else(|| format!("permission denied: SELECT{what} on {} (GRANT SELECT ON {} TO …)", self.name, self.name)))
-        };
-        let Some(columns) = &self.columns else { return Err(denied(&[])) };
+        let Some(columns) = &self.columns else { return Err(self.denied(&[])) };
         // (shown: its columns are the ones it may read, by place; the inner table's by name)
         let shown;
         let projection = match self.shown {
@@ -866,7 +879,7 @@ impl Guarded {
                 // (a statement that also lists columns, reading every column it may read of a table that has more: `SELECT *`
                 // as far as this can tell, refused as it is anywhere else, never answered with fewer columns)
                 if places.len() == these.fields().len() && these.fields().len() < all.fields().len() {
-                    return Err(denied(&[]));
+                    return Err(self.denied(&[]));
                 }
                 shown = places.iter().map(|&i| all.index_of(these.field(i).name())).collect::<std::result::Result<Vec<usize>, _>>()?;
                 Some(&shown)
@@ -885,11 +898,48 @@ impl Guarded {
             not.sort();
             not.dedup();
             if !not.is_empty() {
-                return Err(denied(&not));
+                return Err(self.denied(&not));
             }
         }
         Ok(projection)
     }
+
+    /// The refusal of a read of the columns `not`, naming those its asker named.
+    fn denied(&self, not: &[String]) -> datafusion::error::DataFusionError {
+        let named: Vec<&str> = not.iter().filter(|c| names_column(&self.asked, c)).map(String::as_str).collect();
+        let what = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
+        datafusion::error::DataFusionError::Plan(self.why.clone().unwrap_or_else(|| format!("permission denied: SELECT{what} on {} (GRANT SELECT ON {} TO …)", self.name, self.name)))
+    }
+
+    /// May its reader read `column` of it?
+    fn reads(&self, column: &str) -> bool { self.columns.as_ref().is_some_and(|c| c.as_ref().is_none_or(|c| c.contains(column))) }
+}
+
+/// `e`, which planning a statement in `state` ended in, as its asker is told it (`rights::said_to`). One that names a column
+/// of a table its asker may not read, which they didn't name, is that table's refusal: a `*` is every column by then, and
+/// DataFusion says which (`column "s.t.pay" must appear in the GROUP BY clause`). What is registered is looked through only
+/// here, on an error's way out, and never for a scope that is whole.
+pub fn said(state: &SessionState, e: datafusion::error::DataFusionError) -> datafusion::error::DataFusionError {
+    let scope = crate::rights::Scope::of_session(state.config());
+    let e = crate::rights::said_to(&scope, e);
+    if scope.whole() {
+        return e;
+    }
+    let (text, list) = (e.to_string(), state.catalog_list());
+    let schemas = list.catalog_names().into_iter().filter_map(|c| list.catalog(&c)).flat_map(|c| c.schema_names().into_iter().filter_map(|s| c.schema(&s)).collect::<Vec<_>>());
+    let tables: Vec<Arc<dyn TableProvider>> = schemas.flat_map(|s| s.table_names().into_iter().filter_map(|t| futures::FutureExt::now_or_never(s.table(&t))?.ok()?).collect::<Vec<_>>()).collect();
+    let guards: Vec<&Guarded> = tables.iter().filter_map(|t| t.downcast_ref::<Guarded>()).collect();
+    let hides = |g: &&&Guarded| {
+        g.inner.schema().fields().iter().any(|f| {
+            let c = f.name();
+            // (by its table's name; by an alias's or none, where no table it may read has one of the name)
+            let theirs = crate::rights::says_column(&text, Some(&g.name), c) || crate::rights::says_column(&text, None, c) && !guards.iter().any(|g| g.reads(c));
+            // (a word they wrote is theirs to hear, a string's too: `invalid input syntax for type bigint: "pay"`)
+            theirs && !g.reads(c) && !crate::rights::names_any(&g.asked, std::slice::from_ref(c))
+        })
+    };
+    let told = guards.iter().find(hides).map(|g| g.denied(&[]));
+    told.unwrap_or(e)
 }
 
 /// Is `filter` never true: FALSE or NULL, as `WHERE 1=0` is once simplified?
@@ -1569,7 +1619,7 @@ pub enum Told<T> {
 /// A door's statement, run where its answer may be handed over as its plan makes it: the hand-off, written once for
 /// every door (HTTP, Flight, Postgres). `statement` comes boxed where it is made (a statement's future is big, and each
 /// scope it went into would move it) with every scope it runs in around it, since once its answer is handed over its
-/// rest runs on aside in them, on `node` (`panics::work`), as its caller (`auth::caller`). `ended` says how that rest
+/// rest runs on aside in them, on `node` (`panics::rest`), as its caller (`auth::caller`). `ended` says how that rest
 /// ended, for the answer's `End`, which waits for it (`Pieces::end`). `hands`: false runs it with no hand, so its
 /// answer is collected. What it said before its first row (all it said, if nothing was handed) comes back with it;
 /// what it says later goes with the `End` (`answer::Status::notices`). The door's own `panics::work` covers it until
@@ -1604,7 +1654,7 @@ where
             // state, its audit line) is polled on the queries' runtime while its client reads, as the plan's partition tasks
             // are wherever the prefix spawned them (`spawns::off_node`). The node may still stop it for memory (`oom.rs`).
             let (said, late) = (ear.take(), ear.clone());
-            let rest = crate::panics::work(node, true, go);
+            let rest = crate::panics::rest(node, go); // (on this one's mark: what it wrote is in)
             node.tasks.aside(crate::auth::caller(), async move {
                 let how = ended(rest.await);
                 pieces.end(how, late.take()).await
@@ -1624,7 +1674,7 @@ enum Takes {
     Rows { patience: fn() -> std::time::Duration },
 }
 
-/// How long a format's part waits for its door: a client that stops reading would hold the query's turn and its memory.
+/// How long a format's part waits for its door: a client that stops reading would hold the query's memory.
 const FORMAT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Lets the query a request runs send its answer in pieces, until it is dropped (`arm`).
@@ -2092,13 +2142,26 @@ impl Maker {
 }
 
 /// Gives the door one part, or says why it can't: its client went, or took no part for `patience` (a client that stops
-/// reading would hold the query's turn and its memory for ever).
+/// reading would hold the query's memory for ever). A query whose door has two parts to read already waits here, the one
+/// place it does, and rests meanwhile: another takes its turn (`app::rests`), its timeout waits where its client fetches rows
+/// (`audit::rests`), and it stands in line for a turn before its plan is asked for more. What it holds then is bounded: those
+/// two parts, this one, what its plan's own channels take before they are full, and the memory its plan reserved.
 async fn give(tx: &Feed, piece: Result<crate::answer::Part>, patience: std::time::Duration) -> Result<()> {
-    match tokio::time::timeout(patience, tx.send(piece)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(gone()),
-        Err(_) if patience == FORMAT_PATIENCE => Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
-        Err(_) => Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    use tokio::sync::mpsc::error::TrySendError;
+    let piece = match tx.try_send(piece) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Closed(_)) => return Err(gone()),
+        Err(TrySendError::Full(piece)) => piece,
+    };
+    match crate::audit::rests(tokio::time::timeout(patience, crate::app::rests(tx.send(piece)))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(gone()),
+        Err(_) if patience == FORMAT_PATIENCE => return Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
+        Err(_) => return Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    }
+    tokio::select! {
+        on = crate::app::goes_on() => on,
+        () = tx.closed() => Err(gone()), // (it leaves the line with its client)
     }
 }
 
@@ -2187,21 +2250,49 @@ pub fn run_schema(ctx: &SessionContext, plan: &datafusion::logical_expr::Logical
 /// may not read (11-08 audit M6). A
 /// statement that reads only what it may costs one optimizer pass more, and none for a caller whose scope is whole.
 pub fn described(ctx: &SessionContext, plan: &datafusion::logical_expr::LogicalPlan) -> Result<datafusion::common::DFSchemaRef> {
-    use datafusion::common::tree_node::TreeNodeRecursion;
     if !crate::rights::Scope::of_session(ctx.state_ref().read().config()).whole() { // (the session's, whose it is planned for)
-        let optimized = ctx.state().optimize(plan)?;
-        optimized.apply_with_subqueries(|node| {
-            if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
-                if let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) {
-                    if let Some(g) = p.downcast_ref::<Guarded>() {
-                        g.checked(scan.projection.as_ref(), &scan.filters)?;
-                    }
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        may_be_told(&ctx.state(), plan)?;
     }
     run_schema(ctx, plan)
+}
+
+/// May `plan`, planned in `state` and not run, be told to its asker: its columns (`described`), its steps (an EXPLAIN of any
+/// form at any door, `engine::run_planned`)? Refused as its run would be. Nothing is asked where the scope is whole.
+pub fn may_be_told(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+    if crate::rights::Scope::of_session(state.config()).whole() {
+        return Ok(());
+    }
+    Ok(checked_scans(state, plan)?)
+}
+
+/// Each scan of `plan`, checked as its run would check it (`Guarded::checked`), and those of a view's own plan, which only
+/// its scan reads (`Guarded::get_logical_plan`): what a view reads asks its reader too (invariant 482).
+fn checked_scans(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> datafusion::error::Result<()> {
+    use datafusion::common::{tree_node::TreeNodeRecursion, Column};
+    use datafusion::logical_expr::{expr_rewriter::unnormalize_cols, utils::conjunction, LogicalPlan, LogicalPlanBuilder};
+    state.optimize(plan).map_err(|e| said(state, e))?.apply_with_subqueries(|node| {
+        let LogicalPlan::TableScan(scan) = node else { return Ok(TreeNodeRecursion::Continue) };
+        let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) else { return Ok(TreeNodeRecursion::Continue) };
+        let Some(g) = p.downcast_ref::<Guarded>() else { return Ok(TreeNodeRecursion::Continue) };
+        let projection = g.checked(scan.projection.as_ref(), &scan.filters)?;
+        if g.inner.is::<Table>() {
+            return Ok(TreeNodeRecursion::Continue); // (a table: its plan reads its files and log)
+        }
+        // (as `ViewTable`'s scan plans it: the columns and filters asked of it alone)
+        if let Some(view) = g.inner.get_logical_plan() {
+            let mut read = LogicalPlanBuilder::from(view.into_owned());
+            if let Some(filter) = conjunction(unnormalize_cols(scan.filters.iter().cloned())) {
+                read = read.filter(filter)?;
+            }
+            if let Some(columns) = projection {
+                let fields: Vec<Expr> = columns.iter().map(|&i| Expr::Column(Column::from(read.schema().qualified_field(i)))).collect();
+                read = read.project(fields)?;
+            }
+            checked_scans(state, &read.build()?)?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
 }
 
 /// A table of this lake in a session: `t` in the default schema (`public`), `s.t` in schema `s`,
@@ -2462,7 +2553,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
     crate::hot::Seen::onto(&ctx); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
-    let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
+    let asked = if scope.whole() { Arc::from("") } else { crate::script::asked() }; // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
     for (_, v) in temps.iter_mut() {
         let expanded = crate::routines::expand_temp_view(lake, v, scope).await?; // (read as a stored view is: the door's rewrites, with the tables' types now; the text was kept as written)
@@ -2486,12 +2577,22 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         _ => (None, None, Default::default()),
     };
     let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
+    // (one of the session's own that only a word of the text is, `SELECT 'v'`, a catalog's listing `WHERE relname = 'v'`: none is
+    // read, so none is planned. The tables beneath it may be gone, and the statement would be refused for it)
+    temps.retain(|(n, _)| found.is_none() || own_names.contains(n));
     let mut views = match &found {
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
-    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n));
-    let temp_views = !temps.is_empty();
+    // (the session's own of a name stand over the lake's where the statement, or a view of its own, names it. A table or a view
+    // that only the lake's views read is the lake's)
+    let theirs: Vec<String> = match &found {
+        Some((tables, views)) => tables.keys().filter_map(|k| k.strip_prefix("t/")).chain(views.iter().map(|(n, _)| n.as_str())).filter(|n| !own_names.contains(*n)).map(str::to_string).collect(),
+        None => vec![],
+    };
+    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && (theirs.contains(n) || !crate::temp::tabled(n)));
+    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
+    let temp_views = !own.is_empty();
     views.extend(temps);
     let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
@@ -2544,12 +2645,12 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let named_only = found.is_some(); // (each entry is a table it names)
     // (a name it reads that is neither a table nor a view here, its text's or its views': read by a path its entries don't
     // say (a materialized view's parts, a table at a moment, a system list…), so `reading` keeps its run by the catalog's version)
-    let unknown = match (&found, &mentioned) {
-        (Some((tables, views)), Some(m)) => local(&catalog, &m.tables).any(|n| {
+    let unread: Option<Vec<String>> = match (&found, &mentioned) {
+        (Some((tables, views)), Some(m)) => Some(local(&catalog, &m.tables).filter(|n| {
             let known = |n: &str| tables.contains_key(&table_key(n)) || views.iter().any(|(v, _)| v == n);
-            !known(&n) && !known(&n.to_lowercase())
-        }),
-        _ => true,
+            !known(n) && !known(&n.to_lowercase())
+        }).collect()),
+        _ => None,
     };
     let (mut read, mut ttl) = (std::collections::BTreeSet::new(), false); // (what `reading` notes: the tables read, and one whose rows age out without a commit)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
@@ -2630,7 +2731,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                 Some(t) => {
                     ctx.register_table(table_ref(name), t)?;
                 }
-                None => unlisted.push((name.to_string(), Arc::new(Guarded { inner: t, name: name.to_string(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None }) as Arc<dyn TableProvider>)),
+                None => unlisted.push((name.to_string(), beneath(name, t))),
             }
         }
     }
@@ -2657,9 +2758,10 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     }
     let past_read = !past.is_empty();
     let feed_read = !feed.is_empty();
-    for name in past {
-        if let Some(t) = at_read(lake, &ctx, &name, upto, named_sys, scope, &asked, false).await? {
-            ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
+    let written = if past_read { crate::past_names::names(&seen) } else { vec![] }; // (its asker's; the rest are stored views' it reads)
+    for name in &past {
+        if let Some(t) = at_read(lake, &ctx, name, upto, named_sys, scope, &asked, !written.contains(name)).await? {
+            ctx.register_table(datafusion::common::TableReference::bare(name.clone()), t)?;
         }
     }
     for name in feed {
@@ -2900,26 +3002,25 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(schema, vec![batches.clone()])?))?;
         }
     }
-    crate::temp::register(&ctx, &text, named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
+    crate::temp::register(&ctx, |n| !theirs.iter().any(|t| t == n) && mentions(&text, n), named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
     if let Some((t, ..)) = &target {
         crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
     }
-    // A listing leaves out a table its user may not read, but a view over it is planned against it: the table is there
-    // for the views' planning and taken out again after, unless the session has a table of that name already.
-    let mut planned_only = vec![];
-    for (name, t) in unlisted {
-        if !ctx.table_exist(table_ref(&name))? {
-            ctx.register_table(table_ref(&name), t)?;
-            planned_only.push(table_ref(&name));
+    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
+    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
+    for name in unread.iter().flatten() {
+        let at = table_ref(name);
+        if views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
+            continue; // (an error: no such schema, which its planning says)
+        }
+        if let Some(row) = crate::seq::row(lake, name, scope).await? {
+            ctx.register_table(at, row)?;
         }
     }
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, !listing && except.is_empty(), listing).await?;
-    for name in planned_only {
-        ctx.deregister_table(name)?;
-    }
+    register_views(&ctx, views, &own, unlisted, !listing && except.is_empty(), listing).await?;
     if listing {
         let direct = crate::ext_names::names(sql);
         for n in crate::ext_names::names(&text).into_iter().filter(|n| !direct.contains(n)) {
@@ -2929,7 +3030,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // (what a remembered run notes (`reading`): the tables its entries read, and whether it read anything they don't say:
     // a listing, an unparsed text, a view or a file's name, a function the engine doesn't have, a table that ages out, the
     // system tables, another lake, a request's tables)
-    let other = !named_only || unknown || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
+    let other = !named_only || unread.as_ref().is_none_or(|n| !n.is_empty()) || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
         || !lake.attached.read().unwrap().is_empty()
         || SENT.try_with(|s| !s.is_empty()).unwrap_or(false)
         || mentioned.as_ref().is_none_or(|m| m.functions.iter().any(|f| !crate::engine::own_functions().contains(f)));
@@ -2939,7 +3040,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         r.other |= other;
     });
     if (listing || shows_columns(sql) || crate::asks::showing()) && !scope.whole() {
-        shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
+        shown(&ctx, &[own, past].concat()).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)
 }
@@ -2956,8 +3057,25 @@ fn shows_columns(sql: &str) -> bool {
 /// `ctx`'s tables as a statement that shows their columns (DESCRIBE, SHOW COLUMNS, `information_schema`) shows them to a
 /// user granted some of them: one granted in part, or one it holds another privilege on, with the columns it may read
 /// (`Guarded::shown`), and so with no name of one it may not. The views over it were planned against all of its columns
-/// first (`register_views`), so a view granted whole reads what it reads.
-async fn shown(ctx: &SessionContext) -> Result<()> {
+/// first (`register_views`), so a view granted whole reads what it reads. The session's own views and the statement's queries
+/// read at a moment (`(SELECT …) AT (…)`), `own`, were granted by nobody: each shows the columns that a query of it may read
+/// (`v AS SELECT * FROM t` told every column of `t`).
+async fn shown(ctx: &SessionContext, own: &[String]) -> Result<()> {
+    use datafusion::catalog::view::ViewTable;
+    for name in own {
+        let Ok(view) = ctx.table_provider(table_ref(name)).await else { continue }; // (one that couldn't be planned, in a listing)
+        let Some(plan) = view.downcast_ref::<ViewTable>().map(|v| v.logical_plan().clone()) else { continue };
+        if described(ctx, &plan).is_ok() {
+            continue;
+        }
+        let read = |c: &datafusion::common::Column| {
+            let one = datafusion::logical_expr::LogicalPlanBuilder::from(plan.clone()).project([Expr::Column(c.clone())]).and_then(|b| b.build());
+            one.is_ok_and(|one| described(ctx, &one).is_ok())
+        };
+        let columns = plan.schema().columns().into_iter().filter(read).map(|c| c.name).collect();
+        ctx.deregister_table(table_ref(name))?;
+        ctx.register_table(table_ref(name), Arc::new(Guarded { inner: view, name: name.clone(), columns: Some(Some(columns)), why: None, shown: false, asked: Arc::from(""), rows: None }))?;
+    }
     for c in ctx.catalog_names() {
         let Some(catalog) = ctx.catalog(&c) else { continue };
         for s in catalog.schema_names() {
@@ -3116,8 +3234,8 @@ fn merging_a_sort(e: &anyhow::Error) -> bool {
 
 /// A table (`t AT (…)`: ADR-043), a view or a query (`v AT (…)`, `(SELECT …) AT (…)`: V4) as it was, by its name
 /// `"at:…"`, guarded as a plain read of it is: an attached lake's by the grants naming it; None when its reader may not
-/// see it at all. `inside`: one a view or a query read at a moment reads, which is there for it however its reader is
-/// granted, and refused when read (`session_reading`'s `unlisted`). A query's is guarded table by table (`view_at`).
+/// see it at all. `inside`: one a stored view, or a view or a query read at a moment, reads, which is there for it however its
+/// reader is granted, and refused when read (`beneath`). A query's is guarded table by table (`view_at`).
 #[allow(clippy::too_many_arguments)]
 fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope, asked: &'a Arc<str>, inside: bool) -> futures::future::BoxFuture<'a, Result<Option<Arc<dyn TableProvider>>>> {
     Box::pin(async move {
@@ -3129,7 +3247,7 @@ fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Opt
         let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
         Ok(match (seen, inside) {
             (Some(t), _) => Some(t),
-            (None, true) => Some(Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None })),
+            (None, true) => Some(beneath(&table, t)),
             (None, false) => None,
         })
     })
@@ -3220,32 +3338,53 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
 /// Stored views over the tables `ctx` has now — again, if they are there already: a node's shares
 /// of its tables replace them (`spmd.rs`), and the views must read those. One view may use
 /// another: until none is left. A view its user may not see (`guarded`) is there for the views over it to be planned
-/// against, and taken out after, as a table is (`session`'s `unlisted`).
-pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, strict: bool, listing: bool) -> Result<()> {
+/// against, and taken out after, as a table is (`unlisted`, `session`'s). `own`: those that are the session's temporary ones,
+/// which no grant names, so none is asked for: what each reads is guarded as it is anywhere (a user granted some tables was
+/// told their own view isn't there). Their user wrote them, so each is planned as a statement of its user's is, with none of
+/// what they may not see there: `v AS SELECT * FROM t` would tell them that `t` is, and its columns.
+pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, own: &[String], unlisted: Vec<(String, Arc<dyn TableProvider>)>, strict: bool, listing: bool) -> Result<()> {
     if views.is_empty() {
         return Ok(()); // (most statements name no view: the state's copy below and its drop were 0.23M instructions of each)
     }
     let scope = &crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the session's: none, nothing)
-    let (mut failed, mut planned_only) = (None, vec![]);
+    let mut failed = None;
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
+    // (what is there for the lake's views alone; not where the session has a table of the name already)
+    let mut planned_only: Vec<(datafusion::common::TableReference, Arc<dyn TableProvider>)> = vec![];
+    for (name, t) in unlisted {
+        if !ctx.table_exist(table_ref(&name))? {
+            ctx.register_table(table_ref(&name), t.clone())?;
+            planned_only.push((table_ref(&name), t));
+        }
+    }
     // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
     // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
-    let state = ctx.state();
+    let mut state = ctx.state();
+    crate::untyped::listen(&mut state, views.iter().map(|(_, sql)| sql.as_str()))?;
     while !views.is_empty() {
         let before = views.len();
         let mut left = vec![];
         for (name, sql) in views {
-            match crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await {
+            let own = own.contains(&name);
+            for (at, _) in planned_only.iter().filter(|_| own) {
+                ctx.deregister_table(at.clone())?;
+            }
+            let planned = crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await;
+            for (at, t) in planned_only.iter().filter(|_| own) {
+                ctx.register_table(at.clone(), t.clone())?;
+            }
+            match planned {
                 Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
+                    planned_only.retain(|(at, _)| *at != table_ref(&name)); // (the session's own view, over what it hides)
                     let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
-                    match guarded(scope, &name, view.clone(), listing, &asked) {
-                        Some(v) => ctx.register_table(table_ref(&name), v)?,
-                        None => {
-                            planned_only.push(table_ref(&name));
-                            ctx.register_table(table_ref(&name), Arc::new(Guarded { inner: view, name: name.clone(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None }))?
-                        }
-                    };
+                    let read = if own { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
+                    let read = read.unwrap_or_else(|| {
+                        let unseen = beneath(&name, view);
+                        planned_only.push((table_ref(&name), unseen.clone()));
+                        unseen
+                    });
+                    ctx.register_table(table_ref(&name), read)?;
                 }
                 Err(e) => {
                     failed = Some(anyhow::anyhow!("view {name}: {e}"));
@@ -3261,8 +3400,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
         }
         views = left;
     }
-    for name in planned_only {
-        ctx.deregister_table(name)?;
+    for (at, _) in planned_only {
+        ctx.deregister_table(at)?;
     }
     Ok(())
 }
