@@ -2814,7 +2814,7 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
         left_out.extend(gone);
         let kept = df.join(orphan_df.clone(), JoinType::LeftAnti, &left, &right, None)?.execute_stream().await?;
         // (the rewritten file keeps what the writer doesn't set and the file had: its spec, and its place in the table's order)
-        let written = crate::tier::write_streams_as(lake, table, Some(meta.as_ref()), [kept], 4_000_000, &meta.key, meta.partition.as_deref()).await?;
+        let written = crate::tier::write_streams_as(lake, table, Some(meta.as_ref()), [kept], 4_000_000, crate::tier::file_keys(&meta), meta.partition.as_deref()).await?;
         let replaced: Vec<DataFile> = written.into_iter().map(|nf| DataFile { spec: f.spec, ord: f.ord, whole: f.whole, until: f.until, ..nf }).collect();
         let kept_files = replaced.len();
         w.files.splice(i..i + 1, replaced);
@@ -3010,7 +3010,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
             (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
         }
     };
-    let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
+    let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, crate::tier::file_keys(m).to_vec())).unwrap_or_default(); // (a keyed table's, or a clustered one's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
     let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
     let zone = zone_of(ctx);
