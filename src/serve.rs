@@ -589,11 +589,13 @@ fn folded(e: &datafusion::sql::sqlparser::ast::Expr) -> Option<i64> {
     }
 }
 
-/// A key column's value as the column holds it: a uuid written another way Postgres takes (`'A0EE…'`), as its own.
-fn spelled(meta: &TableMeta, column: &str, v: String) -> String {
-    match meta.uuid(column) {
-        true => crate::pg_casts::uuid_spelled(&v).unwrap_or(v),
-        false => v,
+/// A key column's value as the column holds it: a uuid written another way Postgres takes (`'A0EE…'`), as its own; a jsonb
+/// key as `jsonb_order::key_text` spells it, so its text matches the one the column stores.
+pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> String {
+    match meta.col(column).and_then(|c| c.held.as_deref()) {
+        Some("uuid") => crate::pg_casts::uuid_spelled(&v).unwrap_or(v),
+        Some("jsonb") => crate::jsonb_order::key_text(&v).unwrap_or(v),
+        _ => v,
     }
 }
 

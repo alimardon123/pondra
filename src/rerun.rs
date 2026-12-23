@@ -33,6 +33,7 @@ use bytes::Bytes;
 use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, Transformed};
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::logical_expr::{Aggregate, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Volatility};
 use datafusion::prelude::{cast, ident, lit, DataFrame, SessionContext};
@@ -2891,7 +2892,7 @@ fn kept_diff(meta: &TableMeta, r: &Rerun, work: &Work, none: bool, read: &[Recor
     if none {
         return diff(meta, &r.keys, read, new);
     }
-    let (fresh, first) = t.kept(&meta.schema()?, read, added)?;
+    let (fresh, first) = t.kept(&meta.typed_schema()?, read, added)?; // (marked: a jsonb key compares by value; `diff` gives the plain schema back)
     let (old, new) = diff(meta, &r.keys, read, &[first])?;
     let mut columns = fresh.columns().to_vec();
     for f in &new.schema().fields()[columns.len()..] {
@@ -3429,7 +3430,7 @@ async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, move
     let mut read = vec![];
     for t in &tables {
         let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-        let schema = crate::answer::schema(&meta.sql_columns())?;
+        let schema = meta.sql_schema()?;
         let (was, is) = (as_read(&then, t, &schema).await?, as_read(&ctx, t, &schema).await?);
         read.push((t, schema, was, is));
     }
@@ -3665,11 +3666,22 @@ fn in_place_of(scan: &LogicalPlan, rows: &LogicalPlan) -> Result<LogicalPlan> {
         LogicalPlan::SubqueryAlias(a) => a.alias.clone(),
         _ => bail!("the view's table is read another way"),
     };
-    let columns = scan.schema().fields().iter().map(|f| Ok(match rows.schema().has_column_with_unqualified_name(f.name()) {
-        true => cast(ident(f.name()), f.data_type().clone()).alias(f.name()),
-        false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
-    }));
-    Ok(LogicalPlanBuilder::from(rows.clone()).project(columns.collect::<Result<Vec<_>>>()?)?.alias(name)?.build()?)
+    Ok(LogicalPlanBuilder::from(rows.clone()).project(as_fields(rows, scan.schema().fields())?)?.alias(name)?.build()?)
+}
+
+/// `p`'s columns as `fields` has them, by name: each of its type and marked as it is (`column_types::mark`: a jsonb stays
+/// one), NULL for one `p` lacks.
+fn as_fields(p: &LogicalPlan, fields: &datafusion::arrow::datatypes::Fields) -> Result<Vec<Expr>> {
+    fields.iter().map(|f| -> Result<Expr> {
+        let e = match p.schema().has_column_with_unqualified_name(f.name()) {
+            true => cast(ident(f.name()), f.data_type().clone()),
+            false => lit(ScalarValue::try_from(f.data_type())?),
+        };
+        Ok(match f.metadata().is_empty() {
+            true => e.alias(f.name()),
+            false => e.alias_with_metadata(f.name(), Some(FieldMetadata::from(f.as_ref()))),
+        })
+    }).collect()
 }
 
 /// The rows commits (after, upto] wrote to `source`, and those they took away (old versions, rows taken out of files),
@@ -3695,7 +3707,7 @@ pub(crate) struct Moved {
 /// (40001: the run works every key out, `or_whole`), never an empty change. Read in `scope`, the run's.
 pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Moved> {
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
-    let schema = crate::answer::schema(&meta.sql_columns())?;
+    let schema = meta.sql_schema()?;
     let shaped = |b: Vec<RecordBatch>| -> Result<Vec<RecordBatch>> { b.iter().filter(|b| b.num_rows() > 0).map(|b| crate::query::conform(b, &schema)).collect() };
     if meta.key.is_empty() {
         let (wrote, gone) = change(lake, table, done, now, scope).await?;
@@ -3709,7 +3721,8 @@ pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64, sc
     }
     let by: Vec<String> = meta.key.iter().map(|c| meta.name_of(c).to_string()).collect(); // (SQL's names, as the log's rows have them)
     let written = crate::query::tail(lake, table, done, Some(now), false).await?;
-    let keys = written.iter().filter(|b| b.num_rows() > 0).map(|b| Ok(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<_>>>()?;
+    // (marked as the table holds them: the keys' jsonb compare by value with the table's rows, as `typed_rows` marks them)
+    let keys = written.iter().filter(|b| b.num_rows() > 0).map(|b| meta.typed_rows(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect::<Result<Vec<_>>>()?;
     if keys.is_empty() {
         return Ok(Moved { added: vec![], gone: vec![] });
     }
@@ -4045,7 +4058,8 @@ fn diff(meta: &TableMeta, keys: &[String], old: &[RecordBatch], new: &[RecordBat
     };
     // (one converter per pair, so the rows of old and new compare)
     // (a key as `=` has it, -0.0 as 0.0 and 24 hours as a day; the rest of a row is another where an interval is written another way)
-    let spelled = |i: usize, c: &ArrayRef| if at.contains(&i) && !keys.is_empty() { crate::order_keys::one_spelling(c) } else { Ok(crate::order_keys::zeroed(c)) };
+    let typed = meta.typed_schema()?; // (a jsonb key compares by value: its field is marked)
+    let spelled = |i: usize, c: &ArrayRef| if at.contains(&i) && !keys.is_empty() { crate::sql_order::one_spelling(typed.field(i), c) } else { Ok(crate::order_keys::zeroed(c)) };
     let pair = |cols: &[usize], new: &RecordBatch| -> Result<(datafusion::arrow::row::Rows, datafusion::arrow::row::Rows)> {
         let c = RowConverter::new(cols.iter().map(|&i| SortField::new(s.field(i).data_type().clone())).collect())?;
         let get = |b: &RecordBatch| cols.iter().map(|&i| spelled(i, b.column(i))).collect::<datafusion::common::Result<Vec<ArrayRef>>>();
@@ -4110,7 +4124,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
     // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
     // its markers, is the source's own, read below as of `at`)
     let planned = crate::sys::planned(&v.sql)?;
-    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
+    let ctx = crate::query::over_ctx(lake, &v.source, src.sql_schema()?, vec![], &planned, scope).await?;
     kept_as_written(&ctx);
     let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
     let k = keyed(peeled(&plan)).context("a GROUP BY view's groups")?;
@@ -4219,10 +4233,7 @@ pub(crate) async fn step_keys(node: &crate::node_state::NodeState, state: datafu
 
 /// `p`'s rows as a table's columns (`schema`), by name: what it lacks is NULL.
 fn shaped(p: LogicalPlan, schema: &Schema) -> Result<LogicalPlan> {
-    let cols = schema.fields().iter().map(|f| Ok(match p.schema().has_column_with_unqualified_name(f.name()) {
-        true => cast(ident(f.name()), f.data_type().clone()).alias(f.name()),
-        false => lit(ScalarValue::try_from(f.data_type())?).alias(f.name()),
-    })).collect::<Result<Vec<_>>>()?;
+    let cols = as_fields(&p, schema.fields())?;
     Ok(LogicalPlanBuilder::from(p).project(cols)?.build()?)
 }
 
@@ -4263,12 +4274,13 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     use datafusion::datasource::{MemTable, ViewTable};
     let sql = crate::sys::planned(&v.sql)?;
     let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
-    let columns = |w: &Written| {
-        let mut named = w.meta.sql_columns();
+    let columns = |w: &Written| -> Result<SchemaRef> {
+        let schema = w.meta.sql_schema()?;
         if w.table == v.source {
-            named.extend(crate::sys::columns().into_iter().filter(|(c, _)| carried.contains(&c.as_str())));
+            let more: Vec<(String, String)> = crate::sys::columns().into_iter().filter(|(c, _)| carried.contains(&c.as_str())).collect();
+            return crate::answer::schema_and(&schema, &more);
         }
-        crate::answer::schema(&named)
+        Ok(schema)
     };
     let union = |a: LogicalPlan, b: Option<LogicalPlan>| -> Result<LogicalPlan> {
         Ok(match b {
@@ -4283,9 +4295,10 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
         let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&w.table)), "", Some(at), scope).await?;
         let then = sys.table(table_ref(&w.table)).await?.alias("__then")?;
         let on = |by: &[String], other: &str| -> Vec<Expr> { by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some(other), c)))).collect() };
-        // (batches' columns `by`, by name: a write's batches may differ in their other columns)
+        // (batches' columns `by`, by name: a write's batches may differ in their other columns; marked as the table holds them, so a
+        // jsonb key matches the table's rows by value)
         let cols = |bs: &[RecordBatch], by: &[String]| -> Result<Vec<RecordBatch>> {
-            bs.iter().map(|b| Ok(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect()
+            bs.iter().map(|b| w.meta.typed_rows(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect()
         };
         // (an append table's old rows are its write's, matched by id; a keyed table's write is its upserts, rows of its keys
         // with `_deleted` set on a key it deleted: its old rows are its rows of those keys as of `at`, matched by key)
@@ -4450,7 +4463,7 @@ pub(crate) async fn shape(lake: &Lake, sql: &str, source: &str, at: Option<u64>,
     let ctx = session_for(lake, sql, "", at, scope).await?;
     for t in &read {
         let Some(m) = lake.cat.get::<TableMeta>(&table_key(t)).await? else { return Ok(None) };
-        let empty = datafusion::datasource::MemTable::try_new(crate::answer::schema(&m.sql_columns())?, vec![vec![]])?;
+        let empty = datafusion::datasource::MemTable::try_new(m.sql_schema()?, vec![vec![]])?;
         let _ = ctx.deregister_table(table_ref(t));
         ctx.register_table(table_ref(t), Arc::new(empty))?;
     }

@@ -335,6 +335,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
 | `DESCRIBE t`'s `column_type` | refused (psql's `\d t` says `integer`, `text`) | `INTEGER`, `VARCHAR` | `integer`, `text`: every door names a column's type by one name, Postgres's (`SHOW COLUMNS`, `SHOW ALL TABLES`, `pondra.parts`, `SUMMARIZE`, `SHOW CREATE`, an answer's header, the errors that name a type); `information_schema.columns` says it in Postgres's own words there (`numeric` with its precision and scale in columns of their own, `ARRAY`), at every door |
 | `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did |
+| A JSONB in a key (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`), `{"a": 1.0}` | reads back `1.0`; `{"a": 1.0}` and `{"a": 1}` are one key | refused (it has no `JSONB`) | kept with its numbers' last zeros cut, as `{"a": 1}`, so equal keys are one key, as in Postgres. A column that is no key keeps its zeros |
 
 ### LATERAL over a function's rows
 

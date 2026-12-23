@@ -21,7 +21,7 @@ use crate::codes::About;
 use crate::text::quoted;
 use crate::log::{Ack, Append, Outcome, Sequencer, Src, Stands, To, WorkedBy};
 use crate::rules::keys::{duplicated, once, shown, twice, violated};
-use crate::store::{Lake, TableMeta};
+use crate::store::{table_key, Lake, TableMeta};
 use anyhow::{bail, ensure, Result};
 use datafusion::arrow::array::{Array, RecordBatch};
 use datafusion::sql::sqlparser::ast;
@@ -153,8 +153,22 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
         let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
         return Ok(held.iter().position(|h| *h).map(|i| shown(keys.columns(), i)));
     }
-    let found = holders(lake, table, keys, lake.visible(), "", " LIMIT 1").await?;
+    let found = holders(lake, table, &meta.typed_rows(keys.clone())?, lake.visible(), "", " LIMIT 1").await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
+}
+
+/// `keys` (one row per key, its columns as SQL names them) with each column marked as the type `table` holds it as
+/// (`TableMeta::typed_rows`), so a text key compares as the table's rows are read: a jsonb by its value. The keys as they are
+/// when none is text.
+async fn typed_keys(lake: &Lake, table: &str, keys: RecordBatch) -> Result<RecordBatch> {
+    if !keys.schema().fields().iter().any(|f| f.data_type().is_string()) {
+        return Ok(keys);
+    }
+    let stored = crate::txn::stored_as(lake, table);
+    match lake.cat.meta(&table_key(stored.as_deref().unwrap_or(table))).await? {
+        Some(meta) => meta.typed_rows(keys),
+        None => Ok(keys),
+    }
 }
 
 /// The most keys one batched lookup takes (`serve::found_many`, `held_many`): more are one query, where the keys as a table of
@@ -195,7 +209,7 @@ pub async fn held_of(lake: &Lake, table: &str, rows: &RecordBatch, on: &[String]
     if columns.iter().any(|(_, c)| c.null_count() == c.len()) {
         return Ok(datafusion::arrow::array::BooleanArray::from(vec![false; rows.num_rows()])); // (no row, or each is NULL there)
     }
-    let keys = RecordBatch::try_from_iter(columns)?;
+    let keys = typed_keys(lake, table, RecordBatch::try_from_iter(columns)?).await?;
     let near = own.then(|| crate::change::narrowed(&keys, on, "t")).flatten().map(|near| format!(" AND {near}")).unwrap_or_default();
     let found = holders(lake, table, &keys, upto, &near, "").await?;
     let found = match found.first() {
@@ -257,9 +271,9 @@ pub async fn violations(lake: &Lake, object: &str, c: &Constraint, at: u64) -> R
     }
 }
 
-/// The rows of `table` as of `upto` that hold one of `keys` (columns as SQL names them, one row per key), in one query, the
-/// keys as a table of their own, so the files' key ranges prune; `near` is more for its ON to ask, `limit` ends it. The
-/// leader's check: every row, granted or not.
+/// The rows of `table` as of `upto` that hold one of `keys` (columns as SQL names them, one row per key, marked as the table
+/// holds them: `typed_keys`), in one query, the keys as a table of their own, so the files' key ranges prune; `near` is more
+/// for its ON to ask, `limit` ends it. The leader's check: every row, granted or not.
 async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: &str, limit: &str) -> Result<Vec<RecordBatch>> {
     let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
     let cols = names.iter().map(|c| format!("t.{}", quoted(c))).collect::<Vec<_>>().join(", ");
@@ -292,7 +306,7 @@ async fn kept(lake: &Lake, table: &str, meta: &TableMeta, columns: &[String], ol
     }
     sql += " LIMIT 1";
     let ctx = every_row(lake, &sql, lake.visible()).await?; // (the leader's check: every row, granted or not)
-    ctx.register_batch("__pondra_new", new.clone())?;
+    ctx.register_batch("__pondra_new", meta.typed_rows(new.clone())?)?; // (marked as the table holds them: a jsonb key by value, `holders`)
     if let Some(o) = old.filter(|o| o.num_rows() > 0) {
         let ids = o.column_by_name(crate::text::ROW_ID).cloned().ok_or_else(|| anyhow::anyhow!("the replaced rows carry no {}", crate::text::ROW_ID))?;
         ctx.register_batch("__pondra_old", RecordBatch::try_from_iter([(crate::text::ROW_ID, ids)])?)?;

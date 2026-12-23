@@ -46,7 +46,7 @@ fn planned_of(p: &Planned, base: &SessionContext, schema: &SchemaRef, checks: &[
 /// kept, and what the checks found. `shape` decides with it, and so does a change whose new rows were shaped as an
 /// upsert's proposal (`How::Proposed`).
 pub fn decide(t: &Table, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
-    expected(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.schema)))
+    expected(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.typed)))
 }
 
 /// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
@@ -55,9 +55,9 @@ pub fn taken(t: &Table, old: &[RecordBatch], base: &SessionContext, found: &mut 
     if !t.expect.iter().any(|e| e.on == OnViolation::Keep) || old.iter().all(|b| b.num_rows() == 0) {
         return Ok(());
     }
-    let plans = whole::planned(&t.expect, base, &t.schema, &t.planned_expect.whole)?;
+    let plans = whole::planned(&t.expect, base, &t.typed, &t.planned_expect.whole)?;
     for b in old.iter().filter(|b| b.num_rows() > 0) {
-        whole::add(found, &t.expect, &plans, &fit::conform(b, &t.schema)?, true)?;
+        whole::add(found, &t.expect, &plans, &fit::conform(b, &t.schema)?.with_schema(t.typed.clone())?, true)?;
     }
     Ok(())
 }
@@ -201,11 +201,11 @@ pub async fn decided<H: Host>(t: &Table, name: &str, rows: RecordBatch, host: &H
     let base = host.base();
     let wholes = match t.expect.is_empty() {
         true => Arc::new(vec![]),
-        false => whole::planned(&t.expect, base, &t.schema, &t.planned_expect.whole)?,
+        false => whole::planned(&t.expect, base, &t.typed, &t.planned_expect.whole)?,
     };
-    let (rows, mut found) = row_rules(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.schema)), &wholes)?;
+    let (rows, mut found) = row_rules(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.typed)), &wholes)?;
     let rows = Box::pin(links::check(t, name, rows, &mut found, host)).await?;
-    add_wholes(&mut found, &t.expect, &wholes, &rows, Some((&t.planned_expect, &t.schema)))?;
+    add_wholes(&mut found, &t.expect, &wholes, &rows, Some((&t.planned_expect, &t.typed)))?;
     Ok((rows, found))
 }
 
@@ -282,8 +282,8 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
                 RecordBatch::try_new(Arc::new(datafusion::arrow::datatypes::Schema::new(fields)), rows.columns().to_vec())?
             }
         };
-        let all = fit::conform(&named, &t.schema)?;
-        let plans = planned_of(&t.planned, base, &t.schema, &ordered.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>());
+        let all = fit::conform(&named, &t.schema)?.with_schema(t.typed.clone())?; // (marked as the column types are: a jsonb compares as one)
+        let plans = planned_of(&t.planned, base, &t.typed, &ordered.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>());
         for ((check, condition), planned) in ordered.into_iter().zip(plans) {
             let bad = match planned {
                 Some(p) => fit::refused(&p, &all, condition)?,
@@ -678,8 +678,12 @@ mod tests {
             fields.push(Field::new("_deleted", DataType::Boolean, true));
             cols.push(plain("_deleted"));
         }
+        let schema = Arc::new(Schema::new(fields));
+        let held = |n: &str| cols.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref());
+        let typed = crate::column_types::typed(schema.clone(), held);
         Table {
-            schema: Arc::new(Schema::new(fields)),
+            schema,
+            typed,
             order: cols.iter().map(|c| c.name.clone()).collect(),
             columns: cols,
             key: key.iter().map(|k| k.to_string()).collect(),
@@ -1243,6 +1247,17 @@ mod tests {
         for (i, a) in before.iter().enumerate() {
             assert!(Arc::ptr_eq(a, out.rows().column(i)), "column {i} was copied");
         }
+    }
+
+    #[test]
+    fn a_jsonb_check_compares_by_value_as_the_table_does() {
+        let doc = Column { held: Some("jsonb".into()), ..plain("doc") };
+        let t = table(&[], vec![(doc, DataType::Utf8)], &[("doc_big", "(doc -> 'n') > '9'")]); // (as CREATE TABLE stores it)
+        let base = crate::defaults::base(); // (a node's own, which knows `->` and a jsonb's order)
+        let row = |v: &str| batch(vec![("doc", Arc::new(StringArray::from(vec![Some(v)])) as ArrayRef)]);
+        checks(&t, "s.t", &row(r#"{"n": 10}"#), true, base).unwrap();
+        let err = checks(&t, "s.t", &row(r#"{"n": 8}"#), true, base).err().expect("8 is not over 9");
+        assert_eq!(crate::codes::of(&err), "23514");
     }
 
     #[test]

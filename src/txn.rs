@@ -3992,15 +3992,16 @@ const VALUES: u64 = 1_000_000;
 
 fn value_hash(text: impl AsRef<str>) -> u64 { std::hash::BuildHasher::hash_one(&datafusion::common::hash_utils::RandomState::with_seed(0), text.as_ref()) }
 
-/// `columns` of `b`. One it hasn't, which the table got since its rows were kept, is NULL in each.
-fn picked(b: &RecordBatch, columns: &[String]) -> Result<RecordBatch> {
+/// `columns` of `b`, marked as the types `meta`'s table holds them as (a jsonb written before it was a key is one value in each of its
+/// spellings). One it hasn't, which the table got since its rows were kept, is NULL in each.
+fn picked(b: &RecordBatch, columns: &[String], meta: &TableMeta) -> Result<RecordBatch> {
     use datafusion::arrow::datatypes::Field;
     let of = |c: &String| match b.schema_ref().column_with_name(c) {
         Some((i, f)) => (f.clone(), b.column(i).clone()),
         None => (Field::new(c, DataType::Utf8, true), datafusion::arrow::array::new_null_array(&DataType::Utf8, b.num_rows())),
     };
     let (fields, values): (Vec<Field>, Vec<ArrayRef>) = columns.iter().map(of).unzip();
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), values)?)
+    meta.typed_rows(RecordBatch::try_new(Arc::new(Schema::new(fields)), values)?)
 }
 
 /// The rows of `b` that are NULL in no column.
@@ -4019,7 +4020,7 @@ impl Unique {
     /// the transaction's own rows puts a smaller one in a batch's place (`drop_rows`), and ROLLBACK TO puts back those there were. The
     /// last two are counted (`turned`: `Txn::turned`): where neither came, only the batches after the last one known are looked at, so a
     /// transaction of 100,000 INSERTs doesn't compare each statement's batch at each.
-    fn follow(&mut self, c: &Changes, turned: u64) -> Result<()> {
+    fn follow(&mut self, c: &Changes, turned: u64, meta: &TableMeta) -> Result<()> {
         let columns = self.own.key.clone();
         let same = |was: &RecordBatch, b: &RecordBatch| columns.iter().zip(was.columns()).all(|(k, w)| b.column_by_name(k).is_some_and(|now| Arc::ptr_eq(now, w)));
         // (the last one is compared all the same: a table dropped and made again under its name begins afresh)
@@ -4030,7 +4031,7 @@ impl Unique {
             (self.old, self.own.gone) = (vec![], HashSet::new());
         }
         for b in &c.old[self.old.len()..] {
-            let b = picked(b, &columns)?;
+            let b = picked(b, &columns, meta)?;
             self.own.taken(&valued(&b)?)?;
             self.old.push(b);
         }
@@ -4043,7 +4044,7 @@ impl Unique {
                 self.own.dropped(&valued(was)?)?;
             }
             if let Some(now) = now {
-                let now = picked(now, &columns)?;
+                let now = picked(now, &columns, meta)?;
                 self.own.added(&valued(&now)?)?;
                 match self.new.get_mut(i) {
                     Some(was) => *was = now,
@@ -4063,13 +4064,13 @@ impl Unique {
         let room = (self.asked * LOOK).min(VALUES);
         // (at each doubling: how many rows the log holds isn't known before they are read)
         if self.read.is_none() && self.asked.is_power_of_two() && crate::host::rows_of(stored) <= room {
-            self.read = self.values(lake, table, room).await?;
+            self.read = self.values(lake, table, stored, room).await?;
         }
         if let Some((upto, values)) = &mut self.read {
             let now = lake.visible();
             if now > *upto {
                 for b in crate::query::tail(lake, table, *upto, Some(now), false).await? {
-                    values.extend(key_texts(&valued(&picked(&b, &self.own.key)?)?, &self.own.key)?.iter().map(value_hash));
+                    values.extend(key_texts(&valued(&picked(&b, &self.own.key, stored)?)?, &self.own.key)?.iter().map(value_hash));
                 }
                 *upto = now;
             }
@@ -4083,7 +4084,7 @@ impl Unique {
 
     /// `table`'s values by hash (`read`), when it has no more than `room` rows. Those the transaction took away are among them: a
     /// ROLLBACK TO may put their rows back.
-    async fn values(&self, lake: &Lake, table: &str, room: u64) -> Result<Option<(u64, HashSet<u64>)>> {
+    async fn values(&self, lake: &Lake, table: &str, stored: &TableMeta, room: u64) -> Result<Option<(u64, HashSet<u64>)>> {
         let (upto, columns) = (lake.visible(), &self.own.key);
         let sql = format!("SELECT {} FROM {} LIMIT {}", columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", "), crate::write::sql_name(table), room + 1);
         let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, upto).await?);
@@ -4093,7 +4094,7 @@ impl Unique {
         }
         let mut values: HashSet<u64> = self.own.gone.iter().map(value_hash).collect();
         for b in &found {
-            values.extend(key_texts(&valued(b)?, columns)?.iter().map(value_hash));
+            values.extend(key_texts(&valued(&picked(b, columns, stored)?)?, columns)?.iter().map(value_hash));
         }
         Ok(Some((upto, values)))
     }
@@ -4107,7 +4108,7 @@ impl Unique {
 async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
     let meta = stored.logical_ref();
     for c in meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique && gives(&meta, stmt, &c.columns)) {
-        let values = |b: &RecordBatch| picked(b, &c.columns).and_then(|b| valued(&b));
+        let values = |b: &RecordBatch| picked(b, &c.columns, &meta).and_then(|b| valued(&b));
         let parts = new.iter().map(values).collect::<Result<Vec<_>>>()?;
         let Some(schema) = parts.iter().find(|b| b.num_rows() > 0).map(|b| b.schema()) else { continue }; // (NULL in each)
         let rows = datafusion::arrow::compute::concat_batches(&schema, &parts.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?)?;
@@ -4123,7 +4124,7 @@ async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: &Stmt,
         let place = (name.to_string(), c.name.clone());
         let known = with_txn(|t| {
             let (mut u, none) = (t.uniques.remove(&place).filter(|u| u.own.key == c.columns).unwrap_or_else(|| Unique::on(&c.columns)), Changes::default());
-            u.follow(t.tables.get(name).unwrap_or(&none), t.turned).map(|()| u)
+            u.follow(t.tables.get(name).unwrap_or(&none), t.turned, &meta).map(|()| u)
         });
         let Some(mut u) = known.transpose()? else { return Ok(()) };
         let kept: Vec<Option<bool>> = u.own.kept(&texts).into_iter().zip(&texts).map(|(k, t)| if freed.contains(t) { Some(false) } else { k }).collect();
@@ -4748,11 +4749,12 @@ fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
 }
 
-/// A batch's key columns as text, -0.0 as 0.0, one key as `=` has it (`one_spelling`), and a bytea in hex: a cast reads its bytes as UTF-8, and
-/// made one NULL of every key that isn't.
+/// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 and a jsonb by its value (`sql_order::one_spelling`, by its own
+/// field), and a bytea in hex: a cast reads its bytes as UTF-8, and made one NULL of every key that isn't.
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
     let text = |k: &String| -> Result<ArrayRef> {
-        let c = crate::order_keys::one_spelling(b.column_by_name(k).with_context(|| format!("no key column {k}"))?)?;
+        let i = b.schema().index_of(k).with_context(|| format!("no key column {k}"))?;
+        let c = crate::sql_order::one_spelling(b.schema().field(i), b.column(i))?;
         if !crate::engine::bytes(c.data_type()) {
             return Ok(datafusion::arrow::compute::cast(&c, &DataType::Utf8)?);
         }
@@ -6249,7 +6251,7 @@ enum Current {
 /// The schema of a row as `current` reads it: the table's columns (SQL's names), then `_row_id`, `_created_at` and `_version`.
 fn row_schema(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{Field, TimeUnit};
-    let mut fields: Vec<Arc<Field>> = crate::column_types::parsing(meta.schema()?, |n| meta.held_of(n)).fields().to_vec(); // (an INET column marked: a SET's text is read as one)
+    let mut fields: Vec<Arc<Field>> = meta.typed_schema()?.fields().to_vec(); // (an INET column marked: a SET's text is read as one; a jsonb compares as one)
     fields.push(Arc::new(Field::new(crate::text::ROW_ID, DataType::Int64, true)));
     fields.push(Arc::new(Field::new(crate::text::CREATED, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true)));
     fields.push(Arc::new(Field::new(crate::text::VERSION, DataType::Int64, true)));
@@ -6341,7 +6343,10 @@ async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &[String], s
         Current::Changed => return Err(conflict(name)),
     };
     let both = match excluded {
-        Some((alias, proposed)) => Some(joined(alias, &row, proposed)?),
+        Some((alias, proposed)) => {
+            let proposed = proposed.clone().with_schema(crate::column_types::typed(proposed.schema(), |n| meta.held_of(n)))?; // (marked as the table's columns are)
+            Some(joined(alias, &row, &proposed)?)
+        }
         None => None,
     };
     let zone = crate::set::clock(); // (None in UTC, whose values are worked out here as SQL would)
@@ -6669,9 +6674,10 @@ mod tests {
     #[test]
     fn a_uniques_values_follow_the_rows_kept() -> Result<()> {
         let rows = |ids: &[i64], us: &[Option<i64>]| RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef), ("u", Arc::new(Int64Array::from(us.to_vec())) as ArrayRef)]).expect("a batch");
+        let meta = TableMeta::with_columns(vec![("u".into(), "Int64".into())]);
         let mut u = Unique::on(&["u".to_string()]);
         let mut known = |c: &Changes, turned: u64| -> Result<[String; 2]> {
-            u.follow(c, turned)?;
+            u.follow(c, turned, &meta)?;
             let mut said = [u.own.live.iter().map(|(k, n)| format!("{k}x{n}")).collect::<Vec<_>>(), u.own.gone.iter().cloned().collect()];
             said.iter_mut().for_each(|s| s.sort());
             Ok(said.map(|s| s.join(" ")))

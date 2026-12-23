@@ -154,7 +154,7 @@ struct Table {
 }
 
 /// A temporary table's rows' schema: its columns, then its system columns.
-fn schema_of(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> { crate::answer::schema(&[meta.to_columns(), crate::sys::columns()].concat()) }
+fn schema_of(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> { crate::answer::schema_and(&meta.typed_schema()?, &crate::sys::columns()) }
 
 impl Table {
     fn schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { schema_of(&self.meta) }

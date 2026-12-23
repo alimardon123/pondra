@@ -2232,7 +2232,6 @@ pub fn mark(stage: &'static str) {
     let _ = TRACE.try_with(|t| t.borrow_mut().as_mut().map(|t| t.mark(stage)));
 }
 
-use crate::answer::schema;
 use crate::engine::sql;
 
 pub use crate::answer::read_ipc;
@@ -3417,7 +3416,7 @@ pub async fn over(lake: &Lake, source: &str, rows: Vec<RecordBatch>, sql: &str) 
     let sql = crate::sys::planned(sql)?;
     // (rows under SQL's names, in SQL's order: a `*` lists them as it did when the task or view was planned, after a column
     // moved too; what read them before a move reads them by name since, `ddl::keep_readers`)
-    let (out, batches) = crate::fresh::run(lake, source, schema(&meta.sql_columns())?, &rows, &sql, "", Ok).await?; // (its plan kept, when it reads the rows alone)
+    let (out, batches) = crate::fresh::run(lake, source, meta.sql_schema()?, &rows, &sql, "", Ok).await?; // (its plan kept, when it reads the rows alone)
     Ok(datafusion::arrow::compute::concat_batches(&out, &batches)?)
 }
 

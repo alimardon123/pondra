@@ -31,7 +31,7 @@ use datafusion::logical_expr::{
 use crate::codes::refused;
 use crate::column_types::own;
 use pondra_base::columnar;
-use pondra_base::pg_arrays::normal;
+use pondra_base::pg_arrays::{normal, too_large, MOST};
 use std::sync::Arc;
 
 /// The functions of this module, in a session. `pg_bytea` makes `length` again (Postgres's, over bytea too) after this
@@ -449,11 +449,6 @@ impl Lists {
     }
 }
 
-/// The most a function that builds its answer from a number it is given (`repeat`, `lpad`, `space`, `range`, …) may build
-/// in one call, all its rows' answers together: 1 GB, Postgres's limit for one value. Its list offsets are 32 bits, which
-/// this keeps it well under.
-pub(crate) const MOST: u64 = 1 << 30;
-
 /// The types Postgres gives the arguments of `generate_series(start, stop[, step])` (and of `range`) where one is a text or a
 /// NULL of no type of its own, or their types differ. Beside a numeric every one is numeric: the start and the step of the
 /// finer scale of the two, which the series has, and the stop of its own. Beside whole numbers a text is one. Beside a time a
@@ -545,10 +540,6 @@ fn numbers(name: &str, args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
 
 /// A series' step of nothing, in Postgres's words.
 pub(crate) fn no_step() -> DataFusionError { refused("22023", "step size cannot equal zero") }
-
-fn too_large(name: &str) -> datafusion::error::DataFusionError {
-    refused("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once"))
-}
 
 /// Refused (54000) where what `name` would build for these arguments comes to more than `MOST` bytes, all its rows
 /// together, worked out before anything is built: each answer is built whole in one call, which the memory watch can't
