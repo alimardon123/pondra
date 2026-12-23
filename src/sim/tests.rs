@@ -1994,6 +1994,10 @@ async fn a_node_starts_on_the_log_of_a_lake_left_cleanly() {
         println!("seed {seed}: a node's start: {to_answer} bucket calls to its first answer, {} to its write", calls.len());
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        // (stopped as its first rounds commit: its snapshot holds those too, so the next start replays no log)
+        let bucket = c.bucket();
+        let newest = |dir: &'static str| async move { bucket.paths(dir).await.into_iter().max().unwrap_or_default().trim_end_matches(".sst").rsplit(['/', '-']).next().unwrap_or_default().to_string() };
+        assert_eq!(newest("lake/catalog/snapshot").await, newest("lake/catalog/wal").await, "seed {seed}: the snapshot of a node's stop ends where its log does\n{}", c.met());
         let all = c.guest(3, "SELECT id FROM t ORDER BY id", "read all").await.unwrap();
         assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: a guest's read after the node\n{}", c.met());
     }

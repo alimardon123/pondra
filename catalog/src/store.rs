@@ -2922,7 +2922,11 @@ impl Lake {
     pub async fn leave(&self, term: Option<u64>) {
         let failed = |e: anyhow::Error| eprintln!("the catalog's snapshot at the stop: {e:#}");
         let taken = match term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
-            Some(n) => tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None }),
+            Some(n) => {
+                // (its loops may have committed until a moment ago, and a snapshot is taken only with every commit in the bucket)
+                let _ = tokio::time::timeout(Duration::from_secs(3), self.cat.wait_durable(self.cat.committed())).await;
+                tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None })
+            }
             None => None,
         };
         let mut write = taken.map(|write| Box::pin(async move { if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), write).await { failed(e) } }));
