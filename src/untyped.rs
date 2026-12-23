@@ -702,10 +702,10 @@ mod tests {
     async fn two_calls_of_a_from_function_are_told_apart() {
         let ctx = session("+00:00").await;
         agree(&ctx, &[
-            ("SELECT (SELECT max(value) FROM generate_series(1, 3)), (SELECT max(value) FROM generate_series(1, 5))".into(), &["3|5"]),
+            ("SELECT (SELECT max(value) FROM generate_series(1, 3)) AS a, (SELECT max(value) FROM generate_series(1, 5)) AS b".into(), &["3|5"]),
             ("SELECT (SELECT count(*) FROM range(3)) AS a, (SELECT count(*) FROM range(5)) AS b, (SELECT count(*) FROM range(3)) AS c".into(), &["3|5|3"]),
             ("SELECT count(*) FROM range(9) AS r(v) WHERE v > (SELECT min(value) FROM range(2, 4)) AND v < (SELECT min(value) FROM range(5, 7))".into(), &["2"]),
-            ("SELECT (SELECT max(x) FROM unnest([1, 2]) AS u(x)), (SELECT max(x) FROM unnest([1, 7]) AS u(x))".into(), &["2|7"]),
+            ("SELECT (SELECT max(x) FROM unnest([1, 2]) AS u(x)) AS a, (SELECT max(x) FROM unnest([1, 7]) AS u(x)) AS b".into(), &["2|7"]),
             // (its columns are found under the function's name still)
             ("SELECT \"generate_series()\".value FROM generate_series(2, 2)".into(), &["2"]),
         ]).await;
