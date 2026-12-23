@@ -5240,8 +5240,9 @@ impl Catalog {
         match self.kv.is_writer() {
             true => self.get_raw(key).await,
             false => match self.kv.get(key, false).await? {
-                // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
-                None => {
+                // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096.
+                // Only a view that skips the log lacks it for long: any other reads the log at each poll)
+                None if self.follows => {
                     self.kv.ahead().await?;
                     Ok(self.kv.get(key, false).await?)
                 }

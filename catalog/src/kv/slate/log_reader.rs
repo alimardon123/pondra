@@ -560,8 +560,12 @@ mod tests {
         durable_now(&w, w.write(&puts(&[("c", "3")]), &[]).await?).await?;
         let last = r.at.read().unwrap().last;
         let gone = log_ids(&store).await.into_iter().find(|&id| id > last).expect("a file after the reader's last");
+        w.close().await?;
         store.delete(&slate::wal_path(gone)).await?;
-        hide(&c, "catalog/manifest/");
+        let manifests: Vec<ObjectMeta> = store.list(Some(&Path::from("catalog/manifest"))).try_collect().await?;
+        for m in manifests {
+            store.delete(&m.location).await?;
+        }
         age(&r);
         tokio::time::timeout(Duration::from_secs(30), r.look()).await??;
         assert_model(&*r, &model(&[("a", "1")])).await?;
@@ -569,8 +573,6 @@ mod tests {
         let before = asked(&c);
         r.look().await?;
         assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (0, 0), "the look waits: nothing asked");
-        c.hidden.lock().unwrap().clear();
-        w.close().await?;
         Ok(())
     }
 }

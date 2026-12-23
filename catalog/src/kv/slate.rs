@@ -210,6 +210,7 @@ pub fn log_after(store: Store, files: Files, mark: u64, capped: bool) -> BoxFutu
 /// merge (the catalog writes none). An empty file adds nothing.
 pub(super) async fn changes_in(files: &[(u64, Bytes)]) -> Result<Option<Changes>, Error> {
     use futures::{StreamExt, TryStreamExt};
+    use object_store::ObjectStoreExt;
     // (SlateDB's reader reads the files from a store of their own, holding them under their names)
     let mem: Store = Arc::new(object_store::memory::InMemory::new());
     let ids: Vec<u64> = files.iter().filter(|(_, bytes)| !bytes.is_empty()).map(|(id, _)| *id).collect();
