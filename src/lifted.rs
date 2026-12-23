@@ -58,14 +58,14 @@ impl AnalyzerRule for Lifted {
             return Ok(plan);
         }
         let mut n = 0;
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             if !lifts(&plan)? {
                 return Ok(Transformed::no(plan));
             }
             let (scalar_only, window, mut lifted) = (matches!(plan, LogicalPlan::Aggregate(_)), matches!(plan, LogicalPlan::Window(_)), vec![]);
             let mut lift = |e: Expr| -> Result<Expr> {
                 // (from the top down: a window aggregate's argument or FILTER goes under it whole, any subquery in it too)
-                e.transform_down(|e| {
+                crate::optimize::expr_down(e, &mut |e| {
                     let column = |n: &mut usize| {
                         *n += 1;
                         format!("__pondra_lifted_{}", *n - 1)

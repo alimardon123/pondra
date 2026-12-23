@@ -379,18 +379,14 @@ pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", seq
 /// name (`inet`, held as its own storage: `column_types::stored`), or `varchar(n)` for a length (`VARCHAR(n)`, `CHARACTER VARYING(n)`, `NVARCHAR(n)`). An array of uuids is
 /// refused by name (a list's items aren't checked yet).
 pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
-    use ast::{ArrayElemTypeDef as A, CharacterLength as L, DataType as D};
+    use ast::{ArrayElemTypeDef as A, DataType as D};
+    if let Some(n) = crate::text::length_of(t, false)? {
+        return Ok(Some(format!("varchar({n})")));
+    }
     match t {
         D::Uuid => Ok(Some("uuid".into())),
         D::JSON => Ok(Some("json".into())),
         D::JSONB => Ok(Some("jsonb".into())),
-        D::Varchar(Some(L::IntegerLength { length, .. }))
-        | D::CharacterVarying(Some(L::IntegerLength { length, .. }))
-        | D::CharVarying(Some(L::IntegerLength { length, .. }))
-        | D::Nvarchar(Some(L::IntegerLength { length, .. })) => match *length {
-            0 => Err(crate::codes::coded("22023", format!("{t}: a length is at least 1"))),
-            n => Ok(Some(format!("varchar({n})"))),
-        },
         // (a column type of the registry's by its name alone, INET: `column_types`)
         D::Custom(name, args) if args.is_empty() && name.0.len() == 1 => Ok(crate::column_types::named(&name.to_string().to_lowercase()).map(|t| t.name.to_string())),
         D::Array(A::AngleBracket(e) | A::SquareBracket(e, _) | A::Parenthesis(e)) if matches!(**e, D::Uuid) => {

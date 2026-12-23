@@ -284,8 +284,24 @@ class Expr:
         return _Dt(self)
 
 
+def _replacement(value, literal):
+    """A replacement text as Polars writes it (`$1` or `${1}` is a group, `$0` the whole match, `$$` a `$`; all of it text
+    where `literal`), as `regexp_replace` reads one: `\\1`, `\\&`, and a backslash doubled. An expression stays as it is."""
+    if isinstance(value, Expr):
+        return value
+
+    def one(m):
+        if m[0] in ("\\", "$$"):
+            return "\\\\" if m[0] == "\\" else "$"
+        n = m[1] or m[2]
+        if not re.fullmatch("[0-9]", n):
+            raise ValueError(f"replace: {m[0]} in {value!r} names a group by a word; write its number in braces, as ${{1}}")
+        return "\\&" if n == "0" else "\\" + n
+    return re.sub(r"\\" if literal else r"\\|\$\$|\$\{(\w+)\}|\$(\w+)", one, value)
+
+
 class _Str:
-    """`.str`: text functions, with Polars' names."""
+    """`.str`: text functions, with Polars' names. A pattern's `.` stops at a newline, as Polars' does (the flag `p`)."""
 
     def __init__(self, e):
         self.e = e
@@ -294,13 +310,13 @@ class _Str:
         return self.e._fn(f, *[lit(a) if not isinstance(a, Expr) else a for a in args])
 
     def contains(self, pattern, literal=False):
-        return Expr(f"(strpos({self.e.sql}, {_literal(pattern)}) > 0)", self.e.name) if literal else self._f("regexp_like", pattern)
+        return Expr(f"(strpos({self.e.sql}, {_literal(pattern)}) > 0)", self.e.name) if literal else self._f("regexp_like", pattern, "p")
 
     def replace(self, pattern, value, literal=False):
-        return self._f("regexp_replace", re.escape(pattern) if literal else pattern, value)
+        return self._f("regexp_replace", re.escape(pattern) if literal else pattern, _replacement(value, literal), "p")
 
     def replace_all(self, pattern, value, literal=False):
-        return self._f("regexp_replace", re.escape(pattern) if literal else pattern, value, "g")
+        return self._f("regexp_replace", re.escape(pattern) if literal else pattern, _replacement(value, literal), "gp")
 
     def slice(self, offset, length=None):
         return self._f("substr", offset + 1) if length is None else self._f("substr", offset + 1, length)

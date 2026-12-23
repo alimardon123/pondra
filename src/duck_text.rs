@@ -6,10 +6,11 @@
 use crate::codes::{coded, for_datafusion};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, ListBuilder, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Float64Type, Int64Type};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::Result;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
+use pondra_base::columnar;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -30,12 +31,9 @@ pub fn register(ctx: &SessionContext) {
 /// A refusal coded 22023, with DuckDB's words.
 fn bad(message: impl Into<String>) -> DataFusionError { for_datafusion(coded("22023", message)) }
 
-/// The arguments as arrays of the types given (one per argument, each `number_rows` long), and whether every argument was
-/// a Scalar, so that the answer is one row's.
-pub(crate) fn columns(args: &ScalarFunctionArgs, types: &[DataType]) -> Result<(Vec<ArrayRef>, bool)> {
-    let one_row = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
-    let cols = args.args.iter().zip(types).map(|(a, t)| a.cast_to(t, None)?.into_array(args.number_rows)).collect::<Result<Vec<_>>>()?;
-    Ok((cols, one_row))
+/// The arguments as arrays of the types given, one per argument, each `number_rows` long.
+pub(crate) fn columns(args: &ScalarFunctionArgs, types: &[DataType]) -> Result<Vec<ArrayRef>> {
+    args.args.iter().zip(types).map(|(a, t)| a.cast_to(t, None)?.into_array(args.number_rows)).collect()
 }
 
 /// One answer per row, NULL where an argument is NULL: `value(i)` is row `i`'s, for a row none of whose arguments is.
@@ -44,14 +42,6 @@ fn rows<T>(cols: &[ArrayRef], n: usize, mut value: impl FnMut(usize) -> Result<T
         true => Ok(None),
         false => value(i).map(Some),
     }).collect()
-}
-
-/// The column as it is, or one row's answer as a Scalar when every argument was a Scalar.
-pub(crate) fn answer(array: ArrayRef, one_row: bool) -> Result<ColumnarValue> {
-    Ok(match one_row {
-        true => ColumnarValue::Scalar(ScalarValue::try_from_array(&array, 0)?),
-        false => ColumnarValue::Array(array),
-    })
 }
 
 /// `regexp_extract_all(s, re[, group[, options]])`: the text of `group` (0, the whole match, by default) in each match of
@@ -65,39 +55,41 @@ impl ScalarUDFImpl for RegexpExtractAll {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::List(Arc::new(Field::new_list_field(DataType::Utf8, true)))) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (cols, one_row) = columns(&args, &[DataType::Utf8, DataType::Utf8, DataType::Int64, DataType::Utf8])?;
-        let (s, p) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
-        let groups = cols.get(2).map(|c| c.as_primitive::<Int64Type>());
-        let flags = cols.get(3).map(|c| c.as_string::<i32>());
-        let mut out = ListBuilder::new(StringBuilder::new());
-        let mut compiled: Option<((&str, &str), regex::Regex)> = None; // (the last row's pattern and options, kept for rows that share them)
-        for i in 0..s.len() {
-            if cols.iter().any(|c| c.is_null(i)) {
-                out.append(false);
-                continue;
-            }
-            let (text, pattern) = (s.value(i), p.value(i));
-            let options = flags.map_or("", |f| f.value(i));
-            let re = match compiled.take() {
-                Some((key, re)) if key == (pattern, options) => re,
-                _ => compile(pattern, options)?,
-            };
-            let group = groups.map_or(0, |g| g.value(i));
-            for caps in all_matches(&re, text) {
-                if group < 0 {
+        columnar::answered(args, |args| {
+            let cols = columns(&args, &[DataType::Utf8, DataType::Utf8, DataType::Int64, DataType::Utf8])?;
+            let (s, p) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
+            let groups = cols.get(2).map(|c| c.as_primitive::<Int64Type>());
+            let flags = cols.get(3).map(|c| c.as_string::<i32>());
+            let mut out = ListBuilder::new(StringBuilder::new());
+            let mut compiled: Option<((&str, &str), regex::Regex)> = None; // (the last row's pattern and options, kept for rows that share them)
+            for i in 0..s.len() {
+                if cols.iter().any(|c| c.is_null(i)) {
+                    out.append(false);
                     continue;
                 }
-                let g = group as usize;
-                if g >= re.captures_len() {
-                    return Err(bad(format!("Pattern has {} groups. Cannot access group {group}", re.captures_len() - 1)));
+                let (text, pattern) = (s.value(i), p.value(i));
+                let options = flags.map_or("", |f| f.value(i));
+                let re = match compiled.take() {
+                    Some((key, re)) if key == (pattern, options) => re,
+                    _ => compile(pattern, options)?,
+                };
+                let group = groups.map_or(0, |g| g.value(i));
+                for caps in all_matches(&re, text) {
+                    if group < 0 {
+                        continue;
+                    }
+                    let g = group as usize;
+                    if g >= re.captures_len() {
+                        return Err(bad(format!("Pattern has {} groups. Cannot access group {group}", re.captures_len() - 1)));
+                    }
+                    out.values().append_option(caps.get(g).map(|m| m.as_str()));
                 }
-                out.values().append_option(caps.get(g).map(|m| m.as_str()));
+                out.append(true);
+                compiled = Some(((pattern, options), re));
             }
-            out.append(true);
-            compiled = Some(((pattern, options), re));
-        }
-        let array: ArrayRef = Arc::new(out.finish());
-        answer(array, one_row)
+            let array: ArrayRef = Arc::new(out.finish());
+            Ok(array)
+        })
     }
 }
 
@@ -159,25 +151,27 @@ impl ScalarUDFImpl for Pair {
         })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (cols, one_row) = columns(&args, &[DataType::Utf8, DataType::Utf8, DataType::Float64])?;
-        let (a, b) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
-        let cutoff = cols.get(2).map(|c| c.as_primitive::<Float64Type>());
-        let n = a.len();
-        let array: ArrayRef = match self.which {
-            Which::Jaro | Which::JaroWinkler => {
-                let winkler = self.which == Which::JaroWinkler;
-                Arc::new(Float64Array::from(rows(&cols, n, |i| {
-                    let (x, y) = (a.value(i), b.value(i));
-                    let score = if x.is_empty() || y.is_empty() { 0.0 } else { similarity(x, y, winkler) };
-                    let cut = cutoff.map_or(0.0, |c| c.value(i));
-                    Ok(if score < cut { 0.0 } else { score })
-                })?))
-            }
-            Which::Damerau => Arc::new(Int64Array::from(rows(&cols, n, |i| damerau(a.value(i), b.value(i)))?)),
-            Which::Hamming => Arc::new(Int64Array::from(rows(&cols, n, |i| hamming(a.value(i), b.value(i)))?)),
-            Which::Jaccard => Arc::new(Float64Array::from(rows(&cols, n, |i| jaccard(a.value(i), b.value(i)))?)),
-        };
-        answer(array, one_row)
+        columnar::answered(args, |args| {
+            let cols = columns(&args, &[DataType::Utf8, DataType::Utf8, DataType::Float64])?;
+            let (a, b) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
+            let cutoff = cols.get(2).map(|c| c.as_primitive::<Float64Type>());
+            let n = a.len();
+            let array: ArrayRef = match self.which {
+                Which::Jaro | Which::JaroWinkler => {
+                    let winkler = self.which == Which::JaroWinkler;
+                    Arc::new(Float64Array::from(rows(&cols, n, |i| {
+                        let (x, y) = (a.value(i), b.value(i));
+                        let score = if x.is_empty() || y.is_empty() { 0.0 } else { similarity(x, y, winkler) };
+                        let cut = cutoff.map_or(0.0, |c| c.value(i));
+                        Ok(if score < cut { 0.0 } else { score })
+                    })?))
+                }
+                Which::Damerau => Arc::new(Int64Array::from(rows(&cols, n, |i| damerau(a.value(i), b.value(i)))?)),
+                Which::Hamming => Arc::new(Int64Array::from(rows(&cols, n, |i| hamming(a.value(i), b.value(i)))?)),
+                Which::Jaccard => Arc::new(Float64Array::from(rows(&cols, n, |i| jaccard(a.value(i), b.value(i)))?)),
+            };
+            Ok(array)
+        })
     }
 }
 
@@ -239,10 +233,12 @@ impl ScalarUDFImpl for FormatBytes {
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (cols, one_row) = columns(&args, &[DataType::Int64])?;
-        let n = cols[0].as_primitive::<Int64Type>();
-        let array = StringArray::from(rows(&cols, n.len(), |i| Ok(readable(n.value(i), self.decimal)))?);
-        answer(Arc::new(array), one_row)
+        columnar::answered(args, |args| {
+            let cols = columns(&args, &[DataType::Int64])?;
+            let n = cols[0].as_primitive::<Int64Type>();
+            let array = StringArray::from(rows(&cols, n.len(), |i| Ok(readable(n.value(i), self.decimal)))?);
+            Ok(Arc::new(array))
+        })
     }
 }
 
@@ -277,11 +273,13 @@ impl ScalarUDFImpl for ToBase {
     fn signature(&self) -> &Signature { &self.0 }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (cols, one_row) = columns(&args, &[DataType::Int64, DataType::Int64, DataType::Int64])?;
-        let (n, radix) = (cols[0].as_primitive::<Int64Type>(), cols[1].as_primitive::<Int64Type>());
-        let min_length = cols.get(2).map(|c| c.as_primitive::<Int64Type>());
-        let array = StringArray::from(rows(&cols, n.len(), |i| to_base(n.value(i), radix.value(i), min_length.map_or(0, |m| m.value(i))))?);
-        answer(Arc::new(array), one_row)
+        columnar::answered(args, |args| {
+            let cols = columns(&args, &[DataType::Int64, DataType::Int64, DataType::Int64])?;
+            let (n, radix) = (cols[0].as_primitive::<Int64Type>(), cols[1].as_primitive::<Int64Type>());
+            let min_length = cols.get(2).map(|c| c.as_primitive::<Int64Type>());
+            let array = StringArray::from(rows(&cols, n.len(), |i| to_base(n.value(i), radix.value(i), min_length.map_or(0, |m| m.value(i))))?);
+            Ok(Arc::new(array))
+        })
     }
 }
 
