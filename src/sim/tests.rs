@@ -1982,8 +1982,9 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
 }
 
 /// What starts beside a lake's first node signs its calls with the nodes' key, which that node, on the catalog's log, has just made
-/// and written there alone (`Catalog::from_view`, ADR-096). So a guest's write, a guest's read and a second node are each served in a
-/// few seconds, not after the 10 s that a key is waited for.
+/// and written there alone (`Catalog::from_view`, ADR-096), and sees what the log held before that node (`cluster::catch_up`). So a
+/// guest's write, a guest's read and a second node are each served at once: not after the 10 s that a key is waited for, nor once the
+/// node has opened its store.
 #[tokio::test(start_paused = true)]
 async fn what_starts_beside_a_lakes_first_node_finds_its_key_at_once() {
     for seed in seeds() {
@@ -1995,7 +1996,7 @@ async fn what_starts_beside_a_lakes_first_node_finds_its_key_at_once() {
         let took = |began: crate::clock::Instant, what: &str| {
             let took = began.elapsed();
             println!("seed {seed}: {what} beside the lake's first node: {took:?}");
-            assert!(took < Duration::from_secs(5), "seed {seed}: {what} beside the lake's first node took {took:?}\n{}", c.met());
+            assert!(took < Duration::from_millis(600), "seed {seed}: {what} beside the lake's first node took {took:?}\n{}", c.met());
         };
         let began = crate::clock::Instant::now();
         c.guest(2, "INSERT INTO t VALUES (3)", "beside").await.unwrap();

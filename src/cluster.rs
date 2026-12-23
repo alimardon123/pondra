@@ -870,6 +870,13 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
         };
         match upto {
             Some((true, c)) => {
+                // (its stream brings it within a round trip, unless it is from before that leader's start and in the log alone (ADR-096):
+                // read there, not waited for until the leader has folded its log)
+                if !crate::write::holds(&lake, c, Duration::from_millis(150)).await {
+                    if let Err(e) = lake.cat.ahead().await {
+                        eprintln!("the catalog's log isn't readable here: {e:#}");
+                    }
+                }
                 if !crate::write::holds(&lake, c, Duration::from_secs(30)).await {
                     eprintln!("this node's catalog hasn't reached its leader's commit {c} in 30 s: answering from it anyway");
                 }

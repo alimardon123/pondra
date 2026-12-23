@@ -149,9 +149,10 @@ pub trait Kv: crate::ledger::Charged {
     /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
     /// store whose every write is in the bucket once it returns reads the same either way).
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error>;
-    /// A key's value as the bucket has it now, the store's log too, for a reader whose view leaves the log out (`reader`'s `streamed`):
-    /// what a node needs before its leader's stream opens. None: any other store, whose view has the log.
-    async fn logged(&self, _key: &str) -> Result<Option<Bytes>, Error> { Ok(None) }
+    /// For a reader whose view leaves the store's log out (`reader`'s `streamed`): its view moves to what the bucket holds now, the log
+    /// too, and answers from there until the store's own files say as much. What a node asks for when it can't wait for its leader to
+    /// fold the log. Nothing for any other store, whose view has the log, or where the log can't be read so (`log_after`).
+    async fn ahead(&self) -> Result<(), Error> { Ok(()) }
     /// The keys in `range`, in order, with their values; `remote` as for `get`.
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error>;
     /// The keys in `range` as `scan` reads them, for a read of most of the store at once (a node's catalog in memory as
