@@ -4412,10 +4412,13 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
         crate::users::across_write(&app.lake, &other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
         let there = |e| crate::codes::there(e, &attached_as(&stmt));
         let req = Box::pin(prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope, Some(&by.author()))).await.map_err(there)?;
-        let mark = req.as_ref().and_then(|r| request_mark(r, &job));
+        let mark = match &req {
+            Some(r) => request_mark(&other, r, &job).await,
+            None => None,
+        };
         let out = deliver(&other.url, req, &job, false, &lake.node).await.map_err(there);
         if out.is_ok() {
-            seen_there(&other, mark).await;
+            seen_mark(&other, mark).await;
         }
         return match &stmt {
             Stmt::Create(c) => raced(c.if_not_exists, &object(&c.name), out),
@@ -5244,23 +5247,48 @@ async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, f
     let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope, author).await? else {
         return Ok(j!({"duplicate": true})); // (a retry: the write it asks is recorded already)
     };
-    let mark = request_mark(&req, statement_job);
+    let mark = request_mark(&target, &req, statement_job).await;
     // (the process's job, not the statement's: a run started over again keeps it, and gives each statement its part again)
     let mut out = deliver(&target.url, Some(req), job(), true, &lake.node).await?;
     crate::seq::told(&mut out, named.as_deref().and_then(|n| n.split('.').next()));
-    seen_there(&target, mark).await;
+    seen_mark(&target, mark).await;
     Ok(out)
 }
 
-/// The catalog key a request leaves for the statement after it to wait for (`seen_there`): the job's files, the flush's or
-/// change's `sql:{job}`, the table it made, or a DDL's `ddl:{job}:{op}` (`once_mark`). None for a request that leaves no key.
-fn request_mark(req: &Request, job: &str) -> Option<String> {
-    match req {
-        Request::Files(f) => Some(producer_key(&format!("job:{}", f.job))),
-        Request::Flush(_) | Request::Change(..) => Some(producer_key(&format!("sql:{job}"))),
-        Request::Table(name, _) => Some(table_key(name)),
-        Request::Ddl(d, job, _) => once_mark(job.as_deref(), d).map(|p| producer_key(&p)),
-        _ => None,
+/// What a request leaves in its lake's catalog for the statement after it to wait for (`seen_mark`).
+enum Mark {
+    /// A key that is there once the request is in.
+    Key(String),
+    /// A change of an entry that was there before (ADD COLUMN, SET (…)): the catalog past the commit our view was at.
+    Past(u64),
+}
+
+/// The mark `req`, about to be sent to `lake`'s leader, leaves: the job's files, the flush's or change's `sql:{job}`, the table
+/// it made or changed, or a DDL's `ddl:{job}:{op}` (`once_mark`). None for a request that leaves none.
+async fn request_mark(lake: &Lake, req: &Request, job: &str) -> Option<Mark> {
+    let key = match req {
+        Request::Files(f) => producer_key(&format!("job:{}", f.job)),
+        Request::Flush(_) | Request::Change(..) => producer_key(&format!("sql:{job}")),
+        Request::Table(name, _) => match lake.cat.meta(&table_key(name)).await {
+            Ok(Some(_)) => return lake.cat.view_now().await.ok().map(Mark::Past),
+            _ => table_key(name),
+        },
+        Request::Ddl(d, job, _) => producer_key(&once_mark(job.as_deref(), d)?),
+        _ => return None,
+    };
+    Some(Mark::Key(key))
+}
+
+/// `seen_there`, for the mark of a request that is in. (A changed entry is waited for a second at most: a change to what it was
+/// already commits nothing.)
+async fn seen_mark(lake: &Lake, mark: Option<Mark>) {
+    match mark {
+        Some(Mark::Key(key)) => seen_from(lake, &key, 0).await,
+        Some(Mark::Past(c)) => {
+            holds(lake, c + 1, std::time::Duration::from_secs(1)).await;
+            let _ = lake.refresh().await;
+        }
+        None => {}
     }
 }
 
