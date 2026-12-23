@@ -83,7 +83,9 @@ pub fn spelled(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBa
 /// sorted and once, Postgres's spacing), so `=`, `GROUP BY` and `DISTINCT` compare values as Postgres's do; a json column
 /// keeps its text as written; a `varchar(n)` value longer only by trailing spaces cut to `n` characters (`cut`). What isn't
 /// JSON is refused as `check` refuses it (22P02). A column already written so is left as it is. `sql_names`: whether
-/// `rows` are under SQL's names or stored ones, as for `check`.
+/// `rows` are under SQL's names or stored ones, as for `check`. A key's jsonb (the primary key, a UNIQUE, a FOREIGN KEY's
+/// columns) is kept in one spelling too, its numbers' last zeros cut (`jsonb_order::same`), so the texts keys are matched
+/// by (the log's, files' and locks') agree with `=`: `{"a": 1.0}` is kept as `{"a": 1}`.
 pub fn as_held(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBatch> {
     if !t.columns.iter().any(|c| c.held.as_deref().is_some_and(|h| h == "jsonb" || length(h).is_some())) {
         return Ok(rows);
@@ -104,6 +106,7 @@ pub fn as_held(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBa
         if c.null_count() == c.len() {
             continue;
         }
+        let keyed = t.key.contains(&column.name) || t.unique.iter().any(|(_, columns)| columns.contains(&column.name)) || t.links.iter().any(|l| l.columns.contains(&column.name));
         let text = datafusion::arrow::compute::cast(&c, &DataType::Utf8)?;
         let text = text.as_string::<i32>();
         let (mut same, mut refused) = (true, None);
@@ -115,6 +118,10 @@ pub fn as_held(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBa
             if let Err(e) = crate::pg_json_make::jsonb_into(out, v) {
                 refused = Some(jsonb_refused(name, v, e));
                 return Err(datafusion::error::DataFusionError::Internal("a refused jsonb value".into())); // (stops the batch: `refused` says why)
+            }
+            if keyed && out.contains('.') {
+                let one = crate::jsonb_order::same(out.as_str())?.into_owned();
+                *out = one;
             }
             same &= out.as_str() == v;
             Ok(true)
@@ -210,7 +217,8 @@ mod tests {
 
     /// A table of these columns, with no key and no constraint.
     fn table(columns: Vec<Column>) -> Table {
-        Table { schema: Arc::new(Schema::empty()), order: columns.iter().map(|c| c.name.clone()).collect(), columns, key: vec![], key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, planned: Default::default(), planned_expect: Default::default(), links: vec![] }
+        let schema = Arc::new(Schema::empty());
+        Table { schema: schema.clone(), typed: schema, order: columns.iter().map(|c| c.name.clone()).collect(), columns, key: vec![], key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, planned: Default::default(), planned_expect: Default::default(), links: vec![] }
     }
 
     /// A table with a jsonb column `j` and a json column `k`.
@@ -238,6 +246,31 @@ mod tests {
         let rows = held_batch(vec![Some(r#"{"a": 1, "b": 2}"#), Some("[1, 2]"), None], vec![Some(r#"{"b":2}"#); 3]);
         let before = rows.column_by_name("j").unwrap().clone();
         let out = as_held(&held_table(), rows, true).unwrap();
+        assert!(Arc::ptr_eq(&before, out.column_by_name("j").unwrap()));
+    }
+
+    #[test]
+    fn as_held_writes_a_key_jsonb_in_one_spelling() {
+        let key_table = Table { key: vec!["j".into()], ..held_table() };
+        let rows = held_batch(vec![Some(r#"{"a": 1.0, "b": [2.50]}"#), Some("[1.0]"), None], vec![Some(r#"{"b":2}"#); 3]);
+        let out = as_held(&key_table, rows, true).unwrap();
+        let j = out.column_by_name("j").unwrap().as_string::<i32>();
+        assert_eq!(j.iter().collect::<Vec<_>>(), vec![Some(r#"{"a": 1, "b": [2.5]}"#), Some("[1]"), None]);
+    }
+
+    #[test]
+    fn as_held_keeps_the_zeros_of_a_jsonb_that_is_no_key() {
+        let rows = held_batch(vec![Some(r#"{"a": 1.0, "b": [2.50]}"#)], vec![Some(r#"{"b":2}"#)]);
+        let out = as_held(&held_table(), rows, true).unwrap();
+        assert_eq!(out.column_by_name("j").unwrap().as_string::<i32>().value(0), r#"{"a": 1.0, "b": [2.50]}"#);
+    }
+
+    #[test]
+    fn as_held_leaves_a_key_jsonb_already_in_one_spelling_as_it_is() {
+        let key_table = Table { key: vec!["j".into()], ..held_table() };
+        let rows = held_batch(vec![Some(r#"{"a": 1, "b": [2.5]}"#), None], vec![Some(r#"{"b":2}"#); 2]);
+        let before = rows.column_by_name("j").unwrap().clone();
+        let out = as_held(&key_table, rows, true).unwrap();
         assert!(Arc::ptr_eq(&before, out.column_by_name("j").unwrap()));
     }
 

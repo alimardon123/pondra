@@ -94,7 +94,8 @@ pub fn best_by(keys: fn(&ArrayRef) -> Result<ArrayRef>, columns: &[ArrayRef], ro
 /// are: the rows `set_all` counts, the duplicates a key or UNIQUE refuses (`rules::keys::twice`, `absent`), the rows ON CONFLICT DO
 /// NOTHING keeps (`change::first_of_each`), a kept view's top-N keys (`top`), MATCH_RECOGNIZE's partitions (`matches::Keys`), an
 /// as-of join's keys (`asof::keys_of`), a view's versions by key (`versions::Fold`), a run's rows against its view's
-/// (`rerun::diff`), the groups a merge marks (`views::rework`) and the keys a transaction locks (`txn::key_columns`).
+/// (`rerun::diff`), the groups a merge marks (`views::rework`) and the keys a transaction locks (`txn::key_columns`). Those that
+/// know their columns' fields ask `sql_order::one_spelling`, which knows a jsonb by its field's mark.
 pub fn one_spelling(a: &ArrayRef) -> Result<ArrayRef> {
     match a.data_type() {
         DataType::Interval(IntervalUnit::MonthDayNano) => Ok(Arc::new(a.as_primitive::<IntervalMonthDayNanoType>().unary::<_, IntervalMonthDayNanoType>(one_interval))),

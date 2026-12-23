@@ -130,7 +130,7 @@ impl Fold {
         let b = crate::query::cast_as(&b, &self.schema)?;
         // (a value as `=` has it, -0.0 as 0.0 and 24 hours as a day: one key, and no new version for another spelling,
         // `order_keys::one_spelling`; an interval written another way is still put in place, as an untracked column's change is)
-        let spelled = |j: usize, i: usize| if j == 2 { Ok(crate::order_keys::zeroed(b.column(i))) } else { crate::order_keys::one_spelling(b.column(i)) };
+        let spelled = |j: usize, i: usize| if j == 2 { Ok(crate::order_keys::zeroed(b.column(i))) } else { crate::sql_order::one_spelling(self.schema.field(i), b.column(i)) };
         let rows = |j: usize| -> Result<Rows> { Ok(self.converters[j].convert_columns(&self.picks[j].iter().map(|&i| spelled(j, i)).collect::<datafusion::common::Result<Vec<_>>>()?)?) };
         let rows = [rows(0)?, rows(1)?, rows(2)?];
         self.rows.push(rows);
@@ -142,7 +142,7 @@ impl Fold {
     pub(crate) fn keys_of(&self, keys: &[RecordBatch]) -> Result<Vec<OwnedRow>> {
         let mut out = vec![];
         for b in keys {
-            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| Ok(crate::order_keys::one_spelling(&datafusion::arrow::compute::cast(c, self.schema.field(i).data_type())?)?)).collect::<Result<Vec<_>>>()?;
+            let cols = b.columns().iter().zip(&self.key).map(|(c, &i)| Ok(crate::sql_order::one_spelling(self.schema.field(i), &datafusion::arrow::compute::cast(c, self.schema.field(i).data_type())?)?)).collect::<Result<Vec<_>>>()?;
             let rows = self.converters[0].convert_columns(&cols)?;
             out.extend(rows.iter().map(|r| r.owned()));
         }
@@ -294,7 +294,9 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
     let seen = lake.visible();
     let before: TableMeta = lake.cat.get(&table_key(view)).await?.context("view without table")?;
     let table = before.schema()?;
-    let answer = Arc::new(Schema::new(table.fields().iter().filter(|f| ![START, END].contains(&f.name().as_str())).cloned().collect::<Vec<_>>()));
+    // (the answer's columns marked as the table holds them, so a jsonb key compares by value; the rows written are `table`'s)
+    let typed = before.typed_schema()?;
+    let answer = Arc::new(Schema::new(typed.fields().iter().filter(|f| ![START, END].contains(&f.name().as_str())).cloned().collect::<Vec<_>>()));
     let stored = match !every && scanned.is_none() {
         true => vec![], // (no step touched a key: only its progress moves)
         false => rerun::old_rows(lake, view, &n.key, scanned.as_ref(), seen).await?,
