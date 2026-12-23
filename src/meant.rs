@@ -162,8 +162,7 @@ fn cut(e: &mut Expr) -> Result<bool> {
     Ok(true)
 }
 
-/// The function a moment is rounded by (`interval_math::in_places`), which a stored text's cast is said again from
-/// (`pg_casts::in_postgres`).
+/// The function a moment is rounded by (`interval_math::in_places`).
 pub(crate) const ROUNDED: &str = "pondra_in_places";
 
 /// `x::TIMESTAMP(1)`, or a TIMESTAMPTZ's, as x's moment rounded to that many digits, as Postgres rounds it: DataFusion cuts what
@@ -185,6 +184,23 @@ fn rounded(e: &mut Expr) -> bool {
         *e = crate::text::cast(std::mem::replace(e, Expr::value(Value::Null)), to);
     }
     true
+}
+
+/// The cast that `rounded` wrote `f` for, as a stored text says it (`pg_casts::in_postgres`): `pondra_in_places(x::TIMESTAMP(6), 1)` is
+/// `x::TIMESTAMP(1)`. None: `f` is no such call.
+pub(crate) fn cast_of(f: &Function) -> Option<Expr> {
+    let FunctionArguments::List(list) = &f.args else { return None };
+    let [FunctionArg::Unnamed(FunctionArgExpr::Expr(moment)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(places)))] = list.args.as_slice() else { return None };
+    let Value::Number(places, _) = &places.value else { return None };
+    let mut moment = moment.clone();
+    let (Expr::Cast { data_type: DataType::Timestamp(held, _), .. } | Expr::TypedString(TypedString { data_type: DataType::Timestamp(held, _), .. })) = &mut moment else { return None };
+    *held = Some(places.parse().ok()?);
+    Some(moment)
+}
+
+/// Whether `e` is already of the type it is cast `to`, one DataFusion has: `rounded`'s own cast, once `cast_of` has said what is in it.
+pub(crate) fn is_cast_to(e: &Expr, to: &DataType) -> bool {
+    matches!(e, Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. }) if data_type == to) && typed(to)
 }
 
 /// The TIMESTAMP type `t` names, of fewer digits past the second than a moment has, by DuckDB's name for one too (TIMESTAMP_S).

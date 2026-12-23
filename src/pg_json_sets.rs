@@ -336,6 +336,16 @@ fn call_of(e: &Expr) -> Option<(&'static Set, Vec<Expr>)> {
     Some((set, args))
 }
 
+/// The call `Set::in_list` wrote `unnest(list)` for, as a stored text says it (`pg_casts::in_postgres`): `unnest(pondra_regexp_matches(…))`
+/// is `regexp_matches(…)`. None: `list` is no list function of ours (`string_to_array` is Postgres's too), or its rows aren't the
+/// call's as they are.
+pub(crate) fn set_call(list: &FunctionArg) -> Option<Expr> {
+    let FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Expr::Function(f))) = list else { return None };
+    let ours = crate::text::object(&f.name);
+    let set = SETS.iter().find(|set| set.list == ours && ours.starts_with("pondra_") && matches!(set.how, How::Items | How::ElementsText | How::ObjectKeys))?;
+    Some(Expr::Function(ast::Function { name: ast::ObjectName::from(vec![ast::Ident::new(set.name)]), ..f.clone() }))
+}
+
 fn is_column(e: &Expr) -> bool { matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) }
 
 /// The first call `wanted` names in `node`, as SQL writes it. A query inside `node` is its own (its calls are allowed

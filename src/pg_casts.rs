@@ -221,6 +221,10 @@ pub(crate) fn in_postgres(s: &mut Statement) -> bool {
                 *data_type = ast::DataType::DoublePrecision;
                 true
             }
+            ast::Expr::Cast { expr, data_type, .. } if crate::meant::is_cast_to(expr, data_type) => {
+                *e = std::mem::replace(expr.as_mut(), ast::Expr::value(ast::Value::Null));
+                true
+            }
             ast::Expr::Function(f) => match literal_of(f) {
                 Some(literal) => {
                     *e = literal;
@@ -252,10 +256,12 @@ fn labels(e: &mut ast::Expr) -> Option<Vec<ast::Expr>> {
     any.then(|| std::mem::take(&mut of.elem))
 }
 
-/// The cast or the array literal that a call of the engine's stands for. None: it is another's.
+/// The cast, the array literal or the set function that a call of the engine's stands for. None: it is another's.
 fn literal_of(f: &ast::Function) -> Option<ast::Expr> {
     let ast::FunctionArguments::List(list) = &f.args else { return None };
     let data_type = match (crate::text::object(&f.name).as_str(), list.args.len()) {
+        (crate::meant::ROUNDED, 2) => return crate::meant::cast_of(f),
+        ("unnest", 1) => return crate::pg_json_sets::set_call(&list.args[0]),
         ("make_array", _) => None,
         ("pondra_uuid", 1) => Some(ast::DataType::Uuid),
         ("pondra_json", 1) => Some(ast::DataType::JSON),
@@ -714,6 +720,9 @@ mod tests {
             ("SELECT 1 FROM t WHERE m = ANY(make_array('ok'::VARCHAR, 'sad'::VARCHAR)) AND k = ANY(make_array(1, 2))", "SELECT 1 FROM t WHERE m IN ('ok', 'sad') AND k = ANY(ARRAY[1, 2])"),
             ("SELECT CAST(a AS DOUBLE)", "SELECT CAST(a AS DOUBLE PRECISION)"),
             ("SELECT pondra_uuids(make_array('x')), pondra_jsonbs(a)", "SELECT CAST(ARRAY['x'] AS UUID[]), CAST(a AS JSONB[])"),
+            ("SELECT CAST(pondra_in_places(now()::TIMESTAMP(6), 0) AS TIMESTAMP(0)), pondra_in_places(CAST(a AS TIMESTAMP(6) WITH TIME ZONE), 2)", "SELECT now()::TIMESTAMP(0), CAST(a AS TIMESTAMP(2) WITH TIME ZONE)"),
+            ("SELECT CAST(pondra_in_places(pondra_in_places(a::TIMESTAMP(6), 1)::TIMESTAMP(6), 3) AS TIMESTAMP(3)), b::TIMESTAMP(1)::TIMESTAMP(0)", "SELECT a::TIMESTAMP(1)::TIMESTAMP(3), b::TIMESTAMP(1)::TIMESTAMP(0)"),
+            ("SELECT (unnest(pondra_regexp_matches(a, '(b)', 'g')))[1], unnest(pondra_jsonb_object_keys(c)), unnest(string_to_array(a, ','))", "SELECT (regexp_matches(a, '(b)', 'g'))[1], jsonb_object_keys(c), unnest(string_to_array(a, ','))"),
             ("SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t", "SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t"),
         ] {
             let mut stmts = crate::parsed::once(sql).unwrap();
