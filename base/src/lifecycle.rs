@@ -95,6 +95,9 @@ pub enum Guest {
     Reads,
     /// It may record writes, so it leads a lake nobody leads (`Cluster::guest`, `sim::cluster::Cluster::guest`).
     Writes,
+    /// It writes rows with one statement: all it commits goes in one file of the catalog's log, so on a lake nobody leads it
+    /// needs no term for it (`cluster::alone`, ADR-098).
+    WritesOnce,
 }
 
 /// The lifecycle of a lake a test opens, with no node around it: a stop or a restart panics, so the test sees it, and

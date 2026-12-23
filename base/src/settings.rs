@@ -483,7 +483,7 @@ pub const CORE: &[Setting] = &[
     node("PONDRA_FUNCTION_CACHE_MB", Mb, Is("256"))
         .on(Topic::Memory, r#"the memory for answers a function keeps with `cache = '…'`. Set, it is their own budget, beside `PONDRA_MEMORY_GB`; unset, they sit inside `PONDRA_MEMORY_GB`"#),
     node("PONDRA_GC_SECS", Secs, No)
-        .on(Topic::Housekeeping, r#"how often the catalog's write-ahead-log objects and old manifests are cleared, and how old they must be. Set it to use one value for both"#)
+        .on(Topic::Housekeeping, r#"how often the catalog's write-ahead-log objects and old manifests are cleared, and how old they must be. Set it to use one value for both. On a bucket a write-ahead-log object always stays a minute at least"#)
         .says_default(r#"`5` for the write-ahead log and `60` for manifests on a local disk; `60` for both on a bucket"#),
     node("PONDRA_HISTORY", Text, No)
         .on(Topic::Access, r#"`off`: this node writes nothing to `pondra.history`, the row every statement leaves"#)

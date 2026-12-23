@@ -73,6 +73,16 @@ pub trait Net: Send + Sync {
     fn reads_fenced(&self) -> bool { false }
 }
 
+/// The time on a bucket's clock as it answered a request, to the second: what its answer says of itself (HTTP's `Date`), in the
+/// extensions of what was read (`object_store::GetResult::extensions`). None from a store with no such clock, a folder's say.
+#[derive(Clone, Copy, Debug)]
+pub struct BucketTime(pub chrono::DateTime<chrono::Utc>);
+
+impl BucketTime {
+    /// As a `Date` header says it (`Wed, 21 Oct 2026 07:28:00 GMT`).
+    pub fn said(date: &str) -> Option<BucketTime> { chrono::DateTime::parse_from_rfc2822(date).ok().map(|at| BucketTime(at.to_utc())) }
+}
+
 /// A store's connector from a `Net` (`Net::connector`), as object_store's builders take one.
 #[derive(Clone, Debug)]
 pub struct StoreConnector(pub Arc<dyn HttpConnector>);
