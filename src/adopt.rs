@@ -156,7 +156,7 @@ mod as_written_tests {
         let md = ParquetMetaDataReader::new().parse_and_finish(&bytes)?;
         let schema = datafusion::parquet::arrow::parquet_to_arrow_schema(md.file_metadata().schema_descr(), md.file_metadata().key_value_metadata())?;
         let meta = TableMeta::made(crate::store::Made { columns: vec![("s".into(), "Utf8".into())], ..Default::default() });
-        let err = partition(&md, &schema, &meta, "s", "f.parquet", 6).await.unwrap_err();
+        let err = partition(&md, &schema, &meta, "s", "f.parquet", 6).unwrap_err();
         assert!(format!("{err:#}").contains("doesn't count the NULLs"), "{err:#}");
         Ok(())
     }
@@ -257,7 +257,7 @@ async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: &
         }
     }
     if let Some(spec) = &meta.partition {
-        (f.part, f.spec) = (partition(&md, &schema, meta, spec, &f.path, rows).await?, meta.spec);
+        (f.part, f.spec) = (partition(&md, &schema, meta, spec, &f.path, rows)?, meta.spec);
     }
     ((f.stats, f.bounds), f.nulls, f.sizes) = (crate::bounds::kept(&ranges, crate::format::typed(lake).await?), Some(nulls), crate::manifest::sizes(&md));
     Ok(f)
@@ -266,7 +266,7 @@ async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: &
 /// The one part a file's rows hold (as `partition::split` names it), by its footer's ranges of the partition's
 /// columns; a file holding more than one is refused by name, and so is any file of a table bucketed by a column: a
 /// bucket isn't in order with its column, so no range says which one the rows are in.
-async fn partition(md: &datafusion::parquet::file::metadata::ParquetMetaData, schema: &Schema, meta: &TableMeta, spec: &str, path: &str, rows: u64) -> Result<String> {
+fn partition(md: &datafusion::parquet::file::metadata::ParquetMetaData, schema: &Schema, meta: &TableMeta, spec: &str, path: &str, rows: u64) -> Result<String> {
     use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
     let parsed = crate::partition::Spec::parse(spec)?;
     ensure!(!parsed.fields.iter().any(|f| matches!(f.transform, crate::partition::Transform::Bucket(_))), "{path}: its footer can't say which bucket ({spec}) its rows are in; a bucketed table takes its rows with INSERT … SELECT");
@@ -294,7 +294,7 @@ async fn partition(md: &datafusion::parquet::file::metadata::ParquetMetaData, sc
         });
     }
     let batch = datafusion::arrow::array::RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), values)?;
-    let parts: Vec<String> = crate::partition::split(spec, vec![batch]).await?.into_iter().map(|(p, _)| p).collect();
+    let parts: Vec<String> = crate::partition::split(spec, vec![batch])?.into_iter().map(|(p, _)| p).collect();
     ensure!(parts.len() == 1, "{path}: it holds rows of more than one partition ({spec}: {}); the table's partition spec, as it publishes it, puts each in a file of its own", parts.join(", "));
     Ok(parts.into_iter().next().expect("one"))
 }
