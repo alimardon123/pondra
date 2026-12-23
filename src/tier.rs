@@ -66,7 +66,7 @@ const FOLD_ROWS: u64 = 4_000_000;
 
 /// The log's bytes (Arrow IPC, compressed) worth a file of their own: a fold of fewer is one node's, one file. Shared out over
 /// the nodes whatever its size, a few thousand rows a round were a tiny file a node, each a write to the bucket and one more
-/// to merge.
+/// to merge. (Rows that compress to almost nothing are one node's too, `FOLD_ROWS` of them at most: about a second's work.)
 const FOLD_EACH: u64 = 8 << 20;
 
 /// Tier one table's log up to segment `hwm`, at most `FOLD_ROWS` at a time (the caller repeats). The leader only decides
