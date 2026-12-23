@@ -612,6 +612,16 @@ pub(crate) fn reads_only(sql: &str) -> bool {
     single_statement(sql).is_some_and(|one| plain_statement(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
+/// What a program's guest is for, by the text it is given (`pondra sql`'s, and the sim's guest).
+pub(crate) fn guest_for(sql: &str) -> crate::node::Guest {
+    use crate::node::Guest;
+    match reads_only(sql) {
+        true => Guest::Reads,
+        false if single_statement(sql).is_some_and(|one| writes_rows(&one)) => Guest::WritesOnce,
+        false => Guest::Writes,
+    }
+}
+
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the

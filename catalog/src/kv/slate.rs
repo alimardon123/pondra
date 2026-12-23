@@ -109,11 +109,17 @@ const LOG_IN_FLIGHT: usize = 32;
 /// missing (SlateDB's collector takes the log's files before the newest manifest's replay point and keeps the one at it,
 /// so a file it took after `mark` shows as a hole here), there are more than `LOG_FILES` files or more than `WHOLE_KEPT` bytes of them, or an
 /// entry is a merge (the catalog writes none). Errors when a file cannot be read (one collected meanwhile).
-pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Log>, Error>> {
+pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Log>, Error>> { log_after_telling(store, mark, None) }
+
+/// `log_after`, which sends to `told` once the files are listed (`kv::view_then`).
+pub(super) fn log_after_telling(store: Store, mark: u64, told: Option<super::Listed>) -> BoxFuture<'static, Result<Option<Log>, Error>> {
     Box::pin(async move {
         use futures::{StreamExt, TryStreamExt};
         use object_store::ObjectStoreExt;
         let listed: Vec<object_store::ObjectMeta> = store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(LOG_FILES + 1).try_collect().await.map_err(|e| Error::new(false, e))?;
+        if let Some(told) = told {
+            let _ = told.send(()); // (nobody waits any more: as well)
+        }
         // (a file's id is in its name; anything else in the folder means the log is not what it should be)
         let mut files = Vec::with_capacity(listed.len());
         for m in &listed {

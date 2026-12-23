@@ -2313,7 +2313,7 @@ mod tests {
         let view = kv::view(&first.store).await;
         assert!(view.is_some(), "the lake's view");
         let lake = open(view).await?;
-        lake.cat.answer_staged();
+        lake.cat.answer_staged(true);
         let (before, committed) = (files(lake.clone()).await, lake.cat.committed());
         lake.cat.commit(vec![("x/1".to_string(), b"1".to_vec())], &[]).await?;
         lake.cat.commit(vec![("x/2".to_string(), b"1".to_vec())], &[]).await?;
@@ -2334,6 +2334,10 @@ mod tests {
 
     impl kv::Viewed for Flaky {
         fn last(&self) -> u64 { 0 }
+
+        fn behind(&self) -> u64 { 0 }
+
+        fn due(&self) -> bool { false }
 
         fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> futures::future::BoxFuture<'static, Result<Arc<dyn kv::Kv>, kv::Error>> {
             Box::pin(async move { Ok(Arc::new(Once(kv::writer(store, &lake, cache_dir, local, node).await?, self.0)) as Arc<dyn kv::Kv>) })

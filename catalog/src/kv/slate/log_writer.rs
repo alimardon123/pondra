@@ -49,15 +49,15 @@ struct Seen {
 /// The catalog as a reader of one view sees it: the newest snapshot, with the log after its mark laid over it, and the
 /// bytes of the log's last commit. None when that can't be had (no snapshot, a gap in the log or too much of it, no
 /// commit to seed the staged database with) or the lake has a torn move, which is refused where the store is opened.
-/// The caller opens the store whole then.
-async fn view(store: &Store) -> Option<Seen> {
+/// The caller opens the store whole then. `told` is sent to once the log's files are listed (`kv::view_then`).
+async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
     let (read, unmoved) = tokio::join!(
         snapshot::read(store, |mark| {
             let store = store.clone();
             Box::pin(async move {
                 // (the bytes of the mark's own file are asked for beside the snapshot's read: the seed when the log has no
                 // commit after the mark)
-                let (log, at) = tokio::join!(slate::log_after(store.clone(), mark), file_at(&store, mark));
+                let (log, at) = tokio::join!(slate::log_after_telling(store.clone(), mark, told), file_at(&store, mark));
                 Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
             })
         }),
@@ -79,13 +79,23 @@ async fn file_at(store: &Store, id: u64) -> Option<Bytes> {
 impl kv::Viewed for Seen {
     fn last(&self) -> u64 { self.last }
 
+    fn behind(&self) -> u64 { self.last.saturating_sub(newest(&self.names)) }
+
+    fn due(&self) -> bool { folds(self.last, self.last + 1) }
+
     fn open(self: Box<Self>, store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
         Box::pin(async move { open(*self, store, &lake, cache_dir, local, node).await })
     }
 }
 
 /// `view`, as the catalog's store gives it (`kv::view`).
-pub(super) fn seen(store: Store) -> BoxFuture<'static, Option<kv::View>> { Box::pin(async move { view(&store).await.map(|v| Box::new(v) as kv::View) }) }
+pub(super) fn seen(store: Store, told: Option<kv::Listed>) -> BoxFuture<'static, Option<kv::View>> { Box::pin(async move { view(&store, told).await.map(|v| Box::new(v) as kv::View) }) }
+
+/// The mark of the newest of the snapshots `names`: 0 for none.
+fn newest(names: &[Name]) -> u64 { names.iter().map(|n| n.mark).max().unwrap_or(0) }
+
+/// Does a log that grows from file `from` to file `to` pass a multiple of `FOLD` (`LogWriter::crowded`)?
+fn folds(from: u64, to: u64) -> bool { from / FOLD != to / FOLD }
 
 /// The catalog for a one-off writer over `view` (ADR-094, point 4), which `kv::proven` returned. Its staged database replays the view's seed as its first log file, so its sequence numbers follow the lake's.
 async fn open(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<dyn Kv>, Error> { Ok(open_log(view, store, lake, cache_dir, local, node).await? as Arc<dyn Kv>) }
@@ -96,6 +106,7 @@ async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBu
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
     let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1 });
+    let snapshotted = newest(&names);
     let db = slate::staged(staged.clone(), lake, &node).await?;
     Ok(Arc::new(LogWriter {
         all: Mutex::new(Some(all)),
@@ -103,7 +114,7 @@ async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBu
         staged,
         names: Arc::new(Mutex::new(names)),
         mark: last,
-        snapshotted: Arc::new(AtomicU64::new(last)),
+        snapshotted: Arc::new(AtomicU64::new(snapshotted)),
         published: Arc::new(tokio::sync::watch::Sender::new(0)),
         followed: AtomicBool::new(false),
         store,
@@ -210,7 +221,7 @@ struct LogWriter {
     staged: Arc<Staged>,
     names: Arc<Mutex<Vec<Name>>>, // the snapshots there, by name, as this writer knows them (`snapshot`)
     mark: u64, // the view's last log file
-    snapshotted: Arc<AtomicU64>, // the log's last file at the last snapshot written (the view's last at first)
+    snapshotted: Arc<AtomicU64>, // the log's last file at the last snapshot written (at first, the newest there: `newest`)
     published: Arc<tokio::sync::watch::Sender<u64>>, // the newest manifest of the store; the whole store tells it too once it opens
     followed: AtomicBool, // a node follows this leader's commits (`followed`): the store opens at the next `tend`
     store: Store,
@@ -373,7 +384,7 @@ impl Kv for LogWriter {
     fn crowded(&self) -> bool {
         match self.whole.get() {
             Some(whole) => whole.crowded(),
-            None => self.staged.put.last() / FOLD != self.mark / FOLD,
+            None => folds(self.mark, self.staged.put.last()),
         }
     }
 
@@ -454,6 +465,8 @@ impl Charged for LogWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn view(store: &Store) -> Option<Seen> { super::view(store, None).await }
     use crate::terms;
 
     /// A lake whose catalog a leader wrote: `keys` committed, snapshotted at the log's last file, and closed.

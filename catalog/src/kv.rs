@@ -36,7 +36,7 @@ pub(crate) struct Backend {
     pub name: &'static str,
     pub writer: fn(crate::store::Store, String, Option<std::path::PathBuf>, bool, Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
     pub reader: fn(crate::store::Store, bool, Option<std::path::PathBuf>, std::time::Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
-    pub view: fn(crate::store::Store) -> BoxFuture<'static, Option<View>>,
+    pub view: fn(crate::store::Store, Option<Listed>) -> BoxFuture<'static, Option<View>>,
     pub fenced: &'static str,
 }
 
@@ -48,24 +48,44 @@ pub type View = Box<dyn Viewed>;
 pub trait Viewed: Send {
     /// The number of the log's last file in it.
     fn last(&self) -> u64;
+    /// The log's files after its newest snapshot: each is read again by every reader until a newer one is written.
+    fn behind(&self) -> u64;
+    /// The writer of the log's next file has the store's upkeep to do (`Kv::crowded`).
+    fn due(&self) -> bool;
     /// The store as a leader opens it, over this view of it.
     fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>;
 }
 
-/// The catalog as it stands in `store`. None where that can't be had: whoever leads opens the store whole then.
-pub async fn view(store: &crate::store::Store) -> Option<View> { (backend(DEFAULT).ok()?.view)(store.clone()).await }
+/// Told once the log's files are listed (`view_then`).
+pub(crate) type Listed = tokio::sync::oneshot::Sender<()>;
 
-/// The view a new leader may go on from without opening the store (ADR-094, point 2): one that ends at `left`, where the
+/// The catalog as it stands in `store`. None where that can't be had: whoever leads opens the store whole then.
+pub async fn view(store: &crate::store::Store) -> Option<View> { (backend(DEFAULT).ok()?.view)(store.clone(), None).await }
+
+/// `view`, with `then` begun once the log's files are listed, beside the reading of them: what `then` finds is newer than
+/// every file in the view (ADR-098, point 1). None for either that can't be had.
+pub async fn view_then<T>(store: &crate::store::Store, then: impl std::future::Future<Output = T>) -> (Option<View>, Option<T>) {
+    let Ok(backend) = backend(DEFAULT) else { return (None, None) };
+    let (listed, heard) = tokio::sync::oneshot::channel();
+    let then = async {
+        heard.await.ok()?;
+        Some(then.await)
+    };
+    futures::join!((backend.view)(store.clone(), Some(listed)), then)
+}
+
+/// The view a new leader may go on from without opening the store (ADR-094, point 2): one that ends at `left` or after it, where the
 /// leader before said its log ends, so no write of that term or of one before can come after it (`terms::log_left_at`, read
 /// once our claim is in). A view read before that leader's last commit landed is read again, now that we lead. None: the
 /// leader before didn't say (it was killed, or is of an older release), so it may still write, and the store is opened
 /// whole, which shuts it out.
 pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store::Store) -> Option<View> {
     let (seen, left) = (seen?, left?);
-    if seen.last() == left {
+    // (files after `left` are of writers that took no term, each whole: ADR-098, point 7)
+    if seen.last() >= left {
         return Some(seen);
     }
-    view(store).await.filter(|v| v.last() == left)
+    view(store).await.filter(|v| v.last() >= left)
 }
 
 /// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
@@ -195,7 +215,7 @@ impl Error {
     }
 
     /// A newer writer fenced this one out: it is closed, and says so in `FENCED`'s words.
-    pub(crate) fn fenced(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+    pub fn fenced(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Error { closed: true, fenced: true, gone: false, source: source.into() }
     }
 

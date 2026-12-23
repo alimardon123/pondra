@@ -71,6 +71,11 @@ pub async fn latest(store: &Store) -> Result<Option<Term>> {
     Ok(Some(record(store, &newest).await?))
 }
 
+/// The number of the newest term (`latest` without its record).
+pub async fn newest(store: &Store) -> Option<u64> { number(&newest_listed(store).await.ok()??) }
+
+fn number(record: &Path) -> Option<u64> { record.filename()?.parse().ok() }
+
 /// The newest term's record in the listing, which names it by its number (`cluster/term/{n:020}`).
 async fn newest_listed(store: &Store) -> Result<Option<Path>> {
     let metas: Vec<_> = store.list(Some(&Path::from("cluster/term"))).try_collect().await?;
@@ -601,25 +606,25 @@ pub enum Holder {
 /// The lake's holder now (`Holder`). The newest term's record and its mark are read side by side, one round trip and not
 /// two: the listing names the term by its number, and the mark is named by it too. (A node's start, a guest and a
 /// one-off writer each look here first.)
-pub async fn holder(store: &Store, node: Option<At<'_>>) -> Result<Holder> {
-    let Some(newest) = newest_listed(store).await? else { return Ok(Holder::Free(None)) };
-    let n = newest.filename().and_then(|f| f.parse::<u64>().ok());
-    let (t, mark) = futures::join!(record(store, &newest), async {
-        match n {
-            Some(n) => Some(store.head(&mark_of(n)).await),
-            None => None,
-        }
-    });
+pub async fn holder(store: &Store, node: Option<At<'_>>) -> Result<Holder> { Ok(holder_beside(store, node, |_| std::future::ready(())).await?.0) }
+
+/// `holder`, with `beside` of the newest term's number run beside the reads of its record and its mark.
+pub async fn holder_beside<T, F: std::future::Future<Output = T>>(store: &Store, node: Option<At<'_>>, beside: impl FnOnce(u64) -> F) -> Result<(Holder, Option<T>)> {
+    let Some(newest) = newest_listed(store).await? else { return Ok((Holder::Free(None), None)) };
+    let n = number(&newest);
+    let of = |n: u64| async move { store.head(&mark_of(n)).await };
+    let (t, mark, beside) = futures::join!(record(store, &newest), futures::future::OptionFuture::from(n.map(of)), futures::future::OptionFuture::from(n.map(beside)));
     let t = t?;
     let alive = match mark {
         Some(mark) if n == Some(t.n) => !gone_here(&t, claims_of(node)) && !deaf_here(store, &t) && marked(store, &t, mark, node).await,
         _ => alive(store, &t, node).await, // (a record not named by its number: its mark read after it)
     };
-    Ok(match alive {
+    let holder = match alive {
         true if t.addr.is_empty() => Holder::Recording(t),
         true => Holder::Led(t),
         false => Holder::Free(Some(t)),
-    })
+    };
+    Ok((holder, beside))
 }
 
 /// The leader of term `n` stops, drained (`drain.rs`): it says so (`cluster/left/{n}`), so its
@@ -644,7 +649,22 @@ pub async fn stepped_down(store: &Store, n: u64) -> bool { store.head(&left_by(n
 
 /// The number of the log's last file as the leader of term `n` left it, if it said so (`step_down`): nothing of that term
 /// or of one before comes after it, now or later. None: it is still there, was killed, or didn't close whole.
-pub async fn log_left_at(store: &Store, n: u64) -> Option<u64> { std::str::from_utf8(&store.get(&left_by(n)).await.ok()?.bytes().await.ok()?).ok()?.parse().ok() }
+pub async fn log_left_at(store: &Store, n: u64) -> Option<u64> { log_end(store.get(&left_by(n)).await.ok()?).await }
+
+async fn log_end(left: object_store::GetResult) -> Option<u64> { std::str::from_utf8(&left.bytes().await.ok()?).ok()?.parse().ok() }
+
+/// `log_left_at`, which also reads the bucket's clock by its answer (`net::BucketTime`), for a writer that claims nothing to read it
+/// by (`read_clock`): its catalog ticks on the bucket's time all the same. None too where the answer tells no time.
+/// (The bucket answered between the two times this machine's clock had: only what is outside of them is a clock that is
+/// off, so an answer heard late is none.)
+pub async fn log_left_at_by(store: &Store, n: u64, node: At<'_>) -> Option<u64> {
+    let sent = chrono::DateTime::from_timestamp_micros(node.wall_us() as i64)?;
+    let left = store.get(&left_by(n)).await.ok()?;
+    let heard = chrono::DateTime::from_timestamp_micros(node.wall_us() as i64)?;
+    let crate::net::BucketTime(at) = *left.extensions.get()?;
+    read_clock(node, at, at.clamp(sent, heard.max(sent)).timestamp_micros() as u64);
+    log_end(left).await
+}
 
 #[cfg(test)]
 mod tests {

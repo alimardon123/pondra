@@ -2947,6 +2947,29 @@ impl Lake {
         futures::join!(futures::future::OptionFuture::from(write), let_go);
     }
 
+    /// The catalog as it was opened, written as a snapshot beside whatever comes next (`term`: the lake's newest). It is taken before
+    /// this returns, so nothing that this writer commits is in it, and it is true whatever becomes of that. An error is
+    /// printed. For a writer that finds many files after the last one (`kv::Viewed::behind`, ADR-098 point 8).
+    pub async fn snapshot_beside(self: &Arc<Self>, term: u64) -> tokio::task::JoinHandle<()> {
+        let (told, taken) = tokio::sync::oneshot::channel::<()>();
+        let me = self.clone();
+        let written = self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move {
+            let written = match me.cat.snapshot_taken(term).await {
+                Ok(Some(write)) => {
+                    let _ = told.send(());
+                    write.await
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                eprintln!("the catalog's snapshot beside a write: {e:#}");
+            }
+        });
+        let _ = taken.await;
+        written
+    }
+
     /// `writer`: the leader. `streamed`: a follower, which also gets every commit streamed from
     /// the leader, so its own catalog view only needs the leader's checkpoints (no log replay).
     /// What opening a folder with no catalog says (a follower of a leader still making one waits).
@@ -3077,6 +3100,10 @@ impl Lake {
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             while let Some((handle, id)) = in_bucket.recv().await {
                 if let Err(e) = handle.durable().await {
+                    if e.closed() && lake.upgrade().is_some_and(|l| l.cat.staged.load(Relaxed)) {
+                        // (another writer's file came before the one a program of one statement wrote, so nothing of it is in: it runs again)
+                        lives.restart("another writer was first", &[]);
+                    }
                     return unsure("a catalog commit", &e.into(), &*lives);
                 }
                 let Some(lake) = lake.upgrade() else { return };
@@ -4679,10 +4706,20 @@ impl Catalog {
         a.1.iter().filter(|m| a.0.get(*m).is_some_and(|&(first, upto)| (first..=upto).contains(&id))).count()
     }
 
-    /// A program of one statement: its commits are answered as the store takes them, and are in the bucket once somebody waits
+    /// A program of one statement (`on`): its commits are answered as the store takes them, and are in the bucket once somebody waits
     /// for that (`wait_durable`), which its end does before anything prints (`Node::finish`, ADR-098). So all it wrote goes in
-    /// one file of the log.
-    pub fn answer_staged(&self) { self.staged.store(true, Relaxed); }
+    /// one file of the log. Off again before it answers anybody else.
+    pub fn answer_staged(&self, on: bool) { self.staged.store(on, Relaxed); }
+
+    /// A leader that lives, as it starts: a file of its own is in the log before it answers anybody (ADR-098, point 5). A writer that takes no term may have looked at the lake just before this leader's claim: its file would have the same number, so one of the
+    /// two is refused, and none lands unknown to a leader that answers. A store opened whole has put its fence there.
+    pub async fn begin(&self) -> Result<()> {
+        if self.kv.snapshot_apart() {
+            self.commit(vec![], &[]).await?;
+            self.wait_durable(self.committed()).await;
+        }
+        Ok(())
+    }
 
     /// Leader: wait until write `id` is in the bucket.
     pub async fn wait_durable(&self, id: u64) {
@@ -5464,7 +5501,7 @@ impl Catalog {
     }
 
     /// `snapshot`, its object still to be written: by what this returns, None when there is nothing to write.
-    async fn snapshot_taken(&self, term: u64) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
+    pub async fn snapshot_taken(&self, term: u64) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
         if !self.kv.is_writer() {
             return Ok(None);
         }

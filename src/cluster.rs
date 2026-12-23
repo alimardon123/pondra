@@ -27,7 +27,7 @@ use crate::members::{self, Members};
 use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
-use crate::terms::{alive, claim, claim_beside, deaf, gone_here, holder, latest, listen, lock_dir, lock_path, log_left_at, mark_alive, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
+use crate::terms::{alive, claim, claim_beside, deaf, gone_here, holder, holder_beside, latest, listen, lock_dir, lock_path, log_left_at, log_left_at_by, mark_alive, newest, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -75,8 +75,30 @@ pub struct Cluster {
     /// A guest that writes through the bucket's inbox (`inboxed`): it reads as a reader does, and its writes go to the
     /// leader through the inbox, since the leader doesn't answer from here (`write::by_inbox`).
     by_inbox: bool,
+    /// A writer that took no term: when it looked at the lake (`alone`). None: any other.
+    look: Option<Look>,
     /// The node it is (`node_state.rs`): its lifecycle, and its claims' lock files (`Claims`).
     node: Arc<crate::node_state::NodeState>,
+}
+
+/// When a writer that takes no term looked at the lake (`alone`), before its first request, on both of the machine's clocks: one
+/// stands still while the machine sleeps, the other may be set back.
+#[derive(Clone, Copy)]
+pub(crate) struct Look {
+    began: Instant,
+    wall_ms: u64,
+}
+
+impl Look {
+    /// Its file goes out by itself while the look is younger than this. An older one claims the next term first (`Cluster::late`).
+    pub(crate) const FRESH: Duration = Duration::from_secs(40);
+    /// Its file is known to be in the log when the write's answer came before this: under the minute that the collector leaves
+    /// each file of the log (`kv::slate`'s `collector`), so the number it took was never another's before it.
+    pub(crate) const SURE: Duration = Duration::from_secs(50);
+
+    fn now() -> Look { Look { began: Instant::now(), wall_ms: now_ms() } }
+
+    pub(crate) fn age(&self) -> Duration { self.began.elapsed().max(Duration::from_millis(now_ms().saturating_sub(self.wall_ms))) }
 }
 
 impl Cluster {
@@ -178,10 +200,25 @@ impl Cluster {
     /// A lake on a read-only reach (`write::across`) is refused by `Node::start` before this runs.
     /// A writer that leads comes with the catalog as it stands, when it may go on from it without opening the store (`claimed`).
     pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<kv::View>)> {
-        let writes = guest == Guest::Writes;
+        let writes = guest != Guest::Reads;
         let not_led = || anyhow::anyhow!("the node that serves this store doesn't lead it or answer from here, and a write can't go another way: start it, or read");
+        // (a third try after two lost races claims: whoever writes beside it then waits for it)
+        let mut seen = None;
+        if guest == Guest::WritesOnce && may_lead && crate::store::place(lake)? == crate::store::Place::Bucket && node.settings.parse::<u32>("PONDRA_TRIES").unwrap_or(0) < 2 {
+            let (found, alone) = alone(store, node.at(lake)).await?;
+            if let (Holder::Free(Some(t)), Some((look, view))) = (&found, alone) {
+                let mut writer = made("", Term { addr: String::new(), ..t.clone() }, false, true, false, (false, false), node.clone());
+                Arc::get_mut(&mut writer).expect("made just now: no other handle").look = Some(look);
+                return Ok((writer, Some(view)));
+            }
+            seen = Some(found);
+        }
         loop {
-            match holder(store, Some(node.at(lake))).await? {
+            let found = match seen.take() {
+                Some(found) => found,
+                None => holder(store, Some(node.at(lake))).await?,
+            };
+            match found {
                 Holder::Led(t) => {
                     let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
@@ -218,6 +255,14 @@ impl Cluster {
             }
         }
     }
+
+    /// When this writer looked at the lake, if it took no term (`alone`).
+    pub(crate) fn look(&self) -> Option<Look> { self.look }
+
+    /// A writer that took no term, and whose look is too old for its write to go out by itself (`Look::FRESH`): it claims the term
+    /// after the one it looked at. Only a leader folds the log and collects its files, so with that term free nothing it saw has
+    /// gone, and from here it is a one-off writer like any other. None: the lake has been led since, so it starts over.
+    pub(crate) async fn late(&self, store: &Store, lake: &str) -> Result<Option<u64>> { Ok(claim(store, self.leader.n + 1, "", self.node.at(lake)).await?.map(|t| t.n)) }
 
     /// Leader side of a heartbeat: our term and the live members, or nothing while this leader
     /// can't reach the bucket (the follower takes over: `follow`). (`said`: the follower's release
@@ -701,6 +746,30 @@ async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
     }
 }
 
+/// The lake's holder, and where nobody holds it and it was left whole, the catalog as it stands with when this was looked at: a
+/// write that is one file of the catalog's log needs no term then (ADR-098). The log's own create condition decides
+/// who writes next, and the terms are listed once more after the log's files are: a leader claims before it writes any, so
+/// one whose file is in the view is seen. None where the newest leader didn't say where its log ends, where something waits in the
+/// inbox, or where the store's upkeep is due with the next file: the writer claims, and does them.
+async fn alone(store: &Store, at: crate::node_state::At<'_>) -> Result<(Holder, Option<(Look, kv::View)>)> {
+    let look = Look::now();
+    let held = holder_beside(store, Some(at), |n| log_left_at_by(store, n, at));
+    let seen = async { futures::join!(kv::view_then(store, newest(store)), crate::inbox::empty(store)) };
+    let (held, ((view, last), empty)) = match futures::future::select(std::pin::pin!(held), std::pin::pin!(seen)).await {
+        futures::future::Either::Left((held, seen)) => match held? {
+            held @ (Holder::Free(Some(_)), Some(Some(_))) => (held, seen.await),
+            (held, _) => return Ok((held, None)), // (led, or left in a way that asks for a claim: known already, so nothing is waited for)
+        },
+        futures::future::Either::Right((seen, held)) => (held.await?, seen),
+    };
+    let (holder, left) = held;
+    let whole = match (&holder, left.flatten(), &view) {
+        (Holder::Free(Some(t)), Some(left), Some(view)) => empty && last.flatten() == Some(t.n) && view.last() >= left && !view.due(),
+        _ => false,
+    };
+    Ok((holder, view.filter(|_| whole).map(|view| (look, view))))
+}
+
 /// Claims term `before + 1` for `addr` (empty for a one-off writer), and reads the catalog as it stands beside the claim
 /// (`kv::view`: three reads in turn, no longer than the claim's own two writes), with where the leader before said its log
 /// ends. The view comes with the term where the two agree, so the leader may go on from it without opening the store
@@ -720,7 +789,7 @@ fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bo
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, look: None, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.
