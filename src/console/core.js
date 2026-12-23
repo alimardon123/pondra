@@ -152,7 +152,7 @@ const hooks = new Map();
  * and 'close' (a document's tab), 'active' (the document in front). */
 export function on(event, fn) { (hooks.get(event) || hooks.set(event, []).get(event)).push(fn); }
 export function emit(event, ...args) { for (const fn of hooks.get(event) || []) { try { fn(...args); } catch (e) { console.error(`pondra: ${event}:`, e); } } }
-export const R = { views: [], docs: [], kinds: new Map(), renderers: [], actions: [], nav: [], commands: new Map(), keys: [], helpers: {} }; // (helpers: what the shell offers the other modules)
+export const R = { views: [], docs: [], kinds: new Map(), renderers: [], actions: [], nav: [], commands: new Map(), keys: [], helpers: {} }; // (what the shell offers the other modules)
 export const byOrder = (a, b) => (a.order ?? 50) - (b.order ?? 50);
 const put = (list, o) => list.filter(x => x.id !== o.id).concat(o).sort(byOrder);
 /** Draw the regions again once (the shell sets how: registrations may come after it starts). */
@@ -182,7 +182,7 @@ export const register = {
   key(o) { R.keys = R.keys.filter(x => x.keys !== o.keys || x.group !== o.group).concat(o); shell.redraw(); },
   /** A kind of job, a section of Jobs: `{ id, title, load() → items, item(x) → element, empty, order }` (schedules; flows). */
   jobKind(o) { R.jobKinds = put(R.jobKinds || [], o); },
-  /** A section of Settings: `{ id, title, group, icon, about, rows() → [[label, about, control]], order }` (an enterprise build's users, tokens, audit). */
+  /** A Settings section: `{ id, title, group, icon, about, rows() → [[label, about, control]], order }`. */
   setting(o) { R.settings = put(R.settings || [], o); },
   /** A kind of object in the Data tree, a group under the lake: `{ id, title, icon, order, list(), item(x) → { name, icon, meta, title }, menu(x) → items, create() → SQL }` (users and roles, flows). */
   objectKind(o) { R.objectKinds = put(R.objectKinds || [], o); shell.redraw(); },
@@ -195,12 +195,11 @@ export const register = {
 export const T = { fetch: (url, init) => fetch(url, init), token: () => store.get('pondra.token'), headers: () => (OWNER ? { 'x-pondra-owner': OWNER } : {}) };
 const OWNER = (() => { try { const k = new URLSearchParams(location.hash.slice(1)).get('key'); if (k) { sessionStorage.setItem('pondra.owner', k); history.replaceState(null, '', location.pathname + location.search); } return sessionStorage.getItem('pondra.owner'); } catch { return null; } })();
 export function configure(o) { Object.assign(T, o); }
-// A sign-in through a provider ends at this address with its session, or why it failed, in the fragment: sso.js,
-// loaded only then, takes it. What failed is returned for console.js's start to say, once the sign-in dialog exists.
+// A sign-in through a provider ends here with its session, or why it failed, in the fragment: sso.js, loaded only then, takes it. What failed is said by console.js's start.
 export const SSO_WHY = /[#&]pondra_(session|error)=|[?&]pondra_sso=/.test(location.hash + location.search) ? (await import('./sso.js')).back(store) : null;
 
 // ------------------------------------------------------------------ the page's state
-export const MODE = document.documentElement.dataset.mode; // lake: one lake (serve --lake); lakes: a folder of lakes, its databases
+export const MODE = document.documentElement.dataset.mode; // lake: one lake; lakes: a folder of lakes, its databases
 // (the page's own queries: History leaves them out by this form)
 export const SESSION = 'console-' + [...crypto.getRandomValues(new Uint8Array(12))].map(b => b.toString(16).padStart(2, '0')).join('');
 let tabs = 0;
@@ -222,7 +221,7 @@ export class Failure extends Error { constructor(message, status) { super(messag
 export const failed = (e, stopped = 'Stopped waiting. (A statement already on its way may still finish on the node.)') => ({ kind: 'error', message: e.name === 'AbortError' ? stopped : e.message, notices: [] });
 export const ask = { token() {} }; // (the sign-in dialog of the shell)
 
-// (the sessions a node said it holds, by base and session: their requests say so, `x-pondra-held`)
+// (the sessions a node holds, by base and session: sent with `x-pondra-held`)
 const held = new Set();
 export async function call(path, { method = 'GET', body, headers = {}, signal, root = false, session = SESSION } = {}) {
   const at = root ? '' : base(), key = at + session;
@@ -236,10 +235,13 @@ export async function call(path, { method = 'GET', body, headers = {}, signal, r
     if (e.name === 'AbortError') throw e;
     throw new Failure(`The node did not answer (${e.message}). Is it still running?`, 0);
   }
-  // (a node that no longer holds the session refuses, 08006, without saying `held`: the key goes)
+  // (08006 without `held`: the node no longer holds it, so the key goes)
   if (/^\/sql\b(?!\/)/.test(path)) {
     if (r.headers.get('x-pondra-session')) held.add(key);
-    else if (r.ok || r.headers.get('x-pondra-sqlstate') === '08006') held.delete(key);
+    else if (r.ok || r.headers.get('x-pondra-sqlstate') === '08006') {
+      held.delete(key);
+      if (!r.ok) S.docs.filter(d => d.session === session).forEach(d => d.session = null); // (its node is gone: the next statement is a new session)
+    }
   }
   if (r.ok) return r;
   const text = (await r.text()).trim() || `${r.status} ${r.statusText}`;
@@ -251,13 +253,13 @@ export async function call(path, { method = 'GET', body, headers = {}, signal, r
 export async function run(sql, signal, params, page, session) {
   // (a page's rows: what Settings says for what the user runs; 10,000 else)
   const at = '/sql?format=typed' + (page ? '&rows=' + page : '');
-  const r = params && Object.keys(params).length // (values for its $names: bound on the node, never pasted in)
+  const r = params && Object.keys(params).length // (its $names' values, bound on the node, never pasted in)
     ? await call(at, { method: 'POST', body: JSON.stringify({ sql, params }), headers: { 'content-type': 'application/json' }, signal, session })
     : await call(at, { method: 'POST', body: sql, headers: { 'content-type': 'text/plain; charset=utf-8' }, signal, session });
   let notices = [];
   try { notices = JSON.parse(r.headers.get('x-pondra-notices') || '[]'); } catch { /* (none) */ }
   const v = await r.json();
-  if (v && Array.isArray(v.columns) && Array.isArray(v.rows)) return { kind: 'rows', columns: v.columns, rows: v.rows, total: v.total ?? v.rows.length, pages: v.pages, notices }; // (pages: its other rows' id on the node)
+  if (v && Array.isArray(v.columns) && Array.isArray(v.rows)) return { kind: 'rows', columns: v.columns, rows: v.rows, total: v.total ?? v.rows.length, pages: v.pages, notices }; // (pages: the node's id for the rest)
   return { kind: 'done', value: v, notices };
 }
 /** A query's rows as objects (the console's own queries). */
@@ -298,7 +300,7 @@ export const renamed = (d, name) => import('./rename.js').then(m => m.renameDoc(
 export function nameField(d, shown, id) {
   let value = shown(), busy;
   const input = h('input', { class: 'docname', id, value, spellcheck: 'false', 'aria-label': 'Name', title: 'Its name: click to rename it' });
-  const commit = () => d.naming = busy ||= (async () => { const to = input.value.trim(); if (to && to !== value) await d.rename(to); input.value = value = shown(); busy = null; })(); // (a save waits for it)
+  const commit = () => d.naming = busy ||= (async () => { const to = input.value.trim(); if (to && to !== value) await d.rename(to); input.value = value = shown(); busy = null; })(); // (waits for a save)
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
     else if (e.key === 'Escape') { input.value = value; input.blur(); }
@@ -323,7 +325,7 @@ export const ident = s => /^[a-z_][a-z0-9_]*$/.test(s) && !RESERVED.has(s.toUppe
 export const quote = s => "'" + String(s).replace(/'/g, "''") + "'";
 /** The database the page's statements run in (a server's database is the lake of that name). */
 export const home = () => S.lake || S.db;
-/** A table's name as a query here writes it: `t`, `schema.t`, or `lake.schema.t` for an attached lake's. */
+/** A table's name as a query writes it: `t`, `schema.t`, `lake.schema.t`. */
 export const qualified = (c, s, t) => [c !== home() ? c : null, c !== home() || s !== 'public' ? s : null, t].filter(Boolean).map(ident).join('.');
 /** A lake file as SQL reads it (whoever reads the lake reads its files). */
 export const DATA = /\.(parquet|pq|csv|tsv|json|jsonl|ndjson)$/i;

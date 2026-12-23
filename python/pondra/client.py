@@ -400,6 +400,8 @@ class Pondra:
                 self._holds(session, url, path, e.headers, error)
                 unrun = e.code == 503 and e.headers.get("retry-after") or code == "57P03"  # (stopping, or a leader cut off: it ran nothing)
                 if not (unrun or again and (e.code in (502, 504) or code in _TRY_AGAIN)):
+                    if held and self._held is None:  # (`_holds` took the pin off: the session is lost, and a node may still have its transaction)
+                        self._new_session(session)
                     raise error from None
                 if held and _says_held(e.headers):  # (the node holding it answered: what it ran or didn't is its own error)
                     raise error from None

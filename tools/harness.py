@@ -10500,6 +10500,24 @@ const run = {
     await db.sql(INS);
     return { err, held, session, s0, after: db.held };
   },
+  async "7"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s0 = db.session;
+    let err = null;
+    try { await db.sql("COMMIT"); } catch (e) { err = fail(e); }
+    const held = db.held, session = db.session;
+    await db.sql(INS);
+    return { err, held, session, s0 };
+  },
+  async "8"(u) {
+    const db = new Pondra(u);
+    await db.sql("BEGIN");
+    const s0 = db.session;
+    let err = null;
+    try { await db.sql("COMMIT"); } catch (e) { err = fail(e); }
+    return { err, held: db.held, session: db.session, s0 };
+  },
   async "3"(u) {
     const db = new Pondra(u);
     await db.sql("BEGIN");
@@ -10603,6 +10621,25 @@ def _temps_held(checks):
         checks["Python: a 08006 the node doesn't say it holds: no ROLLBACK is sent"] = \
             getattr(err, "sqlstate", None) == "08006" and len(A.log) == 2 and B.log == []
 
+        # a COMMIT is not sent again: refused 08006 without the holder's word, it is raised once, and the session is lost with it
+        A, B = pair([BEGIN_HELD, (503, GONE, "{}"), OK])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s0 = con.session
+        err = _raised(lambda: con.sql("COMMIT"))
+        con.sql("INSERT INTO t VALUES (2)")
+        checks["Python: a COMMIT the node refuses 08006 without saying it holds is sent once and raised; the next statement is a new session without x-pondra-held, and B gets nothing"] = \
+            getattr(err, "sqlstate", None) == "08006" and [x["body"] for x in A.log] == ["BEGIN", "COMMIT", "INSERT INTO t VALUES (2)"] and \
+            con.session != s0 and A.log[-1]["session"] == con.session and A.log[-1]["held"] is None and B.log == []
+
+        A, B = pair([BEGIN_HELD, (503, {**HELD, **GONE}, "{}")])
+        con = pondra.connect([A.url, B.url], echo=False)
+        con.sql("BEGIN")
+        s0 = con.session
+        err = _raised(lambda: con.sql("COMMIT"))
+        checks["Python: a COMMIT the holder refuses 08006 and says it holds is raised once; the session and the pin stay"] = \
+            getattr(err, "sqlstate", None) == "08006" and len(A.log) == 2 and con.session == s0 and con._held == A.url and B.log == []
+
         # DB-API (autocommit off): a lost transaction answers 25P02 until rollback(), which sends nothing
         A, B = pair([BEGIN_HELD, (503, GONE, "{}"), BEGIN_HELD, OK])
         con = dbapi.connect([A.url, B.url])
@@ -10633,7 +10670,7 @@ def _temps_held(checks):
 
         # JavaScript, the same cases (one process, each case's own stubs); not run where there is no node
         if shutil.which("node"):
-            cases = {"1": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}")], "2": [BEGIN_HELD, (503, GONE, "{}"), OK],
+            cases = {"1": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}")], "2": [BEGIN_HELD, (503, GONE, "{}"), OK], "7": [BEGIN_HELD, (503, GONE, "{}"), OK], "8": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}")],
                      "3": [BEGIN_HELD, (429, {}, "{}"), OK, OK], "4a": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), OK],
                      "4b": [BEGIN_HELD, (503, {**HELD, **GONE}, "{}"), (500, {}, "{}")], "4c": [BEGIN_HELD, (503, GONE, "{}")],
                      "6": [BEGIN_HELD, (503, GONE, "{}", 3), (503, GONE, "{}", 4), BEGIN_HELD]}
@@ -10648,6 +10685,11 @@ def _temps_held(checks):
             checks["JavaScript: a 08006 the node doesn't say it holds ends the session: raised, the pin goes, the next statement is a new session without x-pondra-held, and B gets nothing"] = \
                 _f(o["2"]["err"], "sqlstate") == "08006" and o["2"]["held"] is None and o["2"]["session"] != o["2"]["s0"] and jb["2"].log == [] and \
                 ja["2"].log[-1]["session"] == o["2"]["session"] and ja["2"].log[-1]["held"] is None
+            checks["JavaScript: a COMMIT the node refuses 08006 without saying it holds is sent once and raised; the next statement is a new session without x-pondra-held, and B gets nothing"] = \
+                _f(o["7"]["err"], "sqlstate") == "08006" and o["7"]["held"] is None and o["7"]["session"] != o["7"]["s0"] and jb["7"].log == [] and \
+                [x["body"] for x in ja["7"].log] == ["BEGIN", "COMMIT", "INSERT INTO t VALUES (1)"] and ja["7"].log[-1]["session"] == o["7"]["session"] and ja["7"].log[-1]["held"] is None
+            checks["JavaScript: a COMMIT the holder refuses 08006 and says it holds is raised once; the session and the pin stay"] = \
+                _f(o["8"]["err"], "sqlstate") == "08006" and o["8"]["held"] == ja["8"].url and o["8"]["session"] == o["8"]["s0"] and len(ja["8"].log) == 2
             checks["JavaScript: a 429 from the holder is raised and the pin stays; a page read keeps it; the next statement goes to the holder with x-pondra-held"] = \
                 _f(o["3"]["err"], "status") == 429 and o["3"]["held"] == ja["3"].url and o["3"]["afterPage"] == ja["3"].url and ja["3"].log[-1]["held"] == "1" and o["3"]["session"] == o["3"]["s0"]
             checks["JavaScript: a transaction whose statement the holder refuses 08006 rolls back, and the block's error is the one raised"] = \

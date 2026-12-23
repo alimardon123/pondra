@@ -309,7 +309,10 @@ export class Pondra {
         error = Object.assign(new Error(`${r.status}: ${(await r.text()).slice(0, 500)}`), { sqlstate, status: r.status });
         this._holds(session, url, path, r, sqlstate);
         const unrun = (r.status === 503 && r.headers.get("retry-after")) || sqlstate === "57P03"; // (stopping, or a leader cut off: it ran nothing)
-        if (!(unrun || (again && ([502, 504].includes(r.status) || TRY_AGAIN.has(sqlstate))))) throw error;
+        if (!(unrun || (again && ([502, 504].includes(r.status) || TRY_AGAIN.has(sqlstate))))) {
+          if (held && !this.held) this._newSession(session); // (the pin went just now: the session is lost, so the next statement is a new one)
+          throw error;
+        }
         if (held && r.headers.get("x-pondra-session") === "held") throw error; // (the node holding it answered: what it ran or didn't is its own error)
       } catch (e) {
         if (e === error) throw e;
