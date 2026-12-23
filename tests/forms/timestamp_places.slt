@@ -28,6 +28,12 @@ SELECT CAST('2024-01-01 10:11:12.55'::timestamp(1) AS VARCHAR), CAST('2024-01-01
 ----
 2024-01-01 10:11:12.6 2024-01-01 10:11:12.56 2024-01-01 10:11:12.5556 2024-01-01 10:11:13
 
+# A short one cast to a shorter rounds twice
+query TTT
+SELECT CAST('2024-01-01 10:11:12.55'::timestamp(1)::timestamp(0) AS VARCHAR), CAST('2024-01-01 10:11:12.55'::timestamp(1)::timestamp(1) AS VARCHAR), CAST('2024-01-01 10:11:12.555'::timestamp(2)::timestamp(1) AS VARCHAR)
+----
+2024-01-01 10:11:13 2024-01-01 10:11:12.6 2024-01-01 10:11:12.6
+
 # In a filter, a grouping and a write, and by the name its column has
 query I
 SELECT id FROM places WHERE ts::timestamp(3) = '2024-01-01 10:11:12.001'
@@ -54,3 +60,9 @@ query T
 SELECT CAST(ts AS VARCHAR) FROM places WHERE id = 4
 ----
 2030-01-01 00:00:01
+
+# DuckDB's names for two of them round too, as DuckDB 2 rounds them
+query TTT
+SELECT CAST('2024-01-01 10:11:12.5'::TIMESTAMP_S AS VARCHAR), CAST('2024-01-01 10:11:12.0005'::TIMESTAMP_MS AS VARCHAR), CAST(CAST('2024-01-01 10:11:12.4' AS TIMESTAMP_S) AS VARCHAR)
+----
+2024-01-01 10:11:13 2024-01-01 10:11:12.001 2024-01-01 10:11:12

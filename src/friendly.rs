@@ -2409,6 +2409,12 @@ const DUCKDB_TYPES: &[(&str, &str)] = &[("datetime", "TIMESTAMP(6)"), ("bpchar",
     ("timestamp_s", "TIMESTAMP(0)"), ("timestamp_ms", "TIMESTAMP(3)"), ("timestamp_ns", "TIMESTAMP(9)"), ("blob", "BYTEA"),
     ("varbinary", "BYTEA"), ("binary", "BYTEA")];
 
+/// The type that DuckDB's `name` is here (`DUCKDB_TYPES`).
+pub(crate) fn duckdbs(name: &str) -> Option<DataType> {
+    let (_, ours) = DUCKDB_TYPES.iter().find(|(n, _)| name.eq_ignore_ascii_case(n))?;
+    datatype(ours).ok()
+}
+
 /// Types Pondra doesn't have, each refused by name (0A000) with what to write (`{}` the name), and listed by the refusals
 /// section.
 pub(crate) static OTHER_TYPES: &[RefusedName] = &[
@@ -2443,14 +2449,10 @@ const fn other(name: &'static str, says: &'static str) -> RefusedName {
 /// Snowflake's, and DuckDB's own aliases, `DUCKDB_TYPES`); a type Pondra doesn't have is refused by name (`OTHER_TYPES`).
 fn spell(t: &mut DataType) -> Result<()> {
     let named = |name: &str| -> Result<Option<DataType>> {
-        let lower = name.to_lowercase();
-        if let Some((_, ours)) = DUCKDB_TYPES.iter().find(|(n, _)| *n == lower) {
-            return Ok(Some(datatype(ours)?));
+        match OTHER_TYPES.iter().find(|t| name.eq_ignore_ascii_case(t.name)) {
+            Some(refused) => Err(refused.error()),
+            None => Ok(duckdbs(name)),
         }
-        if let Some(refused) = OTHER_TYPES.iter().find(|t| t.name == lower) {
-            return Err(refused.error());
-        }
-        Ok(None)
     };
     let spelled = match t {
         DataType::CharacterVarying(n) | DataType::CharVarying(n) => Some(DataType::Varchar(n.take())),
