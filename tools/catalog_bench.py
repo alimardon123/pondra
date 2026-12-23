@@ -81,7 +81,7 @@ def asked(f):
 
 
 def row(system, what, requests, secs, **more):
-    r = {"system": system, "what": what, "requests": requests, "total": sum(requests.values()), "ms": round(secs * 1e3, 1), **more}
+    r = {"system": system, "what": what, "requests": requests, "total": round(sum(requests.values()), 2), "ms": round(secs * 1e3, 1), **more}
     rows.append(r)
     extra = "".join(f", {k} {v}" for k, v in more.items())
     print(f"{system:22} {what:24} {r['total']:7} requests ({', '.join(f'{k} {v}' for k, v in requests.items())}) {r['ms']:9.1f} ms{extra}", flush=True)
