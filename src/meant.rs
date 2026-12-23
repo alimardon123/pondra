@@ -170,7 +170,7 @@ pub(crate) const ROUNDED: &str = "pondra_in_places";
 /// before.
 fn rounded(e: &mut Expr) -> bool {
     let to = match &*e {
-        Expr::Cast { expr, data_type, .. } => short(data_type).filter(|to| !written(expr, to)),
+        Expr::Cast { expr, data_type, .. } => short(data_type).filter(|to| !rounded_so(expr, to)),
         Expr::TypedString(TypedString { data_type, .. }) => short(data_type),
         _ => None,
     };
@@ -217,7 +217,7 @@ fn typed(t: &DataType) -> bool { matches!(t, DataType::Timestamp(Some(0 | 3), _)
 
 /// Whether `e`, cast to `to`, is a moment `rounded` has rounded to as many digits: that cast is its own. (Another's is not:
 /// `x::timestamp(1)::timestamp(0)` rounds twice.)
-fn written(e: &Expr, to: &DataType) -> bool {
+fn rounded_so(e: &Expr, to: &DataType) -> bool {
     let (Expr::Function(f), DataType::Timestamp(Some(places), _)) = (e, to) else { return false };
     let FunctionArguments::List(list) = &f.args else { return false };
     let last = |n: &str| matches!(list.args.last(), Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) if matches!(&v.value, Value::Number(m, _) if m == n));
