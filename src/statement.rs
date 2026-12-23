@@ -906,10 +906,8 @@ pub(crate) fn is_write(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
 }
 
-/// Does `sql` write, as `is_write` says, or EXECUTE a statement this session prepared that writes (`set::executed`)? Each
-/// statement of the text is asked alone: `set::executed` reads only a text's last statement, so `EXECUTE p(1); SELECT 1`
-/// would have passed as a query. An EXECUTE is a write in the door's eyes only by what it runs, which is why this is
-/// the question the write paths ask, not `is_write` alone.
+/// `is_write`, or an EXECUTE of a statement this session prepared that is one (`set::executed`, which reads one statement, so
+/// each is asked by itself).
 pub(crate) fn writes(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| is_write(one) || crate::set::executed(one).is_some_and(|run| is_write(&run)))
 }

@@ -14973,59 +14973,69 @@ mod tests {
         .await
     }
 
-    /// A rule a stopped ALTER put is taken off by the next lock holder before it reads the rows, even when that holder is an ALTER
-    /// that came first (`LakeLock::owe`, invariant 531): a second ALTER of the same CHECK, spawned while the first looks, waits for
-    /// the lock, and is answered as added, its rule there a second later. Without that it found the stopped one's rule, was answered
-    /// kept, and then lost it.
-    #[tokio::test]
-    async fn an_alter_waiting_behind_a_stopped_one_is_answered_as_it_is() {
+    /// A rule whose ALTER was stopped is off before the next one looks (`LakeLock::owe`): a second ALTER, waiting for the lock
+    /// already, is answered as if the first had never been, and the rule it was answered for stays. It found the first's rule there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rule_added_while_a_stopped_alter_still_looked_stays() {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
             run_sql(&app, &node, "INSERT INTO t SELECT i FROM generate_series(1, 300000) g(i)").await.unwrap();
-            const ADD: &str = "ALTER TABLE t ADD CONSTRAINT slow CHECK (length(md5(repeat(a::TEXT, 200))) > 0 AND a < 0)";
-            let checks = async || app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap().checks.len();
-            let second;
-            {
-                let mut first = std::pin::pin!(run_sql(&app, &node, ADD));
-                while checks().await == 0 {
-                    assert!(tokio::time::timeout(std::time::Duration::from_millis(1), first.as_mut()).await.is_err(), "stopped as it looks at the rows");
+            let entry = async || app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
+            for sql in ["ALTER TABLE t ADD CONSTRAINT slow CHECK (a > 0)", "ALTER TABLE t ALTER COLUMN a SET NOT NULL"] {
+                let check = sql.contains("CHECK");
+                let before = (*entry().await).clone();
+                let mut after = before.clone();
+                match check {
+                    true => after.checks.push(("slow".into(), "a > 0".into())),
+                    false => after.set_not_null("a", true),
                 }
-                let (app2, node2) = (app.clone(), node.clone());
-                second = tokio::spawn(async move { run_sql(&app2, &node2, ADD).await });
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (the second waits for the lock the first holds)
-            } // (the first is stopped here: its rule is owed to the lock)
-            let added = tokio::time::timeout(std::time::Duration::from_secs(60), second).await.expect("answered").expect("not panicked");
-            assert!(added.is_ok(), "{added:?}");
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            assert_eq!(checks().await, 1, "the second's rule is there a second later");
+                let second = {
+                    // (the first ALTER, as the leader runs it under its lock, its look at the rows a slow one)
+                    let _first = app.lock.lock().await;
+                    let off = move |m: &mut crate::store::TableMeta| match check {
+                        true => m.checks.clear(),
+                        false => m.set_not_null("a", false),
+                    };
+                    let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), off, "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 200))) < 0"));
+                    while crate::store::json(&*entry().await) == crate::store::json(&before) {
+                        assert!(tokio::time::timeout(std::time::Duration::from_millis(1), looks.as_mut()).await.is_err(), "stopped as it looks at the rows");
+                    }
+                    let (app, node) = (app.clone(), node.clone());
+                    let second = tokio::spawn(async move { run_sql(&app, &node, sql).await });
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (it waits for the lock now, ahead of any undo)
+                    second
+                };
+                second.await.unwrap().unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await; // (time for the first's undo to come late)
+                assert!(run_sql(&app, &node, if check { "INSERT INTO t VALUES (-1)" } else { "INSERT INTO t VALUES (NULL)" }).await.is_err(), "{sql}: answered, so held to");
+            }
+            // (one the column had before the stopped ALTER asked for it again)
+            let now = (*entry().await).clone();
+            {
+                let _again = app.lock.lock().await;
+                let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&now, &now), |m| m.set_not_null("a", false), "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 200))) < 0"));
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(100), looks.as_mut()).await.is_err(), "stopped as it looks");
+            }
+            drop(app.lock.lock().await);
+            assert!(run_sql(&app, &node, "INSERT INTO t VALUES (NULL)").await.is_err(), "NOT NULL before the stopped ALTER, and after it");
             marks.abort();
         }
         .await
     }
 
-    /// A SET NOT NULL on a column that is NOT NULL already, stopped while its rows are counted, takes nothing off: the rule was
-    /// there before it, so its undo does nothing (`defaults::set_not_null`). The next SET NOT NULL is answered, and NOT NULL stays
-    /// (invariant 553).
-    #[tokio::test]
-    async fn a_stopped_set_not_null_on_a_not_null_column_takes_nothing_off() {
+    /// A door that only reads (MCP's query tool, a Flight ticket) runs no prepared write: the EXECUTE names none, so what it runs is asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_execute_of_a_write_is_refused_where_only_reads_are_taken() {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            run_sql(&app, &node, "CREATE TABLE t (a BIGINT NOT NULL)").await.unwrap();
-            run_sql(&app, &node, "INSERT INTO t SELECT i FROM generate_series(1, 300000) g(i)").await.unwrap();
-            const SET: &str = "ALTER TABLE t ALTER COLUMN a SET NOT NULL";
-            {
-                let mut first = std::pin::pin!(run_sql(&app, &node, SET));
-                for _ in 0..20 {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), first.as_mut()).await; // (stopped while it counts)
-                }
-            }
-            run_sql(&app, &node, SET).await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let refused = run_sql(&app, &node, "INSERT INTO t VALUES (NULL)").await.expect_err("NOT NULL stays");
-            assert_eq!(crate::codes::of(&refused), "23502");
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let sent = async |who: &crate::auth::Principal, sql: &str| run_sql(&app, who, sql).await;
+            let refused = sent(&node.clone().reading(), "PREPARE p AS INSERT INTO t VALUES ($1); EXECUTE p(1)").await.unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "25006", "{refused:#}");
+            assert_eq!(sent(&node, "SELECT count(*) FROM t").await.unwrap(), "0");
             marks.abort();
         }
         .await

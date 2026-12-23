@@ -477,7 +477,9 @@ async fn kept_then_settled(lake: &Lake, puts: Vec<(String, Vec<u8>)>) -> Result<
 /// `holds`, the entry is as it was again. So it is too when whoever asked goes away meanwhile (`Unproved`).
 async fn kept_while<T>(lake: &Lake, table: &str, (before, after): (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, also: Vec<(String, Vec<u8>)>, look: impl std::future::Future<Output = Result<T>>, holds: impl Fn(&T) -> bool) -> Result<T> {
     let entry = |m: &TableMeta| (crate::store::table_key(table), crate::store::json(m));
-    let unproved = Unproved { lock: lock_of(lake), table: table.to_string(), of: after.itself(table), off: Box::new(off) };
+    // (a rule the entry had already isn't this ALTER's to take off: a SET NOT NULL of a column that is, stopped)
+    let had = crate::store::json(before) == crate::store::json(after);
+    let unproved = Unproved { lock: lock_of(lake).filter(|_| !had), table: table.to_string(), of: after.itself(table), off: Box::new(off) };
     let found = async {
         kept_then_settled(lake, also.into_iter().chain([entry(after)]).collect()).await?;
         look.await
@@ -513,9 +515,9 @@ impl Drop for Unproved {
         }
         let (table, of) = (self.table.clone(), self.of.clone());
         let off: Arc<dyn Fn(&mut TableMeta) + Send + Sync> = Arc::from(std::mem::replace(&mut self.off, Box::new(|_| ())));
-        // (the undo is owed to the lake's lock, so whoever takes it next does it before it reads the rows: an ALTER already waiting
-        // for the lock would find the rule there, answer it kept, and then have it taken off. Pushed here, in this drop, which is
-        // before the guard the stopped ALTER holds further out is dropped, so the next holder of the lock has it)
+        // (owed to the lake's lock, whose next holder does it before anything else: an ALTER that waits for the lock already would
+        // find the rule there, be answered, and lose it to this undo. The stopped ALTER's guard is held further out than this, so
+        // it goes after: the next holder finds the undo owed)
         let owed: crate::lake_lock::Owed = Arc::new(move |lake: Arc<Lake>| -> futures::future::BoxFuture<'static, ()> {
             let (table, of, off) = (table.clone(), of.clone(), off.clone());
             Box::pin(async move {
@@ -531,7 +533,7 @@ impl Drop for Unproved {
             })
         });
         lock.owe(owed);
-        // (the lock is taken and let go, so the rule goes even when nobody else comes: `LakeLock::lock` runs what is owed)
+        // (taken and let go: the rule goes though nobody else comes)
         let node = lake.node.clone();
         node.tasks.spawn_as(crate::auth::caller(), async move { drop(lock.lock().await) });
     }

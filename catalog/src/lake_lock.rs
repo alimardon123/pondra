@@ -23,7 +23,7 @@ pub struct LakeLock {
     owed: std::sync::Mutex<Vec<(u64, Owed)>>, // what stopped statements still owe the lake, in order (`owe`)
 }
 
-/// What a stopped statement still owes the lake: run by whoever takes the lock next (`LakeLock::owe`), before it reads the rows.
+/// What a stopped statement still owes the lake (`LakeLock::owe`). It may run twice: doing it again changes nothing more.
 pub type Owed = Arc<dyn Fn(Arc<Lake>) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// The rows a commit in flight writes: per table, the keys `txn::conflicts` checks (a keyed table's, an append table's row ids).
@@ -119,21 +119,21 @@ impl LakeLock {
     pub async fn lock(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         let whole = self.whole.write().await;
         self.settled().await;
-        self.run_owed().await; // (before the caller reads the rows: a statement stopped meanwhile left them as they were)
+        self.paid().await;
         whole
     }
 
-    /// Owes the lake `what` a stopped statement still has to do: from a `Drop`, so with no await in it. Whoever takes the lock
-    /// next does it first (`lock`, not `turn`, which reads no rows a stopped ALTER left).
+    /// What a stopped statement still has to do under this lock (an ALTER's rule, taken off again), kept from its `Drop`, which
+    /// can't wait for the lock: whoever takes the whole lock next does it first, so nobody reads what it left.
     pub fn owe(&self, what: Owed) {
         let mut owed = self.owed.lock().unwrap_or_else(|e| e.into_inner());
-        let id = owed.last().map_or(0, |(n, _)| n + 1); // (the last has the most, so an id is never one still in the list)
+        let id = owed.last().map_or(0, |(n, _)| n + 1); // (above every one still here)
         owed.push((id, what));
     }
 
-    /// What is owed, in order, each removed once it is done. One cancelled midway stays owed, so the next lock runs it again:
-    /// taking a rule off twice is what taking it off once is. No one owed: one look at the mutex.
-    async fn run_owed(&self) {
+    /// What is owed is done, in order, each forgotten once it is: one whose caller is cancelled midway is done again by the next.
+    /// With nothing owed, as nearly always, one look at a mutex.
+    async fn paid(&self) {
         loop {
             let next = self.owed.lock().unwrap_or_else(|e| e.into_inner()).first().cloned();
             let (Some((id, what)), Some(lake)) = (next, self.lake()) else { return }; // (its lake is closed: nothing is written)
