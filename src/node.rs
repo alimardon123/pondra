@@ -17,6 +17,7 @@ use crate::members::Members;
 
 #[cfg(feature = "doors")] mod run;
 #[cfg(feature = "doors")] pub(crate) mod kept;
+#[cfg(feature = "doors")] pub(crate) mod late;
 #[cfg(feature = "doors")] pub use run::{Node, Options};
 #[cfg(feature = "doors")] pub use kept::State;
 #[cfg(feature = "doors")] pub(crate) use run::{request, Held, Ports};
@@ -457,8 +458,10 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     // Followers keep the leader's changes that aren't in the bucket yet (replicated acks);
     // a new leader first commits what they hold from the previous one.
     lake.node.trace("warming");
+    // (a node that starts late has no term to recover for until it claims one: `late::lead` does this, as the claim's first step)
+    let late = lake.cat.late().is_some();
     let recovered = match (leader, &replica) {
-        (true, Some(own)) => {
+        (true, Some(own)) if !late => {
             // (the members are asked with the nodes' key: one that just restarted holds an
             // unsigned call until it has caught up, and it catches up from this leader)
             if crate::calls::node_key(&lake.node).is_none() {
@@ -493,8 +496,8 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     lake.node.trace("followers' changes recovered");
     let lock = Arc::new(crate::lake_lock::LakeLock::of(&lake)); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
-    if leader && lives {
-        lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
+    if leader && lives && !late {
+        lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them; `late::lead` for a late node)
         lake.node.trace("the catalog's records kept");
     }
     let seq = if leader { Some(log::Sequencer::start(lake.clone(), pace).await?) } else { None };
@@ -1029,13 +1032,13 @@ mod tests {
         crate::terms::step_down(&store, first.n, &before.claims, None).await;
         drop(before); // (the process that led it ended)
         let start = reads();
-        let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
-        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader().n, 2, "the next term, claimed");
         // (then, beside its claim, where the log of the term before ended: `kv::claimed`, no round trip more)
         assert!(reads() - start > 2, "the term's record and its mark, and `left` beside the claim: {}", reads() - start);
         let start = reads();
-        let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
-        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader().n, 2, "its own term, taken back");
         assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
     }
 

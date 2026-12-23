@@ -54,6 +54,8 @@ pub trait Viewed: Send {
     fn due(&self) -> bool;
     /// Whoever opens it takes no term: `by` says when a file of its may go out (ADR-098).
     fn unled(&mut self, by: Arc<crate::unled::Unled>);
+    /// The lake's members' list (`m`) is empty or absent: no other node is in it, so a node that starts late may lead it alone.
+    fn alone(&self) -> bool;
     /// The store as a leader opens it, over this view of it.
     fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>;
 }
@@ -206,6 +208,9 @@ pub trait Kv: crate::ledger::Charged {
     /// A reader: the leader's stream says the newest form is `at` (`published`), and the reader asks the bucket for none
     /// newer than that; None when the stream is down, and it polls the bucket as before.
     fn heard(&self, _at: Option<u64>) {}
+    /// A writer that takes no term (`unled`) gives its own: what a late start (ADR-105) and a one-off writer gate their files by.
+    /// None for any other store. (Named as `Viewed::unled`'s, which is the view's, not the store's.)
+    fn unled(&self) -> Option<Arc<crate::unled::Unled>> { None }
 }
 
 /// One batch's handle: `durable` resolves once the batch is in the bucket.

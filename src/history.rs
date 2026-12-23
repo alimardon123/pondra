@@ -837,6 +837,17 @@ pub(crate) fn through(app: &App) -> App {
 /// A log writer's next line: None once its node is stopping and every line sent before is taken.
 pub(crate) async fn next<L>(lake: &Lake, rx: &mut tokio::sync::mpsc::UnboundedReceiver<L>) -> Option<L> {
     let mut ending = watching(lake);
+    // (a node that starts late gives no line before a file of its own is in the log, or it leads the lake: a read's line waits for
+    // the first write or the claim, and is let go when the node stops first, as `pondra sql`'s read leaves none: ADR-105)
+    if let Some(late) = lake.cat.late() {
+        tokio::select! {
+            _ = late.wrote() => {}
+            _ = nearer(&mut ending, Ending::Now) => {
+                rx.close();
+                return None;
+            }
+        }
+    }
     tokio::select! {
         biased;
         line = rx.recv() => return line,

@@ -2203,6 +2203,252 @@ async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
     }
 }
 
+/// `sql` asked of member `m` as a client asks it, with one job for all its asks (so a write sent again runs once, as `guest`
+/// sends its statements). A refusal with 57P03 (the node is starting again, or the lake was led since its look) and no answer
+/// are asked again 100 ms later, for at most 30 s on the sim's clock. Its answer, as JSON. (`sql` shows no SQLSTATE: `ask_with` does.)
+async fn asked(c: &Cluster, m: usize, sql: &str) -> serde_json::Value {
+    let path = format!("/sql?job={}", uuid::Uuid::new_v4().simple());
+    let end = crate::clock::now() + Duration::from_secs(30);
+    loop {
+        let why = match c.ask_with(m, "POST", &path, &[], sql.as_bytes().to_vec()).await {
+            Ok((200..=299, _, body)) => return serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+            Ok((_, Some(code), _)) if code == "57P03" => code,
+            Ok((status, code, body)) => panic!("seed {}: member {m} refused {sql} with {status} {code:?}: {}\n{}", c.seed, String::from_utf8_lossy(&body), c.met()),
+            Err(e) => format!("{e:#}"),
+        };
+        if crate::clock::now() >= end {
+            panic!("seed {}: member {m} gave no answer to {sql} in 30 s ({why})\n{}", c.seed, c.met());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The calls among `calls` (`Faults::trips` lines) that write: a put, a create or a delete.
+fn writing(calls: &[String]) -> Vec<&String> {
+    calls.iter().filter(|t| t.split_once("ms  ").is_some_and(|(_, call)| ["Put ", "Create ", "Delete "].iter().any(|kind| call.starts_with(kind)))).collect()
+}
+
+/// A program that opens a lake nobody leads, and reads it, takes no term (ADR-105): from its start on, each call it makes is a
+/// Get, a Head or a List, and none is a Put, a Create or a Delete. Its read answers the row a guest wrote. A guest's later
+/// write and read see both rows.
+#[tokio::test(start_paused = true)]
+async fn a_program_that_opens_a_lake_and_reads_takes_no_term() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.owned();
+        c.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
+        let began = crate::clock::now();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        let read = asked(&c, 0, "SELECT id FROM t ORDER BY id").await;
+        let to_answer = c.faults(0).trips(began).len();
+        assert_eq!(ids_of(&read), vec![1], "seed {seed}: the read\n{}", c.met());
+        tokio::time::sleep(Duration::from_secs(4).saturating_sub(began.elapsed())).await;
+        c.stop(0);
+        c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let calls = c.faults(0).trips(began);
+        let writes = writing(&calls);
+        assert!(writes.is_empty(), "seed {seed}: writes from the start on: {writes:?}\n{}\n{}", calls.join("\n"), c.met());
+        println!("seed {seed}: a program's start and read: {to_answer} bucket calls to the read's answer, {} in all", calls.len());
+        c.guest(2, "INSERT INTO t VALUES (2)", "two").await.unwrap();
+        let all = c.guest(3, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2], "seed {seed}: a guest's read\n{}", c.met());
+    }
+}
+
+/// As `a_program_that_opens_a_lake_and_reads_takes_no_term`, and the program writes: its first write goes out as one file of the
+/// log, with no term (ADR-105). Its second write claims the term: after it there is one write to `cluster/term/`. The program
+/// then stops, and a guest reads every row.
+#[tokio::test(start_paused = true)]
+async fn a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.owned();
+        c.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
+        let began = crate::clock::now();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        assert_eq!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await), vec![1], "seed {seed}: the read\n{}", c.met());
+        asked(&c, 0, "INSERT INTO t VALUES (2)").await;
+        let calls = c.faults(0).trips(began);
+        let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
+        assert!(writes_to(&calls, "cluster/term/").is_empty(), "seed {seed}: a term written at the first write\n{}", met(&calls));
+        assert_eq!(writes_to(&calls, "lake/catalog/wal/").len(), 1, "seed {seed}: the log's files written at the first write\n{}", met(&calls));
+        assert!(began.elapsed() < Duration::from_secs(4), "seed {seed}: the second write came at {:?}, after 4 s\n{}", began.elapsed(), c.met());
+        asked(&c, 0, "INSERT INTO t VALUES (3)").await;
+        let calls = c.faults(0).trips(began);
+        assert_eq!(writes_to(&calls, "cluster/term/").len(), 1, "seed {seed}: the writes to cluster/term/ after the second write\n{}", met(&calls));
+        assert_eq!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await), vec![1, 2, 3], "seed {seed}: the read after the second write\n{}", c.met());
+        c.stop(0);
+        c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: a guest's read after the stop\n{}", c.met());
+    }
+}
+
+/// A program that opens a lake nobody leads leads five seconds after its start, with nothing asked of it: seven seconds on,
+/// one write to `cluster/term/` is there (ADR-105). And a statement that needs a leader, sent first thing, is answered only once
+/// the term is claimed: a `CREATE TABLE` in the first second is answered with that write already there.
+#[tokio::test(start_paused = true)]
+async fn a_program_leads_after_five_seconds_and_what_needs_a_leader_leads_first() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.owned();
+        c.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
+        let began = crate::clock::now();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        assert!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await).is_empty(), "seed {seed}: the read\n{}", c.met());
+        tokio::time::sleep(Duration::from_secs(7).saturating_sub(began.elapsed())).await;
+        let calls = c.faults(0).trips(began);
+        assert_eq!(writes_to(&calls, "cluster/term/").len(), 1, "seed {seed}: the writes to cluster/term/ seven seconds on\n{}\n{}", calls.join("\n"), c.met());
+
+        let c2 = Cluster::new(seed, 1);
+        c2.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c2.owned();
+        c2.faults(0).far(TRIP);
+        let began = crate::clock::now();
+        c2.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the second cluster's start: {e:#}\n{}", c2.met()));
+        let sent = began.elapsed();
+        asked(&c2, 0, "CREATE TABLE u (id BIGINT)").await;
+        let calls = c2.faults(0).trips(began);
+        assert!(!writes_to(&calls, "cluster/term/").is_empty(), "seed {seed}: CREATE TABLE answered with no write to cluster/term/ before it\n{}\n{}", calls.join("\n"), c2.met());
+        println!("seed {seed}: CREATE TABLE sent {sent:?} after the start, answered {:?} after it", began.elapsed());
+    }
+}
+
+/// A program that starts on a lake nobody leads, and reads what others wrote, reads all of their rows (ADR-105). A guest writes
+/// while the program only has its look, and the program's read is asked again until it answers: each read has every row, once.
+#[tokio::test(start_paused = true)]
+async fn a_program_that_reads_after_others_wrote_reads_their_rows() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.owned();
+        c.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        assert_eq!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await), vec![1], "seed {seed}: the first read\n{}", c.met());
+        c.guest(1, "INSERT INTO t VALUES (2)", "two").await.unwrap(); // (it takes no term: the lake is nobody's)
+        assert_eq!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await), vec![1, 2], "seed {seed}: the read after guest 1's row\n{}", c.met());
+        c.guest(2, "INSERT INTO t VALUES (3)", "three").await.unwrap();
+        assert_eq!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await), vec![1, 2, 3], "seed {seed}: the read after guest 2's row\n{}", c.met());
+        asked(&c, 0, "INSERT INTO t VALUES (4)").await;
+        let all = c.guest(3, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3, 4], "seed {seed}: a guest's read after the program's row\n{}", c.met());
+    }
+}
+
+/// A program that sleeps as it starts on a lake left whole, then wakes, reads what others wrote and folded meanwhile (ADR-105).
+/// It freezes after so many round trips past its first read of the `left` marks. While it sleeps, guest 2 writes and guest 3 does
+/// 45 s later, when the program's look is too old to believe, or 100 s later, after a CHECKPOINT that lets the log's older files go.
+/// The program's read and a guest's read both have the three rows, each once.
+#[tokio::test(start_paused = true)]
+async fn a_program_that_slept_reads_what_others_wrote_and_folded() {
+    for seed in seeds() {
+        for slept in [45u64, 100] {
+            for trips in 0..7u32 {
+                let c = Cluster::new(seed, 1);
+                c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+                c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+                c.owned();
+                let sleeper = c.faults(0);
+                sleeper.far(TRIP); // (its calls listed: `Faults::trips`)
+                let began = crate::clock::now();
+                let sleeping = async {
+                    c.until("member 0 reads the lake's left marks", Duration::from_secs(20), || async { sleeper.trips(began).iter().any(|t| t.contains("cluster/left/")) }).await?;
+                    tokio::time::sleep(TRIP * trips).await; // (so much further on: each of its next steps in turn)
+                    sleeper.freeze();
+                    let done = async {
+                        c.guest(2, "INSERT INTO t VALUES (2)", "two").await?;
+                        tokio::time::sleep(Duration::from_secs(slept)).await;
+                        if slept == 100 {
+                            c.guest(3, "CHECKPOINT", "folded").await?; // (past the collector's minute: the file of row 2 is gone)
+                        }
+                        c.guest(3, "INSERT INTO t VALUES (3)", "three").await?;
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    sleeper.thaw(); // (thawed whatever the others met, so that the start can end)
+                    done
+                };
+                let (started, others) = tokio::join!(c.start(0), sleeping);
+                others.unwrap_or_else(|e| panic!("seed {seed}, {slept} s, {trips} trips on: the others: {e:#}\n{}", c.met()));
+                if let Err(why) = started {
+                    // (the start failed: the lake was led meanwhile. Started again once, as a new process)
+                    println!("seed {seed}, {slept} s, {trips} trips on: member 0 started again: {why:#}");
+                    c.kill(0);
+                    c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}, {slept} s, {trips} trips on: the start again: {e:#}\n{}", c.met()));
+                }
+                let member = asked(&c, 0, "SELECT id FROM t ORDER BY id").await;
+                assert_eq!(ids_of(&member), vec![1, 2, 3], "seed {seed}, {slept} s, {trips} trips on: the program's read\n{}", c.met());
+                let all = c.guest(4, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+                assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}, {slept} s, {trips} trips on: a guest's read\n{}", c.met());
+            }
+        }
+    }
+}
+
+/// Three programs that start at once on a lake nobody leads, and then write at the same moment, twice: every row is in a read
+/// on each of them exactly once, and exactly one of them leads (ADR-105).
+#[tokio::test(start_paused = true)]
+async fn three_nodes_that_start_at_once_over_a_lake_left_whole_each_write_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let (a, b, d) = tokio::join!(c.start(0), c.start(1), c.start(2));
+        for (m, started) in [a, b, d].into_iter().enumerate() {
+            started.unwrap_or_else(|e| panic!("seed {seed}: member {m} start: {e:#}\n{}", c.met()));
+        }
+        for round in 0..2i64 {
+            let _ = tokio::join!(
+                asked(&c, 0, &format!("INSERT INTO t VALUES ({})", round * 3 + 1)),
+                asked(&c, 1, &format!("INSERT INTO t VALUES ({})", round * 3 + 2)),
+                asked(&c, 2, &format!("INSERT INTO t VALUES ({})", round * 3 + 3)),
+            );
+        }
+        let want: Vec<i64> = (1..=6).collect();
+        for m in 0..3 {
+            c.until(&format!("member {m} reads every row"), Duration::from_secs(30), || async { c.sql(m, "SELECT id FROM t ORDER BY id").await.ok().is_some_and(|a| ids_of(&a) == want) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+            let all = asked(&c, m, "SELECT id FROM t ORDER BY id").await;
+            assert_eq!(ids_of(&all), want, "seed {seed}: member {m}'s read, each row once\n{}", c.met());
+        }
+        c.until("exactly one leader", Duration::from_secs(30), || async {
+            let mut leaders = 0;
+            for m in 0..3 {
+                leaders += usize::from(c.role(m).await.as_deref() == Some("leader"));
+            }
+            leaders == 1
+        })
+        .await
+        .unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+    }
+}
+
+/// A program that ends while another program leads leaves that one's term alone (ADR-105): the ending program never claimed a
+/// term, so it writes no `left` mark for the term the other holds, and the other still answers a write after it ends.
+#[tokio::test(start_paused = true)]
+async fn a_program_that_ends_while_another_leads_leaves_that_ones_term() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.owned();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: member 0's start: {e:#}\n{}", c.met()));
+        assert!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await).is_empty(), "seed {seed}: member 0's read\n{}", c.met());
+        c.start(1).await.unwrap_or_else(|e| panic!("seed {seed}: member 1's start: {e:#}\n{}", c.met()));
+        asked(&c, 1, "CREATE TABLE u (id BIGINT)").await; // (member 1 leads: its claim is the lake's newest term)
+        let term = c.bucket().paths("cluster/term/").await.iter().filter_map(|p| number_of(p)).max().unwrap_or_else(|| panic!("seed {seed}: no term written\n{}", c.met()));
+        c.stop(0);
+        c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let left = c.bucket().sizes("cluster/left/").await;
+        assert!(!left.iter().any(|(p, _)| number_of(p) == Some(term)), "seed {seed}: a `left` mark for member 1's term {term}: {left:?}\n{}", c.met());
+        println!("seed {seed}: `left` marks after member 0 ends: {left:?}");
+        asked(&c, 1, "INSERT INTO u VALUES (1)").await;
+    }
+}
+
 /// Two one-off writes at the same moment, and one while a node starts: each row is in the table exactly once.
 #[tokio::test(start_paused = true)]
 async fn one_off_writes_at_the_same_moment_each_land_once() {

@@ -86,6 +86,11 @@ impl kv::Viewed for Seen {
 
     fn unled(&mut self, by: Arc<Unled>) { self.unled = Some(by) }
 
+    fn alone(&self) -> bool {
+        // (the members' list is JSON, as the catalog keeps every key: an unreadable one is none of a lone node's)
+        self.all.get(b"m".as_slice()).is_none_or(|m| serde_json::from_slice::<Vec<String>>(m).is_ok_and(|members| members.is_empty()))
+    }
+
     fn open(self: Box<Self>, store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
         Box::pin(async move { open(*self, store, &lake, cache_dir, local, node).await })
     }
@@ -162,15 +167,27 @@ impl ObjectStore for Staged {
         match lake_file(self.first, at) {
             Some((lake_at, id)) => {
                 if let Some(unled) = &self.unled {
-                    unled.before_a_file().await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })?;
+                    // (no claim is made any more, so the number may be another's by now: refused as one that is)
+                    if !unled.before_a_file(id).await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })? {
+                        return Err(object_store::Error::AlreadyExists { path: lake_at.to_string(), source: "this writer looked at the lake too long ago".into() });
+                    }
                 }
                 self.put.trying(id);
-                let put = self.lake.put_opts(&lake_at, body, opts).await?;
-                if let Some(unled) = &self.unled {
-                    unled.after_a_file().await;
+                match self.lake.put_opts(&lake_at, body, opts).await {
+                    Ok(put) => {
+                        if let Some(unled) = &self.unled {
+                            unled.after_a_file(id).await;
+                        }
+                        self.put.landed(id);
+                        Ok(put)
+                    }
+                    Err(e) => {
+                        if let Some(unled) = &self.unled {
+                            unled.not_sent();
+                        }
+                        Err(e)
+                    }
                 }
-                self.put.landed(id);
-                Ok(put)
             }
             None => self.memory.put_opts(at, body, opts).await,
         }
@@ -294,6 +311,14 @@ impl LogWriter {
                 // flush has what was written before.)
                 if !self.shut.load(Relaxed) {
                     self.db.flush().await?;
+                    // (a writer that lives claims its term before the store it opens whole writes its manifest: only a leader may)
+                    if let Some(unled) = &self.staged.unled {
+                        match unled.lead().await {
+                            Ok(true) => {}
+                            Ok(false) => return Err(Error::new(false, "this writer claims no term from here: the store can't be opened whole")),
+                            Err(e) => return Err(Error::new(false, e)),
+                        }
+                    }
                     self.shut.store(true, Relaxed); // (closed or closing from here: a write that finds no store opens it)
                     self.db.close().await?;
                 }
@@ -352,6 +377,8 @@ impl Kv for LogWriter {
     }
 
     fn is_writer(&self) -> bool { true }
+
+    fn unled(&self) -> Option<Arc<Unled>> { self.staged.unled.clone() }
 
     async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
         let _turn = self.turn.lock().await;
