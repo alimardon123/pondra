@@ -1609,9 +1609,9 @@ mod tests {
         topic_fed().await
     }
 
-    /// A plain view over a materialized view follows it: an apply that makes the view again drops the plain view first (and makes
-    /// it again after), and a prune drops each object after the objects that read it (`readers_first`): no drop meets a reader
-    /// still there, as `DROP VIEW` and `DROP MATERIALIZED VIEW` now refuse.
+    /// Plain views over a materialized view don't follow it, since they read it by name, till a materialized view is made from
+    /// one: then an apply that changes the first makes them all again. A prune drops each object after the objects that read it
+    /// (`readers_first`): no drop meets a reader still there, as `DROP VIEW` and `DROP MATERIALIZED VIEW` now refuse.
     #[tokio::test]
     async fn a_plain_view_over_a_materialized_view_follows_it() {
         async {
@@ -1625,13 +1625,19 @@ mod tests {
                 }
             }
             let declared = |word: &str, name: &str| Declared { kind: Kind::named(word), name: name.into(), sql: String::new(), file: String::new(), print: String::new() };
-            let objects = [declared("table", "t"), declared("materialized view", "mv"), declared("view", "pv"), declared("view", "w")];
+            let objects = [declared("table", "t"), declared("materialized view", "mv"), declared("view", "pv"), declared("view", "w"), declared("materialized view", "mw")];
             let names = |v: Vec<&Declared>| v.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
-            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), ["pv", "w"], "a view over it, and the view over that");
+            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), Vec::<String>::new(), "replaced alone");
+            let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse("CREATE MATERIALIZED VIEW mw AS SELECT x, count(*) AS n FROM w GROUP BY x") else { panic!() };
+            for d in ds {
+                crate::ddl::apply(&lake, d, &node).await.unwrap();
+            }
+            assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), ["pv", "w", "mw"], "a view over it, the view over that, and what is made from it");
             let step = |word: &str, name: &str| Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: String::new(), drift: false, replaced: None, sql: vec![] };
-            let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w")];
+            let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w"), step("materialized view", "mw")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
-            assert_eq!(order, ["w", "pv", "mv", "t"], "each after what reads it");
+            assert_eq!(order.iter().map(|n| n.as_str()).filter(|n| *n != "mw").collect::<Vec<_>>(), ["w", "pv", "mv", "t"], "each after what reads it");
+            assert!(order.iter().position(|n| n == "mw") < order.iter().position(|n| n == "mv"), "{order:?}");
         }
         .await
     }

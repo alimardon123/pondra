@@ -17756,6 +17756,7 @@ mod tests {
                 CREATE MATERIALIZED VIEW alone AS SELECT id, sum(v) AS s FROM t GROUP BY id;\n";
             apply(first).await.unwrap();
             run_sql(&app, &node, "INSERT INTO t VALUES (1, 2), (1, 3), (2, 1), (3, 0)").await.unwrap();
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW top").await.unwrap(); // (run whole: no leader's loop runs it here)
             for said in ["MATERIALIZED VIEW mv IS 'ids'", "COLUMN mv.n IS 'rows'", "MATERIALIZED VIEW top IS 'both'", "VIEW seen IS 'shown'", "MATERIALIZED VIEW alone IS 'sums'"] {
                 run_sql(&app, &node, &format!("COMMENT ON {said}")).await.unwrap();
             }
