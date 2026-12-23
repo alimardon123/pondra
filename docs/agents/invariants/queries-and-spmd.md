@@ -318,3 +318,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    writes is kept as its maker's instant (`write::constants_told`, `zones::Constants`), and a new kind that keeps a
    condition or a query joins it there.
    `tests/forms/zones.slt`, `cargo test --lib zones::`, `cargo test --lib time_zone`.
+529. **What many nodes answer or write is what one node does.** An operator that counts what is equal (a GROUP BY, EXCEPT ALL,
+   a top K a key) runs where every row of a key is: tables read by ranges of a join's key bring that for one set of keys, not
+   for a ROLLUP's set that leaves the key out (`spmd::one_set`), and a join that goes broadcast after all takes it away from
+   the operator above it (`skew::keyed`). Every part has the statement's one `now()`, its coordinator's (`engine::Began`). A
+   COPY … TO that reads what only its session has is written here (`write::copied_over`), and one that starts over takes away
+   the files of its own tries alone, by their names (`copy::Target::tag`); where a member that wrote may be writing still, it
+   ends with 40003. A kept job's pieces stay while a step or a take holds it, and half a minute after
+   (`spmd::left_alone`). `cargo test --lib a_spread_grouping_set`, `a_spread_statement_has_one_now`, `a_spread_copy_`,
+   `a_kept_job_goes`, `a_member_back_mid_shuffle`, `a_spread_query_that_fails`.
