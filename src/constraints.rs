@@ -381,7 +381,7 @@ pub(crate) fn altered(sql: &str) -> Option<Stmt> {
         let why = crate::codes::coded("0A000", "ALTER TABLE IF EXISTS … ALTER CONSTRAINT isn't taken yet: leave IF EXISTS out");
         return Some(Stmt::of_error(&why, format!("{why:#}")));
     }
-    p.parse_keyword(Keyword::ONLY);
+    let _ = p.parse_keyword(Keyword::ONLY); // (ONLY t is t: no table inherits another)
     let table = p.parse_object_name(false).ok()?;
     if !p.parse_keywords(&[Keyword::ALTER, Keyword::CONSTRAINT]) {
         return None;
