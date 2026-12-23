@@ -287,7 +287,9 @@ Spark, Databricks, Trino and Athena read the same folders through their Delta or
 connectors (register the table's location or metadata file). Spark 4 and Trino are tested
 (`tools/upgrade_check.py`); Trino reads through the node's Iceberg REST catalog, not the Delta
 folders, since its Delta reader doesn't take deletion vectors kept inline. Every engine named here
-reads ZSTD, the default codec; Trino and Athena don't read LZ4_RAW (`PONDRA_CODEC=lz4`).
+reads ZSTD, the default codec; Trino and Athena don't read LZ4_RAW (`PONDRA_CODEC=lz4`). Keys, prices
+and times are often bit-packed (Parquet's `DELTA_BINARY_PACKED`, ADR-097): with Spark, use Iceberg 1.10 or newer; an older
+one refuses such a column until `read.parquet.vectorization.enabled` is false.
 
 Rules for outside readers:
 
