@@ -1621,7 +1621,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             }
             let id = with_txn(|t| t.job.clone().unwrap_or_else(|| t.id.clone())).context(NO_SESSION)?;
             // (the transaction's mark on it: a COMMIT sent again finds its own table, `write_changes`)
-            let spec = crate::write::made_by_job(crate::write::create_spec(c, lake, files, &by.scope).await?, &made_by(&id))?;
+            let spec = crate::write::made_by_job(crate::write::create_spec(c, lake, files, &by.scope).await?, &made_by(&id), false)?;
             if !crate::write::deferrable(&spec)? {
                 // (a key, an identity, a constraint, partitions or another file format: made empty under a hidden name, as a
                 // CREATE TABLE … AS's table is, and named at COMMIT: step 10, T10)
@@ -2067,7 +2067,7 @@ async fn made_as(app: &crate::app::App, c: &datafusion::sql::sqlparser::ast::Cre
     }
     let (staged, job) = stage(app, &name, by)?;
     let made = match &linked {
-        Some((spec, _)) => Box::pin(at_once(crate::write::define(app, &staged, &crate::write::made_by_job(spec.clone(), &job)?))).await,
+        Some((spec, _)) => Box::pin(at_once(crate::write::define(app, &staged, &crate::write::made_by_job(spec.clone(), &job, false)?))).await,
         // (its query reads as the transaction's statements do: the tables it made, altered, renamed and dropped)
         None => Box::pin(AT_ONCE.scope(c.query.is_none(), crate::write::create_staged(app, c, &staged, &job, files, by))).await,
     };
@@ -2206,7 +2206,7 @@ async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &
     crate::constraints::links_format(lake).await?;
     if let Some(spec) = plain {
         let (staged, job) = stage(app, &name, by)?;
-        let spec = crate::write::made_by_job(spec, &job)?;
+        let spec = crate::write::made_by_job(spec, &job, false)?;
         Box::pin(at_once(crate::write::define(app, &staged, &spec))).await.map_err(|e| crate::replace::named(e, &staged, &name))?;
         staged_as(lake, &staged, &name).await?;
     }
@@ -5772,7 +5772,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             None => {
                 // (under this commit's mark, as its node sent it: a COMMIT that fails drops only it, `write_changes`, and one sent
                 // again adopts it, above)
-                drop(Box::pin(crate::write::create_table(lake, name, &crate::write::made_by_job(spec.clone(), &mark)?)).await?);
+                drop(Box::pin(crate::write::create_table(lake, name, &crate::write::made_by_job(spec.clone(), &mark, false)?)).await?);
                 done.made.push(name.clone()); // (made at once here: this leader publishes the tables it makes)
             }
         }

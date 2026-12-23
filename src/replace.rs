@@ -14,7 +14,7 @@
 
 use crate::ddl::{drop_table, drop_view, keeps, left_shares, links_kept, mark, move_entry, no_followers, publishes_alone, query_key, set_aside, still, table_only, Change, Ddl, Filled, Removal, StoredView, Step};
 use crate::store::{table_key, Lake, TableMeta};
-use crate::write::{create_spec, made_by_job, rows_let_go, undo_made, Stmt};
+use crate::write::{create_spec, made_by_job, undo_made, Stmt};
 use anyhow::{ensure, Result};
 use datafusion::sql::sqlparser::ast;
 use serde::{Deserialize, Serialize};
@@ -280,23 +280,16 @@ where
     }
     replaceable(lake, name).await?; // (refused before any query runs)
     let staged = crate::sys::staged(name, job);
+    let fills = matches!(&new, New::Create(c, _) if c.query.is_some()); // (a CREATE OR REPLACE … AS: its rows follow under the job)
     let (spec, rewrite) = match new {
         New::Create(c, itself) => (create_spec(c, lake, files, scope).await?, itself),
         New::Rewrite(spec, rewrite) => (spec, Some(rewrite)),
     };
-    let spec = made_by_job(spec, job)?;
+    let spec = made_by_job(spec, job, fills)?;
     let mut out = run(Stmt::Define(staged.clone(), spec)).await.map_err(|e| named(e, &staged, name))?;
     armed(&staged);
-    let existed = out["duplicate"] == true; // (a try before this one made it, and its rows are in it)
     if let Some(inserted) = fill(staged.clone()).await {
-        let inserted = inserted.map_err(|e| named(e, &staged, name));
-        let rows = match inserted {
-            Ok(v) if v["duplicate"] == true && !existed => {
-                Err(rows_let_go(name))
-            }
-            other => other,
-        };
-        out = match rows {
+        out = match inserted.map_err(|e| named(e, &staged, name)) {
             Ok(v) => v,
             Err(e) => {
                 undo_made(run, &staged, job).await; // (nothing replaced: `name` is as it was)
