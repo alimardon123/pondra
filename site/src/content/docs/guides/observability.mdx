@@ -121,7 +121,7 @@ GROUP BY fingerprint ORDER BY requests DESC NULLS LAST LIMIT 5;
 
 Each statement also says where the bytes of the lake's files it read came from: `memory_bytes` (this node's
 memory), `ssd_bytes` (its SSD tier) and `bucket_bytes` (the bucket). `EXPLAIN ANALYZE` says them in a `Bytes read`
-row. The reads that went to the bucket most this week:
+row. (All of it for a lake in a bucket: a folder's files are read as they lie, and not counted.) The reads that went to the bucket most this week:
 
 ```sql
 SELECT fingerprint, count(*) AS runs, sum(bucket_bytes) AS from_bucket, sum(ssd_bytes) AS from_ssd

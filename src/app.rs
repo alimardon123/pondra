@@ -553,7 +553,7 @@ impl App {
                 };
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
                 // (a spread one's members made theirs, which aren't known here: none said, not a part)
-                let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts())? } else { batches };
+                let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts(), crate::store::bucket_url(&self.lake.url).is_some() && !crate::memory_lake::in_memory(&self.lake.url))? } else { batches };
                 // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
                 // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
                 debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");

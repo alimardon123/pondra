@@ -186,9 +186,10 @@ fn width(schema: &Schema) -> usize {
 
 /// An `EXPLAIN ANALYZE`'s answer with two more rows: `Bucket requests`, the requests the query made of the lake's bucket
 /// on this node as it ran (`requests.rs`), reads, lists, writes and deletes; and `Bytes read`, the bytes of the lake's
-/// files it read, by where they came from (memory, the SSD tier, the bucket). Any other EXPLAIN, and an answer not in
+/// files it read, by where they came from (memory, the SSD tier, the bucket), where this node reads the lake through what
+/// counts them (`cached`: a folder's files are read as they lie, and "0" said they weren't). Any other EXPLAIN, and an answer not in
 /// DataFusion's two columns (Postgres's JSON), is as it was.
-pub fn with_requests(mut batches: Vec<RecordBatch>, sql: &str, counts: crate::requests::Counts) -> anyhow::Result<Vec<RecordBatch>> {
+pub fn with_requests(mut batches: Vec<RecordBatch>, sql: &str, counts: crate::requests::Counts, cached: bool) -> anyhow::Result<Vec<RecordBatch>> {
     let Some(schema) = batches.first().map(|b| b.schema()) else { return Ok(batches) };
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     let texts = schema.fields().iter().all(|f| f.data_type() == &DataType::Utf8);
@@ -196,7 +197,8 @@ pub fn with_requests(mut batches: Vec<RecordBatch>, sql: &str, counts: crate::re
         return Ok(batches);
     }
     let row = |t: &str| Arc::new(StringArray::from(vec![t.to_string()])) as ArrayRef;
-    for (what, said) in [("Bucket requests", counts.said()), ("Bytes read", counts.said_bytes())] {
+    let bytes = (cached || counts.memory + counts.ssd + counts.bucket > 0).then(|| ("Bytes read", counts.said_bytes()));
+    for (what, said) in [("Bucket requests", counts.said())].into_iter().chain(bytes) {
         batches.push(RecordBatch::try_new(schema.clone(), vec![row(what), row(&said)])?);
     }
     Ok(batches)
@@ -231,15 +233,17 @@ mod tests {
         let plan = |t: &str| Arc::new(StringArray::from(vec![t])) as ArrayRef;
         let answer = || RecordBatch::try_new(schema.clone(), vec![plan("Plan with Metrics"), plan("ProjectionExec: …")]).unwrap();
         let counts = crate::requests::Counts { reads: 3, lists: 1, memory: 5, ssd: 6, bucket: 7, ..Default::default() };
-        let told = with_requests(vec![answer()], "explain  analyze SELECT 1", counts)?;
+        let told = with_requests(vec![answer()], "explain  analyze SELECT 1", counts, false)?; // (a folder's, that read an attached bucket's table)
         assert_eq!(told.len(), 3);
         let shown = |b: &RecordBatch| (b.column(0).as_string::<i32>().value(0).to_string(), b.column(1).as_string::<i32>().value(0).to_string());
         assert_eq!(shown(&told[1]), ("Bucket requests".to_string(), "4 (reads=3, lists=1, writes=0, deletes=0)".to_string()));
         assert_eq!(shown(&told[2]), ("Bytes read".to_string(), "18 (memory=5, ssd=6, bucket=7)".to_string()), "the bytes, by where they came from");
-        assert_eq!(with_requests(vec![answer()], "EXPLAIN SELECT 1", counts)?.len(), 1, "a plain EXPLAIN ran nothing");
+        assert_eq!(with_requests(vec![answer()], "EXPLAIN SELECT 1", counts, true)?.len(), 1, "a plain EXPLAIN ran nothing");
+        let none = |cached| with_requests(vec![answer()], "EXPLAIN ANALYZE SELECT 1", Default::default(), cached).map(|rows| rows.len());
+        assert_eq!((none(true)?, none(false)?), (3, 2), "no byte of a bucket's files read is said; of a folder's, nothing was counted");
         let json = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("QUERY PLAN", DataType::Utf8, false)])), vec![plan("[]")])?;
-        assert_eq!(with_requests(vec![json], "EXPLAIN ANALYZE SELECT 1", counts)?.len(), 1, "another shape: as it was");
-        assert!(with_requests(vec![], "EXPLAIN ANALYZE SELECT 1", counts)?.is_empty());
+        assert_eq!(with_requests(vec![json], "EXPLAIN ANALYZE SELECT 1", counts, true)?.len(), 1, "another shape: as it was");
+        assert!(with_requests(vec![], "EXPLAIN ANALYZE SELECT 1", counts, true)?.is_empty());
         Ok(())
     }
 

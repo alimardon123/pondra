@@ -7196,6 +7196,51 @@ mod tests {
         .await
     }
 
+    /// The `v` values of one of a table's files, read on its own in one partition: nulls as None, in the file's order.
+    async fn values_of(lake: &crate::store::Lake, meta: &crate::store::TableMeta, f: &crate::store::DataFile) -> Vec<Option<i64>> {
+        use datafusion::arrow::array::{Array, Int64Array};
+        let (ctx, schema) = (lake.session_with(1), meta.schema().unwrap());
+        let batches = crate::query::files_once(lake, &ctx, &[f], meta, &schema).await.unwrap().collect().await.unwrap();
+        batches.iter().flat_map(|b| {
+            let v = b.column_by_name("v").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            (0..v.len()).map(|i| v.is_valid(i).then(|| v.value(i))).collect::<Vec<_>>()
+        }).collect()
+    }
+
+    /// A bulk write into a table clustered by `v` writes each file in `v`'s order, nulls last, whichever statement wrote it:
+    /// CREATE TABLE … AS, INSERT … SELECT, a materialized view's filling and a partitioned table's rows (`write_streams_as`).
+    /// The rows out are the rows in: the same count and sums as the source. Shuffled input (`(value * 7919) % 365`) is written
+    /// as it comes without the sort, so each file's `v` runs through the whole range.
+    #[tokio::test]
+    async fn a_bulk_writes_files_are_in_the_clusters_order() {
+        crate::ext::scope(true, async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = "SELECT value AS id, CASE WHEN value % 50 = 0 THEN NULL ELSE (value * 7919) % 365 END AS v FROM range(0, 300000)";
+            run_sql(&app, &node, &format!("CREATE TABLE src AS {rows}")).await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ct WITH (cluster_by = 'v') AS SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ins (id BIGINT, v BIGINT) WITH (cluster_by = 'v')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ins SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE MATERIALIZED VIEW mv WITH (cluster_by = 'v') AS SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE pt (id BIGINT, v BIGINT) WITH (cluster_by = 'v', partition_by = 'bucket(4, id)')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO pt SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE pct WITH (cluster_by = 'v', partition_by = 'bucket(4, id)') AS SELECT id, v FROM src").await.unwrap();
+            let want = run_sql(&app, &node, "SELECT count(*), sum(id), sum(v), count(v) FROM src").await.unwrap();
+            for name in ["ct", "ins", "mv", "pt", "pct"] {
+                assert_eq!(run_sql(&app, &node, &format!("SELECT count(*), sum(id), sum(v), count(v) FROM {name}")).await.unwrap(), want, "{name}: the rows in are the rows out");
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().expect("its entry");
+                assert!(!meta.files.is_empty(), "{name} has files");
+                for f in &meta.files {
+                    let v = values_of(&app.lake, &meta, f).await;
+                    assert!(v.windows(2).all(|w| (w[0].is_none(), w[0].unwrap_or(0)) <= (w[1].is_none(), w[1].unwrap_or(0))), "{name}: a file's v is in order, nulls last");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
+        .await
+    }
+
     async fn run_sql(app: &crate::app::App, node: &crate::auth::Principal, sql: &str) -> anyhow::Result<String> {
         let req = crate::routines::Request { sql: sql.to_string(), ..Default::default() };
         let who = crate::routines::Who::signed(node.clone(), node.role, false);

@@ -14,7 +14,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::FieldRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use std::collections::VecDeque;
+use std::sync::Arc;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
@@ -1278,7 +1282,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
     // rows, and a view's emptied groups) like a full compaction, and is as complete as one. Only
     // the round's first job writes it: the others' older rows are in that file (invariant 93).
     let first = !meta.key.is_empty() && meta.files.is_empty() && matches!(kind, Kind::Fold { after, .. } if after == meta.tiered);
-    let (keys, whole) = (if meta.key.is_empty() { meta.cluster.clone() } else { meta.key.clone() }, first || matches!(kind, Kind::Compact { .. }));
+    let (keys, whole) = (file_keys(&meta).to_vec(), first || matches!(kind, Kind::Compact { .. }));
     // (and only in a lake at the format a node from before refuses: the round that set `past_from` moved it there)
     let past = keeps_past(&meta) && crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
     let mut gone = vec![]; // (the versions a keyed table's fold or merge lets go, while its past is kept: its history)
@@ -1286,12 +1290,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
         Kind::Fold { after, upto, rows } if meta.key.is_empty() => {
             caught_up(lake, &table, after, upto, rows).await?;
             let rows = crate::query::tail_of(lake, &table, after, Some(upto), false, true, false).await?;
-            let rows = match (rows.is_empty(), meta.cluster.len()) {
-                (true, _) | (_, 0) => rows,
-                (_, 1) => clustered(&meta, lake.session().read_batches(rows)?)?.collect().await?,
-                _ => crate::hilbert::sort(&rows, &meta.cluster)?,
-            };
-            (rows, upto)
+            (in_order(&meta, rows).await?, upto)
         }
         // Keyed tables: one row per key for this range of the log, delete markers included (they
         // still have to shadow what older files hold for that key).
@@ -1455,11 +1454,7 @@ async fn kept(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_delete
     };
     let (rows, later) = versions("__raw", &stays).await?;
     gone.extend(later);
-    match meta.cluster.len() {
-        0 => Ok(rows), // (the pass sorted them by key)
-        1 => Ok(ctx.read_batches(rows)?.sort(meta.cluster.iter().chain(&meta.key).map(|c| datafusion::prelude::ident(c).sort(true, false)).collect())?.collect().await?),
-        _ => crate::hilbert::sort(&rows, &meta.cluster),
-    }
+    in_order(meta, rows).await // (without a cluster column: the pass sorted them by key)
 }
 
 /// A keyed table's history files as they are written (`kept`): its columns, each row's `_ord`, `_dead_at` and `_dead_in`.
@@ -1515,10 +1510,16 @@ async fn write_parts(lake: &Lake, table: &str, meta: &TableMeta, batches: Vec<Re
 pub async fn fold_into(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, after: u64, upto: u64, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
     let meta = crate::sys::with_sys(meta);
     let (keys, batches) = match meta.key.is_empty() {
-        true => (meta.cluster.clone(), crate::query::tail_of(from, table, after, Some(upto), false, true, false).await?),
-        false => (meta.key.clone(), latest(from, table, &{ let mut entry = meta.clone(); entry.files = vec![]; entry.tiered = after; entry }, upto, true, scope).await?),
+        true => (file_keys(&meta), in_order(&meta, crate::query::tail_of(from, table, after, Some(upto), false, true, false).await?).await?),
+        false => (file_keys(&meta), latest(from, table, &{ let mut entry = meta.clone(); entry.files = vec![]; entry.tiered = after; entry }, upto, true, scope).await?),
     };
-    write_parts(to, table, &meta, batches, &keys, upto, false).await
+    write_parts(to, table, &meta, batches, keys, upto, false).await
+}
+
+/// The columns a table's files are cut and filtered by: its key, else its cluster columns, so each file gets small row
+/// groups and bloom filters for them (`write_file`'s `keys`).
+pub(crate) fn file_keys(meta: &TableMeta) -> &[String] {
+    if meta.key.is_empty() { &meta.cluster } else { &meta.key }
 }
 
 /// Append tables with `cluster_by`: every file's rows sorted by that column (folds and merges
@@ -1532,12 +1533,23 @@ fn clustered(meta: &TableMeta, df: datafusion::prelude::DataFrame) -> Result<dat
     Ok(df.sort(meta.cluster.iter().map(|c| datafusion::prelude::ident(c).sort(true, false)).collect())?)
 }
 
-/// One row per key: `meta`'s files plus the log up to `upto`, sorted by key.
+/// `rows`, held in memory, in the order the table's files keep (`hilbert::ordered`), on a blocking thread.
+async fn in_order(meta: &TableMeta, rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> { ordered(meta.cluster.clone(), meta.key.clone(), rows).await }
+
+/// `in_order`, of a table clustered by `cluster` with the key `key`.
+async fn ordered(cluster: Vec<String>, key: Vec<String>, rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    match cluster.is_empty() || rows.is_empty() {
+        true => Ok(rows),
+        false => blocking(move || crate::hilbert::ordered(&rows, &cluster, &key)).await,
+    }
+}
+
+/// One row per key: `meta`'s files plus the log up to `upto`, sorted by key (or, with a cluster column, as `in_order` sorts them).
 async fn latest(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_deleted: bool, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
     let ctx = lake.session();
     ctx.register_table("__raw", raw(lake, &ctx, table, meta, Some(upto), scope).await?.into_view())?;
     let rows = ctx.sql(&latest_sql(meta, "__raw", true, keep_deleted)).await?.collect().await?;
-    if meta.cluster.len() > 1 { crate::hilbert::sort(&rows, &meta.cluster) } else { Ok(rows) }
+    in_order(meta, rows).await
 }
 
 /// Wait until this node sees log segment `upto` (a follower's view may lag the leader a bit),
@@ -2444,7 +2456,7 @@ pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchS
 /// in its `Putting` and goes with it (a put dropped half way may still land: a store's blocking write runs to its end).
 async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     if let Some(spec) = partition {
-        return write_parts_of(lake, table, stream, max_rows.min(1_000_000), keys, spec, stop).await;
+        return write_parts_of(lake, table, meta, stream, max_rows.min(1_000_000), keys, spec, stop).await;
     }
     let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
@@ -2509,13 +2521,20 @@ pub async fn write_streams(lake: &Lake, table: &str, streams: impl IntoIterator<
 pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>, streams: impl IntoIterator<Item = SendableRecordBatchStream>, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     let (put, stop) = (Putting::new(lake), std::sync::atomic::AtomicBool::new(false));
     let (files, stop) = (&put, &stop);
-    let writes = streams.into_iter().map(move |rows| async move {
-        let wrote = write_until(lake, table, meta, rows, max_rows, keys, partition, stop).await;
-        match wrote {
-            Ok(wrote) => Ok(files.add(wrote)),
-            Err(e) => {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                Err(e)
+    let writes = streams.into_iter().map(move |rows| {
+        // (a partitioned table's are put in order part by part: `write_parts_of`)
+        let rows = match meta.filter(|m| !m.cluster.is_empty() && partition.is_none()) {
+            Some(m) => in_runs(lake.session().runtime_env().memory_pool.clone(), m, rows),
+            None => rows,
+        };
+        async move {
+            let wrote = write_until(lake, table, meta, rows, max_rows, keys, partition, stop).await;
+            match wrote {
+                Ok(wrote) => Ok(files.add(wrote)),
+                Err(e) => {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Err(e)
+                }
             }
         }
     });
@@ -2524,6 +2543,78 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
         Some(e) => Err(e), // (the one that failed, not the ones it stopped)
         None => Ok(put.kept()),
     }
+}
+
+/// The most bytes of rows a run holds (`in_runs`), a stream of a write: several files' worth, each of a narrow range of it.
+const RUN: usize = 512 << 20;
+
+/// The rows a sorted run is handed on in: a file is cut between batches, so a run in one batch would be one file.
+const SLICE: usize = 65_536;
+
+/// `rows` in runs, each sorted as the table's files are (`ordered`), for a bulk write into a table with cluster columns: as many
+/// rows as `pool` has room for, `RUN` bytes at most. Never refused for want of memory: a run ends there, and a filter on the
+/// column then skips less.
+fn in_runs(pool: Arc<dyn MemoryPool>, meta: &TableMeta, rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
+    let schema = rows.schema();
+    let runs = Runs { rows: rows.fuse(), cluster: meta.cluster.clone(), key: meta.key.clone(), pool, next: None, out: VecDeque::new(), held: None };
+    Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::try_unfold(runs, next_piece)))
+}
+
+/// Where `in_runs` is: its input, the batch that didn't fit the run before, and the sorted rows not yet handed on with the memory
+/// they hold.
+struct Runs {
+    rows: futures::stream::Fuse<SendableRecordBatchStream>,
+    cluster: Vec<String>,
+    key: Vec<String>,
+    pool: Arc<dyn MemoryPool>,
+    next: Option<RecordBatch>,
+    out: VecDeque<RecordBatch>,
+    held: Option<MemoryReservation>,
+}
+
+/// The next slice of a sorted run; once all of them are handed on, the next run is read and sorted first.
+async fn next_piece(mut runs: Runs) -> datafusion::error::Result<Option<(RecordBatch, Runs)>> {
+    if runs.out.is_empty() {
+        runs.held = None; // (the last run's memory, before the next asks for its own)
+        let (rows, held) = next_run(&mut runs).await?;
+        let sorted = ordered(runs.cluster.clone(), runs.key.clone(), rows).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+        runs.out = sorted.iter().flat_map(|b| (0..b.num_rows()).step_by(SLICE).map(move |at| b.slice(at, SLICE.min(b.num_rows() - at)))).collect();
+        runs.held = Some(held);
+    }
+    Ok(runs.out.pop_front().map(|piece| (piece, runs)))
+}
+
+/// The rows of the next run, and the memory held for them and their sorted copy. At least one batch while any is left; after
+/// that, no more than leaves the query they come from half of the pool.
+async fn next_run(runs: &mut Runs) -> datafusion::error::Result<(Vec<RecordBatch>, MemoryReservation)> {
+    let held = MemoryConsumer::new("clusters").register(&runs.pool);
+    let half = match runs.pool.memory_limit() {
+        MemoryLimit::Finite(most) => most / 2,
+        _ => usize::MAX,
+    };
+    let (mut run, mut bytes) = (vec![], 0);
+    loop {
+        let next = match runs.next.take() {
+            Some(b) => Some(b),
+            None => runs.rows.next().await.transpose()?,
+        };
+        let Some(b) = next else { break };
+        if b.num_rows() == 0 {
+            continue; // (a run of none would look like the end)
+        }
+        let more = crate::answer::size(&b);
+        match run.is_empty() {
+            true => held.grow(2 * more),
+            false if bytes + more > RUN || runs.pool.reserved() + 2 * more > half || held.try_grow(2 * more).is_err() => {
+                runs.next = Some(b); // (it starts the next one)
+                break;
+            }
+            false => {}
+        }
+        bytes += more;
+        run.push(b);
+    }
+    Ok((run, held))
 }
 
 /// A write of several streams that one of the others ended (`write_streams`).
@@ -2582,8 +2673,7 @@ fn held(meta: Option<&TableMeta>, batches: Vec<RecordBatch>) -> Result<Vec<Recor
 }
 
 /// `write_stream` for a partitioned table: `chunk` rows at a time, split by partition value.
-async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatchStream, chunk: usize, keys: &[String], spec: &str, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
-    let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?; // (its held types: `held`)
+async fn write_parts_of(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: SendableRecordBatchStream, chunk: usize, keys: &[String], spec: &str, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     let (files, mut pending, mut n) = (Putting::new(lake), vec![], 0);
     loop {
         let batch = stream.next().await.transpose()?;
@@ -2596,7 +2686,11 @@ async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatc
             pending.push(b);
         }
         if n >= chunk || (end && n > 0) {
-            for (part, batches) in crate::partition::split(spec, held(meta.as_ref(), std::mem::take(&mut pending))?).await? {
+            for (part, batches) in crate::partition::split(spec, held(meta, std::mem::take(&mut pending))?).await? {
+                let batches = match meta {
+                    Some(m) => in_order(m, batches).await?, // (each part's own: the parts are cut from rows in any order)
+                    None => batches,
+                };
                 files.add(write_file(lake, table, &batches, keys).await?.map(|f| DataFile { part, ..f }));
             }
             n = 0;
@@ -3373,6 +3467,105 @@ mod tests {
         }
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    /// A keyed table with one cluster column writes its rows sorted by that column, then by its key among equal values, nulls
+    /// last (`hilbert::ordered`): the order a file's row groups and its filters' skips rely on.
+    #[test]
+    fn a_keyed_tables_rows_sort_by_its_cluster_column_then_its_key() -> Result<()> {
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false), Field::new("c", DataType::Int64, true)]));
+        let k: Vec<i64> = (0..1000).map(|i| (i * 37) % 101).collect();
+        let c: Vec<Option<i64>> = (0..1000).map(|i: i64| (i % 7 != 0).then_some((i * 13) % 5)).collect();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(k.clone())) as ArrayRef, Arc::new(Int64Array::from(c.clone())) as ArrayRef])?;
+        let mut meta = TableMeta::with_columns(vec![("k".into(), "Int64".into()), ("c".into(), "Int64".into())]);
+        meta.key = vec!["k".into()];
+        meta.cluster = vec!["c".into()];
+        let out = crate::hilbert::ordered(&[batch.slice(0, 300), batch.slice(300, 700)], &meta.cluster, &meta.key)?;
+        let out = datafusion::arrow::compute::concat_batches(&out[0].schema(), &out)?;
+        let (ok, ck) = (out.column(0).as_any().downcast_ref::<Int64Array>().unwrap(), out.column(1).as_any().downcast_ref::<Int64Array>().unwrap());
+        let rows: Vec<(Option<i64>, i64)> = (0..out.num_rows()).map(|i| (ck.is_valid(i).then(|| ck.value(i)), ok.value(i))).collect();
+        let key = |(c, k): (Option<i64>, i64)| (c.is_none(), c.unwrap_or(0), k);
+        assert!(rows.windows(2).all(|w| key(w[0]) <= key(w[1])), "sorted by c, then k, nulls last");
+        let mut given: Vec<(Option<i64>, i64)> = c.into_iter().zip(k).collect();
+        let mut got = rows;
+        given.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, given, "the same rows out as in");
+        Ok(())
+    }
+
+    /// A run ends where the memory pool refuses more, and no run fails for want of memory (`in_runs`): eight slices of rows
+    /// over a pool whose half holds three of them give every row, in three runs, each sorted, and the pool is empty at the end.
+    #[tokio::test]
+    async fn a_run_ends_where_memory_does() -> Result<()> {
+        use datafusion::arrow::array::{Array, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use futures::TryStreamExt;
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let values = |b: &RecordBatch| -> Vec<i64> { b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec() };
+        let batches: Vec<RecordBatch> = (0..8i64)
+            .map(|k| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values((0..65_536i64).map(|i| (i * 7919 + k * 101) % 100_003)))]).unwrap())
+            .collect();
+        let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter(batches.clone().into_iter().map(Ok::<_, datafusion::error::DataFusionError>))));
+        let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into())]);
+        meta.cluster = vec!["id".into()];
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(6 << 20)); // (half of it holds three of these batches, 512 KB each, and their copy)
+        let out: Vec<RecordBatch> = in_runs(pool.clone(), &meta, input).try_collect().await?;
+        let got: Vec<i64> = out.iter().flat_map(values).collect();
+        let mut sorted = got.clone();
+        sorted.sort_unstable();
+        let mut want: Vec<i64> = batches.iter().flat_map(values).collect();
+        want.sort_unstable();
+        assert_eq!(sorted, want, "every row, once");
+        assert_eq!(got.windows(2).filter(|w| w[0] > w[1]).count(), 2, "three sorted runs");
+        assert!(out.iter().all(|b| b.num_rows() <= 65_536), "a run is handed on in slices");
+        assert_eq!(pool.reserved(), 0, "the last run's memory is freed with its last slice");
+        Ok(())
+    }
+
+    /// A bulk write into a table clustered by two columns writes its files in a Hilbert order through both, so a filter on
+    /// either skips most row groups: read in its own order and cut in 16 windows, a file's windows span under half of each
+    /// column's whole range on average (`write_streams_as` with the table's own cluster columns).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulk_write_along_two_columns_skips_by_either() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        let dir = std::env::temp_dir().join(format!("pondra-two-columns-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false), Field::new("b", DataType::Int64, false)]));
+        let a: Vec<i64> = (0..300_000i64).map(|i| (i * 7919) % 365).collect();
+        let b: Vec<i64> = (0..300_000i64).map(|i| (i * 104_729) % 1009).collect();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(a)) as ArrayRef, Arc::new(Int64Array::from(b)) as ArrayRef])?;
+        let mut meta = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Int64".into())]);
+        meta.cluster = vec!["a".into(), "b".into()];
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(batch)])));
+        let files = write_streams_as(&lake, "t", Some(&meta), [stream], 4_000_000, file_keys(&meta), None).await?;
+        let (session, span) = (lake.session_with(1), |v: &[i64]| v.iter().max().unwrap() - v.iter().min().unwrap());
+        let (mut spans, mut windows) = ([0i64; 2], 0);
+        for f in &files {
+            let rows = crate::query::files_once(&lake, &session, &[f], &meta, &schema).await?.collect().await?;
+            let rows = datafusion::arrow::compute::concat_batches(&schema, &rows)?;
+            let col = |n: &str| rows.column_by_name(n).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+            let cols = [col("a"), col("b")];
+            for w in 0..16 {
+                let (lo, hi) = (w * cols[0].len() / 16, (w + 1) * cols[0].len() / 16);
+                for (d, c) in cols.iter().enumerate() {
+                    spans[d] += span(&c[lo..hi]);
+                }
+                windows += 1;
+            }
+        }
+        let mean = |d: usize| spans[d] as f64 / windows as f64;
+        assert!(mean(0) < 364.0 / 2.0, "along a: a window spans {:.0} of 364", mean(0));
+        assert!(mean(1) < 1008.0 / 2.0, "along b: a window spans {:.0} of 1008", mean(1));
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }
