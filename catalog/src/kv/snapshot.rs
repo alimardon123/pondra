@@ -118,7 +118,7 @@ pub(super) async fn read(store: &Store, files: impl std::future::Future<Output =
 /// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`); None when
 /// `read` has none, and the caller opens the store.
 pub async fn opened(store: &Store) -> Option<Arc<dyn Kv>> {
-    let (_, _, all, _) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark)).await?;
+    let (_, _, all, _) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true)).await?;
     Some(Arc::new(Snapshot::new(all)))
 }
 
