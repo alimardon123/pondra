@@ -1054,10 +1054,11 @@ fn to_boolean(e: &Expr) -> bool {
 
 /// A number cast to a BOOLEAN as `number <> 0`, what the cast says. DataFusion prunes by any cast as if it kept the order of
 /// its values: a file whose numbers go from -19 to 20 went from true to true, and `CAST(i AS BOOLEAN) IS FALSE` skipped
-/// the file with its 0.
+/// the file with its 0. (A CASE is no column to prune by, and DataFusion turns one compared with a number into ANDs, which
+/// work out a WHEN on the rows an earlier one took: a MERGE's `WHEN NOT MATCHED AND 10 / s.d > 1`.)
 fn truth(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let number = match &e {
-        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if to_boolean(&e) => expr.get_type(schema).ok().filter(DataType::is_numeric),
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if to_boolean(&e) && !crate::optimize::any_in(expr, &mut |e| matches!(e, Expr::Case(_))) => expr.get_type(schema).ok().filter(DataType::is_numeric),
         _ => None,
     };
     let Some(number) = number else { return Ok(Transformed::no(e)) };
