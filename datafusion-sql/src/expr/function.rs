@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
@@ -226,7 +227,7 @@ impl FunctionArgs {
 // Helper type for extracting WITHIN GROUP ordering and prepended args
 type WithinGroupExtraction = (Vec<SortExpr>, Vec<Expr>, Vec<Option<ArgumentName>>);
 
-impl<S: ContextProvider> SqlToRel<'_, S> {
+impl SqlToRel<'_> {
     pub(super) fn sql_function_to_expr(
         &self,
         function: SQLFunction,
