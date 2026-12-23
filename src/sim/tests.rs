@@ -794,6 +794,32 @@ async fn what_an_old_node_runs_writes_nothing_into_the_next_term() {
     }
 }
 
+/// A script that PREPAREs a write and EXECUTEs it, and whose node stops after the EXECUTE answered: its write is what the script
+/// wrote, so its next statement is refused as one that stands (40003), not as one never run (57P03). The EXECUTE counts as a
+/// write (`statement::writes`), where `is_write` alone saw a query in it.
+#[tokio::test(start_paused = true)]
+async fn a_prepared_write_that_ran_counts_as_written_in_its_script() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.sql(0, "CREATE TABLE t (id BIGINT, x BIGINT)").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.until("member 1 sees it", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let old = c.node(1).expect("member 1 runs");
+        let text = "PREPARE p AS INSERT INTO t VALUES ($1, $2); EXECUTE p(1, 0); SELECT pg_sleep(20); UPDATE t SET x = x + 1".to_string();
+        let script = async { c.ask_with(1, "POST", "/sql", &[], text.into_bytes()).await.unwrap_or_else(|e| panic!("seed {seed}: {e}")) };
+        let back = async {
+            c.until("the EXECUTE's row is in", Duration::from_secs(10), || async { count(&c, 0, "t").await == Some(1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("the leader leads the next term", Duration::from_secs(15), || async { c.role(0).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        };
+        let ((_, code, said), ()) = tokio::join!(script, back);
+        assert!(c.node(1).is_some_and(|n| n.id != old.id), "seed {seed}: a node of member 1 follows the next term beside the one that ran it");
+        assert_eq!(code.as_deref(), Some("40003"), "seed {seed}: {}", String::from_utf8_lossy(&said));
+        let rows = c.sql(0, "SELECT id, x FROM t").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(rows, serde_json::json!([{"id": 1, "x": 0}]), "seed {seed}: the stopped script's UPDATE never ran");
+    }
+}
+
 /// A CREATE TABLE … AS whose leader came back between the table and its rows: its rows are of the term before, and refused;
 /// the table goes too, though its drop is an old node's (`Call::any_term`), so its client may send it again (57P03).
 #[tokio::test(start_paused = true)]

@@ -106,6 +106,15 @@ struct State {
     run: (u64, u64),                     // the consecutive changes streamed to us, first to last
 }
 
+impl State {
+    /// Close the file being written: it joins `files`, so `prune` deletes it whole with the rest.
+    fn close(&mut self) {
+        if let Some((_, path, t, last, _)) = self.open.take() {
+            self.files.push((path, t, last));
+        }
+    }
+}
+
 impl ReplicaLog {
     /// Open (and reload) this node's replica files.
     pub fn open(dir: PathBuf) -> Result<Arc<ReplicaLog>> {
@@ -138,19 +147,23 @@ impl ReplicaLog {
         }
         st.seen = term;
         if st.open.as_ref().is_some_and(|o| o.2 != term || o.4.elapsed() > Duration::from_secs(2)) {
-            let (_, path, t, last, _) = st.open.take().expect("open");
-            st.files.push((path, t, last)); // a new file every 2 s, so old ones can be deleted whole
+            st.close(); // a new file every 2 s, so old ones can be deleted whole
         }
         if st.open.is_none() {
             let path = self.dir.join(format!("{term:010}-{:020}.log", d.id));
+            st.files.retain(|(p, _, _)| *p != path); // (a file a failed first write left under this name: `create` starts it over)
             st.open = Some((std::fs::File::create(&path)?, path, term, 0, Instant::now()));
         }
         let frame = Frame::Change(d.clone()).encode();
         let o = st.open.as_mut().expect("open");
-        o.0.write_all(&term.to_le_bytes())?;
-        o.0.write_all(&frame)?; // (the page cache survives a process crash; `--fsync`: a power loss too)
-        if crate::env::flag("PONDRA_FSYNC") {
-            o.0.sync_data()?;
+        // (the page cache survives a process crash; `--fsync`: a power loss too)
+        let mut written = o.0.write_all(&term.to_le_bytes()).and_then(|()| o.0.write_all(&frame));
+        if written.is_ok() && crate::env::flag("PONDRA_FSYNC") {
+            written = o.0.sync_data();
+        }
+        if let Err(e) = written {
+            st.close(); // (half a frame may be in it: the next change starts another file, as `open` stops at a torn frame)
+            return Err(e.into());
         }
         o.3 = o.3.max(d.id);
         keep(&mut st.held, d.id, term, frame);
@@ -166,8 +179,7 @@ impl ReplicaLog {
         let mut st = self.st.lock().unwrap();
         st.held = st.held.split_off(&(id + 1));
         if st.open.as_ref().is_some_and(|o| o.3 <= id) {
-            let (_, path, t, last, _) = st.open.take().expect("open");
-            st.files.push((path, t, last));
+            st.close();
         }
         st.files.retain(|(path, _, last)| *last > id || std::fs::remove_file(path).is_err());
     }
@@ -181,8 +193,7 @@ impl ReplicaLog {
         if st.open.as_ref().is_some_and(|o| o.2 < term) {
             // (deleted below with the rest of its term: a log handed to a node beside, ADR-077 part 2, meets a new
             // term with its file open, and a file left here would be loaded again by the next `open`)
-            let (_, path, t, last, _) = st.open.take().expect("open");
-            st.files.push((path, t, last));
+            st.close();
         }
         st.files.retain(|(path, t, _)| *t >= term || std::fs::remove_file(path).is_err());
     }
@@ -371,6 +382,28 @@ mod tests {
         log.start(2);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "term 2 deletes term 1's open file");
         assert!(!ReplicaLog::open(dir.clone()).unwrap().holds(), "a reopen loads nothing of term 1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write that fails midway (a full disk) ends its file: the changes after it go to a file of their own, so a restart
+    /// loads them (`open` stops at a torn frame, and would lose what follows it in the same file). `/dev/full` takes no bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_write_ends_its_file() {
+        let dir = std::env::temp_dir().join(format!("pondra-replica-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = ReplicaLog::open(dir.clone()).unwrap();
+        let change = |id| Arc::new(Delta { id, puts: vec![], deletes: vec![] });
+        let path = dir.join(format!("{:010}-{:020}.log", 1, 1));
+        std::fs::File::create(&path).unwrap();
+        let full = std::fs::File::options().write(true).open("/dev/full").unwrap();
+        log.st.lock().unwrap().open = Some((full, path, 1, 0, crate::clock::Instant::now()));
+        assert!(log.hold(1, &change(1)).is_err(), "the disk is full: the write fails");
+        assert!(log.hold(1, &change(2)).unwrap().is_some(), "the next change is written to a file of its own");
+        assert!(log.hold(1, &change(3)).unwrap().is_some());
+        let back = ReplicaLog::open(dir.clone()).unwrap();
+        let held: Vec<u64> = back.st.lock().unwrap().held.keys().copied().collect();
+        assert_eq!(held, [2, 3], "a restart holds both changes after the failed one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
