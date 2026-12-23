@@ -463,8 +463,13 @@ pub fn only(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserE
     spliced(d, p, edits)
 }
 
-/// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table.
-pub(crate) fn names_only(t: &[&Token]) -> bool { !only_tables(t).is_empty() }
+/// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table, or a BETWEEN that an unquoted
+/// SYMMETRIC or ASYMMETRIC follows: GenericDialect reads that word as a name (`SYMMETRIC -3` is a column less 3), so the
+/// fallback dialect's hook reads the BETWEEN (`friendly`'s `between`).
+pub(crate) fn names_only(t: &[&Token]) -> bool {
+    !only_tables(t).is_empty()
+        || t.windows(2).any(|w| matches!(w, [Token::Word(a), Token::Word(b)] if a.keyword == Keyword::BETWEEN && b.quote_style.is_none() && matches!(b.keyword, Keyword::SYMMETRIC | Keyword::ASYMMETRIC)))
+}
 
 /// A text's tokens without its ONLYs before a table: for a text read with no hook (`parsed::query`, a session's own dialect).
 pub fn without_only(toks: &mut Vec<TokenWithSpan>) {

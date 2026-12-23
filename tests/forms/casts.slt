@@ -335,3 +335,71 @@ SELECT CAST('NaN'::float8 AS NUMERIC(10, 2))
 
 statement error 22003
 INSERT INTO dec2 VALUES (CAST(1e40 AS DOUBLE PRECISION))
+
+# A text is read in its radix and with its digit groups as a DECIMAL reads it (`1_000` is 1000, `0x1F` 31), and a text that is
+# no number is refused (22P02), or is NULL under TRY_CAST.
+query T
+SELECT '1_000'::numeric = 1000
+----
+true
+
+query T
+SELECT '1_000.5_5'::numeric = 1000.55
+----
+true
+
+query T
+SELECT '0x1F'::numeric = 31
+----
+true
+
+query T
+SELECT CAST('1_000.5_5' AS DECIMAL(10, 2))
+----
+1000.55
+
+query T
+SELECT CAST('0x1F' AS NUMERIC(10, 2))
+----
+31
+
+statement error 22P02
+SELECT '1__0'::numeric
+
+statement error 22P02
+SELECT '_1'::numeric
+
+statement error 22P02
+SELECT '1_'::numeric
+
+statement error 22P02
+SELECT '1_.5'::numeric
+
+query T
+SELECT TRY_CAST('1__0' AS NUMERIC)
+----
+NULL
+
+statement error 22P02
+SELECT CAST('1_0.5' AS INT)
+
+query T
+SELECT CAST(x AS NUMERIC(10, 2)) FROM (VALUES ('1_000'), ('0x1F')) v(x) ORDER BY 1
+----
+31
+1000
+
+statement ok
+CREATE TABLE under_dec (v DECIMAL(10, 2))
+
+statement ok
+INSERT INTO under_dec VALUES ('1_000'), ('0x1F')
+
+query T rowsort
+SELECT v FROM under_dec
+----
+1000
+31
+
+statement ok
+DROP TABLE under_dec

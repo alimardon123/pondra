@@ -741,6 +741,8 @@ mod passes {
                 (Phase::Parse, "friendly.xor"),
                 (Phase::Parse, "friendly.exclude"),
                 (Phase::Parse, "friendly.in_subquery"),
+                (Phase::Parse, "friendly.between"),
+                (Phase::Parse, "friendly.roots"),
             ]
         );
     }
