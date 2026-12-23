@@ -773,15 +773,16 @@ impl State {
         self.rows.insert(key.to_string(), Arc::new(rows));
         for ((f, asked), column) in fields.zip(columns) {
             let c = Col { column: Arc::new(column), read: Instant::now(), asked };
-            (self.used, self.own) = (self.used + c.column.bytes(), self.own + c.own());
-            self.cols.insert((key.to_string(), f.name().clone()), c);
+            let (bytes, own) = (c.column.bytes(), c.own());
+            let was = self.cols.insert((key.to_string(), f.name().clone()), c).map_or((0, 0), |was| (was.column.bytes(), was.own())); // (loaded twice)
+            (self.used, self.own) = (self.used + bytes - was.0, self.own + own - was.1);
         }
     }
 
     /// The column under `key` is held no more.
     fn let_go(&mut self, key: &(String, String)) -> Option<Col> {
         let c = self.cols.remove(key)?;
-        (self.used, self.own) = (self.used - c.column.bytes(), self.own - c.own());
+        (self.used, self.own) = (self.used.saturating_sub(c.column.bytes()), self.own.saturating_sub(c.own()));
         if !self.cols.keys().any(|(file, _)| *file == key.0) {
             self.rows.remove(&key.0);
         }

@@ -157,11 +157,12 @@ pub fn statistics(schema: &SchemaRef, batches: &[RecordBatch]) -> Statistics {
     stats
 }
 
-/// Some rows of `batches`, taken all over them, each with the row after it: enough to tell about how many values a column holds
+/// Some rows of `batches`, taken all over them, and the row after each: enough to tell about how many values a column holds
 /// (within a third or so) whatever order its rows come in, at the same small cost for a hundred rows as for a million.
 struct Looks<'a> {
     rows: usize,
-    at: Vec<(&'a RecordBatch, UInt32Array)>, // (each look two rows: itself, and the next, or itself again at its batch's end)
+    here: Vec<(&'a RecordBatch, UInt32Array)>, // (the rows looked at, by batch)
+    next: Vec<(&'a RecordBatch, UInt32Array)>, // (the one after each, in the batch after where a batch ends: each insert's may hold a value of its own. The last row's is itself)
 }
 
 impl<'a> Looks<'a> {
@@ -172,34 +173,38 @@ impl<'a> Looks<'a> {
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         let (n, all) = (rows.min(Self::MOST) as u64, rows as u64);
         let row = |i: u64| if n < all { (i * all + crate::hashes::mix(i + 1) % all) / n } else { i };
-        let (mut before, mut next) = (0, 0);
-        let at = batches.iter().filter_map(|b| {
-            let after = before + b.num_rows() as u64;
-            let mut at = vec![];
-            while next < n && row(next) < after {
-                at.extend([row(next) - before, (row(next) + 1).min(after - 1) - before].map(|r| r as u32));
-                next += 1;
-            }
-            before = after;
-            (!at.is_empty()).then(|| (b, UInt32Array::from(at)))
-        }).collect();
-        Looks { rows, at }
+        let taken = |row: &dyn Fn(u64) -> u64| { // (in the rows' order)
+            let (mut before, mut next) = (0, 0);
+            batches.iter().filter_map(|b| {
+                let after = before + b.num_rows() as u64;
+                let mut at = vec![];
+                while next < n && row(next) < after {
+                    at.push((row(next) - before) as u32);
+                    next += 1;
+                }
+                before = after;
+                (!at.is_empty()).then(|| (b, UInt32Array::from(at)))
+            }).collect()
+        };
+        Looks { rows, here: taken(&row), next: taken(&|i| (row(i) + 1).min(all - 1)) }
     }
 
     /// About how many values `column` holds: told by how those met grow from half of the looks to all. Of N values met by chance,
     /// n looks meet N(1 - e^(-n/N)), so with `half` met by half and `all` by all, N is half² / (2 half - all). No more than its rows
     /// change value from one to the next, which tells a sorted column. None for a column that isn't there, or is all NULL.
     fn values(&self, column: &str) -> Option<usize> {
-        let (mut met, mut pairs, mut turns, mut hashes) = (vec![], 0, 0, vec![]);
-        for (b, at) in &self.at {
-            let two = datafusion::arrow::compute::take(b.column_by_name(column)?, at, None).ok()?;
-            crate::hashes::value_hashes(&two, &mut hashes).ok()?;
-            for (h, at) in hashes.chunks(2).zip(at.values().chunks(2)) {
-                met.extend((h[0] != crate::hashes::NULL_HASH).then_some(h[0]));
-                pairs += u64::from(at[0] != at[1]);
-                turns += u64::from(h[0] != h[1]);
+        let hashes = |at: &[(&RecordBatch, UInt32Array)]| {
+            let (mut all, mut some) = (vec![], vec![]);
+            for (b, at) in at {
+                let values = datafusion::arrow::compute::take(b.column_by_name(column)?, at, None).ok()?;
+                crate::hashes::value_hashes(&values, &mut some).ok()?;
+                all.extend_from_slice(&some);
             }
-        }
+            Some(all)
+        };
+        let (here, next) = (hashes(&self.here)?, hashes(&self.next)?);
+        let turns = here.iter().zip(&next).filter(|(here, next)| here != next).count() as u64;
+        let met: Vec<u64> = here.iter().copied().filter(|h| *h != crate::hashes::NULL_HASH).collect();
         let distinct = |step: usize| {
             let mut h: Vec<u64> = met.iter().step_by(step).copied().collect();
             h.sort_unstable();
@@ -208,7 +213,7 @@ impl<'a> Looks<'a> {
         };
         let (half, all, rows) = (distinct(2), distinct(1), self.rows as u64);
         let most = (all * rows).checked_div(met.len() as u64)?;
-        let most = (rows * turns).checked_div(pairs).map_or(most, |changes| most.min(changes)).max(all);
+        let most = most.min(rows * turns / here.len() as u64).max(all);
         Some((match 2 * half - all.min(2 * half) {
             0 => most, // (none came again)
             again => (half * half / again).clamp(all, most),
