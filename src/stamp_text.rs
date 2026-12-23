@@ -4,6 +4,8 @@
 //! 6th (its date at UTC), and read `2024-01-05 10:30 EST` in a timestamp as an instant. Digits past the microsecond are cut, not rounded.
 
 use crate::zones;
+use datafusion::arrow::compute::kernels::cast_utils::Parser;
+use datafusion::arrow::datatypes::Date32Type;
 use std::borrow::Cow;
 
 const SEC: i64 = 1_000_000;
@@ -135,9 +137,13 @@ pub fn days(text: &str) -> Result<i32, String> {
         let number = |of: &[u8]| of.iter().fold(0, |v, d| v * 10 + i64::from(d - b'0'));
         return Ok(days_from_civil(number(&b[..4]), number(&b[5..7]), number(&b[8..10])) as i32); // (years 1 to 9999)
     }
-    let p = parse(text, "date")?;
+    // (a year before 1 or past 9999 with its sign, as the CSV files Pondra writes have it: `-0043-03-15`, `+10000-01-05`)
+    let signed = matches!(b.first(), Some(b'+' | b'-')).then(|| Date32Type::parse(text)).flatten();
+    let day = match signed {
+        Some(day) => i64::from(day),
+        None => parse(text, "date").map(|p| days_from_civil(p.year, p.month, p.day))?,
+    };
     let (first, last) = (days_from_civil(-4713, 11, 24), days_from_civil(5_874_897, 12, 31));
-    let day = days_from_civil(p.year, p.month, p.day);
     i32::try_from(day).ok().filter(|_| (first..=last).contains(&day)).ok_or_else(|| words(Fail::Beyond, "date", text))
 }
 
@@ -1028,6 +1034,8 @@ mod tests {
             ("2024-jan15", "2024-01-05", "2024-01-05 00:00:00", "2024-01-05 00:00:00"),
             ("0044-03-15 BC", "-0043-03-15", "", ""),
             ("10000-01-05", "+10000-01-05", "", ""),
+            ("+10000-01-05", "+10000-01-05", "", ""),
+            ("-0043-03-15", "-0043-03-15", "", ""),
         ] {
             assert_eq!(own(date(text)), Ok(day.to_string()), "date {text}");
             let arrow = datafusion::arrow::compute::cast(&datafusion::arrow::array::StringArray::from(vec![day]), &datafusion::arrow::datatypes::DataType::Date32).unwrap();
@@ -1038,6 +1046,11 @@ mod tests {
                 assert_eq!(own(zoned(text)), Ok(zoned_text.to_string()), "zoned {text}");
             }
         }
+
+        for (text, want) in [("2024-13-45", "22008"), ("0000-01-01", "22008"), ("5874898-01-01", "22008"), ("+5874898-01-01", "22008"), ("soon", "22007")] {
+            assert_eq!(days(text).map_err(|why| code(&why)), Err(want), "{text}");
+        }
+        assert_eq!((days("5874897-12-31").is_ok(), days("4714-11-24 BC").is_ok(), days("4714-11-23 BC").is_ok()), (true, true, false));
 
         // (text, SQLSTATE of its refusal from `local`)
         for (text, want) in [

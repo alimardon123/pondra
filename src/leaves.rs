@@ -205,7 +205,7 @@ fn spelled_as(e: &Expr) -> Option<(usize, bool)> {
 /// Whether `e` casts to one of `SPELLINGS`' types: what `spelled` may change.
 pub(crate) fn to_spelled(e: &Expr) -> bool { spelled_as(e).is_some() }
 
-/// A cast of a text to one of `SPELLINGS`' types as a cast of the text its function gives, read as Postgres reads it (`'5'`
+/// A cast of a text to one of `SPELLINGS`' types as a cast of the text (a date's: the day) its function gives, read as Postgres reads it (`'5'`
 /// is 5 seconds, `'040506'` is 04:05:06, `'5 Jan 2024'` a day). A cast coercion adds (`ts + '1 day'`) is one too. A literal
 /// is read here, and stays one that the optimizer folds and prunes by; one that is no such value is its function's to refuse.
 pub(crate) fn spelled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
@@ -232,7 +232,7 @@ pub(crate) fn spelled(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 
 /// `pondra_leaves(x, NULL::t)`, and `pondra_try_leaves(x, NULL::t)` under a TRY_CAST: `parts` of x on its way to t, or the
 /// list that a text is (`read` puts it under the cast to t); then each of `SPELLINGS`' two, as `pondra_interval_text(x)`:
-/// x's texts as Arrow's cast is to read them (`spelled` puts it under the cast).
+/// x's texts as Arrow's cast is to read them, a date's as days (`spelled` puts it under the cast).
 static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
     let made = |name, lenient| {
         let body = move |a: &[ArrayRef], _| {
@@ -310,6 +310,20 @@ mod tests {
         let tried = tried.as_list::<i32>();
         assert!(tried.is_null(0));
         assert_eq!(tried.value(1).as_primitive::<datafusion::arrow::datatypes::Int32Type>().iter().collect::<Vec<_>>(), [Some(1), None], "an item that is none is NULL, as DuckDB's TRY_CAST gives");
+    }
+
+    /// A date's function gives the days themselves, from each type of text, and a DATE64's cast takes them on.
+    #[test]
+    fn a_dates_texts_are_its_days() {
+        let of = |c: ArrayRef, lenient| LEAVES[3][usize::from(lenient)].inner().return_type(&[c.data_type().clone()]).and_then(|t| SPELLINGS[2].texts(&c, lenient).map(|a| (t, a)));
+        for t in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let (says, read) = of(cast(&texts(&[Some("1/5/2024"), None, Some("2024-01-05 23:00:00-08")]), &t).unwrap(), false).unwrap();
+            assert_eq!((says, read.as_ref()), (DataType::Date32, &Date32Array::from(vec![Some(19_727), None, Some(19_727)]) as &dyn Array), "{t}");
+        }
+        assert_eq!(code(of(texts(&[Some("soon")]), false).unwrap_err()), "22007");
+        assert_eq!(of(texts(&[Some("soon"), Some("2024-01-05")]), true).unwrap().1.as_ref(), &Date32Array::from(vec![None, Some(19_727)]) as &dyn Array, "a TRY_CAST's");
+        let wide = cast_as(&texts(&[Some("Jan 5 2024")]), &DataType::Date64, false).unwrap();
+        assert_eq!(wide.as_primitive::<datafusion::arrow::datatypes::Date64Type>().value(0), 19_727 * 86_400_000);
     }
 
     /// A struct's fields go where the cast takes them, and a field the target doesn't have, or that reads right, is left.

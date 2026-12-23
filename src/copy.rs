@@ -849,9 +849,13 @@ async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialec
 }
 
 /// The value that INSERT's cast refused with `e`, as `casts::refused_cell` gives a reader's: its text, and the columns of `texts` whose types
-/// refuse that text with those words (the first such cell is a refused one, whichever of them it is in). None for any other error.
+/// refuse that text with those words (the first such cell is a refused one, whichever of them it is in). No column where the words don't quote
+/// the text; None for any other error.
 fn refused_text(e: &anyhow::Error, texts: &[(usize, DataType)]) -> Option<(Vec<usize>, String)> {
     let words = crate::codes::words(e);
+    if !texts.is_empty() && words.starts_with("time zone \"") {
+        return Some((vec![], String::new())); // (it quotes the zone, not the text it is in: the file, without a line)
+    }
     let value = words.split_once('"')?.1.rsplit_once('"')?.0;
     let one: datafusion::arrow::array::ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![value]));
     let refuses = |t: &DataType| crate::leaves::cast_as(&one, t, false).is_err_and(|e| crate::codes::words(&e.into()) == words);
@@ -1283,6 +1287,7 @@ mod tests {
         assert_eq!(said("22P02", "invalid input syntax for type boolean: \"maybe\""), Some((vec![2], "maybe".to_string())));
         assert_eq!(said("23514", "new row for relation \"t\" violates check constraint \"c\""), None);
         assert_eq!(said("22003", "numeric field overflow"), None);
+        assert_eq!(said("22023", "time zone \"mars/base\" not recognized"), Some((vec![], String::new())), "its file alone");
     }
 
     /// A JSON key is read as its table's type where it holds numbers or the sample didn't show it; other keys are left as inferred.
