@@ -102,6 +102,9 @@ time while it takes writes. What follows is what you may have to change.
 - **`IS DISTINCT FROM` ends before `AND` and `OR`**: `hidden IS DISTINCT FROM true OR owner = current_user` is two
   conditions, where 0.33 compared `hidden` with all of `true OR owner = …`. In a grant's `WHERE`, that can show a reader
   rows it did not see before, or hide some: read each such filter in `pondra.grants` before you upgrade.
+- **A materialized view that joins `changes(t)`, or a table at a moment that moves (`AT (OFFSET => …)`), runs again as those
+  change.** One made before keeps the rows it had until you make it again with `CREATE OR REPLACE`, and so does one whose
+  key or filter reads `_updated_at` or `_version`.
 - MySQL's codes in `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) now read
   as those databases read them. 0.33 answered both wrongly.
 

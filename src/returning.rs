@@ -173,6 +173,10 @@ impl Returning {
     }
 }
 
+/// What a write sent again under its job is refused with: it wrote its rows, and they went with its first answer. A script's
+/// statement whose rows nobody takes isn't stopped by it (`script.rs`).
+pub(crate) const EARLIER: &str = "was applied already, by an earlier send of it";
+
 /// Runs the write and answers its rows as its RETURNING asks. Everything that can refuse it is checked before anything is
 /// written: the write itself, the table, the items, that the caller may read the table's rows, and the items over the rows
 /// themselves (`wrote`).
@@ -194,7 +198,7 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     let out = WAITING.scope(waiting.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
     if out["duplicate"] == true {
         // A job sent again writes nothing, and its first answer's rows aren't kept: no rows would read as nothing written.
-        return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} was applied already, by an earlier send of it: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));
+        return Err(crate::codes::coded("55000", format!("{} … RETURNING with job {} {EARLIER}: its rows went with that answer and aren't kept, so read them with a SELECT", r.word(), job.unwrap_or_default())));
     }
     crate::landing::ended(); // (its rows are all that is left: "canceled" would be said of a write that is in, however long its client takes to read them; nothing where a transaction holds it)
     let answered = waiting.answer.lock().unwrap().take();

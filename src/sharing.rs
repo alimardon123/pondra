@@ -182,11 +182,25 @@ async fn all_tables(State(app): State<App>, c: Caller, Path(share): Path<String>
 
 // ---------------------------------------------------------------- a table
 
+/// A shared table's entry as the door reads it, None for no such table: `App::whole` for one served from its record
+/// (`from_record`), whose changed rows a share hands out only once they are out of its files, else the entry as it is.
+async fn shared_entry(app: &App, t: &Shared) -> Result<Option<Arc<crate::objects::TableMeta>>, Fail> {
+    let Some(meta) = crate::objects::table_entry(&app.lake, &t.table).await.map_err(internal)? else { return Ok(None) };
+    if !from_record(&meta) {
+        return Ok(Some(meta));
+    }
+    app.whole(&app.lake, &t.table).await.map_err(|e| match crate::codes::of(&e) {
+        "0A000" => invalid(crate::codes::said(&e)), // (a backup's tables never change: the reason, as it is)
+        _ => internal(e),
+    })
+}
+
 /// The table at a version as Delta (the newest if none), as the path reads it (`objects::shared_version`), or why
 /// not, in the protocol's words.
 async fn log_of(app: &App, t: &Shared, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Fail> {
     use crate::objects::Unshared;
-    crate::objects::shared_version(&app.lake, &t.table, version).await.map_err(|e| match e {
+    let meta = shared_entry(app, t).await?;
+    crate::objects::shared_version(&app.lake, &t.table, meta, version).await.map_err(|e| match e {
         Unshared::Failed(e) => internal(e),
         Unshared::Gone => missing(format!("{}.{} is gone from the lake", t.schema, t.name)),
         Unshared::NoVersion(v, e) => invalid(format!("{}.{} has no version {v} to read: {}", t.schema, t.name, crate::codes::said(&e))),
@@ -202,7 +216,7 @@ fn from_record(meta: &crate::objects::TableMeta) -> bool { !meta.publish.iter().
 /// The versions of a table and when each was written (ms), oldest first: those its record's stamps tell
 /// (`TableMeta::moments`; before it is stamped, its one version), or its Delta log's.
 async fn times(app: &App, t: &Shared) -> Result<Vec<(i64, u64)>, Fail> {
-    let meta = crate::objects::table_entry(&app.lake, &t.table).await.map_err(internal)?.ok_or_else(|| missing(format!("{}.{} is gone", t.schema, t.name)))?;
+    let meta = shared_entry(app, t).await?.ok_or_else(|| missing(format!("{}.{} is gone", t.schema, t.name)))?;
     if from_record(&meta) {
         return Ok(match meta.moments.is_empty() {
             false => meta.moments.iter().map(|(c, ms)| (*c as i64, *ms)).collect(),
@@ -334,7 +348,14 @@ async fn changes(State(app): State<App>, c: Caller, Path((share, schema, table))
 
 /// The version's files a recipient may have (a shared partition's only), each with its link.
 async fn files(app: &App, c: &Caller, t: &Shared, log: &dyn SharedVersion, delta: bool, limit: Option<u64>, hint: Option<&Value>) -> Result<Vec<Value>, Fail> {
-    let parts = if t.partitions.is_empty() { None } else { Some(crate::shares::file_partitions(&app.lake, &t.table).await.map_err(internal)?) };
+    let parts = match t.partitions.is_empty() {
+        true => None,
+        false => {
+            // (its files then and now: any entry since the version's says the partition of each it still has)
+            let meta = crate::objects::table_entry(&app.lake, &t.table).await.map_err(internal)?.unwrap_or_default();
+            Some(crate::shares::file_partitions(&app.lake, &meta).await.map_err(internal)?)
+        }
+    };
     let named = physical_names(log.metadata());
     let mut adds: Vec<&Value> = log.live();
     adds.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str())); // (one order, every time)

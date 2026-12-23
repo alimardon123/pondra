@@ -603,3 +603,70 @@ SELECT v FROM bk ORDER BY v
 
 statement ok
 DROP TABLE bk
+
+# REFRESH MATERIALIZED VIEW works a view out from what is committed: in a transaction that has written, it is refused by
+# name (0A000) rather than leaving out the transaction's own rows; with nothing written it runs (txn.rs `ddl_at_once`).
+# A view kept in each write's commit takes the transaction's rows in at its COMMIT, so its REFRESH answers there too.
+statement ok
+CREATE TABLE rf_t (id INT)
+
+statement ok
+CREATE MATERIALIZED VIEW rf_h SCHEDULE '1 hour' AS SELECT id FROM rf_t
+
+statement ok
+CREATE MATERIALIZED VIEW rf_k AS SELECT id FROM rf_t
+
+statement ok
+INSERT INTO rf_t VALUES (1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO rf_t VALUES (2)
+
+statement error 0A000 COMMIT, then REFRESH
+REFRESH MATERIALIZED VIEW rf_h
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+REFRESH MATERIALIZED VIEW rf_h
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM rf_h
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO rf_t VALUES (3)
+
+statement ok
+REFRESH MATERIALIZED VIEW rf_k
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM rf_k
+----
+2
+
+statement ok
+DROP MATERIALIZED VIEW rf_h
+
+statement ok
+DROP MATERIALIZED VIEW rf_k
+
+statement ok
+DROP TABLE rf_t

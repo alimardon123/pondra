@@ -322,6 +322,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and the rows read are the lake's, not a session's temporary table's of the name (`temp::aside`).
    `cargo test --lib an_added_columns_value`, `a_part_checked_against_other_rules_is_stale`, `a_row_written_during_a_long_copy`,
    `an_alter_sent_again_after_its_copy`, `a_table_replaced_while_it_was_copied`, `a_table_made_again_keeps_its_own_rows`, `tests/forms/add_column.slt`
+518. **A script sent again under its job repeats nothing** (`write::run_once`, ADR-088). Every statement of a job its client named
+   (`store::client_named`) leaves a mark and is asked for it before it is planned: one that changed no row, or made or altered a
+   table, a mark of its own after it (`leave_mark`), since the statements after it may have written what it would now take; a
+   script's transaction `txn:job-{job}:` in its commit, or by itself when it changed nothing (`txn::begin`, `Txn::again`). A
+   statement with no job, or a client's own `auto-…` one, pays nothing for it.
+   `cargo test --lib a_script_sent_again_under_its_job_repeats_nothing`
 528. **Files written for a table are recorded into that table, or the write is refused (40001)** (`store::Itself`,
    `write::Files::go_into`): an INSERT … SELECT, a COPY and an Iceberg append write their files outside the lake's lock, for
    minutes, and a SWAP, a RENAME or a DROP and CREATE may give the name to another table meanwhile: the rows went into that

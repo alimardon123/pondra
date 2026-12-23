@@ -193,6 +193,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    past `retention_days` and once no clone of the backup is pinned before it; a run past the
    retention goes with its catalog (`_backups/{ms}-{commit}.json.zst`). A restore copies one run into
    an empty place, suspends its tasks and takes away what it made if it fails. `tools/backup_check.py`.
+541. **`pondra apply` changes a view and all that follows it together, or changes none of them** (`ddl::remake`, `apply::followers`):
+   what can be told is told before the first is dropped; one that can't be made, or whose first run fails on the rows there, puts
+   every one back with its comments, indexes and shares. The leader does the whole of it, and goes on where its asker went away. A
+   view of a topic, a suspended one and one that is its rows' only past (`scd` without `sequence_by`) are refused first, and so is a
+   set that something else follows. `cargo test --lib an_apply_changes_views_and_what_follows_them`.
 557. **A store that didn't answer is never read as "nothing is there"** (`ddl::lakes_found`, `dbserver::Server::databases`,
    `store::missing`): a folder of databases that can't be listed is an error at the start, and later the last list that was read, so
    no lake is made at its root or as its default. `file_read` is NULL for a file that isn't there, and an error for one its store

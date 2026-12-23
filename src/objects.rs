@@ -821,7 +821,7 @@ async fn there(lake: &Lake, key: &str) -> Result<bool> {
         "relation" => !crate::sys::hidden(name) && (has(table_key(name)).await? || has(crate::ddl::query_key(name)).await? || has(crate::seq::key(name)).await? || has(crate::index::key(name)).await?),
         "column" => match name.rsplit_once('/') {
             Some((t, c)) => match lake.cat.get::<TableMeta>(&table_key(t)).await? {
-                Some(m) => m.live().any(|(s, _, _)| s == c),
+                Some(m) => m.live().any(|(s, _, _)| s == c) || m.finish.as_ref().is_some_and(|f| f.columns.iter().any(|(n, _)| n == c)),
                 None => has(crate::ddl::query_key(t)).await?, // (a view's: SHOW CREATE shows those of the columns it has)
             },
             None => false,
@@ -852,13 +852,13 @@ async fn comment(lake: &Lake, word: &str, name: &str, text: Option<String>, if_e
             let table = local(lake, table, "relation").await?;
             let meta = lake.cat.get::<TableMeta>(&table_key(&table)).await?.filter(|_| !crate::sys::hidden(&table));
             let stored = match &meta {
-                Some(m) => m.stored(column).map(str::to_string),
+                Some(m) => m.output_kept(column).map(str::to_string),
                 None => view_columns(lake, &table, scope).await?.and_then(|c| c.into_iter().find(|c| c == column)),
             };
             match stored {
                 Some(s) => format!("column/{table}/{s}"),
                 None if if_exists => return Ok(j!({"column": name, "exists": false})),
-                None => bail!("no column {column} in {table}"),
+                None => return Err(crate::codes::coded("42703", crate::rules::alter::no_column(&table, column))),
             }
         }
         w => {
@@ -936,7 +936,7 @@ pub enum Unshared {
 /// Delta fills it (`read_delta::DELTA`), as an extension fills `Publishers`.
 #[cfg(feature = "doors")]
 #[derive(Default)]
-pub struct SharedReader(Option<for<'a> fn(&'a Lake, &'a str, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>>);
+pub struct SharedReader(Option<for<'a> fn(&'a Lake, &'a str, Option<Arc<TableMeta>>, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>>);
 
 #[cfg(feature = "doors")]
 impl crate::registry::Section for SharedReader {
@@ -945,15 +945,16 @@ impl crate::registry::Section for SharedReader {
 
 #[cfg(feature = "doors")]
 impl SharedReader {
-    pub fn set(&mut self, read: for<'a> fn(&'a Lake, &'a str, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>) { self.0 = Some(read) }
+    pub fn set(&mut self, read: for<'a> fn(&'a Lake, &'a str, Option<Arc<TableMeta>>, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>) { self.0 = Some(read) }
 }
 
 /// Shared `table` at `version` (its newest if none), as the sharing door hands it out: read by the extension that reads
-/// Delta (`read_delta::shared_version`), from the Delta log the table publishes, or made from its record.
+/// Delta (`read_delta::shared_version`), from the Delta log the table publishes, or made from its record. `meta`: the table's
+/// entry as the door has it (`sharing`'s), None for no such table.
 #[cfg(feature = "doors")]
-pub async fn shared_version(lake: &Lake, table: &str, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Unshared> {
+pub async fn shared_version(lake: &Lake, table: &str, meta: Option<Arc<TableMeta>>, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Unshared> {
     match crate::registry::get().find::<SharedReader>().and_then(|r| r.0) {
-        Some(read) => read(lake, table, version).await,
+        Some(read) => read(lake, table, meta, version).await,
         None => Err(Unshared::Failed(anyhow::anyhow!("this build reads no Delta tables"))),
     }
 }
@@ -974,7 +975,7 @@ fn view_columns<'a>(lake: &'a Lake, view: &'a str, scope: &'a Scope) -> BoxFutur
 
 /// Does carrying out `d` drop or rename something a comment may be on?
 pub fn moves(d: &Ddl) -> bool {
-    matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
+    matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::Remade { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
         | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_) | Ddl::Entry { .. })
         || matches!(d, Ddl::Shares(c) if c.drops())
 }
@@ -987,6 +988,21 @@ fn moved_key(prefix: &str, rest: &str, family: &str, from: &str, to: &str) -> Op
     } else {
         rest.strip_prefix(&format!("column/{from}/")).filter(|_| family == "relation").map(|c| format!("{prefix}column/{to}/{c}"))
     }
+}
+
+/// The catalog's entries beside relations `names` that go when they do (`follow`, `index::follow`): what is said of them and of
+/// their columns, and their indexes.
+pub(crate) async fn beside(lake: &Lake, names: &[String]) -> Result<Vec<(String, Value)>> {
+    let mut out = vec![];
+    for of in [crate::records::Of::<Value>::new("cm/"), crate::records::Of::new("ab/"), crate::records::Of::new("ix/")] {
+        for (k, v) in of.all(&lake.cat).await? {
+            let on = |n: &String| moved_key(of.prefix, &k, "relation", n, n).is_some() || of.prefix == "ix/" && v["table"] == n.as_str();
+            if names.iter().any(on) {
+                out.push((of.key(&k), v));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// After a drop or a rename (`out`: what it answered): comments follow a renamed table or view, and
@@ -1214,7 +1230,7 @@ pub async fn show_create(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option
             _ => false,
         }
     }).min_by_key(|o| o.lake != here); // (this lake's schema before an attached lake's name)
-    let o = found.with_context(|| format!("no {word} {name}"))?;
+    let o = found.ok_or_else(|| crate::codes::coded("42P01", format!("no {word} {name}")))?;
     if let Some((publisher, level)) = written {
         let text = (publisher.write)(lake, o, level, scope).await?;
         return Ok(Some(format!("SELECT {} AS definition", literal(&text))));
@@ -1232,16 +1248,21 @@ pub fn script<'a>(lake: &'a Lake, o: &'a Object, name: &'a str, scope: &'a Scope
 /// `script`'s body, as its box polls it.
 async fn script_body(lake: &Lake, o: &Object, name: &str, scope: &Scope) -> Result<String> {
     let here = crate::naming::lake_name(lake);
-    let def = o.definition.as_ref().with_context(|| format!("{} {name}: {}", o.kind, match o.kind {
-        _ if o.lake != here && o.family() != "relation" => "it is made by a node of its own lake: SHOW CREATE it there",
-        "secret" => "a secret's values are never shown",
-        "user" => "a user's password and tokens are never shown (CREATE USER … PASSWORD '…')",
-        "recipient" => "a recipient's token is shown once, when it is made (ALTER RECIPIENT … ROTATE TOKEN gives it another)",
-        "external table" => "its statement isn't kept as written yet (its query is in pondra.tables)",
-        _ if !scope.shows_code() && (matches!(o.family(), "routine" | "task") || matches!(o.kind, "view" | "materialized view")) => "its code is shown to an admin, a token, a superuser, or a user with APPLY or CLONE on this database",
-        _ if !scope.whole() => "its statement names every column, and you may read only some of them",
-        _ => "made with its materialized view",
-    }))?;
+    // (what a reader lacks the right to (42501) is said apart from what has no statement at all)
+    let Some(def) = o.definition.as_ref() else {
+        let (rights, why) = match o.kind {
+            _ if o.lake != here && o.family() != "relation" => (false, "it is made by a node of its own lake: SHOW CREATE it there"),
+            "secret" => (false, "a secret's values are never shown"),
+            "user" => (false, "a user's password and tokens are never shown (CREATE USER … PASSWORD '…')"),
+            "recipient" => (false, "a recipient's token is shown once, when it is made (ALTER RECIPIENT … ROTATE TOKEN gives it another)"),
+            "external table" => (false, "its statement isn't kept as written yet (its query is in pondra.tables)"),
+            _ if !scope.shows_code() && (matches!(o.family(), "routine" | "task") || matches!(o.kind, "view" | "materialized view")) => (true, "its code is shown to an admin, a token, a superuser, or a user with APPLY or CLONE on this database"),
+            _ if !scope.whole() => (true, "its statement names every column, and you may read only some of them"),
+            _ => (false, "made with its materialized view"),
+        };
+        let msg = format!("{} {name}: {why}", o.kind);
+        return Err(if rights { crate::codes::coded("42501", msg) } else { anyhow::anyhow!(msg) });
+    };
     let mut script = vec![def.clone()];
     let word = match o.family() {
         "routine" if o.kind == "procedure" => "PROCEDURE".to_string(),

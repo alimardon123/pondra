@@ -740,7 +740,7 @@ pub async fn stale(lake: &Lake, table: &str) -> Result<bool> {
     let dmark = lake.cat.get::<TableMeta>(&table_key(&deleted)).await?.map(|d| d.tiered);
     let mark = |t: &str| Some(if t == table { meta.tiered } else if t == deleted { dmark.unwrap_or(meta.tiered) } else { u64::MAX });
     let waiting = crate::tier::waiting(lake, meta.tiered.min(dmark.unwrap_or(meta.tiered)), None, mark).await?;
-    let changes = meta.changed && dmark.is_some_and(|d| meta.purged() < d); // (tombstones in files, not yet purged)
+    let changes = crate::tier::unpurged(lake, table, &meta).await?; // (tombstones in files, not yet purged)
     Ok(waiting.get(table).is_some_and(|n| *n > 0) || waiting.get(&deleted).is_some_and(|n| *n > 0) || changes)
 }
 
