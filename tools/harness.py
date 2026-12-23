@@ -9439,8 +9439,14 @@ def every_table():
     def read_whole(cat):
         t = cat.load_table("default.halves").scan().to_arrow()
         return t.num_rows, sum(t["v"].to_pylist())
-    readers = {"PyIceberg, planning on the server": lambda: read_whole(server), "PyIceberg, on its own": lambda: read_whole(own),
-               "DuckDB": lambda: con.execute("SELECT count(*), CAST(sum(v) AS BIGINT) FROM rest.default.halves").fetchone()}
+    def duck_whole():
+        for _ in range(8):  # (DuckDB refuses a table a round changed between its transaction's start and its load: it reads again)
+            try:
+                return con.execute("SELECT count(*), CAST(sum(v) AS BIGINT) FROM rest.default.halves").fetchone()
+            except duckdb.Error as e:
+                if "at the transaction start" not in str(e):
+                    raise
+    readers = {"PyIceberg, planning on the server": lambda: read_whole(server), "PyIceberg, on its own": lambda: read_whole(own), "DuckDB": duck_whole}
     halves = {name: [] for name in readers}
     for i in range(1, 13):
         q(f"UPDATE halves SET v = v + 1 WHERE id % 20 = {i % 3}")
@@ -9450,7 +9456,7 @@ def every_table():
     q("DELETE FROM halves WHERE id = 999")
     ends = {name: until(read, (999, 600), 30) for name, read in readers.items()}
     checks["a change never read half: rows updated and deleted, no CHECKPOINT, read by PyIceberg (its plan the server's, and its own) and DuckDB meanwhile: each version whole, and soon the newest"] = \
-        all(n == 1000 and s % 50 == 0 for got in halves.values() for n, s in got) and all([s for _, s in got] == sorted(s for _, s in got) for got in halves.values()) \
+        all(got and got[0] == 1000 and got[1] % 50 == 0 for reads in halves.values() for got in reads) and all([s for _, s in got] == sorted(s for _, s in got) for got in halves.values()) \
         and all(tuple(e) == (999, 600) for e in ends.values())
     if not A.s3:
         names = meta("s")

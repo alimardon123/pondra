@@ -44,6 +44,10 @@ pub fn name(meta: &mut TableMeta, id: i64, summary: &serde_json::Map<String, ser
     }
 }
 
+/// `meta`'s next version is of `ms`, not of when it is written: a purge writes what its changes were (`tier::purge`). DuckDB
+/// refuses a table changed since its transaction began, and a load that waits for its purge would always find one.
+pub fn dated(meta: &mut TableMeta, ms: u64) { meta.moments.push((0, ms)) }
+
 /// A table's id for its version `c` in another engine's format, of its versions so named (`TableMeta::named`): the id the
 /// engine's commit named it with (`Name`), else the commit itself.
 pub fn id_of(named: &[Name], c: u64) -> i64 { named.iter().find(|n| n.c == c).map_or(c as i64, |n| n.id) }
@@ -79,6 +83,7 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: 
     }
     // (whole again: torn before, and not now. Its torn versions' stamps move to this commit, below)
     let whole = old.and_then(|o| o.torn).filter(|_| new.torn.is_none());
+    let now = new.moments.pop_if(|(m, _)| *m == 0).map_or(now, |(_, ms)| ms); // (the write's own time for its version: `dated`)
     new.at = c;
     let mut from = old.map_or(0, |o| o.stamped); // (the first version told: `TableMeta::stamped`)
     let mut changed = from == 0;
@@ -301,10 +306,11 @@ mod tests {
         assert_eq!(moments(&m), [5, 6, 7], "each write shown while the table is torn");
         write(&mut m, 8, &|m: &mut TableMeta| { // (the purge: position deletes on the merged file, whole again)
             m.torn = None;
+            dated(m, 7_000); // (as of the change it takes in)
             m.files[0].deletes.push(crate::scan::Delete::Positions { path: "d".into(), file: "merged".into(), rows: 1, bytes: 1 });
         });
         assert_eq!(m.torn, None);
-        assert_eq!(moments(&m), [5, 8], "W and P");
+        assert_eq!(m.moments, [(5, 5_000), (8, 7_000)], "W and P, which is as of T2");
         assert_eq!(paths_at(&m, 5), ["w"], "W's files as they were");
         assert!(m.files.iter().all(|f| f.since == 8), "everything from P on is P's own");
         assert_eq!(operation(&m, 8, true), "overwrite", "P took rows out and put some in");

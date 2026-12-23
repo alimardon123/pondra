@@ -662,6 +662,14 @@ pub async fn whole(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_
     lake.cat.get::<TableMeta>(&table_key(table)).await
 }
 
+/// The version a purge of `meta` writes is of the time the last of its changes came to files (`stamps::dated`): its own rows', or
+/// their tombstones' (`dmeta`, its `{t}$deleted`).
+fn of_its_changes(meta: &mut TableMeta, dmeta: &TableMeta) {
+    if let Some(ms) = [&*meta, dmeta].into_iter().filter_map(|m| m.moments.last()).map(|(_, ms)| *ms).max() {
+        crate::stamps::dated(meta, ms);
+    }
+}
+
 /// `purge`'s body, as its box polls it.
 async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_ms: u64, now_anyway: bool) -> Result<bool> {
     use crate::sys::{deleted, with_sys};
@@ -690,6 +698,9 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
     if upto <= after || (!now_anyway && meta.publish.is_empty() && !asked && waiting < at_least && waiting * 10 < rows) {
         // (nothing to purge yet; the old rows past the table's retention may still go, and the mark of a table with none left)
         let whole = upto <= after && meta.torn.take().is_some();
+        if whole {
+            of_its_changes(&mut meta, &dmeta);
+        }
         if settle(&mut meta, &mut dmeta, now, retain_ms) || whole {
             lake.cat.commit(vec![(table_key(table), json(&meta)), (table_key(&deleted(table)), json(&dmeta))], &[]).await?;
         }
@@ -728,6 +739,7 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
         // (sealed again by `maintain`, once it has rewritten the files mostly deleted)
     }
     meta.purges.push((upto, now));
+    of_its_changes(&mut meta, &dmeta);
     meta.torn = None; // (`upto` covers every change its files hold rows of: the tombstones were tiered first)
     settle(&mut meta, &mut dmeta, now, retain_ms);
     lake.cat.commit(vec![(table_key(table), json(&meta)), (table_key(&deleted(table)), json(&dmeta))], &[]).await?;

@@ -26,7 +26,9 @@ snapshots.
    (`tier::all_to_files`, `App::tier_one`), so the files never hold a change that no file tells of.
 3. **Torn versions are told to nobody.** When a purge makes a table whole again, what its torn versions changed counts as
    changed by the purge's commit, and their moments go (until then `table_metrics` shows them, as the table's own writes). The
-   history other engines list is the whole versions, and a snapshot among them reads as it always did.
+   history other engines list is the whole versions, and a snapshot among them reads as it always did. The purge's version is
+   of the time its changes came to files (`stamps::dated`), not of the purge: DuckDB refuses a table changed since its
+   transaction began, and would refuse every load that waits for a purge.
 4. **A door asks for a whole version** (`App::whole`): the entry in this node's catalog where nothing waits, which costs one look
    at a second key; else the leader purges the table under the lake's lock and answers its entry (`Request::Whole`,
    `tier::whole`). A table asked for in the last 10 minutes is purged every round, as a published one is, so the next loads find
@@ -35,6 +37,9 @@ snapshots.
    for the next round where it can't.
 
 A backup's tables never change, so one that was copied torn is refused to other engines by name. Pondra reads it.
+
+**Not covered:** the order of writes. An `INSERT … SELECT`'s rows are in files at once and a small write's at the next tiering
+round, so another engine may see the later of two such writes a round before the earlier, as before.
 
 ## What was weighed
 
