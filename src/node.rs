@@ -16270,8 +16270,8 @@ mod tests {
         .await
     }
 
-    /// A GROUP BY view of the child follows the cascade in its commit: its groups count the rows gone, with no REFRESH. A view that
-    /// A view with a subquery over the child follows too: the parent's DELETE goes in with its children, and the view's rows go with them.
+    /// A GROUP BY view of the child follows the cascade in its commit: its groups count the rows gone, with no REFRESH. A
+    /// view with a subquery over the child is run whole after it, as after any DELETE of the child's rows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_view_over_the_child_follows() {
         async {
@@ -16290,6 +16290,7 @@ mod tests {
             node_write(&app, &node, "DELETE FROM p WHERE id = 2", None).await.unwrap();
             assert_eq!(count_of(&app, "p").await, "0", "p 2's row went");
             assert_eq!(count_of(&app, "c").await, "0", "and its children went with it");
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW vs").await.unwrap(); // (run whole, as it is after any DELETE: no leader loop runs it here)
             assert_eq!(count_of(&app, "vs").await, "0", "and the subquery view's rows with them");
             marks.abort();
         }
