@@ -284,17 +284,18 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
         _ => query,
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-    let stamp = crate::write::stamp(&app.lake, name, Some(&app.to())).await?;
-    let files = match &writer {
-        Some(w) => w.stage(&ctx, &query, &job, stamp).await?,
-        None => crate::write::write_files(&app.lake, &ctx, name, &query, &job, stamp).await?,
-    };
-    match files {
-        Some(mut f) => {
-            f.by = Some(who.author()); // (the rows are the caller's: `Principal::author`, W1)
-            app.record_files(f).await
+    loop {
+        let stamp = crate::write::stamp(&app.lake, name, Some(&app.to())).await?;
+        let files = match &writer {
+            Some(w) => w.stage(&ctx, &query, &job, stamp).await?,
+            None => crate::write::write_files(&app.lake, &ctx, name, &query, &job, stamp).await?,
+        };
+        let Some(mut f) = files else { return Ok(serde_json::json!({"duplicate": true})) };
+        f.by = Some(who.author()); // (the rows are the caller's: `Principal::author`, W1)
+        match app.record_files(f).await {
+            Err(e) => crate::write::again(e).await?,
+            recorded => return recorded,
         }
-        None => Ok(serde_json::json!({"duplicate": true})),
     }
 }
 
