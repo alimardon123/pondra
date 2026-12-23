@@ -1489,7 +1489,7 @@ where
             return crate::codes::coded(crate::codes::of(&e), format!("{e:#}. {here} isn't made"));
         }
     }
-    crate::codes::coded(code, format!("{e:#}. {here} is made, and this is tried again: changes of the rows it reads wait until it is filled, or dropped"))
+    crate::codes::coded(crate::codes::of(&e), format!("{e:#}. {here} is made, and this is tried again: changes of the rows it reads wait until it is filled, or dropped"))
 }
 
 /// Once materialized view `name` is filled from the rows already there, or its first run (kept by

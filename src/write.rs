@@ -4830,11 +4830,11 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
 pub(crate) async fn ddl_led(app: &crate::app::App, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
     let leads = |app: &crate::app::App| app.seq.clone().context("this node leads no more");
     if !matches!(d, crate::ddl::Ddl::Remade { .. }) {
-        return ddl_here(&app.lake, &leads(app)?, &app.lock, d, by, job).await;
+        return ddl_here(&app.lake, &*leads(app)?, &app.lock, d, by, job).await;
     }
     let (app, by) = (app.clone(), by.clone());
     let node = app.lake.node.clone();
-    node.tasks.spawn_as(crate::auth::caller(), Box::pin(async move { ddl_here(&app.lake, &leads(&app)?, &app.lock, d, &by, None).await })).await?
+    node.tasks.spawn_as(crate::auth::caller(), Box::pin(async move { ddl_here(&app.lake, &*leads(&app)?, &app.lock, d, &by, None).await })).await?
 }
 
 /// A statement's DDL carried out once per job: a resend with the job the mark `once_mark` names finds it, and answers as a
