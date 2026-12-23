@@ -1743,6 +1743,7 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
 
 /// The newest of a key's values of column `c`, of type `t`, by their rows' place in the log: what a fold of the log and a read of it take.
 /// A BOOLEAN's, `_deleted` among them, goes as a TINYINT: DataFusion folds a boolean a key at a time, at ten times a number's cost.
+/// (`past::keyed` folds a table's history by the same rule, as expressions: change both.)
 pub fn newest(c: &str, t: &str) -> String {
     let c = crate::text::quoted(c);
     match t {
