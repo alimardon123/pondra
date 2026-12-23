@@ -128,7 +128,7 @@ impl Unled {
             }
             let landed = self.landed().await;
             match self.store.head(&crate::kv::slate::wal_path(landed + 1)).await {
-                Ok(_) if self.files.borrow().1 > landed => continue,
+                Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
                 Ok(_) => return Ok(Claim::Lost("another writer was first")),
                 Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(e.into()),
@@ -210,18 +210,22 @@ impl Unled {
         }
     }
 
-    /// Is what this node has the lake's whole log, so that a read of it is current? Ruled: yes. Otherwise the number after the
-    /// log's last file is looked for, once the files sent have landed: absent, and the look is young (`FRESH`) or the term is held,
-    /// is yes (nobody has answered a write since the look); absent otherwise, this node claims first and looks again. Present is
-    /// no, unless a file of this writer reached that number meanwhile, which looks again.
+    /// Is what this node has the lake's whole log, so that a read which began before this was asked is current? Ruled: yes. A file of
+    /// this writer that has landed since: yes, as nobody else's had its number. Otherwise the number after the log's last file is
+    /// looked for, once the files sent have landed: absent, and the look is young (`FRESH`) or the term is held, is yes (nobody has
+    /// answered a write since the look); absent otherwise, this node claims first and looks again. Present is no.
     pub async fn current(self: &Arc<Self>) -> Result<bool> {
+        let before = self.files.borrow().1;
         loop {
             if self.is_ruled() {
                 return Ok(true);
             }
             let landed = self.landed().await;
+            if landed > before {
+                return Ok(true);
+            }
             match self.store.head(&crate::kv::slate::wal_path(landed + 1)).await {
-                Ok(_) if self.files.borrow().1 > landed => continue,
+                Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
                 Ok(_) => return Ok(false),
                 Err(object_store::Error::NotFound { .. }) => {
                     if self.began.age() < FRESH || matches!(*self.led.lock().await, Led::Term(_)) {

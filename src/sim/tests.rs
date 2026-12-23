@@ -2242,7 +2242,7 @@ async fn a_program_that_opens_a_lake_and_reads_takes_no_term() {
         c.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
         let began = crate::clock::now();
         c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
-        let read = asked(&c, 0, "SELECT id FROM t ORDER BY id").await;
+        let read = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap_or_else(|e| panic!("seed {seed}: the read: {e:#}\n{}", c.met()));
         let to_answer = c.faults(0).trips(began).len();
         assert_eq!(ids_of(&read), vec![1], "seed {seed}: the read\n{}", c.met());
         tokio::time::sleep(Duration::from_secs(4).saturating_sub(began.elapsed())).await;
@@ -2271,17 +2271,20 @@ async fn a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second() {
         c.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
         let began = crate::clock::now();
         c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
-        assert_eq!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await), vec![1], "seed {seed}: the read\n{}", c.met());
-        asked(&c, 0, "INSERT INTO t VALUES (2)").await;
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1], "seed {seed}: the read\n{}", c.met());
+        // (nobody else writes, so nothing is asked again: a read beside the write takes the write's file for the node's own)
+        let (wrote, read) = tokio::join!(c.sql(0, "INSERT INTO t VALUES (2)"), c.sql(0, "SELECT id FROM t WHERE id < 2"));
+        wrote.unwrap_or_else(|e| panic!("seed {seed}: the first write: {e:#}\n{}", c.met()));
+        assert_eq!(ids_of(&read.unwrap_or_else(|e| panic!("seed {seed}: the read beside it: {e:#}\n{}", c.met()))), vec![1], "seed {seed}\n{}", c.met());
         let calls = c.faults(0).trips(began);
         let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
         assert!(writes_to(&calls, "cluster/term/").is_empty(), "seed {seed}: a term written at the first write\n{}", met(&calls));
         assert_eq!(writes_to(&calls, "lake/catalog/wal/").len(), 1, "seed {seed}: the log's files written at the first write\n{}", met(&calls));
         assert!(began.elapsed() < Duration::from_secs(4), "seed {seed}: the second write came at {:?}, after 4 s\n{}", began.elapsed(), c.met());
-        asked(&c, 0, "INSERT INTO t VALUES (3)").await;
+        c.sql(0, "INSERT INTO t VALUES (3)").await.unwrap_or_else(|e| panic!("seed {seed}: the second write: {e:#}\n{}", c.met()));
         let calls = c.faults(0).trips(began);
         assert_eq!(writes_to(&calls, "cluster/term/").len(), 1, "seed {seed}: the writes to cluster/term/ after the second write\n{}", met(&calls));
-        assert_eq!(ids_of(&asked(&c, 0, "SELECT id FROM t ORDER BY id").await), vec![1, 2, 3], "seed {seed}: the read after the second write\n{}", c.met());
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1, 2, 3], "seed {seed}: the read after the second write\n{}", c.met());
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
