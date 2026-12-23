@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, format, string::String, vec::Vec};
@@ -724,7 +725,17 @@ impl fmt::Display for DataType {
                 if modifiers.is_empty() {
                     write!(f, "{ty}")
                 } else {
-                    write!(f, "{}({})", ty, modifiers.join(", "))
+                    // (Pondra: one given as a string is printed as one, unless it reads the same without its quotes)
+                    let bare = |m: &str| !m.is_empty() && m.chars().all(|c| c.is_alphanumeric() || "_.".contains(c));
+                    write!(f, "{ty}(")?;
+                    for (i, m) in modifiers.iter().enumerate() {
+                        let comma = if i > 0 { ", " } else { "" };
+                        match bare(m) {
+                            true => write!(f, "{comma}{m}")?,
+                            false => write!(f, "{comma}'{}'", escape_single_quote_string(m))?,
+                        }
+                    }
+                    f.write_str(")")
                 }
             }
             DataType::Enum(vals, bits) => {
@@ -885,7 +896,7 @@ fn format_clickhouse_datetime_precision_and_timezone(
     write!(f, "{sql_type}({len}")?;
 
     if let Some(time_zone) = time_zone {
-        write!(f, ", '{time_zone}'")?;
+        write!(f, ", '{time_zone}'", time_zone = escape_single_quote_string(time_zone))?;
     }
 
     write!(f, ")")?;

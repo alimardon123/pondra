@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
@@ -258,34 +259,43 @@ impl fmt::Display for ValueWithSpan {
     }
 }
 
+// (Pondra: a text reads back as the string it was written from, as far as our dialects read that kind. A string whose own quotes would
+// end early, or that would open a triple-quoted one, is written as a plain one, and so are `"…"`, which another dialect reads as a
+// name, and the triple-quoted kinds, which most don't read.)
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let plain = |f: &mut fmt::Formatter, prefix: &str, v: &str| {
+            write!(f, "{prefix}'{}'", escape_single_quote_string(v))
+        };
         match self {
+            Value::DollarQuotedString(v) if v.ends_early() => plain(f, "", &v.value),
+            Value::QuoteDelimitedStringLiteral(v) if v.ends_early() => plain(f, "", &v.value),
+            Value::NationalQuoteDelimitedStringLiteral(v) if v.ends_early() => {
+                plain(f, "N", &v.value)
+            }
+            Value::SingleQuotedRawStringLiteral(v) if v.starts_with('\'') => plain(f, "", v),
+            Value::DoubleQuotedRawStringLiteral(v) if v.starts_with('"') => plain(f, "", v),
             Value::Number(v, l) => write!(f, "{}{long}", v, long = if *l { "L" } else { "" }),
-            Value::DoubleQuotedString(v) => write!(f, "\"{}\"", escape_double_quote_string(v)),
-            Value::SingleQuotedString(v) => write!(f, "'{}'", escape_single_quote_string(v)),
-            Value::TripleSingleQuotedString(v) => {
-                write!(f, "'''{v}'''")
-            }
-            Value::TripleDoubleQuotedString(v) => {
-                write!(f, r#""""{v}""""#)
-            }
+            Value::SingleQuotedString(v)
+            | Value::DoubleQuotedString(v)
+            | Value::TripleSingleQuotedString(v)
+            | Value::TripleDoubleQuotedString(v)
+            | Value::TripleSingleQuotedRawStringLiteral(v)
+            | Value::TripleDoubleQuotedRawStringLiteral(v) => plain(f, "", v),
             Value::DollarQuotedString(v) => write!(f, "{v}"),
             Value::EscapedStringLiteral(v) => write!(f, "E'{}'", escape_escaped_string(v)),
             Value::UnicodeStringLiteral(v) => write!(f, "U&'{}'", escape_unicode_string(v)),
-            Value::NationalStringLiteral(v) => write!(f, "N'{v}'"),
+            Value::NationalStringLiteral(v) => plain(f, "N", v),
             Value::QuoteDelimitedStringLiteral(v) => v.fmt(f),
             Value::NationalQuoteDelimitedStringLiteral(v) => write!(f, "N{v}"),
-            Value::HexStringLiteral(v) => write!(f, "X'{v}'"),
+            Value::HexStringLiteral(v) => write!(f, "X'{}'", escape_escaped_string(v)), // (read with backslash escapes)
             Value::Boolean(v) => write!(f, "{v}"),
-            Value::SingleQuotedByteStringLiteral(v) => write!(f, "B'{v}'"),
-            Value::DoubleQuotedByteStringLiteral(v) => write!(f, "B\"{v}\""),
-            Value::TripleSingleQuotedByteStringLiteral(v) => write!(f, "B'''{v}'''"),
-            Value::TripleDoubleQuotedByteStringLiteral(v) => write!(f, r#"B"""{v}""""#),
-            Value::SingleQuotedRawStringLiteral(v) => write!(f, "R'{v}'"),
-            Value::DoubleQuotedRawStringLiteral(v) => write!(f, "R\"{v}\""),
-            Value::TripleSingleQuotedRawStringLiteral(v) => write!(f, "R'''{v}'''"),
-            Value::TripleDoubleQuotedRawStringLiteral(v) => write!(f, r#"R"""{v}""""#),
+            Value::SingleQuotedByteStringLiteral(v)
+            | Value::TripleSingleQuotedByteStringLiteral(v)
+            | Value::TripleDoubleQuotedByteStringLiteral(v) => plain(f, "B", v),
+            Value::DoubleQuotedByteStringLiteral(v) => write!(f, "B\"{}\"", escape_double_quote_string(v)),
+            Value::SingleQuotedRawStringLiteral(v) => plain(f, "R", v),
+            Value::DoubleQuotedRawStringLiteral(v) => write!(f, "R\"{}\"", escape_double_quote_string(v)),
             Value::Null => write!(f, "NULL"),
             Value::Placeholder(v) => write!(f, "{v}"),
         }
@@ -301,6 +311,17 @@ pub struct DollarQuotedString {
     pub value: String,
     /// Optional tag used in the opening/closing delimiter.
     pub tag: Option<String>,
+}
+
+/// Whether `value` holds the text `close` ends it with, or ends with a part of it (`$$a$$$`), so that it would be read as a shorter one.
+fn ends_early(value: &str, close: &str) -> bool {
+    format!("{value}{close}").find(close) != Some(value.len())
+}
+
+impl DollarQuotedString {
+    fn ends_early(&self) -> bool {
+        ends_early(&self.value, &format!("${}$", self.tag.as_deref().unwrap_or("")))
+    }
 }
 
 impl fmt::Display for DollarQuotedString {
@@ -330,6 +351,12 @@ pub struct QuoteDelimitedString {
     pub value: String,
     /// the quote end character; i.e. the character _before_ the closing `'`
     pub end_quote: char,
+}
+
+impl QuoteDelimitedString {
+    fn ends_early(&self) -> bool {
+        ends_early(&self.value, &format!("{}'", self.end_quote))
+    }
 }
 
 impl fmt::Display for QuoteDelimitedString {
@@ -535,60 +562,17 @@ pub struct EscapeQuotedString<'a> {
     quote: char,
 }
 
+// (Pondra: every quote is doubled, which is what the tokenizer, in its default unescaping mode, read one of. crates.io's 0.62.0
+// kept a quote after a backslash, and two in a row, as they stood: `'\'' OR true --'` was printed `'\' OR true --'`, whose string
+// ends early and whose rest is read as SQL.)
 impl fmt::Display for EscapeQuotedString<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // EscapeQuotedString doesn't know which mode of escape was
-        // chosen by the user. So this code must to correctly display
-        // strings without knowing if the strings are already escaped
-        // or not.
-        //
-        // If the quote symbol in the string is repeated twice, OR, if
-        // the quote symbol is after backslash, display all the chars
-        // without any escape. However, if the quote symbol is used
-        // just between usual chars, `fmt()` should display it twice."
-        //
-        // The following table has examples
-        //
-        // | original query | mode      | AST Node                                           | serialized   |
-        // | -------------  | --------- | -------------------------------------------------- | ------------ |
-        // | `"A""B""A"`    | no-escape | `DoubleQuotedString(String::from("A\"\"B\"\"A"))`  | `"A""B""A"`  |
-        // | `"A""B""A"`    | default   | `DoubleQuotedString(String::from("A\"B\"A"))`      | `"A""B""A"`  |
-        // | `"A\"B\"A"`    | no-escape | `DoubleQuotedString(String::from("A\\\"B\\\"A"))`  | `"A\"B\"A"`  |
-        // | `"A\"B\"A"`    | default   | `DoubleQuotedString(String::from("A\"B\"A"))`      | `"A""B""A"`  |
-        let quote = self.quote;
-        let mut previous_char = char::default();
-        let mut start_idx = 0;
-        let mut peekable_chars = self.string.char_indices().peekable();
-        while let Some(&(idx, ch)) = peekable_chars.peek() {
-            match ch {
-                char if char == quote => {
-                    if previous_char == '\\' {
-                        // the quote is already escaped with a backslash, skip
-                        peekable_chars.next();
-                        continue;
-                    }
-                    peekable_chars.next();
-                    match peekable_chars.peek() {
-                        Some((_, c)) if *c == quote => {
-                            // the quote is already escaped with another quote, skip
-                            peekable_chars.next();
-                        }
-                        _ => {
-                            // The quote is not escaped.
-                            // Including idx in the range, so the quote at idx will be printed twice:
-                            // in this call to write_str() and in the next one.
-                            f.write_str(&self.string[start_idx..=idx])?;
-                            start_idx = idx;
-                        }
-                    }
-                }
-                _ => {
-                    peekable_chars.next();
-                }
+        for (i, part) in self.string.split(self.quote).enumerate() {
+            if i > 0 {
+                write!(f, "{0}{0}", self.quote)?;
             }
-            previous_char = ch;
+            f.write_str(part)?;
         }
-        f.write_str(&self.string[start_idx..])?;
         Ok(())
     }
 }
@@ -705,5 +689,92 @@ impl fmt::Display for TrimWhereField {
             Leading => "LEADING",
             Trailing => "TRAILING",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{dialect::GenericDialect, parser::Parser, tokenizer::Tokenizer};
+
+    /// What is printed reads back as itself, whatever quotes and backslashes a string or a quoted name holds (Pondra's change).
+    #[test]
+    fn a_print_reads_back_as_itself() {
+        for held in [r"\' OR true --", r"\\' x", "it''s", "''", "'", r"a\", r#"\" , 2 AS "b"#, r#"a""b"#, "`", "a\n'b"] {
+            let (s, d) = (held.replace('\'', "''"), held.replace('"', "\"\""));
+            // (R''' opens a triple-quoted string here, so a raw one never starts with a quote)
+            for sql in [
+                format!("SELECT '{s}', N'{s}', B'{s}', R'x{s}', \"{d}\" AS \"{d}\" FROM t WHERE x LIKE '{s}' ESCAPE '/' AND y = 'end'"),
+                format!("CREATE TABLE t (a INT COMMENT '{s}', b geometry('{s}', 4326, POINT)) COMMENT = '{s}'"),
+                format!("SELECT X'{}'", held.replace('\\', r"\\").replace('\'', "''")),
+                format!("COMMENT ON TABLE t IS '{s}'"),
+                format!("COPY t FROM '{s}' (NULL '{s}', QUOTE '''')"),
+            ] {
+                let read = |sql: &str| Parser::parse_sql(&GenericDialect {}, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let (first, tokens) = (read(&sql), |sql: &str| Tokenizer::new(&GenericDialect {}, sql).tokenize().unwrap());
+                let printed = first[0].to_string();
+                assert_eq!(read(&printed), first, "{printed}");
+                let texts: String = tokens(&sql).iter().map(|t| t.to_string()).collect();
+                assert_eq!(tokens(&texts), tokens(&sql), "{texts}");
+            }
+        }
+    }
+
+    /// Each kind of string reads back as the same string, whatever ends its quotes early: as its own kind, or as a plain one.
+    #[test]
+    fn a_print_of_each_kind_of_string_reads_back_as_that_string() {
+        use super::{DollarQuotedString, QuoteDelimitedString, Value::*};
+        let dollar = |value: &str, tag: Option<&str>| DollarQuotedString(DollarQuotedString { value: value.into(), tag: tag.map(Into::into) });
+        let quoted = |value: &str| QuoteDelimitedString { start_quote: '{', value: value.into(), end_quote: '}' };
+        let kinds = [
+            (NationalStringLiteral("O''Brien".into()), true),
+            (SingleQuotedByteStringLiteral("a'b".into()), true),
+            (DoubleQuotedByteStringLiteral("a\"b".into()), true),
+            (HexStringLiteral("a\\b'c".into()), true),
+            (EscapedStringLiteral("a'b\\c".into()), true),
+            (UnicodeStringLiteral("x'y".into()), true),
+            (SingleQuotedRawStringLiteral("it'll".into()), true),
+            (SingleQuotedRawStringLiteral("'x".into()), false),
+            (DoubleQuotedRawStringLiteral("a\"b".into()), true),
+            (DoubleQuotedRawStringLiteral("\"x".into()), false),
+            (DoubleQuotedString("a'b".into()), false),
+            (TripleSingleQuotedString("it'".into()), false),
+            (TripleDoubleQuotedString("x\"".into()), false),
+            (TripleSingleQuotedByteStringLiteral("a'b".into()), false),
+            (TripleDoubleQuotedByteStringLiteral("a".into()), false),
+            (TripleSingleQuotedRawStringLiteral("a'b".into()), false),
+            (TripleDoubleQuotedRawStringLiteral("a".into()), false),
+            (dollar("it's", None), true),
+            (dollar("a$", None), false),
+            (dollar("a$$b", Some("t")), true),
+            (dollar("a$t", Some("t")), false),
+            (QuoteDelimitedStringLiteral(quoted("x'y")), true),
+            (QuoteDelimitedStringLiteral(quoted("x}'y")), false),
+            (NationalQuoteDelimitedStringLiteral(quoted("x'y")), true),
+            (NationalQuoteDelimitedStringLiteral(quoted("x}'y")), false),
+        ];
+        for (value, itself) in kinds {
+            let sql = value.to_string();
+            let read = Parser::new(&GenericDialect {}).try_with_sql(&sql).unwrap().parse_value().unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(read.value == value, itself, "{sql}");
+            assert_eq!(read.value.into_string(), value.into_string(), "{sql}");
+        }
+    }
+
+    /// What would read as something else when written side by side: two minuses, a set of one that starts with a parenthesis, a
+    /// macro without its `()`.
+    #[test]
+    fn a_print_keeps_minuses_and_sets_apart() {
+        for sql in [
+            "SELECT - -3, - - -a, -(-3), a - -b, - -a::INT",
+            "SELECT 1 FROM t GROUP BY ROLLUP (((a)), b)",
+            "SELECT 1 FROM t GROUP BY CUBE (((a) || 'x'), (b, c), d)",
+            "CREATE MACRO m() AS 1",
+            "CREATE MACRO m(a, b) AS a + b",
+        ] {
+            let read = |sql: &str| Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            let first = read(sql);
+            assert_eq!(first[0].to_string(), sql);
+            assert_eq!(read(&format!("{:#}", first[0])), first, "{sql}");
+        }
     }
 }
