@@ -12398,7 +12398,7 @@ mod tests {
     /// elsewhere (a commit's) their files are written, and none is the table's yet. Let go, each lands on the entry it read:
     /// beside a file committed meanwhile; one whose table was changed meanwhile is folded again as the table is then, and one
     /// whose table was dropped is let go, the files that didn't land deleted. A published table whose purge is due folds
-    /// under the lock, with it: no engine reads a row beside the one it replaced.
+    /// there too, and is whole again once the step is done: no engine is told of it torn (`TableMeta::torn`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fold_runs_outside_the_lakes_lock_and_lands_on_the_entry_it_read() {
         use futures::TryStreamExt;
@@ -12444,12 +12444,13 @@ mod tests {
                 run_sql(&app, &node, sql).await.unwrap();
             }
             let was = (meta("plain").await.unwrap(), meta("purged").await.unwrap());
-            let before = (objects("plain").await.len(), objects("keyed").await.len(), objects("purged").await.len());
-            let held = app.lock.lock().await; // (a commit holds the lock)
-            let step = tokio::spawn({
+            let before = (objects("plain").await.len(), objects("keyed").await.len());
+            let step = || {
                 let app = app.clone();
-                async move { app.tier(0, false).await }
-            });
+                tokio::spawn(async move { app.tier(0, false).await })
+            };
+            let held = app.lock.lock().await; // (a commit holds the lock)
+            let first = step();
             for i in 0.. {
                 let now = (objects("plain").await.len(), objects("altered").await.len(), objects("dropped").await.len(), objects("keyed").await.len());
                 // (a step folds four tables at a time: `shown`, the fifth, starts once one of these landed)
@@ -12460,7 +12461,6 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             assert_eq!(meta("plain").await.unwrap().tiered, was.0.tiered, "and none is the table's before the lock is had");
-            assert_eq!(objects("purged").await.len(), before.2, "a published table's fold waits for its purge, under the lock");
             // (meanwhile, under the lock: another file of one's, one changed, one dropped)
             let mut plain = meta("plain").await.unwrap();
             let copy = lake.store.get(&object_store::path::Path::from(plain.files[0].path.clone())).await.unwrap().bytes().await.unwrap();
@@ -12476,7 +12476,7 @@ mod tests {
             lake.cat.commit(vec![], &[crate::store::table_key("dropped")]).await.unwrap();
             let folded = objects("altered").await;
             drop(held);
-            step.await.unwrap().expect("a table dropped meanwhile fails no step");
+            first.await.unwrap().expect("a table dropped meanwhile fails no step");
             let named = |m: &crate::store::TableMeta| m.files.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.delete_files().cloned())).chain(m.garbage.iter().chain(&m.garbage_deletes).map(|(p, _)| p.clone())).collect::<std::collections::BTreeSet<_>>();
             for (t, want) in [("plain", "0 1 2 0"), ("altered", "1 2"), ("keyed", "1:1 2:20 3:30"), ("shown", "1:1 2:20 3:30"), ("purged", "1:1 2:20")] {
                 let m = meta(t).await.unwrap();
@@ -12499,6 +12499,22 @@ mod tests {
             assert!(meta("altered").await.unwrap().files.iter().all(|f| !folded.contains(&f.path)), "folded again, as the table is now");
             assert_eq!(objects("dropped").await, Vec::<String>::new(), "a dropped table's fold is let go");
             assert!(meta("purged").await.unwrap().purged() > was.1.purged(), "folded and purged");
+            // (a published table alone, its rows changed again)
+            run_sql(&app, &node, "UPDATE purged SET v = 10 WHERE id = 1").await.unwrap();
+            let (was, before) = (meta("purged").await.unwrap(), objects("purged").await);
+            let held = app.lock.lock().await;
+            let second = step();
+            for i in 0.. {
+                if objects("purged").await.iter().any(|f| !before.contains(f)) {
+                    break;
+                }
+                assert!(i < 3000, "no fold of the published table ran beside the commit holding the lock");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            drop(held);
+            second.await.unwrap().unwrap();
+            let now = meta("purged").await.unwrap();
+            assert!(now.torn.is_none() && now.purged() > was.purged(), "whole again: {:?}", now.torn);
         }
         .await
     }
