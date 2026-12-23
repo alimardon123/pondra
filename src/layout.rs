@@ -161,7 +161,7 @@ fn ttl(e: &ast::Expr) -> Result<String> {
     let ast::Expr::Interval(i) = right.as_ref() else { bail!("TTL {e}: how long is an INTERVAL, as TTL seen + INTERVAL '1 hour'") };
     let amount = match i.value.as_ref() {
         ast::Expr::Value(v) => match &v.value {
-            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => s.clone(),
+            ast::Value::SingleQuotedString(s) => s.clone(),
             other => other.to_string(),
         },
         other => other.to_string(),
@@ -212,7 +212,7 @@ fn expr(text: &str) -> Result<ast::Expr> {
 
 /// Expressions separated by commas, and nothing after them.
 fn exprs(text: &str) -> Result<Vec<ast::Expr>> {
-    let mut p = Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(text)?)?;
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(text)?;
     let all = p.parse_comma_separated(Parser::parse_expr)?;
     let next = p.peek_token().token.clone();
     if next != Token::EOF {

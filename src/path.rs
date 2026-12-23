@@ -705,7 +705,7 @@ impl<'a> Walk<'a> {
     fn sequence_arg(&mut self, f: &mut ast::Function) {
         let FunctionArguments::List(l) = &mut f.args else { return };
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = l.args.first_mut() else { return };
-        let (Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s)) = &mut v.value else { return };
+        let Value::SingleQuotedString(s) = &mut v.value else { return };
         let parts: Vec<String> = s.split('.').map(str::to_string).collect();
         if self.free(&parts, Fam::Relation) {
             return;
@@ -936,7 +936,7 @@ fn current_value(path: &Path, word: &str) -> Expr {
         "current_user" | "session_user" | "current_role" => crate::auth::name(),
         _ => path.database().to_string(),
     };
-    Expr::Value(crate::text::string(value).into())
+    Expr::Value(Value::SingleQuotedString(value).into())
 }
 
 /// A select's `current_*` written as a column on its own keeps its word as its name (`SELECT current_user` is a

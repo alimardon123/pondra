@@ -82,7 +82,7 @@ fn spark_text(t: &TableFactor) -> Option<Result<String>> {
     }
     Some(match &args.args[..] {
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] => match &v.value {
-            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) | ast::Value::DollarQuotedString(ast::DollarQuotedString { value: s, .. }) => Ok(s.clone()),
+            ast::Value::SingleQuotedString(s) | ast::Value::DollarQuotedString(ast::DollarQuotedString { value: s, .. }) => Ok(s.clone()),
             _ => Err(anyhow::anyhow!("spark_sql takes the query as a string: spark_sql('SELECT …')")),
         },
         _ => Err(anyhow::anyhow!("spark_sql takes the query as a string: spark_sql('SELECT …')")),
@@ -166,8 +166,8 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
     let spark = |name: &str| names.get(name).cloned();
     Ok(match e {
         Expr::Value(v) => {
-            if let ast::Value::DoubleQuotedString(s) | ast::Value::SingleQuotedString(s) = &v.value {
-                v.value = crate::text::string(s.clone()); // ("text" is a string in Spark, and `\\'` in one a quote)
+            if let ast::Value::DoubleQuotedString(s) = &v.value {
+                v.value = ast::Value::SingleQuotedString(s.clone()); // ("text" is a string in Spark)
             }
             None
         }
@@ -220,7 +220,7 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>) -> Result<Option<Expr>> {
 }
 
 fn expr(sql: &str) -> Result<Expr> {
-    Ok(Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(sql)?)?.parse_expr()?)
+    Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?)
 }
 
 /// Spark's integer types, the unsigned forms too (sqlparser reads them): what a cast to an integer names.

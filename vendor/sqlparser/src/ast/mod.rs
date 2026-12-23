@@ -118,7 +118,8 @@ pub use self::trigger::{
 };
 
 pub use self::value::{
-    escape_double_quote_string, escape_quoted_string, DateTimeField, DollarQuotedString,
+    escape_double_quote_string, escape_escaped_string, escape_quoted_string,
+    escape_single_quote_string, escape_unicode_string, DateTimeField, DollarQuotedString,
     NormalizationForm, QuoteDelimitedString, TrimWhereField, Value, ValueWithSpan,
 };
 
@@ -381,7 +382,7 @@ impl fmt::Display for Ident {
                 let escaped = value::escape_quoted_string(&self.value, q);
                 write!(f, "{q}{escaped}{q}")
             }
-            Some('[') => write!(f, "[{}]", self.value),
+            Some('[') => write!(f, "[{}]", value::escape_quoted_string(&self.value, ']')),
             None => f.write_str(&self.value),
             _ => panic!("unexpected quote style"),
         }
@@ -5157,7 +5158,7 @@ impl fmt::Display for Statement {
                     "INSERT{overwrite}{local} DIRECTORY '{path}'",
                     overwrite = if *overwrite { " OVERWRITE" } else { "" },
                     local = if *local { " LOCAL" } else { "" },
-                    path = path
+                    path = value::escape_single_quote_string(path)
                 )?;
                 if let Some(ref ff) = file_format {
                     write!(f, " STORED AS {ff}")?
@@ -5318,10 +5319,10 @@ impl fmt::Display for Statement {
                 )?;
 
                 if let Some(l) = location {
-                    write!(f, " LOCATION '{l}'")?;
+                    write!(f, " LOCATION '{l}'", l = value::escape_single_quote_string(l))?;
                 }
                 if let Some(ml) = managed_location {
-                    write!(f, " MANAGEDLOCATION '{ml}'")?;
+                    write!(f, " MANAGEDLOCATION '{ml}'", ml = value::escape_single_quote_string(ml))?;
                 }
                 if let Some(clone) = clone {
                     write!(f, " CLONE {clone}")?;
@@ -5336,11 +5337,11 @@ impl fmt::Display for Statement {
                 }
 
                 if let Some(vol) = external_volume {
-                    write!(f, " EXTERNAL_VOLUME = '{vol}'")?;
+                    write!(f, " EXTERNAL_VOLUME = '{vol}'", vol = value::escape_single_quote_string(vol))?;
                 }
 
                 if let Some(cat) = catalog {
-                    write!(f, " CATALOG = '{cat}'")?;
+                    write!(f, " CATALOG = '{cat}'", cat = value::escape_single_quote_string(cat))?;
                 }
 
                 if let Some(true) = replace_invalid_characters {
@@ -5350,7 +5351,7 @@ impl fmt::Display for Statement {
                 }
 
                 if let Some(collation) = default_ddl_collation {
-                    write!(f, " DEFAULT_DDL_COLLATION = '{collation}'")?;
+                    write!(f, " DEFAULT_DDL_COLLATION = '{collation}'", collation = value::escape_single_quote_string(collation))?;
                 }
 
                 if let Some(policy) = storage_serialization_policy {
@@ -5358,7 +5359,7 @@ impl fmt::Display for Statement {
                 }
 
                 if let Some(comment) = comment {
-                    write!(f, " COMMENT = '{comment}'")?;
+                    write!(f, " COMMENT = '{comment}'", comment = value::escape_single_quote_string(comment))?;
                 }
 
                 if let Some(charset) = default_charset {
@@ -5370,7 +5371,7 @@ impl fmt::Display for Statement {
                 }
 
                 if let Some(sync) = catalog_sync {
-                    write!(f, " CATALOG_SYNC = '{sync}'")?;
+                    write!(f, " CATALOG_SYNC = '{sync}'", sync = value::escape_single_quote_string(sync))?;
                 }
 
                 if let Some(mode) = catalog_sync_namespace_mode {
@@ -5378,7 +5379,7 @@ impl fmt::Display for Statement {
                 }
 
                 if let Some(delim) = catalog_sync_namespace_flatten_delimiter {
-                    write!(f, " CATALOG_SYNC_NAMESPACE_FLATTEN_DELIMITER = '{delim}'")?;
+                    write!(f, " CATALOG_SYNC_NAMESPACE_FLATTEN_DELIMITER = '{delim}'", delim = value::escape_single_quote_string(delim))?;
                 }
 
                 if let Some(tags) = with_tags {
@@ -5456,7 +5457,7 @@ impl fmt::Display for Statement {
                     f,
                     "LOAD DATA {local}INPATH '{inpath}' {overwrite}INTO TABLE {table_name}",
                     local = if *local { "LOCAL " } else { "" },
-                    inpath = inpath,
+                    inpath = value::escape_single_quote_string(inpath),
                     overwrite = if *overwrite { "OVERWRITE " } else { "" },
                     table_name = table_name,
                 )?;
@@ -5599,7 +5600,7 @@ impl fmt::Display for Statement {
                     )?;
                 }
                 if let Some(url) = url {
-                    write!(f, " SET URL '{url}'")?;
+                    write!(f, " SET URL '{url}'", url = value::escape_single_quote_string(url))?;
                 }
                 if let Some(owner) = owner {
                     write!(f, " SET OWNER {owner}")?;
@@ -6066,7 +6067,7 @@ impl fmt::Display for Statement {
                 };
                 write!(f, "ON {object_type} {object_name} IS ")?;
                 if let Some(c) = comment {
-                    write!(f, "'{c}'")
+                    write!(f, "'{}'", value::escape_single_quote_string(c))
                 } else {
                     write!(f, "NULL")
                 }
@@ -6173,7 +6174,7 @@ impl fmt::Display for Statement {
                     write!(f, " COPY_OPTIONS=({copy_options})")?;
                 }
                 if comment.is_some() {
-                    write!(f, " COMMENT='{}'", comment.as_ref().unwrap())?;
+                    write!(f, " COMMENT='{}'", value::escape_single_quote_string(comment.as_ref().unwrap()))?;
                 }
                 Ok(())
             }
@@ -6227,7 +6228,7 @@ impl fmt::Display for Statement {
                     write!(f, " FILES = ('{}')", display_separated(files, "', '"))?;
                 }
                 if let Some(pattern) = pattern {
-                    write!(f, " PATTERN = '{pattern}'")?;
+                    write!(f, " PATTERN = '{pattern}'", pattern = value::escape_single_quote_string(pattern))?;
                 }
                 if let Some(partition) = partition {
                     write!(f, " PARTITION BY {partition}")?;
@@ -6290,7 +6291,7 @@ impl fmt::Display for Statement {
                     write!(f, "{query}")?;
                 }
                 if let Some(query_text) = query_text {
-                    write!(f, "'{query_text}'")?;
+                    write!(f, "'{query_text}'", query_text = value::escape_single_quote_string(query_text))?;
                 }
                 write!(f, ") TO {to}")?;
                 if let Some(auth) = auth {
@@ -6350,7 +6351,7 @@ impl fmt::Display for Statement {
             Statement::NOTIFY { channel, payload } => {
                 write!(f, "NOTIFY {channel}")?;
                 if let Some(payload) = payload {
-                    write!(f, ", '{payload}'")?;
+                    write!(f, ", '{payload}'", payload = value::escape_single_quote_string(payload))?;
                 }
                 Ok(())
             }
@@ -8878,10 +8879,10 @@ impl fmt::Display for SqlOption {
             }
             SqlOption::Comment(comment) => match comment {
                 CommentDef::WithEq(comment) => {
-                    write!(f, "COMMENT = '{comment}'")
+                    write!(f, "COMMENT = '{comment}'", comment = value::escape_single_quote_string(comment))
                 }
                 CommentDef::WithoutEq(comment) => {
-                    write!(f, "COMMENT '{comment}'")
+                    write!(f, "COMMENT '{comment}'", comment = value::escape_single_quote_string(comment))
                 }
             },
             SqlOption::NamedParenthesizedList(value) => {
@@ -9158,7 +9159,7 @@ impl fmt::Display for ShowStatementFilter {
         use ShowStatementFilter::*;
         match self {
             Like(pattern) => write!(f, "LIKE '{}'", value::escape_single_quote_string(pattern)),
-            ILike(pattern) => write!(f, "ILIKE {}", value::escape_single_quote_string(pattern)),
+            ILike(pattern) => write!(f, "ILIKE '{}'", value::escape_single_quote_string(pattern)),
             Where(expr) => write!(f, "WHERE {expr}"),
             NoKeyword(pattern) => write!(f, "'{}'", value::escape_single_quote_string(pattern)),
         }
@@ -9352,12 +9353,12 @@ impl fmt::Display for CopyOption {
             Format(name) => write!(f, "FORMAT {name}"),
             Freeze(true) => write!(f, "FREEZE"),
             Freeze(false) => write!(f, "FREEZE FALSE"),
-            Delimiter(char) => write!(f, "DELIMITER '{char}'"),
+            Delimiter(char) => write!(f, "DELIMITER '{}'", value::escape_single_quote_string(&char.to_string())),
             Null(string) => write!(f, "NULL '{}'", value::escape_single_quote_string(string)),
             Header(true) => write!(f, "HEADER"),
             Header(false) => write!(f, "HEADER FALSE"),
-            Quote(char) => write!(f, "QUOTE '{char}'"),
-            Escape(char) => write!(f, "ESCAPE '{char}'"),
+            Quote(char) => write!(f, "QUOTE '{}'", value::escape_single_quote_string(&char.to_string())),
+            Escape(char) => write!(f, "ESCAPE '{}'", value::escape_single_quote_string(&char.to_string())),
             ForceQuote(columns) => write!(f, "FORCE_QUOTE ({})", display_comma_separated(columns)),
             ForceNotNull(columns) => {
                 write!(f, "FORCE_NOT_NULL ({})", display_comma_separated(columns))
@@ -9510,7 +9511,7 @@ impl fmt::Display for CopyLegacyOption {
                 }
                 Ok(())
             }
-            Delimiter(char) => write!(f, "DELIMITER '{char}'"),
+            Delimiter(char) => write!(f, "DELIMITER '{}'", value::escape_single_quote_string(&char.to_string())),
             EmptyAsNull => write!(f, "EMPTYASNULL"),
             Encrypted { auto } => write!(f, "ENCRYPTED{}", if *auto { " AUTO" } else { "" }),
             Escape => write!(f, "ESCAPE"),
@@ -9661,7 +9662,7 @@ impl fmt::Display for IamRoleKind {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             IamRoleKind::Default => write!(f, "DEFAULT"),
-            IamRoleKind::Arn(arn) => write!(f, "'{arn}'"),
+            IamRoleKind::Arn(arn) => write!(f, "'{arn}'", arn = value::escape_single_quote_string(arn)),
         }
     }
 }
@@ -9690,8 +9691,8 @@ impl fmt::Display for CopyLegacyCsvOption {
         use CopyLegacyCsvOption::*;
         match self {
             Header => write!(f, "HEADER"),
-            Quote(char) => write!(f, "QUOTE '{char}'"),
-            Escape(char) => write!(f, "ESCAPE '{char}'"),
+            Quote(char) => write!(f, "QUOTE '{}'", value::escape_single_quote_string(&char.to_string())),
+            Escape(char) => write!(f, "ESCAPE '{}'", value::escape_single_quote_string(&char.to_string())),
             ForceQuote(columns) => write!(f, "FORCE QUOTE {}", display_comma_separated(columns)),
             ForceNotNull(columns) => {
                 write!(f, "FORCE NOT NULL {}", display_comma_separated(columns))
@@ -10222,9 +10223,9 @@ impl fmt::Display for CreateFunctionUsing {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "USING ")?;
         match self {
-            CreateFunctionUsing::Jar(uri) => write!(f, "JAR '{uri}'"),
-            CreateFunctionUsing::File(uri) => write!(f, "FILE '{uri}'"),
-            CreateFunctionUsing::Archive(uri) => write!(f, "ARCHIVE '{uri}'"),
+            CreateFunctionUsing::Jar(uri) => write!(f, "JAR '{uri}'", uri = value::escape_single_quote_string(uri)),
+            CreateFunctionUsing::File(uri) => write!(f, "FILE '{uri}'", uri = value::escape_single_quote_string(uri)),
+            CreateFunctionUsing::Archive(uri) => write!(f, "ARCHIVE '{uri}'", uri = value::escape_single_quote_string(uri)),
         }
     }
 }
@@ -10642,7 +10643,7 @@ impl Tag {
 
 impl Display for Tag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}='{}'", self.key, self.value)
+        write!(f, "{}='{}'", self.key, value::escape_single_quote_string(&self.value))
     }
 }
 

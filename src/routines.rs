@@ -148,7 +148,7 @@ pub fn text_of(p: &mut Parser) -> Result<Option<String>> {
             p.next_token();
             Some(s.value)
         }
-        Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) => {
+        Token::SingleQuotedString(s) => {
             p.next_token();
             Some(s)
         }
@@ -248,7 +248,7 @@ fn options(p: &mut Parser, o: &mut Options) -> Result<()> {
         let k = p.parse_identifier()?.value.to_lowercase();
         let v = match p.consume_token(&Token::Eq) {
             true => match p.next_token().token {
-                Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
+                Token::SingleQuotedString(s) | Token::Number(s, _) => s,
                 Token::Word(w) => w.value.to_lowercase(),
                 t => bail!("{k}: a value, not {t} (a number, a word or 'text' in quotes, such as 3, immutable or '10 minutes')"),
             },
@@ -454,7 +454,6 @@ pub async fn listed(lake: &Lake) -> Result<Arc<HashMap<String, Routine>>> {
 /// request's own `views` (a client's frames, by name) by theirs. Text that needs none of it is
 /// left as it is (and so is text sqlparser can't read).
 pub async fn prepare(lake: &Lake, sql: &str, params: &HashMap<String, Value>, views: &HashMap<String, String>) -> Result<String> {
-    let sql = &crate::text::whole(sql)?;
     let values = crate::vars::values(params); // (the variables there are, the values given over them: `vars.rs`)
     let numbered = values.keys().any(|k| k.starts_with(|c: char| c.is_ascii_digit())); // ($1 only when given: else a PREPARE's own)
     let sql = match crate::vars::uses(sql) || !values.is_empty() && sql.contains('$') { // (a value given may be for spark_sql('…')'s text)
@@ -484,7 +483,6 @@ pub fn bind(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind
 pub fn bind_named(sql: &str, params: &HashMap<String, Value>) -> Result<String> { bind_as(sql, params, false) }
 
 fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result<String> {
-    let sql = &crate::text::whole(sql)?;
     let getvariable = crate::vars::calls_getvariable(sql);
     if !sql.contains('$') && !getvariable || makes_code(sql) {
         return Ok(sql.to_string()); // (a task's or a routine's `$day`: its own, each time it runs)
@@ -529,7 +527,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
             Expr::Function(f) if getvariable && object(&f.name) == "getvariable" => {
                 if let FunctionArguments::List(l) = &f.args {
                     if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] = &l.args[..] {
-                        if let ast::Value::SingleQuotedString(name) | ast::Value::EscapedStringLiteral(name) = &v.value {
+                        if let ast::Value::SingleQuotedString(name) = &v.value {
                             let null = || Expr::Value(ast::Value::Null.into());
                             *e = Expr::Nested(Box::new(values.get(name.as_str()).cloned().unwrap_or_else(null)));
                         }
@@ -612,7 +610,7 @@ fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
 /// and a spread query see full names. Stored SQL is read with `expand_stored` instead.
 pub async fn expand(lake: &Lake, sql: &str) -> Result<String> {
     crate::dialect_stmts::hint_refused(sql)?; // (MySQL's `/*! … */`, before the path prints the text back without it: 11-07 audit M2)
-    let sql = crate::path::door(lake, &crate::text::whole(sql)?, &std::collections::HashSet::new()).await?;
+    let sql = crate::path::door(lake, sql, &std::collections::HashSet::new()).await?;
     Ok(crate::path::currents(lake, &crate::front::expand(lake, &sql, &HashMap::new()).await?)) // (a macro's `current_*`: its caller's, as `prepare`)
 }
 
@@ -627,7 +625,7 @@ pub async fn expand_stored(lake: &Lake, sql: &str) -> Result<String> { crate::te
 pub async fn expand_temp_view(lake: &Lake, sql: &str) -> Result<String> { read_stored(lake, sql).await }
 
 async fn read_stored(lake: &Lake, sql: &str) -> Result<String> {
-    Ok(crate::path::currents(lake, &crate::front::expand(lake, &crate::path::currents(lake, &crate::text::whole(sql)?), &HashMap::new()).await?))
+    Ok(crate::path::currents(lake, &crate::front::expand(lake, &crate::path::currents(lake, sql), &HashMap::new()).await?))
 }
 
 /// `SHOW USER FUNCTIONS`, `SHOW PROCEDURES`, `SHOW TASKS`, `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS`,
@@ -1097,7 +1095,7 @@ pub fn start_of(sql: &str) -> Option<(String, Vec<FunctionArg>, String)> {
     }
     match first {
         Expr::Value(v) => match &v.value {
-            ast::Value::SingleQuotedString(name) | ast::Value::EscapedStringLiteral(name) => Some((name.clone(), rest.to_vec(), column)),
+            ast::Value::SingleQuotedString(name) => Some((name.clone(), rest.to_vec(), column)),
             _ => None,
         },
         _ => None,

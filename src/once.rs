@@ -150,7 +150,7 @@ fn interval(e: &ast::Expr) -> Result<u64> {
     let ast::Expr::Interval(i) = e else { bail!("an INTERVAL, such as INTERVAL '30 minutes'") };
     let amount = match i.value.as_ref() {
         ast::Expr::Value(v) => match &v.value {
-            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => s.clone(),
+            ast::Value::SingleQuotedString(s) => s.clone(),
             other => other.to_string(),
         },
         other => other.to_string(),
@@ -205,7 +205,7 @@ fn grows(e: &ast::Expr) -> Grows {
             match f.name.to_string().to_lowercase().as_str() {
                 "date_trunc" | "datetrunc" | "date_bin" | "time_bucket" => one(&args, 1),
                 "date_part" | "datepart" => match &args[..] {
-                    [E::Value(v), _] if matches!(&v.value, ast::Value::SingleQuotedString(u) | ast::Value::EscapedStringLiteral(u) if matches!(u.to_lowercase().as_str(), "year" | "epoch" | "isoyear" | "decade" | "century" | "millennium")) => one(&args, 1),
+                    [E::Value(v), _] if matches!(&v.value, ast::Value::SingleQuotedString(u) if matches!(u.to_lowercase().as_str(), "year" | "epoch" | "isoyear" | "decade" | "century" | "millennium")) => one(&args, 1),
                     _ => Grows::No,
                 },
                 "date" | "to_date" | "year" | "isoyear" | "epoch" | "epoch_ms" | "epoch_us" | "epoch_ns" | "unix_timestamp" | "to_unixtime" | "floor" | "ceil" | "ceiling" | "trunc" | "round"

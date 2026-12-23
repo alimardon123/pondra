@@ -361,7 +361,7 @@ fn within_interval(text: &str) -> Result<String> {
     }
     match &expr {
         Expr::Interval(Interval { value, .. })
-            if matches!(value.as_ref(), Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::Number(..), .. })) =>
+            if matches!(value.as_ref(), Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_) | Value::Number(..), .. })) =>
         {
             Ok(expr.to_string())
         }

@@ -32,7 +32,7 @@ heap-profile = ["tikv-jemallocator?/profiling", "tikv-jemallocator?/stats"]
 
 [workspace]
 members = ["capi", "launcher"] # (pondra_lib, the C ABI, and the launcher that loads it: `cargo build --workspace` builds them with the program, into one folder; a plain build at the root builds the program alone)
-exclude = ["web"] # (the page form's module: a workspace of its own for wasm32, built by tools/web_build.sh)
+exclude = ["web", "vendor"] # (vendor/: other people's crates, mended, `patch.crates-io`; web: the page form's module: a workspace of its own for wasm32, built by tools/web_build.sh)
 
 [lib]
 doctest = false # (the modules' docs are prose and SQL, not Rust examples)
@@ -132,6 +132,11 @@ sha2 = "0.11"
 hmac = "0.13"
 subtle = "2.6"
 getrandom = "0.3"
+
+# sqlparser with its printer mended: crates.io's prints `\'` and `''` in a string as they stand, so a statement printed and read
+# again took what followed a value for SQL. `git diff` of vendor/sqlparser from its first commit is the whole change.
+[patch.crates-io]
+sqlparser = { path = "vendor/sqlparser" }
 
 [profile.release]
 # (panics unwind: a request's is answered as an error; the node's own loops still stop it: `panics.rs`)

@@ -290,10 +290,10 @@ fn alias(e: ast::Expr, n: &str) -> ast::SelectItem { ast::SelectItem::ExprWithAl
 
 fn number(n: &str) -> ast::Expr { ast::Expr::value(ast::Value::Number(n.into(), false)) }
 
-fn expr(sql: &str) -> Result<ast::Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(sql)?)?.parse_expr()?) }
+fn expr(sql: &str) -> Result<ast::Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?) }
 
 fn parse_query(sql: &str) -> Result<ast::Query> {
-    match Parser::parse_sql(&GenericDialect {}, &crate::text::whole(sql)?)?.pop() {
+    match Parser::parse_sql(&GenericDialect {}, sql)?.pop() {
         Some(ast::Statement::Query(q)) => Ok(*q),
         _ => bail!("a query"),
     }

@@ -196,7 +196,7 @@ fn name(n: &str) -> String {
 fn text(e: &Expr) -> Result<String> {
     Ok(match e {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::DoubleQuotedString(s) => s.clone(),
+            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s.clone(),
             Value::Number(n, _) => n.to_string(),
             Value::Boolean(b) => b.to_string(),
             v => bail!("SET takes a string, a number or a word, not {v}"),

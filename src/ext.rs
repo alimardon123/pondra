@@ -121,7 +121,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
     let mut args: Vec<String> = vec![];
     for (k, v) in &c.options {
         let v = match v {
-            V::SingleQuotedString(s) | V::EscapedStringLiteral(s) | V::DoubleQuotedString(s) => s.clone(),
+            V::SingleQuotedString(s) | V::DoubleQuotedString(s) => s.clone(),
             V::Number(n, _) => n.to_string(),
             V::Boolean(b) => b.to_string(),
             v => v.to_string(),
@@ -1044,7 +1044,7 @@ pub fn statement(sql: &str) -> Option<crate::write::Stmt> {
     loop {
         let (Ok(k), v) = (p.parse_identifier(), p.next_token().token) else { return invalid(usage.into()) };
         let v = match v {
-            Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+            Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
             Token::Word(w) => w.value,
             t => return invalid(format!("{}: a value, not {t} ({usage})", k.value)),
         };
@@ -1082,7 +1082,7 @@ fn attach_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Optio
         let v = match p.peek_token().token {
             Token::Comma | Token::RParen => "true".to_string(),
             _ => match p.next_token().token {
-                Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::Number(s, _) => s,
+                Token::SingleQuotedString(s) | Token::Number(s, _) => s,
                 Token::Word(w) => w.value,
                 t => return Some(crate::write::Stmt::Invalid(format!("{}: a value, not {t} ({usage})", k.value))),
             },
@@ -1176,7 +1176,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             }
             while !p.consume_token(&Token::RParen) {
                 let (Ok(k), Ok(v)) = (p.parse_literal_string(), p.parse_value()) else { return invalid("OPTIONS ('key' 'value', …)".into()) };
-                let v = match v.value { Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::DoubleQuotedString(s) => s, v => v.to_string() };
+                let v = match v.value { Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s, v => v.to_string() };
                 let k = k.to_lowercase();
                 let k = match k.strip_prefix("format.").unwrap_or(&k) {
                     "has_header" => "header",
@@ -1200,7 +1200,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
                     Err(e) => return invalid(e.to_string()),
                 },
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },
@@ -1286,7 +1286,7 @@ fn copy_into_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Op
             let v = match p.peek_token().token {
                 Token::Comma | Token::RParen => "true".to_string(),
                 _ => match p.next_token().token {
-                    Token::SingleQuotedString(s) | Token::EscapedStringLiteral(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
+                    Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) | Token::Number(s, _) => s,
                     Token::Word(w) => w.value,
                     t => return invalid(format!("{}: a value, not {t}", k.value)),
                 },

@@ -91,13 +91,13 @@ impl fmt::Display for StageParamsObject {
         let endpoint = &self.endpoint.as_ref();
 
         if url.is_some() {
-            write!(f, " URL='{}'", url.unwrap())?;
+            write!(f, " URL='{}'", crate::ast::escape_single_quote_string(url.unwrap()))?;
         }
         if storage_integration.is_some() {
             write!(f, " STORAGE_INTEGRATION={}", storage_integration.unwrap())?;
         }
         if endpoint.is_some() {
-            write!(f, " ENDPOINT='{}'", endpoint.unwrap())?;
+            write!(f, " ENDPOINT='{}'", crate::ast::escape_single_quote_string(endpoint.unwrap()))?;
         }
         if !self.credentials.options.is_empty() {
             write!(f, " CREDENTIALS=({})", self.credentials)?;
@@ -142,7 +142,7 @@ impl fmt::Display for FileStagingCommand {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.stage)?;
         if let Some(pattern) = self.pattern.as_ref() {
-            write!(f, " PATTERN='{pattern}'")?;
+            write!(f, " PATTERN='{pattern}'", pattern = crate::ast::escape_single_quote_string(pattern))?;
         }
         Ok(())
     }

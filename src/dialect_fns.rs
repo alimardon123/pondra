@@ -171,7 +171,7 @@ fn list(a: &[&Expr]) -> String { a.iter().map(|e| e.to_string()).collect::<Vec<_
 /// A string literal's text.
 fn string(e: &Expr) -> Option<&str> {
     match e {
-        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s), .. }) => Some(s),
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s),
         _ => None,
     }
 }

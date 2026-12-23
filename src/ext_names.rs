@@ -308,7 +308,7 @@ fn strings(e: &Expr) -> Option<Vec<String>> {
 fn literal(e: &Expr) -> Result<String> {
     match e {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::DoubleQuotedString(s) => Ok(s.clone()),
+            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => Ok(s.clone()),
             Value::Number(n, _) => Ok(n.to_string()),
             Value::Boolean(b) => Ok(b.to_string()),
             v => bail!("{v}"),

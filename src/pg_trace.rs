@@ -161,7 +161,7 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
                 None => jsonb.iter().find(|(p, _)| *p == place).map(|(_, text)| text.clone()),
             };
             if let Some(to) = to.filter(|to| string(e) != Some(to.as_str())) {
-                *e = Expr::value(crate::text::string(to));
+                *e = Expr::value(Value::SingleQuotedString(to));
                 changed = true;
             }
             changed |= change_makers(e, place, &wraps, &rows, &aggregates, &concats);
@@ -296,7 +296,7 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
 
 fn unnamed(e: Expr) -> ast::FunctionArg { ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) }
 
-fn lit(s: &str) -> Expr { Expr::value(crate::text::string(s.to_string())) }
+fn lit(s: &str) -> Expr { Expr::value(Value::SingleQuotedString(s.to_string())) }
 
 fn quoted(s: &str) -> ast::Ident { ast::Ident::with_quote('"', s) }
 
@@ -688,7 +688,7 @@ impl<'a> Trace<'a> {
     fn operand(&self, e: &Expr, rels: &[Rel]) -> Side {
         match e {
             Expr::Value(v) => match &v.value {
-                Value::Null | Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) => Side::Untyped,
+                Value::Null | Value::SingleQuotedString(_) => Side::Untyped,
                 Value::Boolean(_) => Side::Other("boolean"),
                 Value::Number(n, _) => Side::Other(number_type(n)),
                 _ => Side::Unknown,
@@ -1114,7 +1114,7 @@ pub(crate) fn param(e: &Expr) -> Option<usize> {
 fn string(e: &Expr) -> Option<&str> {
     match e {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) => Some(s),
+            Value::SingleQuotedString(s) => Some(s),
             _ => None,
         },
         _ => None,

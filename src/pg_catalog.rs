@@ -1621,13 +1621,13 @@ fn aggregated(e: &ast::Expr) -> bool {
 
 fn expr(sql: &str) -> Option<ast::Expr> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    Parser::new(&PostgreSqlDialect {}).try_with_sql(&crate::text::whole(sql).ok()?).ok()?.parse_expr().ok()
+    Parser::new(&PostgreSqlDialect {}).try_with_sql(sql).ok()?.parse_expr().ok()
 }
 
 /// One relation of a FROM, from its text (`(SELECT …) AS a`).
 fn factor(sql: &str) -> Option<ast::TableFactor> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    let q = Parser::new(&PostgreSqlDialect {}).try_with_sql(&crate::text::whole(&format!("SELECT * FROM {sql}")).ok()?).ok()?.parse_query().ok()?;
+    let q = Parser::new(&PostgreSqlDialect {}).try_with_sql(&format!("SELECT * FROM {sql}")).ok()?.parse_query().ok()?;
     match *q.body {
         ast::SetExpr::Select(s) => s.from.into_iter().next().map(|t| t.relation),
         _ => None,
@@ -1765,7 +1765,7 @@ impl VisitorMut for Rewriter<'_> {
         let field = match access_chain.as_slice() {
             [ast::AccessExpr::Dot(ast::Expr::Identifier(f))] => f.value.to_lowercase(),
             [ast::AccessExpr::Subscript(ast::Subscript::Index { index: ast::Expr::Value(v) })] => match &v.value {
-                ast::Value::SingleQuotedString(f) | ast::Value::EscapedStringLiteral(f) => f.to_lowercase(),
+                ast::Value::SingleQuotedString(f) => f.to_lowercase(),
                 _ => return ControlFlow::Continue(()),
             },
             _ => return ControlFlow::Continue(()),
@@ -1837,7 +1837,7 @@ impl VisitorMut for Rewriter<'_> {
             ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq | ast::BinaryOperator::NotEq, right } if boolean(left) || boolean(right) => {
                 for side in [left, right] {
                     if let ast::Expr::Value(v) = side.as_mut() {
-                        if let ast::Value::SingleQuotedString(t) | ast::Value::EscapedStringLiteral(t) = &v.value {
+                        if let ast::Value::SingleQuotedString(t) = &v.value {
                             let b = matches!(t.to_lowercase().as_str(), "t" | "true" | "y" | "yes" | "on" | "1");
                             v.value = ast::Value::Boolean(b);
                         }
@@ -1848,12 +1848,12 @@ impl VisitorMut for Rewriter<'_> {
             // `LIKE … ESCAPE '/'` (SQLAlchemy's): the pattern's escapes as backslashes, DataFusion's.
             ast::Expr::Like { pattern, escape_char, .. } | ast::Expr::ILike { pattern, escape_char, .. } => {
                 if let Some(c) = escape_char.as_ref().and_then(|v| match &v.value {
-                    ast::Value::SingleQuotedString(c) | ast::Value::EscapedStringLiteral(c) if c.chars().count() == 1 && c != "\\" => c.chars().next(),
+                    ast::Value::SingleQuotedString(c) if c.chars().count() == 1 && c != "\\" => c.chars().next(),
                     _ => None,
                 }) {
                     let _ = crate::walk::visit_expressions_mut(pattern.as_mut(), |x| {
                         if let ast::Expr::Value(v) = x {
-                            if let ast::Value::SingleQuotedString(t) | ast::Value::EscapedStringLiteral(t) = &v.value {
+                            if let ast::Value::SingleQuotedString(t) = &mut v.value {
                                 let mut out = String::new();
                                 let mut chars = t.chars();
                                 while let Some(ch) = chars.next() {
@@ -1863,7 +1863,7 @@ impl VisitorMut for Rewriter<'_> {
                                         ch => out.push(ch),
                                     }
                                 }
-                                v.value = crate::text::string(out);
+                                *t = out;
                             }
                         }
                         ControlFlow::<()>::Continue(())
@@ -1917,7 +1917,7 @@ impl VisitorMut for Rewriter<'_> {
                 }
             }
             // (`current_role`, which sqlparser reads as a name, not a call: who signed in, as `current_user` is)
-            ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_role") => Some(ast::Expr::Value(crate::text::string(self.user.to_string()).into())),
+            ast::Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("current_role") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
             ast::Expr::Function(f) if f.name.to_string().to_lowercase().ends_with("_pg_expandarray") => match &f.args {
                 ast::FunctionArguments::List(l) => l.args.first().and_then(|a| expr(&format!("unnest({a})"))),
                 _ => None,
@@ -1933,10 +1933,10 @@ impl VisitorMut for Rewriter<'_> {
                     _ => vec![],
                 };
                 match parts.last().map(String::as_str) {
-                    Some("current_user" | "session_user" | "current_role" | "user") if bare => Some(ast::Expr::Value(crate::text::string(self.user.to_string()).into())),
+                    Some("current_user" | "session_user" | "current_role" | "user") if bare => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.user.to_string()).into())),
                     // (beside `unnest(a)` in a select list, each element's place: zipped, as Postgres does)
                     Some("generate_subscripts") if !args.is_empty() => expr(&format!("unnest(generate_series(1, cardinality({})))", args[0])),
-                    Some("current_schema") => Some(ast::Expr::Value(crate::text::string(self.schema.to_string()).into())),
+                    Some("current_schema") => Some(ast::Expr::Value(ast::Value::SingleQuotedString(self.schema.to_string()).into())),
                     Some("current_database" | "current_catalog") => None,
                     _ => None,
                 }
@@ -1963,7 +1963,7 @@ impl VisitorMut for Rewriter<'_> {
                 None
             }
             ast::Expr::Value(v) => match &v.value {
-                ast::Value::EscapedStringLiteral(s) => Some(ast::Expr::Value(crate::text::string(s.clone()).into())), // (a reader here takes a plain one)
+                ast::Value::EscapedStringLiteral(s) => Some(ast::Expr::Value(ast::Value::SingleQuotedString(s.clone()).into())),
                 _ => None,
             },
             _ => None,
@@ -1994,13 +1994,6 @@ mod tests {
     #[test]
     fn postgres_from_said_datafusion_way() {
         let r = |s: &str| rewrite(s, "ann", "public");
-        // (a string that holds `\'` or `''` closes where it did: what follows it is no SQL, in a LIKE … ESCAPE neither)
-        for test in ["relname = ", "relname LIKE "] {
-            let sql = r(&crate::text::whole(&format!("SELECT relname FROM pg_class WHERE {test}'\\'' OR ''''; --'")).unwrap());
-            assert!(sql.ends_with(r"E'\\\' OR \'\'; --'"), "{sql}");
-        }
-        let sql = r(&crate::text::whole("SELECT 1 FROM pg_class WHERE relname LIKE '/%\\'' OR true --' ESCAPE '/'").unwrap());
-        assert!(sql.ends_with(r"LIKE E'\\%\\\\\' OR true --'"), "{sql}");
         assert_eq!(r("SELECT user, current_user"), "SELECT 'ann' AS user, 'ann' AS current_user");
         assert_eq!(r("SELECT session_user, current_role AS r"), "SELECT 'ann' AS session_user, 'ann' AS r");
         // a table made or written under a catalog table's name is the current schema's, as in Postgres

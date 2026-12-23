@@ -231,7 +231,7 @@ async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
 /// An expression with each column it names put another way (`to`: SQL's name to the stored one,
 /// kept quoted, or back to SQL's as it is written), or the first column `to` refuses.
 fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Result<String> {
-    let mut e = Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(text)?)?.parse_expr()?;
+    let mut e = Parser::new(&GenericDialect {}).try_with_sql(text)?.parse_expr()?;
     let mut failed = None;
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
         let named = match x {

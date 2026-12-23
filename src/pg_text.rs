@@ -500,7 +500,7 @@ fn string_of(e: &ast::Expr) -> Option<String> {
 
 fn string_value(v: &ast::Value) -> Option<String> {
     match v {
-        ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => Some(s.clone()),
+        ast::Value::SingleQuotedString(s) => Some(s.clone()),
         _ => None,
     }
 }
