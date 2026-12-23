@@ -613,8 +613,8 @@ pub(crate) fn reads_only(sql: &str) -> bool {
 }
 
 /// What a program's guest is for, by the text it is given (`pondra sql`'s, and the sim's guest).
-pub(crate) fn guest_for(sql: &str) -> crate::node::Guest {
-    use crate::node::Guest;
+pub(crate) fn guest_for(sql: &str) -> crate::lifecycle::Guest {
+    use crate::lifecycle::Guest;
     match reads_only(sql) {
         true => Guest::Reads,
         false if single_statement(sql).is_some_and(|one| writes_rows(&one)) => Guest::WritesOnce,

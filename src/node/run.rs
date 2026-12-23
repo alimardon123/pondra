@@ -524,24 +524,9 @@ impl Node {
             lake.cat.answer_staged(true);
         }
         let snapshot = match unled {
-            Some(unled) => {
-                let l = lake.clone();
-                here.tasks.spawn_node(crate::spawns::Vital::Own, async move {
-                    // (a long statement leads after all, with a file of its own in the log, so no short one beside it can take its place there)
-                    tokio::time::sleep(crate::unled::LONG).await;
-                    if unled.lead().await.is_ok_and(|leads| leads) {
-                        let _ = l.cat.begin().await;
-                    }
-                });
-                if behind >= SNAPSHOT_BEHIND { Some(lake.snapshot_beside(cluster.leader.n).await) } else { None }
-            }
-            None => None,
+            Some(_) if behind >= SNAPSHOT_BEHIND => Some(lake.snapshot_beside(cluster.leader.n).await),
+            _ => None,
         };
-        let begun = (leader && lives && store::place(&dir)? == store::Place::Bucket).then(|| {
-            let (lake, (told, heard)) = (lake.clone(), tokio::sync::oneshot::channel());
-            here.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = told.send(lake.cat.begin().await); });
-            heard
-        });
         for spec in &attached {
             attach(&lake, spec, &addr, lives).await?;
         }
@@ -563,7 +548,11 @@ impl Node {
         if let Some(h) = &handover {
             runs::beside(&lake, h.from.clone(), cluster::follow_bound(&here));
         }
-        let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
+        // (a leader that lives has a file of its own in the log before it answers anything: `Catalog::begin`)
+        let begin = (leader && lives && store::place(&dir)? == store::Place::Bucket).then(|| lake.cat.begin());
+        let (app, begun) = futures::join!(node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start), futures::future::OptionFuture::from(begin));
+        begun.transpose()?;
+        let app = app?;
         if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {
             history::hand(&from, &app);
         }
@@ -571,10 +560,6 @@ impl Node {
         if leader && !lives {
             // (a guest that leads its lake runs no leader's loop to raise it, `format::raise`: it moves on as it opens)
             crate::format::alone(&lake).await.unwrap_or_else(|e| eprintln!("the lake's format: {e:#}"));
-        }
-        if let Some(begun) = begun {
-            begun.await.map_err(|_| anyhow::anyhow!("the node stopped as it began to lead"))??; // (before anything is answered: `Catalog::begin`)
-            tr("its first file in the log");
         }
         // Each door serves a clone of its socket: its host's, bound once for every start (`Ports::bind`), else bound here,
         // a taken one stopping the start (`Ports::doors`). Its accept loop ends as the node's door closes.
@@ -757,7 +742,12 @@ impl Node {
     pub async fn ask(&self, method: &str, path: &str, body: Vec<u8>) -> anyhow::Result<http::Response<axum::body::Body>> {
         use tower::ServiceExt;
         let req = request(method, path, &[], body, self.owner.as_deref())?;
-        Ok(self.router.clone().oneshot(req).await.unwrap_or_else(|never| match never {}))
+        let answer = self.router.clone().oneshot(req);
+        let answer = match (self.held.unled.get(), self.held.lake.get()) {
+            (Some(unled), Some(lake)) => unled.beside(&lake.cat, answer).await,
+            _ => answer.await,
+        };
+        Ok(answer.unwrap_or_else(|never| match never {}))
     }
 
     /// Ends a guest once its statement is answered: a guest that leads drains the inbox (the writers that couldn't reach

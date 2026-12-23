@@ -10,6 +10,7 @@ use crate::store::Store;
 use crate::terms;
 use anyhow::Result;
 use object_store::ObjectStoreExt;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -34,7 +35,7 @@ const FRESH: Duration = Duration::from_secs(40);
 /// (`kv::slate`'s `collector_of`), so its number was never another's.
 const SURE: Duration = Duration::from_secs(50);
 /// A statement that runs longer than this takes the term after all, so that a short one beside it doesn't cost it all its work.
-pub const LONG: Duration = Duration::from_secs(5);
+const LONG: Duration = Duration::from_secs(5);
 
 pub struct Unled {
     store: Store,
@@ -74,7 +75,21 @@ impl Unled {
         Ok(matches!(*led, Led::Term(_)))
     }
 
-    /// Its end: the term it claimed after all, to be given back. It claims none from here.
+    /// `statement` run, and once it has taken `LONG`, the next term claimed beside it, with a file of its own in the log.
+    pub async fn beside<T>(&self, cat: &crate::store::Catalog, statement: impl Future<Output = T>) -> T {
+        let mut statement = std::pin::pin!(statement);
+        if let Ok(done) = tokio::time::timeout(LONG, statement.as_mut()).await {
+            return done;
+        }
+        let leads = async {
+            if self.lead().await.is_ok_and(|leads| leads) {
+                let _ = cat.begin().await;
+            }
+        };
+        futures::join!(statement, leads).0
+    }
+
+    /// The term it claimed after all, to be given back. It claims none from here.
     pub async fn over(&self) -> Option<(Store, u64)> {
         let mut led = self.led.lock().await;
         match *led {

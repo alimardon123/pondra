@@ -2953,7 +2953,7 @@ impl Lake {
     pub async fn snapshot_beside(self: &Arc<Self>, term: u64) -> tokio::task::JoinHandle<()> {
         let (told, taken) = tokio::sync::oneshot::channel::<()>();
         let me = self.clone();
-        let written = self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move {
+        let written = crate::spawns::untracked(async move {
             let written = match me.cat.snapshot_taken(term).await {
                 Ok(Some(write)) => {
                     let _ = told.send(());
