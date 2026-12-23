@@ -1712,6 +1712,42 @@ mod tests {
         .await
     }
 
+    /// A kept view answers a jsonb as its query does after each write: its number compared by value (`2.0` is `2`), as the
+    /// table's scan reads it, whichever rows it was filled with and the rows written after.
+    #[tokio::test]
+    async fn a_kept_view_compares_a_jsonb_as_its_query_does() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, doc JSONB)").await.unwrap();
+            run_sql(&app, &node, r#"INSERT INTO t VALUES (1, '{"n": 10, "k": 2}'), (2, '{"n": 3, "k": 2.0}'), (3, '{"n": 9.5, "k": 7}')"#).await.unwrap();
+            // (view, the rows it should hold as its query gives them: `k` as a number, which spelling of 2 a group shows is free)
+            let pairs = [
+                ("CREATE MATERIALIZED VIEW a AS SELECT id FROM t WHERE doc->'n' > '9'", "SELECT id FROM a ORDER BY id", "SELECT id FROM t WHERE doc->'n' > '9' ORDER BY id"),
+                ("CREATE MATERIALIZED VIEW b AS SELECT doc->'k' AS k, sum((doc->>'n')::numeric) AS n FROM t WHERE doc->'n' > '9' GROUP BY doc->'k'", "SELECT k::numeric, n FROM b ORDER BY 1", "SELECT (doc->'k')::numeric, sum((doc->>'n')::numeric) AS n FROM t WHERE doc->'n' > '9' GROUP BY doc->'k' ORDER BY 1"),
+                ("CREATE MATERIALIZED VIEW c AS SELECT DISTINCT doc->'k' AS k FROM t", "SELECT k::numeric FROM c ORDER BY 1", "SELECT DISTINCT (doc->'k')::numeric FROM t ORDER BY 1"),
+            ];
+            for (made, _, _) in pairs {
+                run_sql(&app, &node, made).await.unwrap();
+            }
+            let same = async |when: &str| {
+                for (_, view, query) in pairs {
+                    assert_eq!(run_sql(&app, &node, view).await.unwrap(), run_sql(&app, &node, query).await.unwrap(), "{when}: {view}");
+                }
+            };
+            same("filled").await;
+            for write in [
+                "INSERT INTO t VALUES (4, '{\"n\": 10, \"k\": 2.0}'), (5, '{\"n\": 100, \"k\": 3}')",
+                "UPDATE t SET doc = '{\"n\": 9.25, \"k\": 7}' WHERE id = 3",
+                "DELETE FROM t WHERE id = 1",
+            ] {
+                run_sql(&app, &node, write).await.unwrap();
+                same(write).await;
+            }
+        }
+        .await
+    }
+
     /// A statement its client sends again with its job, when the first sending didn't end as done: a plain CREATE MATERIALIZED
     /// VIEW that a row refused left nothing, no mark either, so it is refused again and, the row mended, made; and a TRUNCATE …
     /// RESTART IDENTITY that did its work leaves the ids given since.

@@ -1241,6 +1241,17 @@ mod tests {
     }
 
     #[test]
+    fn a_jsonb_check_compares_by_value_as_the_table_does() {
+        let doc = Column { held: Some("jsonb".into()), ..plain("doc") };
+        let t = table(&[], vec![(doc, DataType::Utf8)], &[("doc_big", "doc->'n' > '9'")]);
+        let base = SessionContext::new();
+        let row = |v: &str| batch(vec![("doc", Arc::new(StringArray::from(vec![Some(v)])) as ArrayRef)]);
+        checks(&t, "s.t", &row(r#"{"n": 10}"#), true, &base).unwrap();
+        let err = checks(&t, "s.t", &row(r#"{"n": 8}"#), true, &base).err().expect("8 is not over 9");
+        assert_eq!(crate::codes::of(&err), "23514");
+    }
+
+    #[test]
     fn checks_over_stored_names_name_a_renamed_column_by_its_sql_name() {
         let renamed = Column { stored: "c1".into(), not_null: true, ..plain("n") };
         let t = Table { mapped: true, ..table(&[], vec![(renamed, DataType::Int64)], &[("n_nonneg", "n >= 0")]) };

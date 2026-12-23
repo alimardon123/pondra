@@ -463,3 +463,108 @@ SELECT id FROM texts_of WHERE d->>'n' <> ALL(ARRAY['2', '10']) ORDER BY id
 
 statement ok
 DROP TABLE texts_of
+
+# A CHECK on an INTERVAL or a JSONB, a SET of one key and an upsert that compare either by value, and a kept view of DISTINCT
+# over a jsonb: each as a query over the same rows reads them, the rows written and the rows read back (12-23).
+statement ok
+CREATE TABLE short_b (id INT, took INTERVAL CHECK (took <= INTERVAL '1 day'))
+
+statement ok
+INSERT INTO short_b VALUES (1, INTERVAL '24 hours')
+
+statement error 23514
+INSERT INTO short_b VALUES (2, INTERVAL '36 hours')
+
+query I
+SELECT count(*) FROM short_b
+----
+1
+
+statement ok
+CREATE TABLE big_j (id INT, doc JSONB CHECK (doc->'n' > '9'))
+
+statement ok
+INSERT INTO big_j VALUES (1, '{"n": 10}')
+
+statement error 23514
+INSERT INTO big_j VALUES (2, '{"n": 8}')
+
+statement ok
+CREATE TABLE marked (id INT PRIMARY KEY, took INTERVAL, doc JSONB, b BOOLEAN, c BOOLEAN)
+
+statement ok
+INSERT INTO marked VALUES (1, INTERVAL '36 hours', '{"n": 10}', NULL, NULL), (2, INTERVAL '2 days', '{"n": 2}', NULL, NULL)
+
+statement ok
+UPDATE marked SET b = doc->'n' > '9' WHERE id = 1
+
+statement ok
+UPDATE marked SET c = took > INTERVAL '1 day' WHERE id = 1
+
+query I
+SELECT count(*) FROM marked WHERE b AND c
+----
+1
+
+statement ok
+INSERT INTO marked (id, doc) VALUES (1, '{"n": 9}') ON CONFLICT (id) DO UPDATE SET b = excluded.doc->'n' < marked.doc->'n'
+
+query I
+SELECT count(*) FROM marked WHERE id = 1 AND b
+----
+1
+
+statement ok
+UPDATE marked SET b = NULL WHERE id = 1
+
+statement ok
+INSERT INTO marked (id, doc) VALUES (1, '{"n": 9}'), (2, '{"n": 10}') ON CONFLICT (id) DO UPDATE SET b = excluded.doc->'n' < marked.doc->'n'
+
+query I
+SELECT count(*) FROM marked WHERE (id = 1 AND b) OR (id = 2 AND NOT b)
+----
+2
+
+statement ok
+CREATE TABLE kd (id INT, doc JSONB)
+
+statement ok
+INSERT INTO kd VALUES (1, '{"k": 2}'), (2, '{"k": 2.0}'), (3, '{"k": 7}')
+
+statement ok
+CREATE MATERIALIZED VIEW dk AS SELECT DISTINCT doc->'k' AS k FROM kd
+
+query I
+SELECT count(*) FROM dk
+----
+2
+
+statement ok
+INSERT INTO kd VALUES (4, '{"k": 2.0}'), (5, '{"k": 3}')
+
+query I
+SELECT count(*) FROM dk
+----
+3
+
+query I rowsort
+SELECT CAST(k::numeric AS BIGINT) FROM dk
+----
+2
+3
+7
+
+statement ok
+DROP MATERIALIZED VIEW dk
+
+statement ok
+DROP TABLE kd
+
+statement ok
+DROP TABLE marked
+
+statement ok
+DROP TABLE big_j
+
+statement ok
+DROP TABLE short_b
