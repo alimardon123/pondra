@@ -87,7 +87,8 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
   `tools/spark_golden/check.py` and `check_sql.py`, with `PYTHONPATH=python`.
 - Big async functions are boxed at their definition (a `BoxFuture` wrapper and a `_body`), and a rule's walk over a
   tree uses optimize's shared walks, not a closure of its own: every codegen unit gets a copy of an async body
-  (judgment; the release build's time and the page's size).
+  (judgment; the release build's time and the page's size). Work is started through `spawns.rs`, which boxes it, and a
+  nodes' route reads its body as `peers::Wire`, not axum's `Json`: tokio's and serde's code comes once a type (judgment).
 
 ## Tests
 

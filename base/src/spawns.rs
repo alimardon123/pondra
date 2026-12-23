@@ -21,7 +21,7 @@ pub fn alone<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> 
         let watch = R.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread().worker_threads(1).max_blocking_threads(1).thread_name("pondra-watch").enable_all().build().expect("a runtime")
         });
-        watch.spawn(f)
+        watch.spawn(f.boxed())
     }
     #[cfg(target_arch = "wasm32")]
     tokio::task::spawn(f) // (a page has one loop, and the watch runs on it)
@@ -210,7 +210,7 @@ pub fn runtime() -> tokio::runtime::Builder {
 /// running for ever. (Also one that ends by itself, soon, and serves no node: a Python worker's error reader, which ends
 /// as its worker does, or a provider's keys fetched once.)
 pub fn untracked<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
-    tokio::spawn(f)
+    tokio::spawn(f.boxed()) // (boxed: `leaving` says why)
 }
 
 /// The loops that serve a state with no node in hand (a node's sessions' reaper, a lake's Python's), kept by that state
@@ -292,11 +292,15 @@ impl Drop for Leaves {
 /// `f`, with its place in its list: let go as it ends, or as it is dropped unfinished (with the closure that holds it). Not an
 /// `async` block that awaits `f`: one keeps the future it captured beside the one it awaits, so a task's cell took the future
 /// twice (an idle Postgres connection's 27.5 KB became 34.3 KB, #1556's first CI run).
-fn leaving<F: Future>(f: F, leaves: Leaves) -> impl Future<Output = F::Output> {
+///
+/// Boxed, so that tokio's code for a task is in the program once for each kind of answer, not again for each of the 130 kinds
+/// of work we start (0.8 MB of it, 12-23). The work's memory then goes as it ends, whoever still holds its handle.
+fn leaving<F: Future + Send + 'static>(f: F, leaves: Leaves) -> futures::future::BoxFuture<'static, F::Output> {
     f.map(move |out| {
         drop(leaves);
         out
     })
+    .boxed()
 }
 
 fn lock(list: &std::sync::Mutex<Started>) -> std::sync::MutexGuard<'_, Started> { list.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -308,7 +312,7 @@ fn lock(list: &std::sync::Mutex<Started>) -> std::sync::MutexGuard<'_, Started> 
 fn track<T: Send + 'static>(list: &std::sync::Arc<std::sync::Mutex<Started>>, start: impl FnOnce(Leaves) -> tokio::task::JoinHandle<T>) -> tokio::task::JoinHandle<T> {
     // (generic only in what it spawns: the list's part is `Place`'s, made once, not again in every spawn's copy)
     let Some(place) = Place::take(list) else {
-        let none = tokio::task::spawn(std::future::pending::<T>()); // (a handle, of a task that does nothing: aborted)
+        let none = tokio::task::spawn(std::future::pending::<T>().boxed()); // (a handle, of a task that does nothing: aborted)
         none.abort();
         return none;
     };
