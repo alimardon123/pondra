@@ -1814,10 +1814,12 @@ async fn cascade_steps(lake: &Lake, sql: &str, again: bool) -> Result<Option<Vec
         let readers = match function {
             true => crate::ddl::callers(lake, &local).await?,
             false => {
-                // (a key this transaction took off is in the catalog still: the CASCADE must not drop it a second time, 42704)
+                // (a key this transaction took off is in the catalog still, and so is one of a table it dropped: the CASCADE must
+                // not drop either a second time, 42704 and 42P01)
                 let gone = crate::txn::unlinked(&local);
+                let dropped = |r: &str| crate::ddl::link_of(r).is_some_and(|(_, child)| matches!(crate::txn::own_in(lake, child), Some(None)));
                 let mut readers = crate::ddl::refusing_readers(lake, &local).await?;
-                readers.retain(|r| !gone.contains(r));
+                readers.retain(|r| !gone.contains(r) && !dropped(r));
                 readers.extend(crate::txn::links_to(&local).iter().map(|(child, link)| crate::ddl::link_label(link, child)).filter(|r| !gone.contains(r))); // (its transaction's own, which the catalog hasn't)
                 readers
             }
