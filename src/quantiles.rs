@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, ListArray};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{cast, concat, filter, partition, sort_to_indices, take, SortOptions};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
@@ -95,7 +95,7 @@ fn percentiles_of(expr: &Arc<dyn PhysicalExpr>, name: &str) -> Result<(Vec<Optio
     match expr.downcast_ref::<Literal>().map(|l| l.value()) {
         Some(ScalarValue::List(list)) if list.len() == 1 && list.is_valid(0) => {
             let ps = cast(&list.value(0), &DataType::Float64)?;
-            let ps = ps.as_primitive::<Float64Type>().iter().map(|p| p.map(|p| within(p)).transpose()).collect::<Result<Vec<_>>>()?;
+            let ps = ps.as_primitive::<Float64Type>().iter().map(|p| p.map(within).transpose()).collect::<Result<Vec<_>>>()?;
             Ok((ps, true))
         }
         Some(v) => match v.cast_to(&DataType::Float64) {
@@ -191,10 +191,12 @@ fn between(all: &ArrayRef, a: usize, b: usize, f: f64) -> Result<ScalarValue> {
             let step = crate::interval_math::scale(per_field(hi, lo, false)?, f)?;
             Ok(ScalarValue::IntervalMonthDayNano(Some(per_field(lo, step, true)?)))
         }
-        DataType::Timestamp(..) | DataType::Time64(_) => {
-            let (x, y) = (raw(&ScalarValue::try_from_array(all.as_ref(), a)?)?, raw(&ScalarValue::try_from_array(all.as_ref(), b)?)?);
-            let step = (f * ((y as i128 - x as i128) as f64)).round() as i128;
-            time_of(all.data_type(), (x as i128 + step) as i64)
+        t @ (DataType::Timestamp(..) | DataType::Time64(_)) => {
+            let number = |i: usize| Ok::<i64, DataFusionError>(cast(&all.slice(i, 1), &DataType::Int64)?.as_primitive::<Int64Type>().value(0));
+            let (x, y) = (number(a)?, number(b)?);
+            let step = (f * (i128::from(y) - i128::from(x)) as f64).round() as i128;
+            let at = Int64Array::from(vec![(i128::from(x) + step) as i64]);
+            ScalarValue::try_from_array(&cast(&at, t)?, 0)
         }
         t => internal_err!("percentile_cont between values of {t}"),
     }
@@ -211,28 +213,6 @@ fn per_field(a: IntervalMonthDayNano, b: IntervalMonthDayNano, plus: bool) -> Re
         (Some(m), Some(d), Some(n)) => Ok(IntervalMonthDayNano::new(m, d, n)),
         _ => Err(crate::codes::refused("22008", "interval out of range")),
     }
-}
-
-/// The number of a timestamp or a time, in its unit.
-fn raw(v: &ScalarValue) -> Result<i64> {
-    match v {
-        ScalarValue::TimestampSecond(Some(x), _) | ScalarValue::TimestampMillisecond(Some(x), _) | ScalarValue::TimestampMicrosecond(Some(x), _) | ScalarValue::TimestampNanosecond(Some(x), _) => Ok(*x),
-        ScalarValue::Time64Microsecond(Some(x)) | ScalarValue::Time64Nanosecond(Some(x)) => Ok(*x),
-        v => internal_err!("not a timestamp or a time: {v}"),
-    }
-}
-
-/// A timestamp or a time of type `t` with the number `v`, in its unit.
-fn time_of(t: &DataType, v: i64) -> Result<ScalarValue> {
-    Ok(match t {
-        DataType::Timestamp(TimeUnit::Second, tz) => ScalarValue::TimestampSecond(Some(v), tz.clone()),
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => ScalarValue::TimestampMillisecond(Some(v), tz.clone()),
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => ScalarValue::TimestampMicrosecond(Some(v), tz.clone()),
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => ScalarValue::TimestampNanosecond(Some(v), tz.clone()),
-        DataType::Time64(TimeUnit::Microsecond) => ScalarValue::Time64Microsecond(Some(v)),
-        DataType::Time64(TimeUnit::Nanosecond) => ScalarValue::Time64Nanosecond(Some(v)),
-        t => return internal_err!("no timestamp or time of {t}"),
-    })
 }
 
 impl Accumulator for Discrete {
