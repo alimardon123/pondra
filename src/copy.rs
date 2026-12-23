@@ -148,14 +148,14 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
         }
     }
     let partition: Vec<String> = options.get("partition_by").map(|p| crate::text::names(p)).unwrap_or_default();
-    let target = Target { to: to.into(), format, partition, options, tag: tag() };
+    let target = Target { to: crate::ext_names::target(to)?, format, partition, options, tag: tag() };
     let mut stopped: Vec<String> = vec![]; // (the tags of the tries that failed)
     if target.folder() {
         // What is there: kept and added to, replaced, or a mistake (Spark's and DuckDB's default).
-        let there = listed(lake, to).await?;
+        let there = listed(lake, &target.to).await?;
         if !there.is_empty() && !on("append") && !on("overwrite_or_ignore") {
             ensure!(on("overwrite"), "COPY … TO {to}: the folder holds files already: OVERWRITE replaces them, APPEND adds to them");
-            delete(lake, to, there).await?;
+            delete(lake, &target.to, there).await?;
         }
         // A folder from a big table, on remote storage: every node writes its own share's files. Not for a scope with
         // grants, which is planned here only (`App::here_only_for`): a node plans its share as the node's own work, which
@@ -166,7 +166,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
                 Ok(None) => {}
                 Err(e) => {
                     // What the nodes wrote goes, and this node writes it all, unless one of them may be writing still.
-                    undo(lake, to, std::slice::from_ref(&target.tag)).await?;
+                    undo(lake, &target.to, std::slice::from_ref(&target.tag)).await?;
                     if crate::codes::of(&e) == "40003" {
                         return Err(e);
                     }
@@ -197,7 +197,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     let mut failed = tries.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     failed.pop();
     if target.folder() {
-        undo(lake, to, &failed).await?;
+        undo(lake, &target.to, &failed).await?;
     }
     Ok(serde_json::json!({"copied": rows, "to": to}))
 }
@@ -604,11 +604,6 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
             continue;
         }
         let (given, mut names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
-        if names.is_empty() {
-            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it)
-            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
-            continue;
-        }
         // A CSV's columns and a JSON file's keys are read as the table's types, so the file is read again with them (none
         // for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is named too.
         let types = match &p.reader {
@@ -616,6 +611,12 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
             Some((format, _)) if format == "json" => json_columns(&given, &mut names, &cols, &meta, &table_types),
             _ => vec![],
         };
+        if names.is_empty() {
+            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
+            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
+            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
+            continue;
+        }
         let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
         let query = match &p.reader {
             Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?,
@@ -664,6 +665,10 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
                 Some(f) => (f.to_lowercase(), name_options(&f.to_lowercase(), &p)?),
                 None => format_of(p.trim_end_matches('/'), &[]).context("COPY INTO: which FORMAT? (csv, parquet, json or arrow)")?,
             };
+            // (a JSON key with no column is left out by a load, as its docs say: not refused as a SELECT's read refuses it)
+            if format == "json" {
+                reader.insert("union_by_name".to_string(), "true".to_string());
+            }
             reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
             let dialect = (format == "csv").then(|| dialect_of(&reader)).flatten();
             let query_of = (format.clone(), reader.clone());

@@ -47,6 +47,7 @@ fn routes(app: &App) -> Router<App> {
         }))
         .route("/cluster/iceberg", post(|State(app): State<App>, Json(c): Json<Vec<crate::adopt::Commit>>| async move { Ok::<_, E>(Json(app.record_iceberg(c).await?)) }))
         .route("/cluster/pointer", post(|State(app): State<App>, Json(ps): Json<Vec<crate::adopt::Pointer>>| async move { Ok::<_, E>(Json(app.record_pointers(ps).await?)) })) // (an own table's pointer move, I9d: the nodes' alone; auth::needed gives it Admin)
+        .route("/cluster/whole", post(|State(app): State<App>, Json(t): Json<String>| async move { Ok::<_, E>(Json(app.made_whole(t).await?)) })) // (a door's ask for a table whole, `App::whole`: the leader's alone)
         .route_layer(middleware::from_fn_with_state(app.clone(), to_leader))
         .route("/cluster/files", post(files))
         .route("/cluster/commit", post(commit))

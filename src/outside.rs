@@ -70,7 +70,9 @@ impl crate::lake_state::LakeState for Round {
 /// once both wrote an Iceberg table's next version, and the second failed (real R2, round 21).
 pub async fn publish_all(lake: &Lake) -> Result<()> { publish_named(lake, &[]).await }
 
-/// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028).
+/// `publish_all`, and the version of `named`'s table carries that engine's snapshot id (ADR-028). A published table whose changed rows
+/// wait in its files (`TableMeta::torn`) is purged whole first, so the version published is whole; one that still is torn
+/// after that, or whose purge fails, is left out and named among the failures, as one that fails to publish is.
 pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> Result<()> {
     let kept = lake.state::<Round>()?;
     let _one = kept.one.lock().await;
@@ -106,6 +108,29 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
     };
     // (a staged table of a CREATE OR REPLACE TABLE is published once it has taken the old table's place: `replace::replace`)
     let tables: Vec<_> = tables.into_iter().filter(|(name, _)| crate::sys::staged_for(name).is_none()).collect();
+    let mut held: Vec<(String, String)> = vec![]; // (the table, why it waits)
+    let (mut whole, mut purged) = (vec![], false);
+    for (name, meta) in tables {
+        if meta.torn.is_none() || meta.publish.is_empty() {
+            whole.push((name, meta)); // (a table no format publishes stays as it is: a door that serves it asks, `App::whole`)
+            continue;
+        }
+        purged = true;
+        let read = match crate::tier::purge(lake, &name, &["here".to_string()], "here", u64::MAX, true).await {
+            Ok(_) => lake.cat.get::<TableMeta>(&table_key(&name)).await,
+            Err(e) => Err(e),
+        };
+        match read {
+            Ok(None) => {} // (dropped since)
+            Ok(Some(meta)) if meta.torn.is_none() => whole.push((name, meta)),
+            Ok(Some(_)) => held.push((name.clone(), format!("{name}: its changed rows are still in its files"))),
+            Err(e) => held.push((name.clone(), format!("{name}: {e:#}"))),
+        }
+    }
+    let tables = whole;
+    if purged {
+        lake.cat.wait_durable(lake.cat.committed()).await; // (the purges' commits too)
+    }
     // (the version of ours each table's new version stands for, the newest commit this node's reads include: read after
     // their entries, so every file they name was committed at or before it, and a version restored to it never loses a row
     // the copy showed, L1 12-02)
@@ -133,7 +158,8 @@ pub async fn publish_named(lake: &Lake, named: &[crate::outside::Named<'_>]) -> 
         ((*name).clone(), meta, Ok(puts))
     }))
     .await;
-    let (mut puts, mut failed, mut seen, mut again): (Vec<(String, Vec<u8>)>, Vec<String>, Vec<(String, u64)>, Vec<String>) = (vec![], vec![], vec![], vec![]);
+    let (mut puts, mut failed, mut seen, mut again): (Vec<(String, Vec<u8>)>, Vec<String>, Vec<(String, u64)>, Vec<String>) =
+        (vec![], held.iter().map(|(_, e)| e.clone()).collect(), vec![], held.iter().map(|(n, _)| n.clone()).collect());
     for (name, meta, r) in done {
         match r {
             Ok(p) => { puts.extend(p); seen.push((name, print(meta))); }
