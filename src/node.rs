@@ -18691,14 +18691,15 @@ mod tests {
             in_session(&app, "o6", "COMMIT").await.unwrap();
             run("DELETE FROM p WHERE id = 6").await.unwrap();
             assert_eq!(count_of(&app, "c").await, "0", "the CASCADE took it again");
-            // (a table renamed since keeps its switch. And a statement that began before the transaction, another request's of the session,
+            // (a table it made and renamed since keeps its switch. And a statement that began before the transaction, another request's of the session,
             // isn't switched off by it: no COMMIT would ask its rows)
             in_session(&app, "o7", "BEGIN").await.unwrap();
             in_session(&app, "o7", "ALTER TABLE c DISABLE TRIGGER ALL").await.unwrap();
             let off = async { (crate::txn::switched_off("c"), crate::txn::began(None, async { crate::txn::switched_off("c") }).await) };
             assert_eq!(crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("o7".into())), off).await, (true, false));
-            in_session(&app, "o7", "ALTER TABLE c RENAME TO c2").await.unwrap();
-            in_session(&app, "o7", "INSERT INTO c2 VALUES (7, 99)").await.unwrap();
+            for sql in ["CREATE TABLE c1 (id INT, pid INT REFERENCES p)", "ALTER TABLE c1 DISABLE TRIGGER ALL", "ALTER TABLE c1 RENAME TO c2", "INSERT INTO c2 VALUES (7, 99)"] {
+                in_session(&app, "o7", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
             in_session(&app, "o7", "ROLLBACK").await.unwrap();
             // (the switch went with its transaction, and the next is asked at its statement)
             in_session(&app, "o4", "BEGIN").await.unwrap();
