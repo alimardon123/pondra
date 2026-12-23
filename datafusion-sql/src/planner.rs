@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`SqlToRel`]: SQL Query Planner (produces [`LogicalPlan`] from SQL AST)
 use std::collections::HashMap;
@@ -451,18 +452,21 @@ impl PlannerContext {
 /// * [`Self::sql_statement_to_plan`]: Convert a statement
 ///   (e.g. `SELECT ...`) into a [`LogicalPlan`]
 /// * [`Self::sql_to_expr`]: Convert an expression (e.g. `1 + 2`) into an [`Expr`]
-pub struct SqlToRel<'a, S: ContextProvider> {
-    pub(crate) context_provider: &'a S,
+///
+/// (Its session is asked behind one type: generic over it, the whole planner was built again in each crate that plans, and
+/// for each session type there.)
+pub struct SqlToRel<'a> {
+    pub(crate) context_provider: &'a dyn ContextProvider,
     pub(crate) options: ParserOptions,
     pub(crate) ident_normalizer: IdentNormalizer,
     warnings: Mutex<Vec<Diagnostic>>,
 }
 
-impl<'a, S: ContextProvider> SqlToRel<'a, S> {
+impl<'a> SqlToRel<'a> {
     /// Create a new query planner.
     ///
     /// The query planner derives the parser options from the context provider.
-    pub fn new(context_provider: &'a S) -> Self {
+    pub fn new(context_provider: &'a dyn ContextProvider) -> Self {
         let parser_options = ParserOptions::from(&context_provider.options().sql_parser);
         Self::new_with_options(context_provider, parser_options)
     }
@@ -471,7 +475,10 @@ impl<'a, S: ContextProvider> SqlToRel<'a, S> {
     ///
     /// The query planner ignores the parser options from the context provider
     /// and uses the given parser options instead.
-    pub fn new_with_options(context_provider: &'a S, options: ParserOptions) -> Self {
+    pub fn new_with_options(
+        context_provider: &'a dyn ContextProvider,
+        options: ParserOptions,
+    ) -> Self {
         let ident_normalize = options.enable_ident_normalization;
 
         SqlToRel {

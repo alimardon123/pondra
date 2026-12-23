@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Expression utilities
 
@@ -38,11 +39,9 @@ use datafusion_common::{
     TableReference, internal_err, plan_datafusion_err, plan_err,
 };
 
-#[cfg(not(feature = "sql"))]
-use crate::sql::{ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName};
+use crate::expr::ExceptSelectItem;
+use crate::sql::{ExcludeSelectItem, Ident, ObjectName};
 use indexmap::IndexSet;
-#[cfg(feature = "sql")]
-use sqlparser::ast::{ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName};
 
 pub use datafusion_functions_aggregate_common::order::AggregateOrderSensitivity;
 

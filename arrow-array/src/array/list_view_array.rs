@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow_data::{ArrayData, ArrayDataBuilder};
@@ -462,6 +463,7 @@ unsafe impl<OffsetSize: OffsetSizeTrait> Array for GenericListViewArray<OffsetSi
         &self.data_type
     }
 
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn slice(&self, offset: usize, length: usize) -> ArrayRef {
         Arc::new(self.slice(offset, length))
     }
@@ -540,6 +542,7 @@ impl<OffsetSize: OffsetSizeTrait> super::ListLikeArray for GenericListViewArray<
 }
 
 impl<OffsetSize: OffsetSizeTrait> std::fmt::Debug for GenericListViewArray<OffsetSize> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let prefix = OffsetSize::PREFIX;
         write!(f, "{prefix}ListViewArray\n[\n")?;
@@ -590,6 +593,7 @@ impl<OffsetSize: OffsetSizeTrait> From<GenericListViewArray<OffsetSize>> for Arr
 }
 
 impl<OffsetSize: OffsetSizeTrait> From<ArrayData> for GenericListViewArray<OffsetSize> {
+    #[inline(never)] // (shared by every crate that uses it: any other generic is built again in each)
     fn from(data: ArrayData) -> Self {
         Self::try_new_from_array_data(data)
             .expect("Expected infallible creation of GenericListViewArray from ArrayDataRef failed")
