@@ -1519,7 +1519,6 @@ fn keys_repeat(plan: &LogicalPlan, keys: usize) -> bool {
 /// planned; how reads finish it, each column as the query types it; and whether it orders or cuts
 /// its answers (ORDER BY, LIMIT).
 pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionContext, sql: &str, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<Option<(String, LogicalPlan, crate::finish::Finish, bool)>> {
-    use datafusion::arrow::datatypes::DataType;
     let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().clone()).collect();
     let aggregates = ctx.state().aggregate_functions().keys().cloned().collect();
     let Some(mut split) = crate::finish::split(sql, &names, &aggregates, true)? else { return Ok(None) };
@@ -1536,17 +1535,16 @@ pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionCont
         return Ok(None);
     }
     let schema = std::sync::Arc::new(crate::query::run_schema(ctx, &partial)?.as_arrow().clone());
-    let decimal = |c: &str| schema.field_with_name(c).is_ok_and(|f| matches!(f.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..)));
     // (planned over an empty table of the partial rows: a column typed otherwise than the query's is cast)
     let aux = datafusion::prelude::SessionContext::new_with_state(ctx.state());
     aux.register_table(crate::finish::PARTIAL, std::sync::Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![]])?))?;
-    let mut sql = split.finish(decimal, &[]);
+    let mut sql = split.finish(&schema, &[]);
     let answers = aux.sql(&sql).await.with_context(|| format!("the view's answers from its partial rows: {sql}"))?;
     let got = crate::query::run_schema(&aux, answers.logical_plan())?;
     let want = crate::query::run_schema(ctx, plan)?;
     let casts: Vec<Option<String>> = got.fields().iter().zip(want.fields()).map(|(g, w)| (g.data_type() != w.data_type()).then(|| w.data_type().to_string())).collect();
     if casts.iter().any(Option::is_some) {
-        sql = split.finish(decimal, &casts);
+        sql = split.finish(&schema, &casts);
     }
     let columns = want.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
     Ok(Some((split.partial.clone(), partial, crate::finish::Finish { sql, columns, ..Default::default() }, split.ordered)))
@@ -3380,6 +3378,7 @@ impl Streamed {
     /// until the end (`{producer}:rejects`, once).
     async fn run(self, app: &crate::app::App, seq: &crate::log::Sequencer, log: &crate::log::Log) -> Result<Option<Filled>> {
         let lake = &app.lake;
+        let began = lake.bucket_ms();
         let Streamed { name, v, meta, sql, upto, producer, node } = self;
         // (a row view of the tables it joins carries its source rows' ids, as `written` writes them: M18c)
         let spread_files = match by_source(&v, &meta) {
@@ -3418,7 +3417,7 @@ impl Streamed {
         }
         let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
         let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
-        let commit = crate::adopt::FileCommit { table: name, job, added: files, producer: Some(producer), ..Default::default() };
+        let commit = crate::adopt::FileCommit { table: name, job, added: files, producer: Some(producer), began: Some(began), ..Default::default() };
         crate::adopt::file(lake, seq, &[commit]).await?;
         Ok(Some(filled))
     }

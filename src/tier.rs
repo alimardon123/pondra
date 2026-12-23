@@ -1684,7 +1684,8 @@ async fn expire_with_body(lake: &Lake, grace_ms: u64, briefs: &Tables, pass: Opt
     }
     // A folder a clone shares (ADR-043): files there go only by the orphan sweep, which counts
     // every table listing them, never as one table's garbage. (Read when some garbage is due.)
-    let mut shared: std::collections::HashSet<String> = Default::default();
+    // (a restored branch's bases' files too, which any table may list, `backup::BASES`: a clone names its source's folder only)
+    let mut shared: std::collections::HashSet<String> = [format!("{}/", crate::backup::BASES)].into();
     if !due.is_empty() {
         for (name, _) in tables.iter().filter(|(_, b)| b.shares) {
             if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
@@ -1851,6 +1852,11 @@ pub(crate) async fn own_point(lake: &Lake, lock: &crate::lake_lock::LakeLock, na
     Ok(true)
 }
 
+/// No object written after this (ms, by the bucket's clock) is one a reader listed that nothing names now (`pins::Held`'s newest):
+/// an hour past its listing, since it is taken a while after its pin (`branch::snapshot` waits a minute for one), and two clocks
+/// are read, a leader's and the bucket's. 0: no reader reads what nothing names.
+fn listed_until(held: Option<(u64, u64)>) -> i64 { held.filter(|p| p.1 > 0).map_or(0, |p| p.1.saturating_add(3_600_000) as i64) }
+
 /// (I9g-2) The objects in an own table's folder (`data/{folder}`, a path segment: never a sibling's) that neither its kept chain names
 /// (`named`, its format's upkeep's) nor its entry's garbage holds (let go of, deleted once past the grace: `own_point`), a day old by the
 /// bucket's clock (as `collect_orphans` judges them: a bulk INSERT writes its files long before it commits them) and written after the
@@ -1875,8 +1881,8 @@ pub(crate) async fn own_orphans(lake: &Lake, name: &str, at: &str, named: &std::
     if entry.registered {
         return Ok(());
     }
-    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64;
-    let pinned = held.map_or(0, |p| p.1) as i64;
+    let bucket_now = lake.bucket_ms();
+    let pinned = listed_until(held);
     // (as the store lists a path)
     let mut named: std::collections::HashSet<String> = named.iter().chain(entry.garbage.iter().map(|(p, _)| p)).map(|p| Path::from(p.as_str()).to_string()).collect();
     if let Some((hint, _)) = crate::table_formats::hint_of(&entry, name) {
@@ -1954,7 +1960,7 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
     const DAY: u64 = 24 * HOUR;
     let rounds = lake.state::<Rounds>()?;
     let now = crate::log::now_ms();
-    let bucket_now = (lake.node.at(&lake.url).bucket_us() / 1000) as i64; // (objects' times are the bucket's: a machine whose clock is ahead must not judge them old)
+    let bucket_now = lake.bucket_ms(); // (objects' times are the bucket's: a machine whose clock is ahead must not judge them old)
     if now - rounds.swept.lock().unwrap().0 < HOUR {
         return Ok(());
     }
@@ -1962,7 +1968,7 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
     crate::pins::sweep(lake).await?; // (readers gone: the pins of branches deleted)
     // An object that was there when a reader started may be one of its files (a branch's, of a table dropped
     // since, purged): it stays while that reader reads (`pins`, ADR-047).
-    let pinned = crate::pins::held(lake).await?.map_or(0, |p| p.1) as i64;
+    let pinned = listed_until(crate::pins::held(lake).await?);
     use object_store::path::Path;
     // A joined page's staged files (`stage/<slug>/<job>/`, taken by their INSERT as it runs: `writer::insert_staged`) go a job
     // folder at a time, once its newest file is an hour old: a page that never sent its INSERT. Never a file at a time, so a long
@@ -1995,6 +2001,10 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
     let released: std::collections::HashSet<String> = crate::ddl::RELEASED_FOLDERS.all(&lake.cat).await?
         .into_iter().map(|(part, _)| key(&format!("data/{}", crate::ddl::folder_unpart(&part)))).collect();
     let listed = lake.store.list_with_delimiter(Some(&Path::from("data"))).await?; // (one request a thousand folders)
+    if listed.common_prefixes.iter().any(|p| p.as_ref() == crate::backup::BASES) {
+        // (a lake restored from a branch's backup: its bases' files, any table's (12-22 hunt C3: they went as a gone table's))
+        folders.insert(crate::backup::BASES.into(), tables.iter().filter(|(_, m)| m.kept_by().is_none()).map(|(n, m)| (n.as_str(), m)).collect());
+    }
     let gone = listed.common_prefixes.iter().map(|p| p.to_string()).filter(|p| !folders.contains_key(p) && !released.contains(p));
     // (a folder of a table another format keeps is that format's: never swept, its objects listed by that format (I9))
     let ours = folders.iter().filter(|(p, all)| !all.iter().any(|(_, m)| m.kept_by().is_some()) && !released.contains(*p)).map(|(p, _)| p.clone());
@@ -2034,7 +2044,9 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
         for o in objects {
             let old = bucket_now - o.last_modified.timestamp_millis() > DAY as i64;
             let derived = o.location.as_ref().contains("/metadata/d-") && !derived_kept;
-            if old && o.last_modified.timestamp_millis() > pinned && !used.has(o.location.as_ref()) && (derived || !crate::store::published(o.location.as_ref())) {
+            // (a table gone has no published copy: one its drop was still deleting as its node stopped goes here, 12-22 hunt C8)
+            let ours = derived || !folders.contains_key(&part) || !crate::store::published(o.location.as_ref());
+            if old && o.last_modified.timestamp_millis() > pinned && !used.has(o.location.as_ref()) && ours {
                 let _ = object_store::ObjectStoreExt::delete(&lake.store, &o.location).await; // (by the listed path itself)
             }
         }

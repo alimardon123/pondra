@@ -13,7 +13,7 @@ use crate::sketch::Sketches;
 use crate::store::{DataFile, Lake, TableMeta};
 use crate::text::{NAMES, ROW_ID};
 use crate::tier;
-use crate::write::{recorded, Files};
+use crate::write::{recorded, Files, Written};
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use datafusion::arrow::array::{Array, ArrayRef, UInt64Array};
@@ -78,6 +78,7 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
     if spec.format != "parquet" || !spec.options.is_empty() {
         return Ok(Err("not a Parquet file with no options".into()));
     }
+    let began = target.bucket_ms();
     let Some(listed) = source.listed(&name).await? else { return Ok(Err("no file".into())) };
     if listed.files.is_empty() {
         return Ok(Err("no file matches".into()));
@@ -120,7 +121,7 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
     let folder = meta.folder(table).to_string();
     let files = futures::stream::iter(jobs.into_iter().zip(sys)).map(|(cut, sys)| copy_one(target, &folder, schema.clone(), cut, sys)).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
     let columns = meta.live().map(|(s, _, t)| Ok((s.to_string(), answer::dtype(t)?.to_string()))).collect::<Result<Vec<_>>>()?;
-    Ok(Ok(Files::new(table, job, columns, files)))
+    Ok(Ok(Files::of(table, job, began, Written { columns, files, checked: Default::default(), of: Some(meta.itself(table)) })))
 }
 
 /// The smallest share of a load a cut is made (`attempt`): a file of a few row groups is one cut.

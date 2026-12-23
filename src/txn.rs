@@ -409,8 +409,7 @@ pub struct Dropped {
     pub name: String,
     #[serde(default)]
     pub purge: bool,
-    /// The table the DROP read: when it was made, its marks' own name and its folder. An ALTER since, or rows added, leave
-    /// it the same table; a drop, a rename or a table made again under the name don't.
+    /// The table the DROP read (`store::Itself`).
     #[serde(default)]
     pub made: Option<(u64, u64)>,
     #[serde(default)]
@@ -424,7 +423,7 @@ impl Dropped {
     }
 
     /// Is `meta` the table the DROP read?
-    fn is(&self, meta: &TableMeta) -> bool { meta.made == self.made && meta.marks == self.marks && meta.folder(&self.name) == self.folder }
+    fn is(&self, meta: &TableMeta) -> bool { meta.itself(&self.name) == Itself { made: self.made, marks: self.marks.clone(), folder: self.folder.clone() } }
 }
 
 /// An ALTER TABLE a transaction keeps until COMMIT (step 10, T3a: l3/step10-t3a-plan.md): none changes a row it kept (an added
@@ -633,7 +632,7 @@ impl Read {
     fn is(&self, name: &str, meta: &TableMeta) -> bool { self.names(name, meta) && meta.order_placed() == self.order }
 
     /// Is `meta` the table read, whatever its columns are by now?
-    fn names(&self, name: &str, meta: &TableMeta) -> bool { meta.made == self.made && meta.marks == self.marks && meta.folder(name) == self.folder }
+    fn names(&self, name: &str, meta: &TableMeta) -> bool { meta.itself(name) == Itself { made: self.made, marks: self.marks.clone(), folder: self.folder.clone() } }
 }
 
 /// Every session's transaction, and whether the upkeep loop runs (`upkeep`): one lock for all of it. A node's sessions

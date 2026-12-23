@@ -219,13 +219,13 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
             None => Box::pin(crate::write::send(&source.url, Request::Ddl(d, None), &lake.node)).await,
         }
     };
-    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None }).await.with_context(|| format!("pinning {}", source.url))?;
+    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None, renewed: false }).await.with_context(|| format!("pinning {}", source.url))?;
     let ms = first["ms"].as_u64();
     let renew = async {
         // (a pin whose lake isn't there is let go after an hour: `branch::sweep`)
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(20 * 60)).await;
-            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false, release: None }).await {
+            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false, release: None, renewed: true }).await {
                 eprintln!("renewing the pin {pin} in {}: {e:#}", source.url);
             }
         }
@@ -246,7 +246,7 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
 /// (`write::deliver`): a term claimed with no address, its mark kept fresh, let go at the end. Its catalog's
 /// writer is closed on every path, a panic's too, so no writer of another lake stays in this node for that
 /// lake's next leader to fence.
-async fn take_here(to: &str, t: Take, node: &std::sync::Arc<crate::node_state::NodeState>) -> Result<Value> {
+pub(crate) async fn take_here(to: &str, t: Take, node: &std::sync::Arc<crate::node_state::NodeState>) -> Result<Value> {
     let store = crate::store::counted(crate::store::open_store(to, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
     // (a term none holds, or that another one-off writer holds: waited for; a node serving the backup refuses)
     let term = crate::terms::claim_one_off(&store, |t| {
@@ -301,10 +301,10 @@ pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Ar
     ensure!(empty(&to, reaches).await?, "{to} holds other things: restore into a new place (or an empty folder)");
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
     let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), node)).await;
-    if out.is_err() {
-        let _ = crate::ddl::delete_lake(&to, reaches).await; // (nothing half made stays)
+    match out {
+        Err(e) => Err(crate::ddl::never_was(&to, reaches, e).await.0),
+        made => made,
     }
-    out
 }
 
 /// What a restore copies from a run's catalog: all but the keys a lake keeps of its own. `take` never puts
@@ -363,10 +363,11 @@ pub(crate) fn sent(d: &Ddl) -> Result<()> {
 /// The backup's (or the restored lake's) leader: take the run.
 pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
     let mine = lake.cat.scan_raw("", "\x7f").await?;
-    let tables = mine.keys().any(|k| k.starts_with("t/"));
     let kept: Option<Backup> = mine.get(KEY).map(|v| serde_json::from_slice(v)).transpose()?;
     if t.restore {
-        ensure!(!tables && kept.is_none(), "a lake is at {} already: restore into a new place", lake.url);
+        if kept.is_some() || !mine.keys().all(|k| own(k)) {
+            return Err(crate::codes::coded(crate::ddl::TAKEN, format!("a lake is at {} already: restore into a new place", lake.url)));
+        }
         return restore_into(lake, &t).await;
     }
     let target = lake.store.clone();
@@ -513,6 +514,10 @@ struct Wanted {
 
 const FILE: Wanted = Wanted { bytes: 0, needed: true, log: false };
 
+/// A file of a keyed table's past (`TableMeta::versions`, 12-22 hunt C4). Not needed: a backup or a branch from before then
+/// names files of it that it never copied, and is restored or backed up without them.
+const PAST: Wanted = Wanted { needed: false, ..FILE };
+
 /// Every object `cat` names, by its path in `lake` (its manifests read through it).
 async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<String, Wanted>> {
     let mut out = BTreeMap::new();
@@ -522,12 +527,19 @@ async fn paths(lake: &Lake, cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<St
             out.insert(p, w);
         }
     }
-    let floor = all.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
+    let marks = marks(cat)?;
     for (k, v) in cat.range("s/".to_string().."s0".to_string()) {
         let seg: Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
-        segment_objects(&seg, k[2..].parse::<u64>().unwrap_or(0) > floor, &mut out);
+        segment_objects(&seg, crate::log::holds_rows(&seg, k[2..].parse()?, |t| marks.get(t).copied()), &mut out);
     }
     Ok(out)
+}
+
+/// How far each live table is tiered: its log's rows after that are in no file yet (`log::holds_rows`). One dropped and kept
+/// to be undropped has its rows in files (`ddl::to_files`), and holds no log back (`tier::expire`).
+fn marks(cat: &BTreeMap<String, Bytes>) -> Result<BTreeMap<&str, u64>> {
+    let live = cat.range("t/".to_string().."t0".to_string());
+    live.map(|(k, v)| Ok((&k[2..], serde_json::from_slice::<TableMeta>(v).with_context(|| k.clone())?.tiered))).collect()
 }
 
 /// Every table entry of a catalog, by its name: the live ones, and those kept to be undropped (and their `$deleted`).
@@ -568,6 +580,9 @@ async fn table_objects(lake: &Lake, name: &str, meta: &TableMeta) -> Result<Vec<
     for f in &files {
         file_objects(f, FILE, &mut out);
     }
+    for f in &meta.versions {
+        file_objects(f, PAST, &mut out);
+    }
     Ok(out)
 }
 
@@ -581,7 +596,7 @@ fn file_objects(f: &DataFile, w: Wanted, out: &mut impl Extend<(String, Wanted)>
     }));
 }
 
-/// A segment's objects: its rows (when not inline: needed while a table hasn't tiered past it), and
+/// A segment's objects: its rows (when not inline: needed while a table they are of hasn't tiered past it), and
 /// the files a file commit named, which only the log's readers read.
 fn segment_objects(seg: &Segment, needed: bool, out: &mut BTreeMap<String, Wanted>) {
     if !seg.path.is_empty() {
@@ -600,11 +615,15 @@ fn segment_objects(seg: &Segment, needed: bool, out: &mut BTreeMap<String, Wante
 
 // ---------------------------------------------------------------- paths
 
+/// Where a backup keeps the files of a branch's bases, which any of its tables may name (`place`); a lake restored from it
+/// holds them there on, and its sweep looks for each in every table (`tier::collect_orphans`).
+pub(crate) const BASES: &str = "data/_bases";
+
 /// Where a source's object goes in its backup: where it is, except a branch's base's file (under
 /// `_base/<id>/`), which the backup keeps under `data/_bases/<id>/` (a backup has no bases).
 fn place(path: &str) -> String {
     match crate::branch::split(path) {
-        Some((id, rest)) => format!("data/_bases/{id}/{rest}"),
+        Some((id, rest)) => format!("{BASES}/{id}/{rest}"),
         None => path.to_string(),
     }
 }
@@ -621,7 +640,7 @@ async fn placed(source: &Lake, snap: &BTreeMap<String, Bytes>, target: &Store) -
             (e.1.needed, e.1.log, e.1.bytes) = (e.1.needed | w.needed, e.1.log | w.log, e.1.bytes.max(w.bytes)); // (a table's file a log segment names too)
         }
     };
-    let floor = tables(snap)?.iter().map(|(_, m)| m.tiered).min().unwrap_or(0);
+    let marks = marks(snap)?;
     for (k, v) in snap {
         if own(k) {
             continue;
@@ -648,7 +667,7 @@ async fn placed(source: &Lake, snap: &BTreeMap<String, Bytes>, target: &Store) -
             "s" => {
                 let mut seg: Segment = serde_json::from_slice(v).with_context(|| k.clone())?;
                 let mut objects = BTreeMap::new();
-                segment_objects(&seg, k[2..].parse::<u64>().unwrap_or(0) > floor, &mut objects);
+                segment_objects(&seg, crate::log::holds_rows(&seg, k[2..].parse()?, |t| marks.get(t).copied()), &mut objects);
                 want(objects.into_iter().collect());
                 for filed in seg.files.values_mut() {
                     filed.added.iter_mut().chain(filed.removed.iter_mut()).chain(filed.deleted.iter_mut().map(|(f, _)| f)).for_each(placed_file);
@@ -684,6 +703,9 @@ async fn table_placed(source: &Lake, name: &str, mut meta: TableMeta, target: &S
     for f in meta.files.iter().chain(&sealed) {
         file_objects(f, FILE, &mut objects);
     }
+    for f in &meta.versions {
+        file_objects(f, PAST, &mut objects);
+    }
     let based = |p: &str| p.starts_with("_base/");
     match &meta.sealed {
         // (manifests that name a base's paths: sealed again here, naming the backup's)
@@ -698,7 +720,7 @@ async fn table_placed(source: &Lake, name: &str, mut meta: TableMeta, target: &S
         }
         None => {}
     }
-    meta.files.iter_mut().chain(meta.replaced.iter_mut()).for_each(placed_file);
+    meta.files.iter_mut().chain(&mut meta.versions).chain(&mut meta.replaced).for_each(placed_file);
     (meta.garbage, meta.garbage_deletes) = Default::default(); // (the source's to delete: the backup keeps its own)
     Ok((meta, objects))
 }
@@ -780,7 +802,11 @@ async fn folder_of(from: &Lake, to: &Store, folder: &str) -> Result<(u64, u64)> 
     let changed: Vec<_> = theirs.iter().filter(|o| mine.get(&o.location.to_string()).is_none_or(|m| m.size != o.size || m.last_modified < o.last_modified)).collect();
     let (mut copied, mut bytes) = (0, 0);
     for o in changed {
-        let body = from.store.get(&o.location).await?.bytes().await?;
+        let body = match from.store.get(&o.location).await {
+            Ok(got) => got.bytes().await?,
+            Err(object_store::Error::NotFound { .. }) => continue, // (deleted since it was listed)
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {} of {}", o.location, from.url))),
+        };
         to.put(&o.location, body.into()).await.with_context(|| format!("writing {}", o.location))?;
         (copied, bytes) = (copied + 1, bytes + o.size);
     }
@@ -856,7 +882,7 @@ mod tests {
         assert_eq!(refused(unless(Ddl::Backup(run(true, false)))), "42501", "a first run, IF NOT EXISTS");
         assert_eq!(refused(Ddl::Replacing { name: "b".into(), then: Box::new(Ddl::Backup(run(false, true))) }), "42501", "a restore, OR REPLACE");
         assert!(sent(&Ddl::Backup(run(false, false))).is_ok(), "a later run of a backup");
-        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None }).is_ok(), "another Ddl");
+        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false }).is_ok(), "another Ddl");
     }
 
     /// I9a (worker A): a table whose versions another format keeps is copied whole, its folder's objects (data and metadata),
