@@ -1093,6 +1093,55 @@ fn to_number_rows(text: &ArrayRef, template: &ArrayRef, scale: usize) -> Res<Arr
     Ok(Arc::new(out.finish()))
 }
 
+/// Postgres's `width_bucket(operand, low, high, count)` over DOUBLEs (the count an INTEGER): the bucket of `[low, high)`, cut into
+/// `count` equal ones, that `operand` falls in, counted from 1. Below the range it is 0 and past it `count + 1`; where `low` is
+/// the greater the buckets count down. A NULL argument is a NULL.
+pub fn width_bucket(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    let (x, low, high, count) = (a[0].as_primitive::<Float64Type>(), a[1].as_primitive::<Float64Type>(), a[2].as_primitive::<Float64Type>(), a[3].as_primitive::<Int32Type>());
+    let out = (0..n)
+        .map(|i| {
+            if a.iter().any(|c| c.is_null(i)) {
+                return Ok(None);
+            }
+            bucket(x.value(i), low.value(i), high.value(i), count.value(i)).map(Some)
+        })
+        .collect::<Result<datafusion::arrow::array::Int32Array>>()?;
+    Ok(Arc::new(out))
+}
+
+/// `width_bucket` of one row, after the checks Postgres makes of its bounds and count (2201G, and 22003 past the last bucket).
+fn bucket(operand: f64, low: f64, high: f64, count: i32) -> Result<i32> {
+    if count <= 0 {
+        return Err(refused("2201G", "count must be greater than zero"));
+    }
+    if operand.is_nan() || low.is_nan() || high.is_nan() {
+        return Err(refused("2201G", "operand, lower bound, and upper bound cannot be NaN"));
+    }
+    if low.is_infinite() || high.is_infinite() {
+        return Err(refused("2201G", "lower and upper bounds must be finite"));
+    }
+    if low == high {
+        return Err(refused("2201G", "lower bound cannot equal upper bound"));
+    }
+    let rising = low < high;
+    if operand.is_infinite() {
+        return if (operand > 0.0) == rising { past(count) } else { Ok(0) };
+    }
+    let (below, above) = if rising { (operand < low, operand >= high) } else { (operand > low, operand <= high) };
+    if below {
+        return Ok(0);
+    }
+    if above {
+        return past(count);
+    }
+    let share = if rising { (operand - low) / (high - low) } else { (low - operand) / (low - high) };
+    // (a value under the top is in one of the buckets; rounding can put it at `count + 1`, which is the last one)
+    Ok(((count as f64 * share).floor() as i64).saturating_add(1).min(count as i64) as i32)
+}
+
+/// The bucket past the last one: `count + 1`, which an INTEGER may not hold.
+fn past(count: i32) -> Result<i32> { count.checked_add(1).ok_or_else(|| refused("22003", "integer out of range")) }
+
 #[cfg(test)]
 mod tests {
     use super::*;

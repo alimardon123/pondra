@@ -39,8 +39,12 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "spark_percentile_disc", aliases: vec![], reservoir: false, double: true, signature: two() }));
     ctx.register_udaf(AggregateUDF::from(Mad(Signature::numeric(1, Volatility::Immutable))));
     ctx.register_udaf(Mode::udaf());
-    ctx.register_udaf(Continuous::udaf(percentile_cont_udaf()));
-    ctx.register_udaf(Continuous::udaf(median_udaf()));
+    // (percentile_cont answers a DOUBLE for a REAL; DuckDB's quantile_cont, its alias, keeps the REAL, so it is registered apart)
+    ctx.register_udaf(Continuous::udaf(percentile_cont_udaf(), "percentile_cont", vec![], true));
+    ctx.register_udaf(Continuous::udaf(percentile_cont_udaf(), "quantile_cont", vec![], false));
+    let median = median_udaf();
+    let aliases = median.aliases().to_vec();
+    ctx.register_udaf(Continuous::udaf(median, "median", aliases, false));
 }
 
 /// `percentile_disc(x, p)` (`WITHIN GROUP (ORDER BY x)` is the same call with the sort in `order_bys`): one of x's values, of
@@ -285,8 +289,11 @@ impl Accumulator for Discrete {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Continuous {
     inner: Arc<AggregateUDF>,
+    name: String,
     aliases: Vec<String>,
     signature: Signature,
+    /// Whether a REAL argument is a DOUBLE here (percentile_cont), as its answer is.
+    double: bool,
 }
 
 /// The arguments' types take the values here (`ours`): a median of one of the kinds below, or a percentile of one or of any
@@ -329,10 +336,10 @@ fn types_of(args: &AccumulatorArgs) -> Vec<DataType> {
 }
 
 impl Continuous {
-    fn udaf(inner: Arc<AggregateUDF>) -> AggregateUDF {
+    fn udaf(inner: Arc<AggregateUDF>, name: &str, aliases: Vec<String>, double: bool) -> AggregateUDF {
         // (the named arguments DataFusion's have keep working)
         let signature = Signature { parameter_names: inner.signature().parameter_names.clone(), ..Signature::user_defined(Volatility::Immutable) };
-        AggregateUDF::new_from_impl(Continuous { aliases: inner.aliases().to_vec(), inner, signature })
+        AggregateUDF::new_from_impl(Continuous { name: name.to_string(), aliases, inner, signature, double })
     }
 
     fn is_median(&self) -> bool {
@@ -342,7 +349,7 @@ impl Continuous {
 
 impl AggregateUDFImpl for Continuous {
     fn name(&self) -> &str {
-        self.inner.name()
+        &self.name
     }
     fn aliases(&self) -> &[String] {
         &self.aliases
@@ -351,6 +358,12 @@ impl AggregateUDFImpl for Continuous {
         &self.signature
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        // (a REAL value is cast to a DOUBLE first where the answer is one)
+        if self.double && types.first() == Some(&DataType::Float32) {
+            let mut widened = types.to_vec();
+            widened[0] = DataType::Float64;
+            return self.coerce_types(&widened);
+        }
         let coerced = match types {
             [t] if ours(self.is_median(), types) => value_type(t).map(|v| vec![v]),
             [t, f] if ours(self.is_median(), types) => value_type(t).zip(fraction_type(f)).map(|(v, f)| vec![v, f]),
@@ -788,5 +801,29 @@ mod tests {
     async fn a_text_is_refused_by_the_median_and_the_percentile() {
         refusal("SELECT median(x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
         refusal("SELECT percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
+    }
+}
+
+#[cfg(test)]
+mod real_percentiles {
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+    use std::sync::Arc;
+
+    /// Each column of `sql`'s first row as text, or the error's words.
+    async fn row(sql: &str) -> Result<Vec<String>, String> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.map_err(|e| format!("{e:#}"))?.collect().await.map_err(|e| format!("{e:#}"))?;
+        let b = &batches[0];
+        Ok(b.columns().iter().map(|c| if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() }).collect())
+    }
+
+    #[tokio::test]
+    async fn a_real_percentile_cont_is_a_double_and_quantile_cont_keeps_the_real() {
+        let values = "FROM (VALUES (CAST(1.9 AS REAL))) AS t(x)";
+        assert_eq!(row(&format!("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) {values}")).await.unwrap(), ["1.9000000357627869"]);
+        assert_eq!(row(&format!("SELECT quantile_cont(x, 0.5) {values}")).await.unwrap(), ["1.9"]);
     }
 }

@@ -139,3 +139,9 @@ SELECT n || ' at ' || t AS a, d || '' AS b, string_agg(t::text, ',') OVER () AS 
 ----
 x at 2024-01-02 10:00:00 2024-05-06 2024-01-02 10:00:00
 NULL NULL 2024-01-02 10:00:00
+
+# concat and concat_ws write a boolean as Postgres does, t or f; a NULL one is left out
+query TTT
+SELECT concat(1, true, false), concat_ws('-', 1, true), concat_ws('-', CAST(NULL AS BOOLEAN), 1)
+----
+1tf 1-t 1

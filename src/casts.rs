@@ -1076,11 +1076,18 @@ fn joins(e: &Expr) -> bool {
 /// no text is another operator (`list || ts` adds an element), and is left alone.
 fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let lists = matches!(&e, Expr::ScalarFunction(f) if f.func.name() == "array_to_string");
+    // (`concat` and `concat_ws` write a boolean as Postgres does, `t` or `f`; `||` and a cast keep `true`)
+    let booleans = matches!(&e, Expr::ScalarFunction(f) if matches!(f.func.name(), "concat" | "concat_ws"));
     let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t) || lists && in_lists(&t).is_some_and(leaf_written));
     let mut any = false;
     let mut write = |e: &mut Expr| {
         if leaf(e) {
             *e = WHOLE[3].call(vec![std::mem::take(e)]);
+            any = true;
+        } else if booleans && e.get_type(schema).is_ok_and(|t| t == DataType::Boolean) {
+            // (`format`'s `%s` is the text Postgres writes, and it is NULL for a NULL: `nullif` keeps `concat_ws` from taking the NULL for an empty text)
+            let text = crate::pg_functions::format_udf().call(vec![datafusion::logical_expr::lit("%s"), std::mem::take(e)]);
+            *e = datafusion::functions::core::nullif().call(vec![text, datafusion::logical_expr::lit("")]);
             any = true;
         }
     };
