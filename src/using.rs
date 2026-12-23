@@ -100,7 +100,6 @@ async fn written(front: &(dyn Front + 'static), s: &mut Statement) -> Result<boo
     }
     if wrote.changed {
         *s = out;
-        crate::lateral_join::rewrite(s)?; // (a LATERAL's subquery that reads the name reads a column now, which it lifts)
     }
     Ok(wrote.changed)
 }

@@ -18,6 +18,7 @@
 //! and RUNNING before a call as calls, a WITHIN as a DEFINE, and the PATTERN forms sqlparser refuses as forms it reads;
 //! `hoist` writes a subquery before a clause as a CTE in a derived table, since sqlparser reads the clause only after a
 //! table's name. `matcher::read` reads sqlparser's own text of the pattern. What isn't taken is refused by name.
+use pondra_base::sorts::Sorts;
 use crate::codes::coded;
 use crate::matcher::Pattern;
 use crate::text::{ident, object, ROW_ID};
@@ -225,7 +226,7 @@ pub fn shown(sql: &str) -> Cow<'_, str> {
     if edits.is_empty() {
         return Cow::Borrowed(sql);
     }
-    edits.sort_by_key(|e| e.0);
+    edits.order_by_key(|e| e.0);
     let mut out = String::new();
     let mut last = 0;
     for (start, end, new) in edits {

@@ -329,6 +329,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `max(b)` of `BOOLEAN`s, `SELECT 1 UNION SELECT 'a'` | refused | `true`; `'1'`, `'a'` | DuckDB's |
 | `INTERVAL '1 day 1 day'` | refused | `2 days` | DuckDB's: a unit written twice adds up |
 | `extract(second FROM TIMESTAMP '… 00:00:01.5')` | `1.5` | `1` | `1.5`, Postgres's and Spark's (`date_part('second', ts)` too); DuckDB's `second(ts)` is `1` |
+| `array_agg(DISTINCT x)`, `string_agg(DISTINCT x, ',')` with no `ORDER BY` | from the least to the greatest, NULL last | in no order | Postgres's |
 | `date_trunc('century', DATE '2024-06-01')` | `2001-01-01` | `2000-01-01` | `2001-01-01`, Postgres's: a century and a millennium begin in their year 1, as `extract(century FROM d)` counts them in both |
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
@@ -358,26 +359,75 @@ id  item
 1   30
 ```
 
-A `LEFT JOIN LATERAL` takes `ON true` and one `unnest` or set function. Its columns are its own, or
-read from them by a field, a JSON operator or a cast, even inside a `LATERAL (SELECT …)`. Pondra
-refuses the rest by name, with SQLSTATE `0A000`: a condition on it, a constant or arithmetic among its
-columns (a row with no list would need a value there), and a `RIGHT` or `FULL` join. A function of
-constants (`generate_series(1, 3)`) is planned as it always was, and `WITH ORDINALITY` numbers each
-row's elements from 1, as Postgres does.
+A function of constants (`generate_series(1, 3)`) is planned as it always was, and `WITH ORDINALITY` numbers
+each row's elements from 1, as Postgres does.
 
 A `LATERAL (SELECT …)` with no `FROM` makes one row from each row before it, so a computed column is
 named once and read by name after: `FROM orders o CROSS JOIN LATERAL (SELECT o.qty * o.price AS total) x`
 reads `x.total` in the `SELECT`, the `WHERE` and the `ORDER BY`, in the same one plan. Two of them chain, the
-second reading the first. A `LEFT JOIN` one takes `ON true` and no `WHERE` of its own (each row has its one
-row then), and is refused by name otherwise. As DuckDB does, a subquery in a `FROM` that reads an earlier item
+second reading the first. As DuckDB does, a subquery in a `FROM` that reads an earlier item
 of it (`FROM orders o, (SELECT o.qty * 2 AS q) x`, or by a bare name, `(SELECT qty * 2 AS q)`) is `LATERAL`
 without the word, unless a query around it has an item of that name, which it then reads, as Postgres does.
 
-<Aside type="caution">
-A `LATERAL (SELECT …)` over a function's rows is this rule's, as above. One over an aggregate or a scan
-is planned by DataFusion, not by this rule. A correlated aggregate needs an equality between the two
-sides (`WHERE w.v = t.n`): with `<` DataFusion can't plan it.
-</Aside>
+### Subqueries that read the outer row
+
+A subquery may read the row of the query around it anywhere: in its `WHERE` by `=`, `<` or any other test, in its select
+list, in a join's `ON`, under a `GROUP BY`, a window, a `DISTINCT`, a `UNION`, an `ORDER BY … LIMIT` or an `OFFSET`, in
+`VALUES`, and from a function's rows. It may stand in a `SELECT`, a `WHERE`, a `HAVING`, a join's `ON`, an aggregate or an
+`ORDER BY`, as a value, an `EXISTS`, an `IN`, an `ANY` or an `ALL`, and in a `FROM` as `LATERAL`, joined by `CROSS JOIN`,
+`JOIN … ON` or `LEFT JOIN … ON`.
+
+```sql
+CREATE TABLE sales (id BIGINT, day DATE, amount BIGINT);
+INSERT INTO sales VALUES (1, '2024-01-01', 10), (2, '2024-01-02', 30), (3, '2024-01-03', 20);
+SELECT s.id, (SELECT count(*) FROM sales p WHERE p.amount > s.amount) + 1 AS place,
+       (SELECT p.amount FROM sales p WHERE p.day < s.day ORDER BY p.day DESC LIMIT 1) AS before
+FROM sales s ORDER BY s.id;
+```
+
+```text
+id  place  before
+1   3
+2   1      10
+3   2      30
+```
+
+The subquery runs once, not once a row: for the different values the outer rows hold of the columns it reads. Read by `=`
+alone (`WHERE p.customer = c.id`), it groups its own rows by that column, and costs what the same join written by hand
+does. Read by `<`, each of those values meets each of its rows, as in a join on `<`: a window function is the cheaper way to
+write a running total.
+
+A function that gives another value each time (`random()`, `nextval`) runs for each outer row, two alike too.
+
+Three things aren't taken (`0A000`). One is a recursive query (`WITH RECURSIVE`) that reads the outer row. Another is a
+subquery in the `ON` of an outer join that reads the rows of both sides. The last is a subquery that reads the outer row by
+other than `=` where nothing tells those rows apart when they are read again: they come from a `LIMIT` or a `row_number()`
+whose `ORDER BY` leaves ties, or hold a `sum` of `DOUBLE`s with no key beside it. A key at the end of that `ORDER BY`, or a
+`GROUP BY` column in the list, settles it.
+
+### A subquery's ORDER BY
+
+An `ORDER BY` in a subquery holds for what reads its rows in turn, as in Postgres and DuckDB: `array_agg(x)`, `string_agg`,
+`json_agg`, `first`, `last`, `row_number() OVER ()`, `lag(x) OVER ()`, a `LIMIT`, an `unnest`, a `UNION ALL`'s branches, a
+`DISTINCT ON`, `INSERT … SELECT`, and the query itself where it has no `ORDER BY` of its own. An order the call or the query
+gives (`array_agg(x ORDER BY y)`) comes first. A join gives its rows in no told order, so say one after it.
+
+```sql
+CREATE TABLE scores (name TEXT, points BIGINT);
+INSERT INTO scores VALUES ('ana', 7), ('bo', 9), ('cy', 8);
+SELECT string_agg(name, ', ') AS ranked FROM (SELECT name FROM scores ORDER BY points DESC) s;
+```
+
+```text
+ranked
+bo, cy, ana
+```
+
+### Conditions that guard one another
+
+A part of a condition that would fail is worked out only on the rows the other parts leave open, whichever is written
+first: `WHERE d <> 0 AND 10 / d > 4`, `WHERE s ~ '^[0-9]+$' AND s::INT > 10`, `d = 0 OR 10 / d > 4`. It fails where nothing
+else settles the row.
 
 ### A table's past
 
@@ -1634,7 +1684,6 @@ follow this table, as the node lists them.
 | `COPY … TO` a path on the node's machine | refused unless the program that started the node sends it |
 | `COPY … TO` a folder inside a lake | refused; a lake's files are its own |
 | Python functions and procedures on a node started without `--python` | refused (`0A000`), with the flag to use |
-| `LEFT JOIN LATERAL … ON <condition>` (only `ON true` is taken), a `LEFT` over more than one function, or a `LEFT` whose columns include a constant or arithmetic | refused, SQLSTATE `0A000`: `LEFT JOIN LATERAL over u is not supported yet` |
 | `RIGHT JOIN LATERAL` or `FULL JOIN LATERAL` | refused, SQLSTATE `0A000`: `LATERAL syntax is not supported for FULL OUTER and RIGHT … joins` |
 | `generate_series(1, t.n) WITH ORDINALITY` over a column of the same `FROM` | taken: each row's elements are numbered from 1, as Postgres numbers them |
 | `jsonb_to_recordset(…) WITH ORDINALITY AS x(a int)`, a record's column list with `WITH ORDINALITY` | refused, SQLSTATE `42601`: `WITH ORDINALITY cannot be used with a column definition list`, as Postgres refuses it (`ROWS FROM()` isn't taken) |

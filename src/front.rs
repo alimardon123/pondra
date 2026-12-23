@@ -2,6 +2,7 @@
 //! FROM first, files by name, …), generic over what it asks of where it runs (`Host`). A node is a host
 //! (`host.rs`), and so is a browser page (`page.rs`). Each pass runs once a statement or once a name.
 
+use pondra_base::sorts::Sorts;
 use crate::codes::Places;
 use crate::ext_names::Attached;
 use crate::expander::{Kind, Routine};
@@ -294,7 +295,7 @@ impl Trees {
             panic!("tree passes {} and {} both take order {}", other.name, pass.name, pass.order);
         }
         self.all.push(pass);
-        self.all.sort_by_key(|p| p.order);
+        self.all.order_by_key(|p| p.order);
     }
 
     /// The passes, in the order the front runs them.
@@ -494,7 +495,6 @@ mod tests {
             (format!("FROM (VALUES ({two}, {slash})) AS v(p, q) SELECT p, q"), both),
             (format!("SELECT * FROM (VALUES ({two}, 1), ({slash}, 2)) AS v(p, n) PIVOT (sum(n) FOR p IN ({two}, {slash}))"), both),
             (format!("SELECT * FROM (VALUES ({two}, {slash})) AS v(p, q) UNPIVOT (val FOR col IN (p, q))"), both),
-            (format!("SELECT a.k, l.p FROM (VALUES (1)) AS a(k), LATERAL (SELECT p FROM (VALUES (1, {two}), (1, {slash})) AS b(k, p) WHERE b.k = a.k ORDER BY p LIMIT 2) AS l"), both),
             (format!("SELECT u.p FROM (VALUES (1)) AS v(k), unnest([{two}, {slash}]) AS u(p)"), both),
             ("SELECT key, value FROM json_each('{\"a\": \"a''''b\"}')".to_string(), &["{\"a\": \"a''b\"}"]),
         ];
@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "wrap_order.outside", "past_names.queries"]);
+        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

@@ -4,6 +4,7 @@
 //! catalog write, so a crash never loses or doubles rows (an uncommitted Parquet file is just an
 //! unreferenced object). Then, separately, `maintain` keeps the file count down: small append
 //! files are merged 8 at a time, and keyed tables are compacted into one file once 8 pile up.
+use pondra_base::sorts::Sorts;
 use crate::query::{latest_sql, raw};
 use crate::answer::schema;
 use crate::store::*;
@@ -405,7 +406,7 @@ async fn without_struct_ids(lake: &Lake, table: &str, meta: &mut TableMeta, at_m
         all.extend(crate::manifest::files(lake, m).await?.into_iter().map(|f| (f, Some(i))));
     }
     all.retain(|(f, _)| meta.struct_ids_after.as_ref().is_none_or(|after| f.path > *after));
-    all.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    all.order_by(|a, b| a.0.path.cmp(&b.0.path));
     let through = (all.len() > at_most).then(|| all[at_most - 1].0.path.clone());
     all.truncate(at_most);
     let ctx = lake.session();
@@ -723,7 +724,7 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
         crate::manifest::unseal(lake, table, &mut meta, list, &sealed).await?; // (a sealed file's record changes: it comes back inline)
         // A job per partition (a delete file holds one, as Iceberg asks), of bounded size.
         let mut groups: Vec<Vec<DataFile>> = vec![];
-        hit.sort_by(|a, b| (a.spec, &a.part).cmp(&(b.spec, &b.part)));
+        hit.order_by(|a, b| (a.spec, &a.part).cmp(&(b.spec, &b.part)));
         for f in hit.iter().cloned() {
             match groups.last_mut() {
                 Some(g) if (g[0].spec, &g[0].part) == (f.spec, &f.part) && g.iter().map(|f| f.bytes).sum::<u64>() + f.bytes <= MERGE_BYTES => g.push(f),
@@ -940,7 +941,7 @@ fn run(files: &[DataFile]) -> Vec<DataFile> {
     };
     let from = gens.get(gens.len().saturating_sub(n)).map_or(0, |g| g.0);
     let mut by_age = files.to_vec();
-    by_age.sort_by_key(|f| f.ord);
+    by_age.order_by_key(|f| f.ord);
     by_age.into_iter().filter(|f| f.ord >= from).collect()
 }
 

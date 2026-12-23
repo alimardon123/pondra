@@ -240,8 +240,7 @@ The alias of `jsonb_array_elements` is each element itself, so `WHERE item ->> '
 
 `LEFT JOIN LATERAL … ON true` keeps a row when the call gives none, for every set function here, with
 NULL in its columns. That includes `jsonb_array_elements`, `jsonb_each` and `jsonb_to_recordset`.
-A set function over a column of an outer query, in a subquery or `EXISTS`, isn't taken yet and is refused by name: join it in
-that query's `FROM` instead (`FROM t, jsonb_array_elements(t.doc) AS e`), then filter or group there.
+A set function takes a column of an outer query too: `(SELECT count(*) FROM jsonb_array_elements(t.doc))`, or an `EXISTS`.
 
 The functions below read the same documents. Each takes the document, then a path:
 
@@ -585,8 +584,8 @@ read it and move it.
 
 | Function | Returns |
 |---|---|
-| `nextval('s')` | the next value of sequence `s`, and moves the sequence on |
-| `currval('s')` | the value this session's last `nextval('s')` gave, or its last `setval('s', n)` set, whichever of its names each says (`s`, `public.s`). It is an error (`55000`) before that session's first of either, and outside a session |
+| `nextval('s')` | the next value of sequence `s`, and moves the sequence on. Each call a row writes takes a value of its own: `SELECT nextval('s'), nextval('s')` gives two |
+| `currval('s')` | the value this session's last `nextval('s')` gave, or its last `setval('s', n)` set, whichever of its names each says (`s`, `public.s`): after a `nextval('s')` of the same row, that row's. It is an error (`55000`) before that session's first of either, and outside a session |
 | `lastval()` | the value this session's last `nextval` gave, of any sequence: the key an `INSERT` just took from its default, as Postgres's drivers ask for it. It is an error (`55000`) before the first, and once that sequence is dropped. In an `INSERT`'s row it is worked out in its place, as in Postgres: before the column that takes a number it is the number from before (a parent's key), after it the row's own. The `DO UPDATE` of an upsert that takes a number refuses it (`0A000`) on a node that isn't the leader: name the sequence, `currval('s')` |
 | `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, the next value is `n`, and `currval` stays as it was |
 

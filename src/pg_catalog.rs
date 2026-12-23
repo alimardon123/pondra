@@ -7,6 +7,7 @@
 //! Every object keeps its oid from one query to the next (a hash of its name), so a client that
 //! looks a table up and then asks about its columns by oid gets the same table.
 use crate::path::{Fam, Visible};
+use pondra_base::sorts::Sorts;
 use crate::pg_functions::{int_arg, text_arg, texts_out};
 use crate::rights::{names_any, Privilege};
 use crate::type_names::{arrays, format_type, pg_of, schema, PgType, TYPES, VECTOR};
@@ -776,7 +777,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     metas.retain(|(name, _)| !dropped.iter().any(|d| name == d) && !made.iter().any(|(m, _)| m == name));
     if !made.is_empty() {
         metas.extend(made);
-        metas.sort_by(|a, b| a.0.cmp(&b.0)); // (in the catalog's order, as the scan gives it)
+        metas.order_by(|a, b| a.0.cmp(&b.0)); // (in the catalog's order, as the scan gives it)
     }
     let logged = if counts { log_rows(lake, &metas).await? } else { BTreeMap::new() };
     crate::query::mark("catalog's records read");
@@ -1072,7 +1073,7 @@ async fn others(lake: &Lake, here: &str, user: &str, columns: bool, texts: bool,
         l.rels = rels;
         out.push(listed(l, name, &|_| true));
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.order_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
@@ -3135,7 +3136,7 @@ async fn functions_body(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<
     // (`generate_series`) is Postgres's set-returning one)
     let mut seen: std::collections::HashSet<(&str, &str, Vec<u32>)> = std::collections::HashSet::new();
     for (name, kinds) in kinds.iter_mut().filter(|(name, _)| !typed.contains(*name)) {
-        kinds.sort_by_key(|k| k.0 != "TABLE");
+        kinds.order_by_key(|k| k.0 != "TABLE");
         for (kind, deterministic, returns) in kinds.iter() {
             let table = kind == "TABLE";
             let mut theirs: Vec<(u8, (Vec<(i32, u32, Option<String>, bool)>, Option<u32>))> = vec![];
@@ -3151,7 +3152,7 @@ async fn functions_body(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<
                 _ => "f",
             };
             for (rid, (mut args, result)) in theirs {
-                args.sort_by_key(|a| a.0);
+                args.order_by_key(|a| a.0);
                 if !seen.insert((name.as_str(), letter, args.iter().map(|a| a.1).collect())) {
                     continue;
                 }

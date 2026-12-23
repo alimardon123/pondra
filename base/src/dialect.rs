@@ -7,6 +7,7 @@
 //! Every other method is GenericDialect's (`generic!`), and so is its `TypeId`, which sqlparser's `dialect_of!` asks.
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
 //! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT`, which it refuses (`columns_named`).
+use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
@@ -219,7 +220,7 @@ pub fn spliced(d: &dyn Dialect, p: &mut Parser, mut edits: Vec<Splice>) -> Optio
     if edits.is_empty() {
         return None;
     }
-    edits.sort_by_key(|e| (e.from, e.to > e.from));
+    edits.order_by_key(|e| (e.from, e.to > e.from));
     let (mut toks, mut at) = (Vec::new(), p.index());
     for e in &edits {
         if e.from < at {

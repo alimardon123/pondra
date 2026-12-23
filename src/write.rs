@@ -4,6 +4,7 @@
 //! to record the result: one small commit, the leader's job (`Request`, `handle`). A machine that
 //! isn't a node reaches the leader over HTTP, through the bucket when it can't (`inbox.rs`), or
 //! leads for a moment itself when nobody does.
+use pondra_base::sorts::Sorts;
 use crate::terms::{alive, claim, holder, latest, release, wait_for, Holder};
 use crate::log::{decode_flush, encode_flush, pack, Append, Outcome, Sequencer, Src};
 use crate::query::session_for;
@@ -2150,7 +2151,7 @@ fn undrop(sql: &str) -> Stmt {
     static WORDS: LazyLock<(regex::Regex, regex::Regex, String)> = LazyLock::new(|| {
         let kinds = |undrops: bool| {
             let mut ks: Vec<&str> = crate::objects::all_kinds().filter(|k| k.verbs.contains(&"DROP") && (!undrops || k.verbs.contains(&"UNDROP"))).map(|k| k.name).collect();
-            ks.sort_by_key(|k| std::cmp::Reverse(k.len())); // ("table function" before "table")
+            ks.order_by_key(|k| std::cmp::Reverse(k.len())); // ("table function" before "table")
             ks.iter().map(|k| k.replace(' ', r"\s+")).collect::<Vec<_>>().join("|")
         };
         let mut listed: Vec<String> = crate::objects::all_kinds().filter(|k| k.verbs.contains(&"UNDROP")).map(|k| k.name.to_uppercase()).collect();

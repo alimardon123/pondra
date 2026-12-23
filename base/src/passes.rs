@@ -9,6 +9,7 @@
 //!
 //! The tree passes (`pondra.diff`, the measures, the expander, MATCH_RECOGNIZE, Postgres's casts, DuckDB's forms) are the
 //! registry's too, in their own section (`front::Trees`, step 8's PR 9b): they take the host, which lives a floor above.
+use crate::sorts::Sorts;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::Dialect;
@@ -129,7 +130,7 @@ impl Passes {
         }
         assert!(self.all.len() < 128, "at most 128 passes: `Fired` is a u128");
         self.all.push(pass);
-        self.all.sort_by_key(|p| (p.phase(), p.order));
+        self.all.order_by_key(|p| (p.phase(), p.order));
     }
 
     /// Has a look (a `Wants` pass) this word alone as a mark (a language's table function, `languages.rs`)?

@@ -1,5 +1,6 @@
 //! `ext:` names: files and other engines' tables as SQL names them (ADR-026), in every build. A node and a page read
 //! them with the same listing, footers and reader (`data_files`, `read`); `ext.rs` adds the other engines' tables and the secrets.
+use pondra_base::sorts::Sorts;
 use crate::data_file::DataFile;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -669,7 +670,7 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
         }
         found.extend(objects.into_iter().map(|(url, object)| Found { store: store.clone(), url, object }));
     }
-    found.sort_by(|a, b| a.object.location.cmp(&b.object.location)); // (every node lists them in one order)
+    found.order_by(|a, b| a.object.location.cmp(&b.object.location)); // (every node lists them in one order)
     Ok(found)
 }
 

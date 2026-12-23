@@ -12,6 +12,7 @@
 //! Each node reads the files that overlap its range and keeps the rows inside it (NULLs go to
 //! the first range), so the ranges split a table exactly whatever its files hold. They are only
 //! chosen where that is cheap: few files read by two nodes, and the nodes about even.
+use pondra_base::sorts::Sorts;
 use crate::bounds::Ranged;
 use crate::manifest::Manifest;
 use crate::spmd::Part;
@@ -143,7 +144,7 @@ fn spans(pieces: &[Piece], column: &str, t: &DataType) -> Option<Vec<Span>> {
         let (lo, hi) = p.ranged().range(column, t)?;
         Some(Span { piece: p.clone(), lo, hi, nulls: p.nulls(column), bytes: p.bytes() })
     }).collect::<Option<_>>()?;
-    out.sort_by(|a, b| a.lo.partial_cmp(&b.lo).unwrap_or(Ordering::Equal));
+    out.order_by(|a, b| a.lo.partial_cmp(&b.lo).unwrap_or(Ordering::Equal));
     Some(out)
 }
 
