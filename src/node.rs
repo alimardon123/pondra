@@ -17760,7 +17760,7 @@ mod tests {
             for said in ["MATERIALIZED VIEW mv IS 'ids'", "COLUMN mv.n IS 'rows'", "MATERIALIZED VIEW top IS 'both'", "VIEW seen IS 'shown'", "MATERIALIZED VIEW alone IS 'sums'"] {
                 run_sql(&app, &node, &format!("COMMENT ON {said}")).await.unwrap();
             }
-            for said in ["CREATE SHARE out", "ALTER SHARE out ADD TABLE each"] {
+            for said in ["CREATE SHARE out", "ALTER SHARE out ADD TABLE each", "ALTER SHARE out ADD TABLE alone"] {
                 run_sql(&app, &node, said).await.unwrap();
             }
             let comments = |all: &[String]| all[all.len() - 2..].to_vec();
@@ -17820,7 +17820,13 @@ mod tests {
             let two = first.replace("count(*) AS n FROM pv", "count(*) AS n1 FROM pv").replace("SELECT v, count(*) AS n FROM t", "SELECT v, count(*) AS n2 FROM t").replace("mv.n, mw.n AS w", "mv.n1 AS n, mw.n2");
             apply(&two.replace("v > 0", "v > 2")).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT id, n, n2 FROM top ORDER BY id").await.unwrap(), "1 1 1");
-            assert_eq!(run_sql(&app, &node, "SELECT share, \"table\" FROM pondra.shares").await.unwrap(), "out each", "made again, and shared as it was");
+            let shared = "SELECT share, \"table\" FROM pondra.shares ORDER BY 2";
+            assert_eq!(run_sql(&app, &node, shared).await.unwrap(), "out alone\nout each", "made again, and shared as it was");
+
+            // One that no other follows, replaced alone, stays shared too.
+            apply(&two.replace("v > 0", "v > 2").replace("sum(v) AS s", "sum(v) + 1 AS s")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, s FROM alone ORDER BY id").await.unwrap(), "1 6\n2 2\n3 1");
+            assert_eq!(run_sql(&app, &node, shared).await.unwrap(), "out alone\nout each");
 
             // One made a plain view, another way round: what followed it is followed by it now.
             let turned = first.replace("CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v", "CREATE VIEW top AS SELECT id, n, 0 AS w FROM mv")

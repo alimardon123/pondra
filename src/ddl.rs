@@ -750,16 +750,19 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                 return view_to_materialized(lake, &here, before, then, said, by).await;
             }
             let mut before = None; // (what the replace takes away, put back if anything after its drop fails: 12-09 audit H1)
+            let shared = shared_of(lake, &here).await?;
             if is_materialized(lake, &here).await? {
                 replace_checks(lake, &here, &then, &said, by).await?;
                 before = Before::of(lake, &here).await?;
                 drop_view(lake, &here, true, Removal::Replaced).await?; // (refused, saying so, while another view follows it; replaced, not kept)
             }
             let made = made_over(lake, &here, *then, before.as_ref().and_then(Before::meant), said, by).await;
-            match (made, before) {
+            let made = match (made, before) {
                 (Err(e), Some(b)) => Err(b.back(lake, &here, by, e).await), // (the new one goes, the old one is back)
                 (made, _) => made,
-            }
+            };
+            let shared = crate::shares::given_back(lake, &shared).await; // (the drop took it out of them)
+            made.and_then(|made| shared.map(|()| made))
         }
         Ddl::Remade { .. } => bail!("views made again together take the lake's lock themselves"), // (`write::ddl_here`: `remake`)
         Ddl::Staged { name, job, step } => staged(lake, &name, &job, step, by).await,
@@ -4832,6 +4835,14 @@ async fn made_over(lake: &Lake, here: &str, then: Ddl, meant: Option<Meant>, sai
     Ok(made)
 }
 
+/// The shares that hand out a materialized view's tables: a replace keeps them (`shares::given_back`).
+async fn shared_of(lake: &Lake, name: &str) -> Result<Vec<(String, Vec<crate::shares::Shared>)>> {
+    match materialized_entry(lake, name).await? {
+        Some((entry, view)) => crate::shares::handing_out(lake, &view_tables(&entry, &view)).await,
+        None => Ok(vec![]),
+    }
+}
+
 /// Views as they were before a `Remade` (`remake`).
 #[derive(Default)]
 struct Were {
@@ -5522,8 +5533,8 @@ pub(crate) async fn readers_through(lake: &Lake, name: &str, follow: &[&str]) ->
 /// `here` as a rename moves them (`renaming`). Nothing reads `here` missing or half made, and a node that stops before the commit
 /// leaves `here` as it was. `here` may be a materialized view or a plain view, whose query the commit deletes.
 /// Grants, comments and indexes on `here` are untouched: `view_dropping` takes no `cm/`, `ab/`, `ix/` or `u/` key, and `followers`,
-/// `users::tables_renamed` and `moved` match only `staged`, which has none. A share that hands out `here` loses it, as a replace's
-/// drop takes it out of the shares. `staged`'s id moves with it (J5a: its marks stay under it), and the marks of `here`'s old view
+/// `users::tables_renamed` and `moved` match only `staged`, which has none. A share that hands out `here` hands out the
+/// new one (`shares::given_back`), as the replace's drop takes it out of them. `staged`'s id moves with it (J5a: its marks stay under it), and the marks of `here`'s old view
 /// go with `view_dropping`'s `gone`. The new view publishes from `staged`'s folder, not `here`'s, so a view that publishes stays on
 /// today's replace path (M1b).
 pub(crate) async fn swap_in(lake: &Lake, here: &str, staged: &str) -> Result<Value> {
@@ -5541,6 +5552,7 @@ pub(crate) async fn swap_in(lake: &Lake, here: &str, staged: &str) -> Result<Val
         }
     };
     let staged_runs = runs_held(lake, staged, &entry, &view, "replace").await?;
+    let shared = crate::shares::handing_out(lake, &freed).await?;
     // (`staged`'s move comes before the drop's read, so the drop reads the catalog under the hold `renaming` takes)
     let Renaming { mut puts, mut gone, kept, renames, producers, held, readers } = renaming(lake, staged, here, &entry, view, &[], &[], &freed).await?;
     let mut dropping = match here_view.is_some() {
@@ -5559,6 +5571,7 @@ pub(crate) async fn swap_in(lake: &Lake, here: &str, staged: &str) -> Result<Val
     if let Some(d) = dropping {
         d.dropped(lake).await;
     }
+    crate::shares::given_back(lake, &shared).await?;
     let renames: Vec<(&str, &str)> = renames.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
     after_moved(lake, &renames, &producers);
     drop((held, here_runs, staged_runs));
