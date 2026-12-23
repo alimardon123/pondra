@@ -2015,6 +2015,46 @@ async fn a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log() {
     }
 }
 
+/// A steady load of small writes costs the bucket few writes besides its log's: the catalog is flushed by its log's files, which the
+/// commits made during one PUT share, not by its commits (`Catalog::checkpoint_due`: each second before, from 32 commits a second),
+/// and a round's few rows are folded into one file, not one a node (`tier::FOLD_EACH`).
+#[tokio::test(start_paused = true)]
+async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.set_start(|s| s.tier_secs = 10.0);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE events (writer BIGINT, seq BIGINT)").await.unwrap();
+        for m in 1..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader knows the three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap();
+        (0..3).for_each(|m| c.faults(m).far(Duration::from_millis(200))); // (from now on each call is listed: `Faults::trips`)
+        tokio::time::sleep(Duration::from_secs(5)).await; // (the followers counted by then: their copies acknowledge, `Catalog::set_members`)
+        let (began, load) = (crate::clock::now(), Duration::from_secs(40));
+        let writer = |w: usize| {
+            let c = &c;
+            async move {
+                let mut n = 0;
+                while began.elapsed() < load {
+                    c.sql(w % 3, &format!("INSERT INTO events VALUES ({w}, {n})")).await.unwrap();
+                    n += 1;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                n
+            }
+        };
+        let commits: usize = futures::future::join_all((0..8).map(writer)).await.iter().sum();
+        let trips: Vec<String> = (0..3).flat_map(|m| c.faults(m).trips(began)).collect();
+        let puts = |what: &str| trips.iter().filter(|t| t.contains(&format!("Put lake/{what}"))).count();
+        let (log, flushes, files) = (puts("catalog/wal/"), puts("catalog/compacted/"), puts("data/events/"));
+        println!("seed {seed}: {commits} commits in {load:?}: {log} log files, {flushes} catalog files, {files} of the table's");
+        assert!(commits as u64 > 32 * load.as_secs(), "seed {seed}: {commits} commits: fewer than would have flushed the catalog each second");
+        assert!((1..=14).contains(&flushes), "seed {seed}: {flushes} catalog files in {load:?}: one in five seconds, and their merges\n{}", trips.join("\n"));
+        assert!((1..=5).contains(&files), "seed {seed}: {files} files of the table in {load:?}: one a round\n{}", trips.join("\n"));
+    }
+}
+
 /// A REVOKE on the leader ends a stream its follower serves, with the commit that revokes (step 6 piece 4): the follower's
 /// rights version moves as it applies the leader's frame, which wakes the stream (`rights::follow_until`). On the sim's
 /// clock no poll's second passes; before, the stream asked once a second.
