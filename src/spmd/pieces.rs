@@ -206,15 +206,18 @@ impl Pieces for Members {
 
     // (another member's is streamed onto this node's disk piece by piece, never held whole in memory)
     fn take(&self, job: &Arc<Job>, here: &Arc<NodeState>, sh: &Shuffle, from: &Source, k: usize, to: usize, part: Option<usize>, parts: usize) -> Result<Vec<Fill>> {
+        // (its step may not have put them yet: `spmd::bucket`. One of an earlier run of steps has, before this step was sent: a
+        // member without them started again since, and waiting for them held the query the whole `WAITED`. A stand-in puts them now)
+        let waits = sh.streamed && (from.key != sh.id || job.at_once(sh.step, k));
         if from.member == sh.me && from.key == sh.key() {
-            return match sh.streamed {
+            return match waits {
                 true => later(job, here, k, to, part, parts),
                 false => whole(job, one(kept(job, k, to)?, part), part, parts),
             };
         }
         let (asks, (node, key)) = (here.clone(), (from.host.clone(), from.key.clone())); // (member `from.member`'s part, or its stand-in's: `Shuffle::sources`)
         let only = part.map(|q| format!("&part={q}")).unwrap_or_default();
-        let wait = if sh.streamed { "&wait=true" } else { "" }; // (its step may not have put them yet: `spmd::bucket`)
+        let wait = if waits { "&wait=true" } else { "" };
         let path = format!("/cluster/shuffle?id={key}&exchange={k}&to={to}{only}{wait}");
         let label = format!("{node}{}", key.strip_prefix(sh.id.as_str()).unwrap_or_default()); // (a stand-in's part, apart from its host's own: `node~2`)
         filled(job, here, sh, k, to, &label, part, parts, None, Some(node.clone()), async move {

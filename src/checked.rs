@@ -24,6 +24,7 @@ use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::sort_properties::ExprProperties;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
@@ -357,7 +358,7 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
                     .collect::<Result<Exprs>>()?;
                 let order = all(&parts.order_by_exprs, &input, &mut here)?;
                 any |= here;
-                Ok(match here.then(|| a.with_new_expressions(args, order)).flatten() {
+                Ok(match here.then(|| remade(a, args, order)).flatten() {
                     Some(new) => Arc::new(new),
                     None => Arc::clone(a),
                 })
@@ -409,6 +410,16 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
     Ok(Transformed::yes(new))
 }
 
+/// `a` with new arguments and a new order. DataFusion's own (`with_new_expressions`) forgets that a function was reversed, as
+/// `array_agg(x * 2 ORDER BY id DESC)` is over rows sorted by `id`: it then gave them in the opposite order. A reversed one is
+/// turned back, changed and reversed again.
+fn remade(a: &AggregateFunctionExpr, args: Exprs, order: Exprs) -> Option<AggregateFunctionExpr> {
+    match a.is_reversed() {
+        false => a.with_new_expressions(args, order),
+        true => a.reverse_expr()?.with_new_expressions(args, order)?.reverse_expr(),
+    }
+}
+
 /// A window's functions with their arguments, partitions and orders checked, over `input`'s rows. DataFusion rebuilds a
 /// sliding aggregate's (`with_new_expressions`, its FILTER kept); a plain aggregate's is made again from its parts where it has
 /// no FILTER (which DataFusion doesn't show: its Debug text says), and a function's of its own (`lag(x + 1)`) from its
@@ -428,7 +439,7 @@ fn windows(ws: &[Arc<dyn WindowExpr>], input: &Schema, any: &mut bool) -> Result
                 let a = p.get_aggregate_expr();
                 let a_sorts = all(a.order_bys().iter().map(|s| &s.expr), input, &mut here)?;
                 let unfiltered = format!("{p:?}").ends_with("filter: None }");
-                a.with_new_expressions(args, a_sorts).filter(|_| unfiltered).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
+                remade(a, args, a_sorts).filter(|_| unfiltered).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
             } else if let Some(s) = w.as_any().downcast_ref::<StandardWindowExpr>() {
                 let func = s.get_standard_func_expr();
                 let made = match func.as_any().downcast_ref::<WindowUDFExpr>() {

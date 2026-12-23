@@ -648,7 +648,7 @@ pub(crate) fn picks_by_system_columns(plan: &LogicalPlan) -> bool {
 /// `e` with each column of `schema` replaced by what `f` gives its place; None if one has nothing.
 fn subst(e: &Expr, schema: &DFSchema, f: &dyn Fn(usize) -> Option<Expr>) -> Option<Expr> {
     let mut whole = true;
-    let out = e.clone().transform_up(|x| {
+    let out = crate::optimize::expr_up(e.clone(), &mut |x| {
         if let Expr::Column(c) = &x {
             match schema.index_of_column(c).ok().and_then(|j| f(j)) {
                 Some(r) => return Ok(Transformed::yes(r)),

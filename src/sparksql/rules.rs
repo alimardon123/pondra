@@ -52,14 +52,15 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
         (3, "make_interval($_1, $_2, $_3, 0, 0, 0, 0)"), (4, "make_interval($_1, $_2, $_3, $_4, 0, 0, 0)"), (5, "make_interval($_1, $_2, $_3, $_4, $_5, 0, 0)"),
         (6, "make_interval($_1, $_2, $_3, $_4, $_5, $_6, 0)"), (7, "make_interval($_1, $_2, $_3, $_4, $_5, $_6, $_7)"),
     ]),
+    // (a pattern is Java's, whose `.` stops at a newline and whose `^` and `$` are the text's ends: the flag `p`)
     // (`split(x, regex[, limit])`: each match marked with U+0001 and the text cut there (text that holds U+0001 is refused,
     // never cut in the wrong place); a limit above 0 keeps that many parts, the last the rest of the text (each match marked
     // on both sides, the parts after the (n-1)th joined back), 0 or below every part. pondra.spark's F calls it too.)
     ("spark_split", &[
-        (2, "CASE WHEN $_1 = '' THEN make_array('') ELSE string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1)) END"),
-        (3, "CASE WHEN $_1 = '' THEN make_array('') WHEN $_3 <= 0 OR array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1))) <= $_3 THEN string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1)) \
-             ELSE array_append(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'g'), chr(1)), 1, $_3 - 1), \
-             array_to_string(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), ('(' || $_2 || ')'), chr(1) || '$1' || chr(1), 'g'), chr(1)), 2 * $_3 - 1, CAST(array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), ('(' || $_2 || ')'), chr(1) || '$1' || chr(1), 'g'), chr(1))) AS BIGINT)), '')) END"),
+        (2, "CASE WHEN $_1 = '' THEN make_array('') ELSE string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1)) END"),
+        (3, "CASE WHEN $_1 = '' THEN make_array('') WHEN $_3 <= 0 OR array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1))) <= $_3 THEN string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1)) \
+             ELSE array_append(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1)), 1, $_3 - 1), \
+             array_to_string(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1) || '\\&' || chr(1), 'gp'), chr(1)), 2 * $_3 - 1, CAST(array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1) || '\\&' || chr(1), 'gp'), chr(1))) AS BIGINT)), '')) END"),
     ]),
     // (ln of 1 + x alone loses a small x's digits: the log is scaled by x over the part of 1 + x that was kept; NULL at -1
     // and below)
@@ -94,11 +95,11 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     ("spark_date_from_unix_date", &[(1, "date_add(CAST('1970-01-01' AS DATE), CAST($_1 AS INT))")]),
     ("spark_timestamp_millis", &[(1, "to_timestamp_millis($_1)")]),
     ("spark_timestamp_micros", &[(1, "to_timestamp_micros($_1)")]),
-    ("spark_rlike", &[(2, "regexp_like($_1, $_2)")]),
-    // (every match, as Java's replaceAll; from a position, the text before it kept as it is)
-    ("spark_regexp_replace", &[(3, "regexp_replace($_1, $_2, $_3, 'g')"), (4, "(substring($_1, 1, $_4 - 1) || regexp_replace(substring($_1, $_4), $_2, $_3, 'g'))")]),
+    ("spark_rlike", &[(2, "regexp_like($_1, $_2, 'p')")]),
+    // (every match, as Java's replaceAll, a group named as Java names it; from a position, the text before it kept as it is)
+    ("spark_regexp_replace", &[(3, "regexp_replace($_1, $_2, spark_replacement($_3), 'gp')"), (4, "(substring($_1, 1, $_4 - 1) || regexp_replace(substring($_1, $_4), $_2, spark_replacement($_3), 'gp'))")]),
     // (the first match, whole, or NULL: Pondra's first group, with the pattern in one more)
-    ("spark_regexp_substr", &[(2, "CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE regexp_match($_1, '(' || $_2 || ')')[1] END")]),
+    ("spark_regexp_substr", &[(2, "CASE WHEN $_1 IS NULL OR $_2 IS NULL THEN NULL ELSE regexp_match($_1, '(' || $_2 || ')', 'p')[1] END")]),
     ("spark_count_if", &[(1, "count(CASE WHEN $_1 THEN 1 END)")]), // (the rows it is true for)
     // (the x at the greatest or least y, a NULL x too: Spark's; Pondra's max_by is DuckDB's, which leaves a NULL x out)
     ("spark_max_by", &[(2, "first_value(CASE WHEN $_2 IS NOT NULL THEN $_1 END ORDER BY $_2 DESC NULLS LAST)")]),
@@ -531,7 +532,7 @@ mod tests {
         assert_eq!(w("SELECT spark_last(a ORDER BY b) FROM t"), "SELECT last_value(a ORDER BY b) FROM t");
         assert_eq!(w("SELECT spark_e()"), "SELECT exp(1.0)");
         // (`||`, not concat, which skips a NULL: any NULL argument is NULL, as Spark's; 12-04 audit M6)
-        assert_eq!(w("SELECT spark_regexp_replace(a, 'b', 'X', 3) FROM t"), "SELECT (SUBSTRING(a, 1, 3 - 1) || regexp_replace(SUBSTRING(a, 3), 'b', 'X', 'g')) FROM t");
+        assert_eq!(w("SELECT spark_regexp_replace(a, 'b', 'X', 3) FROM t"), "SELECT (SUBSTRING(a, 1, 3 - 1) || regexp_replace(SUBSTRING(a, 3), 'b', spark_replacement('X'), 'gp')) FROM t");
         // (a lambda's parameters bound to the zip's fields; an inner rule's lambda first, the outer's of a name past it)
         assert_eq!(w("SELECT spark_transform(a, (x, i) -> x + i) FROM t"),
                    "SELECT CASE WHEN a IS NULL THEN NULL ELSE array_transform(arrays_zip(a, range(0, cardinality(a))), __spark0 -> (__spark0['1'] + __spark0['2'])) END FROM t");

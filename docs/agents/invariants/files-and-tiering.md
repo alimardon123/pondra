@@ -189,3 +189,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    snapshot tells by it that the files hold rows it must not see. And past `--backlog` the folds take the lock as they did
    (`Sequencer::behind`): what holds back the writes that take it, whom the sequencer's pause lets by (283). One tier step at a
    time (`App::folding`). `cargo test --lib a_fold_runs_outside a_fold_lands_beside`, `harness.py backpressure`
+527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
+   what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
+   that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they
+   point at for as long as they last (`shares::readers`), a published table's folder its metadata though its own files are
+   gone, and a branch's backup restored its base's files (`backup::BASES`). A write whose files may have waited past the
+   sweep's day looks that each is there as it is recorded (`adopt::still_there`, 54000). `cargo test --lib the_sweep_keeps`,
+   `a_file_let_go_of_stays`, `a_write_whose_first_files_the_sweep_took`.

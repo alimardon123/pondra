@@ -22,7 +22,7 @@ use datafusion::arrow::compute::{try_binary, try_unary};
 use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, DecimalType, Field, FieldRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{exec_err, plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
@@ -348,7 +348,7 @@ impl AnalyzerRule for Quotients {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        plan.transform_up_with_subqueries(|plan| {
+        crate::optimize::plans_told(plan, &mut |plan| {
             if !crate::optimize::wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no division in it)
             }
@@ -357,9 +357,9 @@ impl AnalyzerRule for Quotients {
                 schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
             }
             let names = NamePreserver::new(&plan); // (a column keeps the name its expression gave it)
-            let t = plan.map_expressions(|e| {
+            let t = crate::optimize::exprs_mapped(plan, &mut |e| {
                 let name = names.save(&e);
-                Ok(e.transform_up(|e| division(e, &schema))?.update_data(|e| name.restore(e)))
+                Ok(crate::optimize::expr_up(e, &mut |e| division(e, &schema))?.update_data(|e| name.restore(e)))
             })?;
             if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) } // (a node above reads the types its columns have now)
         })

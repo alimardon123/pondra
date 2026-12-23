@@ -399,15 +399,16 @@ async fn provider_token(lake: &Lake, token: &str) -> Option<Result<Claimed>> {
 
 // ---------------------------------------------------------------- statements
 
-/// `REVOKE … WHERE c` of a user or role that holds these privileges on `on` by other filters only: refused, naming them,
-/// since the rows they give would still be read after an answer that says "revoked". One that holds none of them is
-/// answered as a privilege not held is: nothing changes.
+/// `REVOKE … WHERE c` of a user or role that holds one of these privileges on `on` by other filters only: refused, naming
+/// them, since the rows they give would still be read after an answer that says "revoked". A privilege that isn't held is
+/// answered as without a WHERE: nothing changes.
 fn filter_held(u: &User, who: &str, privileges: &[Privilege], on: &On, rows: &str) -> Result<()> {
-    let held: Vec<&Grant> = u.grants.iter().filter(|x| privileges.contains(&x.privilege) && x.on == *on).collect();
-    if held.is_empty() || held.iter().any(|x| crate::row_filter::same(x.rows.as_deref(), Some(rows))) {
+    let held = |p: &Privilege| u.grants.iter().filter(|x| x.privilege == *p && x.on == *on).collect::<Vec<&Grant>>();
+    let others: Vec<&Grant> = privileges.iter().map(held).filter(|held| !held.iter().any(|x| crate::row_filter::same(x.rows.as_deref(), Some(rows)))).flatten().collect();
+    if others.is_empty() {
         return Ok(());
     }
-    let grants: Vec<String> = held.iter().map(|x| format!("{} {}", x.privilege.word().to_uppercase(), x.rows.as_ref().map_or("of every row".into(), |c| format!("WHERE {c}")))).collect();
+    let grants: Vec<String> = others.iter().map(|x| format!("{} {}", x.privilege.word().to_uppercase(), x.rows.as_ref().map_or("of every row".into(), |c| format!("WHERE {c}")))).collect();
     Err(crate::codes::coded("42704", format!("{who} has no such grant WHERE {rows}, but {}: name that one's condition, or leave WHERE out to take back every one", grants.join(", "))))
 }
 
@@ -2677,6 +2678,13 @@ mod tests {
                 "42704: ann has no such grant WHERE dept = 'hr', but SELECT WHERE owner = current_user, SELECT of every row: name that one's condition, or leave WHERE out to take back every one"
             );
             run("REVOKE UPDATE ON t FROM ann WHERE dept = 'hr'").await?;
+            // (each privilege by its own filters: one held by another filter only refuses the statement, and nothing is taken)
+            run("GRANT UPDATE ON t TO ann WHERE dept = 'eng'").await?;
+            assert_eq!(
+                said(run("REVOKE SELECT, UPDATE ON t FROM ann WHERE owner = current_user").await),
+                "42704: ann has no such grant WHERE owner = current_user, but UPDATE WHERE dept = 'eng': name that one's condition, or leave WHERE out to take back every one"
+            );
+            run("REVOKE UPDATE ON t FROM ann").await?;
             assert_eq!(held().await?, vec![("select".into(), "k,dept".into(), "owner = current_user".into()), ("select".into(), "".into(), "".into())]);
             let shown = tables(&lake, &crate::auth::Principal::node().scope).await?;
             let grants = &shown.iter().find(|(n, _)| *n == "grants").expect("pondra.grants").1;

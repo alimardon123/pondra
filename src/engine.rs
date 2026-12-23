@@ -275,11 +275,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::join_using::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
-        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::join_using::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -352,6 +352,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add::<crate::auth::Guesses>();
             states.add::<crate::app::Retention>();
             states.add::<crate::backup::Tended>();
+            states.add::<crate::files::Looked>();
             states.add::<crate::host::MeasureViews>();
             states.add::<crate::ddl::Attached>();
             states.add::<crate::audit::Audit>();
@@ -376,7 +377,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")]
         r.section_mut::<crate::records::Rights>().add(crate::protect::RIGHTS);
         #[cfg(feature = "lake")] // (who still reads a lake's old files: `pins`)
-        for p in [crate::branch::readers(), crate::tasks::readers(), crate::rerun::readers(), crate::readings::readers()] {
+        for p in [crate::branch::readers(), crate::tasks::readers(), crate::rerun::readers(), crate::readings::readers(), crate::shares::readers()] {
             r.section_mut::<crate::pins::Pins>().add(p);
         }
         #[cfg(feature = "lake")] // (what the catalog keeps with its entries: the folders each table uses)
@@ -462,6 +463,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::hll::register(&ctx); // approx_distinct, hll_accumulate, hll_combine, hll_estimate: Pondra's own, over the stable hash (before dialect_fns: duck_list_aggs copies the session's approx_distinct)
     crate::quantile_sketch::register(&ctx); // approx_percentile_cont and approx_median (over DataFusion's), approx_percentile_accumulate, approx_percentile_combine, approx_percentile_estimate: Pondra's own sketch (before dialect_fns, as hll's)
+    crate::ordered_aggs::register(&ctx); // array_agg: a DISTINCT one in the order it asks for
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
     ctx.register_udf(crate::pg_regex::substring()); // pondra_substring(x, p): substring(x FROM p), planned in Substrings below
@@ -586,11 +588,18 @@ impl ExprPlanner for Substrings {
     }
 
     /// DuckDB's `'hello'[1]` and `'hello'[2:3]`: a string's characters by place, as a list's are, from 1 (from the end
-    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's DataFusion's.
+    /// where negative), both ends in; a JSON column's subscripts are `pg_json`'s, a list's and a map's DataFusion's, but for
+    /// those `duck_lists::subscript` and `duck_structs::subscript` take.
     fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
         use datafusion::functions::unicode::expr_fn::character_length;
         use datafusion::logical_expr::{lit, when, GetFieldAccess};
-        let text = e.expr.to_field(schema).is_ok_and(|(_, f)| {
+        let field = e.expr.to_field(schema).map(|(_, f)| f);
+        match field.as_ref().map(|f| f.data_type()) {
+            Ok(DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => return Ok(crate::duck_lists::subscript(e)),
+            Ok(DataType::Map(entries, _)) => return Ok(crate::duck_structs::subscript(e, entries, schema)),
+            _ => {}
+        }
+        let text = field.is_ok_and(|f| {
             matches!(f.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
                 && !f.metadata().get(crate::column_types::MARK).is_some_and(|m| matches!(m.as_str(), "json" | "jsonb"))
         });
@@ -784,12 +793,27 @@ pub(crate) async fn planned_from(ctx: &SessionContext, sql: &str, tree: Option<&
     Ok(planned_with(ctx, sql, tree).await?.0)
 }
 
+/// When a statement began, in the settings of a session that runs a part of it: another node's, whose own start is later.
+/// Every part's `now()` is this one, as one node's is: each member's own gave an INSERT … SELECT now() a time per node, a
+/// `WHERE day = current_date` at midnight two days' halves, and a stand-in's rows other partitions than the first try's.
+pub struct Began(pub chrono::DateTime<chrono::Utc>);
+
+/// A copy of `ctx`'s state to plan a statement with: its `now()` is this moment, or the statement's start where the session
+/// says one (`Began`).
+pub(crate) fn state_of(ctx: &SessionContext) -> datafusion::execution::SessionState {
+    let mut state = ctx.state();
+    if let Some(at) = state.config().get_extension::<Began>() {
+        state.execution_props_mut().query_execution_start_time = Some(at.0);
+    }
+    state
+}
+
 /// `planned_from`'s plan with the state it was planned with: the one copy of the session's state this statement takes
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
     #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
-    let mut state = ctx.state();
+    let mut state = state_of(ctx);
     #[cfg(feature = "lake")]
     crate::telemetry::carry(&mut state); // (the statement's open span, if it has one, for the plan's tasks: a model call's child span)
     Ok((planned_in(&state, sql, tree).await?, state))
