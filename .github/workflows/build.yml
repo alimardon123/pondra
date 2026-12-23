@@ -424,6 +424,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.web == 'true' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read # (main's module as CI last measured it: tools/web_wasm_line.py reads the runs' wasm-bytes)
@@ -481,6 +482,7 @@ jobs:
     strategy:
       matrix: ${{ fromJSON(needs.plan.outputs.linux) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ needs.plan.outputs.profile == 'release' && 45 || 90 }} # (each job's limit is about twice the longest it took, 12-20 to 12-23: a slow machine's job ends, and the train runs it again, train.py)
     defaults:
       run:
         shell: bash
@@ -644,6 +646,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.others) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash # (Git Bash on Windows)
@@ -663,6 +666,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.measure != '' }}
     name: linux-x64 release size
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read # (tools/size_line.py reads the cars' size-linux-x64-release)
@@ -716,6 +720,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.unit == 'true' && !contains(needs.plan.outputs.passed, '|unit tests|') }}
     name: unit tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
     steps:
@@ -748,6 +753,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.host == 'true' }}
     name: a node in a host's process
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
     steps:
@@ -791,7 +797,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' }}
     name: lean build
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ needs.plan.outputs.profile == 'release' && 45 || 90 }} # (linux-x64's, which it waits for)
     permissions:
       contents: read
       actions: read # (linux-x64's job and its packages, waited for below)
@@ -828,13 +834,13 @@ jobs:
           NAME: ${{ needs.plan.outputs.packages }}-linux-x64
         run: |
           # (when linux-x64 fails there is nothing to try it against, and the run is red by that job)
-          for _ in $(seq 100); do
+          for _ in $(seq 170); do
             if [ -n "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$NAME" --jq '.artifacts[0].id // empty')" ]; then echo built=true >> "$GITHUB_OUTPUT"; exit 0; fi
             ended=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "linux-x64") | .conclusion // empty' || true) # (asked again when the API can't say)
             if [ -n "$ended" ] && [ "$ended" != success ]; then echo "::notice::linux-x64 ended $ended: no full build to try the lean one against"; exit 0; fi
             sleep 30
           done
-          echo "::error::no $NAME after 50 minutes" && exit 1
+          echo "::error::no $NAME after 85 minutes" && exit 1
       - uses: actions/download-artifact@v7 # (this run's own: the full build)
         if: steps.full.outputs.built == 'true'
         with:
@@ -858,7 +864,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.suite) }} # (the parts what the change touches needs: plan)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 35
     env:
       PONDRA_BIN: ${{ github.workspace }}/bin/pondra
     steps:
