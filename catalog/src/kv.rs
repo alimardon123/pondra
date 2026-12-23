@@ -52,6 +52,8 @@ pub trait Viewed: Send {
     fn behind(&self) -> u64;
     /// The writer of the log's next file has the store's upkeep to do (`Kv::crowded`).
     fn due(&self) -> bool;
+    /// Whoever opens it takes no term: `by` says when a file of its may go out (ADR-098).
+    fn unled(&mut self, by: Arc<crate::unled::Unled>);
     /// The store as a leader opens it, over this view of it.
     fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>;
 }

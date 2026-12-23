@@ -52,7 +52,7 @@ fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: D
 pub(super) const WAL: &str = "catalog/wal";
 
 /// The path of WAL file `id`: `catalog/wal/{id:020}.sst`.
-pub(super) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
+pub(crate) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
 
 /// The number of a WAL file, if `at` is one of the catalog's, by its name and its place.
 pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {

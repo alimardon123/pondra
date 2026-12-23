@@ -12,6 +12,7 @@ use crate::ledger::Charged;
 use crate::memory_lake::MOVING;
 use crate::node_state::NodeState;
 use crate::store::Store;
+use crate::unled::Unled;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -44,6 +45,7 @@ struct Seen {
     last: u64,
     seed: Bytes,
     names: Vec<Name>,
+    unled: Option<Arc<Unled>>,
 }
 
 /// The catalog as a reader of one view sees it: the newest snapshot, with the log after its mark laid over it, and the
@@ -64,7 +66,7 @@ async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
         unmoved(store)
     );
     let (names, _, all, log) = read.filter(|_| unmoved)?;
-    Some(Seen { all, last: log.last, seed: log.seed?, names })
+    Some(Seen { all, last: log.last, seed: log.seed?, names, unled: None })
 }
 
 /// The lake has no torn move's mark (`MOVING`): a move to it that didn't finish leaves one.
@@ -82,6 +84,8 @@ impl kv::Viewed for Seen {
     fn behind(&self) -> u64 { self.last.saturating_sub(newest(&self.names)) }
 
     fn due(&self) -> bool { folds(self.last, self.last + 1) }
+
+    fn unled(&mut self, by: Arc<Unled>) { self.unled = Some(by) }
 
     fn open(self: Box<Self>, store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
         Box::pin(async move { open(*self, store, &lake, cache_dir, local, node).await })
@@ -102,10 +106,10 @@ async fn open(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, 
 
 /// `open`, as the concrete log writer (the tests look into its state).
 async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<LogWriter>, Error> {
-    let Seen { all, last, seed, names } = view;
+    let Seen { all, last, seed, names, unled } = view;
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
-    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1 });
+    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1, unled });
     let snapshotted = newest(&names);
     let db = slate::staged(staged.clone(), lake, &node).await?;
     Ok(Arc::new(LogWriter {
@@ -137,6 +141,7 @@ struct Staged {
     lake: Store,
     put: Put,
     first: u64,
+    unled: Option<Arc<Unled>>, // a writer that took no term: when a log file may go out, and be believed
 }
 
 /// The lake's log file a path of the staged database is, with its number there; None for anything that stays in memory.
@@ -157,8 +162,14 @@ impl ObjectStore for Staged {
     async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
         match lake_file(self.first, at) {
             Some((lake_at, id)) => {
+                if let Some(unled) = &self.unled {
+                    unled.before_a_file().await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })?;
+                }
                 self.put.trying(id);
                 let put = self.lake.put_opts(&lake_at, body, opts).await?;
+                if let Some(unled) = &self.unled {
+                    unled.after_a_file().await;
+                }
                 self.put.landed(id);
                 Ok(put)
             }
