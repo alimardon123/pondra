@@ -93,6 +93,11 @@ same id is a new write.
   </TabItem>
 </Tabs>
 
+A **script** takes a job too, and each of its statements lands once under it. Send a script again after it stopped half way, and
+what ran does nothing more while the rest runs: a `DELETE` that found nothing doesn't take the rows a later `INSERT` of the script
+wrote, a `CREATE TABLE` isn't refused for the table it made, and a `BEGIN … COMMIT` that committed isn't applied again. A statement
+whose `RETURNING` rows went with the first answer is passed over, unless it is the script's last: then the script is refused, naming it.
+
 The same idea covers the rest:
 
 - **`pondra sql`** takes its job id from `PONDRA_JOB` and keeps it across a restart.

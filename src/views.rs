@@ -357,7 +357,7 @@ pub fn code_for_caller<T>(scope: &crate::rights::Scope, text: impl FnOnce() -> T
 pub fn producers(job: &str) -> Vec<String> {
     let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
     p.extend(["expect", "rejects"].map(|kept| format!("fill:{job}:{kept}")));
-    p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job))]);
+    p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job)), crate::rerun::tick_mark(job)]);
     p.extend(Matches::producers(job));
     p
 }
@@ -670,7 +670,7 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
     if let Some(c) = n.key.iter().chain(n.sequence_by.iter()).find(|c| !has(c)) {
         bail!("{c}: {} name columns the view's query gives", said());
     }
-    if let Some(c) = [crate::rerun::CHANGED, "__newest", DELETE].into_iter().find(|c| has(c)) {
+    if let Some(c) = columns.iter().find(|c| [crate::rerun::CHANGED, "__newest", DELETE].contains(&c.as_str()) || c.starts_with(crate::rerun::PLACED)) {
         bail!("{c} is a name a view of each key's newest row keeps for itself: name your column something else");
     }
     if let Some(v) = versions {
@@ -690,8 +690,8 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
         crate::engine::sql(&ctx, &planned).await.ok().map(|_| q)
     };
     if n.sequence_by.is_none() {
-        if let Some(changed) = crate::rerun::with_changed(sql) {
-            if let Some(q) = plans(n.query(sql, &columns, Some(&changed))).await {
+        if let Some((changed, tables)) = crate::rerun::with_changed(sql) {
+            if let Some(q) = plans(n.query(sql, &columns, Some((&changed, tables)))).await {
                 return Ok(q);
             }
         }
@@ -872,30 +872,52 @@ pub(crate) struct Apart {
     /// The tables it reads, by their names there (each may be read apart too: a query read at a moment, of a table's changes).
     pub tables: Vec<String>,
     said: String,
-    /// Whether what it gives may change with no row of the table the view follows.
-    moves: bool,
+    /// What it was read at; None for a table's changes.
+    at: Option<crate::past_names::Spec>,
+}
+
+impl Apart {
+    /// Whether what it gives may change with no row of the table the view follows: a table's changes, a moment worked out from the
+    /// clock, or one still to come.
+    pub(crate) async fn moves(&self, lake: &Lake, scope: &crate::rights::Scope) -> bool {
+        match &self.at {
+            None => true,
+            Some(at) => crate::app::moves(&self.said) || crate::past::ahead(lake, at, scope).await,
+        }
+    }
 }
 
 /// `name` as the front names `changes(t)`, `t AT (…)` and `(SELECT …) AT (…)`: None for a table read as it is.
 pub(crate) fn apart(name: &str) -> Option<Apart> {
     if let Some(t) = name.strip_prefix(crate::change_feed::PREFIX) {
-        return Some(Apart { tables: vec![t.into()], said: format!("changes({t})"), moves: true });
+        return Some(Apart { tables: vec![t.into()], said: format!("changes({t})"), at: None });
     }
     let spec = crate::past_names::Spec::of(name.starts_with("at:").then_some(name)?).ok()?;
     let said = crate::past_names::spelled(&format!("\"{name}\""));
     let tables = match &spec.query {
         Some(q) => crate::spmd::tables(q).unwrap_or_default(), // (its `table` is its alias)
-        None => vec![spec.table],
+        None => vec![spec.table.clone()],
     };
-    Some(Apart { tables, moves: crate::app::moves(&said), said })
+    Some(Apart { tables, said, at: Some(spec) })
 }
 
 /// Why no write's rows say what the query `sql` gives next: it follows a table's changes, or a table as it was, not its
 /// rows as they come, or reads such beside them whose rows move (a join of `changes(t)`, of `t AT (OFFSET => …)`).
-fn reads_apart(sql: &str) -> Option<String> {
-    let first = first_table(sql).ok()?;
-    let read = crate::spmd::tables(sql)?.into_iter().filter_map(|n| apart(&n).filter(|a| a.moves || n == first)).next()?;
-    Some(format!("it reads {}, not a table's rows as they come", read.said))
+async fn reads_apart(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<String> {
+    let (first, through) = crate::query::first_read(sql).ok()?;
+    match through {
+        // (the other side's rows would be added at every write)
+        Some(crate::query::Through::Set) => return Some(format!("it reads {first} through a UNION, EXCEPT or INTERSECT, whose other side's rows are not {first}'s")),
+        Some(crate::query::Through::Recursion) => return Some(format!("it reads {first} through a WITH RECURSIVE, whose rows come of its own rounds")),
+        None => {}
+    }
+    for n in crate::spmd::tables(sql)? {
+        let Some(a) = apart(&n) else { continue };
+        if n == first || a.moves(lake, scope).await {
+            return Some(format!("it reads {}, not a table's rows as they come", a.said));
+        }
+    }
+    None
 }
 
 /// A view's feed (ADR-026): the record a materialized view over another Kafka cluster's topic keeps beside its table
@@ -1060,7 +1082,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     }
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");
     crate::ddl::unclaimed(lake, name).await?;
-    let (source, apart) = (source(lake, sql).await?, reads_apart(sql));
+    let (source, apart) = (source(lake, sql).await?, reads_apart(lake, sql, scope).await);
     if let Some(what) = apart.as_ref().filter(|_| sessions.is_some() || join.is_some()) {
         return Err(coded("0A000", format!("{what}, which a view that cuts sessions or joins streams needs: make {name} from the table itself, or without them")));
     }
@@ -1146,6 +1168,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         joins: crate::rerun::joins(lake, &plan, written, &source, scope).await.map(|_| ()).map_err(|e| format!("{e:#}")),
         ticks: moves.words(lag_secs).is_some(),
         apart,
+        unfollowed: None, // (below, once its way is known)
         kept: kept.as_ref().map(|(_, _, p, _, _, m)| (plain_read.as_ref().unwrap_or(p).clone(), m.clone())).map_err(|e| e.to_string()),
     };
     // (a GROUP BY over joins kept by key at its ticks needs every node to know format::JOINED_KEYS (`rerun::create`): until
@@ -1156,17 +1179,40 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     if let Some(words) = moves.words(lag_secs).filter(|_| waits) {
         crate::routines::heard(crate::answer::Notice::notice(format!("{name} reads more than one table: it is worked out by key at each tick ({words}) once every node runs a release that knows the lake's format {}; until then its whole query runs again at each tick. Make it again then to work it out by key", crate::format::JOINED_KEYS)));
     }
-    let way = crate::rules_of_change::way(&plan, &seen);
+    let mut way = crate::rules_of_change::way(&plan, &seen);
+    // (a view kept from each change that reads a table beside its source no write's rows reach runs whole (`Source::unfollowed`),
+    // and `way` is asked again with that. Only for a plain view that isn't a newest-row one (`looks_up_of` mustn't plan its
+    // query) and isn't scheduled: a view with history, checks, EMIT FINAL or windows looks such a table up as each row
+    // arrives, which the view says once)
+    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && history.is_none();
+    if way.step.is_none() && newest.is_none() && moves.words(lag_secs).is_none() {
+        if let Ok((_, planned, _, _, _, merge)) = &kept {
+            if plain {
+                if let Some(why) = crate::views::unfollowed(lake, Some(name), written, planned, &source, merge, can, !expect.is_empty(), scope, &plan).await? {
+                    seen.unfollowed = Some(why);
+                    way = crate::rules_of_change::way(&plan, &seen);
+                }
+            } else {
+                for t in crate::views::unread_beside(lake, Some(name), written, planned, &source, merge, can, !expect.is_empty(), scope, &plan).await? {
+                    crate::routines::heard(crate::answer::Notice::notice(format!("{name} looks {t} up as each row of {source} arrives: a later change of {t} doesn't reach the rows it has")));
+                }
+            }
+        }
+    }
     let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
     // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
     let scheduled = moves.words(lag_secs).filter(|_| way.step.is_none()).map(|w| (w, crate::rules_of_change::fits_by_key(&plan, &seen), crate::rules_of_change::said(&plan, &source)));
     let cause = way.cause.clone().unwrap_or_default();
     if way.step == Some(Step::Source) {
-        ensure!(plain, "{cause}: make {name} from {source}'s own source, or let it run its query again (no windows, history or checks)");
+        if !plain {
+            return Err(coded("0A000", format!("{cause}: make {name} from {source}'s own source, or let it run its query again (no windows, history or checks)")));
+        }
         return rerun(way.view, way.reason, how).await;
     }
     if way.step == Some(Step::Keyed) {
-        ensure!(plain, "{cause}: let {name} run its query again (no windows, history or checks)");
+        if !plain {
+            return Err(coded("0A000", format!("{cause}: let {name} run its query again (no windows, history or checks)")));
+        }
         return rerun(way.view, way.reason, how).await;
     }
     let (sql, planned, plan, finish, key, merge) = match kept {
@@ -1177,7 +1223,9 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     };
     // (a query that looks across its source's rows, which each write's rows alone can't answer)
     if way.step == Some(Step::Across) {
-        ensure!(plain, "{cause}: a view kept from each write's rows can't answer it, and one that runs its query again can't have windows, EMIT FINAL, history or checks");
+        if !plain {
+            return Err(coded("0A000", format!("{cause}: a view kept from each write's rows can't answer it, and one that runs its query again can't have windows, EMIT FINAL, history or checks")));
+        }
         return rerun(way.view, way.reason, how).await;
     }
     ensure!(newest.is_none(), "{name}: a view of each key's newest row ranks its rows, so it is kept by key or run whole");
@@ -1263,7 +1311,6 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     }
     // (the tables it looks up as writes arrive, once `way` keeps it from each change: a row view of joins and a GROUP BY
     // view of any joins, M18b, M18c, F2. Never read before: a view run again may read what no plan of its tables holds)
-    let can = !partial && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids) && emit.is_none() && keep.is_none() && meta.history.is_none();
     let (rows, looks_up) = looks_up_of(lake, Some(name), written, &planned, &source, &meta.merge, can, !expect.is_empty(), scope).await?;
     if !looks_up.is_empty() {
         crate::format::require(lake, crate::format::RESETS, "a view that joins tables").await?;
@@ -1377,6 +1424,44 @@ pub(crate) async fn followable_tables(lake: &Lake, sql: &str, source: &str, name
     Ok(joined)
 }
 
+/// The tables a view reads beside its source that no write's rows reach, so a change of one says nothing of the rows it
+/// changes here (`Source::unfollowed`): this lake's tables it reads (`rerun::moving_reads`, through stored views, and not at a
+/// moment gone by), less the source, the view itself, the tables `looks_up_of` follows, and those read only under the right
+/// side of an as-of join (`asof_only`).
+pub(crate) async fn unread_beside(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope, plan: &LogicalPlan) -> Result<Vec<String>> {
+    let (read, _) = crate::rerun::moving_reads(lake, written, source, scope).await?;
+    let (_, looks_up) = looks_up_of(lake, name, written, planned, source, merge, can, checks, scope).await?;
+    Ok(read.into_iter().filter(|t| t != source && Some(t.as_str()) != name && !looks_up.contains(t) && !asof_only(plan, t)).collect())
+}
+
+/// Why a view kept from each change can't follow a table it reads beside its source (`Source::unfollowed`): the first one
+/// `unread_beside` finds, in words that say what it is. None when every table it reads is followed.
+pub(crate) async fn unfollowed(lake: &Lake, name: Option<&str>, written: &str, planned: &str, source: &str, merge: &BTreeMap<String, String>, can: bool, checks: bool, scope: &crate::rights::Scope, plan: &LogicalPlan) -> Result<Option<String>> {
+    let left = unread_beside(lake, name, written, planned, source, merge, can, checks, scope, plan).await?;
+    Ok(left.first().map(|t| format!("{t} is read in a subquery, or is a view or a table no write's rows can be matched in, so a change of it says nothing of the rows it changes here")))
+}
+
+/// Whether `plan` reads table `t` only under the right side of an as-of join (`asof::marked`), and in no subquery: such rows
+/// are looked up as they are, which the docs say (the late quotes an as-of join counts), so `t` is not left to run whole for.
+fn asof_only(plan: &LogicalPlan, t: &str) -> bool {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::logical_expr::EmptyRelation;
+    let of = crate::query::table_ref(t);
+    let reads = |p: &LogicalPlan| crate::optimize::any_step(p, &mut |x| crate::rerun::names(x, &of));
+    // (the plan with each as-of join's right side emptied: what is left reads `t` outside those sides, or not at all)
+    let Ok(outside) = crate::optimize::plans_up(plan.clone(), &mut |p| {
+        Ok(match p {
+            LogicalPlan::Join(mut j) if crate::asof::marked(&j) => {
+                let schema = j.right.schema().clone();
+                j.right = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema }));
+                Transformed::yes(LogicalPlan::Join(j))
+            }
+            p => Transformed::no(p),
+        })
+    }) else { return false };
+    reads(plan) && !reads(&outside)
+}
+
 /// The entries of the tables view `name` joined (`View::looks_up`) that no other view joins, and of the keyed table it followed
 /// (`TableMeta::taken_back`) if no other view kept from each change follows it, once it is dropped or detached: their INSERTs,
 /// and that table's changes, are plain appends again.
@@ -1405,6 +1490,15 @@ pub(crate) async fn unlooked(lake: &Lake, name: &str, v: &View) -> Result<Vec<(S
     Ok(puts)
 }
 
+/// Whether two of a split's `keys` are one expression once planned: the first `keys` of the first GROUP BY on the partial
+/// query's way down (a projection over it; the planner adds after them what they determine).
+fn keys_repeat(plan: &LogicalPlan, keys: usize) -> bool {
+    match plan {
+        LogicalPlan::Aggregate(a) => a.group_expr.iter().take(keys).collect::<std::collections::HashSet<_>>().len() < keys,
+        _ => plan.inputs().first().is_some_and(|p| keys_repeat(p, keys)),
+    }
+}
+
 /// A GROUP BY query whose answers need a last step, split (`finish.rs`): the query its table keeps,
 /// planned; how reads finish it, each column as the query types it; and whether it orders or cuts
 /// its answers (ORDER BY, LIMIT).
@@ -1419,6 +1513,11 @@ pub(crate) async fn finished(lake: &Lake, ctx: &datafusion::prelude::SessionCont
     }
     let planned = crate::sys::planned(&split.partial)?;
     let partial = crate::engine::sql(&session_for(lake, &planned, "", None, scope).await?, &planned).await?.logical_plan().clone();
+    // (one column written two ways (`q, b.q`; `q, Q`) is two keys of the split and one value: a table with it twice would keep
+    // a hidden count and refuse every DELETE, so the view is kept whole, as a query that can't be split is)
+    if keys_repeat(&partial, split.keys) {
+        return Ok(None);
+    }
     let schema = std::sync::Arc::new(crate::query::run_schema(ctx, &partial)?.as_arrow().clone());
     // (planned over an empty table of the partial rows: a column typed otherwise than the query's is cast)
     let aux = datafusion::prelude::SessionContext::new_with_state(ctx.state());
@@ -2412,6 +2511,14 @@ pub async fn can_follow_joined(lake: &Lake, table: &str) -> Result<()> {
     marked(lake, &reworked).await
 }
 
+/// A run that takes rows back out of `table` (a view's own run, `rerun::commit`) marks the GROUP BY views that rework
+/// groups of it to take markers first, as `can_follow` does for a change. Unlike `can_follow` it doesn't refuse what can't
+/// follow: a run can't wait for a streaming task to stop following the view, and every run would fail for good.
+pub(crate) async fn mark_followers(lake: &Lake, table: &str) -> Result<()> {
+    let (_, reworked) = follows(lake, table, true, true, &mut vec![]).await?;
+    marked(lake, &reworked).await
+}
+
 /// What follows `table` and can't take its rows' changes, and why: its views, what follows them
 /// (a flow: a row-by-row view's rows change as its source's do; a GROUP BY view's partial rows
 /// taken back arrive as new ones), and its tasks.
@@ -2886,6 +2993,17 @@ pub struct Inline {
 /// (`fill_all`), so a RENAME of that source would have it read under a name that's gone: `ddl::carried_readers` waits for it.
 pub(crate) async fn unfilled(lake: &Lake, entry: &str, v: &View) -> Result<bool> {
     Ok(v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", job_id(entry, v)))).await?.is_none())
+}
+
+/// The mark that view `v` (`entry`) has its first rows: its filling's, or, kept by key, its first run's, which works every group
+/// out. None: it has none to wait for.
+pub(crate) fn first_mark(entry: &str, v: &View) -> Option<String> {
+    let job = job_id(entry, v);
+    match (&v.fill, &v.rerun) {
+        (Some(_), _) => Some(producer_key(&format!("fill:{job}"))),
+        (None, Some(_)) => Some(producer_key(&crate::rerun::producer(job))),
+        (None, None) => None,
+    }
 }
 
 /// Lets go of the inline views (`inline`): a view was made, dropped or changed, so the next commit reads them again, and
@@ -4272,6 +4390,18 @@ mod tests {
         assert!(writing_in(&lake, "WITH vx AS (SELECT 1 AS x) SELECT x FROM vx", &crate::auth::Principal::node().scope).await?.1.is_empty(), "a CTE is no plain view");
         let recursive = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r";
         assert_eq!(w(recursive).await?, recursive);
+        // (its first term's table, or one its rounds join; a set operation's right side where its left reads none; by its own name, never)
+        use crate::query::{first_read, Through};
+        for (sql, read) in [
+            ("WITH RECURSIVE r AS (SELECT x FROM a UNION ALL SELECT r.x + 1 FROM r WHERE r.x < 3) SELECT x FROM r", ("a", Some(Through::Recursion))),
+            ("WITH RECURSIVE r AS (SELECT 1 AS x UNION ALL SELECT a.x FROM r JOIN a ON a.x = r.x + 1) SELECT count(*) AS n FROM (SELECT x FROM r) AS s", ("a", Some(Through::Recursion))),
+            ("SELECT 1 AS x UNION ALL SELECT x FROM a", ("a", Some(Through::Set))),
+            ("SELECT a.x FROM a JOIN (SELECT 1 AS x UNION ALL SELECT 2) AS s ON s.x = a.x", ("a", None)),
+        ] {
+            let (table, through) = first_read(sql)?;
+            assert_eq!((table.as_str(), through), read, "{sql}");
+        }
+        assert_eq!(crate::codes::of(&first_read(recursive).unwrap_err()), "0A000", "no table to follow");
         let pattern = "WITH t AS (SELECT * FROM a WHERE x > 1) SELECT * FROM t MATCH_RECOGNIZE (ORDER BY x PATTERN (b+) DEFINE b AS true) m";
         assert_eq!(w(pattern).await?, pattern, "a pattern reads its CTE as written");
         let write = w("WITH m AS (DELETE FROM a WHERE x > 1 RETURNING *) SELECT x FROM m").await.unwrap_err();

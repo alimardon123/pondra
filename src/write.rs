@@ -239,7 +239,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             Ok((c.to_string(), s.trim().parse()?))
         }).transpose()?;
         schema(&columns)?; // validate types
-        ensure!(columns.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str()) && c != "_old_version"), "{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", crate::text::NAMES.join(", "));
+        columns.iter().try_for_each(|(c, _)| crate::text::column_free(c, !key.is_empty()))?;
         ensure!(merge.values().all(|f| ["sum", "count", "min", "max"].contains(&f.as_str()) || crate::finish::parts(f)), "MERGE: sum, count, min or max"); // (moments: a view's variance, `finish.rs`; an ALTER of its table sends them back)
         ensure!(merge.is_empty() || !key.is_empty(), "MERGE needs a key: a merge table combines the rows of each key");
         ensure!(merge.keys().all(|c| columns.iter().any(|(n, _)| n == c)), "MERGE: columns of the table");
@@ -1010,7 +1010,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::CreateTable(c) => Stmt::Create(Box::new(c)),
         // What a write may say that Pondra doesn't do is refused by name, never read and dropped:
         // INSERT OVERWRITE appended, and RETURNING answered no rows.
-        Statement::Insert(ast::Insert { overwrite: true, .. }) => Stmt::Invalid("INSERT OVERWRITE: write BEGIN; DELETE FROM t; INSERT INTO t …; COMMIT (one commit), or CREATE OR REPLACE TABLE t AS …".into()),
+        Statement::Insert(ast::Insert { overwrite: true, .. }) => Stmt::Refused("0A000", "INSERT OVERWRITE: write BEGIN; DELETE FROM t; INSERT INTO t …; COMMIT (one commit), or CREATE OR REPLACE TABLE t AS …".into()),
         // (the doors that answer rows take RETURNING before they get here: `returning.rs`)
         Statement::Insert(ast::Insert { returning: Some(_), .. }) | Statement::Update(ast::Update { returning: Some(_), .. }) | Statement::Delete(ast::Delete { returning: Some(_), .. }) => {
             debug_assert!(!text.is_empty(), "RETURNING's statement printed");
@@ -1839,7 +1839,7 @@ pub(crate) async fn column_added(lake: &Lake, name: &str, m: &mut TableMeta, col
     ensure!(m.stored(column).is_none(), crate::rules::alter::has_column(name, column));
     // (what `table_def_as` asks of the definition with the column, which a table that is there met but for it)
     let refused = |why: String| definition(anyhow::anyhow!(why));
-    ensure!(!crate::text::NAMES.contains(&column) && column != "_old_version", refused(format!("{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", crate::text::NAMES.join(", "))));
+    crate::text::column_free(column, !m.key.is_empty()).map_err(|e| refused(e.to_string()))?;
     ensure!(m.merge.is_empty(), refused(format!("a merge table combines every column but its key: {column} needs a merge function too ({column} … MERGE sum|count|min|max)")));
     let shown = match place {
         Some(place) => {
@@ -2840,11 +2840,11 @@ pub fn on_node_as<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
 
 /// SQL's CREATE TABLE of a table that's there, as Postgres has it: refused (42P07), left as it is with IF NOT EXISTS. With
 /// OR REPLACE it is replaced by `create_as`: the old table stays until the new one takes its place.
-async fn existing(app: &crate::app::App, c: &ast::CreateTable) -> Result<Option<Value>> {
-    let mut found = there(&app.lake, c).await;
+async fn existing(app: &crate::app::App, c: &ast::CreateTable, job: &str) -> Result<Option<Value>> {
+    let mut found = there(&app.lake, c, job).await;
     if !matches!(found, Ok(None)) {
         seen_here(app).await; // (a table just made or dropped through another node: this one holds it once it holds what its leader had)
-        found = there(&app.lake, c).await;
+        found = there(&app.lake, c, job).await;
     }
     Ok(match found? {
         Some(true) => Some(j!({"table": object(&c.name), "exists": true})),
@@ -3084,15 +3084,18 @@ async fn add_key_on_node(app: &crate::app::App, table: &str, key: &[String], job
     out
 }
 
-/// Is the table a CREATE TABLE names there? None: no; Some(true): leave it (IF NOT EXISTS);
-/// Some(false): replace it (OR REPLACE); otherwise refused.
-async fn there(lake: &Lake, c: &ast::CreateTable) -> Result<Option<bool>> {
+/// Is the table a CREATE TABLE names there? None: no, or `job`'s own, its statement's sent again, which goes on from where it
+/// stopped (its rows may not be in); Some(true): leave it (IF NOT EXISTS); Some(false): replace it (OR REPLACE); otherwise
+/// refused.
+async fn there(lake: &Lake, c: &ast::CreateTable, job: &str) -> Result<Option<bool>> {
     let name = object(&c.name);
     ensure!(!(c.or_replace && c.if_not_exists), "CREATE OR REPLACE TABLE … IF NOT EXISTS: one or the other");
     let (other, table) = crate::ddl::resolve(lake, &name).await?;
     let lake = other.unwrap_or_else(|| lake.arc());
-    if lake.cat.get::<TableMeta>(&table_key(&table)).await?.is_none() {
-        return Ok(None);
+    match lake.cat.get::<TableMeta>(&table_key(&table)).await? {
+        None => return Ok(None),
+        Some(m) if !c.or_replace && m.made_by.as_deref() == Some(job) => return Ok(None),
+        Some(_) => {}
     }
     if !(c.if_not_exists || c.or_replace) {
         return Err(already(&name));
@@ -3622,6 +3625,90 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
 /// INSERT's holds what it awaits and no more: unboxed, an INSERT … SELECT's spread across the nodes (`everywhere`, 259 KB)
 /// made every statement's 264 KB (rust-futures rule 1).
 async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    // (only a job its client named pays for being sent again: no other statement makes this future)
+    match job.as_deref().and_then(|j| marks_of(&stmt, j)) {
+        Some(marks) => Box::pin(run_once(app, stmt, &marks, job, files, by)).await,
+        None => run_here(app, stmt, job, files, by).await,
+    }
+}
+
+/// The marks any of which says that `stmt` ran before under `job`, a name its client gave it: a script or a task's run is sent
+/// again whole, and a statement that ran then must do nothing now, whatever the ones after it did since (a DELETE that found
+/// nothing would delete the rows the script's next INSERT wrote; a CREATE TABLE would be refused for the table it made). The
+/// first is the one left for it when its own writes leave none (`leave_mark`). None: no such job, or a statement with a record
+/// of its own: a DDL (`once_mark`), a replace's steps (`replace.rs`), a file's load (`copy::Load`).
+fn marks_of(stmt: &Stmt, job: &str) -> Option<Vec<String>> {
+    if !client_named(job) || crate::copy::load_of(job).is_some() {
+        return None;
+    }
+    let made = || format!("ddl:{job}:table");
+    let rows = || rows_marks(job);
+    Some(match stmt {
+        Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) if crate::sys::staged_for(&stmt.table()).is_none() => rows().into(),
+        Stmt::Create(c) if !c.or_replace => std::iter::once(made()).chain(rows().into_iter().filter(|_| c.query.is_some())).collect(),
+        Stmt::AddColumn(..) | Stmt::SetOptions(..) | Stmt::AddKey(..) => vec![made()],
+        _ => return None,
+    })
+}
+
+/// The marks a statement's rows leave under `job`: a change's, and its files'.
+fn rows_marks(job: &str) -> [String; 2] { [format!("sql:{job}"), format!("job:{job}")] }
+
+/// The mark that `job`'s CREATE TABLE … AS was undone though its rows were in (their answer was lost).
+fn undone_mark(job: &str) -> String { format!("ddl:{job}:undone") }
+
+/// What the undo of the table `job` made commits beside its drop (`ddl::drop_table`): `undone_mark`, where its rows are marked
+/// as in. Its statement sent again isn't taken for one that ran, with no table there (`run_once`): it is refused (`rows_let_go`).
+pub(crate) async fn undone(lake: &Lake, job: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    for m in rows_marks(job) {
+        if lake.cat.get::<u64>(&producer_key(&m)).await?.unwrap_or(0) > 0 {
+            return Ok(crate::log::own_mark(&undone_mark(job), crate::log::now_ms()));
+        }
+    }
+    Ok(vec![])
+}
+
+/// `run_here`, unless one of `marks` (`marks_of`) says the statement ran before: then its answer is a duplicate's.
+async fn run_once(app: &crate::app::App, stmt: Stmt, marks: &[String], job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let Ok((other, table)) = crate::ddl::resolve(&app.lake, &stmt.table()).await else { return run_here(app, stmt, job, files, by).await }; // (no name of a table's: refused, or written, in its own way)
+    let lake = other.clone().unwrap_or_else(|| app.lake.arc());
+    if lake.cat.meta(&table_key(&table)).await?.is_some_and(|m| m.kept_by().is_some()) {
+        return run_here(app, stmt, job, files, by).await; // (another format's: its snapshot holds the job, rows or none, and a duplicate's answer names it)
+    }
+    if matches!(stmt, Stmt::Create(_)) && lake.cat.get::<u64>(&producer_key(&undone_mark(job.as_deref().unwrap_or_default()))).await?.is_some() {
+        return run_here(app, stmt, job, files, by).await;
+    }
+    for m in marks {
+        if lake.cat.get::<u64>(&producer_key(m)).await?.unwrap_or(0) > 0 {
+            return Ok(j!({"duplicate": true}));
+        }
+    }
+    let out = run_here(app, stmt, job, files, by).await?;
+    if out["duplicate"] != true && out["rows"].as_u64().unwrap_or(0) == 0 {
+        leave_mark(app, &lake, other.is_some(), &table, &marks[0]).await?;
+    }
+    Ok(out)
+}
+
+/// Leaves `mark` in `lake`, the one `table` is in (`there`: another than this node's): a write of no rows to it, whose progress
+/// alone is kept, as a Kafka group's offset is. A name that holds no table (a view's, with IF NOT EXISTS) has none left.
+async fn leave_mark(app: &crate::app::App, lake: &Arc<Lake>, there: bool, table: &str, mark: &str) -> Result<()> {
+    let Some(meta) = lake.cat.meta(&table_key(table)).await? else { return Ok(()) };
+    let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
+    let src = Src { producer: mark.into(), seq: 1, prev: None, door: false, for_table: None, by: None };
+    let inbox = app.members.by_inbox();
+    if !(there || inbox) {
+        return app.log()?.append(table.into(), src, none).await.map(drop);
+    }
+    let append = Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+    let req = Request::Flush(encode_flush(&pack(lake, &[append]).await?)?.into());
+    deliver(&lake.url, Some(req), if inbox { job() } else { "" }, inbox, &app.lake.node).await?; // (as the statement's own went)
+    seen_there(lake, Some(producer_key(mark))).await;
+    Ok(())
+}
+
+/// `run_listed`'s statement itself, whether it was sent before or not.
+async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     if let Stmt::Invalid(why) = stmt {
         bail!(why);
     }
@@ -3705,7 +3792,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let open = |ctx: SessionContext| if files { crate::engine::with_files(ctx) } else { ctx };
     // CREATE TABLE … AS SELECT, and OR REPLACE: the steps `create_as` takes, on this node.
     if let Stmt::Create(c) = &stmt {
-        if let Some(out) = Box::pin(existing(app, c)).await? {
+        if let Some(out) = Box::pin(existing(app, c, &job)).await? {
             return Ok(out);
         }
         if c.query.is_some() || c.or_replace {
@@ -4368,7 +4455,7 @@ pub async fn lead_only(dir: &str, node: &Arc<NodeState>) -> Result<()> {
 async fn by_inbox(app: &crate::app::App, stmt: Stmt, job: &str, files: bool, scope: &crate::rights::Scope, author: Option<crate::log::By>) -> Result<Value> {
     let lake = &app.lake;
     if let Stmt::Create(c) = &stmt {
-        if matches!(there(lake, c).await?, Some(true)) {
+        if matches!(there(lake, c, job).await?, Some(true)) {
             return Ok(j!({"table": object(&c.name), "exists": true})); // (CREATE TABLE IF NOT EXISTS of one that's there)
         }
     }
@@ -4429,17 +4516,34 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             // told apart by their ops, `once_mark`. The staged view's steps keep the statement's, and are never marked)
             _ => sent_one(app, d.clone(), &format!("{job}#ddl{i}"), named, files, by).await,
         };
-        if done.is_err() && matches!(d, crate::ddl::Ddl::Replacing { .. }) {
-            let _ = app.settle(&d).await; // (the view put back, filled before the error answers: 12-09 audit H1)
-        }
-        out = done?;
-        if let Err(e) = app.settle(&d).await {
-            return Err(Box::pin(crate::ddl::unmade(lake, &d, &out, job, &format!("{job}#ddl{i}"), e, move |s| sent_one(app, s, job, named, files, by))).await); // (a view its rows refuse: nothing is made)
-        }
+        out = Box::pin(made_ready(app, &d, done, Some(&format!("{job}#ddl{i}")), move |s| sent_one(app, s, job, named, files, by))).await?;
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
     }
     Ok(out)
+}
+
+/// `done`, what carrying `d` out answered, once what it made is ready (`App::settle`). Where the rows there refuse it, nothing is made:
+/// it is taken back through `send` (`ddl::unmade`; `of`: the job it was sent with). The leader does so for a statement that came to
+/// another node too (`peers::ddl_as`), as it alone knows that a view's first run fails.
+pub(crate) async fn made_ready<F, Fut>(app: &crate::app::App, d: &crate::ddl::Ddl, done: Result<Value>, of: Option<&str>, send: F) -> Result<Value>
+where
+    F: Fn(crate::ddl::Ddl) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let e = match done {
+        Ok(out) => match app.settle(d).await {
+            Ok(()) => return Ok(out),
+            Err(e) => crate::ddl::unmade(&app.lake, d, &out, of, e, send).await,
+        },
+        Err(e) => e,
+    };
+    if matches!(d, crate::ddl::Ddl::Replacing { .. }) {
+        // (a view put back is filled before the error answers, 12-09 audit H1: for a minute at most, as this node may not be told
+        // that it can't be)
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), app.settle(d)).await;
+    }
+    Err(e)
 }
 
 /// One DDL of a statement, carried out as `ddl_listed` says: here when this node leads, else posted to the leader, or sent through the
@@ -4456,7 +4560,7 @@ pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &st
         crate::ddl::Ddl::FetchExtension { .. } => Box::pin(crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope)).await,
         _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope, None).await, // (a definition: no rows)
         _ => match &app.seq {
-            Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by, named.then_some(job)).await,
+            Some(_) => ddl_led(app, d.clone(), by, named.then_some(job)).await,
             None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone(), Some(job.into()))).await,
         },
     }
@@ -4549,11 +4653,12 @@ pub(crate) fn once_mark(job: Option<&str>, d: &crate::ddl::Ddl) -> Option<String
     let job = job.filter(|j| !j.is_empty())?;
     // (a refresh, a backup's or a restore's run, a location's move: `ddl_here` runs them outside the lake's lock, so a check
     // then a mark can't hold; they are records of their own. A pin, an unpin and a backup's take are renewals that never
-    // travel with a job: a frozen lake's catalog refuses their `p/` put. A staged step: its job's `sys::next` does the once)
+    // travel with a job: a frozen lake's catalog refuses their `p/` put. A staged step: its job's `sys::next` does the once.
+    // Views made again together, made once more, are as they were made)
     // (a CTAS's undo, `made_drop`: `made_by` keeps it to the table its job made, so it runs again; a mark would answer a
     // retried statement's second undo as done and leave the table it made again, 12-13 audit L1)
     if matches!(d, Ddl::Refresh { .. } | Ddl::RefreshView { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. }
-        | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. } | Ddl::DropTable { made_by: Some(_), .. })
+        | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. } | Ddl::Remade { .. } | Ddl::DropTable { made_by: Some(_), .. })
     {
         return None;
     }
@@ -4572,6 +4677,9 @@ pub(crate) async fn ran_apart(lake: &Lake, job: &str) -> Result<bool> {
     }
     Ok(false)
 }
+
+/// Did a job's DROP SCHEMA run, as its statement's one DDL (`ddl_listed`)?
+pub(crate) async fn schema_dropped(lake: &Lake, job: &str) -> Result<bool> { Ok(lake.cat.get::<u64>(&producer_key(&format!("ddl:{job}#ddl0:drop_schema"))).await?.is_some()) }
 
 tokio::task_local! {
     /// A key a request to another lake's leader goes with instead of this process's token: a
@@ -4774,8 +4882,24 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
         crate::ddl::Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (it waits for the view's run, which takes the lock)
         d @ (crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. }) => Box::pin(crate::backup::statement(lake, Some(lock), d, &by.scope)).await, // (on the heap, as in `sent_one`; a request the leader takes: its own owner, beside its lock)
+        crate::ddl::Ddl::Remade { views } => Box::pin(crate::ddl::remake(lake, lock, views, by)).await, // (it waits for the views' first runs, which take the lock)
         d => apply_once(lake, lock, d, by, job).await,
     }
+}
+
+/// `ddl_here` on `app`, which leads. Views made again together go on where their asker goes away (a timeout, a client that left):
+/// stopped halfway, some of them would be missing.
+pub(crate) async fn ddl_led(app: &crate::app::App, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
+    let leads = |app: &crate::app::App| app.seq.clone().context("this node leads no more");
+    if !matches!(d, crate::ddl::Ddl::Remade { .. }) {
+        return ddl_here(&app.lake, &*leads(app)?, &app.lock, d, by, job).await;
+    }
+    let (app, by) = (app.clone(), by.clone());
+    let node = app.lake.node.clone();
+    node.tasks.spawn_as(crate::auth::caller(), Box::pin(async move {
+        let seq = leads(&app)?;
+        app.keeping(ddl_here(&app.lake, &seq, &app.lock, d, &by, None)).await // (it waits for the new views' first runs: a guest's turns)
+    })).await?
 }
 
 /// A statement's DDL carried out once per job: a resend with the job the mark `once_mark` names finds it, and answers as a
