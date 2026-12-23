@@ -524,6 +524,7 @@ mod tests {
             .with_default_features()
             .with_analyzer_rules(crate::optimize::analyzer_rules())
             .with_optimizer_rules(crate::optimize::rules())
+            .with_relation_planners(vec![Arc::new(crate::true_keys::Relations)])
             .build();
         let ctx = SessionContext::new_with_state(state);
         let t = ctx.sql("SELECT * FROM (VALUES (1, make_array(1, 2, 3), 2), (2, CAST(NULL AS INT[]), 1), (3, CAST(make_array() AS INT[]), 3)) AS t(id, xs, n)").await?;
