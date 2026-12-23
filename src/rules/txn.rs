@@ -43,7 +43,7 @@ impl Level {
 /// The modes of a `BEGIN` (or `START TRANSACTION`) statement, as sqlparser reads them. SQL Server's `BEGIN TRAN [name]` is
 /// the `BEGIN TRANSACTION` it is here (its name labels nothing: sqlparser reads only the TRANSACTION form).
 pub fn begin_modes(sql: &str) -> Result<Vec<TransactionMode>> {
-    static TRAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^((?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*)begin\s+tran(?:saction)?(?:\s+[a-z_][a-z0-9_]*)?\s*;?\s*$").expect("a regex"));
+    static TRAN: crate::text::Look = crate::text::Look::new(&["tran"], || Regex::new(r"(?is)^((?:\s*(?:--[^\n]*\n|/\*.*?\*/))*\s*)begin\s+tran(?:saction)?(?:\s+[a-z_][a-z0-9_]*)?\s*;?\s*$").expect("a regex"));
     // (Postgres's DEFERRABLE, which psycopg and asyncpg send where they are asked to, means something only to a SERIALIZABLE
     // transaction, and so nothing here; sqlparser doesn't know it)
     static DEFERRABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i),\s*(?:not\s+)?deferrable\b|\b(?:not\s+)?deferrable\b\s*,?").expect("a regex"));

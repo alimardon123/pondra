@@ -27,7 +27,7 @@ pub(crate) const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", 
 
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
 pub(crate) fn makes_json(sql: &str) -> bool {
-    static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
+    static CALL: crate::text::Look = crate::text::Look::new(JSON_MAKERS, || regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
     CALL.is_match(sql)
 }
 

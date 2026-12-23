@@ -27,7 +27,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
 
 fn wants(sql: &str) -> bool {
     // (a type with its digits past the second: a CREATE's columns too, which hold every one they are given)
-    static PLACES: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r"(?i)\btimestamp(?:(?:tz)?\s*\(\s*[0-5]\s*\)|_m?s\b)"));
+    static PLACES: crate::text::Look = crate::text::Look::new(&["timestamp"], || crate::text::look(r"(?i)\btimestamp(?:(?:tz)?\s*\(\s*[0-5]\s*\)|_m?s\b)"));
     if PLACES.is_match(sql) {
         return true;
     }
@@ -51,7 +51,7 @@ fn wants(sql: &str) -> bool {
         .expect("a regex")
     });
     // (`(a, b) IS NULL`: a test after a parenthesis, and a parenthesis that no call opens)
-    static NULL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\)\s*is\s+(?:not\s+)?null\b").expect("a regex"));
+    static NULL: crate::text::Look = crate::text::Look::new(&["null"], || Regex::new(r"(?i)\)\s*is\s+(?:not\s+)?null\b").expect("a regex"));
     static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|(?-i:[^\w"\s])|\b(?:select|distinct|where|and|or|not|on|when|having|then|else|by))\s*\("#).expect("a regex"));
     FORMS.is_match(sql) || (NULL.is_match(sql) && OPEN.is_match(sql))
 }

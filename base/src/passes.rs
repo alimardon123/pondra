@@ -15,6 +15,7 @@ use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// Where a pass runs in the front, in this order.
@@ -105,7 +106,7 @@ impl Pass {
 #[derive(Default)]
 pub struct Passes {
     all: Vec<Pass>,
-    matcher: OnceLock<Matcher>,
+    matcher: Matcher,
 }
 
 impl crate::registry::Section for Passes {
@@ -144,10 +145,6 @@ impl Passes {
         &self.all
     }
 
-    fn matcher(&self) -> &Matcher {
-        self.matcher.get_or_init(|| Matcher::new(&self.all))
-    }
-
     /// The passes whose trigger is in `sql`: one scan of it, or of the passes that read inside literals in it and of the
     /// rest in its shape (`text::shape`), when that isn't the text itself.
     pub fn fired(&self, sql: &str) -> Fired {
@@ -156,10 +153,10 @@ impl Passes {
 
     /// `fired`, with `sql`'s shape given.
     pub fn fired_in(&self, sql: &str, shape: &crate::text::Shape) -> Fired {
-        let m = self.matcher();
+        let Matcher { all, full, shaped } = &self.matcher;
         match shape.is_itself() {
-            true => Fired(m.all.fired(sql)),
-            false => Fired(m.full.fired(sql) | m.shaped.fired(shape.as_str())),
+            true => Fired(all.get_or_init(|| Automaton::new(&self.all, |_| true)).fired(sql)),
+            false => Fired(full.get_or_init(|| Automaton::new(&self.all, |p| p.literals)).fired(sql) | shaped.get_or_init(|| Automaton::new(&self.all, |p| !p.literals)).fired(shape.as_str())),
         }
     }
 
@@ -356,25 +353,29 @@ impl Fired {
 
 /// The passes' automatons: one over every pass's triggers, for a text that is its own shape, and, for one that isn't, one
 /// over the triggers of the passes that read inside literals (matched in the text) and one over the rest's (in its shape).
+/// Each is made by the first text that asks it.
+#[derive(Default)]
 struct Matcher {
-    all: Automaton,
-    full: Automaton,
-    shaped: Automaton,
-}
-
-impl Matcher {
-    fn new(all: &[Pass]) -> Matcher {
-        Matcher { all: Automaton::new(all, |_| true), full: Automaton::new(all, |p| p.literals), shaped: Automaton::new(all, |p| !p.literals) }
-    }
+    all: OnceLock<Automaton>,
+    full: OnceLock<Automaton>,
+    shaped: OnceLock<Automaton>,
 }
 
 /// One automaton over some passes' words and marks' first pieces (ASCII case aside), each pattern with the passes it
 /// triggers.
 struct Automaton {
-    ac: Option<AhoCorasick>,
+    patterns: Vec<&'static str>,
+    /// Quick to make, slow to read with: what a process of a few short statements asks (`pondra sql`).
+    first: OnceLock<AhoCorasick>,
+    /// A table over every state and byte, milliseconds to make: once `LEARNT` bytes were read, it is worth it.
+    table: OnceLock<AhoCorasick>,
+    read: AtomicUsize,
     /// For each pattern: whether it is a word (bounded) or a mark's first piece, the rest of the mark, and the passes.
     what: Vec<(Kind, &'static [&'static str], u128)>,
 }
+
+/// The bytes an automaton reads before its table is made.
+const LEARNT: usize = 32 << 10;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -408,14 +409,26 @@ impl Automaton {
                 add(Kind::Mark, m[0], &m[1..], 1 << i);
             }
         }
-        // (a DFA: the triggers' words fire often in a long text's strings, and an overlapping scan of an NFA cost ~60
-        // instructions a byte there; built once, for the build's passes)
-        let ac = (!patterns.is_empty()).then(|| AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).kind(Some(AhoCorasickKind::DFA)).build(&patterns).expect("the passes' triggers"));
-        Automaton { ac, what }
+        Automaton { patterns, first: OnceLock::new(), table: OnceLock::new(), read: AtomicUsize::new(0), what }
+    }
+
+    /// The automaton to read `bytes` more with. (The table is a DFA: the triggers' words fire often in a long text's strings,
+    /// and an overlapping scan of an NFA cost ~60 instructions a byte there.)
+    fn ac(&self, bytes: usize) -> &AhoCorasick {
+        let made = |kind| AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).kind(Some(kind)).build(&self.patterns).expect("the passes' triggers");
+        if let Some(table) = self.table.get() {
+            return table;
+        }
+        match self.read.fetch_add(bytes, Ordering::Relaxed) + bytes < LEARNT {
+            true => self.first.get_or_init(|| made(AhoCorasickKind::NoncontiguousNFA)),
+            false => self.table.get_or_init(|| made(AhoCorasickKind::DFA)),
+        }
     }
 
     fn fired(&self, sql: &str) -> u128 {
-        let Some(ac) = &self.ac else { return 0 };
+        if self.patterns.is_empty() {
+            return 0;
+        }
         // (a look's `(?i)` folds case as Unicode does, where `ſ` is an `s` and `K` (the Kelvin sign) a `k`: a text with
         // either fires every pass, so a trigger stays a superset of its look)
         if !sql.is_ascii() && sql.contains(['\u{17F}', '\u{212A}']) {
@@ -425,7 +438,7 @@ impl Automaton {
         let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
         let commented = std::cell::OnceCell::new(); // (whether the text has a comment, read once: `begins`)
         let mut fired = 0u128;
-        for m in ac.find_overlapping_iter(sql) {
+        for m in self.ac(sql.len()).find_overlapping_iter(sql) {
             let (kind, rest, bits) = self.what[m.pattern().as_usize()];
             if fired & bits == bits {
                 continue;
@@ -566,6 +579,23 @@ pub mod tests {
         assert_eq!(fired("SELECT \u{17F}ample"), [0, 1, 2], "Unicode's case folding: every pass");
         assert_eq!(fired("SELECT TOP 1 x"), [2]);
         assert_eq!(s.fired("SELECT 1"), Fired(0));
+    }
+
+    /// An automaton reads its first `LEARNT` bytes without its table and the rest with it, and answers the same.
+    #[test]
+    fn a_text_fires_the_same_with_and_without_the_table() {
+        let mut s = Passes::default();
+        s.add(pass("a.pivot", Phase::Wants, 1, &["pivot", "^from"], &[]));
+        s.add(pass("a.dot", Phase::Wants, 2, &["top"], &[&[")", "."], &["::"]]));
+        let texts = ["FROM t", "SELECT (x) /* a */ .b, 'pivot'", "SELECT x::INT", "SELECT my_pivot FROM t", "SELECT \u{17F}ample", "SELECT TOP 1 x", "SELECT 1"];
+        let fired = || texts.map(|sql| s.fired(sql));
+        let tables = || [&s.matcher.all, &s.matcher.full].map(|a| a.get().is_some_and(|a| a.table.get().is_some()));
+        let short = fired();
+        assert_eq!(tables(), [false, false]);
+        s.fired(&"SELECT 1, ".repeat(LEARNT / 10 + 1));
+        s.fired(&"SELECT 'a', ".repeat(LEARNT / 12 + 1));
+        assert_eq!(tables(), [true, true]);
+        assert_eq!(fired(), short);
     }
 
     /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(` or AS; anywhere once the

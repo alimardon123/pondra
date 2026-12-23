@@ -470,7 +470,7 @@ fn alias_later_in_list(sql: &str) -> bool {
 
 /// Whether a name given with `AS` comes up again after a WHERE (a select's alias it may use).
 fn alias_in_where(sql: &str) -> bool {
-    static WHERE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bwhere\b").expect("a regex"));
+    static WHERE: crate::text::Look = crate::text::Look::new(&["where"], || Regex::new(r"(?i)\bwhere\b").expect("a regex"));
     static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bas\s+([a-z_][a-z0-9_]*)").expect("a regex"));
     static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("a regex"));
     let Some(w) = WHERE.find(sql) else { return false };
@@ -481,9 +481,9 @@ fn alias_in_where(sql: &str) -> bool {
 /// Whether a DELETE or UPDATE's table has an alias (`UPDATE t AS u`, `UPDATE t u`, `DELETE FROM t AS d`): the statement's, or, where
 /// it starts with a WITH, one in that or after it.
 fn alias_after_table(sql: &str) -> bool {
-    static TABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)^\s*{ALIASED}")).expect("a regex"));
-    static IN_WITH: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)[()]\s*{ALIASED}")).expect("a regex"));
-    let table: &Regex = if with_and_write(sql) { &IN_WITH } else { &TABLE };
+    static TABLE: crate::text::Look = crate::text::Look::new(&["delete", "update"], || Regex::new(&format!(r"(?i)^\s*{ALIASED}")).expect("a regex"));
+    static IN_WITH: crate::text::Look = crate::text::Look::new(&["delete", "update"], || Regex::new(&format!(r"(?i)[()]\s*{ALIASED}")).expect("a regex"));
+    let table = if with_and_write(sql) { &IN_WITH } else { &TABLE };
     table.captures_iter(sql).any(|c| c.get(1).is_some() || !["set", "where", "using", "from", "returning"].contains(&c[2].to_lowercase().as_str()))
 }
 
@@ -4940,7 +4940,7 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
 /// planned it over `information_schema.columns`, whose words are Postgres's catalog's: `character varying`, `ARRAY`.)
 /// `SHOW FULL COLUMNS` and another form are left to DataFusion.
 pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static SHOW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
+    static SHOW: crate::text::Look = crate::text::Look::new(&["show"], || Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
     let Some(m) = SHOW.captures(crate::text::first_word(sql)) else { return Ok(None) };
     let from = m[1].to_string();
     let cols = described_columns(host, &from).await?;
@@ -4978,7 +4978,7 @@ async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str)
 /// What a DESCRIBE reads, as the FROM its columns are asked of: a table's name, a quoted file name (as a FROM reads it), or a query
 /// in parentheses. None for another statement, or another form. It reads past the comments before the statement (`text::first_word`).
 fn described(sql: &str) -> Option<String> {
-    static DESCRIBE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*desc(?:ribe)?\s+(.+?)\s*;?\s*$").expect("a regex"));
+    static DESCRIBE: crate::text::Look = crate::text::Look::new(&["desc"], || Regex::new(r"(?is)^\s*desc(?:ribe)?\s+(.+?)\s*;?\s*$").expect("a regex"));
     static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:select|from|with|values)\b").expect("a regex"));
     static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
     static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^'(?:[^']|'')+'$").expect("a regex"));
@@ -4995,7 +4995,7 @@ fn described(sql: &str) -> Option<String> {
 /// DuckDB's `INSERT INTO t BY NAME SELECT …` (or `FROM …`): each of the query's columns into the table's column of its
 /// name, as `INSERT INTO t (y, id) SELECT …` names them. None for any other text.
 pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static BY_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    static BY_NAME: crate::text::Look = crate::text::Look::new(&["insert"], || {
         Regex::new(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#).expect("a regex")
     });
     let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
@@ -5011,7 +5011,7 @@ pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Res
 /// greatest value, distinct values about, mean, standard deviation, quartiles, count and share
 /// of NULLs), from one pass over the rows.
 pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static SUMMARIZE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*summarize\s+(.+?)\s*;?\s*$").expect("a regex"));
+    static SUMMARIZE: crate::text::Look = crate::text::Look::new(&["summarize"], || Regex::new(r"(?is)^\s*summarize\s+(.+?)\s*;?\s*$").expect("a regex"));
     let Some(m) = SUMMARIZE.captures(sql) else { return Ok(None) };
     let what = m[1].trim();
     let from = match Regex::new(r"(?i)^(select|from|with|values)\b").expect("a regex").is_match(what) {

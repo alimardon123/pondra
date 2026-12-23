@@ -219,7 +219,7 @@ READ_BY = re.compile(r"\benv::var(?:_os)?\(\s*(?:[a-z_]+::)*([A-Z_][A-Z0-9_]*)\s
 CONST = re.compile(r'\bconst\s+([A-Z_][A-Z0-9_]*)\s*:\s*&(?:\'static\s+)?str\s*=\s*"(PONDRA_[A-Z0-9_]+)"')
 NAME = re.compile(r'"(PONDRA_[A-Z0-9_]+)"')
 SPAWN = re.compile(r"\btokio::(?:task::)?spawn\(|Handle::(?:current|try_current)\(\)[^;]*?\.spawn\(")
-REGEX = re.compile(r"^(?:std::sync::)?LazyLock<(?:regex::)?Regex>$")
+REGEX = re.compile(r"^(?:(?:std::sync::)?LazyLock<(?:regex::)?Regex>|(?:crate::text::)?Look)$")  # (a text::Look is a regex built once too)
 TABLE = re.compile(r"\bconst\s+[A-Z_]+\s*:\s*&\[(?:crate::settings::)?Setting\]\s*=[^;]*?&\[")
 STATIC = re.compile(r"\bstatic\s+(?:mut\s+)?([A-Z_][A-Z0-9_]*)\s*:")
 
