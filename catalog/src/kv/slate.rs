@@ -300,11 +300,7 @@ impl Kv for Writer {
         Ok(handle)
     }
 
-    /// (One file at a time: what is written while one is on its way goes in the next, all of it, however often this is asked.)
-    fn hurry(&self) {
-        let db = self.db.clone();
-        self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
-    }
+    fn hurry(&self) { flush_soon(self.db.clone(), &self.node) }
 
     async fn checkpoint(&self) -> Result<(), Error> {
         guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
@@ -463,11 +459,18 @@ pub(super) struct Staging {
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
 
+/// Flushes `db`'s WAL now, in a task of the node's (`Kv::hurry`). One file at a time: what is written while one is on its way
+/// goes in the next, all of it, however often this is asked. Its error is dropped: whoever waits for a write hears it there.
+fn flush_soon(db: Db, node: &crate::node_state::NodeState) {
+    node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
+}
+
 /// The staged database (`Staging`), over `store`, the store that holds its files: the clock as `Writer::open` has it, and
 /// no compactor, collector or cache, as a one-off writer never runs them. Its manifest is polled only hourly: nothing else
-/// writes the catalog while a one-off writer holds the lake.
+/// writes the catalog while a one-off writer holds the lake. Its WAL is written as `Writer`'s is: at
+/// once when someone waits for a write (`Kv::hurry`), and a second after the last where nobody does (`LOG_EVERY`).
 pub(super) async fn staged(store: Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<Staging, Error> {
-    let settings = Settings { flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
+    let settings = Settings { flush_interval: Some(LOG_EVERY), manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
     let db = Db::builder("catalog", store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache_disabled().build().await?;
     Ok(Staging { db, tasks: tokio::runtime::Handle::current() })
 }
@@ -477,6 +480,9 @@ impl Staging {
     pub(super) async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<WriteHandle, Error> {
         guarded(self.db.write(batch(puts, deletes))).await
     }
+
+    /// What was written goes to the lake now, without waiting for the caller (`Kv::hurry`): `flush`, in a task of the node's.
+    pub(super) fn hurry(&self, node: &Arc<crate::node_state::NodeState>) { flush_soon(self.db.clone(), node) }
 
     /// Writes the WAL it holds to its store now: everything written so far is in the lake when this returns.
     pub(super) async fn flush(&self) -> Result<(), Error> {
