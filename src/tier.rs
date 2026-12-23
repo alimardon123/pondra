@@ -17,7 +17,6 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
@@ -1362,7 +1361,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
             let read = || async { crate::query::files_once(lake, &session, &files.iter().collect::<Vec<_>>(), &meta, &schema).await };
             let rows = match meta.cluster.is_empty() {
                 false if meta.cluster.len() > 1 => {
-                    let rows = crate::hilbert::sort(&read().await?.collect().await?, &meta.cluster)?; // (what a merge takes fits: MERGE_BYTES)
+                    let rows = crate::hilbert::ordered(read().await?.collect().await?, &meta.cluster, &meta.key)?; // (what a merge takes fits: MERGE_BYTES)
                     let stream = futures::stream::iter(rows.into_iter().map(Ok));
                     Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema.clone(), stream))
                 }
@@ -1553,7 +1552,7 @@ async fn in_order(meta: &TableMeta, rows: Vec<RecordBatch>) -> Result<Vec<Record
 async fn ordered(cluster: Vec<String>, key: Vec<String>, rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
     match cluster.is_empty() || rows.is_empty() {
         true => Ok(rows),
-        false => blocking(move || crate::hilbert::ordered(&rows, &cluster, &key)).await,
+        false => blocking(move || crate::hilbert::ordered(rows, &cluster, &key)).await,
     }
 }
 
@@ -2533,12 +2532,13 @@ pub async fn write_streams(lake: &Lake, table: &str, streams: impl IntoIterator<
 pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>, streams: impl IntoIterator<Item = SendableRecordBatchStream>, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     let (put, stop) = (Putting::new(lake), std::sync::atomic::AtomicBool::new(false));
     let (files, stop) = (&put, &stop);
+    let mut streams: Vec<_> = streams.into_iter().collect();
+    // (a partitioned table's are put in order part by part: `write_parts_of`)
+    if let Some(meta) = meta.filter(|m| !m.cluster.is_empty() && partition.is_none()) {
+        let (pool, writers) = (lake.session().runtime_env().memory_pool.clone(), streams.len());
+        streams = streams.into_iter().map(|rows| in_runs(pool.clone(), writers, meta, rows)).collect();
+    }
     let writes = streams.into_iter().map(move |rows| {
-        // (a partitioned table's are put in order part by part: `write_parts_of`)
-        let rows = match meta.filter(|m| !m.cluster.is_empty() && partition.is_none()) {
-            Some(m) => in_runs(lake.session().runtime_env().memory_pool.clone(), m, rows),
-            None => rows,
-        };
         async move {
             let wrote = write_until(lake, table, meta, rows, max_rows, keys, partition, stop).await;
             match wrote {
@@ -2557,53 +2557,71 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
     }
 }
 
-/// The most bytes of rows a run holds (`in_runs`), a stream of a write: several files' worth, each of a narrow range of it.
-const RUN: usize = 512 << 20;
+/// The most bytes of rows a run holds (`in_runs`), and the least that a small share of the memory makes it.
+const RUN: std::ops::RangeInclusive<usize> = 32 << 20..=512 << 20;
 
 /// The rows a sorted run is handed on in: a file is cut between batches, so a run in one batch would be one file.
 const SLICE: usize = 65_536;
 
-/// `rows` in runs, each sorted as the table's files are (`ordered`), for a bulk write into a table with cluster columns: as many
-/// rows as `pool` has room for, `RUN` bytes at most. Never refused for want of memory: a run ends there, and a filter on the
-/// column then skips less.
-fn in_runs(pool: Arc<dyn MemoryPool>, meta: &TableMeta, rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
+/// `rows`, one of the `writers` streams of a bulk write into a table with cluster columns, in runs, each sorted as the table's files
+/// are (`hilbert::Ordered`): as many rows as `pool` has room for, and the runs of all the streams a sixteenth of it (`RUN`). Never
+/// refused for want of memory: a run ends there, and a filter on the column then skips less.
+fn in_runs(pool: Arc<dyn MemoryPool>, writers: usize, meta: &TableMeta, rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
     let schema = rows.schema();
-    let runs = Runs { rows: rows.fuse(), cluster: meta.cluster.clone(), key: meta.key.clone(), pool, next: None, out: VecDeque::new(), held: None };
+    let limit = match pool.memory_limit() {
+        MemoryLimit::Finite(most) => most,
+        _ => usize::MAX,
+    };
+    let most = (limit / 16 / writers.max(1)).clamp(*RUN.start(), *RUN.end());
+    let runs = Runs { rows: rows.fuse(), cluster: meta.cluster.clone(), key: meta.key.clone(), pool, most, half: limit / 2, next: None, run: None };
     Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::try_unfold(runs, next_piece)))
 }
 
-/// Where `in_runs` is: its input, the batch that didn't fit the run before, and the sorted rows not yet handed on with the memory
-/// they hold.
+/// Where `in_runs` is: its input, the batch that didn't fit the run before, and the run being handed on.
 struct Runs {
     rows: futures::stream::Fuse<SendableRecordBatchStream>,
     cluster: Vec<String>,
     key: Vec<String>,
     pool: Arc<dyn MemoryPool>,
+    most: usize, // (a run's bytes)
+    half: usize, // (of the pool: the rest is left to the query the rows come from)
     next: Option<RecordBatch>,
-    out: VecDeque<RecordBatch>,
-    held: Option<MemoryReservation>,
+    run: Option<Run>,
+}
+
+/// A sorted run, how many of its rows are handed on, and the memory it holds.
+struct Run {
+    rows: Arc<crate::hilbert::Ordered>,
+    done: usize,
+    _held: MemoryReservation,
 }
 
 /// The next slice of a sorted run; once all of them are handed on, the next run is read and sorted first.
 async fn next_piece(mut runs: Runs) -> datafusion::error::Result<Option<(RecordBatch, Runs)>> {
-    if runs.out.is_empty() {
-        runs.held = None; // (the last run's memory, before the next asks for its own)
-        let (rows, held) = next_run(&mut runs).await?;
-        let sorted = ordered(runs.cluster.clone(), runs.key.clone(), rows).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-        runs.out = sorted.iter().flat_map(|b| (0..b.num_rows()).step_by(SLICE).map(move |at| b.slice(at, SLICE.min(b.num_rows() - at)))).collect();
-        runs.held = Some(held);
-    }
-    Ok(runs.out.pop_front().map(|piece| (piece, runs)))
+    let failed = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
+    let run = match runs.run.take().filter(|run| run.done < run.rows.rows()) {
+        Some(run) => run,
+        // (the last run's memory is let go by here, before the next asks for its own)
+        None => {
+            let (rows, _held) = next_run(&mut runs).await?;
+            if rows.is_empty() {
+                return Ok(None);
+            }
+            let (cluster, key) = (runs.cluster.clone(), runs.key.clone());
+            let rows = blocking(move || crate::hilbert::Ordered::of(rows, &cluster, &key)).await.map_err(failed)?;
+            Run { rows: Arc::new(rows), done: 0, _held }
+        }
+    };
+    let (rows, from) = (run.rows.clone(), run.done);
+    let piece = blocking(move || rows.piece(from, SLICE)).await.map_err(failed)?;
+    runs.run = Some(Run { done: from + piece.num_rows(), ..run });
+    Ok(Some((piece, runs)))
 }
 
-/// The rows of the next run, and the memory held for them and their sorted copy. At least one batch while any is left; after
-/// that, no more than leaves the query they come from half of the pool.
+/// The rows of the next run, and the memory held for them and for putting them in order (16 bytes a row: the column's values in one
+/// piece, and the rows' places). At least one batch while any is left; after that, no more than leaves the query they come from half of the pool.
 async fn next_run(runs: &mut Runs) -> datafusion::error::Result<(Vec<RecordBatch>, MemoryReservation)> {
     let held = MemoryConsumer::new("clusters").register(&runs.pool);
-    let half = match runs.pool.memory_limit() {
-        MemoryLimit::Finite(most) => most / 2,
-        _ => usize::MAX,
-    };
     let (mut run, mut bytes) = (vec![], 0);
     loop {
         let next = match runs.next.take() {
@@ -2614,10 +2632,10 @@ async fn next_run(runs: &mut Runs) -> datafusion::error::Result<(Vec<RecordBatch
         if b.num_rows() == 0 {
             continue; // (a run of none would look like the end)
         }
-        let more = crate::answer::size(&b);
+        let more = crate::answer::size(&b) + 16 * b.num_rows();
         match run.is_empty() {
-            true => held.grow(2 * more),
-            false if bytes + more > RUN || runs.pool.reserved() + 2 * more > half || held.try_grow(2 * more).is_err() => {
+            true => held.grow(more),
+            false if bytes + more > runs.most || runs.pool.reserved() + more > runs.half || held.try_grow(more).is_err() => {
                 runs.next = Some(b); // (it starts the next one)
                 break;
             }
@@ -3495,7 +3513,7 @@ mod tests {
         let mut meta = TableMeta::with_columns(vec![("k".into(), "Int64".into()), ("c".into(), "Int64".into())]);
         meta.key = vec!["k".into()];
         meta.cluster = vec!["c".into()];
-        let out = crate::hilbert::ordered(&[batch.slice(0, 300), batch.slice(300, 700)], &meta.cluster, &meta.key)?;
+        let out = crate::hilbert::ordered(vec![batch.slice(0, 300), batch.slice(300, 700)], &meta.cluster, &meta.key)?;
         let out = datafusion::arrow::compute::concat_batches(&out[0].schema(), &out)?;
         let (ok, ck) = (out.column(0).as_any().downcast_ref::<Int64Array>().unwrap(), out.column(1).as_any().downcast_ref::<Int64Array>().unwrap());
         let rows: Vec<(Option<i64>, i64)> = (0..out.num_rows()).map(|i| (ck.is_valid(i).then(|| ck.value(i)), ok.value(i))).collect();
@@ -3510,7 +3528,7 @@ mod tests {
     }
 
     /// A run ends where the memory pool refuses more, and no run fails for want of memory (`in_runs`): eight slices of rows
-    /// over a pool whose half holds three of them give every row, in three runs, each sorted, and the pool is empty at the end.
+    /// over a pool whose half holds three of them, with their places, give every row, in three runs, each sorted, and the pool is empty at the end.
     #[tokio::test]
     async fn a_run_ends_where_memory_does() -> Result<()> {
         use datafusion::arrow::array::{Array, Int64Array};
@@ -3526,8 +3544,8 @@ mod tests {
         let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter(batches.clone().into_iter().map(Ok::<_, datafusion::error::DataFusionError>))));
         let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into())]);
         meta.cluster = vec!["id".into()];
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(6 << 20)); // (half of it holds three of these batches, 512 KB each, and their copy)
-        let out: Vec<RecordBatch> = in_runs(pool.clone(), &meta, input).try_collect().await?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(9 << 20)); // (half of it holds three of these batches: 512 KB of values each, and 1 MB for their order)
+        let out: Vec<RecordBatch> = in_runs(pool.clone(), 1, &meta, input).try_collect().await?;
         let got: Vec<i64> = out.iter().flat_map(values).collect();
         let mut sorted = got.clone();
         sorted.sort_unstable();
