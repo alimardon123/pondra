@@ -320,9 +320,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `a_one_off_writer_commits_by_the_log_and_reads_what_a_model_holds`, `the_collector_keeps_every_fence`.
 563. **Every leader starts on the catalog's log, and opens the store whole only where a follower or a long log needs it** (`cluster::claimed`,
    `Cluster::join`, `write::lead`, `backup::take_here`, `Lake::open_as`, `Lake::leave`, `Catalog::tend`, `Catalog::followed`, ADR-096). A node that may lead reads
-   the view beside its look at the holder (`cluster::look`), and takes it with the term it claims (`proven`, as a one-off writer does: 562), so its start asks no store's manifest.
+   the view beside its claim (`cluster::claimed`) and takes it with the term where it is `proven`, as a one-off writer does (562), so its start asks no store's manifest.
    It opens the store whole once its log passes a multiple of 32 files (`tend`), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
-   and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop writes the snapshot and the close, and `left` with the end of the log when the close returned in time.
+   and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop is `Lake::leave`: the snapshot, the close, and `left` with the log's end when the close returned in time; `left` goes out beside a
+   snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.
    Tests: `a_node_starts_on_the_log_of_a_lake_left_cleanly`, `a_node_that_is_followed_opens_the_store_and_its_followers_read_every_commit`,
    `a_node_that_started_light_and_was_killed_loses_nothing`, `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`,
