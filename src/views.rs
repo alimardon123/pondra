@@ -1963,8 +1963,11 @@ fn slots(lake: &Lake) -> std::sync::Arc<tokio::sync::Semaphore> {
 /// A background view run, stopped as a statement is once it has run `PONDRA_VIEW_RUN_SECS` (3600; 0: none): its future
 /// dropped, its stop flag set (`audit::stoppable`), so a MATCH_RECOGNIZE search still running ends too; 57014. A panic in it
 /// is its error (`spawns::erring`): the view shows why it stands still, and a CREATE or a REFRESH says it instead of waiting.
-pub(crate) async fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await
+/// The run goes on the heap here: it is a future of 100s of KB, and its time, its row in the run log and its task each held
+/// it twice, so starting one took more than a page's 1 MB stack (`memory access out of bounds`, 12-23).
+pub(crate) fn bounded<T>(f: impl std::future::Future<Output = Result<T>>) -> impl std::future::Future<Output = Result<T>> {
+    let f = Box::pin(f);
+    async move { bounded_by(crate::env::secs("PONDRA_VIEW_RUN_SECS"), f).await }
 }
 
 async fn bounded_by<T>(most: std::time::Duration, f: impl std::future::Future<Output = Result<T>>) -> Result<T> {
@@ -4450,6 +4453,19 @@ mod tests {
         let query = |who: Principal| code_for_caller(&who.scope, || "SELECT id FROM t WHERE region = 'EU'".to_string());
         assert_eq!(query(reader), None);
         assert_eq!(query(Principal::of(Role::Admin)).as_deref(), Some("SELECT id FROM t WHERE region = 'EU'"));
+    }
+
+    /// What wraps a view's run (its time, its row, its task) holds a pointer to it, not the run: starting one takes little stack.
+    #[test]
+    fn a_views_run_is_held_on_the_heap() {
+        let run = async {
+            let held = std::hint::black_box([0u8; 100_000]);
+            tokio::task::yield_now().await;
+            Ok(held.len())
+        };
+        assert!(std::mem::size_of_val(&run) > 100_000);
+        let bounded = bounded(run);
+        assert!(std::mem::size_of_val(&bounded) < 4096, "{} bytes", std::mem::size_of_val(&bounded));
     }
 
     #[tokio::test]
