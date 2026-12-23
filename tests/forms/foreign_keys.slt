@@ -633,3 +633,52 @@ DROP TYPE ft_mood
 
 statement ok
 DROP TYPE ft_other
+
+# A child, then the parent it names, dropped with CASCADE in one transaction, as Django's `migrate shop zero` sends them: the child's
+# key went with it, and is not dropped a second time.
+statement ok
+CREATE TABLE fd_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fd_q (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fd_c (id INT, p INT REFERENCES fd_p, q INT REFERENCES fd_q)
+
+statement ok
+CREATE TABLE fd_d (id INT, p INT REFERENCES fd_p)
+
+statement ok
+INSERT INTO fd_p VALUES (1)
+
+statement ok
+INSERT INTO fd_d VALUES (1, 1)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE fd_c CASCADE
+
+statement ok
+DROP TABLE fd_p CASCADE
+
+statement ok
+DROP TABLE fd_q CASCADE
+
+statement ok
+COMMIT
+
+statement error 42P01
+SELECT * FROM fd_p
+
+query II
+SELECT * FROM fd_d
+----
+1 1
+
+statement ok
+INSERT INTO fd_d VALUES (2, 9)
+
+statement ok
+DROP TABLE fd_d
