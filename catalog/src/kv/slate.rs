@@ -72,6 +72,9 @@ impl Put {
     /// `id` is on its way: it may land though its answer is lost.
     pub(super) fn trying(&self, id: u64) { self.tried.fetch_max(id, Relaxed); }
 
+    /// Has this writer tried to write `id`? One that it hasn't isn't there, as far as it knows.
+    pub(super) fn tried(&self, id: u64) -> bool { id <= self.tried.load(Relaxed) }
+
     /// `id` is in the bucket (said before SlateDB says the writes in it are durable).
     pub(super) fn landed(&self, id: u64) { self.last.fetch_max(id, Relaxed); }
 

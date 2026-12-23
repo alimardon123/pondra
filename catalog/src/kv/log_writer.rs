@@ -167,6 +167,9 @@ impl ObjectStore for Staged {
 
     async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
         match lake_file(self.first, at) {
+            // (past its own files there are none, as its view ends the log: SlateDB looks for the log's end at six of them as it opens. Another writer's
+            // file there refuses this one's put, which is what fences it)
+            Some((_, id)) if !self.put.tried(id) => Err(object_store::Error::NotFound { path: at.to_string(), source: "past the log's end".into() }),
             Some((lake_at, _)) => {
                 let mut got = self.lake.get_opts(&lake_at, opts).await?;
                 got.meta.location = at.clone();

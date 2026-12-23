@@ -5112,12 +5112,12 @@ async fn led(dir: &str, term: u64, req: &mut Option<Request>, node: &Arc<NodeSta
         let _ = lake.cat.close().await; // (refused, it leads nothing: no writer of ours stays for the next leader to fence)
         return (Err(e), None);
     }
-    let out = led_on(lake.clone(), req, node).await;
+    let out = led_on(lake.clone(), req).await;
     (out, Some(lake))
 }
 
 /// The work of a leader on its recovered lake: the write, the inbox, and the checkpoint.
-async fn led_on(lake: Arc<Lake>, req: &mut Option<Request>, node: &Arc<NodeState>) -> Result<Value> {
+async fn led_on(lake: Arc<Lake>, req: &mut Option<Request>) -> Result<Value> {
     let (seq, lock) = (Sequencer::start(lake.clone(), None).await?, crate::lake_lock::LakeLock::of(&lake));
     let out = match req.take() {
         Some(r) => {
