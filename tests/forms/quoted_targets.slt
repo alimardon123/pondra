@@ -1,0 +1,72 @@
+# The target of an UPDATE or a DELETE by its alias, where its own name is quoted (Entity Framework's ExecuteUpdate and
+# ExecuteDelete): the alias means the table as its name is written, in the WHERE, a FROM or USING, a subquery and RETURNING.
+statement ok
+CREATE TABLE "Books" ("Id" BIGINT PRIMARY KEY, "Title" TEXT, "Price" INT)
+
+statement ok
+CREATE TABLE "Authors" ("Id" BIGINT PRIMARY KEY, "Name" TEXT)
+
+statement ok
+INSERT INTO "Books" VALUES (1, 'a', 1), (2, 'b', 3), (3, 'c', 5), (4, 'd', 7)
+
+statement ok
+INSERT INTO "Authors" VALUES (1, 'x'), (2, 'y')
+
+statement ok
+UPDATE "Books" AS b SET "Title" = b."Title" || '!', "Price" = b."Price" + 1 WHERE b."Price" > 2
+
+statement ok
+UPDATE public."Books" AS "B" SET "Title" = "B"."Title" || '?' WHERE "B"."Id" = 3
+
+statement ok
+UPDATE "Books" AS b SET "Title" = b."Title" || a."Name" FROM "Authors" AS a WHERE a."Id" = b."Id"
+
+statement ok
+UPDATE "Books" AS books SET "Price" = 0 WHERE EXISTS (SELECT 1 FROM "Authors" AS a WHERE a."Id" = books."Id" AND a."Name" = 'x')
+
+query ITI
+SELECT "Id", "Title", "Price" FROM "Books" ORDER BY "Id"
+----
+1 ax 0
+2 b!y 4
+3 c!? 6
+4 d! 8
+
+query IT
+UPDATE "Books" AS b SET "Title" = 'z' WHERE b."Price" > 7 RETURNING b."Id", b."Title"
+----
+4 z
+
+statement ok
+DELETE FROM "Books" AS b USING "Authors" AS a WHERE a."Id" = b."Id" AND b."Price" = 0
+
+statement ok
+DELETE FROM "Books" b WHERE b."Id" IN (SELECT o."Id" FROM "Books" AS o WHERE o."Price" = 6)
+
+query ITI
+DELETE FROM "Books" AS b WHERE b."Price" > 7 RETURNING b.*
+----
+4 z 8
+
+query ITI
+SELECT "Id", "Title", "Price" FROM "Books"
+----
+2 b!y 4
+
+# (a name that differs in its case alone is another table's, and no clash with the alias's)
+statement ok
+CREATE TABLE books (id BIGINT)
+
+statement ok
+INSERT INTO books VALUES (2)
+
+statement ok
+UPDATE "Books" AS b SET "Price" = 9 WHERE b."Id" IN (SELECT id FROM books)
+
+query I
+SELECT "Price" FROM "Books"
+----
+9
+
+statement error
+UPDATE "Books" AS "B" SET "Price" = 1 WHERE b."Id" = 2

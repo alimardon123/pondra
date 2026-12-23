@@ -22,6 +22,7 @@
 use crate::calls::Call;
 use crate::log::now_ms;
 use crate::needs::Need;
+use crate::kv;
 use crate::members::{self, Members};
 use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
@@ -98,9 +99,11 @@ impl Cluster {
     /// which leads its lake; we follow it, and wait for it, and never claim a term (invariant 299). `serves_store`
     /// is the node's own `--serve-store` (`served.rs`), kept for `cut_off`. `found`: the start is beside a node that found a
     /// newer term led elsewhere, and follows it (`Beside::Follow`).
-    pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, mut found: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
+    /// The view is the catalog as read beside the claim, when this node claimed the term with the view proven (`claimed`):
+    /// a leader that has it opens its lake over it, and starts without opening the store (ADR-096). None otherwise.
+    pub async fn join(store: &Store, lake: &str, addr: &str, reader: bool, may_lead: bool, serves_store: bool, mut found: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<kv::View>)> {
         let (mut said, mut taken_back, mut after_a_node) = (false, false, false);
-        let leader = loop {
+        let (leader, view) = loop {
             let now = match holder(store, Some(node.at(lake))).await {
                 Ok(h) => h,
                 // (the holder went away since it answered: look again, rather than end the node)
@@ -111,9 +114,9 @@ impl Cluster {
                 Err(e) => return Err(e),
             };
             match now {
-                Holder::Led(t) | Holder::Recording(t) | Holder::Free(Some(t)) if reader => break t, // (we only read anyway)
-                Holder::Free(None) if reader => break Term { n: 0, addr: String::new(), lock: String::new(), bell: false },
-                Holder::Led(t) if !may_lead => break t,
+                Holder::Led(t) | Holder::Recording(t) | Holder::Free(Some(t)) if reader => break (t, None), // (we only read anyway)
+                Holder::Free(None) if reader => break (Term { n: 0, addr: String::new(), lock: String::new(), bell: false }, None),
+                Holder::Led(t) if !may_lead => break (t, None),
                 _ if !may_lead => {
                     // (the node that serves this store leads it: wait for it, never take its place)
                     if !std::mem::replace(&mut said, true) {
@@ -131,10 +134,10 @@ impl Cluster {
                         relock(&t, &node);
                         reread_clock(store, t.n, node.at(lake)).await;
                         taken_back = true;
-                        break t;
+                        break (t, None);
                     }
-                    if let Some(t) = claim(store, t.n + 1, addr, node.at(lake)).await? {
-                        break t; // (or someone else just did: look again)
+                    if let Some((t, view)) = kv::claimed(store, t.n, addr, node.at(lake)).await? {
+                        break (t, view); // (or someone else just did: look again)
                     }
                 }
                 // (a leader elsewhere that doesn't answer from here, and didn't mark itself when we rang, is gone: the next
@@ -144,14 +147,15 @@ impl Cluster {
                     // this node gives its own once it has started: asked first, each waited for the other, and writes for both,
                     // 11 s for a leader started again on a slow bucket instead of 6. One that is gone, `follow` passes)
                     if std::mem::take(&mut found) || answers(&t, &node).await || !deaf(store, &t, Some(node.at(lake))).await {
-                        break t;
+                        break (t, None);
                     }
                 }
                 Holder::Recording(t) => wait_for(store, &t, Some(node.at(lake))).await, // a `pondra sql` INSERT is recording: wait
                 Holder::Free(t) => {
                     after_a_node = t.as_ref().is_some_and(|t| !t.addr.is_empty()); // (a one-off writer's term has no members)
-                    if let Some(t) = claim(store, t.map_or(1, |t| t.n + 1), addr, node.at(lake)).await? {
-                        break t; // (or someone else just did: look again)
+                    let before = t.as_ref().map_or(0, |t| t.n);
+                    if let Some((t, view)) = kv::claimed(store, before, addr, node.at(lake)).await? {
+                        break (t, view); // (or someone else just did: look again)
                     }
                 }
             }
@@ -159,7 +163,7 @@ impl Cluster {
         if leader.addr != addr {
             crate::calls::follow(&node, &leader.addr, leader.n);
         }
-        Ok(made(addr, leader, reader, may_lead, serves_store, (taken_back, after_a_node), node.clone()))
+        Ok((made(addr, leader, reader, may_lead, serves_store, (taken_back, after_a_node), node.clone()), view))
     }
 
     /// A guest's cluster (`node.rs`: a program's node for its own statements, which ends after them). Not `join`:
@@ -172,7 +176,8 @@ impl Cluster {
     /// reads, and a write claims the next term with no address and leads it (invariant 17). `may_lead` false is a store
     /// another node serves (`pondra://`): it is never led, so a write whose holder doesn't answer is an error, not a wait.
     /// A lake on a read-only reach (`write::across`) is refused by `Node::start` before this runs.
-    pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<Cluster>> {
+    /// A writer that leads comes with the catalog as it stands, when it may go on from it without opening the store (`claimed`).
+    pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<kv::View>)> {
         let writes = guest == Guest::Writes;
         let not_led = || anyhow::anyhow!("the node that serves this store doesn't lead it or answer from here, and a write can't go another way: start it, or read");
         loop {
@@ -181,31 +186,32 @@ impl Cluster {
                     let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
                         crate::calls::follow(&node, &t.addr, t.n); // (a script's later statement, its leader started again meanwhile: `calls::TERM`)
-                        return Ok(follower);
+                        return Ok((follower, None));
                     }
                     return match (writes, may_lead) {
-                        (false, _) => Ok(made("", t, true, may_lead, false, (false, false), node.clone())),
+                        (false, _) => Ok((made("", t, true, may_lead, false, (false, false), node.clone()), None)),
                         (true, false) => Err(not_led()),
-                        (true, true) => Ok(inboxed(t, may_lead, node.clone())),
+                        (true, true) => Ok((inboxed(t, may_lead, node.clone()), None)),
                     };
                 }
                 // (another one-off writer is recording: a read reads beside it, a write waits for it to finish)
                 Holder::Recording(t) => {
                     if !writes {
-                        return Ok(made("", t, true, may_lead, false, (false, false), node.clone()));
+                        return Ok((made("", t, true, may_lead, false, (false, false), node.clone()), None));
                     }
                     wait_for(store, &t, Some(node.at(lake))).await;
                 }
                 // (nobody alive: a read reads what is there, and a write claims the next term and leads it)
                 Holder::Free(t) => {
                     if !writes {
-                        return Ok(made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, (false, false), node.clone()));
+                        return Ok((made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, (false, false), node.clone()), None));
                     }
                     if !may_lead {
                         return Err(not_led());
                     }
-                    if let Some(term) = claim(store, t.map_or(1, |t| t.n + 1), "", node.at(lake)).await? {
-                        return Ok(made("", term, false, true, false, (false, false), node.clone()));
+                    let before = t.map_or(0, |t| t.n);
+                    if let Some((term, view)) = kv::claimed(store, before, "", node.at(lake)).await? {
+                        return Ok((made("", term, false, true, false, (false, false), node.clone()), view));
                     }
                     // (someone else claimed it just now: look again)
                 }
@@ -1046,7 +1052,7 @@ mod tests {
             let dial = Arc::new(Asked::default());
             let given = Given { dial: Some(dial.clone()), ..Default::default() };
             let node = NodeState::claiming(crate::lifecycle::unhosted(), crate::settings::Values::now(), Default::default(), &given);
-            let c = super::Cluster::join(&store, "memory://found", "10.0.0.2:8080", false, true, false, found, node).await.unwrap();
+            let (c, _) = super::Cluster::join(&store, "memory://found", "10.0.0.2:8080", false, true, false, found, node).await.unwrap();
             assert_eq!((c.leader.n, c.leader.addr.as_str(), dial.0.load(SeqCst)), (1, "10.0.0.3:8080", asked), "found: {found}");
         }
         leads.claims.clear();

@@ -8,7 +8,7 @@ name: build
 # built as `pages.yml` publishes it (a pull request's when it changes `site/` or `brand/`), and the page
 # form's module (`web/`) built and checked when it or the core changes. linux-x64
 # is built first, on its own, and the suite then runs on its binary in parts side by side, with the
-# tests that need only it (upgrade, resilience, sharing, sso), while the other platforms finish.
+# tests that need only it (upgrade, resilience, outside), while the other platforms finish.
 # A tag's release (release.yml) publishes this run's packages: nothing is built twice, and what
 # the suite tested is what ships. A pull request's push runs nothing (its thread builds and tests
 # where it works), unless the pull request asks: the label `ci` builds linux-x64 (in the release
@@ -89,19 +89,17 @@ jobs:
       full: ${{ steps.plan.outputs.full }}
       resilience: ${{ steps.plan.outputs.resilience }}
       upgrade: ${{ steps.plan.outputs.upgrade }}
-      sharing: ${{ steps.plan.outputs.sharing }}
-      sso: ${{ steps.plan.outputs.sso }}
       deploy: ${{ steps.plan.outputs.deploy }}
       wait: ${{ steps.plan.outputs.wait }}
       site: ${{ steps.plan.outputs.site }}
       web: ${{ steps.plan.outputs.web }}
       forms: ${{ steps.plan.outputs.forms }}
-      dbt: ${{ steps.plan.outputs.dbt }}
       lean: ${{ steps.plan.outputs.lean }}
+      host: ${{ steps.plan.outputs.host }}
+      outside: ${{ steps.plan.outputs.outside }}
       agents: ${{ steps.plan.outputs.agents }}
       first_hour: ${{ steps.plan.outputs.first_hour }}
       part: ${{ steps.plan.outputs.part }}
-      upgrade_legs: ${{ steps.plan.outputs.upgrade_legs }}
       upgrade_units: ${{ steps.plan.outputs.upgrade_units }}
       resilience_legs: ${{ steps.plan.outputs.resilience_legs }}
       passed: ${{ steps.plan.outputs.passed }}
@@ -239,7 +237,7 @@ jobs:
           if [ "$FULL" = true ] && [ "$release" = false ]; then echo "macOS Intel is built on a version commit (the one a release tags) or a run started by hand." >> "$GITHUB_STEP_SUMMARY"; fi
           code=false; unit=false; harness=false; docs=false; site=false; deploy=false; full=false
           if has "$bin|$pkg|$self"; then code=true; fi
-          if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|^tools/scans(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
+          if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|^tools/prints(_check\.py|-baseline\.txt)\$|^tools/scans(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
           # (every crate's, whatever the change: tools/crates.py says why)
           crates=$(python3 tools/crates.py tests)
           echo "crates=$crates" >> "$GITHUB_OUTPUT"
@@ -250,11 +248,12 @@ jobs:
           if has '^(site/|brand/)|^\.github/workflows/(build|pages)\.yml$'; then site=true; fi
           # (the page form's module, outside the crate's workspace with a lock file of its own: on main and with
           # `full-ci` when the core under it or the module changes, so a core change that breaks it is said on its
-          # pull request, `red`, without a pull request's `ci` waiting for a wasm build)
+          # pull request, `red`, without a pull request's `ci` waiting for a wasm build. It is also the one check that the
+          # crate compiles with no server feature: `cargo check` of that, a job of its own to 12-23, failed 0 of 434 runs)
           web=false
           if [ "$FULL" = true ] && has "^(src/|base/|platform/|catalog/|web/|tools/web_|Cargo\.(toml|lock)\$)|$self"; then web=true; fi
           # (and a pull request's, or a train's, when the module itself, the core's list of modules or its
-          # dependencies change: `page-core` checks the core without the server feature, but not for wasm32)
+          # dependencies change)
           if [ "$event" = pull_request ] && has '^(web/|tools/web_|(src|base/src|platform/src|catalog/src)/lib\.rs$|((base|platform|catalog)/)?Cargo\.toml$)'; then web=true; fi
           # (one set of SQL cases on every form, tools/forms_check.py: whenever a form or the cases change, so the page's
           # module is built for it too, beside linux-x64's build)
@@ -266,30 +265,39 @@ jobs:
           if has "$bin|^python/dbt-pondra/|$self"; then dbt=true; fi
           if [ "$FULL" = true ] && has '^(deploy/|install\.(sh|ps1)$|src/service\.rs$|tools/(image|deploy_check|distribute|sign|package)\.py$|tools/ci_(artifact|build)\.sh$|\.github/workflows/(deploy|deploy-check|build)\.yml$)'; then deploy=true; fi
           if [ "$FULL" = true ] && { [ "$code" = true ] || [ "$deploy" = true ]; }; then full=true; fi
-          # (the lean build, built and run: on main and with `full-ci` when the code changes, as the other platforms; and a
-          # pull request's or a train's when Cargo.toml's parts or the smoke that runs it change)
-          lean=$full
-          if has "^(((base|platform|catalog)/)?Cargo\.toml|(src|base/src|platform/src|catalog/src)/lib\.rs|tools/smoke\.py)\$|$self"; then lean=true; fi
+          # (the lean build, built and run, and a node in a host's process: on main and with `full-ci`; on the train the
+          # node, and the lean build when Cargo.toml's parts or the smoke that runs it change. A pull request's own run leaves
+          # both to the train, which lands nothing they fail, but for a change to what only they try, and for one that lands
+          # on its own run: a workflow's, the version's, a release branch's: 0 of 69 lean runs and 1 of 370 host runs of a pull request or a train failed, 12-15 to 12-23, for 22 and
+          # 14 minutes of a machine each)
+          lean=$full; host=$unit
+          if has "^((base|platform|catalog)/)?Cargo\.toml$|^(src|base/src|platform/src|catalog/src)/lib\.rs$|^tools/smoke\.py$|$self"; then lean=true; fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$FULL" != true ] && [ "$GITHUB_BASE_REF" = main ] && ! has '^\.github/workflows/' && [ "$(version "$since")" = "$(version HEAD)" ]; then
+            if ! has "^tools/smoke\.py$|$self"; then lean=false; fi
+            if ! has "^tests/(node_|common/)|$self"; then host=false; fi
+          fi
           upgrade=false; resilience=false; sharing=false; sso=false
           # (and the upgrade checks on a release's run too: two pull requests that passed apart are checked together
           # before a tag, on the build the tag publishes)
           if [ "$release" = true ]; then upgrade=true; fi
           if [ "$event" = pull_request ]; then
-            if has "$bin|^python/|^tools/(upgrade_check|history_check|environments_check|backup_check|git_check|project_check|fake_github|sim_r2)\.py\$|^tools/(ci_artifact\.sh|requirements\.txt)\$|^\.github/workflows/(upgrade|build)\.yml\$"; then upgrade=true; fi
-            if has '^(src/|base/|platform/|catalog/|Cargo\.(toml|lock)$|python/pondra/client\.py$|js/index\.js$|tools/(resilience_check|faulty_s3|sim_r2|harness)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(resilience|build)\.yml$)'; then resilience=true; fi
-            if has '^(src/(shares|sharing|sharing_client|public|vend|read_delta|delta|ext|audit|server)\.rs$|catalog/src/scan\.rs$|tools/(sharing_check|sim_r2)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sharing|build)\.yml$)'; then sharing=true; fi
-            if has '^(src/(sso|sso_flow|signin|users|auth|pg|flight|kafka|server|dbserver|project)\.rs$|platform/src/tls\.rs$|src/console/(core|settings|sso)\.js$|python/pondra/client\.py$|js/index\.js$|tools/fake_idp\.py$|tools/ci_artifact\.sh$|\.github/workflows/(sso|build)\.yml$)'; then sso=true; fi
+            if has "$bin|^python/|^tools/(upgrade_check|history_check|environments_check|backup_check|git_check|project_check|fake_github|sim_r2|together)\.py\$|^tools/(ci_artifact\.sh|requirements\.txt)\$|^\.github/workflows/(upgrade|build)\.yml\$"; then upgrade=true; fi
+            if has '^(src/|base/|platform/|catalog/|Cargo\.(toml|lock)$|python/pondra/client\.py$|js/index\.js$|tools/(resilience_check|faulty_s3|sim_r2|harness|together)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(resilience|build)\.yml$)'; then resilience=true; fi
+            if has '^(src/(shares|sharing|sharing_client|public|vend|read_delta|delta|ext|audit|server)\.rs$|catalog/src/scan\.rs$|tools/(sharing_check|sim_r2)\.py$|tools/ci_artifact\.sh$|\.github/workflows/(outside|build)\.yml$)'; then sharing=true; fi
+            if has '^(src/(sso|sso_flow|signin|users|auth|pg|flight|kafka|server|dbserver|project)\.rs$|platform/src/tls\.rs$|src/console/(core|settings|sso)\.js$|python/pondra/client\.py$|js/index\.js$|tools/fake_idp\.py$|tools/ci_artifact\.sh$|\.github/workflows/(outside|build)\.yml$)'; then sso=true; fi
           fi
+          # (outside.yml's, by name: dbt's suite, sign-in, sharing)
+          outside=$(for k in dbt sso sharing; do if [ "${!k}" = true ]; then printf ' %s ' $k; fi; done)
           binary=false
-          if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ "$sharing" = true ] || [ "$sso" = true ] || [ "$forms" = true ] || [ "$first_hour" = true ] || [ "$dbt" = true ]; then binary=true; fi
-          shards='[]'; if [ "$harness" = true ]; then shards=$(python3 tools/impact.py parts); fi # (how many: impact.py PARTS)
+          if [ "$event" != pull_request ] || [ "$docs" = true ] || [ "$deploy" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ] || [ -n "$outside" ] || [ "$forms" = true ] || [ "$first_hour" = true ]; then binary=true; fi
+          shards='[]'; if [ "$harness" = true ]; then shards=$(python3 tools/impact.py parts); fi # (how many: impact.py SHARDS)
           # A pull request's own run (not the train's, not main's, not one with `full-ci`) runs only the checks its changes
           # can reach: tools/impact.py, by main's coverage map (impact.yml, nightly): the harness's sections, the suite's
           # other part's checks, upgrade's steps and resilience's parts that ran a function the change is in. Whatever it
           # can't place, or with no map, every check. The train runs every check on its cars before they land, and main
-          # after, so a check this leaves out still runs before main has the change. (`part`, `upgrade_legs`,
-          # `upgrade_units`, `resilience_legs`: empty for every one.)
-          part=; upgrade_legs=; upgrade_units=; resilience_legs=; with_part=$docs
+          # after, so a check this leaves out still runs before main has the change. (`part`, `upgrade_units`,
+          # `resilience_legs`: empty for every one.)
+          part=; upgrade_units=; resilience_legs=; with_part=$docs
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$FULL" != true ] && [ "$files" != ALL ] && { [ "$docs" = true ] || [ "$upgrade" = true ] || [ "$resilience" = true ]; }; then
             picked=$(python3 tools/impact.py select | python3 tools/impact.py plan) || picked= # (the merge's main and its own: HEAD^1, HEAD)
             if [ -n "$picked" ]; then jq -r .summary <<< "$picked" >> "$GITHUB_STEP_SUMMARY"; fi
@@ -297,30 +305,30 @@ jobs:
               if [ "$harness" = true ]; then shards=$(jq -c .harness <<< "$picked"); fi
               part=" $(jq -r .part <<< "$picked") "
               if [ "$part" = "  " ]; then with_part=false; fi
-              upgrade_legs=$(jq -c .upgrade_legs <<< "$picked"); upgrade_units=" $(jq -r .upgrade_units <<< "$picked") "
-              if [ "$upgrade_legs" = "[]" ] && [ "$release" != true ]; then upgrade=false; fi
+              upgrade_units=" $(jq -r .upgrade_units <<< "$picked") "
+              if [ "$upgrade_units" = "  " ] && [ "$release" != true ]; then upgrade=false; fi
               resilience_legs=$(jq -c .resilience_legs <<< "$picked")
               if [ "$resilience_legs" = "[]" ]; then resilience=false; fi
             fi
           fi
           suite=$(jq -nc --argjson s "$shards" --argjson d "$with_part" '{include: ($s + (if $d then [{part: "frames, console, docs, failover"}] else [] end))}')
           if [ "$suite" = '{"include":[]}' ]; then docs=false; fi # (the suite's job runs on `docs`: with no part, none)
-          printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndbt=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nsharing=%s\nsso=%s\nlean=%s\npart=%s\nupgrade_legs=%s\nupgrade_units=%s\nresilience_legs=%s\n' \
-            "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$dbt" "$deploy" "$full" "$upgrade" "$resilience" "$sharing" "$sso" "$lean" "$part" "$upgrade_legs" "$upgrade_units" "$resilience_legs" >> "$GITHUB_OUTPUT"
-          printf 'agents=%s\nfirst_hour=%s\n' "$agents" "$first_hour" >> "$GITHUB_OUTPUT"
-          # What the train's green run already passed on this very commit, as |job|job|: main's unit tests and page check
-          # then don't run again (about 30 of main's 370 machine-minutes on 12-21, on an account whose machines another
+          printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nlean=%s\npart=%s\nupgrade_units=%s\nresilience_legs=%s\n' \
+            "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$deploy" "$full" "$upgrade" "$resilience" "$lean" "$part" "$upgrade_units" "$resilience_legs" >> "$GITHUB_OUTPUT"
+          printf 'agents=%s\nfirst_hour=%s\nhost=%s\noutside=%s\n' "$agents" "$first_hour" "$host" "$outside" >> "$GITHUB_OUTPUT"
+          # What the train's green run already passed on this very commit, as |job|job|: main's unit tests
+          # then don't run again (about 25 of main's 370 machine-minutes on 12-21, on an account whose machines another
           # project shares; the lean build stays, since main tries it against the dist program). They run when a crate below the program or a manifest changed, since main's run keeps
           # the caches of those that every pull request reads; on a release; and when nothing can be read.
           passed=
           if [ "$event" = push ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$release" = false ] && [ "$files" != ALL ] && ! has '^(base|platform|catalog)/|(^|/)Cargo\.(toml|lock)$'; then
             train=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?branch=train&event=workflow_dispatch&status=success&head_sha=$GITHUB_SHA&per_page=1" --jq '.workflow_runs[0].id // empty') || train=
             if [ -n "$train" ]; then passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$train/jobs?per_page=100&filter=latest" --jq '"|" + ([.jobs[] | select(.conclusion == "success") | .name] | join("|")) + "|"') || passed=; fi
-            if [ -n "$passed" ]; then echo "Not run again, passed on this commit by the train (https://github.com/$GITHUB_REPOSITORY/actions/runs/$train): the unit tests and the page check, whichever ran there." >> "$GITHUB_STEP_SUMMARY"; fi
+            if [ -n "$passed" ]; then echo "Not run again, passed on this commit by the train (https://github.com/$GITHUB_REPOSITORY/actions/runs/$train): the unit tests." >> "$GITHUB_STEP_SUMMARY"; fi
           fi
           echo "passed=$passed" >> "$GITHUB_OUTPUT"
           runs=
-          for k in binary full unit harness docs site web forms first_hour dbt upgrade resilience sharing sso deploy lean agents; do
+          for k in binary full unit host harness docs site web forms first_hour dbt upgrade resilience sharing sso deploy lean agents; do
             if [ "${!k}" = true ]; then runs="$runs $k"; fi
           done
           echo "Runs:${runs:- nothing (no check reads what this changes)}$([ "$files" != ALL ] || echo ' (everything: started by hand, or no passed run of main found)')." >> "$GITHUB_STEP_SUMMARY"
@@ -339,17 +347,47 @@ jobs:
             fi
           fi
 
-  # The agents' guides (AGENTS.md and CLAUDE.md in any folder, docs/agents/): every path they name is there, each within
-  # its lines, each AGENTS.md with its CLAUDE.md, each invariant's number once (tools/docs_check.py --agents). No build.
-  # (on a guide's change, docs_check.py's, this file's, and on everything)
-  agents:
+  # What reads the source and needs no build of the program, in one job (each was one of its own, or began one that builds):
+  # - the agents' guides (AGENTS.md and CLAUDE.md in any folder, docs/agents/): every path they name is there, each within
+  #   its lines, each AGENTS.md with its CLAUDE.md, each invariant's number once (on a guide's change, docs_check.py's or
+  #   this file's);
+  # - the crates' baselines (on a change to the code or to a baseline);
+  # - the documentation website, built as pages.yml publishes it with each release, so a page that breaks the build is
+  #   found on its pull request, not at the release (its examples run in the suite: tools/docs_check.py).
+  checks:
     needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.agents == 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && (needs.plan.outputs.agents == 'true' || needs.plan.outputs.unit == 'true' || needs.plan.outputs.site == 'true') }}
+    name: guides, source, website
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
+    env: # (each step runs though one before it failed, so one run tells them all)
+      AGENTS: ${{ needs.plan.outputs.agents }}
+      SOURCE: ${{ needs.plan.outputs.unit }}
+      SITE: ${{ needs.plan.outputs.site }}
     steps:
       - uses: actions/checkout@v5
-      - run: python3 tools/docs_check.py --agents
+      - run: python3 tools/together_test.py # (what the suite's, upgrade's and resilience's checks run under)
+      - if: ${{ !cancelled() && env.AGENTS == 'true' }}
+        run: python3 tools/docs_check.py --agents
+      - if: ${{ !cancelled() && env.SOURCE == 'true' }}
+        run: python3 tools/per_node_check.py # (a node leaves nothing of itself in its process: the source alone, ADR-061)
+      - if: ${{ !cancelled() && env.SOURCE == 'true' }}
+        run: python3 tools/layers.py --baseline # (no new use across the redesign's floors: tools/layers.txt; designs/redesign/redesign.md §1)
+      - if: ${{ !cancelled() && env.SOURCE == 'true' }}
+        run: python3 tools/scope_check.py --baseline # (no new read of the task's caller, nor node work or whole scope by name: each count may only fall, 11-08 audit M8)
+      - if: ${{ !cancelled() && env.SOURCE == 'true' }}
+        run: python3 tools/scans_check.py --baseline # (no new hand-written catalog scan: a kind's records are read through records::Of, and each file's count may only fall, step 5 piece 2)
+      - if: ${{ !cancelled() && env.SOURCE == 'true' }}
+        run: python3 tools/prints_check.py --baseline # (no new direct print of a parsed tree: text::print is the one way, invariant 495)
+      - if: ${{ !cancelled() && env.SITE == 'true' }}
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - if: ${{ !cancelled() && env.SITE == 'true' }}
+        run: npm ci && npm run build && python3 ../tools/brand_check.py --site dist # (its mark and favicon: brand/'s, ADR-032)
+        working-directory: site
 
   # A pull request over the slots: red until it runs, so nobody takes it for passed.
   slot:
@@ -361,27 +399,6 @@ jobs:
       - run: |
           echo "::error title=Waiting for a CI slot::${{ vars.CI_SLOTS || 6 }} other pull requests' CI runs are going, and only that many run at once. This run starts again by itself when one ends (ci-slots.yml): nothing to do."
           exit 1
-
-  # The documentation website, built as pages.yml publishes it with each release, so a page that
-  # breaks the build is found on its pull request, not at the release. (Its examples run in the
-  # suite: tools/docs_check.py.)
-  site:
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.site == 'true' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: site/package-lock.json
-      - run: npm ci
-        working-directory: site
-      - run: npm run build
-        working-directory: site
-      - run: python3 ../tools/brand_check.py --site dist   # (its mark and favicon: brand/'s, ADR-032)
-        working-directory: site
 
   # The page form's module (web/, designs/l2-b4-web.md), built for wasm32 as tools/web_build.sh builds it, and its
   # requests in Node checked against their answers, its sizes said (tools/web_check.mjs).
@@ -709,42 +726,9 @@ jobs:
           hit: ${{ steps.crates.outputs.hit }}
           keep: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's, as rust-cache's)
 
-  # The core as the page form builds it (web/: no server feature), checked: a module every build has that called one only
-  # a node has broke main's browser build after a pull request merged on Linux's CI alone (#131). A job of its own beside
-  # the unit tests' (it was their last step: 4 of their 27 minutes, 12-10, run 48447545529), from the same cache.
-  page-core:
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.unit == 'true' && !contains(needs.plan.outputs.passed, '|the browser''s half of the crate compiles|') }}
-    name: the browser's half of the crate compiles
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_INCREMENTAL: 0
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: unit
-          cache-on-failure: true
-          save-if: false # (the host's job saves this key, with the workspace's crates: `host`)
-      - id: crates
-        uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
-        with:
-          name: page
-      - name: The browser's half of the crate compiles (as the page builds it, with the lake and no server feature)
-        run: cargo check --release --lib --no-default-features --features lake
-      - if: ${{ !cancelled() }}
-        uses: ./.github/actions/crate-cache/save
-        with:
-          key: ${{ steps.crates.outputs.key }}
-          hit: ${{ steps.crates.outputs.hit }}
-          keep: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's, as rust-cache's)
-
   host:
     needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.unit == 'true' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.host == 'true' }}
     name: a node in a host's process
     runs-on: ubuntu-24.04
     env:
@@ -763,10 +747,6 @@ jobs:
         uses: ./.github/actions/crate-cache # (the crates below the program, by their content: the action says how)
         with:
           name: host
-      - run: python3 tools/per_node_check.py # (a node leaves nothing of itself in its process: the source alone, ADR-061)
-      - run: python3 tools/layers.py --baseline # (no new use across the redesign's floors: tools/layers.txt; designs/redesign/redesign.md §1)
-      - run: python3 tools/scope_check.py --baseline # (no new read of the task's caller, nor node work or whole scope by name: each count may only fall, 11-08 audit M8)
-      - run: python3 tools/scans_check.py --baseline # (no new hand-written catalog scan: a kind's records are read through records::Of, and each file's count may only fall, step 5 piece 2)
       # Two lakes one after the other in one process, and the library's four checks.
       - run: cargo test --release --test node_twice --test node_library
       # (on main, the workspace too: the cache this job saves is the one a pull request's linux-x64
@@ -829,11 +809,11 @@ jobs:
 
   # The suite, on linux-x64's very binary, in parts side by side: the quick correctness suite
   # (upserts, split brain, crashes, clients, Kafka, windows, sums, schemas, files on S3, lakes on
-  # GCS and Azure, scale, Flight…) in `tools/impact.py` PARTS (six), each section dealt by its
-  # measured time (`harness.py all --shard`), and frames against Polars, the console in Chromium,
-  # every example on the website, then a cluster losing its leader twice. (A part is the run's
-  # longest path after linux-x64's build: in five, 601-649 s of sections each on 12-14; in six,
-  # about 515, under the frames' part's 8-10 minutes.)
+  # GCS and Azure, scale, Flight…) in `tools/impact.py` SHARDS (eight), four side by side on a machine
+  # (`tools/together.py`), each section dealt by its measured time (`harness.py all --shard`), and frames against Polars, the console in Chromium,
+  # every example on the website, then a cluster losing its leader twice. (A machine a shard, to
+  # 12-23, had six of them wait on their nodes: two at once kept 4 cores a quarter busy, and four at once
+  # took as long as apart, 578-647 s.)
   suite:
     needs: [plan, linux]
     if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.docs == 'true' }}
@@ -870,14 +850,16 @@ jobs:
           key: kafka_2.13-4.3.1
       - name: harness.py all, this part
         if: matrix.shard
-        run: |
+        run: | # (its shards side by side: tools/together.py)
           # (Azure's emulator, for harness.py clouds: pinned, with npm's missing OpenTelemetry release worked around: tools/azurite/)
           npm install --no-audit --no-fund --prefix tools/azurite
           export AZURITE="$PWD/tools/azurite/node_modules/.bin/azurite-blob"
           if [ "${{ steps.kafka.outputs.cache-hit }}" != "true" ]; then
             (curl -sSfL https://dlcdn.apache.org/kafka/4.3.1/kafka_2.13-4.3.1.tgz || curl -sSfL https://archive.apache.org/dist/kafka/4.3.1/kafka_2.13-4.3.1.tgz) | tar xz -C ~
           fi
-          python3 tools/harness.py all --shard ${{ matrix.shard }} ${{ matrix.only && format('--only {0}', matrix.only) || '' }}
+          for k in ${{ matrix.shard }}; do
+            echo "shard-${k%/*}: python3 tools/harness.py all --port {port} --shard $k ${{ matrix.only && format('--only {0}', matrix.only) || '' }}"
+          done | python3 tools/together.py
       - name: What 1.0 keeps (ADR-068), against main's list
         if: ${{ !matrix.shard }}
         run: |
@@ -913,15 +895,21 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: suite-logs-${{ strategy.job-index }} # (not pondra-…: release.yml takes every pondra-* artifact)
-          path: /tmp/pondra-*.stderr
+          path: |
+            /tmp/pondra-*.stderr
+            ${{ runner.temp }}/together/*/pondra-*.stderr
           if-no-files-found: ignore
 
   # One set of SQL cases on every form (tools/forms_check.py, reviews/form-parity.md): each answers as a node does, or
   # refuses by the name docs/forms.json lists. The page in Node, a node in this process on a folder and in memory, and a
-  # node; the train's and main's runs add three nodes. From what linux-x64 and web built: no build of its own.
+  # node; the train's and main's runs add three nodes. Then a new user's first hour, scripted and timed
+  # (tools/first_hour.py, redesign step 12): each form, the wheel installed as a user installs it, the cluster on the
+  # same runs. A step that fails fails the job; each form's times go to the summary and the artifact `first-hour`.
+  # From what linux-x64 and web built: no build of its own.
   forms:
     needs: [plan, linux, web]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.web.result == 'success' && needs.plan.outputs.forms == 'true' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.web.result == 'success' && (needs.plan.outputs.forms == 'true' || needs.plan.outputs.first_hour == 'true') }}
+    name: forms, first hour
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -945,40 +933,18 @@ jobs:
           mkdir -p bin && tar xzf dist/pondra-linux-x64.tar.gz -C bin
           unzip -p dist/*.whl 'pondra/_lib/libpondra_lib.so' > bin/libpondra_lib.so && ls -l bin
       - run: pip install pyarrow==25.0.1 numpy # (tools/requirements.txt's pyarrow: slt_check.py reads the answers with it)
-      - run: python3 tools/forms_check.py --form page,inprocess,memory,server${{ github.event_name != 'pull_request' && ',cluster' || '' }} --bin bin/pondra --lib bin/libpondra_lib.so --out forms.json
+      - if: needs.plan.outputs.forms == 'true'
+        run: python3 tools/forms_check.py --form page,inprocess,memory,server${{ github.event_name != 'pull_request' && ',cluster' || '' }} --bin bin/pondra --lib bin/libpondra_lib.so --out forms.json
       - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: forms-failures
           path: forms.json
           if-no-files-found: ignore
-
-  # A new user's first hour, scripted and timed (tools/first_hour.py, redesign step 12): each form from what linux-x64 and
-  # web built, the wheel installed as a user installs it, the cluster on the train's and main's runs (as `forms`). A step
-  # that fails fails the job; each form's times go to the summary and the artifact `first-hour`.
-  first-hour:
-    needs: [plan, linux, web]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.web.result == 'success' && needs.plan.outputs.first_hour == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.11"
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-      - uses: actions/download-artifact@v7
-        with:
-          name: ${{ needs.plan.outputs.packages }}-linux-x64
-          path: dist
-      - uses: actions/download-artifact@v7
-        with:
-          name: web-pkg
-          path: web/pkg
-      - run: pip install confluent-kafka==2.15.1 # (what the server's and the cluster's Kafka door is sent with: tools/requirements.txt's)
+      - if: ${{ !cancelled() && needs.plan.outputs.first_hour == 'true' }}
+        run: pip install confluent-kafka==2.15.1 # (what the server's and the cluster's Kafka door is sent with: tools/requirements.txt's)
       - name: Each form's first hour
+        if: ${{ !cancelled() && needs.plan.outputs.first_hour == 'true' }}
         run: |
           code=0; forms="server inprocess memory page${{ github.event_name != 'pull_request' && ' cluster' || '' }}"
           for f in $forms; do
@@ -999,42 +965,6 @@ jobs:
           path: first-hour-*.json
           if-no-files-found: ignore
 
-  # The dbt adapter (python/dbt-pondra) under dbt's own adapter suite, on Python 3.10, the oldest its pyproject.toml
-  # claims, against linux-x64's binary: the claim tried, not assumed (about two minutes).
-  dbt:
-    needs: [plan, linux]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.dbt == 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.10"
-      - uses: actions/download-artifact@v7
-        with:
-          name: ${{ needs.plan.outputs.packages }}-linux-x64
-          path: dist
-      - name: linux-x64's binary
-        run: mkdir -p bin && tar xzf dist/pondra-linux-x64.tar.gz -C bin && ls -l bin
-      # (dbt-core 2's parser is an sdist whose build downloads its wheel from github.com's release
-      # downloads, which answered 502 and 504 for hours on 11-08 while the API's route to the same
-      # asset answered: the wheel comes that way first, and pip, finding it installed, builds nothing.
-      # Where that fails, pip still builds it from the sdist)
-      - name: dbt's parser, through GitHub's API
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          v=$(curl -fsS https://pypi.org/pypi/dbt-core-experimental-parser/json | python -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])') &&
-            gh release download "v$v" -R dbt-labs/dbt -p "dbt_core_experimental_parser-$v-py3-none-manylinux_2_28_x86_64.whl" -D parser &&
-            pip install parser/*.whl ||
-            echo "::notice::dbt's parser wasn't fetched through the API: pip builds it from its sdist"
-      - run: pip install ./python/dbt-pondra dbt-tests-adapter pytest && pip list | grep -i '^dbt'
-      - name: dbt's adapter suite on a node
-        env:
-          PONDRA_BIN: ${{ github.workspace }}/bin/pondra
-        run: cd python/dbt-pondra && python -m pytest -q tests
-
   # The tests of what the build made, each a workflow of its own (which also runs by hand), called
   # once linux-x64's build is done (deploy's once every platform's is). A test that waited for the
   # packages inside its own job held a runner all that time, and enough of them held every runner
@@ -1054,22 +984,15 @@ jobs:
     uses: ./.github/workflows/upgrade.yml
     with:
       artifact: ${{ needs.plan.outputs.packages }}-linux-x64
-      legs: ${{ needs.plan.outputs.upgrade_legs }} # (a pull request's: the steps its changes reach; empty, every one)
-      units: ${{ needs.plan.outputs.upgrade_units }}
-  sharing:
+      units: ${{ needs.plan.outputs.upgrade_units }} # (a pull request's: the steps its changes reach; empty, every one)
+  outside:
     needs: [plan, linux]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.sharing == 'true' }}
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.outside != '' }}
     permissions: { actions: read, contents: read }
-    uses: ./.github/workflows/sharing.yml
+    uses: ./.github/workflows/outside.yml
     with:
       artifact: ${{ needs.plan.outputs.packages }}-linux-x64
-  sso:
-    needs: [plan, linux]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.plan.outputs.sso == 'true' }}
-    permissions: { actions: read, contents: read }
-    uses: ./.github/workflows/sso.yml
-    with:
-      artifact: ${{ needs.plan.outputs.packages }}-linux-x64
+      checks: ${{ needs.plan.outputs.outside }}
   deploy:
     needs: [plan, linux, build]
     if: ${{ !cancelled() && needs.linux.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.deploy == 'true' }}
@@ -1082,7 +1005,7 @@ jobs:
   # its lane looks, so a platform that only main builds (the pull request merged on Linux alone) is
   # fixed at once, by whoever merged it. Also in the run's summary, and as an error.
   red:
-    needs: [plan, agents, site, web, forms, first-hour, dbt, linux, release-size, build, unit, page-core, host, lean, suite, resilience, upgrade, sharing, sso, deploy]
+    needs: [plan, checks, web, forms, linux, release-size, build, unit, host, lean, suite, resilience, upgrade, outside, deploy]
     if: ${{ always() && needs.plan.outputs.event == 'push' && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-24.04
     permissions:

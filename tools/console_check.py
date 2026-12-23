@@ -1965,7 +1965,8 @@ def main():
     A.s3, A.keep = False, False
     if A.show:
         os.makedirs(A.show, exist_ok=True)
-    lake = tempfile.mkdtemp(prefix="pondra-")
+    # (its folder's name is the lake's in the trees: a random one held the filter's "lx" once, and the tree showed whole)
+    lake = os.path.join(tempfile.mkdtemp(prefix="pondra-"), "lake")
     # (the console's settings, kept by the node for its machine: this run's own, never the machine's)
     os.environ["PONDRA_CONFIG_DIR"] = tempfile.mkdtemp(prefix="pondra-config-")
     node = Node(lake, A.port, env={"PYTHONPATH": os.path.join(HERE, "..", "python"), "PONDRA_SLOW_MS": "300"}, python=sys.executable).start()
@@ -1993,7 +1994,7 @@ def main():
             browser.close()
     finally:
         node.kill()
-        shutil.rmtree(lake, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(lake), ignore_errors=True)
     ok = all(results.values())
     if not ok or os.environ.get("CONSOLE_CHECK_SAY"):
         # (the parts that failed first: what they saw is what a red run needs, and the rest is cut at 12,000 characters)

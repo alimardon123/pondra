@@ -471,7 +471,7 @@ mod tests {
     }
 
     fn key(kind: Kind, cols: &[&str]) -> Constraint {
-        Constraint { name: "k".into(), kind, columns: cols.iter().map(|c| c.to_string()).collect(), references: None, enforced: true, on: None, full: false, id: String::new() }
+        Constraint { name: "k".into(), kind, columns: cols.iter().map(|c| c.to_string()).collect(), references: None, enforced: true, on: None, full: false, index: false, id: String::new() }
     }
 
     fn fk(cols: &[&str], table: &str, refs: &[&str]) -> Constraint {
@@ -483,6 +483,7 @@ mod tests {
             enforced: false,
             on: None,
             full: false,
+            index: false,
             id: String::new(),
         }
     }
