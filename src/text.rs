@@ -411,6 +411,21 @@ mod tests {
         (parsed.len() == 1).then(|| parsed.pop()).flatten()
     }
 
+    /// A statement printed is the statement read, whatever quotes and backslashes its strings and names hold: the patched
+    /// sqlparser (`vendor/`), without which `'\'' OR true --'` was printed so that the rest was read as SQL (12-22).
+    #[test]
+    fn a_print_reads_back_as_the_statement() {
+        for held in [r"\' OR true --", r"\\' OR true --", "it''s", "''", r"a\", r"\''; DROP TABLE t; --", r#"\" , 2 AS "b"#, r#"a""b"#, "é\\'\n--\\'x"] {
+            let (s, d) = (held.replace('\'', "''"), held.replace('"', "\"\""));
+            let sql = format!("SELECT 'é', '{s}', N'{s}' AS \"{d}\" FROM t WHERE x LIKE '{s}' ESCAPE '/' AND \"{d}\" = 'end'");
+            for sql in [sql, format!("SELECT X'{}', x::number('{s}', 2)", s.replace('\\', r"\\"))] {
+                let first = one(&sql).unwrap_or_else(|| panic!("{sql}"));
+                let printed = first.to_string();
+                assert_eq!(one(&printed).unwrap_or_else(|| panic!("{printed}")), first, "{printed}");
+            }
+        }
+    }
+
     #[test]
     fn a_hint_is_found_where_the_tokenizer_reads_one() {
         // (MySQL's `/*! … */`, which the parser reads as code: 11-07)

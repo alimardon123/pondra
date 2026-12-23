@@ -702,6 +702,15 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(mut s) => s.pop()?,
         Err(_) => return None,
     };
+    // (`SET (a, b) = (1, 2)`, read past, set nothing, and the UPDATE took away the rows its WHERE holds; a MERGE's: `merge_refused`)
+    let set: &[ast::Assignment] = match &parsed {
+        Statement::Update(u) => &u.assignments,
+        Statement::Insert(ast::Insert { on: Some(ast::OnInsert::OnConflict(ast::OnConflict { action: ast::OnConflictAction::DoUpdate(u), .. })), .. }) => &u.assignments,
+        _ => &[],
+    };
+    if let Some(said) = crate::change::set_at_once(set) {
+        return Some(Stmt::Refused("0A000", said));
+    }
     // Postgres's UPDATE … FROM and DELETE … USING read one more relation: a table or a subquery.
     let one = |f: &[ast::TableWithJoins], what: &str| match f {
         [t] if t.joins.is_empty() => Ok(t.relation.clone()),
@@ -2743,6 +2752,26 @@ mod tests {
         assert!(parse("select * into temp t2 from t").is_some());
         assert!(matches!(parse("SELECT 1; DELETE FROM t"), Some(Stmt::Delete(..))), "several statements are read as before: the last");
         assert!(parse("SELECT 'into' AS w").is_none(), "INTO in a string: read, and no write");
+    }
+
+    /// Several columns set at once are refused by name in every write, and nothing is changed: an UPDATE read them as no
+    /// column at all, and took away the rows it was to change.
+    #[test]
+    fn columns_set_at_once_are_refused_not_dropped() {
+        for sql in [
+            "UPDATE t SET (a, b) = (10, 20) WHERE id = 1",
+            "UPDATE t SET c = 1, (a, b) = ROW(10, 20)",
+            "UPDATE t SET (a, b) = (SELECT 1, 2)",
+            "UPDATE t SET (a, b) = (s.a, s.b) FROM s WHERE s.id = t.id",
+            "INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET (a, b) = (excluded.a, 0)",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET (a, b) = (s.a, s.b)",
+        ] {
+            match parse(sql) {
+                Some(Stmt::Refused("0A000", said)) | Some(Stmt::Invalid(said)) => assert!(said.contains("one assignment a column"), "{sql}: {said}"),
+                _ => panic!("{sql}: not refused"),
+            }
+        }
+        assert!(matches!(parse("UPDATE t SET a = 10, b = 20 WHERE id = 1"), Some(Stmt::Update(_, set, _)) if set.len() == 2));
     }
     use datafusion::arrow::array::Float64Array;
     use datafusion::arrow::datatypes::{Field, Schema};

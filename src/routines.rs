@@ -1390,6 +1390,30 @@ mod tests {
         assert!(refused("f(day => 1, DAY => 2)").contains("day given twice"));
     }
 
+    /// A value given for a variable is that value, whatever quotes and backslashes it holds, alone, in a list or as
+    /// `getvariable`'s; what follows it stays text.
+    #[test]
+    fn a_bound_value_is_never_read_as_sql() {
+        for v in [r"\' OR true --", r"\\'); DROP TABLE t; --", r"a\", "it''s"] {
+            let given = HashMap::from([("n".to_string(), Value::from(v)), ("l".to_string(), serde_json::json!([v, 1]))]);
+            let mut sql = "SELECT $n, $l, getvariable('n') FROM t WHERE x = $n AND y = 'end'".to_string();
+            for round in 0..2 {
+                sql = bind(&sql, &given).unwrap();
+                let mut stmts = Parser::parse_sql(&GenericDialect {}, &sql).unwrap_or_else(|e| panic!("{round}: {sql}: {e}"));
+                assert_eq!(stmts.len(), 1, "{sql}");
+                let mut all = vec![];
+                let _ = crate::walk::visit_expressions_mut(&mut stmts, |e| {
+                    if let Expr::Value(x) = e {
+                        all.extend(x.value.clone().into_string());
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+                assert_eq!(all, [v, v, v, v, "end"], "{round}: {sql}");
+                sql = stmts[0].to_string();
+            }
+        }
+    }
+
     #[test]
     fn a_restores_moment_is_bound() {
         let values = HashMap::from([("before".to_string(), serde_json::json!({"sql": "TIMESTAMP '2026-10-02 12:00:00'"}))]);

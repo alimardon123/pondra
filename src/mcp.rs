@@ -163,7 +163,7 @@ async fn call(app: &App, role: Role, params: &Value) -> Result<Value, Value> {
             let Some(name) = procedure(app, other).await else {
                 return Err(json!({"code": -32602, "message": format!("no tool {other}"), "data": {"sqlstate": "42883"}}));
             };
-            let given = params["arguments"].as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{k} => {}", crate::routines::literal(v)?))).collect::<Result<Vec<_>>>();
+            let given = params["arguments"].as_object().into_iter().flatten().map(|(k, v)| Ok(format!("{} => {}", crate::objects::ident(k), crate::routines::literal(v)?))).collect::<Result<Vec<_>>>();
             match given {
                 Ok(given) => called(app, role, &format!("CALL {name}({})", given.join(", ")), None).await,
                 Err(e) => Err(e),

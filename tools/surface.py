@@ -460,7 +460,7 @@ def differences(have, want, preview=False):
 
 def major_version():
     with open(os.path.join(REPO, "Cargo.toml"), encoding="utf-8") as f:
-        m = re.search(r'^version = "(\d+)\.\d+\.\d+"', f.read(), re.M)
+        m = re.search(r'^version = "(\d+)\.\d+\.\d+[^"]*"', f.read(), re.M)
     if not m:
         fail("no version in Cargo.toml")
     return int(m.group(1))

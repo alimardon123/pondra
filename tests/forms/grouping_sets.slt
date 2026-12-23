@@ -1,0 +1,62 @@
+# GROUP BY's sets over a table whose rows lie by its key (its partitions, a file's folders): shared out over a cluster by
+# ranges of that key, a group of the key is on one node, and a total over every key is on none (each node gave its own).
+statement ok
+CREATE TABLE p (id BIGINT, v BIGINT, k BIGINT) PARTITIONED BY (k)
+
+statement ok
+INSERT INTO p SELECT i, i % 3, i % 4 FROM generate_series(0, 39) g(i)
+
+query II
+SELECT k, sum(v) FROM p GROUP BY ROLLUP (k) ORDER BY k NULLS LAST
+----
+0 9
+1 10
+2 11
+3 9
+NULL 39
+
+query III
+SELECT k, v, count(*) FROM p WHERE k < 2 GROUP BY CUBE (k, v) ORDER BY ALL NULLS LAST
+----
+0 0 4
+0 1 3
+0 2 3
+0 NULL 10
+1 0 3
+1 1 4
+1 2 3
+1 NULL 10
+NULL 0 7
+NULL 1 7
+NULL 2 6
+NULL NULL 20
+
+# (a key that every set groups by: its groups stay on their node)
+query IIII
+SELECT k, v, id, count(*) FROM p WHERE id < 6 GROUP BY GROUPING SETS ((k, v), (k, id)) HAVING count(*) > 0 AND k = 1 ORDER BY ALL NULLS LAST
+----
+1 1 NULL 1
+1 2 NULL 1
+1 NULL 1 1
+1 NULL 5 1
+
+put sums/k=1/a.csv
+v
+1
+2
+
+put sums/k=2/a.csv
+v
+3
+
+put sums/k=3/a.csv
+v
+4
+
+query II
+SELECT k, sum(v) FROM 'sums/**/*.csv' GROUP BY GROUPING SETS ((k), ()) ORDER BY k NULLS LAST
+----
+1 3
+2 3
+3 4
+NULL 10

@@ -6502,6 +6502,43 @@ $$""")
     top = rpc("tools/call", {"name": "py_top", "arguments": {"k": 1}})
     checks["MCP: each procedure is a tool, its parameters the tool's"] = listed.get("py_top", {}).get("inputSchema", {}).get("properties", {}).get("k", {}).get("type") == "integer" and \
         "k" not in listed["py_top"]["inputSchema"]["required"] and not top["isError"] and json.loads(top["content"][0]["text"])["rows"] == want[:1]
+    # A value holding a quote after a backslash is itself at every door, and what follows it stays text: printed as `'\'`
+    # it closed its string there, and the rest was read as SQL (12-22).
+    q("CREATE PROCEDURE echo(v VARCHAR) LANGUAGE sql AS $$ SELECT $v AS v, 'end' AS e $$")
+    quoted = lambda v: "'" + v.replace("'", "''") + "'"
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 11} user=admin password=a-tok dbname=lake", autocommit=True) as c:
+        pg = lambda cur, sql, *given: [dict(zip(("v", "e"), cur.execute(sql, *given).fetchone()))]
+        doors = {"HTTP's params": lambda v: q(json.dumps({"sql": "SELECT $v AS v, 'end' AS e", "params": {"v": v}}).encode(), headers={"content-type": "application/json"}),
+                 "a tool's argument": lambda v: json.loads(rpc("tools/call", {"name": "echo", "arguments": {"v": v}})["content"][0]["text"])["rows"],
+                 "Postgres's Bind": lambda v: pg(c, "SELECT %s::text AS v, 'end' AS e", (v,)),
+                 "a client's own quotes": lambda v: pg(psycopg.ClientCursor(c), "SELECT " + quoted(v) + " AS v, 'end' AS e"),
+                 "a CALL's argument": lambda v: q(f"CALL echo({quoted(v)})")}
+        wrong = {(door, v): got for door, ask in doors.items() for v in ["\\' AS v, 'x' AS e --", "\\\\'); DROP TABLE log; --", "a\\", "it''s"]
+                 if (got := ask(v)) != [{"v": v, "e": "end"}]}
+    # (and in what the front writes anew: a pattern without its ESCAPE, the catalog's own queries, Spark's SQL, a view's text)
+    q("CREATE TABLE words (w VARCHAR)"); q("INSERT INTO words VALUES ('a')")
+    for v in ["\\' OR true --", "\\\\' OR true --", "'' OR true --"]:
+        q(f"CREATE OR REPLACE VIEW held AS SELECT w FROM words WHERE w = {quoted(v)}")
+        for sql in ["SELECT * FROM words WHERE w LIKE $v || '%' ESCAPE '/'", "SELECT * FROM words WHERE w NOT LIKE '%' AND w ILIKE $v ESCAPE ''", "SELECT relname FROM pg_catalog.pg_class WHERE relname = $v",
+                    "SELECT relname FROM pg_catalog.pg_class WHERE relname LIKE $v ESCAPE '/'", "SELECT table_name FROM information_schema.tables WHERE table_name = $v", "SELECT * FROM held"]:
+            for door, ask in {"params": lambda: q(json.dumps({"sql": sql, "params": {"v": v}}).encode(), headers={"content-type": "application/json"}), "quotes": lambda: q(sql.replace("$v", quoted(v)))}.items():
+                if got := ask():
+                    wrong[(door, sql, v)] = got[:3]
+    # (the bytes' form too: after `X'41'` the rest was a statement of its own, and took every row away)
+    said = err("SELECT current_user, X'41''; DELETE FROM words; --'")
+    if "HexStringLiteral" not in said or q("SELECT count(*) AS n FROM words") != [{"n": 1}]:
+        wrong["X'…'"] = said
+    # (a string that holds SQL holds doubled quotes: its readers take it as they take any other)
+    for spark, s in [("SELECT '' AS s", ""), ("SELECT 'it''s' AS s", "it's"), ("SELECT '\\'' OR' AS s", "\\' OR")]:
+        if (got := q(f"SELECT s FROM spark_sql({quoted(spark)})")) != [{"s": s}]:
+            wrong[("spark_sql", spark)] = got
+    checks["a value holding a quote after a backslash is itself at every door, what follows it text"] = not wrong
+    if wrong:
+        print("   ", wrong)
+    # (several columns set at once: read as no column at all, the UPDATE wrote no new rows and took the old ones away)
+    q("CREATE TABLE pair (id BIGINT, a BIGINT, b BIGINT)"); q("INSERT INTO pair VALUES (1, 2, 3)")
+    checks["UPDATE … SET (a, b) = … is refused by name, its row still there"] = \
+        "one assignment a column" in err("UPDATE pair SET (a, b) = (10, 20) WHERE id = 1") and q("SELECT * FROM pair") == [{"id": 1, "a": 2, "b": 3}]
     q("CREATE SCHEMA ops"); q("CREATE MACRO ops.twice_it(x) AS x * 2")
     checks["a schema's macros"] = q("SELECT ops.twice_it(21) AS v") == [{"v": 42}]
     q("DROP SCHEMA ops CASCADE")
