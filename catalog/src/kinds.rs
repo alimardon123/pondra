@@ -127,7 +127,7 @@ static CORE_KINDS: &[Kind] = &[
 pub static PARTS: &[Part] = &[
     Part { name: "column", inside: &["table", "view", "materialized view", "external table"], about: "a named, typed field of every row", also: &["field", "attribute"] },
     Part { name: "key", inside: &["table", "view", "materialized view"], about: "PRIMARY KEY or UNIQUE: the columns that name a row", also: &["primary key", "identifier"] },
-    Part { name: "link", inside: &["table", "view", "materialized view"], about: "FOREIGN KEY … NOT ENFORCED: a fact that one table's rows name another's", also: &["foreign key", "relationship", "reference"] },
+    Part { name: "link", inside: &["table", "view", "materialized view"], about: "FOREIGN KEY: one table's rows name another's, held as Postgres holds it, or only counted when said NOT ENFORCED (a view's is a fact)", also: &["foreign key", "relationship", "reference"] },
     Part { name: "check", inside: &["table", "materialized view"], about: "CHECK: a condition every row must hold (its write fails, or with ON VIOLATION DROP ROW the row is left out, kept in pondra.rejects); EXPECT: one its rows should hold (kept and counted in pondra.checks)", also: &["constraint", "expectation", "data quality check", "assertion"] },
     Part { name: "parameter", inside: &["function", "macro", "table function", "procedure"], about: "an argument a routine takes, with its type and default", also: &["argument"] },
     Part { name: "label", inside: &["type"], about: "one value an enum type allows", also: &["enum value"] },

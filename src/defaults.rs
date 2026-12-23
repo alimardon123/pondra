@@ -101,6 +101,24 @@ impl crate::rules::Host for Node<'_> {
 
     fn spans(&self) -> bool { self.spans }
 
+    fn waits(&self, name: &str, link: &crate::rules::Link) -> bool { link.enforced && crate::txn::waits(&crate::links::mark(name, &link.rule.id), link.held.defer) }
+
+    // (the smaller: the snapshot is the session's lake's, `lake` may be another database's)
+    fn reads_at(&self) -> u64 { let now = self.lake.visible(); crate::txn::snapshot().map_or(now, |s| s.min(now)) }
+
+    /// A node behind its leader waits for what the leader has, and says whether it reads a later commit than `seen` now: a
+    /// transaction's snapshot, or a leader's own catalog, has nothing to wait for.
+    async fn caught_up(&self, seen: u64) -> Result<bool> {
+        if crate::txn::snapshot().is_some() || self.lake.cat.is_writer() {
+            return Ok(false);
+        }
+        match self.lake.to.get() {
+            Some(crate::log::To::Leader(leader, ..)) => crate::write::holds_leaders(self.lake, leader).await,
+            _ => self.lake.refresh().await?, // (another database's: its bucket read now)
+        }
+        Ok(self.lake.visible() > seen)
+    }
+
     async fn values(&self, expr: &str, n: usize, t: &datafusion::arrow::datatypes::DataType) -> Result<ArrayRef> {
         let calls = crate::seq::calls(expr);
         // (most DEFAULTs run alone, without a query: `fit::values_of`)

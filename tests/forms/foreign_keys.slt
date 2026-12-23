@@ -1,0 +1,635 @@
+# A FOREIGN KEY Pondra enforces is checked on every source of rows: a plain INSERT from twelve CTE layers, from a subquery four
+# deep, from either side of a join, a MERGE, an UPDATE whose value is a scalar subquery, and a DELETE of a parent's rows over the
+# twelve layers. A key that is there lets the row in; a key that isn't is refused whole (23503), and the count is what it was.
+statement ok
+CREATE TABLE fk_p (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO fk_p VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)
+
+statement ok
+CREATE TABLE fk_c (id INT PRIMARY KEY, p INT REFERENCES fk_p (id))
+
+statement ok
+INSERT INTO fk_c VALUES (1, 1)
+
+# an INSERT from twelve CTE layers: key 2 is there, key 9 isn't
+statement ok
+INSERT INTO fk_c WITH a1 AS (SELECT 10 AS id, 2 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12
+
+statement error 23503
+INSERT INTO fk_c WITH a1 AS (SELECT 11 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12
+
+# an INSERT from a subquery four deep
+statement ok
+INSERT INTO fk_c SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT 12 AS id, 3 AS p) s1) s2) s3) s4
+
+statement error 23503
+INSERT INTO fk_c SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT 13 AS id, 9 AS p) s1) s2) s3) s4
+
+# an INSERT from the left side of a join (the CTE layers), then from the right side
+statement ok
+INSERT INTO fk_c WITH a1 AS (SELECT 14 AS id, 4 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT a12.id, a12.p FROM a12 JOIN (SELECT 1 AS k) y ON y.k = 1
+
+statement error 23503
+INSERT INTO fk_c WITH a1 AS (SELECT 15 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT a12.id, a12.p FROM a12 JOIN (SELECT 1 AS k) y ON y.k = 1
+
+statement ok
+INSERT INTO fk_c SELECT y.id, y.p FROM (SELECT 1 AS k) x JOIN (WITH a1 AS (SELECT 16 AS id, 5 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) y ON x.k = 1
+
+statement error 23503
+INSERT INTO fk_c SELECT y.id, y.p FROM (SELECT 1 AS k) x JOIN (WITH a1 AS (SELECT 17 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) y ON x.k = 1
+
+# a MERGE whose source is the twelve layers
+statement ok
+MERGE INTO fk_c t USING (WITH a1 AS (SELECT 18 AS id, 4 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.p)
+
+statement error 23503
+MERGE INTO fk_c t USING (WITH a1 AS (SELECT 19 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.p)
+
+# an UPDATE whose value is a scalar subquery over the twelve layers: key 3 is there, key 9 isn't
+statement ok
+UPDATE fk_c SET p = (WITH a1 AS (SELECT 1 AS id, 3 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT p FROM a12) WHERE id = 1
+
+statement error 23503
+UPDATE fk_c SET p = (WITH a1 AS (SELECT 1 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT p FROM a12) WHERE id = 1
+
+query II rowsort
+SELECT id, p FROM fk_c
+----
+1 3
+10 2
+12 3
+14 4
+16 5
+18 4
+
+# a DELETE of a parent's rows over the twelve layers: row 1 is named by no child now, so it goes; row 5 is named by child 16
+statement ok
+DELETE FROM fk_p WHERE id IN (WITH a1 AS (SELECT 1 AS id, 0 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT id FROM a12)
+
+statement error 23503
+DELETE FROM fk_p WHERE id IN (WITH a1 AS (SELECT 5 AS id, 0 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT id FROM a12)
+
+query I
+SELECT count(*) FROM fk_c
+----
+6
+
+query I
+SELECT count(*) FROM fk_p
+----
+4
+
+# TRUNCATE of a parent without its child is refused as Postgres refuses it; both together are taken
+statement error 0A000
+TRUNCATE fk_p
+
+statement ok
+TRUNCATE fk_c, fk_p
+
+query I
+SELECT count(*) FROM fk_p
+----
+0
+
+statement ok
+DROP TABLE fk_c
+
+statement ok
+DROP TABLE fk_p
+
+# ON DELETE CASCADE: a parent's DELETE takes the rows that name it, and the rows that name those, in the statement's one commit
+statement ok
+CREATE TABLE fa_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fa_c (id INT PRIMARY KEY, p INT REFERENCES fa_p (id) ON DELETE CASCADE)
+
+statement ok
+CREATE TABLE fa_g (id INT PRIMARY KEY, c INT REFERENCES fa_c (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO fa_p VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO fa_c VALUES (10, 1), (11, 1), (20, 2)
+
+statement ok
+INSERT INTO fa_g VALUES (100, 10), (101, 11), (200, 20)
+
+statement ok
+DELETE FROM fa_p WHERE id = 1
+
+query I
+SELECT count(*) FROM fa_p
+----
+2
+
+query I
+SELECT count(*) FROM fa_c
+----
+1
+
+query I
+SELECT count(*) FROM fa_g
+----
+1
+
+# the same DELETE in a transaction: its cascade is the transaction's own, and a ROLLBACK puts it back
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM fa_p WHERE id = 2
+
+query I
+SELECT count(*) FROM fa_g
+----
+0
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM fa_g
+----
+1
+
+# the key's own action: the confirmed catalog letters (confdeltype 'c' for CASCADE, confupdtype 'a' for NO ACTION)
+query TT
+SELECT confupdtype, confdeltype FROM pg_constraint WHERE conname = 'fa_c_p_fkey'
+----
+a c
+
+# TRUNCATE of a parent whose child names it is refused as before: TRUNCATE runs no action, and empties both together
+statement error 0A000
+TRUNCATE fa_p
+
+# RESTRICT is looked at before the cascade: a row that RESTRICT names is refused whole, and nothing cascades
+statement ok
+CREATE TABLE fa_r (id INT PRIMARY KEY, p INT REFERENCES fa_p (id) ON DELETE RESTRICT)
+
+statement ok
+INSERT INTO fa_r VALUES (5, 3)
+
+statement error 23503
+DELETE FROM fa_p WHERE id = 3
+
+query I
+SELECT count(*) FROM fa_p
+----
+2
+
+query I
+SELECT count(*) FROM fa_c
+----
+1
+
+statement ok
+DROP TABLE fa_r
+
+statement ok
+DROP TABLE fa_g
+
+statement ok
+DROP TABLE fa_c
+
+statement ok
+DROP TABLE fa_p
+
+# ON DELETE SET NULL, SET DEFAULT and a NOT NULL column: the child's row stays, its key set to NULL or to its default
+statement ok
+CREATE TABLE fb_q (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO fb_q VALUES (0), (1), (2), (4)
+
+statement ok
+CREATE TABLE fb_c (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON DELETE SET NULL, v TEXT)
+
+statement ok
+CREATE TABLE fb_d (id INT PRIMARY KEY, p INT DEFAULT 0 REFERENCES fb_q (id) ON DELETE SET DEFAULT)
+
+statement ok
+CREATE TABLE fb_n (id INT PRIMARY KEY, p INT NOT NULL REFERENCES fb_q (id) ON DELETE SET NULL)
+
+statement ok
+INSERT INTO fb_c VALUES (1, 1, 'a'), (2, 2, 'b')
+
+statement ok
+INSERT INTO fb_d VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO fb_n VALUES (1, 4)
+
+statement ok
+DELETE FROM fb_q WHERE id = 1
+
+query ITT
+SELECT id, p, v FROM fb_c ORDER BY id
+----
+1 NULL a
+2 2 b
+
+query II
+SELECT id, p FROM fb_d ORDER BY id
+----
+1 0
+2 2
+
+# a NOT NULL column can't take the NULL that SET NULL gives: refused (23502), and nothing is changed
+statement error 23502
+DELETE FROM fb_q WHERE id = 4
+
+query I
+SELECT count(*) FROM fb_q
+----
+3
+
+query TT
+SELECT confupdtype, confdeltype FROM pg_constraint WHERE conname = 'fb_c_p_fkey'
+----
+a n
+
+# a column list after SET NULL or SET DEFAULT isn't taken yet: refused by name (0A000), each with its words
+statement error 0A000
+CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON DELETE SET NULL (p))
+
+statement error 0A000
+CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON UPDATE SET NULL (p))
+
+# DEFERRABLE on a FOREIGN KEY is taken: it is made, and waits for COMMIT once SET CONSTRAINTS says so
+statement ok
+CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) DEFERRABLE)
+
+statement ok
+DROP TABLE fb_x
+
+statement ok
+DROP TABLE fb_n
+
+statement ok
+DROP TABLE fb_d
+
+statement ok
+DROP TABLE fb_c
+
+statement ok
+DROP TABLE fb_q
+
+# ON UPDATE CASCADE and SET NULL: a changed key moves its children, or sets them to NULL
+statement ok
+CREATE TABLE fu_q (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO fu_q VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE fu_k (id INT PRIMARY KEY, p INT REFERENCES fu_q (id) ON UPDATE CASCADE)
+
+statement ok
+CREATE TABLE fu_n (id INT PRIMARY KEY, p INT REFERENCES fu_q (id) ON UPDATE SET NULL)
+
+statement ok
+INSERT INTO fu_k VALUES (5, 2)
+
+statement ok
+INSERT INTO fu_n VALUES (6, 3)
+
+statement ok
+UPDATE fu_q SET id = 7 WHERE id = 2
+
+statement ok
+UPDATE fu_q SET id = 8 WHERE id = 3
+
+query I
+SELECT p FROM fu_k
+----
+7
+
+query I
+SELECT p FROM fu_n
+----
+NULL
+
+statement ok
+DROP TABLE fu_n
+
+statement ok
+DROP TABLE fu_k
+
+statement ok
+DROP TABLE fu_q
+
+# ADD CONSTRAINT takes its actions as CREATE TABLE does: ON DELETE SET NULL and ON UPDATE CASCADE on the key it adds
+statement ok
+CREATE TABLE fx_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fx_c (id INT PRIMARY KEY, p INT)
+
+statement ok
+INSERT INTO fx_p VALUES (1), (2)
+
+statement ok
+INSERT INTO fx_c VALUES (1, 1), (2, 2)
+
+statement ok
+ALTER TABLE fx_c ADD CONSTRAINT fx_c_p_act FOREIGN KEY (p) REFERENCES fx_p (id) ON DELETE SET NULL ON UPDATE CASCADE
+
+statement ok
+DELETE FROM fx_p WHERE id = 2
+
+statement ok
+UPDATE fx_p SET id = 5 WHERE id = 1
+
+query II
+SELECT id, p FROM fx_c ORDER BY id
+----
+1 5
+2 NULL
+
+query TT
+SELECT confupdtype, confdeltype FROM pg_constraint WHERE conname = 'fx_c_p_act'
+----
+c n
+
+statement ok
+DROP TABLE fx_c
+
+statement ok
+DROP TABLE fx_p
+
+# A key made in a transaction (BEGIN, the two CREATEs, rows, COMMIT) is kept until its COMMIT, which proves it: an orphan after it is
+# refused (23503), and so is a delete of a parent's row that a child names. A ROLLBACK leaves neither the key nor the table behind.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE ftx_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE ftx_c (id INT PRIMARY KEY, p INT REFERENCES ftx_p (id))
+
+statement ok
+INSERT INTO ftx_p VALUES (1), (2)
+
+statement ok
+INSERT INTO ftx_c VALUES (1, 1)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM pg_constraint WHERE conname = 'ftx_c_p_fkey'
+----
+1
+
+statement error 23503
+INSERT INTO ftx_c VALUES (2, 9)
+
+statement error 23503
+DELETE FROM ftx_p WHERE id = 1
+
+statement ok
+DELETE FROM ftx_p WHERE id = 2
+
+query I
+SELECT count(*) FROM ftx_p
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE ftx_r (id INT PRIMARY KEY, p INT REFERENCES ftx_p (id))
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM pg_constraint WHERE conname = 'ftx_r_p_fkey'
+----
+0
+
+statement ok
+CREATE TABLE ftx_r (id INT PRIMARY KEY, p INT)
+
+statement ok
+DROP TABLE ftx_r
+
+statement ok
+DROP TABLE ftx_c
+
+statement ok
+DROP TABLE ftx_p
+
+# A MATCH FULL key's half NULL waits for COMMIT with the rest of a deferred key: mended by then it is taken, else 23503
+statement ok
+CREATE TABLE fm_p (x INT, y INT, PRIMARY KEY (x, y))
+
+statement ok
+CREATE TABLE fm_c (id INT PRIMARY KEY, x INT, y INT, FOREIGN KEY (x, y) REFERENCES fm_p (x, y) MATCH FULL DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+INSERT INTO fm_p VALUES (1, 1)
+
+statement error 23503 MATCH FULL does not allow mixing of null and nonnull key values
+INSERT INTO fm_c VALUES (1, NULL, 1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fm_c VALUES (1, NULL, 1)
+
+statement ok
+UPDATE fm_c SET x = 1 WHERE id = 1
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fm_c VALUES (2, NULL, 1)
+
+statement error 23503 MATCH FULL does not allow mixing of null and nonnull key values
+COMMIT
+
+query III
+SELECT * FROM fm_c
+----
+1 1 1
+
+# A DEFERRABLE key that is INITIALLY DEFERRED waits for COMMIT inside a transaction: a child put in before its parent is fine when both are in
+# by COMMIT, and a child still naming a missing parent is refused at COMMIT (23503), not at its INSERT. Outside a transaction it is checked
+# at once, and a delete of a named parent in a transaction is refused at COMMIT too.
+statement ok
+CREATE TABLE fd_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fd_c (id INT PRIMARY KEY, p INT CONSTRAINT fd_c_p REFERENCES fd_p (id) DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+CREATE TABLE fd_n (id INT PRIMARY KEY, p INT REFERENCES fd_p (id))
+
+statement ok
+INSERT INTO fd_p VALUES (1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fd_c VALUES (1, 2)
+
+statement ok
+INSERT INTO fd_p VALUES (2)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM fd_c
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fd_c VALUES (2, 9)
+
+statement error 23503
+COMMIT
+
+query I
+SELECT count(*) FROM fd_c
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fd_c VALUES (3, 9)
+
+statement ok
+UPDATE fd_c SET p = 1 WHERE id = 3
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM fd_c
+----
+2
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM fd_p WHERE id = 2
+
+statement error 23503
+COMMIT
+
+query I
+SELECT count(*) FROM fd_p
+----
+2
+
+statement error 23503
+INSERT INTO fd_c VALUES (4, 9)
+
+statement ok
+BEGIN
+
+statement error 23503
+INSERT INTO fd_n VALUES (5, 9)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS fd_c_p IMMEDIATE
+
+statement error 23503
+INSERT INTO fd_c VALUES (6, 9)
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE fd_c
+
+statement ok
+DROP TABLE fd_n
+
+statement ok
+DROP TABLE fd_p
+
+# a key's columns are of one type of their own: a uuid's or an enum's text is never TEXT's, two enums differ, and JSONB makes no key yet
+statement ok
+CREATE TYPE ft_mood AS ENUM ('a', 'b')
+
+statement ok
+CREATE TYPE ft_other AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE ft_u (id UUID PRIMARY KEY)
+
+statement ok
+CREATE TABLE ft_e (id ft_mood PRIMARY KEY)
+
+statement ok
+CREATE TABLE ft_j (id JSONB UNIQUE)
+
+statement error 42804
+CREATE TABLE ft_c (p TEXT REFERENCES ft_u)
+
+statement error 42804
+CREATE TABLE ft_c (p TEXT REFERENCES ft_e)
+
+statement error 42804
+CREATE TABLE ft_c (p ft_other REFERENCES ft_e)
+
+statement error 0A000
+CREATE TABLE ft_c (p JSONB REFERENCES ft_j (id))
+
+statement ok
+CREATE TABLE ft_c (p UUID REFERENCES ft_u, q ft_mood REFERENCES ft_e)
+
+statement ok
+INSERT INTO ft_u VALUES ('00000000-0000-0000-0000-00000000000a')
+
+# (a uuid's other spelling is the same key)
+statement ok
+INSERT INTO ft_c (p) VALUES ('{00000000-0000-0000-0000-00000000000A}')
+
+statement error 23503
+INSERT INTO ft_c (q) VALUES ('b')
+
+statement ok
+DROP TABLE ft_c
+
+statement ok
+DROP TABLE ft_u
+
+statement ok
+DROP TABLE ft_e
+
+statement ok
+DROP TABLE ft_j
+
+statement ok
+DROP TYPE ft_mood
+
+statement ok
+DROP TYPE ft_other
