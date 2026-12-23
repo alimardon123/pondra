@@ -4622,7 +4622,9 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
             continue;
         }
         for (view, v) in &views {
-            if (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && crate::rules::alter::by_position(&v.sql) && !out.contains(view) {
+            // (one written with NATURAL runs as the USING it was then, `using`, but SHOW CREATE gives it as written)
+            let by = crate::rules::alter::by_position(&v.sql) || crate::rules::alter::natural(v.query());
+            if by && (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && !out.contains(view) {
                 out.push(view.clone());
             }
         }

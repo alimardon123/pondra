@@ -2331,16 +2331,24 @@ mod tests {
         wire.close();
     }
 
-    /// A portal whose rows stopped while its client read none of them (its session's idle limit) gives those made by then, a part
-    /// an Execute, then says why, though each Ready says its transaction failed; and what follows is refused for that.
+    /// A portal whose rows failed while its client read none of them (the harness's `answers_big` stops them at the idle limit)
+    /// gives those made by then, a part an Execute, then says why, though each Ready says its transaction failed; and what
+    /// follows is refused for that.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_portal_stopped_while_it_waited_says_why_at_a_later_execute() {
-        let mut wire = Wire::with(&[("PONDRA_SESSION_IDLE_SECS", "1"), ("PONDRA_STREAM_MB", "0")]).await;
+        let mut wire = Wire::open().await;
         wire.sql("BEGIN").await;
-        let said = wire.ask(&[parse("", "SELECT * FROM generate_series(1, 5000000)", &[]), bind("p", ""), execute("p", 1), SYNC]).await;
+        let sql = "SELECT 1 / (x - 20000) FROM generate_series(1, 5000000) AS g(x)"; // (made a batch ahead of its client: the third fails)
+        let said = wire.ask(&[parse("", sql, &[]), bind("p", ""), execute("p", 1), SYNC]).await;
         assert_eq!((refused(&said), said.last().map(|(kind, _)| *kind)), (None, Some('s')));
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        for _ in 0..1000 {
+            wire.send(&[SYNC]).await;
+            if wire.heard('Z').await == "Z E" {
+                break; // (they failed, unheard)
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let (mut rows, mut parts) = (0, 0);
         let why = loop {
             wire.send(&[execute("p", 5000), SYNC]).await;
@@ -2352,7 +2360,7 @@ mod tests {
             }
             parts += 1;
         };
-        assert!(why == "57014" && parts > 0 && rows < 5_000_000, "{why} after {parts} parts, {rows} rows");
+        assert!(why == "22012" && parts > 0 && rows < 20_000, "{why} after {parts} parts, {rows} rows");
         wire.holds([(vec![execute("p", 1), SYNC], "E 25P02, Z E"), (vec![query("ROLLBACK")], "C ROLLBACK, Z I")]).await;
         wire.close();
     }
