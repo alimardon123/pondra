@@ -335,13 +335,13 @@ def psycopg_check(pg):
     return checks, said
 
 
-# What SQLAlchemy's create_all, an Alembic revision and a Django migration send in one transaction, with the NOT ENFORCED that a
-# FOREIGN KEY says here: the parent, a child that names it in its CREATE, and two tables that name each other by ADD CONSTRAINT.
+# What SQLAlchemy's create_all, an Alembic revision and a Django migration send in one transaction: the parent,
+# a child that names it in its CREATE, and two tables that name each other by ADD CONSTRAINT.
 MIGRATION = ["CREATE TABLE mig_teams (id BIGSERIAL NOT NULL, name VARCHAR(80) NOT NULL, lead BIGINT, PRIMARY KEY (id), UNIQUE (name))",
-             "CREATE TABLE mig_people (id BIGINT NOT NULL, team VARCHAR(80), PRIMARY KEY (id), FOREIGN KEY(team) REFERENCES mig_teams (name) NOT ENFORCED ON VIOLATION FAIL)",
+             "CREATE TABLE mig_people (id BIGINT NOT NULL, team VARCHAR(80), PRIMARY KEY (id), FOREIGN KEY(team) REFERENCES mig_teams (name))",
              "CREATE TABLE mig_notes (id BIGINT, team_id BIGINT)",
-             "ALTER TABLE mig_teams ADD CONSTRAINT mig_teams_lead_fk FOREIGN KEY (lead) REFERENCES mig_people (id) NOT ENFORCED ON VIOLATION FAIL",
-             "ALTER TABLE mig_notes ADD CONSTRAINT mig_notes_team_fk FOREIGN KEY (team_id) REFERENCES mig_teams (id) NOT ENFORCED ON VIOLATION FAIL"]
+             "ALTER TABLE mig_teams ADD CONSTRAINT mig_teams_lead_fk FOREIGN KEY (lead) REFERENCES mig_people (id)",
+             "ALTER TABLE mig_notes ADD CONSTRAINT mig_notes_team_fk FOREIGN KEY (team_id) REFERENCES mig_teams (id)"]
 MIGRATED_KEYS = [("mig_notes_team_fk", "mig_notes", "mig_teams"), ("mig_people_team_fkey", "mig_people", "mig_teams"), ("mig_teams_lead_fk", "mig_teams", "mig_people")]
 MIGRATED = [(end, "23503", MIGRATED_KEYS, after, tables) for end, after, tables in (("rollback", [], 0), ("commit", MIGRATED_KEYS, 3))]
 

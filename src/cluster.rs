@@ -55,6 +55,7 @@ pub struct Cluster {
     view: Mutex<Vec<String>>,                // follower: live nodes, as told by the leader
     view_releases: Mutex<Option<BTreeMap<String, String>>>, // follower: their releases, as told with them (None: a leader that doesn't)
     view_offers: Mutex<Option<BTreeMap<String, Vec<Need>>>>, // follower: their offers (`Cluster::offers`), as told with them (None: a leader that doesn't)
+    view_least: Mutex<Option<u32>>,          // follower: the newest format every node knows, as told with them (None: a leader that doesn't)
     last_ok: Mutex<Instant>,                 // follower: last heartbeat the leader answered
     heard: std::sync::atomic::AtomicBool,    // follower: the leader has answered us at least once
     /// A follower's mirror tasks (`mirror`), kept so a node started beside this one can start once they have stopped (`stop_mirror`).
@@ -384,6 +385,7 @@ impl Cluster {
                     Ok(r) => {
                         let releases = r.headers.get(crate::format::RELEASES_HEADER).and_then(|v| serde_json::from_slice(v.as_bytes()).ok());
                         let offers = crate::format::offers_of(&r.headers);
+                        let least = crate::format::least_said(&r.headers);
                         let (term, nodes): (u64, Vec<String>) = r.json().await.unwrap_or_default();
                         if term != self.leader.n {
                             self.before_following(latest(&store).await.ok().flatten().as_ref(), &said).await;
@@ -398,6 +400,7 @@ impl Cluster {
                         *self.view.lock().unwrap() = nodes;
                         *self.view_releases.lock().unwrap() = releases;
                         *self.view_offers.lock().unwrap() = offers;
+                        *self.view_least.lock().unwrap() = least;
                         *self.last_ok.lock().unwrap() = Instant::now();
                         self.heard.store(true, std::sync::atomic::Ordering::Relaxed);
                         (there_since, ear) = (None, None);
@@ -537,6 +540,7 @@ impl Cluster {
         *self.view.lock().unwrap() = vec![];
         *self.view_releases.lock().unwrap() = None;
         *self.view_offers.lock().unwrap() = None;
+        *self.view_least.lock().unwrap() = None;
     }
 
     /// Before following `t`, this node's host starts a node beside it that follows `t` (`beside`), which this node's old node
@@ -636,8 +640,13 @@ impl Members for Cluster {
         !self.serves_store && self.unreached() && (self.others.load(std::sync::atomic::Ordering::Relaxed) || self.nodes().len() > 1)
     }
 
-    /// Leader: the newest format every live follower knows (None: no followers).
-    fn least_known(&self) -> Option<u32> { self.beats.lock().unwrap().values().filter(|(t, ..)| t.elapsed() < LEASE).map(|(_, _, f, _)| *f).min() }
+    /// (a leader from its followers' beats, a follower from its leader's answer: `format::LEAST_HEADER`)
+    fn least_known(&self) -> Option<u32> {
+        if !self.is_leader() {
+            return *self.view_least.lock().unwrap();
+        }
+        self.beats.lock().unwrap().values().filter(|(t, ..)| t.elapsed() < LEASE).map(|(_, _, f, _)| *f).min()
+    }
 
     /// Of the live members `live`, those that say this node's release, so make its plans: the leader knows each one's from
     /// its beats, a follower from the leader's answer (`format::RELEASES_HEADER`). One with none on record is left out, as
@@ -710,7 +719,7 @@ fn made(addr: &str, leader: Term, reader: bool, may_lead: bool, serves_store: bo
     // its first answer, not 30 s later, so the restart check in `follow` can fire)
     let last_ok = Mutex::new(if may_lead { Instant::now() + STARTUP } else { Instant::now() }); // until we first hear from the leader
     let (beats, heard) = (Default::default(), Default::default());
-    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
+    Arc::new(Cluster { addr: addr.into(), reader, leader, beats, view, view_releases, view_offers, view_least: Default::default(), last_ok, heard, mirrored: Default::default(), cut_off: Default::default(), others: Default::default(), may_lead, serves_store, taken_back, after_a_node, rang: tokio::sync::watch::Sender::new(0), by_inbox: false, node })
 }
 
 /// A guest that writes through the bucket's inbox (`Cluster::guest`): it reads the lake as a `Reads` guest does, and says so.

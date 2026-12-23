@@ -365,7 +365,7 @@ fn constraint_def(l: &Lakes, c: &crate::constraints::Constraint) -> String {
         let (schema, name) = crate::text::split(table);
         *table = if l.visible.hidden(Fam::Relation, schema, name) { format!("{schema}.{name}") } else { name.to_string() }; // (`clause` quotes its parts)
     }
-    format!("{}{}", c.clause(&ident), if c.enforced { "" } else { " NOT VALID" })
+    format!("{}{}", c.clause(&ident), if !c.enforced || c.held.unproven { " NOT VALID" } else { "" })
 }
 
 /// The tables a foreign key starts or ends at, by oid. Postgres checks one by triggers on both, and psql and pg_dump ask for a
@@ -955,7 +955,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {
-        for c in r.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique) {
+        for c in r.constraints.iter().filter(|c| c.is_checked_unique()) {
             let at = at_of(r, &c.columns);
             indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at,
                 keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
@@ -1294,7 +1294,7 @@ fn unique_of(t: &Rel, columns: &[String]) -> Option<(String, u32)> {
         return Some((t.key_called(), key_index(t)));
     }
     let c = t.constraints.iter().find(|c| c.kind != Kind::ForeignKey && c.columns == columns)?;
-    Some((c.name.clone(), if c.enforced && c.kind == Kind::Unique { unique_index(t, c) } else { 0 }))
+    Some((c.name.clone(), if c.is_checked_unique() { unique_index(t, c) } else { 0 }))
 }
 
 /// The columns of `t` a foreign key refers to: those it says, or `t`'s key.
@@ -1546,8 +1546,8 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
                 };
                 let to_cols = to.map_or_else(n, |(t, cols)| i2s(&at_of(t, cols)));
                 let foreign = c.kind == crate::constraints::Kind::ForeignKey;
-                constraints.push(vec![o(constraint_oid(r, c)), s(c.name.clone()), o(ns(&r.schema)), s(kind), b(false), b(false), b(c.enforced), o(r.oid), o(0), o(index), o(0), o(to.map_or(0, |(t, _)| t.oid)),
-                    s(if foreign { "a" } else { " " }), s(if foreign { "a" } else { " " }), s(match (foreign, c.full) { (false, _) => " ", (true, true) => "f", (true, false) => "s" }), b(true), i4(0), b(true), i2s(&at_of(r, &c.columns)), if foreign { to_cols } else { n() }, n(), n(), n(), n(), n(), n(), b(c.enforced)]);
+                constraints.push(vec![o(constraint_oid(r, c)), s(c.name.clone()), o(ns(&r.schema)), s(kind), b(c.held.deferrable()), b(c.held.deferred()), b(c.enforced && !c.held.unproven), o(r.oid), o(0), o(index), o(0), o(to.map_or(0, |(t, _)| t.oid)),
+                    s(if foreign { c.held.on_update.letter() } else { " " }), s(if foreign { c.held.on_delete.letter() } else { " " }), s(match (foreign, c.full) { (false, _) => " ", (true, true) => "f", (true, false) => "s" }), b(true), i4(0), b(true), i2s(&at_of(r, &c.columns)), if foreign { to_cols } else { n() }, n(), n(), n(), n(), n(), n(), b(c.enforced)]);
             }
         }
     }
@@ -1882,7 +1882,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                 Kind::PrimaryKey => "PRIMARY KEY",
                 Kind::ForeignKey => "FOREIGN KEY",
             };
-            table_constraints.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), db(), s(r.schema.clone()), s(r.name.clone()), s(kind), s("NO"), s("NO"), yes(c.enforced), if c.kind == Kind::Unique { s("YES") } else { n() }]);
+            table_constraints.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), db(), s(r.schema.clone()), s(r.name.clone()), s(kind), yes(c.held.deferrable()), yes(c.held.deferred()), yes(c.enforced), if c.kind == Kind::Unique { s("YES") } else { n() }]);
             // (a foreign key's columns, and the key of the table it names: by place)
             let to = c.references.as_ref().and_then(|(t, _)| referred(&l.rels, t));
             let to_cols = match (&c.references, to) {
@@ -1901,7 +1901,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     }
                     // (the referred table's key or UNIQUE of those columns, when it has one: a unique index has no constraint's name)
                     let unique = to.and_then(|t| Some((t.schema.clone(), unique_of(t, &to_cols)?.0))).filter(|(_, name)| to.is_some_and(|t| !t.constraints.iter().any(|c| c.index && c.name == *name)));
-                    referential.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), unique.as_ref().map_or(n(), |_| db()), unique.as_ref().map_or(n(), |u| s(u.0.clone())), unique.map_or(n(), |u| s(u.1)), s(if c.full { "FULL" } else { "NONE" }), s("NO ACTION"), s("NO ACTION")]);
+                    referential.push(vec![db(), s(r.schema.clone()), s(c.name.clone()), unique.as_ref().map_or(n(), |_| db()), unique.as_ref().map_or(n(), |u| s(u.0.clone())), unique.map_or(n(), |u| s(u.1)), s(if c.full { "FULL" } else { "NONE" }), s(c.held.on_update.word()), s(c.held.on_delete.word())]);
                 }
                 _ => used.extend(c.columns.iter().map(|col| vec![db(), s(r.schema.clone()), s(r.name.clone()), s(col.clone()), db(), s(r.schema.clone()), s(c.name.clone())])),
             }

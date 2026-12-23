@@ -996,6 +996,11 @@ pub struct TableMeta {
     /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,
+    /// The id of the last enforced FOREIGN KEY made that names this table: a write that takes a row or a key of it away looks
+    /// for the rows that name it (`links`). The one thing asked of a table no key names. One of the ids a write's rows are held
+    /// to (`rule_ids`), so a write worked out before the key came is sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_for: Option<String>,
     /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
     /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
     /// has no files and no log rows of its own (`kept_by`).
@@ -1622,8 +1627,9 @@ impl TableMeta {
     /// The table of `of`'s replaced rows (`sys::deleted`) takes its columns: the same list, `_old_version` after it.
     pub fn follow_columns(&mut self, of: &TableMeta) { self.set_list(Stored::replaced(of.list()), self.record.listed) }
 
-    /// Does a write to this table have to be checked on the leader (an enforced UNIQUE)?
-    pub fn enforced(&self) -> bool { self.constraints.iter().any(|c| c.enforced) }
+    /// Does a write to this table have to be checked on the leader (a UNIQUE that is checked)? A FOREIGN KEY does not count:
+    /// every child table would otherwise be written through the leader.
+    pub fn enforced(&self) -> bool { self.constraints.iter().any(|c| c.is_checked_unique()) }
 
     /// Does a plain INSERT into this table have its key checked on the leader (`constraints.rs`)? A keyed table's key is
     /// its PRIMARY KEY: a plain INSERT of a key the table holds is refused. A GROUP BY view's table (`merge`) combines a
@@ -1638,7 +1644,7 @@ impl TableMeta {
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
     /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()) }
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()).chain(self.kept_for.as_deref()) }
 
     /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
     /// have no ids of their own (`rule_ids`). 0 with none.
@@ -1652,7 +1658,7 @@ impl TableMeta {
     }
 
     /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
-    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to() } }
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default() } }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
@@ -1688,7 +1694,7 @@ impl TableMeta {
             unique: self
                 .constraints
                 .iter()
-                .filter(|c| c.enforced && c.kind == crate::table_record::Kind::Unique)
+                .filter(|c| c.is_checked_unique())
                 .map(|c| (c.name.clone(), c.columns.iter().map(|s| self.name_of(s).to_string()).collect()))
                 .collect(),
             checks: self.checks.clone(),
@@ -1708,10 +1714,13 @@ impl TableMeta {
                         parent,
                         keys,
                         full: c.full,
+                        enforced: c.enforced,
+                        held: c.held,
                     })
                 })
                 .collect(),
             filled: self.filled.clone(),
+            kept_for: self.kept_for.clone(),
         })
     }
 
@@ -7317,7 +7326,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into(), serial: false };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new() };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -7338,9 +7347,30 @@ pub(crate) mod tests {
     /// A FOREIGN KEY checked on writes (`on`) round-trips through the catalog's JSON with its id; one that isn't checked
     /// writes neither key, and `to_rules` makes a link only from the checked one, its columns in SQL's names.
     #[test]
+    fn an_enforced_key_round_trips_its_held_parts_and_a_default_is_not_written() -> Result<()> {
+        use crate::table_record::{Action, Constraint, Defer, Held, Kind, OnViolation};
+        let fk = |held: Held| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: true, on: Some(OnViolation::Fail), full: true, index: false, id: String::new(), held };
+        let all = fk(Held { on_delete: Action::SetNull, on_update: Action::Cascade, defer: Defer::Deferred, unproven: true });
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&all)?)?, all);
+        let plain = fk(Held::default());
+        let json = serde_json::to_value(&plain)?;
+        assert!(json.get("held").is_none(), "{json}");
+        // (an entry written before the field existed reads to the default)
+        let before: Constraint = serde_json::from_str(r#"{"name":"c_fkey","kind":"foreign_key","columns":["c"],"enforced":true,"on":"fail"}"#)?;
+        assert_eq!(before.held, Held::default());
+
+        let mut m = with_rules();
+        m.constraints = vec![fk(Held::default())];
+        assert!(!m.enforced(), "an enforced FOREIGN KEY is not a UNIQUE the leader checks");
+        m.constraints = vec![Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["c_code".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Held::default() }];
+        assert!(m.enforced(), "an enforced UNIQUE is");
+        Ok(())
+    }
+
+    #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into(), held: Default::default() };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;
@@ -7400,6 +7430,12 @@ pub(crate) mod tests {
         assert_eq!(t.unique, [("orders_code_key".to_string(), vec!["code".to_string()])]);
         assert_eq!(t.checks, [("orders_total_check".to_string(), "total >= 0".to_string())]);
         assert!(t.column("gone").is_none() && t.marker("_deleted") && !t.marker("total"));
+        // (the key an enforced FOREIGN KEY makes is the table's, and a table no key names has none)
+        let mut kept = with_rules();
+        kept.kept_for = Some("fk1".into());
+        assert_eq!(kept.to_rules()?.kept_for.as_deref(), Some("fk1"));
+        assert_eq!(t.kept_for, None);
+        assert!(!serde_json::to_string(&m)?.contains("kept_for"), "an entry without one writes none");
         for c in &t.columns {
             assert_eq!(l.fields().not_null.contains(&c.name), c.not_null, "{}", c.name);
             assert_eq!(l.fields().defaults.get(&c.name).cloned(), c.default, "{}", c.name);
