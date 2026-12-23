@@ -12,7 +12,7 @@ use crate::pg_json::{checked, is_json, is_text, json_refusal};
 use crate::duck_lists::items_of;
 use crate::pg_text::array_literal;
 use crate::pg_json_edit::position;
-use crate::pg_json_make::{as_text, fail, is_json_field, is_null_at, make, refuse, text_at, Arg};
+use crate::pg_json_make::{as_text, fail, is_json_field, is_null_at, jsonb_text, make, refuse, text_at, Arg};
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, GenericListArray, OffsetSizeTrait};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType, UInt64Type};
@@ -40,6 +40,7 @@ pub fn register(ctx: &SessionContext) {
         function("json_type", either, utf8, |a, _| Ok(texts_out(reached(a, |v| v.map(|v| type_name(v).to_string()))?))),
         function("json_exists", two(), boolean, |a, _| Ok(Arc::new(BooleanArray::from(reached(a, |v| Some(v.is_some()))?)))),
         make("json_object", any(), "json", object_of),
+        make("jsonb_object", Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable), "jsonb", jsonb_object_of),
         make("json_array", any(), "json", array_of),
         make("json_quote", one(), "json", quote_of),
         make("array_to_json", one(), "json", quote_of),
@@ -206,6 +207,22 @@ fn two_arrays(keys: &ArrayRef, values: &ArrayRef, n: usize) -> Result<ArrayRef> 
             Ok(Some(object_text(&keyed(k.into_iter().zip(v).collect())?)))
         })
         .collect::<Result<Vec<_>>>()?;
+    Ok(texts_out(answers))
+}
+
+/// Postgres's `jsonb_object(text[])` and `jsonb_object(keys text[], values text[])`: `json_object`'s readers of the arrays, each
+/// answer as jsonb's text (sorted keys, the last of a repeated key). Any other arguments are refused (42883), as Postgres
+/// refuses `jsonb_object('a', 1)`.
+fn jsonb_object_of(a: &[Arg], n: usize) -> Result<ArrayRef> {
+    let objects = match a {
+        [one] if arrayish(one.values.data_type()) || is_text(one.values.data_type()) => one_array(one, n)?,
+        [k, v] if arrayish(k.values.data_type()) && arrayish(v.values.data_type()) => two_arrays(&k.values, &v.values, n)?,
+        _ => {
+            let types: Vec<String> = a.iter().map(|x| x.values.data_type().to_string()).collect();
+            return Err(refuse("42883", format!("function jsonb_object({}) does not exist", types.join(", "))));
+        }
+    };
+    let answers = text_arg(&objects)?.iter().map(|o| o.as_deref().map(jsonb_text).transpose()).collect::<Result<Vec<_>>>()?;
     Ok(texts_out(answers))
 }
 
@@ -1055,6 +1072,30 @@ mod tests {
         assert_eq!(row("SELECT json_object('a', 1, 'b', 'x'), json_array(1, 'x', NULL, true), json_quote('x'), json_quote(1.5), array_to_json([1, 2])").await.unwrap(), ok(&["{\"a\":1,\"b\":\"x\"}", "[1,\"x\",null,true]", "\"x\"", "1.5", "[1,2]"]));
         assert_eq!(row("SELECT json_array(DATE '2020-01-02', TIMESTAMP '2020-01-02 03:04:05'), json_array(named_struct('x', 1, 'y', 'z')), json_array([1, NULL])").await.unwrap(), ok(&["[\"2020-01-02\",\"2020-01-02 03:04:05\"]", "[{\"x\":1,\"y\":\"z\"}]", "[[1,null]]"]));
         assert_eq!(row("SELECT json_quote(NULL), json_array(NULL)").await.unwrap(), ok(&["NULL", "[null]"]));
+    }
+
+    #[tokio::test]
+    async fn jsonb_object_takes_postgres_forms_as_jsonb_writes_them() {
+        // (psql: the keys sorted by length then bytes, the last of a repeated key kept, a NULL value null, a NULL array NULL)
+        let ok = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            row("SELECT jsonb_object('{a,1,b,null}'), jsonb_object(make_array('b', 'x', 'a', 'y', 'b', 'z')), jsonb_object('{a,1,a,2}'), jsonb_object('{}')").await.unwrap(),
+            ok(&["{\"a\": \"1\", \"b\": null}", "{\"a\": \"y\", \"b\": \"z\"}", "{\"a\": \"2\"}", "{}"])
+        );
+        assert_eq!(
+            row("SELECT jsonb_object(make_array('a', 'b'), make_array('1', NULL)), jsonb_object('{\"é\",1,\"ab\",2,\"ééé\",3,\"zz\",4}'), jsonb_object(NULL)").await.unwrap(),
+            ok(&["{\"a\": \"1\", \"b\": null}", "{\"ab\": \"2\", \"zz\": \"4\", \"é\": \"1\", \"ééé\": \"3\"}", "NULL"])
+        );
+        // (psql: a pair of unknown literals, an odd count, a NULL key and arrays of other lengths are refused)
+        for (sql, words) in [
+            ("SELECT jsonb_object('a', 1)", "function jsonb_object(Utf8, Int64) does not exist"),
+            ("SELECT jsonb_object('{a,1,b}')", "array must have even number of elements"),
+            ("SELECT jsonb_object(make_array(NULL, 'a'))", "null value not allowed for object key"),
+            ("SELECT jsonb_object(make_array('a', 'b'), make_array('1'))", "mismatched array dimensions"),
+        ] {
+            let e = row(sql).await.unwrap_err();
+            assert!(e.contains(words), "{sql}: {e}");
+        }
     }
 
     #[tokio::test]

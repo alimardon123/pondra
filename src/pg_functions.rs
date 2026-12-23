@@ -94,7 +94,14 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(function("array_lower", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_lower")));
     ctx.register_udf(function("array_upper", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_upper")));
     ctx.register_udf(format_udf());
-    ctx.register_udf(function("width_bucket", pure(4), |_| DataType::Int32, pondra_base::pg_numbers::width_bucket));
+    // (width_bucket takes four numbers, or an operand and an array of thresholds: one name, so one function, by its count)
+    let two_or_four = Signature::one_of(vec![TypeSignature::Any(2), TypeSignature::Any(4)], Volatility::Immutable);
+    ctx.register_udf(function("width_bucket", two_or_four, |_| DataType::Int32, |a, n| match a.len() {
+        4 => pondra_base::pg_numbers::width_bucket(a, n),
+        _ => pondra_base::pg_numbers::width_bucket_in(a, n),
+    }));
+    ctx.register_udf(function("scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::scale));
+    ctx.register_udf(function("min_scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::min_scale));
     ctx.register_udf(function("quote_ident", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_ident(s)))));
     ctx.register_udf(function("quote_literal", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_literal(s)))));
     ctx.register_udf(function("quote_nullable", pure(1), |_| DataType::Utf8, |a, _| {

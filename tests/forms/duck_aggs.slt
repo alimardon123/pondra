@@ -145,3 +145,83 @@ SELECT max(DISTINCT x, 2), min(DISTINCT x, 2) FROM (VALUES (7), (7), (1), (1), (
 
 statement error DISTINCT is not implemented for window functions
 SELECT product(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM (VALUES (1), (2)) t(x)
+
+# DuckDB's histogram(x, bins) (dialect_fns.rs): each bin counts the values above the one before it and at or under it; the
+# values past the last bin count under the greatest value of the type; a bin list is cast to x's type, 1.5 an INTEGER's 2
+query T
+SELECT map_keys(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[1, 2, 5, 2147483647]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[2, 1, 2, 1]
+
+query T
+SELECT map_values(histogram(x, [1.5, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[3, 2, 1]
+
+query T
+SELECT map_keys(histogram(x, [1.5, 2.5, -1.5, 0.5, 3.5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0)) v(x)) t
+----
+[-2, 1, 2, 3, 4]
+
+query T
+SELECT map_values(histogram(x, [1.5, 2.5, -1.5, 0.5, 3.5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0)) v(x)) t
+----
+[0, 1, 0, 0, 0]
+
+query T
+SELECT map_keys(histogram(x, [5, 2, 2, 1]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (1), (2), (3), (5), (6)) v(x)) t
+----
+[1, 2, 5, 2147483647]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (VALUES (CAST(0.5 AS DOUBLE)), (1.0), (2.0), (3.0), (5.0), (6.0)) v(x)
+----
+[2, 1, 2, 1]
+
+query T
+SELECT map_values(histogram(x, ['1', '2', '5']))::text FROM (VALUES ('1'), ('10'), ('2'), ('abc')) v(x)
+----
+[1, 2, 0, 1]
+
+query T
+SELECT map_values(histogram(x, [DATE '2020-01-02', DATE '2020-01-05']))::text FROM (VALUES (DATE '2020-01-01'), (DATE '2020-01-02'), (DATE '2020-01-03'), (DATE '2020-01-05'), (DATE '2020-01-09')) v(x)
+----
+[2, 2, 1]
+
+query T
+SELECT map_values(histogram(x, [TIMESTAMP '2020-01-02 00:00:00', TIMESTAMP '2020-01-05 00:00:00']))::text FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-02 00:00:00'), (TIMESTAMP '2020-01-09 00:00:00')) v(x)
+----
+[2, 0, 1]
+
+# a NaN is in the first bin, an infinity past the last
+query T
+SELECT map_values(histogram(x, [1, 2]))::text FROM (VALUES (CAST('nan' AS DOUBLE))) v(x)
+----
+[1, 0]
+
+query T
+SELECT map_values(histogram(x, [1, 2]))::text FROM (VALUES (CAST('inf' AS DOUBLE))) v(x)
+----
+[0, 0, 1]
+
+# no bins: every value is past them; no value at all, or NULL values only, is NULL
+query T
+SELECT map_values(histogram(x, []))::text FROM (VALUES (1), (2)) v(x)
+----
+[2]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (CAST(NULL AS INTEGER))) v(x)) t
+----
+NULL
+
+statement error 22004
+SELECT histogram(x, [1, NULL, 5]) FROM (VALUES (1)) t(x)
+
+statement error 22023
+SELECT histogram(x, NULL) FROM (VALUES (1)) t(x)
