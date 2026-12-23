@@ -260,16 +260,16 @@ pub(crate) async fn take_here(to: &str, t: Take, node: &std::sync::Arc<crate::no
     let out = match Lake::open(to, true, false, node.clone()).await {
         Ok(lake) => {
             let run = AssertUnwindSafe(take_led(&lake, t, term.n)).catch_unwind().await;
-            if let Err(e) = lake.cat.close().await {
-                eprintln!("closing the backup at {to}: {e:#}"); // (said, not returned: the run's own answer goes out)
-            }
-            drop(lake);
+            drop(marks); // (its mark stops before the term is let go, so no mark lands after it)
+            lake.leave(Some(term.n)).await;
             run
         }
-        Err(e) => Ok(Err(e)),
+        Err(e) => {
+            drop(marks);
+            crate::terms::step_down(&store, term.n, &node.claims, None).await;
+            Ok(Err(e))
+        }
     };
-    drop(marks); // (its mark stops before the term is let go, so no mark lands after it)
-    crate::terms::release(&store, term.n, &node.claims).await;
     match out {
         Ok(run) => run,
         Err(panic) => std::panic::resume_unwind(panic),

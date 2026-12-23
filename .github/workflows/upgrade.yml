@@ -5,7 +5,7 @@
 # (tools/upgrade_check.py all); a table's past: UNDROP and retention (tools/history_check.py, ADR-043);
 # branch databases on disk and in a bucket (tools/environments_check.py, ADR-047); a project in Git
 # deployed to them (tools/project_check.py); Git folders (tools/git_check.py, ADR-060 §8); backups (tools/backup_check.py, ADR-070).
-# In three parts side by side: every release's lake and a rolling upgrade; the bucket's (a leader on simulated R2,
+# In three lanes side by side on one machine (tools/together.py): every release's lake and a rolling upgrade; the bucket's (a leader on simulated R2,
 # branches in a bucket); and a newer format, drains and the rest.
 # build.yml calls it once a pull request's build is done (the label `ci` or `full-ci`): it tries
 # the binary that run made, so nothing is compiled here. By hand too.
@@ -17,10 +17,7 @@ on:
       artifact: # (build.yml's packages of linux-x64: pondra-linux-x64, or pr-linux-x64 for a pull request's release-profile build)
         type: string
         default: pondra-linux-x64
-      legs: # (the legs to run, as JSON, and of their steps the units named: a pull request's, those its changes reach, tools/impact.py; empty, every one)
-        type: string
-        default: ""
-      units:
+      units: # (of the check's units, those to run, each between spaces: a pull request's, those its changes reach, tools/impact.py; empty, every one)
         type: string
         default: ""
       cover: # (impact.yml's run: the program built with coverage, each step's counts kept, tools/cover.py)
@@ -33,16 +30,8 @@ env:
   SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
-  upgrade:
-    name: upgrade (${{ matrix.part }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # (side by side: on 10-25 the releases took 8.8 minutes, the bucket 6.7 and the rest 6.0, which with the
-        # bucket's took 12.6 minutes, the train's longest job. Then the releases' 9.1 minutes (run 1125: the lakes
-        # 3.9, the format 0.7, drains 1.8, the rolling upgrade 2.6) held the run's longest path after the build,
-        # so the format and drains moved to the rest's 5.5)
-        part: ${{ fromJSON(inputs.legs != '' && inputs.legs || '["releases", "drains, past, branches", "a bucket"]') }}
+  upgrade: # (three lanes side by side on one machine, tools/together.py, a machine each to 12-23: each waits on its nodes)
+    name: upgrade
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -70,84 +59,52 @@ jobs:
         run: rustup component add llvm-tools
       - name: The checks' Python packages (tools/requirements.txt's versions)
         run: pip install -q $(grep -E '^(pyarrow|deltalake|pyiceberg|pyiceberg-core|psycopg\[binary\]|boto3|moto\[server\])==|^boto3$' tools/requirements.txt | sed 's/ *#.*//')
-      - name: Every release's lake, a rolling upgrade
-        if: matrix.part == 'releases' && (inputs.units == '' || contains(inputs.units, ' upgrade.releases '))
+      # releases: every release's lake opened, a rolling upgrade.
+      # rest: a newer format refused, drains; a table's past (UNDROP, retention); branch databases (CREATE DATABASE dev
+      #   CLONE prod), then across servers (ATTACH … READ_ONLY, GRANT CLONE; two buckets behind gates); a project in Git
+      #   made true in a database (pondra plan, deploy, branch, diff); Git folders against a stand-in GitHub; backups.
+      # bucket: on simulated R2, a leader stopped hands over at once, pondra sql leaves a lake at its format; branches.
+      - name: Upgrades, a table's past, branches, projects, backups
         env:
           GITHUB_TOKEN: ${{ github.token }} # (the releases' list: a runner's shared address has a low limit)
+          UNITS: ${{ inputs.units }}
         run: |
-          set -o pipefail   # (the check's exit status, not tee's)
-          python3 tools/cover.py run upgrade.releases -- python3 tools/upgrade_check.py lakes,rolling --new target/release/pondra --work "$RUNNER_TEMP/upgrade" | tee upgrade.json
-      - name: A newer format refused, drains
-        if: matrix.part == 'drains, past, branches' && (inputs.units == '' || contains(inputs.units, ' upgrade.drains '))
-        env:
-          GITHUB_TOKEN: ${{ github.token }} # (the newest release, whose node refuses the newer format)
-        run: |
-          set -o pipefail
-          python3 tools/cover.py run upgrade.drains -- python3 tools/upgrade_check.py format,drain,guests --new target/release/pondra --work "$RUNNER_TEMP/upgrade" | tee upgrade.json
-      - name: A table's past (UNDROP, retention)
-        if: matrix.part == 'drains, past, branches' && (inputs.units == '' || contains(inputs.units, ' history '))
-        run: |
-          set -o pipefail
-          python3 tools/cover.py run history -- python3 tools/history_check.py --new target/release/pondra --work "$RUNNER_TEMP/history" | tee history.json
-      - name: Branch databases (CREATE DATABASE dev CLONE prod)
-        if: matrix.part == 'drains, past, branches' && (inputs.units == '' || contains(inputs.units, ' environments '))
-        run: |
-          set -o pipefail
-          python3 tools/cover.py run environments -- python3 tools/environments_check.py --new target/release/pondra --work "$RUNNER_TEMP/environments" | tee environments.json
-      - name: Branches across servers (ATTACH … READ_ONLY, GRANT CLONE; two buckets behind gates)
-        if: matrix.part == 'drains, past, branches' && (inputs.units == '' || contains(inputs.units, ' environments.across '))
-        run: |
-          set -o pipefail
-          python3 tools/cover.py run environments.across -- python3 tools/environments_check.py --across --new target/release/pondra --work "$RUNNER_TEMP/environments-across" | tee environments-across.json
-      - name: A project in Git made true in a database (pondra plan, deploy, branch, diff)
-        if: matrix.part == 'drains, past, branches' && (inputs.units == '' || contains(inputs.units, ' project '))
-        run: |
-          set -o pipefail
-          python3 tools/cover.py run project -- python3 tools/project_check.py --new target/release/pondra --work "$RUNNER_TEMP/project" | tee project.json
-      - name: Git folders (git_checkout, commit, pull, pull request against a stand-in GitHub)
-        if: matrix.part == 'drains, past, branches' && (inputs.units == '' || contains(inputs.units, ' git '))
-        run: |
-          set -o pipefail
-          python3 tools/cover.py run git -- python3 tools/git_check.py --new target/release/pondra --work "$RUNNER_TEMP/git" | tee git.json
-      - name: Backups (BACKUP DATABASE, RESTORE DATABASE, pondra backup and restore)
-        if: matrix.part == 'drains, past, branches' && (inputs.units == '' || contains(inputs.units, ' backup '))
-        run: |
-          set -o pipefail
-          python3 tools/cover.py run backup -- python3 tools/backup_check.py --new target/release/pondra --work "$RUNNER_TEMP/backup" | tee backup.json
-      - name: A leader stopped on a bucket (simulated R2) hands over at once; pondra sql leaves a bucket's lake at its format; branches in a bucket
-        if: matrix.part == 'a bucket' && (inputs.units == '' || contains(inputs.units, ' upgrade.bucket '))
-        run: |
-          set -o pipefail
-          python3 tools/sim_r2.py --port 9000 > "$RUNNER_TEMP/sim_r2.log" 2>&1 &
-          export AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=auto AWS_ALLOW_HTTP=true PONDRA_BUCKET=testbucket
-          for i in $(seq 30); do python3 -c "import boto3; boto3.client('s3', endpoint_url='http://127.0.0.1:9000', region_name='us-east-1').create_bucket(Bucket='testbucket')" 2>/dev/null && break; sleep 1; done
-          python3 tools/cover.py run upgrade.bucket -- python3 tools/upgrade_check.py drain,guests --s3 --new target/release/pondra --work "$RUNNER_TEMP/upgrade-s3" | tee upgrade-s3.json
-          python3 tools/cover.py run upgrade.bucket -- python3 tools/environments_check.py --s3 --new target/release/pondra --work "$RUNNER_TEMP/environments-s3" | tee environments-s3.json
+          check() { # lane, unit, name of its folder and JSON, script and arguments: a line of tools/together.py's
+            if [ -z "${UNITS// }" ] || [[ "$UNITS" == *" $2 "* ]]; then
+              echo "$1: ${5:-} python3 tools/cover.py run $2 -- python3 tools/$4 --port {port} --new target/release/pondra --work \$TMPDIR/$3 | tee $3.json"
+            fi
+          }
+          {
+            check releases upgrade.releases upgrade "upgrade_check.py lakes,rolling"
+            check rest upgrade.drains drains "upgrade_check.py format,drain,guests"
+            check rest history history history_check.py
+            check rest environments environments environments_check.py
+            check rest environments.across environments-across "environments_check.py --across"
+            check rest project project project_check.py
+            check rest git git git_check.py
+            check rest backup backup backup_check.py
+            check bucket upgrade.bucket upgrade-s3 "upgrade_check.py drain,guests --s3" "source bucket.env;"
+            check bucket upgrade.bucket environments-s3 "environments_check.py --s3" "source bucket.env;"
+          } > lanes.txt
+          if grep -q '^bucket:' lanes.txt; then
+            python3 tools/sim_r2.py --port 7900 > sim_r2.log 2>&1 & # (below together.py's first lane)
+            echo 'export AWS_ENDPOINT=http://127.0.0.1:7900 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=auto AWS_ALLOW_HTTP=true PONDRA_BUCKET=testbucket' > bucket.env
+            for i in $(seq 30); do (source bucket.env; python3 -c "import boto3; boto3.client('s3', endpoint_url='http://127.0.0.1:7900', region_name='us-east-1').create_bucket(Bucket='testbucket')") 2>/dev/null && break; sleep 1; done
+          fi
+          python3 tools/together.py < lanes.txt
       - uses: actions/upload-artifact@v6
         if: always()
         with:
-          name: upgrade-${{ strategy.job-index }}
+          name: upgrade
           path: |
-            upgrade.json
-            upgrade-s3.json
-            history.json
-            backup.json
-            environments.json
-            environments-s3.json
-            environments-across.json
-            project.json
-            git.json
-            ${{ runner.temp }}/project/**/*.log
-            ${{ runner.temp }}/git/*.log
-            ${{ runner.temp }}/history/*.log
-            ${{ runner.temp }}/environments*/**/*.log
-            ${{ runner.temp }}/upgrade/**/*.log
-            ${{ runner.temp }}/upgrade-s3/**/*.log
+            *.json
+            sim_r2.log
+            ${{ runner.temp }}/together/**/*.log
           retention-days: 14
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v6
         if: always() && inputs.cover
         with:
-          name: cover-upgrade-${{ strategy.job-index }}
+          name: cover-upgrade
           path: /tmp/cover/*.*
           if-no-files-found: ignore

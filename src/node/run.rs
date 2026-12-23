@@ -223,9 +223,11 @@ impl Held {
             // memtable written out: the next leader replays no WAL, C5)
             if tokio::time::timeout(Duration::from_secs(10), l.cat.wait_durable(l.cat.committed())).await.is_ok() {
                 crate::replica::let_go(l).await; // (all in the bucket: no follower's copy counts, and the next leader asks none)
+                tr("durable");
+                if let Err(e) = l.cat.checkpoint_last().await {
+                    eprintln!("the catalog's log stays as it is for now: {e:#}");
+                }
             }
-            tr("durable");
-            let _ = tokio::time::timeout(Duration::from_secs(5), l.cat.checkpoint()).await;
             tr("checkpoint");
         }
         // (after the checkpoint, as a leader's followers may still call the door until then; before the tasks end, so
@@ -236,36 +238,20 @@ impl Held {
         tr("door");
         self.abort_tasks();
         tr("tasks");
-        // (the catalog's snapshot, for a `pondra sql` read to open from: once nothing of the node's can commit, and before
-        // its writer closes; `Catalog::snapshot`)
-        if let (Some((_, n)), Some(l)) = (term, lake.filter(|l| !crate::memory_lake::in_memory(&l.url))) {
-            if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), l.cat.snapshot(*n)).await {
-                eprintln!("the catalog's snapshot at the stop: {e:#}");
-            }
-            tr("snapshot");
-        }
-        // (where its log ends, once it closed whole in its time, so nothing of its writes is on its way: `step_down` tells the
-        // next leader, ADR-094)
-        let mut log_end = None;
-        if let Some(l) = lake {
-            if self.detach.get().is_some() {
+        match lake {
+            Some(l) if self.detach.get().is_some() => {
                 // (untracked: the next `abort_all` of this process must not stop a close half done)
                 let l = l.clone();
                 crate::spawns::untracked(async move { let _ = l.cat.close().await; });
-                tr("catalog (detached)");
-            } else {
-                if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(5), l.cat.close()).await {
-                    log_end = l.cat.log_end();
-                }
-                tr("catalog");
             }
+            Some(l) => l.leave(term.map(|(_, n)| *n)).await,
+            None => {}
         }
-        if let Some((store, n)) = term {
-            if let Some(node) = self.node.get() {
-                terms::step_down(store, *n, &node.claims, log_end).await; // (the node's claims: `Claims`)
-            }
-            tr("term");
+        // (a start that failed before its lake opened has only its term to give back; so has a detached one, which leads nothing)
+        if let (Some((store, n)), Some(node)) = (term.filter(|_| lake.is_none() || self.detach.get().is_some()), self.node.get()) {
+            terms::step_down(store, *n, &node.claims, None).await; // (the node's claims: `Claims`)
         }
+        tr("term"); // (the catalog closed and the term given back: `resilience_check.py` reads this line)
     }
 }
 
@@ -416,7 +402,7 @@ impl Node {
         let mut beside = Beside::start(&dir, guest, &here);
         let found = handover.as_ref().is_some_and(|h| h.beside == crate::lifecycle::Beside::Follow);
         let (cluster, view) = match guest {
-            None => (cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?, None),
+            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?,
             Some(g) => cluster::Cluster::guest(&store, &dir, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
         };
         // (a guest that reads is a reader from here on: no log, whose history and audit lines would go to a leader it doesn't have)
@@ -454,8 +440,8 @@ impl Node {
         };
         let opened = match beside.keep(streamed).await {
             Some(lake) => lake,
-            // (one that leads for one statement: over the catalog it read, or whole: `Cluster::guest`)
-            None if leader && guest.is_some() => store::Lake::open_as(&dir, view, here.clone()).await,
+            // (a leader opens over the catalog it read beside its claim, or whole: `kv::claimed`, ADR-096)
+            None if leader => store::Lake::open_as(&dir, view, here.clone()).await,
             None => store::Lake::open_polled(&dir, leader, streamed, poll, here.clone()).await,
         };
         let lake = match opened {
@@ -733,9 +719,10 @@ impl Node {
         };
         let drained = async {
             if let Some(seq) = &app.seq {
+                history::hurry_writers(&app.lake); // (its statement's line goes in beside the inbox's listing)
                 inbox::drain(&app.lake, seq, &app.lock, false).await?;
                 app.lake.cat.wait_durable(app.lake.cat.committed()).await; // (no cap: the answer is printed after this, and a leader's acks are durable already)
-                // (what it wrote is durable: a full catalog level 0 or a long log is tidied on the way out; one that fails is left to the next)
+                // (what it wrote is durable: a long log is tiered on the way out; one that fails is left to the next)
                 if let Err(e) = app.tidy_one_off().await {
                     eprintln!("the log stays untiered for now: {e:#}");
                 }

@@ -362,7 +362,8 @@ where marked.
   then takes the table's place in one commit, keeping its uuid (2026-11-10).
 - **The id fix (§11):** row-id blocks come from their own counter (catalog key `b`, starting at the
   commit number the first time, so no block before it is reused); a node's block lasts it 2^32
-  rows, and a bulk `INSERT` takes one. A log row's place (`_ord`, a Kafka offset) is now its
+  rows, and a bulk `INSERT` takes one. (Since ADR-096 a leader's block for rows of its own makes no commit: the
+  counter goes in with the catalog's next write, `Catalog::along`.) A log row's place (`_ord`, a Kafka offset) is now its
   segment's number shifted by 24 bits, not 32, then its row: 40 bits of segment numbers, 34 years at
   a thousand commits a second. A segment with more of one table's rows than 2^24 takes the numbers
   after it too (`log::span`), and a Kafka fetch looks back over them. *(Decided by Claude: offsets
