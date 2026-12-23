@@ -1,9 +1,9 @@
-//! `DISTINCT` in every aggregate. DataFusion's aggregates that don't mind it answer as if it weren't there: `product(DISTINCT x)`
-//! summed the repeats, and `json_group_array(DISTINCT x)` kept them. `Distincts` wraps each such call in `Apart`, which gives the
-//! aggregate inside each row of its arguments once, in the order the call asks for: `Rows` keeps the rows, sorts them and drops the
-//! repeats. A call with no ORDER BY gets one by its first argument, so DataFusion's single-DISTINCT rule leaves it alone (except
-//! the calls in `ANY_ORDER`, whose answer doesn't go by the order). A window call with DISTINCT that minds it not is refused, as
-//! Postgres refuses it.
+//! `DISTINCT` in every aggregate. An aggregate is told of it and few heed it: `product(DISTINCT x)` multiplied the repeats, and
+//! `json_group_array(DISTINCT x)` kept them. `Distincts` wraps each call that doesn't heed it in `Apart`, which gives the aggregate
+//! inside each row of its arguments once, in the order the call asks for: `Rows` keeps the rows, sorts them and drops the repeats.
+//! A call with no ORDER BY gets one by its first argument, so DataFusion's single-DISTINCT rule leaves it alone (except the calls in
+//! `ANY_ORDER`, whose answer doesn't go by the order). A window call with DISTINCT that doesn't heed it is refused, as Postgres
+//! refuses every one.
 use std::any::Any;
 use std::sync::Arc;
 
@@ -26,33 +26,33 @@ use datafusion::physical_expr::PhysicalSortExpr;
 use crate::optimize::{exprs_seen, plans_told, wants, Looks};
 use crate::quantiles::values_state;
 
-/// The aggregates that mind DISTINCT themselves, or answer the same with it, by name (sorted, for `binary_search`). `count` minds
-/// it with one argument only (`minds`).
-const MIND: [&str; 33] = [
+/// The aggregates that heed DISTINCT themselves, or answer the same with it, by name (sorted, for `binary_search`).
+const HEED: [&str; 33] = [
     "any_value", "approx_distinct", "array_agg", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "collect_set", "count",
     "first_value", "grouping", "hll_accumulate", "hll_combine", "last_value", "max", "median", "min", "percentile_cont", "percentile_disc",
     "quantile_cont", "reservoir_quantile", "spark_first", "spark_last", "spark_median", "spark_percentile_cont", "spark_percentile_disc",
     "spark_sum", "string_agg", "sum", "var", "var_pop",
 ];
 
+/// Those of `HEED` that do with one argument only: `count(DISTINCT x, y)` is refused, `max(DISTINCT x, 2)` gives a value twice.
+const HEED_ONE: [&str; 3] = ["count", "max", "min"];
+
 /// The aggregates whose answer doesn't go by the order of their values: with one argument and no ORDER BY, DataFusion's
 /// single-DISTINCT rule takes them (sorted, for `binary_search`).
 const ANY_ORDER: [&str; 10] = ["entropy", "kurtosis", "kurtosis_pop", "mad", "product", "sem", "skewness", "stddev", "stddev_pop", "try_sum"];
 
-/// Whether `name`, called with `args` arguments, minds DISTINCT itself.
-fn minds(name: &str, args: usize) -> bool {
-    MIND.binary_search(&name).is_ok() && (name != "count" || args < 2)
-}
+/// Whether `name`, called with `args` arguments, heeds DISTINCT itself.
+fn heeds(name: &str, args: usize) -> bool { HEED.binary_search(&name).is_ok() && (args < 2 || !HEED_ONE.contains(&name)) }
 
-/// The refusal of a window call with DISTINCT whose aggregate doesn't mind it (Postgres's 0A000).
+/// Refuses a window call with DISTINCT whose aggregate doesn't heed it (Postgres's 0A000).
 pub(crate) fn no_window(name: &str, args: usize) -> Result<()> {
-    if minds(name, args) {
+    if heeds(name, args) {
         return Ok(());
     }
     Err(crate::codes::refused("0A000", "DISTINCT is not implemented for window functions"))
 }
 
-/// Refuses a window call of `e` with DISTINCT that doesn't mind it; any other expression passes.
+/// `no_window` of `e`, where it is an aggregate's window call with DISTINCT; any other expression passes.
 fn refuse_window(e: &Expr) -> Result<()> {
     match e {
         Expr::WindowFunction(w) if w.params.distinct => match &w.fun {
@@ -63,9 +63,9 @@ fn refuse_window(e: &Expr) -> Result<()> {
     }
 }
 
-/// Whether `f` is a DISTINCT call that `Apart` wraps: one that doesn't mind it, and isn't wrapped already.
+/// Whether `f` is a DISTINCT call that `Apart` wraps: one that doesn't heed it, and isn't wrapped already.
 fn wraps(f: &AggregateFunction) -> bool {
-    f.params.distinct && !minds(f.func.name(), f.params.args.len()) && !wrapped(f)
+    f.params.distinct && !heeds(f.func.name(), f.params.args.len()) && !wrapped(f)
 }
 
 /// Whether `f`'s function is an `Apart` already.
@@ -339,9 +339,8 @@ impl Accumulator for Rows {
     }
 }
 
-/// Wraps each DISTINCT aggregate that minds it not in `Apart`, and refuses a window call with DISTINCT that minds it not. Its
-/// look is the same test as the wrap, so a plan it can't change is skipped. It runs once the plan's columns are as written:
-/// the ORDER BY it reads is the call's own.
+/// Wraps each DISTINCT aggregate that doesn't heed it in `Apart`, and refuses a window call with DISTINCT that doesn't. It runs before
+/// type coercion, while a call's arguments and its ORDER BY are as written: `apart` compares them.
 #[derive(Debug)]
 pub struct Distincts;
 
@@ -399,7 +398,7 @@ fn wrap(mut a: Aggregate) -> Result<Transformed<LogicalPlan>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Distincts, MIND, ANY_ORDER};
+    use super::{Distincts, HEED, ANY_ORDER};
     use crate::optimize::Looks;
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::common::config::ConfigOptions;
@@ -431,7 +430,7 @@ mod tests {
 
     #[test]
     fn the_name_lists_are_sorted_for_their_search() {
-        assert!(MIND.windows(2).all(|w| w[0] < w[1]));
+        assert!(HEED.windows(2).all(|w| w[0] < w[1]));
         assert!(ANY_ORDER.windows(2).all(|w| w[0] < w[1]));
     }
 
@@ -524,6 +523,14 @@ mod tests {
         Ok(())
     }
 
+    /// `max` and `min` of the first n give a value once, as DuckDB gives them.
+    #[tokio::test]
+    async fn the_greatest_two_with_distinct_are_two_values() -> anyhow::Result<()> {
+        let got = cells(&ctx(), "SELECT max(DISTINCT x, 2), min(DISTINCT x, 2) FROM (VALUES (7), (7), (1), (1), (3)) t(x)").await?;
+        assert_eq!(got, vec!["[7, 3]", "[1, 3]"]);
+        Ok(())
+    }
+
     /// `count(DISTINCT x, y)` counts the distinct pairs in which neither is NULL.
     #[tokio::test]
     async fn count_of_two_arguments_counts_the_distinct_pairs() -> anyhow::Result<()> {
@@ -533,9 +540,9 @@ mod tests {
         Ok(())
     }
 
-    /// An aggregate over a window with DISTINCT that minds it not is refused, with or without an EXCLUDE; `sum` minds it and is not.
+    /// A window call with DISTINCT whose aggregate doesn't heed it is refused, with or without an EXCLUDE.
     #[tokio::test]
-    async fn a_window_with_distinct_that_minds_it_not_is_refused() {
+    async fn a_window_call_that_would_not_heed_distinct_is_refused() {
         let ctx = ctx();
         for sql in [
             "SELECT product(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM (VALUES (1), (2)) t(x)",

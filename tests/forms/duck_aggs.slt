@@ -85,7 +85,7 @@ SELECT CAST(percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS VARCHAR), CAST(qua
 ----
 1.899999976158142 1.9
 
-# DISTINCT in the aggregates that don't mind it (distinct.rs): the repeats are dropped, as Postgres and DuckDB drop them.
+# DISTINCT in the aggregates that didn't heed it: the repeats are dropped, as Postgres and DuckDB drop them.
 query T
 SELECT json_agg(DISTINCT x)::text FROM (VALUES (2), (1), (2)) t(x)
 ----
