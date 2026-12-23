@@ -27,8 +27,11 @@ so times read as on a far bucket; `zero` (the default) gives the requests alone,
 Needs `pip install duckdb moto[server] psycopg`, DuckDB's `ducklake` and `httpfs` extensions (`INSTALL ducklake; INSTALL
 httpfs` once), and a Postgres 16 server (`initdb`, `pg_ctl`) for DuckLake's Postgres catalog.
 """
-import argparse, glob, json, os, pwd, shutil, statistics, subprocess, sys, tempfile, time, urllib.request
+import argparse, glob, json, os, pwd, shutil, statistics, subprocess, sys, tempfile, time, types, urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_formats  # (its rows call back into this file's row, per and pctl: they are handed over in main)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADMIN_TOKEN = "catalog-bench-admin-token-0123456789"  # (a Pondra node's admin token: its Postgres password is it, its /sql needs it)
@@ -41,7 +44,7 @@ ap.add_argument("--writers", type=int, default=16, help="sessions committing at 
 ap.add_argument("--per-writer", type=int, default=25, help="transactions each writer commits")
 ap.add_argument("--latency", choices=["zero", "r2"], default="zero")
 ap.add_argument("--port", type=int, default=9681)
-ap.add_argument("--only", choices=["pondra", "ducklake"])
+ap.add_argument("--only", choices=["pondra", "ducklake", "delta", "iceberg", "paimon", "lance"])
 ap.add_argument("--out")
 A = ap.parse_args()
 SP, NP, PG = A.port, A.port + 10, A.port + 20
@@ -369,12 +372,21 @@ def main():
     req = urllib.request.Request(f"http://127.0.0.1:{SP}/lake", method="PUT")
     urllib.request.urlopen(req).read()
     print(f"bucket at 127.0.0.1:{SP}, latency {A.latency}; {A.rows:,} rows, {A.commits} commits; work in {WORK}", flush=True)
-    if A.only != "ducklake":
+    if A.only in (None, "pondra"):
         for nodes in (1, 3):
             pondra(nodes)
-    if A.only != "pondra":
+    if A.only in (None, "ducklake"):
         for kind in ("postgres", "sqlite"):
             ducklake(kind)
+    bench = types.SimpleNamespace(port=SP, rows=A.rows, commits=A.commits, queries=QUERIES, row=row, per=per, pctl=pctl)
+    for name in bench_formats.FORMATS:
+        if A.only not in (None, name):
+            continue
+        skipped = bench_formats.missing(name)
+        if skipped:
+            print(skipped, flush=True)
+        else:
+            bench_formats.formats(name, bench)
     if A.out:
         json.dump({"latency": A.latency, "rows_in_t": A.rows, "commits": A.commits, "rows": rows}, open(A.out, "w"), indent=1)
 
