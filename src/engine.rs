@@ -735,7 +735,7 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 
 /// A user's query planned (`read_only`), with a higher-order function's `x -> …` as a lambda
 /// (`friendly::lambdas`: the generic dialect's text keeps it as JSON's arrow, so it is planned from
-/// the tree). A session's language reads its own text before it gets here (Spark's `"a"` is a column, not a string).
+/// the tree). A session's language reads its own text before it gets here (Spark's `"a"` is a string by then).
 /// Pondra's own queries go through here; a statement's own query goes through `sql_from`, which also notes the columns it names.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     planned_sql(ctx, sql, None, &[], true).await

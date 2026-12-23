@@ -1036,7 +1036,7 @@ fn defaults_kept(n: String, value: String) -> Result<(String, String)> {
 /// the node's own, or a name no setting has that the session didn't set.
 pub fn now(n: &str) -> Option<String> {
     let n = n.to_lowercase();
-    if n == "language" {
+    if named_setting(&n) == "language" {
         return Some(language().into());
     }
     if let Some(v) = crate::txn::shown(&n).or_else(|| shown(&n)) {
@@ -1887,7 +1887,7 @@ mod tests {
             let refused = set(&s, DIALECT, "mysql".into(), false).unwrap_err();
             assert_eq!(crate::codes::of(&refused), "22023");
             assert!(refused.to_string().starts_with("invalid value for parameter \"datafusion.sql_parser.dialect\": \"mysql\" (the languages are"), "{refused}");
-            assert_eq!(own_language(), Some("pondra"), "a refused SET keeps the language it had");
+            assert_eq!((own_language(), now(DIALECT)), (Some("pondra"), Some("pondra".into())), "a refused SET keeps the language it had, which SHOW of either name says");
             assert!(!set(&s, DIALECT, "databricks".into(), true).unwrap(), "a SET LOCAL outside a transaction is over with its statement");
             assert_eq!(language(), "pondra");
         });

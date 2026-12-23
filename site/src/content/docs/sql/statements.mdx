@@ -827,8 +827,8 @@ one script's (statements sent together over HTTP).
 | Drop a part | `DISCARD TEMP` (the temporary tables, views and functions), `DISCARD SEQUENCES` (each sequence's `currval`, and `lastval`), `DISCARD PLANS` (accepted: each statement is planned as it runs) |
 
 - A `datafusion.*` name is one of [DataFusion's options](https://datafusion.apache.org/user-guide/configs.html)
-  (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`, …), checked as it is set. The session's queries are planned with
-  it; they run on its node, and aren't answered from the results other queries left.
+  (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`, …), checked as it is set. The session's
+  queries are planned with it; they run on its node, and aren't answered from the results other queries left.
 - `agent_answer_bytes` is how many bytes an `?format=agent` answer may take in this session (32768 by default; the first row is always sent).
 - `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
   before it runs, `42000`) or `off`. The stricter of it and the role's `MEASURE_CHECKS` holds, so a session tightens what its

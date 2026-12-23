@@ -1,9 +1,9 @@
 # SET language and DataFusion's dialect setting, its other name: a name no language has is 22023 under either, RESET of
 # either name gives the node's language, and DuckDB's name is Pondra's SQL, so `"name"` is a column in it.
-statement error 22023
+statement error 22023 invalid value for parameter "language": "mysql" (the languages are
 SET language = 'mysql'
 
-statement error 22023
+statement error 22023 invalid value for parameter "datafusion.sql_parser.dialect": "mysql" (the languages are
 SET datafusion.sql_parser.dialect = 'mysql'
 
 statement error 22023
@@ -23,6 +23,11 @@ SELECT "name" FROM lg
 ----
 a
 
+query T
+SHOW datafusion.sql_parser.dialect
+----
+pondra
+
 statement ok
 RESET datafusion.sql_parser.dialect
 
@@ -33,4 +38,3 @@ pondra
 
 statement ok
 DROP TABLE lg
-
