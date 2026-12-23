@@ -2048,6 +2048,8 @@ async fn a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log() {
 async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
     for seed in seeds() {
         let c = Cluster::new(seed, 3);
+        c.set_setting("PONDRA_ACK", "auto"); // (`pondra serve`'s own: from three nodes on, copies acknowledge)
+        c.set_setting("PONDRA_REPLICAS", "2");
         c.set_start(|s| s.tier_secs = 10.0);
         c.start(0).await.unwrap();
         c.sql(0, "CREATE TABLE events (writer BIGINT, seq BIGINT)").await.unwrap();
@@ -2072,7 +2074,7 @@ async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
         };
         let commits: usize = futures::future::join_all((0..8).map(writer)).await.iter().sum();
         let trips: Vec<String> = (0..3).flat_map(|m| c.faults(m).trips(began)).collect();
-        let puts = |what: &str| trips.iter().filter(|t| t.contains(&format!("Put lake/{what}"))).count();
+        let puts = |what: &str| trips.iter().filter(|t| ["Put", "Create"].iter().any(|call| t.contains(&format!("{call} lake/{what}")))).count();
         let (log, flushes, files) = (puts("catalog/wal/"), puts("catalog/compacted/"), puts("data/events/"));
         println!("seed {seed}: {commits} commits in {load:?}: {log} log files, {flushes} catalog files, {files} of the table's");
         assert!(commits as u64 > 32 * load.as_secs(), "seed {seed}: {commits} commits: fewer than would have flushed the catalog each second");
