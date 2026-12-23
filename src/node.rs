@@ -17835,7 +17835,8 @@ mod tests {
             run_sql(&app, &node, "ALTER MATERIALIZED VIEW top ALTER COLUMN n SET (label = 'how many')").await.unwrap();
             let done = apply(&turned).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT * FROM seen ORDER BY id").await.unwrap(), "1 2\n2 1", "{done}");
-            assert!(crate::apply::current(&app.lake).await.unwrap()["view top"].sql.contains("how many"), "what its column means stays");
+            let kept = app.lake.cat.get_raw(&crate::ddl::query_key("top")).await.unwrap().unwrap();
+            assert!(String::from_utf8_lossy(&kept).contains("how many"), "what its column means stays");
             assert_eq!(apply(&turned).await.unwrap()["steps"], serde_json::json!([]), "one view of its name");
 
             // One that reads what another changed view, which follows none of them, has new.
