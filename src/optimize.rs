@@ -355,6 +355,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(WholeLiterals), // (first: WiderWins and type coercion see whole decimals)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
         Arc::new(crate::unnest_rows::UnnestRows), // (beside Lateral: a volatile item beside an unnest is drawn for each row the unnest makes)
+        Arc::new(crate::quoted_numbers::Quoted), // (before type coercion: a LIMIT's or a window's offset written as text)
         Arc::new(crate::untyped::Beside), // (before WiderWins, which sees the number a bare text is by then, and type coercion, which refuses one beside a CASE's or a UNION's booleans, intervals, byteas or lists)
         Arc::new(WiderWins),
         Arc::new(crate::quantified::Quantified), // (before the rules that read a subquery: `= ANY` and `<> ALL` over one are IN and NOT IN)
@@ -5085,6 +5086,8 @@ mod tests {
             "SELECT x, row_number() OVER (ORDER BY x) AS r FROM (VALUES (1.5), (-0.0)) v(x)",                      // SqlOrder, a window
             "SELECT CAST(CAST(2.5 AS DOUBLE) AS INT) AS a",                                                        // Rounds
             "SELECT round(1.23456, CAST(2 AS INT)) AS r",                                                          // FoldedCasts
+            "SELECT x FROM (VALUES (1), (2)) AS v(x) ORDER BY x LIMIT '1' OFFSET ' 0 '",                   // Quoted, a LIMIT
+            "SELECT x, lag(x, '1') OVER (ORDER BY x) AS p FROM (VALUES (1), (2)) AS v(x)",          // Quoted, a window's offset
         ];
         for sql in statements {
             let text = match crate::engine::sql(&ctx, sql).await {

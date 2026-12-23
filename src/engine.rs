@@ -916,6 +916,18 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
                 _ => Err(refused),
             }
         }
+        // (a quoted number where a number belongs, `round(x, '2')`: written as a number, and planned once more: `quoted_numbers`)
+        Err(refused) if crate::quoted_numbers::wanted(sql) => {
+            let mut stmt = whole(read().0)??;
+            match crate::quoted_numbers::written(&mut stmt) {
+                Ok(true) => match Box::pin(state.statement_to_plan(stmt)).await {
+                    Ok(plan) => Ok(plan),
+                    Err(_) => Err(refused), // (the first refusal is the one given)
+                },
+                Ok(false) => Err(refused),
+                Err(e) => Err(e), // (a text in a whole number's place that isn't one: Postgres's refusal of it)
+            }
+        }
         planned => planned,
     };
     let plan = planned.map_err(|e| {

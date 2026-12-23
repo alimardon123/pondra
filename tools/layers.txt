@@ -342,6 +342,7 @@ undrop engine
 unnest_deep engine
 unnest_rows engine
 untyped engine
+quoted_numbers engine
 users engine
 vars engine
 versions engine
