@@ -86,6 +86,7 @@ fn duck_name(t: &DataType) -> String {
         DataType::UInt32 => "UINTEGER".to_string(),
         DataType::UInt64 => "UBIGINT".to_string(),
         DataType::Float16 | DataType::Float32 => "FLOAT".to_string(),
+        DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => "INET".to_string(),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => "BLOB".to_string(),
         DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => format!("DECIMAL({p},{s})"),
         DataType::Timestamp(unit, None) => match unit {

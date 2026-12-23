@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 pub const INET: ColumnType = ColumnType { name: "inet", extension: "pondra.inet", storage, refusal: None, parse: Some(parse), show: Some(show) };
 
-/// The bytes a value is held in: its family, then its address's 16.
-pub const WIDTH: usize = 17;
+/// The bytes a value is held in: its family, then its address's 16. No other type is held in as many (`super::own`).
+pub const WIDTH: usize = crate::type_names::INET_BYTES as usize;
 
 /// The family byte of an IPv4 address and of an IPv6 one, in that order.
 const V4: u8 = 4;

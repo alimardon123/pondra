@@ -162,11 +162,22 @@ class Exact:
 
 def as_text(field):
     """How a column of a Pondra column type whose storage isn't text shows, by its Arrow extension name, as Pondra's JSON and
-    CSV answers show it: INET (`pondra.inet`: its family, 4 or 6, then 16 bytes, IPv4 mapped) as Postgres shows a host. None for
-    any other column, which shows as its Arrow type does."""
+    CSV answers show it: INET (`pondra.inet`: its family, 4 or 6, then 16 bytes, IPv4 mapped) as Postgres shows a host, inside a
+    list, a struct or a map too. The type it shows as and what makes the value; None for any other column, which shows as its
+    Arrow type does."""
     import ipaddress
+    import pyarrow as pa
+    t = field.type
     if (field.metadata or {}).get(b"ARROW:extension:name") == b"pondra.inet":
-        return lambda v: str((lambda f, a: a.ipv4_mapped if f == 4 else a)(bytes(v)[0], ipaddress.IPv6Address(bytes(v)[1:])))
+        return pa.string(), lambda v: str((lambda f, a: a.ipv4_mapped if f == 4 else a)(bytes(v)[0], ipaddress.IPv6Address(bytes(v)[1:])))
+    one = lambda show, v: v if show is None or v is None else show[1](v)
+    if (pa.types.is_list(t) or pa.types.is_large_list(t)) and (item := as_text(t.value_field)):
+        return pa.list_(item[0]), lambda v: [one(item, x) for x in v]
+    if pa.types.is_struct(t) and any((shows := {f.name: as_text(f) for f in t}).values()):
+        return pa.struct([(f.name, shows[f.name][0] if shows[f.name] else f.type) for f in t]), lambda v: {k: one(shows[k], x) for k, x in v.items()}
+    if pa.types.is_map(t) and ((key := as_text(t.key_field)) or as_text(t.item_field)):
+        item = as_text(t.item_field)
+        return pa.map_(key[0] if key else t.key_type, item[0] if item else t.item_type), lambda v: [(one(key, k), one(item, x)) for k, x in v]
     return None
 
 
@@ -271,7 +282,7 @@ def printed(data):
         cols = [(values(c), c.type) for c in batch.columns]
         for i, f in enumerate(batch.schema):
             if show := as_text(f):
-                cols[i] = ([None if v is None else show(v) for v in batch.column(i).to_pylist()], pa.string())
+                cols[i] = ([None if v is None else show[1](v) for v in batch.column(i).to_pylist()], show[0])
         for r in range(batch.num_rows):
             row = [cell(vals[r], t) for vals, t in cols]
             lines = row[-1].split("\n") if row else []

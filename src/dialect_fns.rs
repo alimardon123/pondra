@@ -121,7 +121,8 @@ pub const NAMES: &[&str] = &[
     "iff", "iif", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid",
     "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname",
     "n_unique", "weighted_avg", "wavg", "xor", "zeroifnull", "dayofweek", "weekday", "array_intersect", "dayofyear",
-    "days_in_month", "make_timestamptz", "current_localtime", "get_current_time", "current_localtimestamp",
+    "days_in_month", "make_timestamptz", "current_localtime", "localtime", "get_current_time", "current_localtimestamp", "localtimestamp",
+    "current_timestamp",
     "get_current_timestamp", "transaction_timestamp", "statement_timestamp", "ago", "add", "subtract", "multiply", "fdiv",
     "fmod", "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
     "regexp_split_to_table", "map_contains_value", "map_contains_entry", "array_construct", "array_fill", "array_size",
@@ -169,6 +170,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     // (each argument as SQL text, as `text::print` writes it: the arms below put them in SQL)
     let t: Vec<String> = a.iter().map(|e| crate::text::print(*e)).collect();
     let epoch = |x: &str| format!("date_part('epoch', {x})");
+    let digits = |x: &str| matches!(x.as_bytes(), [b'0'..=b'6']); // (how many a TIMESTAMP keeps past the second)
     // (a moment as whole microseconds since 1970, exactly: its minute's epoch is a whole number a Float64 holds, and
     // the microseconds within the minute an integer; `epoch(x) * 1000000` is a Float64 one step of which is 0.24 µs)
     let micros = |x: &str| format!("(CAST(date_part('epoch', date_trunc('minute', {x})) AS BIGINT) * 1000000 + CAST(date_part('microsecond', {x}) AS BIGINT))");
@@ -227,8 +229,11 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("make_timestamptz", 7) => format!("pondra_at_time_zone({}, {})", call("make_timestamp", &a[..6])?.unwrap_or_default(), t[6]),
         // (DuckDB's timezone(zone, x) is Postgres's `x AT TIME ZONE zone`; its one-argument form is duck_dates')
         ("timezone", 2) => format!("pondra_at_time_zone({}, {})", t[1], t[0]),
-        ("current_localtime" | "get_current_time", 0) => "current_time()".into(),
-        ("current_localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
+        ("current_localtime" | "localtime" | "get_current_time", 0) => "current_time()".into(),
+        ("current_localtimestamp" | "localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
+        // (Postgres's digits past the second)
+        ("localtimestamp", 1) if digits(t[0].as_str()) => format!("CAST(now() AS TIMESTAMP({}))", t[0]),
+        ("current_timestamp", 1) if digits(t[0].as_str()) => format!("CAST(now() AS TIMESTAMP({}) WITH TIME ZONE)", t[0]),
         // (`now()` is the statement's start here, so it is Postgres's statement_timestamp() exactly)
         ("get_current_timestamp" | "transaction_timestamp" | "statement_timestamp", 0) => "now()".into(),
         ("ago", 1) => format!("(now() - CAST({} AS INTERVAL))", t[0]),
@@ -1187,7 +1192,7 @@ mod duck {
     impl Counted {
         /// Each value of `values`, `times` of its place more; -0.0 and 0.0 are one, as `=` has them.
         fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
-            let values = crate::zeros_in::zeroed(values);
+            let values = crate::order_keys::zeroed(values);
             for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
                 *self.counts.entry(ScalarValue::try_from_array(&values, i)?).or_default() += times(i);
             }
@@ -1997,6 +2002,9 @@ mod tests {
         // (the moments are microseconds, TIMESTAMP(6), as DuckDB's; a literal NULL part is a NULL of the type DuckDB gives it)
         assert_eq!(said("current_localtimestamp()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("getdate()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
+        assert_eq!(said("localtimestamp").unwrap(), "CAST(now() AS TIMESTAMP(6))");
+        assert_eq!(said("current_timestamp(3)").unwrap(), "CAST(now() AS TIMESTAMP(3) WITH TIME ZONE)");
+        assert_eq!(said("current_timestamp(7)"), None); // (more digits than a TIMESTAMPTZ holds)
         assert_eq!(said("statement_timestamp()").unwrap(), "now()");
         assert_eq!(said("age(d)").unwrap(), "age(CAST(current_date AS TIMESTAMP(6)), d)");
         assert_eq!(said("make_timestamptz(n)").unwrap(), "CAST(to_timestamp_micros(n) AS TIMESTAMP(6) WITH TIME ZONE)");

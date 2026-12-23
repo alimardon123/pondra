@@ -298,7 +298,7 @@ mod tests {
             assert_eq!(seen.len(), 3, "{e}: a value of each row's own");
         }
         let now = worked("now()").expect("now() plans alone");
-        let now = now.as_primitive::<datafusion::arrow::datatypes::TimestampNanosecondType>();
+        let now = now.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
         assert!(now.null_count() == 0 && now.value(0) == now.value(2), "now(): one instant");
         assert_eq!(now.data_type(), queried("now()".into()).await.data_type());
         for e in ["(SELECT 1)", "nextval('s')"] {
