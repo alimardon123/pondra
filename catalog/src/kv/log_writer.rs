@@ -5,9 +5,9 @@
 //! that the log ends where the view does (`proven`). The store is opened whole once the log has grown long, or a tidy asks
 //! for it (`LogWriter::grow`), and from then on the whole store answers every call. Whoever writes next finds the log: a
 //! writer that opens whole fences the log's next number, as it does any writer's.
-use super::slate::{self, Staging};
+use super::slate::{self, Put, Staging};
 use super::snapshot::{self, Name};
-use super::{Error, Kv, Written};
+use super::{Error, Kv, Written, FENCED};
 use crate::ledger::Charged;
 use crate::memory_lake::MOVING;
 use crate::node_state::NodeState;
@@ -21,7 +21,6 @@ use object_store::path::Path;
 use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,7 +90,7 @@ pub async fn open(view: View, store: Store, lake: &str, cache_dir: Option<PathBu
     let View { all, last, seed, names } = view;
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
-    let staged = Arc::new(Staged { memory, lake: store.clone(), last: AtomicU64::new(last), first: last + 1 });
+    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1 });
     let db = slate::staged(staged.clone(), lake, &node).await?;
     Ok(Arc::new(LogWriter {
         all: Mutex::new(all),
@@ -111,12 +110,12 @@ pub async fn open(view: View, store: Store, lake: &str, cache_dir: Option<PathBu
 
 /// The object store a staged database writes to. Its files stay in memory, except log files: a log file with number
 /// `STAGED_FIRST + k` is written to the lake as `first + k`, with the same options (so the lake's own create condition is
-/// the fence), and `last` is the lake's last log file so far. Everything else, lists too, stays in memory.
+/// the fence), and `put` counts them. Everything else, lists too, stays in memory.
 #[derive(Debug)]
 struct Staged {
     memory: InMemory,
     lake: Store,
-    last: AtomicU64,
+    put: Put,
     first: u64,
 }
 
@@ -138,9 +137,9 @@ impl ObjectStore for Staged {
     async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
         match lake_file(self.first, at) {
             Some((lake_at, id)) => {
+                self.put.trying(id);
                 let put = self.lake.put_opts(&lake_at, body, opts).await?;
-                // (counted once it is in the lake: before SlateDB says the writes in it are durable)
-                self.last.fetch_max(id, Relaxed);
+                self.put.landed(id);
                 Ok(put)
             }
             None => self.memory.put_opts(at, body, opts).await,
@@ -222,8 +221,11 @@ impl LogWriter {
         Ok(())
     }
 
-    /// The whole store, opened as a leader opens it (`kv::writer`), once: the staged database is flushed and closed first,
-    /// and the lake's own open replays the log this writer wrote. An error leaves none set, and is returned.
+    /// The whole store, opened as a leader opens it (`kv::writer`), once: what was written is flushed (whoever waits for it
+    /// hears), the staged database closed, and the lake's own open replays the log this writer wrote. Its fence must be the
+    /// log's next file: another writer's there means that this one was passed while it slept, and what its catalog holds in
+    /// memory is not the lake's any more, so a commit made from it would take another's numbers. It is fenced out then: asked
+    /// before the open too, which would shut that writer out. An error leaves none set, and is returned.
     async fn grow(&self) -> Result<&Arc<dyn Kv>, Error> {
         if let Some(whole) = self.whole.get() {
             return Ok(whole);
@@ -231,8 +233,21 @@ impl LogWriter {
         let _turn = self.turn.lock().await;
         self.whole
             .get_or_try_init(|| async {
+                self.db.flush().await?;
                 self.db.close().await?;
-                super::writer(self.store.clone(), &self.lake, self.cache_dir.clone(), self.local, self.node.clone()).await
+                let next = self.staged.put.last() + 1;
+                let passed = || Error::fenced(FENCED);
+                match self.store.head(&slate::wal_path(next)).await {
+                    Err(object_store::Error::NotFound { .. }) => {}
+                    Ok(_) => return Err(passed()),
+                    Err(e) => return Err(Error::new(false, e)),
+                }
+                let whole = super::writer(self.store.clone(), &self.lake, self.cache_dir.clone(), self.local, self.node.clone()).await?;
+                if whole.log_end() != Some(next) {
+                    let _ = whole.close().await;
+                    return Err(passed());
+                }
+                Ok(whole)
             })
             .await
     }
@@ -305,7 +320,7 @@ impl Kv for LogWriter {
     fn crowded(&self) -> bool {
         match self.whole.get() {
             Some(whole) => whole.crowded(),
-            None => self.staged.last.load(Relaxed) / FOLD != self.mark / FOLD,
+            None => self.staged.put.last() / FOLD != self.mark / FOLD,
         }
     }
 
@@ -324,7 +339,7 @@ impl Kv for LogWriter {
         }
         // (what was written is in the lake first: a snapshot never holds a commit that the log doesn't)
         self.settle(true).await?;
-        let mark = self.staged.last.load(Relaxed);
+        let mark = self.staged.put.last();
         if mark == self.mark {
             return Ok(None);
         }
@@ -341,7 +356,7 @@ impl Kv for LogWriter {
         }
     }
 
-    fn log_end(&self) -> Option<u64> { self.whole.get().map_or(Some(self.staged.last.load(Relaxed)), |whole| whole.log_end()) }
+    fn log_end(&self) -> Option<u64> { self.whole.get().map_or_else(|| self.staged.put.end(), |whole| whole.log_end()) }
 }
 
 impl Charged for LogWriter {
@@ -465,6 +480,37 @@ mod tests {
         let e = refused.expect_err("fenced out of the lake's next log file");
         assert!(e.closed(), "{e}");
         Ok(())
+    }
+
+    /// A writer that slept while another opened the store whole and wrote is fenced out when it would open it itself: what it
+    /// holds is old, and the other goes on, its commits as they were.
+    #[tokio::test]
+    async fn a_writer_that_was_passed_opens_no_store() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let kv = open(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        let other = slate::Writer::open(store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        other.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
+        let e = kv.compact(8, Duration::from_millis(100)).await.expect_err("it was passed");
+        assert!(e.is_fenced(), "{e}");
+        assert!(kv.write(&puts(&[("b", "mine")]), &[]).await.is_err(), "nor does it write on");
+        other.write(&puts(&[("c", "3")]), &[]).await?.durable().await?;
+        assert_model(&other, &model(&[("a", "1"), ("b", "2"), ("c", "3")])).await?;
+        other.close().await?;
+        Ok(())
+    }
+
+    /// A log file whose answer is lost may be there: the writer can't say where its log ends, until a later one is in.
+    #[test]
+    fn a_log_whose_last_answer_is_lost_has_no_end() {
+        let put = Put::after(7);
+        assert_eq!(put.end(), Some(7));
+        put.trying(8);
+        assert_eq!((put.last(), put.end()), (7, None));
+        put.trying(9);
+        put.landed(9);
+        assert_eq!((put.last(), put.end()), (9, Some(9)));
+        assert_eq!(Put::default().end(), None, "nothing written");
     }
 
     /// A view is gone on from only where the leader before said its log ends: not when it said nothing (killed, or an older

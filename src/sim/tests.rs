@@ -1989,10 +1989,10 @@ async fn one_off_writers_fold_the_log_now_and_then() {
 /// A one-off writer falls asleep once it leads (it has read where the log ends, and written nothing), and others write
 /// meanwhile. It never said it left, so the next one opens the store whole, whose empty file takes the number the sleeper
 /// writes next: also once everything before is folded and collected, its commit is refused when it wakes, and its
-/// statement runs again. Each row is there once.
+/// statement runs again. A CHECKPOINT, which opens the store whole itself, is refused the same way. Each row is there once.
 #[tokio::test(start_paused = true)]
 async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
-    for seed in seeds() {
+    for (seed, (slept_in, rows)) in seeds().into_iter().flat_map(|s| [(s, ("INSERT INTO t VALUES (1)", vec![1, 2, 3, 4])), (s, ("CHECKPOINT", vec![2, 3, 4]))]) {
         let c = Cluster::new(seed, 2);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
         let sleeper = c.guest_faults(1);
@@ -2009,14 +2009,14 @@ async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
             sleeper.thaw();
             anyhow::Ok(())
         };
-        let (slept, others) = tokio::join!(c.guest(1, "INSERT INTO t VALUES (1)", "one"), others);
+        let (slept, others) = tokio::join!(c.guest(1, slept_in, "one"), others);
         others.unwrap_or_else(|e| panic!("seed {seed}: the others: {e:#}"));
         slept.unwrap_or_else(|e| panic!("seed {seed}: the sleeper: {e:#}"));
         let left: Vec<String> = c.bucket().sizes("lake/catalog/wal/").await.into_iter().map(|(at, size)| format!("{at} {size}")).collect();
         let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
-        assert_eq!(ids_of(&all), vec![1, 2, 3, 4], "seed {seed}: each row once\n{}\n{}", left.join("\n"), c.met());
+        assert_eq!(ids_of(&all), rows, "seed {seed}: {slept_in}: each row once\n{}\n{}", left.join("\n"), c.met());
         c.start(0).await.unwrap();
-        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1, 2, 3, 4], "seed {seed}: a node's read\n{}", c.met());
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), rows, "seed {seed}: {slept_in}: a node's read\n{}", c.met());
     }
 }
 

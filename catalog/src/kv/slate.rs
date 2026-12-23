@@ -11,6 +11,7 @@ use slatedb::{Db, DbReader, DbReaderMode, ErrorKind, WriteBatch, WriteHandle};
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +56,31 @@ pub(super) fn wal_path(id: u64) -> object_store::path::Path { object_store::path
 pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {
     let id = at.filename()?.strip_suffix(".sst")?.parse::<u64>().ok()?;
     (*at == wal_path(id)).then_some(id)
+}
+
+/// The WAL files a writer put, by number: its catalog's snapshot's mark (`last`), and where its log ends (`end`).
+#[derive(Debug, Default)]
+pub(super) struct Put {
+    tried: AtomicU64,
+    last: AtomicU64,
+}
+
+impl Put {
+    /// Of a writer that goes on from a log whose last file is `last`.
+    pub(super) fn after(last: u64) -> Put { Put { tried: AtomicU64::new(last), last: AtomicU64::new(last) } }
+
+    /// `id` is on its way: it may land though its answer is lost.
+    pub(super) fn trying(&self, id: u64) { self.tried.fetch_max(id, Relaxed); }
+
+    /// `id` is in the bucket (said before SlateDB says the writes in it are durable).
+    pub(super) fn landed(&self, id: u64) { self.last.fetch_max(id, Relaxed); }
+
+    /// The last that is in the bucket for certain (0: none yet).
+    pub(super) fn last(&self) -> u64 { self.last.load(Relaxed) }
+
+    /// The last, when every one that was tried is known to be in: no file of this writer is after it, seen or not. None:
+    /// an answer was lost or a put refused, so it can't say.
+    pub(super) fn end(&self) -> Option<u64> { Some(self.last()).filter(|&last| last > 0 && last == self.tried.load(Relaxed)) }
 }
 
 /// What the catalog's log holds after a snapshot's mark (`log_after`).
@@ -294,7 +320,10 @@ impl Kv for Writer {
     async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> {
         // (the last WAL file this writer wrote, its fence at least: every write made is in it or before it, and nothing
         // after the turn is let go is)
-        let Some(mark) = self.wal.last() else { return Ok(None) };
+        let mark = self.wal.put.last();
+        if mark == 0 {
+            return Ok(None);
+        }
         let still = guarded(self.db.snapshot()).await?;
         let store = self.wal.store.clone();
         Ok(Some(Box::pin(async move {
@@ -311,7 +340,7 @@ impl Kv for Writer {
         Ok(guarded(self.db.close()).await?)
     }
 
-    fn log_end(&self) -> Option<u64> { self.wal.last() }
+    fn log_end(&self) -> Option<u64> { self.wal.put.end() }
 }
 
 impl crate::ledger::Charged for Writer {
@@ -510,7 +539,7 @@ async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>,
 struct WholeWal {
     store: Store,
     kept: Mutex<std::collections::VecDeque<Kept>>,
-    last: std::sync::atomic::AtomicU64, // the last WAL file written through it (0: none), the catalog's snapshot's mark (`Kv::snapshot`)
+    put: Put, // the WAL files written through it
     told: Told,
     own: Arc<Own>,
     published: tokio::sync::watch::Sender<u64>,
@@ -670,7 +699,7 @@ const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a rep
 
 impl WholeWal {
     fn over(store: Store) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default(), last: Default::default(), told: Told::default(), own: Arc::default(), published: tokio::sync::watch::Sender::new(0) })
+        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published: tokio::sync::watch::Sender::new(0) })
     }
 
     /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.
@@ -754,11 +783,6 @@ impl WholeWal {
     fn wal(at: &object_store::path::Path) -> bool {
         let at = at.as_ref();
         at.ends_with(".sst") && at.rsplit('/').nth(1) == Some("wal")
-    }
-
-    /// The number of the last WAL file written through it, once one is.
-    fn last(&self) -> Option<u64> {
-        Some(self.last.load(std::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
     }
 
     /// The bytes kept.
@@ -851,6 +875,8 @@ impl object_store::ObjectStore for WholeWal {
         Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions })
     }
     async fn put_opts(&self, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        let log = wal_id(at);
+        log.inspect(|&id| self.put.trying(id));
         let put = self.store.put_opts(at, body, opts).await;
         if numbered(at).is_some() || gc_boundary(at) {
             // (written or not, the boundaries held may be older than the bucket's now: `Own`)
@@ -863,10 +889,7 @@ impl object_store::ObjectStore for WholeWal {
             _ => {}
         }
         let put = put?;
-        // (counted once it is in the bucket: before SlateDB says the writes in it are durable)
-        if let Some(n) = WholeWal::wal(at).then(|| at.filename()?.strip_suffix(".sst")?.parse::<u64>().ok()).flatten() {
-            self.last.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
-        }
+        log.inspect(|&id| self.put.landed(id));
         if let Some(id) = WholeWal::manifest(at) {
             self.publish(id);
         }
