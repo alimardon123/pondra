@@ -69,11 +69,25 @@ fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     let itself = |e: &Arc<dyn PhysicalExpr>| match e.downcast_ref::<BinaryExpr>() {
         Some(b) => !matches!(b.op(), Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or),
         None => match e.downcast_ref::<CastExpr>() {
-            Some(c) => !c.expr().data_type(schema).is_ok_and(|from| crate::casts::widens(&from, c.cast_type()) || matches!((&from, c.cast_type()), (DataType::Date32, DataType::Timestamp(..)))),
+            Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
             None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
     e.exists(|e| Ok(itself(e))).unwrap_or(true)
+}
+
+/// Whether a cast from `from` to `to` answers on every value there is: one that `widens`, and others that lose a part of it. A
+/// condition over one stays as it is, which a scan's files and rows are skipped by (`ts::date = DATE '2024-01-01'`).
+fn answers(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    crate::casts::widens(from, to)
+        || match (from, to) {
+            (Date32, Timestamp(..)) | (Timestamp(..), Date32 | Date64 | Time32(_) | Time64(_)) => true,
+            (Timestamp(a, _), Timestamp(b, _)) => b <= a,
+            (from, Float32 | Float64) => from.is_numeric(),
+            (from, Utf8 | LargeUtf8 | Utf8View) => from.is_primitive() || from == &Boolean,
+            _ => false,
+        }
 }
 
 /// The parts of an AND or an OR that may fail (the module's doc). The others (`beside`) stand before it, and settle rows for it.
@@ -162,4 +176,88 @@ impl PhysicalExpr for Undecided {
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.whole.fmt_sql(f) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{Field, TimeUnit};
+    use datafusion::physical_expr::expressions::{cast, col, lit};
+
+    fn op(l: Arc<dyn PhysicalExpr>, op: Operator, r: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> { Arc::new(BinaryExpr::new(l, op, r)) }
+
+    /// `d` is 2, 0, 1, 0 and NULL, `s` a number's text where `d` isn't 0.
+    fn rows() -> RecordBatch {
+        let d: ArrayRef = Arc::new(Int64Array::from(vec![Some(2), Some(0), Some(1), Some(0), None]));
+        let s: ArrayRef = Arc::new(StringArray::from(vec![Some("12"), Some("no"), Some("7"), Some(""), None]));
+        RecordBatch::try_from_iter_with_nullable([("d", d, true), ("s", s, true)]).unwrap()
+    }
+
+    fn said(e: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> Result<Vec<Option<bool>>> {
+        Ok(e.evaluate(batch)?.into_array(batch.num_rows())?.as_boolean().iter().collect())
+    }
+
+    /// Each part on the rows the others leave, whichever is written first; a row that none settles still fails; and a batch
+    /// after one that failed answers too.
+    #[test]
+    fn a_part_that_fails_is_worked_out_on_the_rows_the_others_leave() {
+        let rows = rows();
+        let schema = rows.schema();
+        let d = || col("d", &schema).unwrap();
+        let number = || cast(col("s", &schema).unwrap(), &schema, DataType::Int64).unwrap();
+        let over = || op(op(lit(10_i64), Operator::Divide, d()), Operator::Gt, lit(6_i64)); // (10 / d > 6)
+        let big = || op(number(), Operator::Gt, lit(10_i64)); // (s::int > 10)
+        let none = || op(d(), Operator::NotEq, lit(0_i64));
+        let zero = || op(d(), Operator::Eq, lit(0_i64));
+        let (yes, no) = (Some(true), Some(false));
+        for (e, wanted) in [
+            (op(none(), Operator::And, over()), vec![no, no, yes, no, None]),
+            (op(over(), Operator::And, none()), vec![no, no, yes, no, None]),
+            (op(zero(), Operator::Or, over()), vec![no, yes, yes, yes, None]),
+            (op(over(), Operator::Or, op(big(), Operator::Or, zero())), vec![yes, yes, yes, yes, None]),
+            (op(op(big(), Operator::And, over()), Operator::And, none()), vec![no, no, no, no, None]),
+            // (an OR in an AND, and an AND in an OR)
+            (op(none(), Operator::And, op(big(), Operator::Or, over())), vec![yes, no, yes, no, None]),
+            (op(zero(), Operator::Or, op(none(), Operator::And, big())), vec![yes, yes, no, yes, None]),
+        ] {
+            assert!(said(&e, &rows).is_err(), "{e} is refused as DataFusion works it out");
+            let ours = in_turn(Arc::clone(&e), &schema).unwrap();
+            assert!(ours.transformed, "{e}");
+            for time in ["first", "second"] {
+                assert_eq!(said(&ours.data, &rows).unwrap(), wanted, "{e}, a {time} batch");
+            }
+            assert_eq!(said(&ours.data, &rows.slice(0, 0)).unwrap(), vec![], "{e}, no rows");
+        }
+        let alone = in_turn(op(op(d(), Operator::GtEq, lit(0_i64)), Operator::And, over()), &schema).unwrap().data;
+        assert!(said(&alone, &rows).unwrap_err().to_string().contains("ivide by zero"));
+    }
+
+    /// A chain of hundreds of parts answers too.
+    #[test]
+    fn a_long_chain_answers() {
+        let rows = rows();
+        let schema = rows.schema();
+        let d = || col("d", &schema).unwrap();
+        let parts = (0..300_i64).map(|i| op(op(lit(i), Operator::Divide, d()), Operator::GtEq, lit(0_i64)));
+        let e = all(std::iter::once(op(d(), Operator::NotEq, lit(0_i64))).chain(parts), Operator::And);
+        let ours = in_turn(e, &schema).unwrap().data;
+        assert_eq!(said(&ours, &rows).unwrap(), vec![Some(true), Some(false), Some(true), Some(false), None]);
+    }
+
+    /// What answers on every row is left as the optimizer wrote it: a scan skips files by it.
+    #[test]
+    fn a_condition_that_cannot_fail_stays_as_it_is() {
+        let us = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let schema = Schema::new(vec![Field::new("d", DataType::Int64, true), Field::new("ts", us, true)]);
+        let c = |n: &str| col(n, &schema).unwrap();
+        let day = op(cast(c("ts"), &schema, DataType::Date32).unwrap(), Operator::Eq, lit(datafusion::common::ScalarValue::Date32(Some(19_723))));
+        let text = op(cast(c("d"), &schema, DataType::Utf8).unwrap(), Operator::NotEq, lit("7"));
+        let float = op(cast(c("d"), &schema, DataType::Float64).unwrap(), Operator::Gt, lit(1.5_f64));
+        let e = all([day, text, float, op(c("d"), Operator::Lt, lit(5_i64))], Operator::And);
+        assert!(!in_turn(e, &schema).unwrap().transformed);
+        for (from, to) in [(DataType::Int64, DataType::Int32), (DataType::Utf8, DataType::Date32), (DataType::Binary, DataType::Utf8), (DataType::Timestamp(TimeUnit::Second, None), DataType::Timestamp(TimeUnit::Nanosecond, None))] {
+            assert!(!answers(&from, &to), "{from} to {to}");
+        }
+    }
 }
