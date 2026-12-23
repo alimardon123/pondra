@@ -77,7 +77,7 @@ pub async fn check(lake: &Lake, table: &str, meta: &TableMeta, old: Option<&Reco
         if let Some(key) = twice(new, &c.columns, &named.key)? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
-        if let Some(key) = kept(lake, table, &named, meta, &c.columns, old, new, plain).await? {
+        if let Some(key) = kept(lake, table, meta, &c.columns, old, new, plain).await? {
             return Err(violated(table, &c.name, &c.columns, key));
         }
     }
@@ -160,23 +160,23 @@ pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch
         let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
         return Ok(held.iter().position(|h| *h).map(|i| shown(keys.columns(), i)));
     }
-    // (the lake may have renamed a column since: the keys are read under the names its own entry gives them)
+    // (a COMMIT's entry may call a column otherwise than the lake it reads does: `lake_names`)
     let names: Vec<String> = keys.schema().fields().iter().map(|f| f.name().clone()).collect();
-    let Some(now) = lake_table(lake, table, meta).await? else { return Ok(None) };
+    let Some(now) = read_as(lake, table, meta).await? else { return Ok(None) };
     let Some(lake_cols) = lake_names(&now, meta, &names)? else { return Ok(None) };
     let found = holders(lake, table, &meta.typed_rows(keys.clone())?, lake.visible(), "", " LIMIT 1", &lake_cols).await?;
     Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
 }
 
-/// The lake's entry of `table`, when it is the table `stored` is: None when the lake has none under that name, or another table
-/// (this commit makes the table, so no row of it is there yet).
-async fn lake_table(lake: &Lake, table: &str, stored: &TableMeta) -> Result<Option<Arc<TableMeta>>> {
-    Ok(lake.cat.meta(&table_key(table)).await?.filter(|now| now.itself(table) == stored.itself(table)))
+/// The entry a query reads `table` by here, when it is the table `stored` is: a session's transaction's own at its statement, the lake's
+/// at COMMIT, which may call a column by the name it had. None: there is none under that name, or another table (this commit
+/// makes the table, so no row of it is there yet).
+async fn read_as(lake: &Lake, table: &str, stored: &TableMeta) -> Result<Option<Arc<TableMeta>>> {
+    Ok(crate::links::entry(lake, table).await?.filter(|now| now.itself(table) == stored.itself(table)))
 }
 
-/// The names the lake's table `now` gives the columns `sql` (SQL's names, as `stored` has them), each as its own entry names it
-/// (`name_of`): a column renamed in a transaction is still the old name in the lake until COMMIT. None when the lake has no such
-/// column: it was added in this transaction, so no row there holds a value of it.
+/// What `now` (`read_as`) calls the columns `sql` (SQL's names, as `stored` has them): a column a transaction renamed has its old name
+/// in the lake until COMMIT is in. None when it hasn't one of them: added in this transaction, so no row there holds a value of it.
 fn lake_names(now: &TableMeta, stored: &TableMeta, sql: &[String]) -> Result<Option<Vec<String>>> {
     let mut names = vec![];
     for c in sql {
@@ -189,7 +189,7 @@ fn lake_names(now: &TableMeta, stored: &TableMeta, sql: &[String]) -> Result<Opt
     Ok(Some(names))
 }
 
-/// Column `lake` of the lake's table, read as `sql` names it (`t` is its alias): `t."c"` where the lake names it so, too.
+/// Column `lake` of the table `t` stands for, given out as `sql`.
 fn column_as(lake: &str, sql: &str) -> String {
     match lake == sql {
         true => format!("t.{}", quoted(sql)),
@@ -331,12 +331,12 @@ fn is_point_type(stored: &str) -> bool {
 }
 
 /// A value of `columns` a new row gives that a row the table keeps has already. `plain`: the new rows
-/// are a plain INSERT's, which replace no row of their keys, so those rows count too. `meta` is the table as SQL names it, `stored`
-/// the entry it is kept by: the lake's rows are read under the names the lake's own entry gives (`lake_names`).
-#[allow(clippy::too_many_arguments)]
-async fn kept(lake: &Lake, table: &str, meta: &TableMeta, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<String>> {
-    let Some(now) = lake_table(lake, table, stored).await? else { return Ok(None) };
+/// are a plain INSERT's, which replace no row of their keys, so those rows count too. The table's own
+/// are read under the names its entry has there (`lake_names`).
+async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<String>> {
+    let Some(now) = read_as(lake, table, stored).await? else { return Ok(None) };
     let Some(lake_cols) = lake_names(&now, stored, columns)? else { return Ok(None) };
+    let meta = stored.logical_ref();
     let on = lake_cols.iter().zip(columns).map(|(l, c)| format!("t.{} = n.{}", quoted(l), quoted(c))).collect::<Vec<_>>().join(" AND ");
     let given = columns.iter().map(|c| format!("n.{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
     // (a key's new version replaces its row. A join, never a subquery's WHERE: there `t.id` would be read in the new rows alone first,
