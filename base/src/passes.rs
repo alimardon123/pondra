@@ -588,12 +588,13 @@ pub mod tests {
         s.add(pass("a.pivot", Phase::Wants, 1, &["pivot", "^from"], &[]));
         s.add(pass("a.dot", Phase::Wants, 2, &["top"], &[&[")", "."], &["::"]]));
         let texts = ["FROM t", "SELECT (x) /* a */ .b, 'pivot'", "SELECT x::INT", "SELECT my_pivot FROM t", "SELECT \u{17F}ample", "SELECT TOP 1 x", "SELECT 1"];
-        let fired = || texts.map(|sql| s.fired(sql));
+        let read = |sql: &str| s.fired_in(sql, &crate::text::shape_always(sql)); // (a node shapes a long text in a statement alone)
+        let fired = || texts.map(read);
         let tables = || [&s.matcher.all, &s.matcher.full].map(|a| a.get().is_some_and(|a| a.table.get().is_some()));
         let short = fired();
         assert_eq!(tables(), [false, false]);
-        s.fired(&"SELECT 1, ".repeat(LEARNT / 10 + 1));
-        s.fired(&"SELECT 'a', ".repeat(LEARNT / 12 + 1));
+        read(&"SELECT 1, ".repeat(LEARNT / 10 + 1));
+        read(&"SELECT 'a', ".repeat(LEARNT / 12 + 1));
         assert_eq!(tables(), [true, true]);
         assert_eq!(fired(), short);
     }
