@@ -18,7 +18,7 @@ use datafusion::arrow::array::{make_comparator, Array, ArrayRef, RecordBatch, Re
 use datafusion::arrow::compute::{cast, concat_batches, sort_to_indices, take, SortOptions};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{config::ConfigOptions, exec_err, plan_err, JoinSide, JoinType, NullEquality, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -290,7 +290,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// Whether a (logical) join is an as-of one.
 pub fn marked(j: &datafusion::logical_expr::Join) -> bool {
     use datafusion::logical_expr::Expr;
-    j.filter.as_ref().is_some_and(|f| f.exists(|e| Ok(matches!(e, Expr::ScalarFunction(s) if s.name() == MARKER))).unwrap_or(false))
+    j.filter.as_ref().is_some_and(|f| crate::optimize::any_in(f, &mut |e| matches!(e, Expr::ScalarFunction(s) if s.name() == MARKER)))
 }
 
 /// DataFusion's rule that makes an outer join inner where a WHERE drops its rows padded with
@@ -326,7 +326,7 @@ pub struct Rule;
 
 impl PhysicalOptimizerRule for Rule {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(plan.transform_up(|p| Ok(match AsOfJoinExec::replacing(&p)? {
+        Ok(crate::optimize::execs_up(plan, &mut |p| Ok(match AsOfJoinExec::replacing(&p)? {
             Some(x) => Transformed::yes(Arc::new(x) as Arc<dyn ExecutionPlan>),
             None => Transformed::no(p),
         }))?.data)
@@ -389,7 +389,7 @@ impl AsOfJoinExec {
         // Each operand as an expression over its own side's rows.
         let side = |e: &Expr| -> Result<(JoinSide, Expr)> {
             let mut sides = vec![];
-            let e = e.clone().transform(|x| {
+            let e = crate::optimize::values_up(e.clone(), &mut |x| {
                 let Some(c) = x.downcast_ref::<Column>() else { return Ok(Transformed::no(x)) };
                 let at = &filter.column_indices()[c.index()];
                 sides.push(at.side);

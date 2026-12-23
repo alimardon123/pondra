@@ -120,7 +120,8 @@ impl Outer {
         if same && !read.loosely {
             return Ok(own(None, false, false));
         }
-        if let Some(key) = keyed(base) {
+        // (where the values' bytes do, they do better: a key runs the subquery for each row, not for each value)
+        if let Some(key) = (!same).then(|| keyed(base)).flatten() {
             if steady(base, &key)? {
                 return Ok(own(Some(key), true, false));
             }

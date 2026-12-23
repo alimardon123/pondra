@@ -22,7 +22,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, Result};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::{Cast, TryCast};
@@ -169,7 +169,7 @@ impl AnalyzerRule for AsText {
         let mut any = false;
         plan.apply_with_subqueries(|p| {
             p.apply_expressions(|e| {
-                any = e.exists(|e| Ok(text_cast(e)))?;
+                any = crate::optimize::any_in(e, &mut |e| text_cast(e));
                 Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
             Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
@@ -181,7 +181,7 @@ impl AnalyzerRule for AsText {
             // (most plans cast nothing to text, and are left as they are)
             let mut any = false;
             plan.apply_expressions(|e| {
-                any = e.exists(|e| Ok(text_cast(e)))?;
+                any = crate::optimize::any_in(e, &mut |e| text_cast(e));
                 Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
             if !any {

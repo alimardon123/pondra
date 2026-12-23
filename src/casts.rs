@@ -1027,23 +1027,16 @@ impl AnalyzerRule for TextCasts {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        let mut retyped = false; // (a step's columns are of another type or mark by now, so the steps above it are typed again)
-        crate::optimize::plans_told(plan, &mut |plan| {
-            let plan = if retyped { reschema(plan)? } else { plan };
+        crate::optimize::plans_typed(plan, &mut |plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
-            let (schema, before) = (plan_schema(&plan)?, plan.schema().clone());
+            let schema = plan_schema(&plan)?;
             let read = crate::optimize::named_exprs(plan, &mut |e| {
                 crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
-            if !read.transformed {
-                return Ok(read);
-            }
-            let read = read.map_data(reschema)?;
-            retyped |= *read.data.schema() != before;
-            Ok(read)
+            if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
         .data()
     }

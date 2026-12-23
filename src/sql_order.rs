@@ -581,7 +581,7 @@ fn unranged(w: &Expr, schema: &DFSchema) -> bool {
 
 impl Looks for Peers {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
-        matches!(step, LogicalPlan::Window(w) if w.window_expr.iter().any(|e| e.exists(|e| Ok(unranged(e, w.input.schema()) || day_bounds(e, w.input.schema()).is_some())).unwrap_or(true)))
+        matches!(step, LogicalPlan::Window(w) if w.window_expr.iter().any(|e| crate::optimize::any_in(e, &mut |e| unranged(e, w.input.schema()) || day_bounds(e, w.input.schema()).is_some())))
     }
 
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {

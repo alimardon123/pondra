@@ -92,7 +92,7 @@ pub struct Windows;
 impl PhysicalOptimizerRule for Windows {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let keys = key_columns(&plan)?;
-        plan.transform_up(|node| {
+        crate::optimize::execs_up(plan, &mut |node| {
             let window = node.is::<WindowAggExec>() || node.is::<BoundedWindowAggExec>();
             let counted = node.children().first().is_some_and(|c| c.is::<HeldInExec>()); // (the rule may meet a plan twice)
             if !window || node.children().len() != 1 || counted {
@@ -464,7 +464,7 @@ pub struct LeanSorts;
 
 impl PhysicalOptimizerRule for LeanSorts {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|node| {
+        crate::optimize::execs_up(plan, &mut |node| {
             if let Some(lean) = node.downcast_ref::<LeanExec>() {
                 if lean.how == Lean::Own && lean.input.is::<LeanExec>() {
                     return Ok(Transformed::yes(lean.input.clone()));
@@ -570,7 +570,7 @@ fn held_median(a: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionEx
 impl PhysicalOptimizerRule for HeldOnce {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-        plan.transform_down(|node| {
+        crate::optimize::execs_down(plan, &mut |node| {
             let Some(last) = node.downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(node)) };
             let mode = match last.mode() {
                 AggregateMode::Final => AggregateMode::Single,
@@ -625,7 +625,7 @@ pub struct HeldValues;
 impl PhysicalOptimizerRule for HeldValues {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
-        plan.transform_up(|node| {
+        crate::optimize::execs_up(plan, &mut |node| {
             let Some(agg) = node.downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(node)) };
             let one_step = matches!(agg.mode(), AggregateMode::Single | AggregateMode::SinglePartitioned) && !agg.group_expr().is_empty();
             if !one_step || !agg.aggr_expr().iter().any(|a| keeps_every_value(a)) || agg.input().is::<HeldValuesInExec>() {

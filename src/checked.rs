@@ -11,7 +11,7 @@ use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -50,7 +50,7 @@ pub struct Checked;
 
 impl PhysicalOptimizerRule for Checked {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| node(p, config)).data()
+        crate::optimize::execs_up(plan, &mut |p| node(p, config)).data()
     }
 
     fn name(&self) -> &str {
@@ -84,7 +84,7 @@ fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Tr
 }
 
 fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    Arc::clone(e).transform_up(|x| {
+    crate::optimize::values_up(Arc::clone(e), &mut |x| {
         if let Some(b) = x.downcast_ref::<BinaryExpr>().filter(|b| matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply)) {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
             return Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>));
@@ -350,17 +350,18 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
             .map(|(a, filter)| {
                 let mut here = false;
                 let parts = a.all_expressions();
-                // (an argument is worked out for the rows the FILTER keeps only, as Postgres works it out: `sum(x * 2) FILTER
-                // (WHERE x < 10)` refuses no row it leaves out; a volatile FILTER is drawn for each row, so its arguments stay as they are)
+                // (an argument that may fail is worked out for the rows the FILTER keeps only, as Postgres works each out: `sum(10 / x)
+                // FILTER (WHERE x <> 0)` refuses no row it leaves out; a volatile FILTER is drawn for each row, so its arguments stay as they are)
                 let args = parts
                     .args
                     .iter()
                     .map(|e| {
                         let t = checked(e, &input, false)?;
-                        here |= t.transformed;
-                        Ok(match filter {
-                            Some(f) if t.transformed && !is_volatile(f) => Arc::new(CaseExpr::try_new(None, vec![(Arc::clone(f), t.data)], None)?) as Arc<dyn PhysicalExpr>,
-                            _ => t.data,
+                        let kept = filter.as_ref().filter(|f| (t.transformed || crate::undecided::may_fail(&t.data, &input)) && !is_volatile(f));
+                        here |= t.transformed || kept.is_some();
+                        Ok(match kept {
+                            Some(f) => Arc::new(CaseExpr::try_new(None, vec![(Arc::clone(f), t.data)], None)?) as Arc<dyn PhysicalExpr>,
+                            None => t.data,
                         })
                     })
                     .collect::<Result<Exprs>>()?;

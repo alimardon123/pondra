@@ -11,7 +11,7 @@ use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::execution::{FunctionRegistry, SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::simplify::SimplifyContext;
@@ -124,7 +124,7 @@ pub fn leakproof(e: &Expr, schema: &Schema) -> bool {
 
 /// Does `e` name no column of any row, nor read a subquery: the same for every row, so it tells nothing of one.
 fn constant(e: &Expr) -> bool {
-    !e.exists(|x| Ok(matches!(x, Expr::Column(_) | Expr::OuterReferenceColumn(..) | Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)))).unwrap_or(true)
+    !crate::optimize::any_in(e, &mut |x| matches!(x, Expr::Column(_) | Expr::OuterReferenceColumn(..) | Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)))
 }
 
 /// A column's type, or a cast's.

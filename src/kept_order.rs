@@ -17,7 +17,7 @@
 //! they pick.
 use crate::optimize::{any_exec, any_step, expr_down, expr_up, exprs_mapped, inputs_mapped, plans_up, PhysicalLooks};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Column, Result, ScalarValue};
 use datafusion::functions_nested::expr_fn::{array_length, gen_series};
 use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
@@ -49,9 +49,13 @@ const HIDDEN: &str = "__pondra_order";
 pub(crate) fn kept(plan: LogicalPlan) -> Result<LogicalPlan> {
     let (mut sorts, mut items) = (0, false);
     any_step(&plan, &mut |p| {
-        if let LogicalPlan::Sort(s) = p {
-            sorts += 1;
-            items |= over_items(s);
+        match p {
+            LogicalPlan::Sort(s) => {
+                sorts += 1;
+                items |= over_items(s);
+            }
+            LogicalPlan::Distinct(Distinct::On(d)) => sorts += usize::from(d.sort_expr.is_some()),
+            _ => {}
         }
         false
     });
@@ -73,6 +77,7 @@ pub(crate) fn kept(plan: LogicalPlan) -> Result<LogicalPlan> {
 fn sorted(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Sort(_) => true,
+        LogicalPlan::Distinct(Distinct::On(d)) => d.sort_expr.is_some(),
         LogicalPlan::Limit(Limit { input, .. }) | LogicalPlan::Projection(Projection { input, .. }) => sorted(input),
         _ => false,
     }
@@ -109,6 +114,13 @@ impl Keeps {
             P::Union(_) if turn && in_order(&plan) => {
                 let P::Union(u) = plan else { unreachable!() };
                 return self.union(u);
+            }
+            P::Unnest(u) if turn && in_order(&plan) => {
+                let (shown, rows) = (columns(&plan), Arc::unwrap_or_clone(u.input.clone()));
+                let read = P::Unnest(Unnest { input: Arc::new(self.read(rows, true)?), ..u.clone() });
+                let Some((rows, keys)) = self.carried(read, false)? else { return datafusion::common::internal_err!("an unnest of ordered rows carries their order") };
+                let sorted = P::Sort(Sort { expr: keys, input: Arc::new(rows), fetch: None });
+                return Ok(P::Projection(Projection::try_new(shown, Arc::new(sorted))?));
             }
             P::Limit(_) => true, // (the first rows of an order are its own)
             P::Projection(_) | P::Filter(_) | P::SubqueryAlias(_) | P::Unnest(_) => turn,
@@ -466,7 +478,7 @@ impl PhysicalLooks for Undealt {
 
 impl PhysicalOptimizerRule for Undealt {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let input = match p.children().first() {
                 Some(input) if exec_in_turn(&p) => undealt(input)?,
                 _ => None,

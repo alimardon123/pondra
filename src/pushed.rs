@@ -22,6 +22,7 @@ use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, ExprSchema, JoinConstraint, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
+use datafusion::functions_aggregate::expr_fn::first_value;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::expr::GroupingSet;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -302,6 +303,14 @@ impl<'a> Rows<'a> {
         Ok((!nested).then_some(out))
     }
 
+    /// `p`'s keys that its rows are told apart by, and the others, which are one value for each of those: a GROUP BY of a
+    /// DOUBLE's own value writes -0.0 as 0.0.
+    fn apart(&self, p: &Pushed) -> (Vec<Expr>, Vec<Column>) {
+        let told = !self.tells.is_empty() && self.tells.iter().all(|i| p.keys.contains_key(i));
+        let (by, rest): (Vec<_>, Vec<_>) = p.keys.iter().partition(|(i, _)| !told || self.tells.contains(*i));
+        (by.into_iter().map(|(_, k)| Expr::Column(k.column.clone())).collect(), rest.into_iter().map(|(_, k)| k.column.clone()).collect())
+    }
+
     fn number(&self, c: &Column) -> Option<usize> { self.cols.iter().position(|(o, _)| o == c) }
 
     /// Whether `plan` reads one of the outer columns, or runs for each outer row though it reads none.
@@ -330,13 +339,22 @@ impl<'a> Rows<'a> {
         self.again.set(true);
         cols.extend(&self.tells);
         let mut keys = BTreeMap::new();
-        let exprs = cols.into_iter().map(|i| {
+        let mut named = |i: usize| {
             let named = name(self.names, "outer");
             keys.insert(i, Key { column: Column::new_unqualified(&named), strict: false });
-            Expr::Column(self.cols[i].0.clone()).alias(named)
-        });
-        let plan = project(self.outer.plan.clone(), exprs.collect())?;
-        Ok((if self.outer.each { plan } else { LogicalPlan::Distinct(Distinct::All(Arc::new(plan))) }, keys))
+            (Expr::Column(self.cols[i].0.clone()), named)
+        };
+        let outer = self.outer.plan.clone();
+        let plan = if self.outer.each || self.tells.is_empty() {
+            let plan = project(outer, cols.into_iter().map(|i| { let (e, n) = named(i); e.alias(n) }).collect())?;
+            if self.outer.each { plan } else { LogicalPlan::Distinct(Distinct::All(Arc::new(plan))) }
+        } else {
+            // (what tells them is the values' bytes: the values are any row's of a group, as in `apart`)
+            let (by, rest): (Vec<_>, Vec<_>) = cols.into_iter().map(|i| (self.tells.contains(&i), named(i))).partition(|(tells, _)| *tells);
+            let of = |all: Vec<(bool, (Expr, String))>, f: &dyn Fn(Expr) -> Expr| all.into_iter().map(|(_, (e, n))| f(e).alias(n)).collect::<Vec<_>>();
+            LogicalPlan::Aggregate(Aggregate::try_new(Arc::new(outer), of(by, &|e| e), of(rest, &|e| first_value(e, vec![])))?)
+        };
+        Ok((plan, keys))
     }
 
     /// `p` with the keys `need` among its own: a row for each of the outer rows' values of those it lacks, that go with
@@ -455,7 +473,7 @@ impl<'a> Rows<'a> {
             LogicalPlan::Window(w) => {
                 let p = below!(&w.input);
                 let p = self.with(self.whole(p)?, &reads!(&w.window_expr))?;
-                let (keys, names) = (p.key_columns(), NamePreserver::new_for_projection());
+                let (keys, names) = (self.apart(&p).0, NamePreserver::new_for_projection());
                 let exprs = w.window_expr.iter().map(|e| {
                     let within = self.bound(e.clone(), &p.keys)?.transform_up(|e| match e {
                         Expr::WindowFunction(mut f) => {
@@ -603,7 +621,7 @@ impl<'a> Rows<'a> {
             _ => return Ok(None),
         };
         let Some(i) = self.number(outer).filter(|i| !p.keys.contains_key(i) && !self.exact.contains(i)) else { return Ok(None) };
-        let plain = e.any_column_refs() && !e.is_volatile() && !e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || subquery(e).is_some()))?;
+        let plain = e.any_column_refs() && !e.is_volatile() && !crate::optimize::any_in(e, &mut |e| matches!(e, Expr::OuterReferenceColumn(..)) || subquery(e).is_some());
         if !plain {
             return Ok(None);
         }
@@ -633,13 +651,15 @@ impl<'a> Rows<'a> {
             .data()
         };
         let names = NamePreserver::new_for_projection();
-        let aggr = a.aggr_expr.iter().map(|e| Ok(names.save(e).restore(sorted(self.bound(e.clone(), &p.keys)?)?))).collect::<Result<Vec<_>>>()?;
+        let mut aggr = a.aggr_expr.iter().map(|e| Ok(names.save(e).restore(sorted(self.bound(e.clone(), &p.keys)?)?))).collect::<Result<Vec<_>>>()?;
+        let (keys, rest) = self.apart(&p);
+        aggr.extend(rest.into_iter().map(|c| first_value(Expr::Column(c.clone()), vec![]).alias_qualified(c.relation, c.name)));
         let sets = match a.group_expr.as_slice() {
             [Expr::GroupingSet(s)] => Some(s),
             _ => None,
         };
         // (keys first: `grouping()` counts a grouping's columns from its last)
-        let group = p.key_columns().into_iter().chain(match sets {
+        let group = keys.into_iter().chain(match sets {
             Some(_) => a.group_expr.iter().map(|e| self.bound(e.clone(), &p.keys)).collect::<Result<Vec<_>>>()?,
             None => self.named(&a.group_expr, &p.keys)?,
         });
@@ -726,7 +746,7 @@ impl<'a> Rows<'a> {
             return Ok(Pushed { plan: rows.limit(skip.unwrap_or(0), fetch)?.build()?, ..p });
         }
         let named = name(self.names, "row");
-        let number = row_number().partition_by(p.key_columns());
+        let number = row_number().partition_by(self.apart(&p).0);
         // (an ORDER BY of nothing is another frame than none)
         let number = if p.order.is_empty() { number.build()? } else { number.order_by(p.order.clone()).build()? }.alias(&named);
         let plan = LogicalPlan::Window(Window::try_new(vec![number], Arc::new(p.plan))?);

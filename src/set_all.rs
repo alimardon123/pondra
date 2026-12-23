@@ -22,7 +22,7 @@ use datafusion::arrow::array::{BooleanArray, RecordBatch};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, NullEquality, Result, ScalarValue};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -117,7 +117,7 @@ impl PhysicalOptimizerRule for Counted {
             return Ok(plan);
         }
         let partitioned = config.execution.target_partitions > 1;
-        plan.transform_up(|p| Ok(match counting(&p, partitioned)? {
+        crate::optimize::execs_up(plan, &mut |p| Ok(match counting(&p, partitioned)? {
             Some(c) => Transformed::yes(c),
             None => Transformed::no(p),
         }))
