@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use arrow::datatypes::FieldRef;
 use datafusion_common::metadata::format_type_and_metadata;
@@ -31,6 +32,7 @@ use crate::{Expr, LogicalPlan, expr_vec_fmt};
 /// While DataFusion does not offer support transactions, it provides
 /// [`LogicalPlan`] support to assist building database systems
 /// using DataFusion
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub enum Statement {
     // Begin a transaction

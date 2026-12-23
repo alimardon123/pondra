@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, format, string::ToString, vec::Vec};
@@ -38,6 +39,7 @@ use super::{
 };
 
 /// INSERT statement.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -276,6 +278,7 @@ impl Display for Insert {
 }
 
 /// DELETE statement.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -361,6 +364,7 @@ impl Display for Delete {
 }
 
 /// UPDATE statement.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -451,6 +455,7 @@ impl Display for Update {
 }
 
 /// A `MERGE` statement.
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -630,6 +635,7 @@ impl Display for MergeAction {
 ///
 /// [Snowflake](https://docs.snowflake.com/en/sql-reference/sql/merge)
 /// [BigQuery](https://cloud.google.com/bigquery/docs/reference/standard-sql/dml-syntax#merge_statement)
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]
@@ -752,6 +758,7 @@ impl Display for MergeUpdateExpr {
 /// Example:
 /// OUTPUT $action, deleted.* INTO dbo.temp_products;
 /// <https://learn.microsoft.com/en-us/sql/t-sql/queries/output-clause-transact-sql>
+#[built_once::built_once]
 #[derive(Debug, Clone, PartialEq, PartialOrd, Eq, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "visitor", derive(Visit, VisitMut))]

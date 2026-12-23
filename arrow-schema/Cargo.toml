@@ -61,6 +61,9 @@ path = "benches/ffi.rs"
 harness = false
 required-features = ["ffi"]
 
+[dependencies.built-once]
+path = "../built-once"
+
 [dependencies.bitflags]
 version = "2.0.0"
 optional = true

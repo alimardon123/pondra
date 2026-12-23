@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::utils::parse_identifiers_normalized;
 use crate::utils::quote_identifier;
@@ -74,6 +75,7 @@ impl std::fmt::Display for ResolvedTableReference {
 ///     TableReference::partial("myschema", "mytable")
 /// );
 /// ```
+#[built_once::built_once(Clone, Debug)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TableReference {
     /// An unqualified table reference, e.g. "table"

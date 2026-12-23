@@ -50,6 +50,9 @@ sql = ["sqlparser"]
 name = "datafusion_expr"
 path = "src/lib.rs"
 
+[dependencies.built-once]
+path = "../built-once"
+
 [dependencies.arrow]
 version = "59.2.0"
 features = [

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! # Error Handling in DataFusion
 //!
@@ -65,6 +66,7 @@ pub type SharedResult<T> = result::Result<T, Arc<DataFusionError>>;
 pub type GenericError = Box<dyn Error + Send + Sync>;
 
 /// DataFusion error
+#[built_once::built_once]
 #[derive(Debug)]
 pub enum DataFusionError {
     /// Error returned by arrow.
@@ -180,6 +182,7 @@ macro_rules! context {
 }
 
 /// Schema-related errors
+#[built_once::built_once]
 #[derive(Debug)]
 pub enum SchemaError {
     /// Schema contains a (possibly) qualified and unqualified field with same unqualified name

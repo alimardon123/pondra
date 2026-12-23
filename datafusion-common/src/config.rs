@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Runtime configuration, via [`ConfigOptions`]
 
@@ -1910,6 +1911,7 @@ pub struct ConfigEntry {
 }
 
 /// Configuration options struct, able to store both built-in configuration and custom options
+#[built_once::built_once]
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct ConfigOptions {
@@ -2939,6 +2941,7 @@ impl TableOptions {
 /// Closely tied to `ParquetWriterOptions` (see `crate::file_options::parquet_writer::ParquetWriterOptions` when the "parquet" feature is enabled).
 /// Properties not included in [`TableParquetOptions`] may not be configurable at the external API
 /// (e.g. sorting_columns).
+#[built_once::built_once(Clone, Debug)]
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct TableParquetOptions {
     /// Global Parquet options that propagates to all columns.
