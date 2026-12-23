@@ -879,9 +879,10 @@ pub struct TableMeta {
     pub tiered: u64, // every segment <= `tiered` is already inside `files` (or sealed)
     #[serde(default)]
     pub garbage: Vec<(String, u64)>, // replaced files + when; deleted after the retention period
-    /// The commit that last put rows into its files (tiered from the log, or a file commit): with
-    /// its purges, what tells a version that changed its rows from one that only rewrote its files
-    /// (`iceberg::publish`: a `replace`, which writers' conflict checks pass over).
+    /// The commit that last put rows into its files (tiered from the log, or a file commit), or one after it: it moves on with
+    /// each, never back, so its files hold no row of a commit past it (a fold lands older rows beside a newer file commit's:
+    /// `tier::Fold::land`). With its purges, what tells a version that changed its rows from one that only rewrote its files
+    /// (`stamps::stamp`; `iceberg::publish`: a `replace`, which writers' conflict checks pass over).
     #[serde(default)]
     pub rows_at: u64,
     /// An upsert table whose older versions are positions (`tier::shadow`): each round since it
@@ -1030,6 +1031,10 @@ pub struct TableMeta {
     /// which a CREATE OR REPLACE keeps where these start over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks: Option<String>,
+    /// The commit (the catalog's `c`) that gave it the name it has, where it took it (`name_since`): `stamps::stamp` writes it,
+    /// and `whose` tells by it a table from itself before two swaps. 0: made with its name, or not stamped since it took it.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub held: u64,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1397,7 +1402,17 @@ impl TableMeta {
     pub fn name_of<'a>(&'a self, stored: &'a str) -> &'a str { self.record.among(&self.record.marked().renamed, stored).map_or(stored, |c| &c.name) }
 
     /// Which table the entry under `name` is (`Itself`).
-    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.marks.clone(), folder: self.folder(name).to_string() } }
+    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.whose(), folder: self.folder(name).to_string() } }
+
+    /// Whose rows this name's are now: the table's own (`marks`), and since which commit it has had the name (`held`). Rows worked
+    /// out before it lost the name to another table and got it back may be the other's (`log::Src::for_table`). None: a table
+    /// made before 12-01.
+    pub fn whose(&self) -> Option<String> {
+        match self.held {
+            0 => self.marks.clone(),
+            c => self.marks.as_ref().map(|m| format!("{m}@{c}")),
+        }
+    }
 
     /// The folder under `data/` its files are in (`name`'s, unless it was renamed).
     pub fn folder<'a>(&'a self, name: &'a str) -> &'a str { self.folder.as_deref().unwrap_or(name) }
@@ -1826,8 +1841,9 @@ impl TableMeta {
     }
 }
 
-/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name and its folder. An
-/// ALTER, or rows added, leave it the same table; a drop, a rename, a swap or a table made again under the name don't.
+/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name with since when it
+/// has had its name (`TableMeta::whose`), and its folder. An ALTER, or rows added, leave it the same table; a drop, a rename, a
+/// swap (one and back again too) or a table made again under the name don't.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Itself {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2035,7 +2051,7 @@ pub fn default_publish() -> Vec<String> {
     crate::env::get("PONDRA_PUBLISH").unwrap_or_default().split(',').filter(|f| !f.is_empty()).map(String::from).collect()
 }
 
-const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
+pub const TAIL_BYTES: usize = 256 << 20; // decoded log segments kept in memory, per node
 const AHEAD: u64 = 256; // replicated acks: commits acknowledged before the bucket has them, at most
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
 const MANY_UNFLUSHED: u64 = 32; // commits waiting that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
@@ -3573,7 +3589,11 @@ impl Lake {
         segs.into_iter().map(|(k, s)| Ok((k[2..].parse::<u64>()?, s))).collect()
     }
 
-    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> {
+    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
+
+    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
+    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
+    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
         if let Some(rows) = self.tail.lock().unwrap().rows.get(table).and_then(|t| t.get(&n)) {
             return Ok(rows.clone());
         }
@@ -3584,9 +3604,12 @@ impl Lake {
         };
         let mut rows = vec![];
         for &(off, len, _) in parts {
-            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize])?); // (fresh row ids: one number in the log)
+            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize], only)?); // (fresh row ids: one number in the log)
         }
         let rows: Rows = Arc::new(rows);
+        if only.is_some() {
+            return Ok(rows);
+        }
         let tiered = self.cat.meta(&table_key(table)).await?.map_or(0, |t| t.tiered);
         let mut c = self.tail.lock().unwrap();
         c.forget(table, tiered);
