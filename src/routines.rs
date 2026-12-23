@@ -589,15 +589,14 @@ pub fn data_type(t: &str) -> Result<ast::DataType> {
 /// A parameter's value as SQL: JSON's strings, numbers, booleans, null and lists as literals;
 /// `{"sql": "DATE '2026-09-27'"}` as the expression it is.
 pub fn literal(v: &Value) -> Result<Expr> {
-    let text = match v {
+    parse_expr(&match v {
         Value::Null => "NULL".into(),
         Value::Bool(b) => b.to_string().to_uppercase(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => quote(s),
         Value::Array(a) => format!("[{}]", a.iter().map(|v| literal(v).map(|e| e.to_string())).collect::<Result<Vec<_>>>()?.join(", ")),
         Value::Object(o) => o.get("sql").and_then(Value::as_str).context("a parameter is a JSON value, or {\"sql\": \"an expression\"}")?.to_string(),
-    };
-    parse_expr(&crate::text::whole(&text)?)
+    })
 }
 
 fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }

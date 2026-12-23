@@ -161,7 +161,7 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
                 None => jsonb.iter().find(|(p, _)| *p == place).map(|(_, text)| text.clone()),
             };
             if let Some(to) = to.filter(|to| string(e) != Some(to.as_str())) {
-                *e = Expr::value(Value::SingleQuotedString(to));
+                *e = Expr::value(crate::text::string(to));
                 changed = true;
             }
             changed |= change_makers(e, place, &wraps, &rows, &aggregates, &concats);
@@ -296,7 +296,7 @@ fn call(name: &str, args: Vec<Expr>) -> Expr {
 
 fn unnamed(e: Expr) -> ast::FunctionArg { ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) }
 
-fn lit(s: &str) -> Expr { Expr::value(Value::SingleQuotedString(s.to_string())) }
+fn lit(s: &str) -> Expr { Expr::value(crate::text::string(s.to_string())) }
 
 fn quoted(s: &str) -> ast::Ident { ast::Ident::with_quote('"', s) }
 

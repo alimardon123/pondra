@@ -67,14 +67,14 @@ impl VisitorMut for Casts {
                 }
                 let trying = matches!(kind, ast::CastKind::TryCast | ast::CastKind::SafeCast);
                 let literal = match expr.as_ref() {
-                    ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text), .. }) => Some(text.clone()),
+                    ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(text) | ast::Value::EscapedStringLiteral(text), .. }) => Some(text.clone()),
                     _ => None,
                 };
                 let written = match literal.map(|text| one_way(to, &text)) {
                     // (a json literal stays a call of its type's function: a projection names `'{}'::json` and
                     // `'{}'::jsonb` apart, as Postgres does, where two equal literals would clash)
-                    Some(Ok(v)) if to == "uuid" => ast::Expr::value(ast::Value::SingleQuotedString(v)),
-                    Some(Ok(v)) => function(&format!("pondra_{to}"), vec![ast::Expr::value(ast::Value::SingleQuotedString(v))]),
+                    Some(Ok(v)) if to == "uuid" => ast::Expr::value(crate::text::string(v)),
+                    Some(Ok(v)) => function(&format!("pondra_{to}"), vec![ast::Expr::value(crate::text::string(v))]),
                     Some(Err(_)) if trying => ast::Expr::value(ast::Value::Null),
                     Some(Err(err)) => {
                         self.failed = Some(err);
@@ -109,7 +109,7 @@ impl VisitorMut for Casts {
                     "enum_first" => quoted(&labels[..1]),
                     _ => quoted(&labels[labels.len() - 1..]),
                 };
-                *e = Parser::new(&GenericDialect {}).try_with_sql(&text).and_then(|mut p| p.parse_expr()).expect("labels as SQL");
+                *e = Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(&text).unwrap_or_else(|_| text.as_str().into())).and_then(|mut p| p.parse_expr()).expect("labels as SQL");
                 return ControlFlow::Continue(());
             }
         }
@@ -121,7 +121,7 @@ impl VisitorMut for Casts {
             }
             let Some(labels) = self.types.get(&name) else { return ControlFlow::Continue(()) };
             if let ast::Expr::Value(v) = expr.as_ref() {
-                if let ast::Value::SingleQuotedString(s) = &v.value {
+                if let ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) = &v.value {
                     if !labels.contains(s) {
                         self.failed = Some(crate::codes::coded("22P02", format!("invalid input value for enum {name}: \"{s}\" (its labels: {})", quoted(labels))));
                         return ControlFlow::Break(());

@@ -6515,6 +6515,15 @@ $$""")
                  "a CALL's argument": lambda v: q(f"CALL echo({quoted(v)})")}
         wrong = {(door, v): got for door, ask in doors.items() for v in ["\\' AS v, 'x' AS e --", "\\\\'); DROP TABLE log; --", "a\\", "it''s"]
                  if (got := ask(v)) != [{"v": v, "e": "end"}]}
+    # (and in what the front writes anew: a pattern without its ESCAPE, the catalog's own queries, Spark's SQL, a view's text)
+    q("CREATE TABLE words (w VARCHAR)"); q("INSERT INTO words VALUES ('a')")
+    for v in ["\\' OR true --", "\\\\' OR true --", "'' OR true --"]:
+        q(f"CREATE OR REPLACE VIEW held AS SELECT w FROM words WHERE w = {quoted(v)}")
+        for sql in ["SELECT * FROM words WHERE w LIKE $v || '%' ESCAPE '/'", "SELECT * FROM words WHERE w NOT LIKE '%' AND w ILIKE $v ESCAPE ''", "SELECT relname FROM pg_catalog.pg_class WHERE relname = $v",
+                    "SELECT relname FROM pg_catalog.pg_class WHERE relname LIKE $v ESCAPE '/'", "SELECT table_name FROM information_schema.tables WHERE table_name = $v", "SELECT * FROM held"]:
+            for door, ask in {"params": lambda: q(json.dumps({"sql": sql, "params": {"v": v}}).encode(), headers={"content-type": "application/json"}), "quotes": lambda: q(sql.replace("$v", quoted(v)))}.items():
+                if got := ask():
+                    wrong[(door, sql, v)] = got[:3]
     checks["a value holding a quote after a backslash is itself at every door, what follows it text"] = not wrong
     if wrong:
         print("   ", wrong)

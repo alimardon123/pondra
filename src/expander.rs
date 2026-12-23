@@ -176,9 +176,9 @@ pub fn columns_of(returns: &str) -> Result<Vec<(String, String)>> {
 /// Its parameters' names, in order.
 pub fn names(r: &Routine) -> Vec<&str> { r.params.iter().map(|p| p.name.as_str()).collect() }
 
-pub(crate) fn parse_expr(sql: &str) -> Result<Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_expr()?) }
+pub(crate) fn parse_expr(sql: &str) -> Result<Expr> { Ok(Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(sql)?)?.parse_expr()?) }
 
-pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(sql)?.parse_query()?) }
+pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(sql)?)?.parse_query()?) }
 
 /// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's).
 pub(crate) static FROM_FIRST: std::sync::LazyLock<regex::Regex> =

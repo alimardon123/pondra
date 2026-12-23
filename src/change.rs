@@ -376,7 +376,7 @@ impl Merge {
 /// A SQL expression read back from its text (a MERGE's ON and its insert values are kept as text).
 fn expr(text: &str) -> Option<ast::Expr> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    Parser::new(&GenericDialect {}).try_with_sql(text).ok()?.parse_expr().ok()
+    Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(text).ok()?).ok()?.parse_expr().ok()
 }
 
 /// The terms an AND joins, through parentheses (any other condition is one term).

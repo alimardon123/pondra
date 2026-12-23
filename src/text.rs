@@ -46,7 +46,7 @@ pub(crate) fn hint(sql: &str) -> Option<usize> {
         return None;
     }
     let spans = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
-    let byte = bytes_of(sql);
+    let mut byte = bytes_of(sql);
     let (start, end): (Vec<usize>, Vec<usize>) = spans.iter().map(|s| (byte(&s.span.start), byte(&s.span.end))).unzip();
     // (a hint's own words are given places from where it starts on, so up to the first hint the tokens are in order)
     let held = |p: usize| {
@@ -56,14 +56,31 @@ pub(crate) fn hint(sql: &str) -> Option<usize> {
     sql.match_indices("/*!").map(|(p, _)| p).find(|&p| !held(p))
 }
 
-/// Where a tokenizer's place is in `sql`, in bytes (it counts lines and characters).
-fn bytes_of(sql: &str) -> impl Fn(&datafusion::sql::sqlparser::tokenizer::Location) -> usize + '_ {
-    let lines: Vec<usize> = std::iter::once(0).chain(sql.match_indices('\n').map(|(i, _)| i + 1)).collect();
+/// Where a tokenizer's place is in `sql`, in bytes (it counts lines and characters). It walks on from the last place asked
+/// for, so a text's tokens cost one walk over it, however long its lines are; a place before that one starts again.
+fn bytes_of(sql: &str) -> impl FnMut(&datafusion::sql::sqlparser::tokenizer::Location) -> usize + '_ {
+    let (mut byte, mut line, mut column) = (0, 1, 1);
     move |l| {
-        let start = lines.get(l.line.saturating_sub(1) as usize).copied().unwrap_or(sql.len());
-        sql[start..].char_indices().nth(l.column.saturating_sub(1) as usize).map_or(sql.len(), |(i, _)| start + i)
+        if (l.line, l.column) < (line, column) {
+            (byte, line, column) = (0, 1, 1);
+        }
+        for c in sql[byte..].chars() {
+            if (line, column) >= (l.line, l.column) {
+                break;
+            }
+            byte += c.len_utf8();
+            (line, column) = if c == '\n' { (line + 1, 1) } else { (line, column + 1) };
+        }
+        byte
     }
 }
+
+/// `s` as a string literal that prints whole: E'…' where sqlparser would print a plain one short (`whole`). What puts a
+/// string back into a statement makes it here.
+pub fn string(s: String) -> Value { if cut(&s) { Value::EscapedStringLiteral(s) } else { Value::SingleQuotedString(s) } }
+
+/// Whether sqlparser prints a plain string holding this one's quotes as they are, not doubled.
+fn cut(s: &str) -> bool { s.contains("''") || s.contains("\\'") }
 
 /// `sql` with every string in it written so that it reads back as itself however often it is parsed and printed.
 ///
@@ -79,10 +96,10 @@ pub fn whole(sql: &str) -> Result<std::borrow::Cow<'_, str>> {
         return Ok(sql.into());
     }
     let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location() else { return Ok(sql.into()) }; // (its reader says why)
-    let (byte, mut out, mut done) = (bytes_of(sql), String::new(), 0);
+    let (mut byte, mut out, mut done) = (bytes_of(sql), String::new(), 0);
     for t in &tokens {
         let value = match &t.token {
-            Token::SingleQuotedString(v) if v.contains("''") || v.contains("\\'") => v,
+            Token::SingleQuotedString(v) if cut(v) => v,
             Token::NationalStringLiteral(v) if v.contains('\'') => v,
             Token::SingleQuotedByteStringLiteral(v) | Token::SingleQuotedRawStringLiteral(v) if v.contains('\'') => {
                 return Err(crate::codes::coded("0A000", "a B'…' or R'…' string can't hold a quote: write it as E'…'"));
@@ -490,6 +507,11 @@ mod tests {
                 }
             }
         }
+        // (a long line costs one walk, not one a string: 16,000 rows on one took 20 s)
+        let long = format!("INSERT INTO t VALUES {}", vec![r"('it\''s é')"; 16_000].join(", "));
+        let start = std::time::Instant::now();
+        assert_eq!(whole(&long).expect("no name in it").matches(r"E'it\\\'s é'").count(), 16_000);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
         for same in ["SELECT ''", "SELECT 'it''s', ''''", r"SELECT 'C:\dir\', 'x'", r"SELECT $$\''$$", r"SELECT 1 -- \''"] {
             assert_eq!(whole(same).expect("as it is"), same);
         }

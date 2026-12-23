@@ -936,7 +936,7 @@ fn current_value(path: &Path, word: &str) -> Expr {
         "current_user" | "session_user" | "current_role" => crate::auth::name(),
         _ => path.database().to_string(),
     };
-    Expr::Value(Value::SingleQuotedString(value).into())
+    Expr::Value(crate::text::string(value).into())
 }
 
 /// A select's `current_*` written as a column on its own keeps its word as its name (`SELECT current_user` is a

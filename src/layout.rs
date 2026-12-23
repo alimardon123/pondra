@@ -212,7 +212,7 @@ fn expr(text: &str) -> Result<ast::Expr> {
 
 /// Expressions separated by commas, and nothing after them.
 fn exprs(text: &str) -> Result<Vec<ast::Expr>> {
-    let mut p = Parser::new(&GenericDialect {}).try_with_sql(text)?;
+    let mut p = Parser::new(&GenericDialect {}).try_with_sql(&crate::text::whole(text)?)?;
     let all = p.parse_comma_separated(Parser::parse_expr)?;
     let next = p.peek_token().token.clone();
     if next != Token::EOF {
