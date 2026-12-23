@@ -43,7 +43,15 @@ appends take no lock.
 
 ## Measured
 
-TPC-H at scale 10, ten batches, four cores: MEASURED
+TPC-H at scale 10 on four cores: 60 million line items and their orders loaded in ten batches, Q5 kept as a materialized view and read
+after each, every answer checked against DuckDB's (`tools/bench/ivm_batches.py`, 12-23, the program before this change and after it, with
+ADR-091's part in it):
+
+| | before | after |
+|---|---|---|
+| ten loads, the view current after each | 106 s | 60 s |
+| the loads alone, no view | 49 s | 45 s |
+| so keeping the view adds | 57 s | 15 s |
 
 ## Considered
 

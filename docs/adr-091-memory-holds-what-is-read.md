@@ -43,7 +43,14 @@ items in the log cost each of the view's small changes 0.9 s and 650 MB, for fou
 
 ## Measured
 
-MEASURED
+On four cores (12-23, the program before this and after it):
+
+- **Memory:** the ten loads of ADR-089's measure, Q5 kept: the cache held 0.9 GB at the peak where it held 2.0 GB, the process 3.6 GB
+  where it took 4.1 GB.
+- **TPC-H at scale 1 from memory**, all 22 queries, nine rounds, both orders: 1.04 s to 0.89 s with decimals, 1.06 s to 0.94 s with
+  doubles. Q7 0.59, Q3 0.66, Q21 0.73, Q5 0.76, Q19 0.77 of what they took. None is slower: the seven that read 2 to 7% over were run
+  again, both programs up and 120 runs of each in turns, and are within 3% on the clock and on the CPU.
+- **Small changes** (0.1% of scale 2 at a time, Q5 kept): 0.23 s to 0.16 s each, the first load of all the rest 16 s to 10 s.
 
 ## Considered
 

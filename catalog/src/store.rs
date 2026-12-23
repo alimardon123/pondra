@@ -1031,6 +1031,10 @@ pub struct TableMeta {
     /// which a CREATE OR REPLACE keeps where these start over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks: Option<String>,
+    /// The commit (the catalog's `c`) that gave it the name it has, where it took it (`name_since`): `stamps::stamp` writes it,
+    /// and `whose` tells by it a table from itself before two swaps. 0: made with its name, or not stamped since it took it.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub held: u64,
     /// The job of the `CREATE TABLE … AS SELECT` that made it: a definition sent again by that statement is
     /// its own, and another statement's is refused while the table is there (`write::create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1380,7 +1384,17 @@ impl TableMeta {
     pub fn name_of<'a>(&'a self, stored: &'a str) -> &'a str { self.record.among(&self.record.marked().renamed, stored).map_or(stored, |c| &c.name) }
 
     /// Which table the entry under `name` is (`Itself`).
-    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.marks.clone(), folder: self.folder(name).to_string() } }
+    pub fn itself(&self, name: &str) -> Itself { Itself { made: self.made, marks: self.whose(), folder: self.folder(name).to_string() } }
+
+    /// Whose rows this name's are now: the table's own (`marks`), and since which commit it has had the name (`held`). Rows worked
+    /// out before it lost the name to another table and got it back may be the other's (`log::Src::for_table`). None: a table
+    /// made before 12-01.
+    pub fn whose(&self) -> Option<String> {
+        match self.held {
+            0 => self.marks.clone(),
+            c => self.marks.as_ref().map(|m| format!("{m}@{c}")),
+        }
+    }
 
     /// The folder under `data/` its files are in (`name`'s, unless it was renamed).
     pub fn folder<'a>(&'a self, name: &'a str) -> &'a str { self.folder.as_deref().unwrap_or(name) }
@@ -1805,8 +1819,9 @@ impl TableMeta {
     }
 }
 
-/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name and its folder. An
-/// ALTER, or rows added, leave it the same table; a drop, a rename, a swap or a table made again under the name don't.
+/// Which table an entry is, whatever its rows and columns are by now: when it was made, its marks' own name with since when it
+/// has had its name (`TableMeta::whose`), and its folder. An ALTER, or rows added, leave it the same table; a drop, a rename, a
+/// swap (one and back again too) or a table made again under the name don't.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Itself {
     #[serde(default, skip_serializing_if = "Option::is_none")]

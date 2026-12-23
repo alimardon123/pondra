@@ -158,9 +158,9 @@ pub struct Src {
     /// from before sends none, and its producers' marks are the lake's, as they were.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub door: bool,
-    /// The table its rows were made for, by that table's own id (`TableMeta::marks`): the leader takes them only into it,
-    /// not into another table that took its name since (`Ack::gone`): a streaming task's run across its target's RENAME and
-    /// a CREATE under the old name (audit 12-09 M3). None: whichever table has the name, as before (a node from before, a
+    /// The table its rows were made for, as `TableMeta::whose` names it: the leader takes them only into it, and only while it
+    /// has had its name all along, not into another table that took the name since (`Ack::gone`): a streaming task's run across
+    /// its target's RENAME and a CREATE under the old name (audit 12-09 M3). None: whichever table has the name, as before (a node from before, a
     /// door, a table made before 12-01).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub for_table: Option<String>,
@@ -183,7 +183,7 @@ pub enum Stands {
 
 impl Src {
     /// Does the table with the name now (`meta`) take these rows: the one they were made for (`for_table`), or whichever it is?
-    pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.marks }
+    pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.whose() }
 
     /// How this batch stands to its producer's mark, `last`.
     ///

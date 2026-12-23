@@ -74,6 +74,9 @@ pub const MOMENTS: usize = 100;
 /// there), and whether its files changed. How each version changed the table and whose it is (`moved`, `took`, `named`,
 /// `logged`) only where the lake is `format::TOLD` (`told_all`): a node from before drops them (12-07 audit M3).
 pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: u64, told_all: bool) -> bool {
+    if new.name_since.is_some() && !old.is_some_and(|o| (o.made, &o.marks) == (new.made, &new.marks)) {
+        new.held = c; // (it takes its name in this commit)
+    }
     let old = old.filter(|o| o.made == new.made); // (a table made again under the name: none of the old one's past)
     if !new.changed || !new.key.is_empty() {
         new.torn = None; // (a branch without data, or a give-out: nothing of it is torn)

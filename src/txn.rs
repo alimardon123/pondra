@@ -427,7 +427,7 @@ pub struct Dropped {
 
 impl Dropped {
     fn of(name: &str, meta: &TableMeta, purge: bool) -> Self {
-        Dropped { name: name.to_string(), purge, made: meta.made, marks: meta.marks.clone(), folder: meta.folder(name).to_string() }
+        Dropped { name: name.to_string(), purge, made: meta.made, marks: meta.whose(), folder: meta.folder(name).to_string() }
     }
 
     /// Is `meta` the table the DROP read?
@@ -634,7 +634,7 @@ pub struct Read {
 }
 
 impl Read {
-    fn of(name: &str, meta: &TableMeta) -> Self { Read { made: meta.made, marks: meta.marks.clone(), folder: meta.folder(name).to_string(), order: meta.order_placed() } }
+    fn of(name: &str, meta: &TableMeta) -> Self { Read { made: meta.made, marks: meta.whose(), folder: meta.folder(name).to_string(), order: meta.order_placed() } }
 
     /// Is `meta` the table read, with its columns in the order read?
     fn is(&self, name: &str, meta: &TableMeta) -> bool { self.names(name, meta) && meta.order_placed() == self.order }
@@ -3169,7 +3169,7 @@ enum Tried {
 /// Appends an autocommitted write's rows, made for `stored`, once: its answer `out`, unless its job was in already.
 async fn land(writer: &crate::writer::Writer, stored: &Arc<TableMeta>, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value) -> Result<Tried> {
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: stored.marks.clone(), by: None };
+    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: stored.whose(), by: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     match sent.await {

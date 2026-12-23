@@ -14873,6 +14873,19 @@ mod tests {
             for sql in ["CREATE TABLE a (id BIGINT PRIMARY KEY, v BIGINT, w TEXT)", "INSERT INTO a SELECT i, 0, 'a' FROM generate_series(1, 50) g(i)", "CREATE TABLE b (id BIGINT PRIMARY KEY, v BIGINT, w TEXT)", "INSERT INTO b SELECT i, 0, 'b' FROM generate_series(1, 50) g(i)"] {
                 run(sql).await;
             }
+            // (swapped away and back: the same table, whose rows an UPDATE that began before both may have read from the other. Only
+            // its name's taking tells: `TableMeta::whose`. A write to it, and a fold, leave that as it is)
+            let entry = async || app.lake.cat.meta(&crate::store::table_key("a")).await.unwrap().unwrap();
+            let mut seen = vec![entry().await];
+            for _ in 0..2 {
+                run("ALTER TABLE a SWAP WITH b").await;
+                seen.push(entry().await);
+            }
+            run("UPDATE a SET v = 0 WHERE id = 1").await;
+            let me = app.lake.node.clone();
+            crate::tier::tier_table(&app.lake, "a", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            assert!(seen[0].marks == seen[2].marks && seen[0].whose() != seen[2].whose(), "{:?}", seen.iter().map(|m| m.whose()).collect::<Vec<_>>());
+            assert_eq!(entry().await.whose(), seen[2].whose());
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
             let looped = |sql: &'static str| {
                 let (app, node) = (&app, &node);

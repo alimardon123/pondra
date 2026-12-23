@@ -3935,7 +3935,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     // its own form, so `RETURNING` answers what is held) and held by its writer's INSERT filter, then the log, which doesn't
     // check them again while the table is the one they were shaped for.
     let stored = stored.expect("a table");
-    let (rules, marks) = (stored.rules()?, stored.marks.clone());
+    let (rules, whose) = (stored.rules()?, stored.whose());
     let how = if matches!(stmt, Stmt::Insert(..)) { crate::rules::How::Insert } else { crate::rules::How::Change };
     let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
     let writer = crate::writer::Writer::with(app, by.clone(), &table, stored, rules, how, ask)?;
@@ -3943,7 +3943,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: marks, by: None }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: whose, by: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -4838,7 +4838,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
             }
             let (ack, _) = tokio::sync::oneshot::channel();
             let entry = stored.as_ref().expect("a table");
-            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: entry.marks.clone(), by: author.cloned() }; // (its keys were looked for in this table: into no other that takes its name)
+            let src = Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: entry.whose(), by: author.cloned() }; // (its keys were looked for in this table: into no other that takes its name)
             let (batch, found) = rows.into_parts();
             let also = match (&stored, found.is_empty()) {
                 (Some(s), false) => crate::views::table_checked(s, table, &src.producer, &found)?, // (its checks' findings, with its rows)
