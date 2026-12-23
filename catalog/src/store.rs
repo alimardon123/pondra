@@ -4780,6 +4780,10 @@ impl Catalog {
     /// one file of the log. Off again before it answers anybody else.
     pub fn answer_staged(&self, on: bool) { self.staged.store(on, Relaxed); }
 
+    /// The writer of a node that starts late (ADR-105), while it doesn't rule the lake yet: what a request or a statement that
+    /// needs the lake led asks of it first (`Unled::leads`). None once it rules, or for any node that started with its term.
+    pub fn late(&self) -> Option<Arc<crate::unled::Unled>> { self.kv.unled().filter(|u| u.lives() && !u.is_ruled()) }
+
     /// A leader that lives, as it starts: a file of its own is in the log before it answers anybody (ADR-098, point 5). A writer that takes no term may have looked at the lake just before this leader's claim: its file would have the same number, so one of the
     /// two is refused, and none lands unknown to a leader that answers. A store opened whole has put its fence there.
     pub async fn begin(&self) -> Result<()> {
