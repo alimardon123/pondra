@@ -4,10 +4,10 @@
 //!
 //! A leader writes one only when nothing is in flight (`Catalog::snapshot`): at its clean stop, and a minute at most after
 //! the last while its catalog changes. Its name says its commit, its leader's term, and where the store's log ended when it
-//! was taken (`Name`). A reader trusts it only when the bucket shows nothing newer: its term is the latest, and the store's
-//! log holds nothing after its mark (SlateDB's WAL, where every commit, and every writer's open, adds a file). Whoever
-//! wrote after it, whatever their release, the reader sees it there and opens the store as before. Nothing in it is new:
-//! it is the store's own records, as a read of the whole store gives them at that commit.
+//! was taken (`Name`). A reader lays over it what the store's log changed after that mark (SlateDB's WAL, where every commit,
+//! and every writer's open, adds a file: `slate::log_after`). The log alone says what came after, so no term is checked.
+//! A gap in the log, or too much of it, sends the reader to open the store as before. Nothing in it is new: it is the
+//! store's own records, as a read of the whole store gives them at that commit.
 
 use super::{Error, Kv, Written};
 use bytes::Bytes;
@@ -30,13 +30,17 @@ const MAGIC: &[u8] = b"pondra catalog snapshot 1\n";
 /// it saw.
 const KEPT: usize = 2;
 
-/// A snapshot's name: its commit, its leader's term, and the store's log's last file when it was taken (its mark). The
-/// newest is the greatest.
+/// The store's log's changes after a snapshot's mark, in order: each key with its new value, or None when it was taken out.
+pub type Changes = Vec<(Bytes, Option<Bytes>)>;
+
+/// A snapshot's name: the store's log's last file when it was taken (its mark), its commit, and its leader's term. The
+/// newest is the greatest: by mark first, since the log's order is what the changes after it are laid by, then commit, then
+/// term.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Name {
+    pub mark: u64,
     pub c: u64,
     pub term: u64,
-    pub mark: u64,
 }
 
 impl Name {
@@ -66,20 +70,22 @@ pub(crate) async fn write(store: &Store, name: Name, all: &BTreeMap<String, Byte
     Ok(())
 }
 
-/// The catalog as the newest snapshot holds it, if the bucket shows nothing newer: its term is the latest (`latest`, the
-/// lake's newest term's number) and nothing was written to the store's log after its mark (`written_after`). None
-/// otherwise, or when anything about it fails: the caller opens the store. About four requests, two after two.
-pub async fn opened(store: &Store, latest: BoxFuture<'_, Option<u64>>, written_after: impl FnOnce(u64) -> BoxFuture<'static, Result<bool, Error>>) -> Option<Arc<dyn Kv>> {
-    let (names, latest) = tokio::join!(listed(store), latest);
-    let name = names.ok()?.into_iter().max()?;
-    if latest != Some(name.term) {
-        return None;
+/// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it: `log_after` gives the
+/// changes the log's files made since, in order (None when the log has a gap after the mark, or too much of it). None
+/// otherwise, or when anything about it fails: the caller opens the store. Three requests, or one more a log file.
+pub async fn opened(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Changes>, Error>>) -> Option<Arc<dyn Kv>> {
+    let name = listed(store).await.ok()?.into_iter().max()?;
+    let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, log_after(name.mark));
+    let mut all = decode(&got.ok()?)?;
+    for (k, v) in log.ok()?? {
+        // (a key is text, as `decode` checks each one of the snapshot's)
+        std::str::from_utf8(&k).ok()?;
+        match v {
+            Some(v) => all.insert(k.to_vec(), v),
+            None => all.remove(&k[..]),
+        };
     }
-    let (got, after) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, written_after(name.mark));
-    if after.unwrap_or(true) {
-        return None;
-    }
-    Some(Arc::new(Snapshot::new(decode(&got.ok()?)?)))
+    Some(Arc::new(Snapshot::new(all)))
 }
 
 fn encode(all: &BTreeMap<String, Bytes>) -> std::io::Result<Vec<u8>> {
@@ -156,8 +162,8 @@ impl crate::ledger::Charged for Snapshot {
 mod tests {
     use super::*;
 
-    /// A snapshot reads back as written, its name with it; the newest is the greatest; a snapshot of another layout, or
-    /// cut short, reads as none.
+    /// A snapshot reads back as written, its name with it; the newest is the greatest, by its mark first, then its commit,
+    /// then its term; a snapshot of another layout, or cut short, reads as none.
     #[test]
     fn a_snapshot_reads_back_as_written() {
         let all: BTreeMap<String, Bytes> = [("", ""), ("c", "12"), ("t/a", "{}"), ("d/00000000000000000003", "\u{1}\u{2}"), ("z\u{e9}", "")].into_iter().map(|(k, v)| (k.to_string(), Bytes::from(v))).collect();
@@ -165,10 +171,12 @@ mod tests {
         let back = Snapshot::new(decode(&bytes).unwrap());
         assert_eq!(back.all.iter().map(|(k, v)| (text(k), v.clone())).collect::<BTreeMap<_, _>>(), all);
         assert!(decode(&bytes[..bytes.len() - 3]).is_none() && decode(&bytes[1..]).is_none(), "cut short, or of another layout");
-        let name = Name { c: 12, term: 3, mark: 40 };
+        let name = Name { mark: 40, c: 12, term: 3 };
         assert_eq!(Name::parse(&name.path()), Some(name));
         assert!(Name::parse(&Path::from(format!("{DIR}/12-3"))).is_none() && Name::parse(&Path::from(format!("{DIR}/12-3-4-5"))).is_none());
-        assert!(Name { c: 12, term: 4, mark: 1 } > name && Name { c: 13, term: 1, mark: 1 } > Name { c: 12, term: 4, mark: 50 });
+        assert!(Name { mark: 41, c: 11, term: 9 } > name, "a later mark is newer, whatever its commit");
+        assert!(Name { mark: 39, c: 13, term: 1 } < name, "an earlier mark is older, whatever its commit");
+        assert!(Name { mark: 40, c: 12, term: 4 } > name, "the same mark and commit: the term decides");
     }
 
     /// A scan reads what the range holds, as the store would: from its start, up to and not including its end.
