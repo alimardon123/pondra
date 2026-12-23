@@ -296,7 +296,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A statement left before its end in a session's transaction fails that transaction (`txn::Busy`, 25P02 until it is rolled
    back, as a cancelled one's does): it may have kept its rows there, and its client sends it again.
    Test: `sim::tests::a_caller_gone_mid_commit_loses_nobodys_rows`, `lake_lock`'s, `a_write_left_halfway_is_whole_or_nothing`,
-   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`.
+   `a_statement_sent_again_in_its_transaction_fails_it_and_writes_nothing`. What a stopped statement
+   has to undo under the lock is owed to it (`LakeLock::owe`), and done by its next holder before anything else: a rule taken off
+   later was one an ALTER had been answered for (`cargo test --lib a_rule_added_while_a_stopped_alter`).
 532. **A new leader recovers no follower's copy from before the term that last listed the members** (`mt`, written with `m`;
    `replica::recover`), its own folder's neither, and none at all where no member is listed: that leader took over whatever
    such a copy could be needed for. A node that was away for a term, then led, committed what it held of the one before over it.
@@ -306,7 +308,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a file commit, that writes a table it holds; and a flush that waits for a pause has those behind it that share a table wait too.
    The shared segment was numbered last, over a later flush's rows of the same key.
    Test: `a_batchs_flushes_of_a_table_are_numbered_as_they_came`, `paused_flushes_go_in_as_they_came`.
-562. **A one-off writer adds its commit to the log, and opens no store, only where the leader before said the log ends** (`kv::log_writer`,
+562. **A one-off writer adds its commit to the log, and opens no store, only where the leader before said the log ends** (`kv::slate::log_writer`, `kv::proven`,
    `Cluster::guest`, `terms::step_down`, ADR-094). It reads the newest snapshot and the log after it beside its look at the holder, as a read
    does (485), claims its term, and goes on from what it read only when `cluster/left/{n}` of the term before holds the number of the last file it saw.
    A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything

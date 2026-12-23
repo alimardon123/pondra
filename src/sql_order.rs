@@ -23,7 +23,7 @@ use crate::jsonb_order;
 use crate::order_keys;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{internal_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, Case, GroupingSet, ScalarFunction, Sort as SortKey};
@@ -646,6 +646,7 @@ impl AnalyzerRule for SqlOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
 
     /// A DISTINCT aggregate over a DOUBLE is the GROUP BY DataFusion makes of one over any other type, its keys beside its
     /// name: a hash table of all the values in one accumulator is slower, and `approx_median(DISTINCT x)` can't run as one.

@@ -77,8 +77,9 @@ say nothing of them and are taken as they were.
 
 - Another engine's Iceberg commit without `assert-ref-snapshot-id` is held to the NOT NULLs its node read, not to one added since.
 - `TRUNCATE … RESTART IDENTITY` is two commits: an INSERT between them keeps an id that is given again.
-- An INSERT of over 10,000 rows takes no locks: two of them with a new key in common, and two INSERTs of one new key into another
-  database's keyed table, can both pass the key check, and the later row stands, as a door's does.
+- Two INSERTs of one new key into another database's keyed table can both pass the key check, and the later row stands, as a
+  door's does: their rows carry no `Src::keys` (`write::prepare`, `flush_there`), so the leader doesn't look them up again. In this
+  database they are refused (23505), whatever the size of the INSERTs (invariant 561).
 - A change its leader carries out waits for the lake's lock and for no row's: beside a transaction that holds `SELECT … FOR UPDATE`
   on a row, it goes first and that COMMIT is refused (40001), where Postgres has the change wait. It doesn't hear `lock_timeout`.
 - `UPDATE … RETURNING` of over 10,000 rows is worked out as in a transaction, with no locks: beside a steady writer of the same rows

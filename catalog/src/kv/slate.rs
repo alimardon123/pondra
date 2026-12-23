@@ -27,7 +27,9 @@ impl From<slatedb::Error> for Error {
 
 /// SlateDB, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error says it
 /// "detected newer DB client".
-pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, fenced: "newer DB client" };
+mod log_writer;
+
+pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, view: log_writer::seen, fenced: "newer DB client" };
 
 fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
     Box::pin(async move { Ok(Arc::new(Writer::open(store, &lake, cache_dir, local, node).await?) as Arc<dyn Kv>) })

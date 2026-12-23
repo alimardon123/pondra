@@ -2405,7 +2405,7 @@ def memory():
     minute to the fourth); jemalloc, the program's allocator on Linux (`main.rs`), gives it back and
     levels off at 120–130 MB by the third, and mimalloc fails the memory check. Its own memory is
     RssAnon less what its bounded caches hold (`pondra_hot_bytes`, `pondra_cache_bytes`). And jemalloc
-    keeps its pages off huge pages (`thp:never`, invariant 383), read from its own options at exit.
+    keeps its pages off huge pages (`thp:never`, invariant 383) and an arena a core, read from its own options at exit.
     The threads are counted by runtime: its tiering rounds run on the queries' runtime (`Tasks::aside`),
     so that one is made here too, though no query runs, and each keeps to the cap."""
     SECS_RUN = 240  # how long the producers run; the node's memory is sampled every 10 s meanwhile
@@ -2478,6 +2478,8 @@ def memory():
     if os.uname().sysname == "Linux" and os.confstr("CS_GNU_LIBC_VERSION"):  # (jemalloc's, built in: `.cargo/config.toml`)
         said = subprocess.run([BIN, "--version"], env={**os.environ, "_RJEM_MALLOC_CONF": "stats_print:true"}, capture_output=True, text=True, timeout=60)
         checks['jemalloc keeps its pages off huge pages (opt.thp "never"), whatever the system does'] = 'opt.thp: "never"' in said.stdout + said.stderr
+        arenas = re.search(r"opt\.narenas: (\d+)", said.stdout + said.stderr)
+        checks[f"jemalloc keeps an arena a core ({cores})"] = bool(arenas) and int(arenas[1]) == cores
     for name, good in checks.items():
         print(f"memory: {name}: {'OK' if good else 'FAIL'}")
     print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed) and {most_queries} of the queries' runtime ({pool} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")

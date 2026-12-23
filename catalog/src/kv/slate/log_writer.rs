@@ -2,12 +2,12 @@
 //! store whole, which is about 25 requests, most of them one after another. It reads the state as a reader does
 //! (`view`: the newest snapshot and the log after it), and it commits by the log alone: each batch is a log file, which
 //! SlateDB writes in a staged database whose own files stay in memory (`Staged`). It may only where the leader before said
-//! that the log ends where the view does (`proven`). The store is opened whole once the log has grown long, or a node follows
+//! that the log ends where the view does (`kv::proven`). The store is opened whole once the log has grown long, or a node follows
 //! this leader, or a tidy asks for it (`LogWriter::grow`, `tend`), and from then on the whole store answers every call. Whoever writes next finds the log: a
 //! writer that opens whole fences the log's next number, as it does any writer's.
-use super::slate::{self, Put, Staging};
-use super::snapshot::{self, Name};
-use super::{Error, Kv, Written, FENCED};
+use super::{self as slate, Put, Staging};
+use crate::kv::snapshot::{self, Name};
+use crate::kv::{self, Error, Kv, Written, FENCED};
 use crate::ledger::Charged;
 use crate::memory_lake::MOVING;
 use crate::node_state::NodeState;
@@ -37,9 +37,9 @@ const FOLD: u64 = 32;
 const STAGED_FIRST: u64 = 3;
 
 /// What a one-off writer knows of the catalog before it takes the lake (ADR-094, point 1): the state, the log's last file,
-/// the bytes of its last commit (`seed`) and the snapshots listed. `view` reads one, `proven` says whether it is the
+/// the bytes of its last commit (`seed`) and the snapshots listed. `view` reads one, `kv::proven` says whether it is the
 /// catalog's end, and `open` opens the catalog over it.
-pub struct View {
+struct Seen {
     all: BTreeMap<Vec<u8>, Bytes>,
     last: u64,
     seed: Bytes,
@@ -50,7 +50,7 @@ pub struct View {
 /// bytes of the log's last commit. None when that can't be had (no snapshot, a gap in the log or too much of it, no
 /// commit to seed the staged database with) or the lake has a torn move, which is refused where the store is opened.
 /// The caller opens the store whole then.
-pub async fn view(store: &Store) -> Option<View> {
+async fn view(store: &Store) -> Option<Seen> {
     let (read, unmoved) = tokio::join!(
         snapshot::read(store, |mark| {
             let store = store.clone();
@@ -64,7 +64,7 @@ pub async fn view(store: &Store) -> Option<View> {
         unmoved(store)
     );
     let (names, _, all, log) = read.filter(|_| unmoved)?;
-    Some(View { all, last: log.last, seed: log.seed?, names })
+    Some(Seen { all, last: log.last, seed: log.seed?, names })
 }
 
 /// The lake has no torn move's mark (`MOVING`): a move to it that didn't finish leaves one.
@@ -76,25 +76,23 @@ async fn file_at(store: &Store, id: u64) -> Option<Bytes> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// The view a new leader may go on from without opening the store (ADR-094, point 2): one that ends at `left`, where the
-/// leader before said its log ends, so no write of that term or of one before can come after it (`terms::log_left_at`, read
-/// once our claim is in). A view read before that leader's last commit landed is read again, now that we lead. None: the
-/// leader before didn't say (it was killed, or is of an older release), so it may still write, and the store is opened
-/// whole, which shuts it out.
-pub async fn proven(view: Option<View>, left: Option<u64>, store: &Store) -> Option<View> {
-    let (view, left) = (view?, left?);
-    if view.last == left {
-        return Some(view);
+impl kv::Viewed for Seen {
+    fn last(&self) -> u64 { self.last }
+
+    fn open(self: Box<Self>, store: Store, lake: String, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+        Box::pin(async move { open(*self, store, &lake, cache_dir, local, node).await })
     }
-    self::view(store).await.filter(|v| v.last == left)
 }
 
-/// The catalog for a one-off writer over `view` (ADR-094, point 4), which `proven` returned. Its staged database replays the view's seed as its first log file, so its sequence numbers follow the lake's.
-pub async fn open(view: View, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<dyn Kv>, Error> { Ok(open_log(view, store, lake, cache_dir, local, node).await? as Arc<dyn Kv>) }
+/// `view`, as the catalog's store gives it (`kv::view`).
+pub(super) fn seen(store: Store) -> BoxFuture<'static, Option<kv::View>> { Box::pin(async move { view(&store).await.map(|v| Box::new(v) as kv::View) }) }
+
+/// The catalog for a one-off writer over `view` (ADR-094, point 4), which `kv::proven` returned. Its staged database replays the view's seed as its first log file, so its sequence numbers follow the lake's.
+async fn open(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<dyn Kv>, Error> { Ok(open_log(view, store, lake, cache_dir, local, node).await? as Arc<dyn Kv>) }
 
 /// `open`, as the concrete log writer (the tests look into its state).
-async fn open_log(view: View, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<LogWriter>, Error> {
-    let View { all, last, seed, names } = view;
+async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<LogWriter>, Error> {
+    let Seen { all, last, seed, names } = view;
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
     let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1 });
@@ -586,24 +584,24 @@ mod tests {
         let (store, claims): (Store, _) = (Arc::new(InMemory::new()), NodeState::unhosted());
         let w = leader(&store, &[("a", "1")]).await?;
         let end = w.log_end().expect("a leader's log ends at a file");
-        let read = || async { Some(view(&store).await.expect("a view")) };
+        let read = || async { Some(kv::view(&store).await.expect("a view")) };
         assert_eq!(terms::log_left_at(&store, 4).await, None, "the leader of term 4 didn't say");
-        assert!(proven(read().await, None, &store).await.is_none());
+        assert!(kv::proven(read().await, None, &store).await.is_none());
         terms::step_down(&store, 4, &claims.claims, None).await;
         assert!(terms::stepped_down(&store, 4).await);
         assert_eq!(terms::log_left_at(&store, 4).await, None, "gone, with no word of its log");
         terms::step_down(&store, 5, &claims.claims, Some(end)).await;
         let left = terms::log_left_at(&store, 5).await;
         assert_eq!(left, Some(end));
-        assert_eq!(proven(read().await, left, &store).await.expect("it ends there").last, end);
-        assert!(proven(read().await, Some(end + 1), &store).await.is_none(), "a commit we can't see");
+        assert_eq!(kv::proven(read().await, left, &store).await.expect("it ends there").last(), end);
+        assert!(kv::proven(read().await, Some(end + 1), &store).await.is_none(), "a commit we can't see");
         // (another writer's commit lands after our look)
         let (early, kv) = (read().await, open(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?);
         kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
         kv.close().await?;
         assert_eq!(kv.log_end(), Some(end + 1), "its one file is the log's next");
-        let again = proven(early, kv.log_end(), &store).await.expect("read again");
-        assert_eq!(again.all, model(&[("a", "1"), ("b", "2")]));
+        let again = kv::proven(early, kv.log_end(), &store).await.expect("read again");
+        assert_eq!((Some(again.last()), view(&store).await.expect("a view").all), (kv.log_end(), model(&[("a", "1"), ("b", "2")])));
         Ok(())
     }
 

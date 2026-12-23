@@ -1005,7 +1005,7 @@ pub const SESSION_DURABLE: &str = " (this session: SET ack = 'durable'; RESET ac
 /// The statement `sql` runs when it is an `EXECUTE name(…)` of a statement this session prepared (its PREPARE's, its
 /// parameters not bound: what it does is what counts, `statement::acked`); None for any other text.
 pub fn executed(sql: &str) -> Option<String> {
-    if !crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().is_some_and(|w| w.eq_ignore_ascii_case("execute")) {
+    if !crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().is_some_and(|w| w.eq_ignore_ascii_case("execute") || w.eq_ignore_ascii_case("exec")) {
         return None; // (a word read, nothing allocated: the Postgres door asks it of every answer it types, L3)
     }
     let Some(Statement::Execute { name: Some(name), .. }) = crate::parsed::once(sql).ok()?.pop() else { return None };
@@ -1396,6 +1396,7 @@ mod tests {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
             assert_eq!(executed("EXECUTE put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"));
             assert_eq!(executed("  execute PUT (6);").as_deref(), Some("INSERT INTO t VALUES ($1)"), "its name in any case");
+            assert_eq!(executed("EXEC put(6)").as_deref(), Some("INSERT INTO t VALUES ($1)"), "EXEC runs it too, as the parser reads it");
             assert_eq!(executed("EXECUTE other(6)"), None, "not prepared");
             assert_eq!(executed("SELECT 1"), None);
         });

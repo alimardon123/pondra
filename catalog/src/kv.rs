@@ -16,15 +16,6 @@ pub(crate) mod page;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 
-#[cfg(not(target_arch = "wasm32"))]
-pub mod log_writer;
-
-/// A one-off writer's proven view of the catalog (`log_writer`). A page has no one-off writer, so there is none to hold.
-#[cfg(not(target_arch = "wasm32"))]
-pub type View = log_writer::View;
-#[cfg(target_arch = "wasm32")]
-pub type View = std::convert::Infallible;
-
 pub mod remote;
 
 /// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
@@ -39,13 +30,42 @@ pub(crate) const STORES: &[Backend] = &[
 
 /// A catalog store: how a lake's leader opens it (it takes writes and fences any writer before it), how a follower or a
 /// reader opens it (it reads the bucket, `poll` apart at most), and the words its fenced writer's error says (an older
-/// node's answer carries no others: `says_fenced`).
+/// node's answer carries no others: `says_fenced`). `view`: its catalog as it stands, for a writer to go on from (`View`).
 #[derive(Clone, Copy)]
 pub(crate) struct Backend {
     pub name: &'static str,
     pub writer: fn(crate::store::Store, String, Option<std::path::PathBuf>, bool, Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
     pub reader: fn(crate::store::Store, bool, Option<std::path::PathBuf>, std::time::Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
+    pub view: fn(crate::store::Store) -> BoxFuture<'static, Option<View>>,
     pub fenced: &'static str,
+}
+
+/// The catalog as a reader finds it, in a few requests, which a writer that takes the lake may go on from without opening
+/// the store (`view`, `proven`, `leader`; a node's is `slate::log_writer`, ADR-094). A page has none.
+pub type View = Box<dyn Viewed>;
+
+/// What a `View` is to whoever leads: where it ends, and the catalog's store opened over it.
+pub trait Viewed: Send {
+    /// The number of the log's last file in it.
+    fn last(&self) -> u64;
+    /// The store as a leader opens it, over this view of it.
+    fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>;
+}
+
+/// The catalog as it stands in `store`. None where that can't be had: whoever leads opens the store whole then.
+pub async fn view(store: &crate::store::Store) -> Option<View> { (backend(DEFAULT).ok()?.view)(store.clone()).await }
+
+/// The view a new leader may go on from without opening the store (ADR-094, point 2): one that ends at `left`, where the
+/// leader before said its log ends, so no write of that term or of one before can come after it (`terms::log_left_at`, read
+/// once our claim is in). A view read before that leader's last commit landed is read again, now that we lead. None: the
+/// leader before didn't say (it was killed, or is of an older release), so it may still write, and the store is opened
+/// whole, which shuts it out.
+pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store::Store) -> Option<View> {
+    let (seen, left) = (seen?, left?);
+    if seen.last() == left {
+        return Some(seen);
+    }
+    view(store).await.filter(|v| v.last() == left)
 }
 
 /// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
@@ -60,14 +80,10 @@ pub(crate) async fn writer(store: crate::store::Store, lake: &str, cache_dir: Op
     (backend(DEFAULT)?.writer)(store, lake.to_string(), cache_dir, local, node).await
 }
 
-/// The catalog's store as a leader opens it: a one-off writer's over the view it proved (`log_writer`), any other's whole
-/// (`writer`).
+/// The catalog's store as a leader opens it: over the view it proved, where it has one, or whole (`writer`).
 pub(crate) async fn leader(view: Option<View>, store: crate::store::Store, lake: &str, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Arc<dyn Kv>, Error> {
     match view {
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(view) => log_writer::open(view, store, lake, cache_dir, local, node).await,
-        #[cfg(target_arch = "wasm32")]
-        Some(view) => match view {},
+        Some(view) => view.open(store, lake.to_string(), cache_dir, local, node).await,
         None => writer(store, lake, cache_dir, local, node).await,
     }
 }
