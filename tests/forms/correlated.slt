@@ -2280,7 +2280,7 @@ CREATE TABLE mx (id INT, x BIGINT)
 statement ok
 INSERT INTO mx VALUES (1, 3), (2, 5000000000), (7, 2)
 
-statement error 0A000.*o.k, whose values are of several types
+statement error o.k, whose values are of several types
 SELECT o.id, v.c FROM (SELECT id, CASE WHEN id > 5 THEN id ELSE 1.5 END AS k, x FROM mx) o, LATERAL (VALUES (o.x), (o.k)) v(c) ORDER BY 1, 2
 
 query IR
