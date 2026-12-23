@@ -1099,7 +1099,9 @@ impl Sequencer {
         let mut next: u64 = lake.cat.get("n").await?.unwrap_or(1);
         // Row ids' blocks (ADR-029 §11): a counter of their own, which starts above every commit
         // number (the blocks before it had), and moves only as blocks are taken.
-        let mut block: u64 = lake.cat.get("b").await?.unwrap_or(next);
+        // (one that a sequencer before this one left waiting for a write is newer: `Catalog::along`)
+        let waits = lake.cat.waits_along("b").map(|b| serde_json::from_slice(&b)).transpose()?;
+        let mut block: u64 = waits.or(lake.cat.get("b").await?).unwrap_or(next);
         for h in hooks() {
             (h.led)(&lake); // (the views as this leader finds them)
         }
@@ -1202,7 +1204,9 @@ impl Sequencer {
     /// A commit number of its own and its time, here (no block of ids: `block`).
     pub async fn number(&self) -> Result<Reserved> { reserved(self.submit(Flush { reserve: 1, ..Default::default() }).await?) }
 
-    /// A block of row ids for rows this process stamps and commits itself: answered with no commit (`Flush::own`).
+    /// A block of row ids for rows this process stamps and commits itself: answered with no commit (`Flush::own`). Its ids stay
+    /// with this lake as this process opened it (`Lake::ids`), which leads for as long as it lives and never sends a leader a row
+    /// (`Lake::to` is set once): a process that lost the lead opens the lake again.
     pub async fn block(&self) -> Result<u64> { Ok(reserved(self.submit(Flush { block: true, own: true, ..Default::default() }).await?)?.block) }
 
     /// Hold `tables`' appends while a DDL moves their entries (`ddl::still`): from now on a flush with
@@ -2221,34 +2225,73 @@ pub async fn waiting(lake: &Lake, after: u64, upto: Option<u64>, mark: impl Fn(&
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv;
     use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::Int32Type;
     use datafusion::arrow::ipc::writer::StreamWriter;
 
     /// A process's own block of row ids costs no commit: the counter goes in with the catalog's next write, whoever's, so with or
-    /// before every row that has one of its ids. A block another node asks for is in before it is answered, and a block that no
-    /// write followed is the next leader's to give.
+    /// before every row that has one of its ids, and a write that fails leaves it to the next. A block another node asks for is in
+    /// before it is answered. A block that no write followed is the next leader's to give, and never the same process's twice.
     #[tokio::test]
     async fn a_leaders_own_block_of_row_ids_goes_in_with_the_next_write() -> Result<()> {
         let url = format!("memory://ids-{}", uuid::Uuid::new_v4().simple());
-        let open = || Lake::open(&url, true, false, crate::node_state::NodeState::unhosted());
-        let lake = open().await?;
+        let open = |view| Lake::open_as(&url, view, crate::node_state::NodeState::unhosted());
+        let fails = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lake = open(Some(Box::new(Flaky(fails.clone())) as kv::View)).await?;
         let seq = Sequencer::start(lake.clone(), None).await?;
-        let before = lake.cat.committed();
+        let (before, put) = (lake.cat.committed(), || vec![("x/any".to_string(), b"1".to_vec())]);
         let first = seq.block().await?;
         assert_eq!((seq.block().await?, lake.cat.committed(), lake.cat.get::<u64>("b").await?), (first + 1, before, None), "two blocks, no commit");
-        lake.cat.commit(vec![("x/any".into(), b"1".to_vec())], &[]).await?;
-        assert_eq!((lake.cat.committed(), lake.cat.get::<u64>("b").await?), (before + 1, Some(first + 2)), "in with a write that isn't the log's");
+        fails.store(true, Ordering::Relaxed);
+        assert!(lake.cat.commit(put(), &[]).await.is_err(), "a write that fails");
+        lake.cat.commit(put(), &[]).await?;
+        assert_eq!((lake.cat.committed(), lake.cat.get::<u64>("b").await?), (before + 1, Some(first + 2)), "in with the next, which isn't the log's");
         let own = seq.block().await?;
         assert_eq!((To::Local(seq.clone()).block().await?, lake.cat.get::<u64>("b").await?), (own + 1, Some(own + 2)), "one asked for by another node is in");
         assert_eq!(seq.block().await?, own + 2);
-        drop(seq);
+        assert_eq!(Sequencer::start(lake.clone(), None).await?.block().await?, own + 3, "a sequencer after it, over the same lake");
+        // (what led never follows: its ids go to no other leader)
+        assert!(lake.to.set(To::leader(&lake, "10.0.0.2:8080".into())).is_err());
         lake.cat.close().await?;
-        let next = open().await?;
-        assert_eq!(Sequencer::start(next.clone(), None).await?.block().await?, own + 2, "no write followed it, so no row has an id of it");
+        let next = open(None).await?;
+        assert_eq!(Sequencer::start(next.clone(), None).await?.block().await?, own + 2, "no write followed them, so no row has an id of theirs");
         next.cat.close().await?;
         crate::memory_lake::forget_memory(&url);
         Ok(())
+    }
+
+    /// The store as a leader opens it, whose next write fails once this says so: a leader goes on from an error that isn't its end.
+    struct Flaky(Arc<std::sync::atomic::AtomicBool>);
+
+    impl kv::Viewed for Flaky {
+        fn last(&self) -> u64 { 0 }
+
+        fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> futures::future::BoxFuture<'static, Result<Arc<dyn kv::Kv>, kv::Error>> {
+            Box::pin(async move { Ok(Arc::new(Once(kv::writer(store, &lake, cache_dir, local, node).await?, self.0)) as Arc<dyn kv::Kv>) })
+        }
+    }
+
+    struct Once(Arc<dyn kv::Kv>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl crate::ledger::Charged for Once {
+        fn held(&self) -> usize { self.0.held() }
+    }
+
+    #[async_trait::async_trait]
+    impl kv::Kv for Once {
+        async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, kv::Error> { self.0.get(key, remote).await }
+        async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, kv::Error> { self.0.scan(range, remote).await }
+        fn is_writer(&self) -> bool { true }
+        async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn kv::Written>, kv::Error> {
+            match self.1.swap(false, Ordering::Relaxed) {
+                true => Err(kv::Error::new(false, "this write fails")),
+                false => self.0.write(puts, deletes).await,
+            }
+        }
+        async fn checkpoint(&self) -> Result<(), kv::Error> { self.0.checkpoint().await }
+        fn hurry(&self) { self.0.hurry() }
+        async fn close(&self) -> Result<(), kv::Error> { self.0.close().await }
     }
 
     /// The log calls its commit hooks and names none (step 5 piece 6): this build's views are one, and two of one name

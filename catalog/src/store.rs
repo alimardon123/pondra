@@ -3903,7 +3903,7 @@ pub struct Catalog {
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
-    along: Mutex<Option<(&'static str, Vec<u8>)>>, // leader: a record the next write takes with it (`along`)
+    along: Arc<Mutex<Option<(&'static str, Vec<u8>)>>>, // leader: a record the next write takes with it (`along`)
     writes: Option<mpsc::UnboundedSender<Write>>, // leader: writes waiting to commit, in order
     unstarted: Mutex<Option<mpsc::UnboundedReceiver<Write>>>, // (until `Lake::open` starts `commits`)
     committed: AtomicU64,           // leader: the last committed write (what reads see)
@@ -5715,24 +5715,36 @@ impl Catalog {
 
     /// Leader: `key`'s record goes in with the next write, whoever's, unless that write puts it too (a later value). For a
     /// record that says nothing until something written after it does (`log::commit`: the row ids' counter), so that it costs
-    /// no write; lost with this process if none comes. One key at a time: a second replaces it.
+    /// no write; lost with this process if none comes. A write that fails leaves it to the next. One key at a time: a second replaces it.
     pub fn along(&self, key: &'static str, value: Vec<u8>) { *self.along.lock().unwrap() = Some((key, value)); }
+
+    /// The record that waits to go along, if it is `key`'s: newer than what the catalog says.
+    pub(crate) fn waits_along(&self, key: &str) -> Option<Vec<u8>> { self.along.lock().unwrap().as_ref().filter(|(k, _)| *k == key).map(|(_, value)| value.clone()) }
 
     /// A write, in its place in the order (`id`, the order's lock held, which it gives back): numbered, written, and sent on
     /// to commit. All of it, though its caller goes away meanwhile (invariant 531): left between the store's write and the
     /// rest, the store held a write that no catalog in memory was told of, this node's or a follower's, and the next write
     /// took its number.
     async fn ordered(&self, mut id: OwnedMutexGuard<u64>, writes: &mpsc::UnboundedSender<Write>, mut puts: Vec<(String, Bytes)>, deletes: Vec<String>, t1: Instant) -> Result<(Answer<()>, OwnedMutexGuard<u64>)> {
-        if let Some((key, value)) = self.along.lock().unwrap().take().filter(|(key, _)| !puts.iter().any(|(k, _)| k == key)) {
-            puts.push((key.to_string(), value.into()));
+        let taken = self.along.lock().unwrap().take();
+        if let Some((key, value)) = taken.as_ref().filter(|(key, _)| !puts.iter().any(|(k, _)| k == key)) {
+            puts.push((key.to_string(), value.clone().into()));
         }
         // The commit number is the last put: the store takes the puts as they are, and the `Delta` keeps the same list.
         puts.push(("c".to_string(), Bytes::from(json(&*id))));
         let n: Option<u64> = puts.iter().find(|(k, _)| k == "n").map(|(_, v)| serde_json::from_slice(v)).transpose()?;
         let (kv, writes, stages) = (self.kv.clone(), writes.clone(), self.stages.clone());
-        let (sent, last_n, left) = (self.sent.clone(), self.last_n.clone(), self.left.clone());
+        let (sent, last_n, left, along) = (self.sent.clone(), self.last_n.clone(), self.left.clone(), self.along.clone());
         let write = async move {
-            let handle = kv.write(&puts, &deletes).await?;
+            let handle = match kv.write(&puts, &deletes).await {
+                Ok(handle) => handle,
+                Err(e) => {
+                    // (a store that failed once may go on, as one still opening does: the next write takes the record, or a newer one)
+                    let mut waits = along.lock().unwrap();
+                    *waits = waits.take().or(taken);
+                    return Err(e);
+                }
+            };
             let t2 = stages.stage("kv write", t1);
             if let Some(n) = n {
                 last_n.store(n, Relaxed);
