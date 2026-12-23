@@ -36,7 +36,7 @@ use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
-use crate::optimize::{wants, Looks};
+use crate::optimize::{reschema, wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
 use crate::type_names::INET_BYTES;
@@ -1027,15 +1027,23 @@ impl AnalyzerRule for TextCasts {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
+        let mut retyped = false; // (a step's columns are of another type or mark by now, so the steps above it are typed again)
         crate::optimize::plans_told(plan, &mut |plan| {
+            let plan = if retyped { reschema(plan)? } else { plan };
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
-            let schema = plan_schema(&plan)?;
-            crate::optimize::named_exprs(plan, &mut |e| {
+            let (schema, before) = (plan_schema(&plan)?, plan.schema().clone());
+            let read = crate::optimize::named_exprs(plan, &mut |e| {
                 crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
-            })
+            })?;
+            if !read.transformed {
+                return Ok(read);
+            }
+            let read = read.map_data(reschema)?;
+            retyped |= *read.data.schema() != before;
+            Ok(read)
         })
         .data()
     }
@@ -1145,10 +1153,11 @@ fn to_boolean(e: &Expr) -> bool {
 
 /// A number cast to a BOOLEAN as `number <> 0`, what the cast says. DataFusion prunes by any cast as if it kept the order of
 /// its values: a file whose numbers go from -19 to 20 went from true to true, and `CAST(i AS BOOLEAN) IS FALSE` skipped
-/// the file with its 0.
+/// the file with its 0. (A CASE is no column to prune by, and DataFusion turns one compared with a number into ANDs, which
+/// work out a WHEN on the rows an earlier one took: a MERGE's `WHEN NOT MATCHED AND 10 / s.d > 1`.)
 fn truth(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let number = match &e {
-        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if to_boolean(&e) => expr.get_type(schema).ok().filter(DataType::is_numeric),
+        Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if to_boolean(&e) && !crate::optimize::any_in(expr, &mut |e| matches!(e, Expr::Case(_))) => expr.get_type(schema).ok().filter(DataType::is_numeric),
         _ => None,
     };
     let Some(number) = number else { return Ok(Transformed::no(e)) };

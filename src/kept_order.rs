@@ -10,13 +10,29 @@
 //! whose rows take a sequence's numbers, in its order. And an
 //! aggregate, a window function or a DISTINCT ON that takes rows in turn, and says no order of its own, is given the
 //! subquery's (`carried`): each key is a column its rows have, one the subquery doesn't select under a name of its own
-//! (`HIDDEN`). So the order holds however the rows are split among threads and nodes.
-use crate::optimize::{any_step, expr_down, expr_up, exprs_mapped, inputs_mapped};
-use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion::common::{Column, Result};
+//! (`HIDDEN`). So the order holds however the rows are split among threads and nodes. A UNION ALL's rows are one branch's after
+//! another's (`union`), and a list's items stand in turn at their row's place (`placed`), under the statement's own ORDER BY too
+//! (`items`). A window that sorts gives its rows in its own order, as in Postgres, and `Undealt` leaves them, and a list's items
+//! where no order is written, to one thread. A join's rows come in no order that is told: in both databases it hangs on the join
+//! they pick.
+use crate::optimize::{any_exec, any_step, expr_down, expr_up, exprs_mapped, inputs_mapped, plans_up, PhysicalLooks};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::{Column, Result, ScalarValue};
+use datafusion::functions_nested::expr_fn::{array_length, gen_series};
 use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
-use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, Filter, Limit, Projection, Sort, SubqueryAlias, Window};
-use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, SortExpr, Subquery, WindowFrameUnits, WindowFunctionDefinition};
+use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, Filter, Limit, Projection, Sort, SubqueryAlias, Union, Unnest, Window};
+use datafusion::logical_expr::{cast, lit, Aggregate, Expr, LogicalPlan, SortExpr, Subquery, WindowFrameUnits, WindowFunctionDefinition};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::memory::LazyMemoryExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::unnest::UnnestExec;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use std::sync::Arc;
 
 /// The aggregates that take their rows in turn, by DataFusion's name for each (`list` and `json_agg` are `array_agg`'s, `first`
@@ -31,15 +47,26 @@ const HIDDEN: &str = "__pondra_order";
 
 /// `plan`, a statement's or a view's, with each of its subqueries' orders kept where it is read, and dropped where it isn't.
 pub(crate) fn kept(plan: LogicalPlan) -> Result<LogicalPlan> {
-    let mut sorts = 0;
+    let (mut sorts, mut items) = (0, false);
     any_step(&plan, &mut |p| {
-        sorts += usize::from(matches!(p, LogicalPlan::Sort(_)));
+        if let LogicalPlan::Sort(s) = p {
+            sorts += 1;
+            items |= over_items(s);
+        }
         false
     });
+    let mut keeps = Keeps { hidden: 0 };
+    let plan = match items {
+        true => plans_up(plan, &mut |p| match p {
+            LogicalPlan::Sort(s) if over_items(&s) => keeps.items(s).map(Transformed::yes),
+            p => Ok(Transformed::no(p)),
+        })?,
+        false => plan,
+    };
     if sorts == usize::from(sorted(&plan)) {
         return Ok(plan); // (most statements: no ORDER BY but their own)
     }
-    Keeps { hidden: 0 }.read(plan, true)
+    keeps.read(plan, true)
 }
 
 /// Whether a statement ends in its own ORDER BY.
@@ -50,6 +77,16 @@ fn sorted(plan: &LogicalPlan) -> bool {
         _ => false,
     }
 }
+
+/// Whether a sort stands on a select list with an `unnest(…)` in it.
+fn over_items(s: &Sort) -> bool { matches!(s.input.as_ref(), LogicalPlan::Projection(p) if matches!(p.input.as_ref(), LogicalPlan::Unnest(_))) }
+
+/// Whether an unnest gives lists' items and no more: `placed` tells their places.
+fn of_lists(u: &Unnest) -> bool { u.struct_type_columns.is_empty() && u.list_type_columns.iter().all(|(_, l)| l.depth == 1) }
+
+fn column(name: &str) -> Expr { Expr::Column(Column::from_name(name)) }
+
+fn columns(plan: &LogicalPlan) -> Vec<Expr> { plan.schema().columns().into_iter().map(Expr::Column).collect() }
 
 /// The walk down a plan, and how many hidden keys it has named.
 struct Keeps {
@@ -69,11 +106,15 @@ impl Keeps {
             P::Aggregate(a) if a.aggr_expr.iter().any(aggregates_in_turn) => return self.aggregate(plan),
             P::Window(w) if w.window_expr.iter().any(windows_in_turn) => return self.window(plan, turn),
             P::Distinct(Distinct::On(_)) => return self.distinct_on(plan),
+            P::Union(_) if turn && in_order(&plan) => {
+                let P::Union(u) = plan else { unreachable!() };
+                return self.union(u);
+            }
             P::Limit(_) => true, // (the first rows of an order are its own)
             P::Projection(_) | P::Filter(_) | P::SubqueryAlias(_) | P::Unnest(_) => turn,
             P::Window(w) => turn && !w.window_expr.iter().any(sorts), // (a window's own order is what its rows come out in)
             P::Explain(_) | P::Analyze(_) | P::Statement(_) | P::Dml(_) | P::Ddl(_) | P::Copy(_) | P::Extension(_) | P::RecursiveQuery(_) => true,
-            _ => false, // (a join, a union, a GROUP BY, a DISTINCT, a sort)
+            _ => false, // (a join, a union of rows in no order, a GROUP BY, a DISTINCT, a sort)
         };
         inputs_mapped(plan, &mut |p| self.read(p, below).map(Transformed::yes)).data()
     }
@@ -164,6 +205,82 @@ impl Keeps {
         Ok(LogicalPlan::Distinct(Distinct::On(DistinctOn::try_new(d.on_expr, d.select_expr, order, Arc::new(rows))?)))
     }
 
+    /// A UNION ALL some of whose branches are ordered: one branch's rows after another's, each in its own order. A row has its
+    /// branch's number and that branch's keys, and NULL for the others'.
+    fn union(&mut self, u: Union) -> Result<LogicalPlan> {
+        let mut read = vec![];
+        for p in &u.inputs {
+            read.push(match self.ordered(p, false)? {
+                Some(ordered) => ordered,
+                None => (self.read(p.as_ref().clone(), false)?, vec![]),
+            });
+        }
+        let branch = self.fresh();
+        let mut order = vec![column(&branch).sort(true, false)];
+        let mut told: Vec<(usize, String, Expr)> = vec![]; // (each key: its branch, its name, itself)
+        for (i, k) in read.iter().enumerate().flat_map(|(i, (_, keys))| keys.iter().map(move |k| (i, k))) {
+            let name = self.fresh();
+            order.push(k.with_expr(column(&name)));
+            told.push((i, name, k.expr.clone()));
+        }
+        let inputs = read.into_iter().zip(&u.inputs).enumerate().map(|(i, ((rows, _), was))| {
+            let mut exprs = columns(was);
+            exprs.push(lit(i as i64).alias(&branch));
+            exprs.extend(told.iter().map(|(of, name, key)| if *of == i { key.clone() } else { lit(ScalarValue::Null) }.alias(name)));
+            Ok(Arc::new(LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(rows))?)))
+        }).collect::<Result<_>>()?;
+        let rows = LogicalPlan::Union(Union::try_new_with_loose_types(inputs)?);
+        let sorted = LogicalPlan::Sort(Sort { expr: order, input: Arc::new(rows), fetch: None });
+        Ok(LogicalPlan::Projection(Projection::try_new(u.schema.columns().into_iter().map(Expr::Column).collect(), Arc::new(sorted))?))
+    }
+
+    /// `SELECT unnest(l) FROM t ORDER BY id`: the items of a row stay in turn, as Postgres unnests the rows it sorted, by their
+    /// place as the last key (not where the order is the items' own). And a key that the list doesn't select is put beside its
+    /// columns: DataFusion's planner hands it up from under the unnest and forgets the projection over it.
+    fn items(&mut self, s: Sort) -> Result<LogicalPlan> {
+        let shown = columns(&s.input);
+        let LogicalPlan::Projection(p) = Arc::unwrap_or_clone(s.input) else { return datafusion::common::internal_err!("a sort over no projection") };
+        let LogicalPlan::Unnest(mut u) = Arc::unwrap_or_clone(p.input) else { return datafusion::common::internal_err!("a projection over no unnest") };
+        let (mut exprs, mut keys) = (p.expr, s.expr);
+        let read: Vec<Column> = keys.iter().flat_map(|k| k.expr.column_refs().into_iter().cloned()).collect();
+        let is_item = |e: &Expr| e.column_refs().iter().any(|c| u.list_type_columns.iter().any(|(_, l)| l.output_column == **c));
+        let by_items = read.iter().any(|c| p.schema.maybe_index_of_column(c).is_some_and(|at| is_item(&exprs[at])));
+        for c in read {
+            if !p.schema.has_column(&c) && u.schema.has_column(&c) && !exprs.iter().any(|e| matches!(e, Expr::Column(x) if *x == c)) {
+                exprs.push(Expr::Column(c));
+            }
+        }
+        if !by_items && of_lists(&u) {
+            let (placed, place) = self.placed(u)?;
+            u = placed;
+            exprs.push(place.clone());
+            keys.push(place.sort(true, false));
+        }
+        let rows = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(LogicalPlan::Unnest(u)))?);
+        let sorted = LogicalPlan::Sort(Sort { expr: keys, input: Arc::new(rows), fetch: s.fetch });
+        Ok(LogicalPlan::Projection(Projection::try_new(shown, Arc::new(sorted))?))
+    }
+
+    /// An unnest with one column more: each item's place in its list, a list of places unnested beside its own.
+    fn placed(&mut self, u: Unnest) -> Result<(Unnest, Expr)> {
+        let place = self.fresh();
+        let lengths: Vec<Expr> = u.list_type_columns.iter().map(|(at, _)| cast(array_length(Expr::Column(Column::from(u.input.schema().qualified_field(*at)))), datafusion::arrow::datatypes::DataType::Int64)).collect();
+        let most = match <[Expr; 1]>::try_from(lengths) {
+            Ok([one]) => one,
+            Err(many) => datafusion::functions::core::expr_fn::greatest(many),
+        };
+        let mut exprs = columns(&u.input);
+        exprs.push(gen_series(lit(1i64), most, lit(1i64)).alias(&place));
+        let input = LogicalPlan::Projection(Projection::try_new(exprs, u.input)?);
+        let lists = u.exec_columns.into_iter().chain([Column::from_name(&place)]).collect();
+        Ok((Unnest::try_new(Arc::new(input), lists, u.options)?, column(&place)))
+    }
+
+    fn fresh(&mut self) -> String {
+        self.hidden += 1;
+        format!("{HIDDEN}_{}", self.hidden - 1)
+    }
+
     /// `plan` read, and the keys its own ORDER BY gives its rows, each over the columns of what comes back; None where no sort
     /// orders them. `stays`: the sort stays in the plan, for another who reads the rows in turn.
     fn ordered(&mut self, plan: &LogicalPlan, stays: bool) -> Result<Option<(LogicalPlan, Vec<SortExpr>)>> {
@@ -193,14 +310,33 @@ impl Keeps {
                 None => None,
             },
             P::Projection(p) => match self.carried(Arc::unwrap_or_clone(p.input), stays)? {
-                Some((rows, keys)) => Some(self.beside(p.expr, rows, keys)?),
+                Some((rows, keys)) => Some(self.beside(p.expr, keys, &mut |exprs| Ok(P::Projection(Projection::try_new(exprs, Arc::new(rows.clone()))?)))?),
+                None => None,
+            },
+            P::Distinct(Distinct::On(DistinctOn { on_expr, select_expr, sort_expr: Some(order), input, .. })) => {
+                let keys = order[..on_expr.len().min(order.len())].to_vec(); // (a group is one row, told by what it is grouped by)
+                Some(self.beside(select_expr, keys, &mut |exprs| Ok(P::Distinct(Distinct::On(DistinctOn::try_new(on_expr.clone(), exprs, Some(order.clone()), input.clone())?))))?)
+            }
+            P::Unnest(u) => match self.carried(Arc::unwrap_or_clone(u.input), stays)? {
+                Some((rows, keys)) => {
+                    // (a key under a name of its own: an unnested column holds its items from here on)
+                    let mut exprs = columns(&rows);
+                    let mut keys: Vec<SortExpr> = keys.into_iter().map(|k| {
+                        let name = self.fresh();
+                        exprs.push(k.expr.clone().alias(&name));
+                        k.with_expr(column(&name))
+                    }).collect();
+                    let rows = P::Projection(Projection::try_new(exprs, Arc::new(rows))?);
+                    let (u, place) = self.placed(Unnest::try_new(Arc::new(rows), u.exec_columns, u.options)?)?;
+                    keys.push(place.sort(true, false));
+                    Some((P::Unnest(u), keys))
+                }
                 None => None,
             },
             P::SubqueryAlias(a) => match self.carried(Arc::unwrap_or_clone(a.input), stays)? {
                 Some((mut rows, mut keys)) => {
                     if !keys.iter().all(|k| matches!(k.expr, Expr::Column(_))) {
-                        let all = rows.schema().columns().into_iter().map(Expr::Column).collect();
-                        (rows, keys) = self.beside(all, rows, keys)?;
+                        (rows, keys) = self.beside(columns(&rows), keys, &mut |exprs| Ok(P::Projection(Projection::try_new(exprs, Arc::new(rows.clone()))?)))?;
                     }
                     let places = keys.iter().map(|k| match &k.expr {
                         Expr::Column(c) => rows.schema().index_of_column(c),
@@ -216,18 +352,17 @@ impl Keeps {
         })
     }
 
-    /// The projection of `rows` to `exprs` and to each of `keys` it has not, and the keys as its columns.
-    fn beside(&mut self, mut exprs: Vec<Expr>, rows: LogicalPlan, keys: Vec<SortExpr>) -> Result<(LogicalPlan, Vec<SortExpr>)> {
+    /// The step `made` of `exprs` and of each of `keys` that isn't among them, and the keys as its columns.
+    fn beside(&mut self, mut exprs: Vec<Expr>, keys: Vec<SortExpr>, made: &mut dyn FnMut(Vec<Expr>) -> Result<LogicalPlan>) -> Result<(LogicalPlan, Vec<SortExpr>)> {
         let mut places = vec![];
         for k in &keys {
             let at = exprs.iter().position(|e| unnamed(e) == &k.expr).unwrap_or_else(|| {
-                exprs.push(k.expr.clone().alias(format!("{HIDDEN}_{}", self.hidden)));
-                self.hidden += 1;
+                exprs.push(k.expr.clone().alias(self.fresh()));
                 exprs.len() - 1
             });
             places.push(at);
         }
-        let made = LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(rows))?);
+        let made = made(exprs)?;
         let keys = keys.into_iter().zip(places).map(|(k, at)| k.with_expr(Expr::Column(Column::from(made.schema().qualified_field(at))))).collect();
         Ok((made, keys))
     }
@@ -248,6 +383,9 @@ fn in_order(plan: &LogicalPlan) -> bool {
         P::Sort(_) => true,
         P::Limit(Limit { input, .. }) | P::Filter(Filter { input, .. }) | P::Projection(Projection { input, .. }) | P::SubqueryAlias(SubqueryAlias { input, .. }) => in_order(input),
         P::Window(w) => !w.window_expr.iter().any(sorts) && in_order(&w.input),
+        P::Distinct(Distinct::On(d)) => d.sort_expr.is_some(),
+        P::Union(u) => u.inputs.iter().any(|p| in_order(p)),
+        P::Unnest(u) => of_lists(u) && in_order(&u.input),
         _ => false,
     }
 }
@@ -285,6 +423,65 @@ fn windows_in_turn(e: &Expr) -> bool {
         WindowFunctionDefinition::WindowUDF(u) => WINDOWS_IN_TURN.contains(&u.name()) && (by_rows || !u.name().ends_with("_value")),
         WindowFunctionDefinition::AggregateUDF(u) => by_rows && (!whole || IN_TURN.contains(&u.name())),
     }
+}
+
+/// An aggregate that takes its rows in turn, over a list's items, a series or a window's rows, takes them from one thread:
+/// `array_agg(x) FROM unnest(l) AS u(x)` is the list again, as in Postgres and DuckDB. DataFusion deals such rows out a batch at
+/// a time to as many threads as there are, and an array of more than 8,192 items came back in another order. Just after the
+/// rule that puts those exchanges in (`EnsureRequirements`).
+#[derive(Debug)]
+pub struct Undealt;
+
+fn exec_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| f.order_bys().is_empty() && !f.is_distinct() && IN_TURN.contains(&f.fun().name())))
+}
+
+/// `plan` without the exchange that deals its rows out, through the steps that keep them in turn; None where it has none, or
+/// its rows were in no order before it.
+fn undealt(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(r) = plan.downcast_ref::<RepartitionExec>() {
+        return Ok((matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)) && comes_in_turn(r.input())).then(|| Arc::clone(r.input())));
+    }
+    match kept_in_turn(plan) {
+        Some(input) => undealt(input)?.map(|input| replace_children_if_necessary(Arc::clone(plan), vec![input])).transpose(),
+        None => Ok(None),
+    }
+}
+
+/// The input of a step that hands its rows on in turn.
+fn kept_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
+    plan.downcast_ref::<ProjectionExec>().map(|p| p.input()).or_else(|| plan.downcast_ref::<FilterExec>().map(|f| f.input()))
+}
+
+fn comes_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    match kept_in_turn(plan) {
+        Some(input) => comes_in_turn(input),
+        None => plan.is::<UnnestExec>() || plan.is::<LazyMemoryExec>() || plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>(),
+    }
+}
+
+impl PhysicalLooks for Undealt {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut exec_in_turn) }
+}
+
+impl PhysicalOptimizerRule for Undealt {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|p| {
+            let input = match p.children().first() {
+                Some(input) if exec_in_turn(&p) => undealt(input)?,
+                _ => None,
+            };
+            Ok(match input {
+                Some(input) => Transformed::yes(replace_children_if_necessary(p, vec![input])?),
+                None => Transformed::no(p),
+            })
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str { "undealt" }
+
+    fn schema_check(&self) -> bool { true }
 }
 
 /// Whether a window function sorts its rows.
@@ -347,6 +544,9 @@ mod tests {
             ("SELECT a FROM (SELECT a FROM t ORDER BY a) q ORDER BY a DESC", 1),
             ("SELECT a + 1 FROM (SELECT a FROM t ORDER BY a) q WHERE a > 1", 1),
             ("SELECT sum(a) FROM (SELECT a FROM t ORDER BY a LIMIT 2) q", 1),
+            ("SELECT count(*) FROM ((SELECT a FROM t ORDER BY a) UNION ALL (SELECT b FROM t ORDER BY b)) q", 0),
+            ("(SELECT a FROM t ORDER BY a) UNION (SELECT b FROM t ORDER BY b)", 0),
+            ("(SELECT a FROM t ORDER BY a DESC) UNION ALL (SELECT b FROM t ORDER BY g)", 1),
         ] {
             let plan = planned(&ctx, sql).await;
             assert_eq!(sorts(&plan), left, "{sql}\n{plan}");

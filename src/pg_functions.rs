@@ -76,6 +76,7 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::front::Trees>().add(crate::pg_casts::tree_pass()); // (its casts and JSON set functions in a statement's tree)
         r.section_mut::<crate::casts::CastReaders>().0.push(crate::casts::CastReader { takes: crate::pg_bytea::to_bytes, read: crate::pg_bytea::read }); // (a text cast to a bytea read as Postgres's, or DuckDB's where Postgres refuses it)
         r.section_mut::<crate::casts::CastReaders>().0.push(crate::casts::CastReader { takes: crate::pg_bytea::may_meet, read: crate::pg_bytea::beside }); // (and a quoted text that meets a bytea)
+        r.section_mut::<crate::casts::CastReaders>().0.extend([crate::jsonb_order::CHOSEN, crate::jsonb_order::INTEGERS]); // (a CASE or a COALESCE of jsonb is one; a JSON number cast to an integer)
         #[cfg(feature = "lake")]
         r.section_mut::<crate::statement::Stamps>().add(crate::pg_types::stamp); // (an answer's uuid and json columns named so at every door: `statement::stamp`)
         #[cfg(feature = "lake")]

@@ -69,20 +69,23 @@ impl ScalarUDFImpl for OrderKey {
 /// `pondra_greatest(…)` and `pondra_least(…)`: of a row's values of one type, the one whose key is the greatest or the least;
 /// NULLs are passed over, the first of equals is kept.
 pub fn best(name: &'static str, greatest: bool) -> ScalarUDF {
-    columnar::function(name, Signature::variadic_any(Volatility::Immutable), |t| t[0].clone(), move |columns, rows| {
-        let keyed = columns.iter().map(keys).collect::<Result<Vec<_>>>()?;
-        let ordered = keyed.iter().map(|k| Ok(keyed.iter().map(|o| make_comparator(k, o, SortOptions::default())).collect::<Result<Vec<_>, _>>()?)).collect::<Result<Vec<_>>>()?;
-        let beats = if greatest { Ordering::Greater } else { Ordering::Less };
-        let picks = (0..rows).map(|r| {
-            let of = (1..columns.len()).fold(0, |b, c| match (keyed[b].is_null(r), keyed[c].is_null(r)) {
-                (_, true) => b,
-                (true, false) => c,
-                _ => if ordered[c][b](r, r) == beats { c } else { b },
-            });
-            (of, r)
+    columnar::function(name, Signature::variadic_any(Volatility::Immutable), |t| t[0].clone(), move |columns, rows| best_by(keys, columns, rows, greatest))
+}
+
+/// `best`'s answers over `columns`, whose keys are `keys`'.
+pub fn best_by(keys: fn(&ArrayRef) -> Result<ArrayRef>, columns: &[ArrayRef], rows: usize, greatest: bool) -> Result<ArrayRef> {
+    let keyed = columns.iter().map(keys).collect::<Result<Vec<_>>>()?;
+    let ordered = keyed.iter().map(|k| Ok(keyed.iter().map(|o| make_comparator(k, o, SortOptions::default())).collect::<Result<Vec<_>, _>>()?)).collect::<Result<Vec<_>>>()?;
+    let beats = if greatest { Ordering::Greater } else { Ordering::Less };
+    let picks = (0..rows).map(|r| {
+        let of = (1..columns.len()).fold(0, |b, c| match (keyed[b].is_null(r), keyed[c].is_null(r)) {
+            (_, true) => b,
+            (true, false) => c,
+            _ => if ordered[c][b](r, r) == beats { c } else { b },
         });
-        Ok(interleave(&columns.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), &picks.collect::<Vec<_>>())?)
-    })
+        (of, r)
+    });
+    Ok(interleave(&columns.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), &picks.collect::<Vec<_>>())?)
 }
 
 /// A column with one spelling of each value, of the column's own type: where `=` calls two of its values one, their bytes are the

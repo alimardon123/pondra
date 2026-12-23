@@ -54,7 +54,7 @@ statement ok
 INSERT INTO nl_latest VALUES (1, {'x': 2}, '2024-01-02')
 
 statement ok
-INSERT INTO nl_latest VALUES (1, {'x': 1}, '2024-01-01')
+INSERT OR REPLACE INTO nl_latest VALUES (1, {'x': 1}, '2024-01-01')
 
 query II
 SELECT id, s.x FROM nl_latest

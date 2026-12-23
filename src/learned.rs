@@ -147,7 +147,7 @@ fn running_about(e: &Arc<dyn PhysicalExpr>) -> Option<String> {
         column(e.downcast_ref::<CastExpr>().map(|c| c.expr()).or_else(|| e.downcast_ref::<TryCastExpr>().map(|c| c.expr()))?)
     }
     let value = |e: &Arc<dyn PhysicalExpr>| e.downcast_ref::<Literal>().map(|l| sql(l.value()));
-    let each = datafusion::physical_expr::split_conjunction(e).into_iter().map(|c| {
+    let each = datafusion::physical_expr::split_conjunction(e).into_iter().map(crate::undecided::tried).map(|c| {
         if let Some(b) = c.downcast_ref::<BinaryExpr>() {
             return match (column(b.left()), value(b.right()), column(b.right()), value(b.left())) {
                 (Some(c), Some(v), ..) => Some(format!("{c} {} {v}", b.op())),

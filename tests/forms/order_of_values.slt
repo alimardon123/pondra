@@ -472,11 +472,11 @@ SELECT count(*) FROM spans
 
 # A list of them is ordered and counted as each is
 query T
-SELECT array_agg(DISTINCT i ORDER BY i)::text FROM (VALUES (interval '2 days'), ('1 day'), ('2 days')) v(i)
+SELECT array_agg(DISTINCT i ORDER BY i)::text FROM (VALUES (interval '2 days'), (interval '1 day'), (interval '2 days')) v(i)
 ----
 [1 day, 2 days]
 
 query T
-SELECT string_agg(DISTINCT i::text, ',' ORDER BY i::text) FROM (VALUES (interval '2 days'), ('1 day'), ('2 days')) v(i)
+SELECT string_agg(DISTINCT i::text, ',' ORDER BY i::text) FROM (VALUES (interval '2 days'), (interval '1 day'), (interval '2 days')) v(i)
 ----
 1 day,2 days

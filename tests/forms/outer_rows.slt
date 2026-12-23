@@ -1,0 +1,459 @@
+# What tells the rows outside a subquery apart, where the values it reads of them don't (src/outer_rows.rs), and the subqueries
+# that DataFusion took and answered otherwise (src/correlated.rs). Made on Postgres 16.
+
+# (rows outside it that a UNION or a CASE makes of several types: each column has the type all its values fit)
+statement ok
+CREATE TABLE rt (id INT, big BIGINT, sm INT)
+
+statement ok
+INSERT INTO rt VALUES (1, 5000000000, 2), (2, 3, 2), (3, 7, 3), (4, NULL, 1)
+
+statement ok
+CREATE TABLE rv (id INT, big BIGINT)
+
+statement ok
+INSERT INTO rv VALUES (1, 5000000000), (2, 2), (3, 3), (4, 5000000000), (5, 1)
+
+query II
+SELECT q.id, l.id FROM (SELECT id, sm AS vv FROM rt UNION ALL SELECT id, big FROM rt) q, LATERAL (SELECT rv.id FROM rv WHERE rv.big = q.vv ORDER BY rv.id LIMIT 1) l ORDER BY 1, 2
+----
+1 1
+1 2
+2 2
+2 3
+3 3
+4 5
+
+query II
+SELECT q.id, (SELECT count(*) FROM rv WHERE rv.big = q.vv AND rv.id < q.id * 10) AS n FROM (SELECT id, CASE WHEN id > 1 THEN sm ELSE big END AS vv FROM rt) q ORDER BY 1
+----
+1 2
+2 1
+3 1
+4 1
+
+query I
+SELECT q.id FROM (SELECT id, sm AS vv FROM rt UNION ALL SELECT id, big FROM rt) q WHERE q.id NOT IN (SELECT rv.id FROM rv WHERE rv.big = q.vv) ORDER BY 1
+----
+1
+2
+3
+4
+4
+
+query II
+SELECT q.id, q.vv FROM (SELECT id, sm AS vv FROM rt UNION ALL SELECT id, big FROM rt) q WHERE NOT EXISTS (SELECT 1 FROM rv WHERE rv.big = q.vv OFFSET 1) ORDER BY 1, 2
+----
+1 2
+2 2
+2 3
+3 3
+3 7
+4 1
+4 NULL
+
+statement ok
+CREATE TABLE rf (id INT, f DOUBLE PRECISION)
+
+statement ok
+INSERT INTO rf VALUES (1, 1.5), (2, 'NaN'), (3, 1e30), (4, 1)
+
+query IR
+SELECT q.id, q.n FROM (SELECT id, 1 AS n FROM rt UNION ALL SELECT id, 1.5 FROM rt WHERE id < 3) q WHERE EXISTS (SELECT 1 FROM rf WHERE rf.f = q.n AND rf.id > 1) ORDER BY 1
+----
+1 1
+2 1
+3 1
+4 1
+
+query II
+SELECT q.id, rf.id FROM (SELECT id, 1 AS n FROM rt WHERE id = 1 UNION ALL SELECT id, 1.5 FROM rt WHERE id = 2) q JOIN rf ON rf.f = q.n ORDER BY 1, 2
+----
+1 4
+2 1
+
+query II
+SELECT q.id, (SELECT count(*) FROM rf WHERE rf.f > q.n) AS n FROM (SELECT id, CASE WHEN id = 1 THEN 1 ELSE 1.25 END AS n FROM rt) q ORDER BY 1
+----
+1 3
+2 3
+3 3
+4 3
+
+# (the row of the greatest number, by the outer row's key)
+statement ok
+CREATE TABLE ra (id INT, k INT, x INT)
+
+statement ok
+INSERT INTO ra VALUES (1, 1, 5), (3, 1, 0), (4, 2, 7), (6, NULL, 4), (7, 9, NULL)
+
+statement ok
+CREATE TABLE rb (id INT, k INT, y INT)
+
+statement ok
+INSERT INTO rb VALUES (1, 1, 3), (2, 1, 6), (3, 1, NULL), (4, 2, 8), (5, 2, 1), (6, NULL, 2)
+
+query II
+SELECT t.id, (SELECT s.id FROM (SELECT u.id, u.k, row_number() OVER (ORDER BY u.id DESC) AS r FROM rb u WHERE u.k = t.k) s WHERE s.r = 1) AS v FROM ra t ORDER BY 1
+----
+1 3
+3 3
+4 5
+6 NULL
+7 NULL
+
+query II
+SELECT t.id, (SELECT s.id FROM (SELECT u.id, row_number() OVER (ORDER BY u.id DESC) AS r FROM rb u WHERE u.k = t.k) s WHERE s.r = 2) AS v FROM ra t ORDER BY 1
+----
+1 2
+3 2
+4 4
+6 NULL
+7 NULL
+
+query II
+SELECT t.id, (SELECT s.id FROM (SELECT u.id, row_number() OVER (ORDER BY u.id) AS r FROM rb u WHERE u.y < t.x) s WHERE s.r = 1) AS v FROM ra t ORDER BY 1
+----
+1 1
+3 NULL
+4 1
+6 1
+7 NULL
+
+query I
+SELECT t.id FROM ra t WHERE (SELECT s.id FROM (SELECT u.id, row_number() OVER (PARTITION BY u.k ORDER BY u.id DESC) AS r FROM rb u WHERE u.k = t.k) s WHERE s.r = 1) = 3 ORDER BY 1
+----
+1
+3
+
+statement error 21000 more than one row returned by a subquery used as an expression
+SELECT t.id, (SELECT s.id FROM (SELECT u.id, row_number() OVER (ORDER BY u.id) AS r FROM rb u WHERE u.k = t.k) s WHERE s.r < 3) FROM ra t
+
+# (a FROM's item that isn't LATERAL reads the query's row outside it, not its neighbour of the same name)
+query II
+SELECT t.id, (SELECT count(*) FROM rb AS t JOIN (SELECT * FROM ra WHERE ra.k = t.k) x ON true) AS n FROM ra t ORDER BY 1
+----
+1 12
+3 12
+4 6
+6 0
+7 6
+
+query II
+SELECT t.id, (SELECT count(*) FROM rb AS t, LATERAL (SELECT * FROM ra WHERE ra.k = t.k) x) AS n FROM ra t WHERE t.k = 1 ORDER BY 1
+----
+1 8
+3 8
+
+query II
+SELECT t.id, q.n FROM ra t, LATERAL (SELECT count(*) AS n FROM rb WHERE EXISTS (SELECT 1 FROM ra WHERE ra.id = rb.id AND ra.x > t.id)) q ORDER BY 1
+----
+1 3
+3 3
+4 2
+6 1
+7 0
+
+query III
+SELECT t.id, x.n, x.k FROM ra t, LATERAL (SELECT t.id * 2 AS n, t.k FROM rb WHERE rb.k = t.k AND rb.y > 1) x ORDER BY 1, 2
+----
+1 2 1
+1 2 1
+3 6 1
+3 6 1
+4 8 2
+
+query II
+SELECT t.id, (SELECT max(x.id + x.g) FROM (SELECT g, t.id FROM generate_series(1, t.id) AS g) x) AS m FROM ra t ORDER BY 1
+----
+1 2
+3 6
+4 8
+6 12
+7 14
+
+# (values that equal and are not the same: each outer row has its own)
+statement ok
+CREATE TABLE ri (id INT, i INTERVAL, f DOUBLE PRECISION, j JSONB)
+
+statement ok
+INSERT INTO ri VALUES (1, '1 month', 0.0, '1'), (2, '30 days', -0.0, '1.0'), (3, '720 hours', 2, '{"a": 1}'), (4, NULL, NULL, '{"a": 1.0}'), (5, '1 day', 'NaN', NULL)
+
+statement ok
+CREATE TABLE ru (id INT, i INTERVAL, ts TIMESTAMP, j JSONB)
+
+statement ok
+INSERT INTO ru VALUES (1, '30 days', '2024-02-28', '1.0'), (2, '1 month', '2024-02-01', '1'), (3, '1 day', '2024-01-31', '{"a": 1}'), (4, NULL, NULL, NULL)
+
+query IT
+SELECT t.id, q.x::text AS x FROM ri t, LATERAL (SELECT TIMESTAMP '2024-02-01' + t.i AS x UNION ALL SELECT NULL) q WHERE q.x IS NOT NULL ORDER BY 1
+----
+1 2024-03-01 00:00:00
+2 2024-03-02 00:00:00
+3 2024-03-02 00:00:00
+5 2024-02-02 00:00:00
+
+query IT
+SELECT t.id, (SELECT max(u.ts + t.i) FROM ru u)::text AS m FROM ri t ORDER BY 1
+----
+1 2024-03-28 00:00:00
+2 2024-03-29 00:00:00
+3 2024-03-29 00:00:00
+4 NULL
+5 2024-02-29 00:00:00
+
+query II
+SELECT t.id, (SELECT count(*) FROM ru u WHERE atan2(t.f, -1) < 0 AND u.id > 1) AS n FROM ri t ORDER BY 1
+----
+1 0
+2 0
+3 0
+4 0
+5 0
+
+query IT
+SELECT t.id, q.x FROM ri t, LATERAL (SELECT t.j::text AS x UNION ALL SELECT 'n') q WHERE q.x <> 'n' ORDER BY 1
+----
+1 1
+2 1.0
+3 {"a": 1}
+4 {"a": 1.0}
+
+query II
+SELECT t.id, (SELECT count(*) FROM ru u WHERE u.j = t.j) AS n FROM ri t ORDER BY 1
+----
+1 2
+2 2
+3 1
+4 1
+5 0
+
+query II
+SELECT t.id, (SELECT count(*) FROM ru u WHERE u.i = t.i) AS n FROM ri t ORDER BY 1
+----
+1 2
+2 2
+3 2
+4 0
+5 1
+
+query II
+SELECT t.id, q.n FROM ri t, LATERAL (SELECT count(*) AS n FROM ru u WHERE u.j = t.j) q ORDER BY 1
+----
+1 2
+2 2
+3 1
+4 1
+5 0
+
+query II
+SELECT t.id, (SELECT u.id FROM ru u WHERE u.j = t.j ORDER BY u.id LIMIT 1) AS v FROM ri t ORDER BY 1
+----
+1 1
+2 1
+3 3
+4 3
+5 NULL
+
+# (a function that gives another value each time is called for each outer row, two alike too)
+statement ok
+CREATE TABLE rs (id INT, k INT)
+
+statement ok
+INSERT INTO rs VALUES (1, 1), (2, 1), (3, 1), (3, 1)
+
+statement ok
+CREATE SEQUENCE rsq
+
+query II
+SELECT count(DISTINCT q.n) AS d, count(*) AS n FROM rs t, LATERAL (SELECT nextval('rsq') AS n, t.k AS kk UNION ALL SELECT 0, 0) q
+----
+5 8
+
+query II
+SELECT count(DISTINCT g) AS d, count(*) AS n FROM (SELECT (SELECT gen_random_uuid()::text || max(u.y)::text FROM rb u WHERE u.y > t.k) AS g FROM rs t) q
+----
+4 4
+
+query II
+SELECT count(DISTINCT q.g) AS d, count(*) AS n FROM rs t, LATERAL (SELECT gen_random_uuid() AS g, u.y FROM rb u WHERE u.k = t.k) q
+----
+12 12
+
+query I
+SELECT count(*) AS n FROM rs t WHERE EXISTS (SELECT 1 FROM rb u WHERE u.k = t.k AND random() < 2)
+----
+4
+
+# (outer rows that a key tells apart, though a value of theirs may be another when it is read again)
+query I
+SELECT q.k FROM (SELECT k, avg(x) AS m FROM ra WHERE k IS NOT NULL GROUP BY k) q WHERE q.k NOT IN (SELECT u.id FROM rb u WHERE u.y < q.m) ORDER BY 1
+----
+1
+9
+
+query II
+SELECT q.k, (SELECT count(*) FROM rb u WHERE u.y < q.m) AS n FROM (SELECT k, avg(x / 3.0::double precision) AS m FROM ra GROUP BY k) q ORDER BY 1
+----
+1 0
+2 2
+9 0
+NULL 1
+
+statement ok
+CREATE TABLE rk (id INT PRIMARY KEY, x INT)
+
+statement ok
+INSERT INTO rk VALUES (1, 5), (3, 0), (4, 7), (6, 4), (7, NULL)
+
+query II
+SELECT q.id, (SELECT max(u.y) FROM rb u WHERE u.y < q.x) AS m FROM (SELECT id, x FROM rk ORDER BY id LIMIT 3) q ORDER BY 1
+----
+1 3
+3 NULL
+4 6
+
+# (NOT IN over rows picked by the outer row, a NULL on either side)
+query I
+SELECT t.id FROM ra t WHERE t.x NOT IN (SELECT u.y FROM rb u WHERE u.id < t.id) ORDER BY 1
+----
+1
+3
+
+query I
+SELECT t.id FROM ra t WHERE t.x NOT IN (SELECT u.y FROM rb u WHERE u.k = t.k) ORDER BY 1
+----
+4
+6
+7
+
+query I
+SELECT t.id FROM ra t WHERE NOT (t.k IN (SELECT u.k FROM rb u WHERE u.y > t.x)) ORDER BY 1
+----
+7
+
+# (a CASE's arm keeps its subquery to the rows that come to it)
+query II
+SELECT t.id, CASE WHEN EXISTS (SELECT 1 FROM rb u WHERE u.y < t.x) THEN (SELECT max(u.y / t.x) FROM rb u) ELSE -1 END AS v FROM ra t ORDER BY 1
+----
+1 1
+3 -1
+4 1
+6 2
+7 -1
+
+query I
+SELECT t.id FROM ra t WHERE CASE WHEN t.x <> 0 THEN EXISTS (SELECT 1 FROM rb u WHERE u.y / t.x > 0) ELSE t.id = 3 END ORDER BY 1
+----
+1
+3
+4
+6
+
+query IT
+SELECT t.id, CASE (SELECT count(*) FROM rb u WHERE u.k = t.k) WHEN 0 THEN 'none' WHEN 3 THEN (SELECT 'max ' || max(u.y) FROM rb u WHERE u.k = t.k) ELSE 'some' END AS v FROM ra t ORDER BY 1
+----
+1 max 6
+3 max 6
+4 some
+6 none
+7 none
+
+# (a GROUP BY that has one group for an outer row, and one that may have more)
+query II
+SELECT t.id, (SELECT count(*) FROM rb u WHERE u.k = t.k AND u.y < t.x GROUP BY u.k) AS n FROM ra t ORDER BY 1
+----
+1 1
+3 NULL
+4 1
+6 NULL
+7 NULL
+
+query II
+SELECT t.id, (SELECT sum(u.y) FROM rb u WHERE u.y < t.x AND u.k = 1 GROUP BY u.k) AS n FROM ra t ORDER BY 1
+----
+1 3
+3 NULL
+4 9
+6 3
+7 NULL
+
+query II
+SELECT t.id, (SELECT u.k FROM rb u WHERE u.id = t.id GROUP BY u.k HAVING count(*) > 0) AS n FROM ra t ORDER BY 1
+----
+1 1
+3 1
+4 2
+6 NULL
+7 NULL
+
+statement error 21000 more than one row returned by a subquery used as an expression
+SELECT t.id, (SELECT count(*) FROM rb u WHERE u.id <> t.id GROUP BY u.k) FROM ra t
+
+# (ANY and ALL beside a column of another type; beside GROUPING SETS; in a FULL JOIN's ON)
+query I
+SELECT t.id FROM (SELECT id, x::numeric + 0.5 AS n FROM ra) t WHERE t.n > ALL (SELECT u.y FROM rb u WHERE u.y < t.n) ORDER BY 1
+----
+1
+3
+4
+6
+7
+
+query I
+SELECT t.id FROM (SELECT id, x::bigint AS n FROM ra) t WHERE t.n = ANY (SELECT u.y + 1 FROM rb u WHERE u.id <> t.n) ORDER BY 1
+----
+4
+6
+
+query II
+SELECT t.k, max((SELECT count(*) FROM rb u WHERE u.k = t.k)) AS m FROM ra t GROUP BY ROLLUP (t.k) ORDER BY 1, 2
+----
+1 3
+2 2
+9 0
+NULL 0
+NULL 3
+
+query II
+SELECT t.id AS a, u.id AS b FROM ra t FULL JOIN rb u ON u.k = t.k AND t.x > (SELECT min(v.sm) FROM rt v WHERE v.id = t.k) ORDER BY 1, 2
+----
+1 1
+1 2
+1 3
+3 NULL
+4 4
+4 5
+6 NULL
+7 NULL
+NULL 6
+
+statement ok
+DROP TABLE rt
+
+statement ok
+DROP TABLE rv
+
+statement ok
+DROP TABLE rf
+
+statement ok
+DROP TABLE ra
+
+statement ok
+DROP TABLE rb
+
+statement ok
+DROP TABLE ri
+
+statement ok
+DROP TABLE ru
+
+statement ok
+DROP TABLE rs
+
+statement ok
+DROP TABLE rk
+
+statement ok
+DROP SEQUENCE rsq

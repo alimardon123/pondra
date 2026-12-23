@@ -85,6 +85,14 @@ SELECT i, CAST(n AS BOOLEAN) FROM ct ORDER BY i
 5 true
 6 false
 
+# (a CASE's WHEN is worked out on the rows no earlier one took, a cast around it or not)
+query IB
+SELECT id, CAST(CASE WHEN d = 0 THEN NULL WHEN 10 / d > 1 THEN 1 ELSE 0 END AS BOOLEAN) AS b FROM (VALUES (1, 0), (2, 2), (3, 20)) v(id, d) ORDER BY id
+----
+1 NULL
+2 true
+3 false
+
 query I
 SELECT i FROM ct WHERE CAST(n AS BOOLEAN) IS FALSE ORDER BY i
 ----
@@ -286,7 +294,13 @@ statement ok
 INSERT INTO as_text SELECT 6, 2.50
 
 statement ok
-INSERT INTO as_text VALUES (7, true), (8, 1e-7::float8), (9, DATE '2024-01-05')
+INSERT INTO as_text VALUES (7, true)
+
+statement ok
+INSERT INTO as_text VALUES (8, 1e-7::float8)
+
+statement ok
+INSERT INTO as_text VALUES (9, DATE '2024-01-05')
 
 query IT
 SELECT id, x FROM as_text ORDER BY id

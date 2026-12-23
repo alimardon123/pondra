@@ -264,7 +264,7 @@ query TI
 SELECT d::text, count(*) FROM jw GROUP BY d ORDER BY d
 ----
 18 1
-2.0 2
+2 2
 9 1
 
 # (its text sorts and compares as text, `d::text` in the list being d's name in Postgres; a cast to a number as one)
@@ -347,3 +347,119 @@ query T
 SELECT list_transform([1, 2], x -> 1 || 'a')
 ----
 [1a, 1a]
+
+# (a jsonb's text under a UNION is text, whatever stands beside it)
+statement ok
+CREATE TABLE texts_of(id int, d jsonb)
+
+statement ok
+INSERT INTO texts_of VALUES (1, '{"n": 2, "m": 10}'), (2, '{"n": 2.0, "m": 5}'), (3, '{"n": 10, "m": 9}'), (4, '{"m": 3}')
+
+query T
+SELECT x FROM (SELECT (d->'n')::text AS x FROM texts_of UNION ALL SELECT 'abc') q ORDER BY x
+----
+10
+2
+2.0
+abc
+NULL
+
+query T
+SELECT (d->'n')::text AS x FROM texts_of UNION SELECT (d->'m')::text FROM texts_of ORDER BY x
+----
+10
+2
+2.0
+3
+5
+9
+NULL
+
+query II
+SELECT count(DISTINCT x), count(*) FILTER (WHERE x > '10') FROM (SELECT (d->'n')::text AS x FROM texts_of UNION ALL SELECT (d->'m')::text FROM texts_of) q
+----
+6 5
+
+# (a CASE or a COALESCE of jsonb is one: compared, sorted, grouped and chosen from by its value)
+query I
+SELECT id FROM texts_of WHERE coalesce(d->'n', d->'m') > '3' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM texts_of WHERE CASE WHEN id = 1 THEN d->'m' ELSE d->'n' END > '3' ORDER BY id
+----
+1
+3
+
+query IT
+SELECT id, coalesce(d->'n', '3') AS c FROM texts_of ORDER BY c DESC, id
+----
+3 10
+4 3
+1 2
+2 2.0
+
+query I
+SELECT count(*) FROM texts_of GROUP BY coalesce(d->'n', '2') ORDER BY 1
+----
+1
+3
+
+query ITTT
+SELECT id, greatest(d->'n', d->'m') AS g, least(d->'n', d->'m', '4') AS l, nullif(d->'n', '2') AS n FROM texts_of ORDER BY g, id
+----
+4 3 3 NULL
+2 5 2.0 NULL
+1 10 2 NULL
+3 10 4 10
+
+query T
+SELECT coalesce(d->'k', '{"b":1,"a":2}') AS c FROM texts_of WHERE id = 1
+----
+{"a": 2, "b": 1}
+
+statement error 22P02 invalid input syntax for type json
+SELECT coalesce(d->'k', 'none') FROM texts_of
+
+# (a JSON number is a number to an integer's cast, rounded as a numeric is)
+query II
+SELECT (d->'n')::int AS i, ('-2.5'::jsonb)::bigint AS r FROM texts_of WHERE id = 2
+----
+2 -3
+
+# (jsonb before ANY and ALL of a list of them: by value, 2.0 being 2)
+query I
+SELECT id FROM texts_of WHERE d->'n' = ANY(ARRAY['2.0'::jsonb, '10'::jsonb, NULL]) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM texts_of WHERE d->'n' <> ALL(ARRAY['2.0'::jsonb, '9'::jsonb]) ORDER BY id
+----
+3
+
+query IBB
+SELECT id, d->'n' < ANY(ARRAY['3'::jsonb, '9'::jsonb]) AS lt, d->'n' >= ALL(ARRAY[d->'n', '9'::jsonb]) AS ge FROM texts_of ORDER BY id
+----
+1 true false
+2 true false
+3 false true
+4 NULL NULL
+
+# (`->` and `->>` before ANY and ALL)
+query I
+SELECT id FROM texts_of WHERE d->>'n' = ANY(ARRAY['2', '10']) ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM texts_of WHERE d->>'n' <> ALL(ARRAY['2', '10']) ORDER BY id
+----
+2
+
+statement ok
+DROP TABLE texts_of

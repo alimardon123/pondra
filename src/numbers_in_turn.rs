@@ -11,13 +11,14 @@
 //!   another's by the step's place in the plan: DataFusion merges projections, and `n + nextval('s')` over a subquery's
 //!   `nextval('s') AS n` are two numbers.
 //! - **VALUES are numbered row after row** (`rows_in_turn`): DataFusion plans a VALUES with an asynchronous call in it as
-//!   one-row projections run at once.
+//!   one-row projections run at once. How many each row takes is counted once, in a list that the rows after it add up (`before`):
+//!   counted again for each, a thousand rows' counts took their cube.
 //! - **A sort goes below the numbers** (`sorted_first`): DataFusion sorts what a projection worked out, so the numbers were
 //!   taken in the order the rows came in, and for the rows a LIMIT then dropped too. A sort by the numbers themselves stays.
 //!   `numbers_in_order.rs` keeps the rows in that order till they're numbered.
 
 use crate::optimize::{any_step, expr_up, exprs_mapped, plans_told, wants, Looks};
-use datafusion::arrow::array::{AsArray, ListArray, UInt64Array};
+use datafusion::arrow::array::{Array, AsArray, Int64Array, ListArray, UInt64Array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::config::ConfigOptions;
@@ -30,7 +31,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{cast, lit, when, Case, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Projection, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Sort, Values, Volatility};
 use datafusion::optimizer::AnalyzerRule;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// The name of `Numbers` in a plan, which no session has: a query can't call it.
 pub(crate) const NUMBERS: &str = "nextvals";
@@ -107,6 +108,20 @@ impl Count {
         self.sure += more.sure;
         self.maybe.extend(more.maybe);
     }
+}
+
+/// The first `rows` of `counts`, a list of how many numbers each row takes, added up.
+fn before(counts: Expr, rows: usize) -> Expr {
+    static BEFORE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+        Arc::new(pondra_base::columnar::function("nextvals_before", Signature::any(2, Volatility::Immutable), |_| DataType::Int64, |args, _| {
+            let (counts, rows) = (args[0].as_list::<i32>(), args[1].as_primitive::<Int64Type>());
+            Ok(Arc::new(Int64Array::from_iter_values((0..counts.len()).map(|at| {
+                let row = counts.value(at);
+                row.as_primitive::<Int64Type>().iter().take(rows.value(at) as usize).map(|n| n.unwrap_or(0).max(0)).sum::<i64>()
+            }))))
+        }))
+    });
+    BEFORE.call(vec![counts, lit(rows as i64)])
 }
 
 /// The numbers a row has taken of one sequence, as `nextval` names it.
@@ -241,8 +256,27 @@ fn branches(c: Case, taken: &mut Taken, all: Option<(&Taken, usize)>) -> Result<
     Ok(Expr::Case(Case { expr, when_then_expr, else_expr: thens.next().flatten() }))
 }
 
-/// A COALESCE: a row takes the numbers of its values up to the first that isn't NULL.
-fn first_there(f: ScalarFunction, taken: &mut Taken, all: Option<(&Taken, usize)>) -> Result<Expr> {
+/// Whether `e` is a constant that is NULL, or one that isn't; None for what a row says.
+fn constant(e: &Expr) -> Option<bool> {
+    match e {
+        Expr::Literal(v, _) => Some(v.is_null()),
+        Expr::Cast(c) => constant(&c.expr),
+        _ => None,
+    }
+}
+
+/// A COALESCE: a row takes the numbers of its values up to the first that isn't NULL. (A constant's row says nothing: `COALESCE(NULL,
+/// nextval('s'))`, as a client sends a key it has no value for, is the number.)
+fn first_there(mut f: ScalarFunction, taken: &mut Taken, all: Option<(&Taken, usize)>) -> Result<Expr> {
+    if f.args.iter().any(|a| constant(a) == Some(true)) && f.args.iter().any(|a| constant(a) != Some(true)) {
+        f.args.retain(|a| constant(a) != Some(true));
+    }
+    if let Some(there) = f.args.iter().position(|a| constant(a) == Some(false)) {
+        f.args.truncate(there + 1);
+    }
+    if f.args.len() == 1 {
+        return numbered(f.args.remove(0), taken, all);
+    }
     let (mut args, mut none): (Vec<Expr>, Vec<Expr>) = (vec![], vec![]);
     for a in f.args {
         let same = !a.is_volatile();
@@ -287,20 +321,54 @@ fn in_turn(plan: LogicalPlan, step: usize) -> Result<LogicalPlan> {
 }
 
 /// The rows of a VALUES, their numbers taken row after row: each column that calls `nextval` is one row's list of its
-/// values, all worked out in one step (`__calls_…`), of which each row of the others reads its own (`__row`).
+/// values, all worked out in one step (`__calls_…`), of which each row of the others reads its own (`__row`). Where rows differ in
+/// how many they take, a step below that one counts each (`__counts_…`).
 fn rows_in_turn(mut v: Values, step: usize) -> Result<LogicalPlan> {
-    let (all, mut taken) = (counted(v.values.iter().flatten())?, Taken::default());
-    let calls: Vec<bool> = (0..v.schema.fields().len()).map(|c| v.values.iter().any(|row| row[c].exists(|e| Ok(call(e, "nextval").is_some() || call(e, "currval").is_some())).unwrap_or(true))).collect();
-    for e in v.values.iter_mut().flatten() {
-        *e = numbered(std::mem::take(e), &mut taken, Some((&all, step)))?;
+    let rows = v.values.len();
+    let each = v.values.iter().map(|row| counted(row)).collect::<Result<Vec<Taken>>>()?;
+    let mut all = Taken::default(); // (what every row takes in all, sequence by sequence)
+    let (mut counts, mut listed): (Vec<Expr>, Vec<(Expr, Expr)>) = (vec![], vec![]); // (each such sequence, and its list's column)
+    for o in each.iter().flat_map(|t| &t.0) {
+        if all.of(&o.name).is_some() {
+            continue;
+        }
+        let of = |t: &Taken| t.of(&o.name).map(|o| o.count.clone()).unwrap_or_default();
+        let mut count = Count { sure: each.iter().map(|t| of(t).sure).sum(), maybe: vec![] };
+        if rows > 1 && each.iter().any(|t| !of(t).maybe.is_empty()) {
+            let name = format!("__counts_{}", all.0.len());
+            counts.push(make_array(each.iter().map(|t| Count { sure: 0, maybe: of(t).maybe }.expr()).collect()).alias(&name));
+            let column = Expr::Column(Column::from_name(name));
+            count.maybe.push(before(column.clone(), rows));
+            listed.push((o.name.clone(), column));
+        } else if rows == 1 {
+            count = of(&each[0]);
+        }
+        all.0.push(Of { count, ..o.clone() });
     }
-    if v.values.len() == 1 {
+    let calls: Vec<bool> = (0..v.schema.fields().len()).map(|c| v.values.iter().any(|row| row[c].exists(|e| Ok(call(e, "nextval").is_some() || call(e, "currval").is_some())).unwrap_or(true))).collect();
+    let mut taken = Taken::default();
+    for (at, row) in v.values.iter_mut().enumerate() {
+        for e in row.iter_mut() {
+            *e = numbered(std::mem::take(e), &mut taken, Some((&all, step)))?;
+        }
+        // (what the rows so far have taken: the counts' sum, and the numbers every row takes)
+        for o in &mut taken.0 {
+            if let Some((_, counts)) = listed.iter().find(|(name, _)| *name == o.name) {
+                o.count.maybe = vec![before(counts.clone(), at + 1)];
+            }
+        }
+    }
+    if rows == 1 {
         return Ok(LogicalPlan::Values(v));
     }
     let fields = v.schema.fields().clone();
     let named = |c: usize| format!("__calls_{c}");
     let lists = (0..fields.len()).filter(|c| calls[*c]).map(|c| make_array(v.values.iter().map(|row| cast(row[c].clone(), fields[c].data_type().clone())).collect()).alias(named(c)));
-    let lists = LogicalPlanBuilder::empty(true).project(lists.collect::<Vec<_>>())?.build()?;
+    let mut one = LogicalPlanBuilder::empty(true);
+    if !counts.is_empty() {
+        one = one.project(counts)?;
+    }
+    let lists = one.project(lists.collect::<Vec<_>>())?.build()?;
     let kept = fields.iter().zip(&calls).filter(|(_, called)| !**called).map(|(f, _)| f.clone()).chain([Arc::new(Field::new("__row", DataType::Int64, false))]).collect();
     let schema = Arc::new(DFSchema::from_unqualified_fields(kept, v.schema.metadata().clone())?);
     let rows = v.values.into_iter().zip(1i64..).map(|(row, n)| row.into_iter().zip(&calls).filter(|(_, called)| !**called).map(|(e, _)| e).chain([lit(n)]).collect()).collect();
@@ -384,5 +452,35 @@ impl AnalyzerRule for NumbersInTurn {
             in_turn(plan, step - 1).map(Transformed::yes)
         })
         .data()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optimize::any_expr;
+    use datafusion::common::ScalarValue;
+    use datafusion::prelude::SessionContext;
+
+    /// Rows that may each take a number or none, a thousand in one statement: each says what the ones before it took in a
+    /// few words, not in all of theirs.
+    #[tokio::test]
+    async fn a_long_values_list_grows_by_a_few_words_a_row() {
+        let ctx = SessionContext::new();
+        let nextval = datafusion::logical_expr::create_udf("nextval", vec![DataType::Utf8], DataType::Int64, datafusion::logical_expr::Volatility::Volatile, Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))));
+        ctx.register_udf(nextval);
+        let mut words = vec![];
+        for rows in [100, 1_000] {
+            let row = |n: usize| format!("({n}, CASE WHEN random() < 0.5 THEN nextval('s') ELSE 0 END)");
+            let sql = format!("SELECT * FROM (VALUES {}) v", (0..rows).map(row).collect::<Vec<_>>().join(", "));
+            let plan = NumbersInTurn.analyze(ctx.state().create_logical_plan(&sql).await.unwrap(), &ConfigOptions::default()).unwrap();
+            let mut count = 0;
+            any_step(&plan, &mut |p| any_expr(p, &mut |_| {
+                count += 1;
+                false
+            }));
+            words.push(count);
+        }
+        assert!(words[1] < 11 * words[0] && words[1] < 100_000, "{words:?}");
     }
 }

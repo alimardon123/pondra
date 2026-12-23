@@ -67,16 +67,16 @@ impl PhysicalOptimizerRule for Checked {
 /// filter and a MATCH_RECOGNIZE DEFINE's. Every expression worked out outside a plan is planned here (12-07 audit H1: a
 /// keyed UPDATE by its key and a CHECK wrapped round where a query refused).
 pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
-    Ok(checked(&session.create_physical_expr(e, schema)?, schema.as_arrow())?.data)
+    Ok(checked(&session.create_physical_expr(e, schema)?, schema.as_arrow(), false)?.data)
 }
 
 /// `e` with each `+`, `-` and `*` in it checked, and each negation (a column's `-x`, whose BIGINT -9223372036854775808
 /// DataFusion's negation wraps round to itself), over `schema`'s rows. Where DataFusion proved `e` never NULL and can't
 /// prove the checked one (a CASE's proof sees through a `NegativeExpr` only: `CASE WHEN x IS NOT NULL THEN -x ELSE 0
-/// END`), the checked one is `Proven`.
-pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    // (and each AND's and OR's parts worked out on the rows the others leave, where one may fail)
-    let t = arithmetic_checked(e)?.transform_data(|e| crate::undecided::in_turn(e, schema))?;
+/// END`), the checked one is `Proven`. And each AND's and OR's parts are worked out on the rows the others leave, where one may
+/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count).
+fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+    let t = arithmetic_checked(e)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
     if t.transformed && !e.nullable(schema)? && t.data.nullable(schema)? {
         return Ok(Transformed::yes(Arc::new(Proven(t.data))));
     }
@@ -308,11 +308,18 @@ fn bigints(l: &ColumnarValue, r: &ColumnarValue, f: impl Fn(i64, i64) -> (i64, b
 fn all<'a>(es: impl IntoIterator<Item = &'a Arc<dyn PhysicalExpr>>, schema: &Schema, any: &mut bool) -> Result<Exprs> {
     es.into_iter()
         .map(|e| {
-            let t = checked(e, schema)?;
+            let t = checked(e, schema, false)?;
             *any |= t.transformed;
             Ok(t.data)
         })
         .collect()
+}
+
+/// A filter's condition, checked as `all`'s are: only the rows it is true on count.
+fn condition(e: &Arc<dyn PhysicalExpr>, schema: &Schema, any: &mut bool) -> Result<Arc<dyn PhysicalExpr>> {
+    let t = checked(e, schema, true)?;
+    *any |= t.transformed;
+    Ok(t.data)
 }
 
 /// `p` rebuilt with its expressions checked, where it has any arithmetic: a node with nothing to check comes back as `p` itself,
@@ -327,7 +334,7 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
         let named = es.into_iter().zip(x.expr()).map(|(e, old)| ProjectionExpr::new(e, old.alias.clone()));
         Arc::new(ProjectionExec::try_new_with_schema_metadata(named, Arc::clone(x.input()), &x.schema())?)
     } else if let Some(x) = p.downcast_ref::<FilterExec>() {
-        let e = all([x.predicate()], &x.input().schema(), &mut any)?.remove(0);
+        let e = condition(x.predicate(), &x.input().schema(), &mut any)?;
         if !any {
             return Ok(Transformed::no(p));
         }
@@ -335,7 +342,7 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
     } else if let Some(x) = p.downcast_ref::<AggregateExec>() {
         let (g, rows, input) = (x.group_expr(), x.input().schema(), x.input_schema());
         let groups = all(g.expr().iter().map(|(e, _)| e), &rows, &mut any)?;
-        let filters: Vec<Option<Arc<dyn PhysicalExpr>>> = x.filter_expr().iter().map(|f| f.as_ref().map(|f| all([f], &input, &mut any).map(|mut v| v.remove(0))).transpose()).collect::<Result<_>>()?;
+        let filters: Vec<Option<Arc<dyn PhysicalExpr>>> = x.filter_expr().iter().map(|f| f.as_ref().map(|f| condition(f, &input, &mut any)).transpose()).collect::<Result<_>>()?;
         let aggregates = x
             .aggr_expr()
             .iter()
@@ -349,7 +356,7 @@ fn node(p: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Transformed
                     .args
                     .iter()
                     .map(|e| {
-                        let t = checked(e, &input)?;
+                        let t = checked(e, &input, false)?;
                         here |= t.transformed;
                         Ok(match filter {
                             Some(f) if t.transformed && !is_volatile(f) => Arc::new(CaseExpr::try_new(None, vec![(Arc::clone(f), t.data)], None)?) as Arc<dyn PhysicalExpr>,
@@ -468,7 +475,7 @@ fn repartitions(config: &ConfigOptions) -> bool {
 }
 
 fn join_filter(f: &JoinFilter, any: &mut bool) -> Result<JoinFilter> {
-    let e = all([f.expression()], f.schema(), any)?.remove(0);
+    let e = condition(f.expression(), f.schema(), any)?;
     Ok(JoinFilter::new(e, f.column_indices().to_vec(), Arc::clone(f.schema())))
 }
 

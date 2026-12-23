@@ -6,16 +6,27 @@
 //!   object's in the order jsonb keeps them. (An empty array is less than any single value: Postgres's own exception.)
 //! - `pondra_jsonb_same(x)`: a text that two values share where jsonb's `=` takes them for one. It is the value's own, but
 //!   for a number's last zeros after the point: only a text with a point in it is read.
+//!
+//! Of a list of jsonb each gives a list of its items' keys (`doc->'n' = ANY(ARRAY[…])`).
+//!
+//! A CASE, COALESCE or NULLIF of jsonb is one too, which DataFusion gives no mark: `CHOSEN` puts `pondra_is_jsonb(x)` around it,
+//! which answers `x` marked, and makes GREATEST and LEAST `pondra_jsonb_greatest` and `pondra_jsonb_least`, by the first key.
+//! And a JSON number cast to a whole one is read as a number, not as an integer's text: `INTEGERS`.
 
+use crate::casts::CastReader;
+use crate::column_types::{mark, named};
+use crate::order_keys::best_by;
 use crate::pg_functions::MARK;
-use crate::pg_json_make::{as_text, jsonb_text, parse, text_at, write, Node};
-use datafusion::arrow::array::{Array, ArrayRef, BinaryBuilder, StringBuilder};
+use crate::pg_json_make::{as_text, is_json_field, jsonb_text, parse, text_at, write, Node};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, ListArray, StringBuilder};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use pondra_base::columnar::{function, with_field};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Whether a column or a value is a jsonb. (`doc::int` keeps the mark of what it casts, and is none: `casts::plain_text`.)
 pub fn is(f: &Field) -> bool { f.data_type().is_string() && f.metadata().get(MARK).is_some_and(|m| m == "jsonb") }
@@ -28,6 +39,96 @@ pub fn quoted(e: &Expr) -> Option<Result<Expr>> {
         Expr::Cast(c) if c.field.data_type().is_string() => quoted(&c.expr),
         _ => None,
     }
+}
+
+/// A CASE, or a call that answers with one of its arguments, whose values are jsonb: one itself, a quoted text among the values read
+/// as one. In `TextCasts`' walk, from the inside out.
+pub const CHOSEN: CastReader = CastReader { takes: chooses, read: chosen };
+
+/// `CHOSEN`'s functions, `pondra_is_jsonb` first: `x` as it is, marked.
+static CHOICES: LazyLock<[Arc<ScalarUDF>; 3]> = LazyLock::new(|| {
+    let marked = |f: Field| named("jsonb").map_or(f.clone(), |t| mark(f, t));
+    let best = |name, greatest| {
+        with_field(name, Signature::variadic_any(Volatility::Immutable), |_| DataType::Utf8, move |f, _| marked(f), move |columns, rows| {
+            best_by(keys, &columns.iter().map(as_text).collect::<Result<Vec<_>>>()?, rows, greatest)
+        })
+    };
+    let one = with_field("pondra_is_jsonb", Signature::any(1, Volatility::Immutable), |t| t[0].clone(), move |f, _| marked(f), |x, _| Ok(x[0].clone()));
+    [one, best("pondra_jsonb_greatest", true), best("pondra_jsonb_least", false)].map(Arc::new)
+});
+
+/// What the two readers write, for a session: a cluster's members read a plan's functions by name.
+pub fn written() -> impl Iterator<Item = &'static Arc<ScalarUDF>> { CHOICES.iter().chain(std::iter::once(&*INTEGER)) }
+
+/// `(doc->'n')::int`: a number with a point in it rounded as Postgres rounds a numeric, `2.0` being 2. In `TextCasts`' walk.
+pub const INTEGERS: CastReader = CastReader { takes: |e| to_integer(e).is_some(), read: integer };
+
+/// `pondra_json_integer(x)`: a JSON number's text as a whole number's; any other text as it is.
+static INTEGER: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| {
+    Arc::new(function("pondra_json_integer", Signature::any(1, Volatility::Immutable), |_| DataType::Utf8, |x, _| pointed(&as_text(&x[0])?, |s| Ok(whole(s)))))
+});
+
+fn to_integer(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Cast(c) if c.field.data_type().is_integer() => Some(&c.expr),
+        Expr::TryCast(c) if c.field.data_type().is_integer() => Some(&c.expr),
+        _ => None,
+    }
+}
+
+fn integer(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if !to_integer(&e).is_some_and(|x| x.to_field(schema).is_ok_and(|(_, f)| f.data_type().is_string() && is_json_field(&f))) {
+        return Ok(Transformed::no(e));
+    }
+    e.map_children(|x| Ok(Transformed::yes(INTEGER.call(vec![x]))))
+}
+
+fn whole(text: &str) -> Cow<'_, str> {
+    let Some((n, fraction)) = text.split_once('.') else { return Cow::Borrowed(text) };
+    let digits = n.strip_prefix('-').unwrap_or(n);
+    if digits.is_empty() || !digits.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
+        return Cow::Borrowed(text); // (a string or a list with a point in it)
+    }
+    if fraction.as_bytes().first() < Some(&b'5') {
+        return Cow::Borrowed(n);
+    }
+    let mut up = format!("0{digits}").into_bytes();
+    let last = up.iter().rposition(|d| *d != b'9').unwrap_or(0);
+    up[last] += 1;
+    up[last + 1..].fill(b'0');
+    let (sign, up) = (if n.starts_with('-') { "-" } else { "" }, String::from_utf8_lossy(&up));
+    Cow::Owned(format!("{sign}{}", up.strip_prefix('0').unwrap_or(&up)))
+}
+
+fn chooses(e: &Expr) -> bool {
+    match e {
+        Expr::Case(_) => true,
+        Expr::ScalarFunction(f) => matches!(f.func.name(), "coalesce" | "nullif" | "greatest" | "least"),
+        _ => false,
+    }
+}
+
+fn chosen(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    if !chooses(&e) {
+        return Ok(Transformed::no(e));
+    }
+    // (a CASE among the values that is a jsonb is marked by now, so none is asked its type)
+    let one = |e: &Expr| !matches!(e, Expr::Case(_)) && e.to_field(schema).is_ok_and(|(_, f)| is(&f));
+    let text = |e: &Expr| matches!(e, Expr::Literal(v, None) if v.is_null() || v.data_type().is_string());
+    let mut values = crate::quoted::alike(&mut e).pop().unwrap_or_default(); // (a CASE's answers come last)
+    if values.iter().all(|v| text(v)) || !values.iter().all(|v| text(v) || one(v)) {
+        return Ok(Transformed::no(e));
+    }
+    for v in values.iter_mut().filter(|v| text(v)) {
+        if let Some(read) = quoted(v) {
+            **v = read?;
+        }
+    }
+    Ok(Transformed::yes(match e {
+        Expr::ScalarFunction(f) if f.func.name() == "greatest" => CHOICES[1].call(f.args),
+        Expr::ScalarFunction(f) if f.func.name() == "least" => CHOICES[2].call(f.args),
+        e => CHOICES[0].call(vec![e]),
+    }))
 }
 
 /// `pondra_jsonb_key` and `pondra_jsonb_same` (the module's doc).
@@ -47,12 +148,23 @@ impl ScalarUDFImpl for OfJsonb {
 
     fn signature(&self) -> &Signature { &self.signature }
 
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(if self.orders { DataType::Binary } else { DataType::Utf8 }) }
+    fn return_type(&self, of: &[DataType]) -> Result<DataType> {
+        let one = if self.orders { DataType::Binary } else { DataType::Utf8 };
+        Ok(if matches!(of[0], DataType::List(_)) { DataType::new_list(one, true) } else { one })
+    }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let once = matches!(args.args[0], ColumnarValue::Scalar(_));
-        let texts = as_text(&args.args[0].to_array(1)?)?;
-        let made = if self.orders { keys(&texts)? } else { sames(&texts)? };
+        let of = |texts: &ArrayRef| if self.orders { keys(&as_text(texts)?) } else { sames(&as_text(texts)?) };
+        let x = args.args[0].to_array(1)?;
+        let made = match x.as_list_opt::<i32>() {
+            // (a list of them, whose items have no mark)
+            Some(l) => {
+                let items = of(l.values())?;
+                Arc::new(ListArray::new(Arc::new(Field::new_list_field(items.data_type().clone(), true)), l.offsets().clone(), items, l.nulls().cloned()))
+            }
+            None => of(&x)?,
+        };
         Ok(if once { ColumnarValue::Scalar(ScalarValue::try_from_array(&made, 0)?) } else { ColumnarValue::Array(made) })
     }
 }
@@ -138,21 +250,24 @@ fn number_into(out: &mut Vec<u8>, n: &str) {
     }
 }
 
-fn sames(texts: &ArrayRef) -> Result<ArrayRef> {
+fn sames(texts: &ArrayRef) -> Result<ArrayRef> { pointed(texts, same) }
+
+/// Each of `texts` with a point in it as `read` has it, the others as they are.
+fn pointed(texts: &ArrayRef, read: fn(&str) -> Result<Cow<'_, str>>) -> Result<ArrayRef> {
     if (0..texts.len()).all(|i| texts.is_null(i) || !text_at(texts, i).contains('.')) {
         return Ok(cast(texts, &DataType::Utf8)?); // (the type it says: its texts may be views)
     }
     let mut out = StringBuilder::new();
     for i in 0..texts.len() {
-        out.append_option((!texts.is_null(i)).then(|| same(text_at(texts, i))).transpose()?);
+        out.append_option((!texts.is_null(i)).then(|| match text_at(texts, i) {
+            s if s.contains('.') => read(s),
+            s => Ok(Cow::Borrowed(s)),
+        }).transpose()?);
     }
     Ok(Arc::new(out.finish()))
 }
 
 fn same(text: &str) -> Result<Cow<'_, str>> {
-    if !text.contains('.') {
-        return Ok(Cow::Borrowed(text));
-    }
     let (mut node, mut out) = (parse(text)?, String::new());
     trimmed(&mut node);
     Ok(match write(&mut out, &node) {
@@ -230,6 +345,13 @@ mod tests {
                 assert_eq!(keys.value(i).cmp(keys.value(j)), a.cmp(b), "{x} beside {y}");
                 assert_eq!(sames.value(i) == sames.value(j), a == b, "{x} beside {y}");
             }
+        }
+    }
+
+    #[test]
+    fn a_json_number_is_rounded_as_a_numeric_is() {
+        for (text, as_integer) in [("2", "2"), ("2.0", "2"), ("2.49", "2"), ("2.5", "3"), ("-2.5", "-3"), ("0.5", "1"), ("9.9", "10"), ("-0.4", "-0"), ("99.5", "100"), (r#""2.5""#, r#""2.5""#), ("[1.5]", "[1.5]")] {
+            assert_eq!(whole(text), as_integer);
         }
     }
 

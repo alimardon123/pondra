@@ -1413,6 +1413,7 @@ mod duck {
         fn name(&self) -> &str { "entropy" }
         fn signature(&self) -> &Signature { &self.0 }
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
+        fn default_value(&self, _: &DataType) -> Result<ScalarValue> { Ok(ScalarValue::Float64(Some(0.0))) } // (what a join gives a row with no value)
         fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
             let key = args.expr_fields.first().map_or(DataType::Null, |f| f.data_type().clone());
             Ok(Box::new(Bits(Counted { key, counts: HashMap::new() })))
