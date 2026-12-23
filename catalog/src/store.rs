@@ -2985,24 +2985,30 @@ impl Lake {
 
     /// `open`, a reader polling the bucket every `poll` (`READER_POLL`, or `READER_ONE_SNAPSHOT` for a guest's one statement).
     pub async fn open_polled(url: &str, writer: bool, streamed: bool, poll: Duration, node: Arc<NodeState>) -> Result<Arc<Lake>> {
-        Self::open_with(url, writer, streamed, poll, None, node).await
+        Self::open_with(url, writer, streamed, poll, None, None, node).await
+    }
+
+    /// The lake at `url` for a leader that lives for one statement: over the catalog's `view` it may go on from
+    /// (`kv::proven`), or with none as `open` opens it for a writer.
+    pub async fn open_as(url: &str, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+        Self::open_with(url, true, false, READER_POLL, None, view, node).await
     }
 
     /// A reader of the lake at `url` (a memory URL whose store is given: `memory_lake::give`) whose catalog is `kv`, a node's
     /// over `kv::remote` for a joined page (designs/l2-page-joins-cluster.md, J5). Nothing polls `kv`, and the lake's torn
     /// move is not checked here: the node that serves the catalog checks it.
     pub async fn open_on(url: &str, streamed: bool, kv: Arc<dyn Kv>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
-        Self::open_with(url, false, streamed, READER_POLL, Some(kv), node).await
+        Self::open_with(url, false, streamed, READER_POLL, Some(kv), None, node).await
     }
 
-    /// `open_polled` and `open_on`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's store.
-    /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
-        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, node))
+    /// `open_polled`, `open_on` and `open_as`: a reader's catalog is `given` when one is, else `kv::reader` on the lake's
+    /// store; a writer's is `kv::leader` over `view`. (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
+    fn open_with<'a>(url: &'a str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Arc<Lake>>> {
+        Box::pin(Self::open_with_body(url, writer, streamed, poll, given, view, node))
     }
 
     /// `open_with`'s body, as its box polls it.
-    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
+    async fn open_with_body(url: &str, writer: bool, streamed: bool, poll: Duration, given: Option<Arc<dyn Kv>>, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         let (url, store, bucket) = open_store(url, Some(&node.reaches))?;
         // (what the lake reads and writes, counted into its node's metrics: `Counted`)
         let (store, bucket) = (counted(store, &node.metrics), bucket.map(|(root, whole)| (root, counted(whole, &node.metrics))));
@@ -3032,12 +3038,13 @@ impl Lake {
         // The catalog's own files go on the SSD tier too (next to the lake's objects), so catalog
         // reads — the leader's, a new node's, a reader's without a live leader — are local.
         let cache_dir = disk.as_ref().map(|d| d.dir.with_extension("catalog"));
-        let check_torn = given.is_none();
+        // (a view was checked for the torn move where it was made, `kv::view`)
+        let check_torn = given.is_none() && view.is_none();
         let opening = async {
             Ok::<_, anyhow::Error>(match writer {
                 true => {
                     let t0 = Instant::now();
-                    let kv = kv::writer(store.clone(), &url, cache_dir, local, node.clone()).await?;
+                    let kv = kv::leader(view, store.clone(), &url, cache_dir, local, node.clone()).await?;
                     trace_since("the catalog's writer open", t0);
                     Catalog::writer(kv, t0, &node).await?
                 }
@@ -5532,6 +5539,9 @@ impl Catalog {
         self.closing.store(true, Relaxed);
         Ok(self.kv.close().await?)
     }
+
+    /// The number of its log's last file (`Kv::log_end`).
+    pub fn log_end(&self) -> Option<u64> { self.kv.log_end() }
 
     /// Has its own node's stop closed it (`close`)? Then a read or write that fails was cut by the stop, not gone wrong.
     pub fn closed(&self) -> bool { self.closing.load(Relaxed) }

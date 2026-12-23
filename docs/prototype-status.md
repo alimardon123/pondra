@@ -1721,6 +1721,8 @@ Python library, at its defaults, one writer): one-row commits one after another,
 - PyIceberg and pypaimon send each file, however small, in three requests; with one each, Iceberg is about $25 and Paimon $121.
 - Iceberg reads two files for each small commit until something compacts them. Hudi's Python package only reads, so it isn't here.
 - Three Pondra nodes at a steady 500 rows a second: 3.3 writes and 17 reads a second, about $54 a month (ADR-095; $144 before).
+- With no node, a new `pondra sql` for each statement: a `count(*)` over 1,000,000 rows is 3 lists and 4 reads; an `INSERT` of one row is
+  5 lists, 12 reads and 7 writes, 1.9 s with R2's delays (20 reads, 12 writes and 4.6 s before ADR-094).
 
 ## The old limit, in plain words
 
