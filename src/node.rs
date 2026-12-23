@@ -15721,7 +15721,8 @@ mod tests {
                 puts.insert(table_key(&parent), json(&p));
             }
         }
-        m.kept_for = m.links().find(|k| k.references.as_ref().is_some_and(|(p, _)| p == child)).map(|k| k.id.clone()).or(m.kept_for);
+        let own = m.links().find(|k| k.references.as_ref().is_some_and(|(p, _)| p == child)).map(|k| k.id.clone());
+        m.kept_for = own.or(m.kept_for);
         puts.insert(table_key(child), json(&m));
         app.lake.cat.commit(puts.into_iter().collect(), &[]).await.unwrap();
     }
@@ -15803,6 +15804,16 @@ mod tests {
             run("UPDATE kp SET id = 3 WHERE id = 2").await.unwrap(); // (the key's column is not set: nothing to look for)
             run("UPDATE kp SET u = 9 WHERE id = 3").await.unwrap();
 
+            // (an upsert the leader checks, from a node that sends `rules: None`: row 1 of `kp` gets another `u`, the one `kc` names)
+            let upsert = {
+                use datafusion::arrow::array::{ArrayRef, Int64Array};
+                let cols = vec![("id", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef), ("u", std::sync::Arc::new(Int64Array::from(vec![9])) as ArrayRef)];
+                let batch = datafusion::arrow::record_batch::RecordBatch::try_from_iter(cols).unwrap();
+                let src = crate::log::Src { producer: "upsert-kp".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
+                let by = crate::log::WorkedBy { rules: None, placed: None, ..Default::default() };
+                crate::constraints::leader(app.lake.clone(), app.seq.clone().expect("the leader's sequencer"), "kp".into(), src, batch, vec![], by).await
+            };
+            fk_words(&upsert.err().expect("refused: the key kc names would go"));
             run("CREATE TABLE tp (id BIGINT PRIMARY KEY, t VARCHAR UNIQUE)").await.unwrap();
             run(r"INSERT INTO tp VALUES (1, 'it''s a\b')").await.unwrap();
             run("CREATE TABLE tc (id BIGINT PRIMARY KEY, tt VARCHAR REFERENCES tp (t) NOT ENFORCED)").await.unwrap();
@@ -15810,6 +15821,65 @@ mod tests {
             enforce(&app, "tc").await;
             fk_words(&run("DELETE FROM tp WHERE id = 1").await.unwrap_err());
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM ca LEFT ANTI JOIN ap ON ap.id = ca.pid").await.unwrap(), "0");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The rest of the shapes an enforced key takes: a two-column key (a child NULL in one column names nothing, one with both does),
+    /// an INT child of a BIGINT key and of a DOUBLE UNIQUE (5 names 5.0, so 5.7 beside it may go), a child with SEQUENCE BY, and an
+    /// append child whose two rows name one parent, where one child going is not enough. Each parent's DELETE is refused by name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn more_shapes_of_an_enforced_key_hold_its_parent() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            // (a two-column key: the child with NULL in `b` holds nothing, the one with both holds the parent row)
+            run("CREATE TABLE m (a BIGINT, b BIGINT, PRIMARY KEY (a, b))").await.unwrap();
+            run("INSERT INTO m VALUES (1, 1), (1, 2), (2, 1)").await.unwrap();
+            run("CREATE TABLE mc (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, FOREIGN KEY (a, b) REFERENCES m (a, b) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO mc VALUES (1, 1, NULL), (2, 2, 1)").await.unwrap();
+            enforce(&app, "mc").await;
+            fk_words(&run("DELETE FROM m WHERE a = 2 AND b = 1").await.unwrap_err());
+            run("DELETE FROM m WHERE a = 1 AND b = 1").await.unwrap();
+            // (an INT child of a BIGINT key: its value is the key's, so the key of 1 is named)
+            run("CREATE TABLE ib (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO ib VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE ic (id BIGINT PRIMARY KEY, pid INT REFERENCES ib (id) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO ic VALUES (1, 1)").await.unwrap();
+            enforce(&app, "ic").await;
+            fk_words(&run("DELETE FROM ib WHERE id = 1").await.unwrap_err());
+            run("DELETE FROM ib WHERE id = 2").await.unwrap();
+            // (an INT child of a DOUBLE UNIQUE: 5 names 5.0 and not 5.7, which may go)
+            run("CREATE TABLE dp (id BIGINT PRIMARY KEY, d DOUBLE UNIQUE)").await.unwrap();
+            run("INSERT INTO dp VALUES (1, 5.0), (2, 5.7)").await.unwrap();
+            run("CREATE TABLE dc (id BIGINT PRIMARY KEY, dd INT REFERENCES dp (d) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO dc VALUES (1, 5)").await.unwrap();
+            enforce(&app, "dc").await;
+            fk_words(&run("DELETE FROM dp WHERE id = 1").await.unwrap_err());
+            run("DELETE FROM dp WHERE id = 2").await.unwrap();
+            // (a child with SEQUENCE BY: its order column changes nothing about the parent it names)
+            run("CREATE TABLE sp (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO sp VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE sc (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES sp (id) NOT ENFORCED, ts BIGINT) SEQUENCE BY ts").await.unwrap();
+            run("INSERT INTO sc VALUES (1, 1, 5)").await.unwrap();
+            enforce(&app, "sc").await;
+            fk_words(&run("DELETE FROM sp WHERE id = 1").await.unwrap_err());
+            run("DELETE FROM sc WHERE id = 1").await.unwrap();
+            run("DELETE FROM sp WHERE id = 1").await.unwrap();
+            // (an append child, two rows naming one parent: the parent goes only once neither names it)
+            run("CREATE TABLE ep (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO ep VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE ea (id BIGINT, pid BIGINT REFERENCES ep (id) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO ea VALUES (1, 1), (2, 1)").await.unwrap();
+            enforce(&app, "ea").await;
+            fk_words(&run("DELETE FROM ep WHERE id = 1").await.unwrap_err());
+            run("DELETE FROM ea WHERE id = 1").await.unwrap();
+            fk_words(&run("DELETE FROM ep WHERE id = 1").await.unwrap_err());
+            run("DELETE FROM ea WHERE id = 2").await.unwrap();
+            run("DELETE FROM ep WHERE id = 1").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM mc LEFT ANTI JOIN m ON m.a = mc.a AND m.b = mc.b WHERE mc.a IS NOT NULL AND mc.b IS NOT NULL").await.unwrap(), "0");
             marks.abort();
         }
         .await
@@ -15936,6 +16006,17 @@ mod tests {
         .await
     }
 
+    /// One statement in a transaction of its own in session `session`: BEGIN, the statement, COMMIT. A refused statement is rolled
+    /// back and its error is the answer, as a client that sends a COMMIT after the error would see it; a COMMIT may refuse too.
+    async fn one_txn(app: &crate::app::App, session: &str, sql: &str) -> anyhow::Result<()> {
+        in_session(app, session, "BEGIN").await?;
+        if let Err(e) = in_session(app, session, sql).await {
+            let _ = in_session(app, session, "ROLLBACK").await;
+            return Err(e);
+        }
+        in_session(app, session, "COMMIT").await
+    }
+
     /// A child's write and its parent's delete raced key by key never both land: each answer is in, 23503 or 40001, and at the end
     /// the children that were acknowledged are there, the parents acknowledged gone are gone, and no child names a parent that is gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -15947,23 +16028,54 @@ mod tests {
             node_write(&app, &node, "INSERT INTO p SELECT range + 1 AS id FROM range(200)", None).await.unwrap();
             node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)", None).await.unwrap();
             enforce(&app, "c").await;
-            let (mut kids, mut gone) = (0i64, 0i64);
+            // (a second child table, append, with no key: its rows come by a MERGE)
+            node_write(&app, &node, "CREATE TABLE ca (id BIGINT, pid BIGINT REFERENCES p NOT ENFORCED)", None).await.unwrap();
+            enforce(&app, "ca").await;
+            let (mut kids, mut gone, mut moved) = (0i64, 0i64, 0i64);
+            let mut tally = std::collections::BTreeMap::<String, usize>::new();
             for k in 1..=200i64 {
-                let (child, parent) = (format!("INSERT INTO c VALUES ({k}, {k})"), format!("DELETE FROM p WHERE id = {k}"));
-                let (a, b) = tokio::join!(node_write(&app, &node, &child, None), node_write(&app, &node, &parent, None));
-                let code = |r: &anyhow::Result<serde_json::Value>| r.as_ref().err().map(|e| crate::codes::of(e).to_string());
-                let (ca, cb) = (code(&a), code(&b));
-                for got in [&ca, &cb].into_iter().flatten() {
-                    assert!(got == "23503" || got == "40001", "{k}: {got}");
+                // (the child by turns: a plain INSERT, one in a transaction of its own, a MERGE into `ca`; the parent by turns: a plain
+                // DELETE, one in a transaction of its own, a key UPDATE. Each pair races, as two clients of one door would)
+                let child = async {
+                    match k % 3 {
+                        0 => node_write(&app, &node, &format!("INSERT INTO c VALUES ({k}, {k})"), None).await.map(|_| ()),
+                        1 => one_txn(&app, &format!("kid-{k}"), &format!("INSERT INTO c VALUES ({k}, {k})")).await,
+                        _ => node_write(&app, &node, &format!("MERGE INTO ca USING (SELECT {k} AS id) s ON ca.id = s.id WHEN NOT MATCHED THEN INSERT VALUES ({k}, {k})"), None).await.map(|_| ()),
+                    }
+                };
+                let parent = async {
+                    let sql = format!("DELETE FROM p WHERE id = {k}");
+                    match (k / 3) % 3 {
+                        0 => node_write(&app, &node, &sql, None).await.map(|_| ()),
+                        1 => one_txn(&app, &format!("dad-{k}"), &sql).await,
+                        _ => node_write(&app, &node, &format!("UPDATE p SET id = id + 1000 WHERE id = {k}"), None).await.map(|_| ()),
+                    }
+                };
+                let (a, b) = tokio::join!(child, parent);
+                let code = |r: &anyhow::Result<()>| r.as_ref().err().map_or("ok".to_string(), |e| crate::codes::of(e).to_string());
+                let (ca_, cb) = (code(&a), code(&b));
+                *tally.entry(format!("child {} parent {}: {ca_} / {cb}", k % 3, (k / 3) % 3)).or_default() += 1;
+                for got in [ca_.as_str(), cb.as_str()].into_iter().filter(|g| *g != "ok") {
+                    assert!(got == "23503" || got == "40001", "{k}: {got}, outcomes {tally:?}");
                 }
-                assert!(!(ca.as_deref() == Some("23503") && cb.as_deref() == Some("23503")), "{k}: both refused");
-                assert!(!(a.is_ok() && b.is_ok()), "{k}: a child and its parent's delete both went in");
+                assert!(!(ca_ == "23503" && cb == "23503"), "{k}: both refused, outcomes {tally:?}");
+                assert!(!(a.is_ok() && b.is_ok()), "{k}: a child and its parent's change both went in, outcomes {tally:?}");
                 kids += a.is_ok() as i64;
-                gone += b.is_ok() as i64;
+                if b.is_ok() {
+                    if (k / 3) % 3 == 2 { moved += 1 } else { gone += 1 }
+                }
             }
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM c").await.unwrap(), kids.to_string());
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap(), (200 - gone).to_string());
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM c LEFT ANTI JOIN p ON p.id = c.pid").await.unwrap(), "0");
+            let n_c: i64 = run_sql(&app, &node, "SELECT count(*) AS n FROM c").await.unwrap().parse().unwrap();
+            let n_ca: i64 = run_sql(&app, &node, "SELECT count(*) AS n FROM ca").await.unwrap().parse().unwrap();
+            let n_p: i64 = run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap().parse().unwrap();
+            let n_moved: i64 = run_sql(&app, &node, "SELECT count(*) AS n FROM p WHERE id > 1000").await.unwrap().parse().unwrap();
+            assert_eq!(n_c + n_ca, kids, "each child acknowledged is there, and no other; outcomes {tally:?}");
+            assert_eq!(n_p, 200 - gone, "each parent deleted is gone, the rest there; outcomes {tally:?}");
+            assert_eq!(n_moved, moved, "each parent moved by UPDATE is there under its new id; outcomes {tally:?}");
+            for t in ["c", "ca"] {
+                let orphans = format!("SELECT count(*) AS n FROM {t} LEFT ANTI JOIN p ON p.id = {t}.pid WHERE {t}.pid IS NOT NULL");
+                assert_eq!(run_sql(&app, &node, &orphans).await.unwrap(), "0", "no orphan in {t}; outcomes {tally:?}");
+            }
             marks.abort();
         }
         .await

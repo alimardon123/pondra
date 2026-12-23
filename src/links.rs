@@ -315,7 +315,8 @@ pub(crate) async fn again(lake: &Lake, own: &Own) -> Result<BTreeMap<String, BTr
             let mut asked = crate::rules::links::named(&l.keys, tuples(columns_of(&t, &l.columns, new)?)?.columns().to_vec())?;
             // (a parent row the same write puts in holds its key)
             if let (Some((_, theirs)), Some(p)) = (own.get(&l.parent), entry(lake, &l.parent).await?) {
-                asked = filter_record_batch(&asked, &keys::absent(&asked, &columns_of(&p.rules()?, &l.keys, theirs)?, &l.keys)?)?;
+                let p = p.rules()?;
+                asked = filter_record_batch(&asked, &keys::absent(&asked, &columns_of(&p, &l.keys, theirs)?, &l.keys)?)?;
             }
             if asked.num_rows() == 0 {
                 continue;
@@ -333,7 +334,7 @@ pub(crate) async fn again(lake: &Lake, own: &Own) -> Result<BTreeMap<String, BTr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
 
     /// A table of `cols` (Int64 each), keyed by `key`, as an entry is made.
     fn table(cols: &[&str], key: &[&str]) -> Arc<TableMeta> {
@@ -384,6 +385,47 @@ mod tests {
         let new = rows(&[("id", vec![Some(1), Some(1)]), ("v", vec![Some(1), Some(2)])]);
         let (old_out, new_out) = as_kept(&m, &[], &[new])?;
         assert!(old_out.is_empty());
+        assert_eq!(new_out.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        Ok(())
+    }
+
+    /// A table of `id`, `v` and `ts` (or `_deleted`), keyed by `id`, with `order` (SEQUENCE BY) as given: rows as `cols` give them.
+    fn kept_table(cols: &[(&str, &str)], order: Option<&str>) -> TableMeta {
+        let mut m = TableMeta::with_columns(cols.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect());
+        m.key = vec!["id".into()];
+        m.order = order.map(str::to_string);
+        m
+    }
+
+    /// One row of `id`, `v` and a third column `name` (`_deleted`, or the SEQUENCE BY column), as `kept_table` names them.
+    fn kept_row(id: i64, v: i64, name: &str, third: ArrayRef) -> RecordBatch {
+        RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![id])) as ArrayRef), ("v", Arc::new(Int64Array::from(vec![v])) as ArrayRef), (name, third)]).unwrap()
+    }
+
+    /// A marked row takes its key's old row away and lands nowhere, so the old row goes back: a delete marker is a change of the
+    /// key, not a row the table keeps.
+    #[test]
+    fn as_kept_a_marked_row_takes_its_keys_old_row_away() -> Result<()> {
+        let m = kept_table(&[("id", "Int64"), ("v", "Int64"), ("_deleted", "Boolean")], None);
+        let old = kept_row(1, 10, "_deleted", Arc::new(BooleanArray::from(vec![false])));
+        let marked = kept_row(1, 0, "_deleted", Arc::new(BooleanArray::from(vec![true])));
+        let (old_out, new_out) = as_kept(&m, &[old], &[marked])?;
+        assert_eq!(old_out.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "the old row goes back");
+        assert_eq!(new_out.iter().map(|b| b.num_rows()).sum::<usize>(), 0, "the marked row lands nowhere");
+        Ok(())
+    }
+
+    /// With SEQUENCE BY a new row older than the old one of its key replaces nothing, so the old row is not taken away; a newer one
+    /// does replace it. The order says which of two versions is the current one, whatever order they arrive in.
+    #[test]
+    fn as_kept_an_older_new_row_takes_nothing_away() -> Result<()> {
+        let m = kept_table(&[("id", "Int64"), ("v", "Int64"), ("ts", "Int64")], Some("ts"));
+        let old = kept_row(1, 10, "ts", Arc::new(Int64Array::from(vec![5])));
+        let (old_out, new_out) = as_kept(&m, &[old.clone()], &[kept_row(1, 20, "ts", Arc::new(Int64Array::from(vec![3])))])?;
+        assert_eq!(old_out.iter().map(|b| b.num_rows()).sum::<usize>(), 0, "the old row stays");
+        assert_eq!(new_out.iter().map(|b| b.num_rows()).sum::<usize>(), 0, "the older row lands nowhere");
+        let (old_out, new_out) = as_kept(&m, &[old], &[kept_row(1, 30, "ts", Arc::new(Int64Array::from(vec![7])))])?;
+        assert_eq!(old_out.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "a newer row replaces it");
         assert_eq!(new_out.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
         Ok(())
     }
