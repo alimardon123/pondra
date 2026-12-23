@@ -113,6 +113,10 @@ time while it takes writes. What follows is what you may have to change.
   `1 day`, and `24 hours` is `1 day`. A table or a view keyed by an interval shows the two as two rows until their next write.
 - **`$1` in `regexp_replace`'s replacement is plain text**, as in Postgres and DuckDB, and a group is `\1`. A view, a `CHECK`,
   a `DEFAULT` or a task made before that writes `$1` gives those two characters: look for them, and write `\1`.
+- **A CSV file shows its delimiter and its header line** when the statement doesn't say them, as in DuckDB. A file of `1,x`
+  and `2,y` used to lose its first row, which became the names; its columns are `column0` and `column1` now. Say
+  `header => true` for a file whose names look like values (`country,2019,2020`), in a view over it too. A column with a
+  value like `01234` is text.
 - MySQL's codes in `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) now read
   as those databases read them. 0.33 answered both wrongly.
 

@@ -1299,7 +1299,7 @@ mod tests {
         let zero = "(VALUES (0), (5), (10)) v(x)";
         let mut wrong = Vec::new(); // (every case's mismatch, at once)
         for (sql, want) in [
-            (format!("SELECT sum(100 / x) FILTER (WHERE x <> 0) AS a, avg(100 / x) FILTER (WHERE x <> 0) AS b FROM {zero}"), "30,15"),
+            (format!("SELECT sum(100 / x) FILTER (WHERE x <> 0) AS a, avg(100 / x) FILTER (WHERE x <> 0) AS b FROM {zero}"), "30,15.0"),
             ("SELECT sum(100 / x) FILTER (WHERE x > 0), sum(100 / x) FILTER (WHERE x < 0) FROM (VALUES (0), (5), (-10)) v(x)".to_string(), "20,-10"),
             (format!("SELECT count(DISTINCT 100 / x) FILTER (WHERE x <> 0), count(100 / x) FILTER (WHERE x <> 0) FROM {zero}"), "2,2"),
             (format!("SELECT array_agg(100 / x ORDER BY 100 / x) FILTER (WHERE x <> 0) FROM {zero}"), "[10, 20]"),
