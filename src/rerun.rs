@@ -3429,7 +3429,7 @@ async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, move
     let mut read = vec![];
     for t in &tables {
         let meta: TableMeta = lake.cat.get(&table_key(t)).await?.with_context(|| format!("no table {t}"))?;
-        let schema = crate::answer::schema(&meta.sql_columns())?;
+        let schema = meta.sql_schema()?;
         let (was, is) = (as_read(&then, t, &schema).await?, as_read(&ctx, t, &schema).await?);
         read.push((t, schema, was, is));
     }
@@ -3695,7 +3695,7 @@ pub(crate) struct Moved {
 /// (40001: the run works every key out, `or_whole`), never an empty change. Read in `scope`, the run's.
 pub(crate) async fn moved_rows(lake: &Lake, table: &str, done: u64, now: u64, scope: &crate::rights::Scope) -> Result<Moved> {
     let meta: TableMeta = lake.cat.get(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
-    let schema = crate::answer::schema(&meta.sql_columns())?;
+    let schema = meta.sql_schema()?;
     let shaped = |b: Vec<RecordBatch>| -> Result<Vec<RecordBatch>> { b.iter().filter(|b| b.num_rows() > 0).map(|b| crate::query::conform(b, &schema)).collect() };
     if meta.key.is_empty() {
         let (wrote, gone) = change(lake, table, done, now, scope).await?;
@@ -4110,7 +4110,7 @@ pub(crate) async fn after_change(lake: &Lake, v: &View, src: &TableMeta, old: &[
     // (the view over its source as a plain table: how the source keeps its rows, a GROUP BY view's combining read with
     // its markers, is the source's own, read below as of `at`)
     let planned = crate::sys::planned(&v.sql)?;
-    let ctx = crate::query::over_ctx(lake, &v.source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
+    let ctx = crate::query::over_ctx(lake, &v.source, src.sql_schema()?, vec![], &planned, scope).await?;
     kept_as_written(&ctx);
     let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
     let k = keyed(peeled(&plan)).context("a GROUP BY view's groups")?;
@@ -4263,12 +4263,13 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     use datafusion::datasource::{MemTable, ViewTable};
     let sql = crate::sys::planned(&v.sql)?;
     let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
-    let columns = |w: &Written| {
-        let mut named = w.meta.sql_columns();
+    let columns = |w: &Written| -> Result<SchemaRef> {
+        let schema = w.meta.sql_schema()?;
         if w.table == v.source {
-            named.extend(crate::sys::columns().into_iter().filter(|(c, _)| carried.contains(&c.as_str())));
+            let more: Vec<(String, String)> = crate::sys::columns().into_iter().filter(|(c, _)| carried.contains(&c.as_str())).collect();
+            return crate::answer::schema_and(&schema, &more);
         }
-        crate::answer::schema(&named)
+        Ok(schema)
     };
     let union = |a: LogicalPlan, b: Option<LogicalPlan>| -> Result<LogicalPlan> {
         Ok(match b {
@@ -4450,7 +4451,7 @@ pub(crate) async fn shape(lake: &Lake, sql: &str, source: &str, at: Option<u64>,
     let ctx = session_for(lake, sql, "", at, scope).await?;
     for t in &read {
         let Some(m) = lake.cat.get::<TableMeta>(&table_key(t)).await? else { return Ok(None) };
-        let empty = datafusion::datasource::MemTable::try_new(crate::answer::schema(&m.sql_columns())?, vec![vec![]])?;
+        let empty = datafusion::datasource::MemTable::try_new(m.sql_schema()?, vec![vec![]])?;
         let _ = ctx.deregister_table(table_ref(t));
         ctx.register_table(table_ref(t), Arc::new(empty))?;
     }

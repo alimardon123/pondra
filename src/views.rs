@@ -1734,7 +1734,7 @@ fn timestamp(meta: &TableMeta, column: &str) -> bool { meta.columns().any(|(c, t
 /// The source's columns and the two a session view's SQL also sees: `session_start`, `session_end`.
 fn extended(src: &TableMeta, time: &str) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{Field, Schema};
-    let s = src.schema()?;
+    let s = src.typed_schema()?;
     let t = s.field_with_name(time)?.data_type().clone();
     let mut fields = s.fields().to_vec();
     fields.extend(["session_start", "session_end"].map(|n| std::sync::Arc::new(Field::new(n, t.clone(), true))));
@@ -2642,7 +2642,7 @@ async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
 /// they are (`plan`'s reading).
 async fn over_plain(lake: &Lake, sql: &str, source: &str, src: &TableMeta, scope: &crate::rights::Scope) -> Result<LogicalPlan> {
     let planned = crate::sys::planned(sql)?;
-    let ctx = crate::query::over_ctx(lake, source, crate::answer::schema(&src.sql_columns())?, vec![], &planned, scope).await?;
+    let ctx = crate::query::over_ctx(lake, source, src.sql_schema()?, vec![], &planned, scope).await?;
     Ok(crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan())
 }
 
@@ -3559,7 +3559,7 @@ async fn view_rows(lake: &Lake, v: &View, meta: &TableMeta, rows: &[RecordBatch]
     let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?.logical();
     let sql = crate::sys::planned(&v.sql)?;
     let names: Vec<&str> = ids.iter().map(|(c, _)| c.as_str()).collect();
-    let (_, batches) = crate::fresh::run(lake, &v.source, schema(&[src.to_columns(), ids.clone()].concat())?, rows, &sql, &names.join(","), |p| carry(p, &names, &v.source)).await?;
+    let (_, batches) = crate::fresh::run(lake, &v.source, crate::answer::schema_and(&src.typed_schema()?, &ids)?, rows, &sql, &names.join(","), |p| carry(p, &names, &v.source)).await?;
     let target = schema(&[meta.to_columns(), ids].concat())?;
     let Some(first) = batches.first() else { return Ok(RecordBatch::new_empty(target)) };
     let all = datafusion::arrow::compute::concat_batches(&first.schema(), &batches)?;
