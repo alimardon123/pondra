@@ -113,7 +113,7 @@ impl Door {
             return None;
         }
         let (app, session) = (&self.app, format!("pg-{}", uuid::Uuid::new_v4().simple()));
-        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default(), bound: Default::default(), connection: Default::default() });
+        let backend = Arc::new_cyclic(|me| Backend { app: app.clone(), parser: self.parser.clone(), session: session.clone(), who: Default::default(), again: Default::default(), named: Default::default(), copy: Default::default(), rest: Default::default(), idle: Default::default(), me: me.clone(), parsed: Default::default(), forget: Default::default(), ended: Default::default(), late: Default::default(), running: Default::default(), taken: Default::default(), sessions: crate::temp::sessions(&app.lake), block: crate::temp::sessions(&app.lake).map(|at| crate::txn::Opened::watching(&at, &session)), sets: Default::default(), told: Default::default(), stored: Default::default(), erred: Default::default(), marks: Default::default(), under: Default::default(), landing: Default::default(), text: Default::default(), fetched: Default::default(), bound: Default::default(), connection: Default::default() });
         let startup = Startup { backend: backend.clone(), scram: Default::default(), plain: Default::default(), oauth: Default::default(), cancels: self.cancels.clone(), peer, listening: self.listening };
         Some((Pg(backend, startup, self.cancels.clone()), session))
     }
@@ -191,6 +191,7 @@ struct Backend {
     bound: std::sync::atomic::AtomicBool, // (a Bind came right behind the Parse about to be taken: `analysed`)
     connection: std::sync::OnceLock<Arc<crate::backends::Connection>>, // (it in the node's registry, once signed in: `Startup::finish`)
     stored: std::sync::atomic::AtomicBool, // (pgwire's store ever held a statement or a portal of its: a client that sends only Queries takes none of the store's locks)
+    erred: std::sync::atomic::AtomicBool, // (its client was told an error its transaction failed by: one that failed unheard has a portal that says why, `executed`)
 }
 
 /// The settings a session can change that Postgres 16 tells its client of, as the connection opens and whenever one changes
@@ -3366,7 +3367,7 @@ impl Backend {
         // ended while idle, reads no further. The portal is left as it is: a ROLLBACK TO a savepoint after it lets it go on.
         // One whose own rows stopped while it waited failed it unheard: those made come first, then why they stopped)
         if !matches!(*state, PortalExecutionState::Initial) {
-            let told = client.transaction_status() == TransactionStatus::Error;
+            let told = self.erred.load(std::sync::atomic::Ordering::Relaxed);
             if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session, told)) {
                 return Err(self.err()(e));
             }

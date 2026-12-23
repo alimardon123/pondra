@@ -468,7 +468,7 @@ impl Pg {
             info.severity = "FATAL".into();
         }
         let ends = info.is_fatal();
-        client.set_transaction_status(TransactionStatus::Error); // (told of it: `ready` says so while its transaction is failed)
+        backend.erred.store(true, std::sync::atomic::Ordering::Relaxed);
         client.feed(PgWireBackendMessage::ErrorResponse(graded(info))).await?;
         if ends {
             client.flush().await?;
@@ -485,16 +485,18 @@ impl Pg {
 impl Backend {
     /// The end of a message's answer: the end of its statements' implicit block (`txn::Opened`), the settings they changed
     /// (`report`), then the ReadyForQuery, whose status is the session's own transaction's (`txn::failing`), never what the
-    /// messages before it would have made of it; a failure its client was told no error of (a portal's rows stopped while they
-    /// waited) isn't said here first: that portal says it (`executed`). Out of a transaction every portal ends here, as Postgres's do with theirs:
+    /// messages before it would have made of it. Out of a transaction every portal ends here, as Postgres's do with theirs:
     /// one read in part lets go of its query's turn. What those statements wrote has landed (`landed`).
     async fn ready(&self, client: &mut Client) -> PgWireResult<()> {
         let _answered = Answered(&self.taken);
         let status = match self.failing() {
             None => TransactionStatus::Idle,
-            Some(true) if client.transaction_status() == TransactionStatus::Error => TransactionStatus::Error,
-            Some(_) => TransactionStatus::Transaction,
+            Some(false) => TransactionStatus::Transaction,
+            Some(true) => TransactionStatus::Error,
         };
+        if status != TransactionStatus::Error {
+            self.erred.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         if status == TransactionStatus::Idle {
             self.end_portals(client.portal_store());
         }

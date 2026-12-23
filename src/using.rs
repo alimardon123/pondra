@@ -107,8 +107,8 @@ async fn written(front: &(dyn Front + 'static), s: &mut Statement) -> Result<boo
 
 /// Whether `s` is as a rewrite would leave it, told without one: that takes a copy of `s` and its columns' types, half of
 /// what a short query's front costs each time it runs. It has no WITH; each FROM that joins by names is of plain tables whose
-/// columns are known, by INNER and LEFT joins whose keys each side has once, under no `*`; and no name read alone, anywhere,
-/// is a key's.
+/// columns are known, by INNER and LEFT joins whose keys each side has once, under no `*` and no DISTINCT ON; and no name
+/// read alone, anywhere, is a key's.
 fn stands(s: &Statement, known: &Known) -> bool {
     struct Keys<'k>(&'k Known, HashSet<String>);
     impl Keys<'_> {
@@ -147,7 +147,7 @@ fn stands(s: &Statement, known: &Known) -> bool {
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> { if q.with.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) } }
         fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<()> {
             let star = |i: &SelectItem| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..));
-            match s.from.iter().any(shares) && (s.projection.iter().any(star) || !s.from.iter().all(|t| self.plain(t))) {
+            match s.from.iter().any(shares) && (matches!(s.distinct, Some(Distinct::On(_))) || s.projection.iter().any(star) || !s.from.iter().all(|t| self.plain(t))) {
                 true => ControlFlow::Break(()),
                 false => ControlFlow::Continue(()),
             }
@@ -992,6 +992,8 @@ mod tests {
             ("SELECT a FROM l JOIN r AS o(k, j) USING (k)", false),
             ("SELECT a FROM l JOIN (SELECT k FROM r) AS q USING (k)", false),
             ("SELECT a FROM l JOIN r USING (a)", false),
+            // (a DISTINCT ON's bare name is written as the list has it)
+            ("SELECT DISTINCT ON (k2) l.a AS k2 FROM l JOIN r USING (k) ORDER BY k2", false),
         ] {
             let (out, _) = written(sql, &told);
             assert_eq!(stands(&crate::pg_trace::one(sql).unwrap(), &known(&told)), stand, "{sql}: {out}");

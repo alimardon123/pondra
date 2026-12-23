@@ -1707,6 +1707,14 @@ mod tests {
                     run_sql(&app, &node, &format!("DROP {of} CASCADE")).await.unwrap();
                 }
             }
+            // (a transaction's TRUNCATE … RESTART IDENTITY sent again starts no ids over under the rows written since)
+            run_sql(&app, &node, "CREATE TABLE c (id BIGINT GENERATED ALWAYS AS IDENTITY, v INT)").await.unwrap();
+            for v in 2..4 {
+                send("BEGIN; TRUNCATE c RESTART IDENTITY; INSERT INTO c (v) VALUES (1); COMMIT", "j-ids").await.unwrap();
+                run_sql(&app, &node, &format!("INSERT INTO c (v) VALUES ({v})")).await.unwrap();
+            }
+            let ids = run_sql(&app, &node, "SELECT count(*) AS n, count(DISTINCT id) AS ids FROM c").await.unwrap();
+            assert_eq!(ids, run_sql(&app, &node, "SELECT CAST(3 AS BIGINT) AS n, CAST(3 AS BIGINT) AS ids").await.unwrap());
             // (a job this node or a client's own retry made leaves no mark for a write of nothing: nothing sends it again later)
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
             for job in ["auto-1f-7", &crate::log::auto_job()] {

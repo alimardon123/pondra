@@ -3026,7 +3026,7 @@ pub fn state_of(at: &crate::temp::Sessions, s: &str) -> (&'static str, Option<In
 pub fn marks(at: &crate::temp::Sessions, s: &str) -> usize { at.book.lock().unwrap().txns.get(s).map_or(0, |t| t.marks.len()) }
 
 /// The error session `s`'s suspended portal gets where its transaction takes nothing more but its end (`failing`): it failed
-/// (25P02, once its client was `told` of a failure), or it ended while idle (25P03, `Idle::ended`). The Postgres door asks
+/// (25P02, once its client was `told` an error), or it ended while idle (25P03, `Idle::ended`). The Postgres door asks
 /// before a portal goes on, since that Execute never reaches a statement's gate. None when the session's transaction is
 /// open, or it has none.
 #[cfg(feature = "doors")]
@@ -3132,8 +3132,12 @@ fn began_id() -> Option<String> { BEGAN.try_with(|b| b.clone()).ok().flatten() }
 
 /// `TRUNCATE … RESTART IDENTITY` in this session's transaction (`write::truncate_each`): the counters `names` start again for its
 /// own rows, by its own copies of them, and everyone else's go on until its COMMIT is in (`commit_here`), which puts them where its rows
-/// left off. So a ROLLBACK, or one TO a savepoint before it, leaves them as they were, and no id its rows took comes again.
+/// left off. So a ROLLBACK, or one TO a savepoint before it, leaves them as they were, and no id its rows took comes again. Sent
+/// again once its job's commit is in, it leaves them: the rows written since have ids of theirs.
 pub async fn restart(lake: &Lake, names: Vec<String>) -> Result<()> {
+    if again() {
+        return Ok(());
+    }
     for name in names {
         if let Some(s) = crate::seq::restarted(lake, &name).await? {
             with_own(|t| t.kept.restarted.insert(name, s))?;

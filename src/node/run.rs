@@ -2332,7 +2332,7 @@ mod tests {
     }
 
     /// A portal whose rows stopped while its client read none of them (its session's idle limit) gives those made by then, a part
-    /// an Execute, then says why: nothing before that says its transaction failed, and what follows is refused for it.
+    /// an Execute, then says why, though each Ready says its transaction failed; and what follows is refused for that.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_portal_stopped_while_it_waited_says_why_at_a_later_execute() {
@@ -2348,7 +2348,7 @@ mod tests {
             rows += said.iter().filter(|(kind, _)| *kind == 'D').count();
             match refused(&said) {
                 Some(why) => break why,
-                None => assert!(line(&said).ends_with("s, Z T"), "told of no failure yet: {}", line(&said[said.len().saturating_sub(3)..])),
+                None => assert!(line(&said).ends_with("s, Z E"), "{}", line(&said[said.len().saturating_sub(3)..])),
             }
             parts += 1;
         };
