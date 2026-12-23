@@ -2121,6 +2121,10 @@ pub fn encode_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     encode_sliced(batches, |values| (values / SLICE).clamp(1, slices_here()))
 }
 
+/// ZSTD's level, a data file's too: TPC-H's rows are written a quarter faster than at Arrow's own, 3, in 1 to 4% more bytes, and
+/// a logged batch lives until its rows are in files.
+const LEVEL: i32 = 1;
+
 /// The bytes of values per row slice of a batch: a batch takes one slice per this many, up to `slices_here`.
 const SLICE: usize = 8 << 20;
 
@@ -2156,7 +2160,8 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
     // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
     // as for a page's spill, `optimize.rs`)
-    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024 && usize::BITS == 64).then_some(codec))?;
+    let codec = (values >= 1024 && usize::BITS == 64).then_some(codec);
+    let opts = IpcWriteOptions::default().try_with_compression(codec)?.try_with_compression_level(codec.filter(|c| *c == CompressionType::ZSTD).map(|_| LEVEL))?;
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};
@@ -2507,7 +2512,8 @@ mod tests {
     /// The encoder as it was before `encode_sliced`: one StreamWriter, every batch written whole.
     fn stream_writer_ipc(batches: &[RecordBatch]) -> Vec<u8> {
         let values: usize = batches.iter().flat_map(|b| b.columns()).map(|c| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX)).fold(0, usize::saturating_add);
-        let opts = IpcWriteOptions::default().try_with_compression((values >= 1024).then_some(CompressionType::ZSTD)).unwrap();
+        let zstd = values >= 1024;
+        let opts = IpcWriteOptions::default().try_with_compression(zstd.then_some(CompressionType::ZSTD)).unwrap().try_with_compression_level(zstd.then_some(LEVEL)).unwrap();
         let mut buf = vec![];
         let mut w = StreamWriter::try_new_with_options(&mut buf, &batches[0].schema(), opts).unwrap();
         for b in batches {
