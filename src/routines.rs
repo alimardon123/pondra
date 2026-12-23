@@ -2855,6 +2855,22 @@ mod tests {
     }
 
     #[test]
+    fn keys_that_differ_by_a_cast_are_told_apart() {
+        assert_eq!(named_apart("SELECT ts::DATE, count(*) FROM t GROUP BY ts, ts::DATE ORDER BY ts::DATE").unwrap(),
+                   "SELECT coalesce(ts::DATE) AS \"ts\", count(*) FROM t GROUP BY ts, coalesce(ts::DATE) ORDER BY coalesce(ts::DATE)");
+        // (a key by its place or its alias is its item; a call's own cast in the keys as in the items)
+        assert_eq!(named_apart("SELECT ts::DATE AS d, ts FROM t GROUP BY 1, 2").unwrap(), "SELECT coalesce(ts::DATE) AS d, ts FROM t GROUP BY 1, 2");
+        assert_eq!(named_apart("SELECT ts::DATE AS d, ts FROM t GROUP BY d, ts").unwrap(), "SELECT coalesce(ts::DATE) AS d, ts FROM t GROUP BY d, ts");
+        assert_eq!(named_apart("SELECT count(*), sum(v) FROM t GROUP BY ts::DATE, k"), None);
+    }
+
+    #[test]
+    fn items_that_read_a_subquery_are_told_apart() {
+        assert_eq!(named_apart("SELECT EXISTS (SELECT 1), EXISTS (SELECT 2) FROM t").unwrap(), "SELECT EXISTS (SELECT 1), EXISTS (SELECT 2) AS \"EXISTS (SELECT 2)\" FROM t");
+        assert_eq!(named_apart("SELECT EXISTS (SELECT 1), NOT EXISTS (SELECT 1), k IN (SELECT 1) FROM t"), None);
+    }
+
+    #[test]
     fn an_expression_written_again_is_named_apart_from_the_first() {
         // (DataFusion names `id + 1` as `t.id + Int64(1)`, so the second can be named as written; it names
         // `NULL` and `count(*)` as written, so the second can't)
