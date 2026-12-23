@@ -44,14 +44,12 @@ pub(crate) fn planner() -> Arc<dyn ExprPlanner> {
                 return Ok(PlannerResult::Planned(none.alias(name)));
             }
             let (n, d) = (raw.args[1].clone(), raw.args[2].clone());
-            let found = if matches!(raw.null_treatment, Some(NullTreatment::IgnoreNulls)) {
-                let value = call(&raw, vec![x, n], raw.null_treatment);
-                Expr::Case(Case { expr: None, when_then_expr: vec![(Box::new(value.clone().is_not_null()), Box::new(value))], else_expr: Some(Box::new(d)) })
-            } else {
-                let here = call(&raw, vec![lit(true), n.clone(), lit(false)], None);
-                let value = call(&raw, vec![x, n], None);
-                Expr::Case(Case { expr: None, when_then_expr: vec![(Box::new(here), Box::new(value))], else_expr: Some(Box::new(d)) })
+            let value = call(&raw, vec![x, n.clone()], raw.null_treatment);
+            let here = match raw.null_treatment {
+                Some(NullTreatment::IgnoreNulls) => value.clone().is_not_null(),
+                _ => call(&raw, vec![lit(true), n, lit(false)], None),
             };
+            let found = Expr::Case(Case { expr: None, when_then_expr: vec![(Box::new(here), Box::new(value))], else_expr: Some(Box::new(d)) });
             Ok(PlannerResult::Planned(found.alias(name)))
         }
     }
@@ -59,9 +57,7 @@ pub(crate) fn planner() -> Arc<dyn ExprPlanner> {
 }
 
 /// `lead` or `lag`.
-fn is_shift(name: &str) -> bool {
-    matches!(name, "lead" | "lag")
-}
+fn is_shift(name: &str) -> bool { matches!(name, "lead" | "lag") }
 
 /// The window call `raw` is, with other arguments and null treatment, over the same window.
 fn call(raw: &RawWindowExpr, args: Vec<Expr>, null_treatment: Option<NullTreatment>) -> Expr {
@@ -210,7 +206,7 @@ mod tests {
             (format!("SELECT lead(x, 1, x) OVER w FROM {X} WINDOW w AS (ORDER BY x) ORDER BY x"), vec!["2", "2"]),
             ("SELECT lead(x, 1, x) OVER (PARTITION BY g ORDER BY x) FROM (VALUES (1, 'a'), (2, 'a'), (3, 'b')) AS t(x, g) ORDER BY x".to_string(), vec!["2", "2", "3"]),
             (format!("SELECT lag(x, 1, (SELECT max(m.x) FROM (VALUES (1), (2)) AS m(x))) OVER (ORDER BY x) FROM {X} ORDER BY x"), vec!["2", "1"]),
-            (format!("SELECT lead(x, 1, x), lag(x, 1, x * 10) OVER (ORDER BY x) FROM {X} ORDER BY x"), vec!["2|10", "2|1"]),
+            (format!("SELECT lead(x, 1, x) OVER (ORDER BY x), lag(x, 1, x * 10) OVER (ORDER BY x) FROM {X} ORDER BY x"), vec!["2|10", "2|1"]),
         ])
         .await;
     }
