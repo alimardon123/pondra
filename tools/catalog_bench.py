@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The catalog's measure (his 12-02 pick: measure, fix in place, then decide): the bucket requests a lake's work makes,
-and its time, Pondra beside DuckLake with a Postgres catalog and with a SQLite one, on one machine and one simulated
-bucket (`sim_r2.py`, which counts requests as a bucket bills them: reads with HEADs, lists, writes, deletes).
+and its time, Pondra beside DuckLake with a Postgres catalog and with a SQLite one, and Delta, Iceberg, Paimon and
+Lance through their own Python libraries (`bench_formats.py`), on one machine and one simulated bucket (`sim_r2.py`,
+which counts requests as a bucket bills them: reads with HEADs, lists, writes, deletes).
 
 Rows, each with its requests by kind and its time:
 
@@ -20,15 +21,19 @@ statements' own requests (`pondra.history`'s `object_*`, EXPLAIN ANALYZE's `Buck
 the bucket's count, which has the node's own work too: a commit's log write is the node's, one for many commits.
 
   catalog_bench.py [--bin target/release/pondra] [--rows 1000000] [--commits 200] [--writers 16] [--per-writer 25]
-                   [--latency zero|r2] [--port 9681] [--only pondra|ducklake] [--out result.json]
+                   [--latency zero|r2] [--port 9681] [--only pondra|ducklake|delta|iceberg|paimon|lance] [--out result.json]
 
 `--latency r2` gives each request R2's published latency (`sim_r2.py`'s defaults: a PUT's p50 197 ms, a GET's 100 ms),
 so times read as on a far bucket; `zero` (the default) gives the requests alone, and times as on a near one.
 Needs `pip install duckdb moto[server] psycopg`, DuckDB's `ducklake` and `httpfs` extensions (`INSTALL ducklake; INSTALL
-httpfs` once), and a Postgres 16 server (`initdb`, `pg_ctl`) for DuckLake's Postgres catalog.
+httpfs` once), and a Postgres 16 server (`initdb`, `pg_ctl`) for DuckLake's Postgres catalog; for the other formats,
+`pip install deltalake "pyiceberg[sql-sqlite,pyarrow]" pypaimon pylance` (one that isn't installed is skipped, and said so).
 """
-import argparse, glob, json, os, pwd, shutil, statistics, subprocess, sys, tempfile, time, urllib.request
+import argparse, glob, json, os, pwd, shutil, statistics, subprocess, sys, tempfile, time, types, urllib.request
 from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bench_formats  # (its rows call back into this file's row, per and pctl: they are handed over in main)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADMIN_TOKEN = "catalog-bench-admin-token-0123456789"  # (a Pondra node's admin token: its Postgres password is it, its /sql needs it)
@@ -41,7 +46,7 @@ ap.add_argument("--writers", type=int, default=16, help="sessions committing at 
 ap.add_argument("--per-writer", type=int, default=25, help="transactions each writer commits")
 ap.add_argument("--latency", choices=["zero", "r2"], default="zero")
 ap.add_argument("--port", type=int, default=9681)
-ap.add_argument("--only", choices=["pondra", "ducklake"])
+ap.add_argument("--only", choices=["pondra", "ducklake", "delta", "iceberg", "paimon", "lance"])
 ap.add_argument("--out")
 A = ap.parse_args()
 SP, NP, PG = A.port, A.port + 10, A.port + 20
@@ -76,7 +81,7 @@ def asked(f):
 
 
 def row(system, what, requests, secs, **more):
-    r = {"system": system, "what": what, "requests": requests, "total": sum(requests.values()), "ms": round(secs * 1e3, 1), **more}
+    r = {"system": system, "what": what, "requests": requests, "total": round(sum(requests.values()), 2), "ms": round(secs * 1e3, 1), **more}
     rows.append(r)
     extra = "".join(f", {k} {v}" for k, v in more.items())
     print(f"{system:22} {what:24} {r['total']:7} requests ({', '.join(f'{k} {v}' for k, v in requests.items())}) {r['ms']:9.1f} ms{extra}", flush=True)
@@ -210,6 +215,11 @@ def pondra(nodes):
         row(system, "open, cold: count(*)" if name == "count" else f"query, cold: {name}", req, took, own=own)
         own, req, took = asked(lambda: explained(at, q))
         row(system, f"query, warm: {name}", req, took, own=own)
+    # (a new process after the commits: the count over `c`, which the commits made; a commit from a new process is
+    # counted by another tool, since no node runs for it: a node's start is its own row)
+    at.cold()
+    own, req, took = asked(lambda: explained(at, "SELECT count(*) AS n FROM c"))
+    row(system, "open, cold: count(*) after the commits", req, took, own=own)
     for n in [leader, *followers]:
         n.stop()
 
@@ -318,6 +328,12 @@ def postgres():
     return f"postgres:dbname=dl host={data} port={PG} user={user}", lambda: subprocess.run([*as_user, f"{bins[-1]}/pg_ctl", "-D", data, "-m", "fast", "stop"], capture_output=True)
 
 
+FOOTNOTE = """DuckLake's catalog (Postgres or SQLite) and Iceberg's (a SQLite file) are outside the bucket: what they are asked isn't
+counted. DuckLake keeps commits of a few rows in that catalog, so they write no file. Pondra, Delta, Paimon and Lance commit in the bucket.
+Every library runs at its defaults, and the bench compacts nothing. pyiceberg and pypaimon write each file, however small, as a multipart
+upload: three requests, where another client's one PUT is one. Hudi isn't run: its Python package only reads."""
+
+
 def ducklake(kind):
     system = f"ducklake, {kind} catalog"
     stop = None
@@ -346,11 +362,19 @@ def ducklake(kind):
         steps = [["open, cold: count(*)", attach, 1]]
         ran = duck(catalog, data, steps + [["open, cold: count(*)", "SELECT count(*) FROM dl.t", 1]])
         row(system, "open, cold: count(*)", {k: ran[0]["requests"][k] + ran[1]["requests"][k] for k in ran[0]["requests"]}, ran[0]["secs"] + ran[1]["secs"])
+        after = duck(catalog, data, [["attach", attach, 1], ["after the commits", "SELECT count(*) FROM dl.c", 1]])
+        row(system, "open, cold: count(*) after the commits", {k: after[0]["requests"][k] + after[1]["requests"][k] for k in after[0]["requests"]},
+            after[0]["secs"] + after[1]["secs"])
+        new = [duck(catalog, data, [["attach", attach, 1], ["commit", f"INSERT INTO dl.c VALUES ({1_000_000 + j}, 'new {j}')", 1]]) for j in range(bench_formats.NEW_PROCESSES)]
+        secs = [r[0]["secs"] + r[1]["secs"] for r in new]
+        total = {k: sum(r[0]["requests"][k] + r[1]["requests"][k] for r in new) for k in new[0][0]["requests"]}
+        row(system, "commit, one row, a new process each", per(total, len(new)), sum(secs) / len(new), p50_ms=pctl(secs, 50), p99_ms=pctl(secs, 99))
         for name, sql in QUERIES.items():
             sql = sql.replace("FROM t", "FROM dl.t")
             ran = duck(catalog, data, [["attach", attach, 1], ["cold", sql, 1], ["warm", sql, 1]])
-            if name != "count":
-                row(system, f"query, cold: {name}", ran[1]["requests"], ran[1]["secs"])
+            if name != "count":  # (the cold query counts its ATTACH, as the open row does)
+                row(system, f"query, cold: {name}", {k: ran[0]["requests"][k] + ran[1]["requests"][k] for k in ran[0]["requests"]},
+                    ran[0]["secs"] + ran[1]["secs"])
             row(system, f"query, warm: {name}", ran[2]["requests"], ran[2]["secs"])
     finally:
         if stop:
@@ -369,12 +393,22 @@ def main():
     req = urllib.request.Request(f"http://127.0.0.1:{SP}/lake", method="PUT")
     urllib.request.urlopen(req).read()
     print(f"bucket at 127.0.0.1:{SP}, latency {A.latency}; {A.rows:,} rows, {A.commits} commits; work in {WORK}", flush=True)
-    if A.only != "ducklake":
+    if A.only in (None, "pondra"):
         for nodes in (1, 3):
             pondra(nodes)
-    if A.only != "pondra":
+    if A.only in (None, "ducklake"):
         for kind in ("postgres", "sqlite"):
             ducklake(kind)
+    bench = types.SimpleNamespace(port=SP, rows=A.rows, commits=A.commits, queries=QUERIES, row=row, per=per, pctl=pctl)
+    for name in bench_formats.FORMATS:
+        if A.only not in (None, name):
+            continue
+        skipped = bench_formats.missing(name)
+        if skipped:
+            print(skipped, flush=True)
+        else:
+            bench_formats.formats(name, bench)
+    print(FOOTNOTE, flush=True)
     if A.out:
         json.dump({"latency": A.latency, "rows_in_t": A.rows, "commits": A.commits, "rows": rows}, open(A.out, "w"), indent=1)
 

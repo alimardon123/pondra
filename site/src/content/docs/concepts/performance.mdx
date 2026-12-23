@@ -86,9 +86,11 @@ Parquet, run beside them again, took 2.05 s on TPC-H and 11.10 s on ClickBench.
 | DuckDB 1.5.5 | 11.11 s | 7.18 s, its own tables |
 | DuckDB 2.0, preview | 10.89 s | **6.22 s**, its own tables |
 
-Seven of ClickBench's answers differ from DuckDB's, and from DuckDB 2.0's to 1.5's too. They are ties
-that a `LIMIT` cuts through: `tools/bench/clickbench_ties.py` checks that each has the same row
-count, every row is a real group, and the sort key's values are the same.
+All 43 answers are right: `tools/bench/singlenode.py` holds each against DuckDB's and proves every
+difference (`tools/answers.py`). 35 are the same. Seven are ties that a `LIMIT` cuts through: each row is
+a row of the whole answer, given once, with the sort key DuckDB has at its place. DuckDB's own tables
+differ from its files on six of them. One, q29, is Postgres's answer: its pattern's `.` takes a line's end
+too, which 266 of the rows hold, and DuckDB's stops there.
 
 Reading Parquet, Pondra is level with DuckDB 1.5 on TPC-H and ahead of both DuckDBs on ClickBench.
 With the data in memory, Pondra is ahead of DuckDB 1.5's own format on ClickBench and behind it by
@@ -100,7 +102,8 @@ columns under a sort with a `LIMIT` reads the other columns only for the rows it
 (DuckDB's own tables: 0.11 s). Keeping the in-memory columns in allocations of their own lets about
 half as much again of a table stay in memory within the same limit.
 
-**TPC-DS, scale factor 1:** all 99 queries give DuckDB's answers (`tools/tpcds_check.py`). From
+**TPC-DS, scale factor 1:** all 99 answers are right (`tools/tpcds_check.py`): 98 are DuckDB's, and in
+q78 a ratio of exactly 0.575 is rounded to 0.58, as Postgres rounds it, where DuckDB's `DOUBLE` gives 0.57. From
 memory, one run each, they take 12.1 s against DuckDB 1.5's 8.0 s on its own tables.
 
 ### TPC-H against DuckDB, Polars, Daft and Bodo (round 12)
