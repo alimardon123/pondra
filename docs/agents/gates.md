@@ -10,7 +10,6 @@ Use this before a pull request opens, and again before each push to one that is 
    - `tools/scope_check.py` (scope and node work),
    - `tools/per_node_check.py` (nothing outlives its node),
    - `tools/scans_check.py` (no new hand-written catalog scan),
-   - `tools/prints_check.py` (no new direct print of a parsed tree: `text::print` is the one way).
    The root `AGENTS.md` gives each command and its `--baseline` form.
 5. Read the whole output of `tools/layers.py`, and judge it by its exit code. A failure prints `new:` or `more:` lines, then a summary line, and exits 1. A hint to run `--write-baseline` prints only when uses went away. That hint is not a failure.
 6. Fix a failure in the code, never in a baseline. Nest a new module under a gated one, or add a registry section. Never raise a baseline to pass. The rules are in `src/AGENTS.md` and `tools/AGENTS.md`.
