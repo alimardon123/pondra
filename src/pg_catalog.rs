@@ -2675,8 +2675,6 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         "pg_ts_config_is_visible", "pg_ts_dict_is_visible", "pg_ts_parser_is_visible", "pg_ts_template_is_visible"] {
         ctx.register_udf(udf(name, to_bool, move |_, n| Ok(yes(n))));
     }
-    // (no session holds an advisory lock, as none can be taken yet (`kept.rs`), so a pool's reset lets go of none)
-    ctx.register_udf(udf("pg_advisory_unlock_all", to_text, |_, n| Ok(texts_out((0..n.max(1)).map(|_| Some(String::new()))))));
     for name in ["pg_is_in_recovery", "pg_is_other_temp_schema"] {
         ctx.register_udf(udf(name, to_bool, move |_, n| Ok(Arc::new(datafusion::arrow::array::BooleanArray::from(vec![false; n.max(1)])))));
     }

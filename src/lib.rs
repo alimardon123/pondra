@@ -324,6 +324,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "doors")] mod live;
 #[cfg(feature = "lake")] use pondra_catalog::lake_lock;
 #[cfg(feature = "lake")] mod locks;
+#[cfg(feature = "lake")] mod advisory;
 #[cfg(feature = "lake")] mod serve;
 #[cfg(feature = "doors")] mod served;
 #[cfg(feature = "doors")] use pondra_platform::served_store;

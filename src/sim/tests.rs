@@ -1764,6 +1764,43 @@ async fn a_followers_session_has_the_numbers_its_insert_took_at_the_leader() {
     }
 }
 
+/// A session's advisory lock is the lake's over its nodes: a follower's try finds the lock a leader's session holds taken, and
+/// free once it is let go of; a follower's lock waits for the leader's session and is granted as that lets go; a lock a follower
+/// holds lasts past a lease (renewed, `temp::reap`); and the leader's session's `DISCARD ALL` lets go of its lock.
+#[tokio::test(start_paused = true)]
+async fn a_followers_advisory_locks_are_the_leaders_and_renewed() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.start(1).await.unwrap();
+        assert_eq!(c.role(1).await.as_deref(), Some("follower"), "seed {seed}");
+        let (at_leader, at_follower) = ("the-session-at-the-leader", "the-session-at-the-follower");
+        let ok = |r: &serde_json::Value| r["status"].is_null() && r["code"].is_null() && r["no answer"].is_null();
+        let answer = |r: &serde_json::Value, col: &str| r[0][col].clone();
+        // (1a) the leader's session holds 7: the follower's try is false, and true once it is free
+        assert!(ok(&in_session(&c, 0, at_leader, "SELECT pg_advisory_lock(7) AS l").await), "seed {seed}");
+        assert_eq!(answer(&in_session(&c, 1, at_follower, "SELECT pg_try_advisory_lock(7) AS t").await, "t"), serde_json::json!(false), "seed {seed}: held at the leader");
+        assert!(ok(&in_session(&c, 0, at_leader, "SELECT pg_advisory_unlock(7) AS u").await), "seed {seed}");
+        assert_eq!(answer(&in_session(&c, 1, at_follower, "SELECT pg_try_advisory_lock(7) AS t").await, "t"), serde_json::json!(true), "seed {seed}: free");
+        // (the leader's session's lock waits for the follower's, and is granted as the follower lets go)
+        let (took, _) = tokio::join!(in_session(&c, 0, at_leader, "SELECT pg_advisory_lock(7) AS l"), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            in_session(&c, 1, at_follower, "SELECT pg_advisory_unlock(7) AS u").await
+        });
+        assert!(ok(&took), "seed {seed}: the wait is granted: {took}");
+        assert!(ok(&in_session(&c, 0, at_leader, "SELECT pg_advisory_unlock(7) AS u").await), "seed {seed}");
+        // (the follower holds 7 past a lease: renewed while it is held)
+        assert_eq!(answer(&in_session(&c, 1, at_follower, "SELECT pg_try_advisory_lock(7) AS t").await, "t"), serde_json::json!(true), "seed {seed}");
+        tokio::time::sleep(crate::locks::lease() * 2).await;
+        assert_eq!(answer(&in_session(&c, 0, at_leader, "SELECT pg_try_advisory_lock(7) AS t").await, "t"), serde_json::json!(false), "seed {seed}: still held after a lease");
+        // (the follower's unlock frees it for the leader; the leader's DISCARD ALL lets go of it for the follower)
+        assert!(ok(&in_session(&c, 1, at_follower, "SELECT pg_advisory_unlock(7) AS u").await), "seed {seed}");
+        assert_eq!(answer(&in_session(&c, 0, at_leader, "SELECT pg_try_advisory_lock(7) AS t").await, "t"), serde_json::json!(true), "seed {seed}");
+        assert!(ok(&in_session(&c, 0, at_leader, "DISCARD ALL").await), "seed {seed}");
+        assert_eq!(answer(&in_session(&c, 1, at_follower, "SELECT pg_try_advisory_lock(7) AS t").await, "t"), serde_json::json!(true), "seed {seed}: the leader's session's lock came back");
+    }
+}
+
 /// `currval` and `lastval()` said in a change a follower sends its leader are the asking session's (`seq::known`), as in Postgres:
 /// an upsert of a child row has its parent's number, and an UPDATE the session's last. The change ran in a session of its own at
 /// the leader, where `lastval()` in the upsert answered the child's own new number, 1, silently. Where the table takes a number

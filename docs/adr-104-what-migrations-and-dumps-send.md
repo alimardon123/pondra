@@ -34,6 +34,12 @@ Postgres 16, and what each tool then read back was compared. What still stopped 
    - `typeof` of a 4-byte number says `REAL`, where DuckDB says `FLOAT`: the name must read back as the type.
    - Spark's own `FLOAT` stays 4 bytes at the Spark door, as Spark's is.
 5. **A quoted list or a parameter beside a list is a list** under `||`. `tags || '{b,c}'` adds two items (it added one, the text itself).
+6. **An advisory lock is an owner's, in the leader's table.** `pg_advisory_lock` and its kin (`advisory.rs`) take a lock on a number
+   over every node, as the row locks are taken (`locks.rs`): each lock an owner of its own, a session's or its transaction's, let go
+   of when the session drops it or its transaction ends. Its owner is a party's, so a loop through it is seen as a row's is, except
+   a session-level lock and a transaction's rows, whose parties differ (`lock_timeout` ends such a wait). The leader keeps the locks
+   in memory, renewed by the sessions that hold them, so a leader that restarts, or a node that can't reach it for a lease, loses them
+   without a word to the session. Migration tools need nothing more than the functions.
 
 ## What it costs
 
@@ -45,4 +51,3 @@ An `ALTER` to less reads the column once; one to more changes the catalog alone,
 - `ALTER COLUMN … TYPE` with `USING`, and to a type whose values must be written again (an INT from a BIGINT): a change of its own.
 - A `TIMESTAMP(p)`'s digits aren't in a RowDescription's type modifier, though they are in `pg_attribute`.
 - `CREATE TABLE … AS SELECT` of such a column drops its digits, as it drops a `VARCHAR`'s length.
-- `pg_advisory_lock`: Rails, Prisma, Flyway and golang-migrate take one around their migrations, and each has a switch to go without.
