@@ -30,7 +30,7 @@ use datafusion::logical_expr::{
 use crate::codes::refused;
 use crate::column_types::own;
 use pondra_base::columnar;
-use pondra_base::pg_arrays::normal;
+use pondra_base::pg_arrays::{normal, too_large, MOST};
 use std::sync::Arc;
 
 /// The functions of this module, in a session. `pg_bytea` makes `length` again (Postgres's, over bytea too) after this
@@ -438,15 +438,6 @@ impl Lists {
         let field = item(t).expect("a list");
         Ok(Arc::new(ListArray::try_new(field, OffsetBuffer::new(offsets.into()), make_array(out.freeze()), Some(NullBuffer::from(valid)))?))
     }
-}
-
-/// The most a function that builds its answer from a number it is given (`repeat`, `lpad`, `space`, `range`, …) may build
-/// in one call, all its rows' answers together: 1 GB, Postgres's limit for one value. Its list offsets are 32 bits, which
-/// this keeps it well under.
-pub(crate) const MOST: u64 = 1 << 30;
-
-fn too_large(name: &str) -> datafusion::error::DataFusionError {
-    refused("54000", format!("{name}: the answer would take more than 1 GB (Postgres's limit for one value): ask for less, or fewer rows at once"))
 }
 
 /// Refused (54000) where what `name` would build for these arguments comes to more than `MOST` bytes, all its rows

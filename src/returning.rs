@@ -231,8 +231,8 @@ async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, Schema
     let Some(meta) = app.lake.cat.meta(&crate::store::table_key(&name)).await? else {
         return Err(crate::codes::coded("42P01", format!("no table {table} (RETURNING answers for this database's own tables)")));
     };
-    let columns: Vec<(String, String)> = meta.sql_columns().into_iter().filter(|(c, _)| c != "_deleted").collect(); // (SQL's order)
-    Ok((name, crate::answer::schema(&columns)?))
+    let fields: Vec<_> = meta.sql_schema()?.fields().iter().filter(|f| f.name().as_str() != "_deleted").cloned().collect(); // (SQL's order)
+    Ok((name, Arc::new(Schema::new(fields))))
 }
 
 
@@ -244,13 +244,17 @@ async fn answer(app: &App, items: &[SelectItem], rows: RecordBatch, scope: &crat
         return Ok(RecordBatch::try_new(Arc::new(schema), picks.iter().map(|(i, _)| rows.column(*i).clone()).collect())?);
     }
     let sql = format!("SELECT {} FROM {ROWS}", items.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")); // (as written: `text::print`)
+    let sql = crate::expander::named_apart(&sql).unwrap_or(sql); // (`id::text` is named `id`, and stands beside `id`, as in a SELECT)
     let schema = rows.schema();
     let mut sent = crate::query::SENT.try_with(|t| t.as_ref().clone()).unwrap_or_default();
     sent.push((ROWS.to_string(), vec![rows]));
     let batches = crate::query::SENT.scope(Arc::new(sent), app.query(&sql, None, scope)).await
         .map_err(|e| anyhow::anyhow!("RETURNING: {}", e.to_string().replace(&format!("{ROWS}."), "")))?; // (its errors name the table's columns, not ours)
     let Some(first) = batches.first() else { bail!("RETURNING over {schema:?}: no columns") };
-    Ok(concat_batches(&first.schema(), &batches)?)
+    let all = concat_batches(&first.schema(), &batches)?;
+    let ours = format!("{ROWS}."); // (nor does an unnamed item's column: `v + 1`)
+    let fields: Vec<_> = all.schema().fields().iter().map(|f| f.as_ref().clone().with_name(f.name().replace(&ours, ""))).collect();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), all.columns().to_vec())?)
 }
 
 /// The columns `items` pick, by place in `shown`, and each one's name in the answer: when every item is a `*` or a column of

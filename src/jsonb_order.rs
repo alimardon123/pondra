@@ -131,6 +131,10 @@ fn chosen(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     }))
 }
 
+/// A jsonb key's text as the column stores it (`rules::typed::as_held`): `v` as jsonb writes it, its numbers' last zeros cut.
+/// None for a text that is no JSON.
+pub(crate) fn key_text(v: &str) -> Option<String> { same(&jsonb_text(v).ok()?).ok().map(Cow::into_owned) }
+
 /// `pondra_jsonb_key` and `pondra_jsonb_same` (the module's doc).
 pub fn functions() -> [ScalarUDF; 2] {
     [("pondra_jsonb_key", true), ("pondra_jsonb_same", false)].map(|(name, orders)| ScalarUDF::new_from_impl(OfJsonb { name, orders, signature: Signature::any(1, Volatility::Immutable) }))
@@ -155,7 +159,7 @@ impl ScalarUDFImpl for OfJsonb {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let once = matches!(args.args[0], ColumnarValue::Scalar(_));
-        let of = |texts: &ArrayRef| if self.orders { keys(&as_text(texts)?) } else { sames(&as_text(texts)?) };
+        let of = |texts: &ArrayRef| if self.orders { keys(texts) } else { sames(&as_text(texts)?) };
         let x = args.args[0].to_array(1)?;
         let made = match x.as_list_opt::<i32>() {
             // (a list of them, whose items have no mark)
@@ -169,8 +173,9 @@ impl ScalarUDFImpl for OfJsonb {
     }
 }
 
-fn keys(texts: &ArrayRef) -> Result<ArrayRef> {
-    let (mut out, mut key) = (BinaryBuilder::new(), vec![]);
+/// Each of `texts`, a jsonb's, as the bytes whose plain order is jsonb's, NULL for NULL.
+pub(crate) fn keys(texts: &ArrayRef) -> Result<ArrayRef> {
+    let (texts, mut out, mut key) = (&as_text(texts)?, BinaryBuilder::new(), vec![]);
     for i in 0..texts.len() {
         if texts.is_null(i) {
             out.append_null();
@@ -250,7 +255,7 @@ fn number_into(out: &mut Vec<u8>, n: &str) {
     }
 }
 
-fn sames(texts: &ArrayRef) -> Result<ArrayRef> { pointed(texts, same) }
+pub(crate) fn sames(texts: &ArrayRef) -> Result<ArrayRef> { pointed(texts, same) }
 
 /// Each of `texts` with a point in it as `read` has it, the others as they are.
 fn pointed(texts: &ArrayRef, read: fn(&str) -> Result<Cow<'_, str>>) -> Result<ArrayRef> {
@@ -267,7 +272,7 @@ fn pointed(texts: &ArrayRef, read: fn(&str) -> Result<Cow<'_, str>>) -> Result<A
     Ok(Arc::new(out.finish()))
 }
 
-fn same(text: &str) -> Result<Cow<'_, str>> {
+pub(crate) fn same(text: &str) -> Result<Cow<'_, str>> {
     let (mut node, mut out) = (parse(text)?, String::new());
     trimmed(&mut node);
     Ok(match write(&mut out, &node) {

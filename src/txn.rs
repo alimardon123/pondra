@@ -3559,9 +3559,12 @@ fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
 /// Row `i`'s key, of `key_columns`' texts: borrowed, as a big INSERT asks for every row's (`written_since`).
 fn key_at(cols: &[ArrayRef], i: usize) -> Vec<&str> { cols.iter().map(|c| c.as_string::<i32>().value(i)).collect() }
 
-/// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 (`one_spelling`).
+/// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 (`one_spelling`), a jsonb's by its own field (`sql_order::one_spelling`).
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
-    key.iter().map(|k| Ok(datafusion::arrow::compute::cast(&crate::order_keys::one_spelling(b.column_by_name(k).with_context(|| format!("no key column {k}"))?)?, &DataType::Utf8)?)).collect()
+    key.iter().map(|k| {
+        let i = b.schema().index_of(k).with_context(|| format!("no key column {k}"))?;
+        Ok(datafusion::arrow::compute::cast(&crate::sql_order::one_spelling(b.schema().field(i), b.column(i))?, &DataType::Utf8)?)
+    }).collect()
 }
 
 // ---------------------------------------------------------------- locking reads (SELECT … FOR UPDATE)
@@ -4762,13 +4765,15 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
 /// are appended)? Asked under the lake's lock, which `tier::expire` takes: the log still holds them. Without it, `log_since` is asked after.
 pub(crate) async fn written_since(lake: &Lake, table: &str, meta: &TableMeta, at: u64, rows: impl Iterator<Item = &RecordBatch>) -> Result<bool> {
     let tail = crate::query::tail(lake, table, at, None, true).await?;
-    let came = tail.iter().map(|b| key_columns(b, &meta.key)).collect::<Result<Vec<_>>>()?;
+    // (each column marked as its type, so a jsonb key is met by value: `1.0` is `1.00`)
+    let keys = |b: RecordBatch| key_columns(&meta.typed_rows(b)?, &meta.key);
+    let came = tail.into_iter().map(keys).collect::<Result<Vec<_>>>()?;
     let since: HashSet<Vec<&str>> = came.iter().flat_map(|cols| (0..cols.first().map_or(0, |c| c.len())).map(move |i| key_at(cols, i))).collect();
     if since.is_empty() {
         return Ok(false);
     }
     for b in rows {
-        let cols = key_columns(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), &meta.key)?;
+        let cols = keys(meta.to_logical(b).unwrap_or_else(|_| b.clone()))?;
         if (0..b.num_rows()).any(|i| since.contains(&key_at(&cols, i))) {
             return Ok(true);
         }
@@ -4884,7 +4889,7 @@ enum Current {
 /// The schema of a row as `current` reads it: the table's columns (SQL's names), then `_row_id`, `_created_at` and `_version`.
 fn row_schema(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{Field, TimeUnit};
-    let mut fields: Vec<Arc<Field>> = crate::column_types::parsing(meta.schema()?, |n| meta.held_of(n)).fields().to_vec(); // (an INET column marked: a SET's text is read as one)
+    let mut fields: Vec<Arc<Field>> = meta.typed_schema()?.fields().to_vec(); // (an INET column marked: a SET's text is read as one; a jsonb compares as one)
     fields.push(Arc::new(Field::new(crate::text::ROW_ID, DataType::Int64, true)));
     fields.push(Arc::new(Field::new(crate::text::CREATED, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true)));
     fields.push(Arc::new(Field::new(crate::text::VERSION, DataType::Int64, true)));
@@ -4973,7 +4978,10 @@ async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &[String], s
         Current::Changed => return Err(conflict(name)),
     };
     let both = match excluded {
-        Some((alias, proposed)) => Some(joined(alias, &row, proposed)?),
+        Some((alias, proposed)) => {
+            let proposed = proposed.clone().with_schema(crate::column_types::typed(proposed.schema(), |n| meta.held_of(n)))?; // (marked as the table's columns are)
+            Some(joined(alias, &row, &proposed)?)
+        }
         None => None,
     };
     let mut new = row.clone();

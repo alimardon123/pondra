@@ -153,10 +153,15 @@ fn shown(a: &ArrayRef) -> anyhow::Result<ArrayRef> {
     Ok(each(a, &crate::nested::retyped(a.data_type(), &|t| own(t).map(|_| DataType::Utf8)))?)
 }
 
-/// `schema` with each column whose type `held` names (by the column's name) and whose storage isn't text marked as one
-/// (`mark`), so a write's rows are read into it from text (`parsed`, in `fit`); the same schema when it has none.
-pub fn parsing<'a>(schema: SchemaRef, held: impl Fn(&str) -> Option<&'a str>) -> SchemaRef {
-    let typed = |f: &Field| held(f.name()).and_then(named).filter(|t| t.parse.is_some());
+/// `schema` with each column whose type `held` names (by the column's name) marked as one (`mark`): what a query, a CHECK or
+/// a SET is planned over where it reads a table's rows outside its scan (a scan's is `TableMeta::read_schema`), so a jsonb
+/// compares as one there too. The same schema when it has none.
+pub fn typed<'a>(schema: SchemaRef, held: impl Fn(&str) -> Option<&'a str>) -> SchemaRef { marking(schema, |f| held(f.name()).and_then(named)) }
+
+/// `typed` for the columns whose storage isn't text alone: the schema a write's rows are read into from text (`parsed`, in `fit`).
+pub fn parsing<'a>(schema: SchemaRef, held: impl Fn(&str) -> Option<&'a str>) -> SchemaRef { marking(schema, |f| held(f.name()).and_then(named).filter(|t| t.parse.is_some())) }
+
+fn marking(schema: SchemaRef, typed: impl Fn(&Field) -> Option<&'static ColumnType>) -> SchemaRef {
     if !schema.fields().iter().any(|f| typed(f).is_some()) {
         return schema;
     }

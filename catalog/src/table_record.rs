@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub struct Table {
     /// The columns as SQL names them, `_deleted` among them: the schema a write's rows are fitted to.
     pub schema: SchemaRef,
+    /// `schema` with each column of a column type's marked as one (`column_types::typed`): what the checks are planned over.
+    pub typed: SchemaRef,
     /// Each column SQL sees, in order: the dropped ones left out.
     pub columns: Vec<Column>,
     /// The primary key's columns, in SQL's names (empty when the table has no key).

@@ -4,6 +4,8 @@
 //! grouping changes nothing, is held as a balanced tree (5,000 terms are 13 deep), and a tree that stays too deep
 //! (`x + x + …`, casts of casts) is refused, as Postgres refuses one past its own depth (54001). A balanced tree prints as
 //! the chain it was written as, whose parse is balanced again the same way.
+//! A recursive CTE's last arm stays apart: it is the right side of the top union, which the planner takes as the recursive term,
+//! so only the arms before it are regrouped.
 use datafusion::sql::parser::{CopyToSource, CopyToStatement, Statement as Theirs};
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, Expr, Query, SetExpr, SetOperator, SetQuantifier, UnaryOperator, Value, Values, VisitorMut};
 use datafusion::sql::sqlparser::parser::ParserError;
@@ -70,6 +72,34 @@ impl Settle {
             *e = std::mem::replace(x, Expr::value(Value::Null));
         }
     }
+
+    /// The set operations of one query's body: a chain of more than `longest` UNIONs of one kind is regrouped as a balanced
+    /// tree, and a chain of too many set operations is cut short and refused.
+    fn sets(&mut self, body: &mut SetExpr, longest: usize) {
+        let mut sets = vec![body];
+        while let Some(s) = sets.pop() {
+            if let SetExpr::SetOperation { op: op @ SetOperator::Union, set_quantifier: every @ (SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None), .. } = &*s {
+                let (op, every) = (*op, *every);
+                let same = |s: &SetExpr| matches!(s, SetExpr::SetOperation { op: o, set_quantifier: q, .. } if *o == op && *q == every);
+                if chained(&*s, |s| left_set(s).filter(|_| same(s))).nth(longest).is_some() {
+                    let mut arms = split(std::mem::replace(s, nothing()), |s| match s {
+                        SetExpr::SetOperation { left, right, .. } if same(&s) => Ok((*left, *right)),
+                        s => Err(s),
+                    });
+                    *s = balanced(&mut arms, &|l, r| SetExpr::SetOperation { op, set_quantifier: every, left: Box::new(l), right: Box::new(r) });
+                }
+            }
+            if chained(&*s, left_set).nth(self.most_sets).is_some() {
+                while let SetExpr::SetOperation { left, .. } = std::mem::replace(s, nothing()) {
+                    *s = *left;
+                }
+                self.too_deep = Some(("set operations", self.most_sets));
+            }
+            if let SetExpr::SetOperation { left, right, .. } = s {
+                sets.extend([&mut **left, &mut **right]);
+            }
+        }
+    }
 }
 
 impl VisitorMut for Settle {
@@ -115,29 +145,17 @@ impl VisitorMut for Settle {
     }
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        let mut sets = vec![&mut *q.body];
-        while let Some(s) = sets.pop() {
-            if let SetExpr::SetOperation { op: op @ SetOperator::Union, set_quantifier: every @ (SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None), .. } = &*s {
-                let (op, every) = (*op, *every);
-                let same = |s: &SetExpr| matches!(s, SetExpr::SetOperation { op: o, set_quantifier: q, .. } if *o == op && *q == every);
-                if chained(&*s, |s| left_set(s).filter(|_| same(s))).nth(LONG).is_some() {
-                    let mut arms = split(std::mem::replace(s, nothing()), |s| match s {
-                        SetExpr::SetOperation { left, right, .. } if same(&s) => Ok((*left, *right)),
-                        s => Err(s),
-                    });
-                    *s = balanced(&mut arms, &|l, r| SetExpr::SetOperation { op, set_quantifier: every, left: Box::new(l), right: Box::new(r) });
+        // (a recursive CTE's left side is regrouped first, when it has more than LONG arms, so that the chain from the top
+        // below is never longer than LONG: its last arm stays the top union's right side, which the planner reads as the
+        // recursive term; a left of LONG arms or fewer is left as it is)
+        if let Some(with) = q.with.as_mut().filter(|w| w.recursive) {
+            for cte in with.cte_tables.iter_mut() {
+                if let SetExpr::SetOperation { left, .. } = &mut *cte.query.body {
+                    self.sets(left, LONG - 1);
                 }
-            }
-            if chained(&*s, left_set).nth(self.most_sets).is_some() {
-                while let SetExpr::SetOperation { left, .. } = std::mem::replace(s, nothing()) {
-                    *s = *left;
-                }
-                self.too_deep = Some(("set operations", self.most_sets));
-            }
-            if let SetExpr::SetOperation { left, right, .. } = s {
-                sets.extend([&mut **left, &mut **right]);
             }
         }
+        self.sets(&mut *q.body, LONG);
         ControlFlow::Continue(())
     }
 }
@@ -289,6 +307,28 @@ mod tests {
         // (a short chain is as sqlparser parses it)
         let short = format!("SELECT {}", many(LONG, |i| format!("a = {i}"), " OR "));
         assert_eq!(deep(&short), LONG + 1);
+    }
+
+    #[test]
+    fn a_recursive_ctes_last_arm_stays_the_right_side_of_the_top_union() {
+        on_a_big_stack(|| {
+            for union in [" UNION ALL ", " UNION "] {
+                for n in [63, 64, 65, 70, 1000] {
+                    let sql = format!("WITH RECURSIVE r (n) AS ({}{union}SELECT n + 1 FROM r WHERE n < 100) SELECT count(*) FROM r", many(n, |i| format!("SELECT {i}"), union));
+                    let tree = generic(&sql).unwrap();
+                    assert_eq!(tree[0].to_string(), sql, "{n}");
+                    let body = match &tree[0] {
+                        ast::Statement::Query(q) => &q.with.as_ref().unwrap().cte_tables[0].query.body,
+                        other => panic!("{n}: {other}"),
+                    };
+                    match &**body {
+                        SetExpr::SetOperation { right, .. } => assert_eq!(right.to_string(), "SELECT n + 1 FROM r WHERE n < 100", "{n}"),
+                        other => panic!("{n}: {other}"),
+                    }
+                    assert_eq!(generic(&tree[0].to_string()).unwrap(), tree, "{n}: its print is it again");
+                }
+            }
+        });
     }
 
     #[test]
