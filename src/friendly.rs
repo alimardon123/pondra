@@ -72,7 +72,7 @@ const CALLS: &[&str] = &[
     "first", "last", "approx_count_distinct", "list_value", "list_pack", "struct_pack", "mode", "list_min",
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
-    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps",
+    "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
     "make_interval",
 ];
 
@@ -3864,6 +3864,14 @@ fn expression(e: &mut Expr) -> Result<()> {
                 // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
                 ("first" | "arbitrary", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
                 ("sum_no_overflow", 1) => f.name = ObjectName::from(vec![Ident::new("sum")]),
+                // (`count_if(x)` is `count` of a CASE that is 1 where x is true, so DISTINCT, FILTER and OVER stay as written)
+                ("count_if" | "countif", 1) if f.name.0.len() == 1 => {
+                    let case = expr(&format!("CASE WHEN {} THEN 1 END", crate::text::print(a[0])))?;
+                    f.name = ObjectName::from(vec![Ident::new("count")]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
+                    }
+                }
                 ("count_star", 0) => {
                     f.name = ObjectName::from(vec![Ident::new("count")]);
                     if let FunctionArguments::List(l) = &mut f.args {
@@ -6030,6 +6038,10 @@ mod tests {
         assert_eq!(call("struct_pack(a := 1, b := 'x')").unwrap(), "named_struct('a', 1, 'b', 'x')");
         assert_eq!(crate::codes::of(&call("struct_pack(1, b := 'x')").unwrap_err()), "42601");
         assert_eq!(call("count_if(k = 1)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END)");
+        assert_eq!(call("count_if(DISTINCT k = 1)").unwrap(), "count(DISTINCT CASE WHEN k = 1 THEN 1 END)");
+        assert_eq!(call("count_if(k = 1) FILTER (WHERE j > 0)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END) FILTER (WHERE j > 0)");
+        assert_eq!(call("count_if(k = 1) OVER (ORDER BY j)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END) OVER (ORDER BY j)");
+        assert_eq!(call("countif(k)").unwrap(), "count(CASE WHEN k THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
         assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z')");
         assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'i')");

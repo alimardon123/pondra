@@ -1671,6 +1671,9 @@ fn slot_types(slot: &SlotSpec, values: &[DataType], base: &SessionState) -> Resu
                                 "avg of a DECIMAL isn't supported in a DEFINE yet: cast the value to DOUBLE, as avg(CAST(a.x AS DOUBLE))",
                             ));
                         }
+                        if crate::avg::moment_type(vt).is_some() {
+                            return Err(coded("0A000", "avg of a date or a time isn't supported in a DEFINE yet"));
+                        }
                         Typed { arg: DataType::Float64, result: DataType::Float64 }
                     }
                 }

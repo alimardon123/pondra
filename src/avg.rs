@@ -7,13 +7,19 @@
 //! values back out, and DISTINCT are its own), and the answer is that sum divided by that count (`divide::divided`):
 //! exact, in i256s where the scaled sum doesn't fit an i128. In Spark's dialect `avg` is Spark's (`set::apply`).
 //! A DOUBLE's, and an integer's, is the same in any order (`fvar`), integers of 32 bits or fewer summed exactly as they
-//! are. An interval's is Postgres's (`interval_math::avg`), an interval.
+//! are. An interval's is Postgres's (`interval_math::avg`), an interval. A date's, a timestamp's and a time's is DuckDB's
+//! (`moment_type`): their microseconds summed exactly, each mean rounded once to a whole microsecond (`mean_of`).
 //!
 //! A materialized view's `avg` is finished from the sum and the count it keeps (`finish.rs`), by
 //! `pondra_avg_of(sum, count)`, which divides them the same way, so the view and the query agree.
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, IntervalMonthDayNanoArray};
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, IntervalMonthDayNanoArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+};
 use datafusion::arrow::compute::{cast, cast_with_options, sum, CastOptions};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNanoType, IntervalUnit, UInt64Type};
+use datafusion::arrow::datatypes::{
+    DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, UInt64Type,
+};
+use datafusion::common::types::logical_date;
 use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err, plan_err, Result, ScalarValue};
 use datafusion::functions_aggregate::average::Avg;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -30,7 +36,7 @@ use std::sync::Arc;
 pub fn register(ctx: &SessionContext) {
     let avg = Avg::default();
     let wholes = crate::fvar::with_wholes(avg.signature());
-    ctx.register_udaf(AggregateUDF::from(RoundedAvg(avg, with_intervals(wholes))));
+    ctx.register_udaf(AggregateUDF::from(RoundedAvg(avg, with_moments(with_intervals(wholes)))));
     ctx.register_udf(AVG_OF.as_ref().clone());
 }
 
@@ -74,12 +80,24 @@ struct RoundedAvg(Avg, Signature);
 /// that could be cast to one: the average of a text is refused, as Postgres and DuckDB refuse it.)
 fn with_intervals(signature: Signature) -> Signature {
     let interval = TypeSignature::Coercible(vec![Coercion::new_exact(TypeSignatureClass::Interval)]);
+    with_more(signature, vec![interval])
+}
+
+/// `signature`, and a date, a timestamp and a time as they are (`moment_type`): DataFusion's `avg` takes none of them. Each
+/// is a class of its own, so a text stays refused.
+fn with_moments(signature: Signature) -> Signature {
+    let classes = [TypeSignatureClass::Timestamp, TypeSignatureClass::Native(logical_date()), TypeSignatureClass::Time];
+    with_more(signature, classes.into_iter().map(|c| TypeSignature::Coercible(vec![Coercion::new_exact(c)])).collect())
+}
+
+/// `signature` with each of `more` as one more signature it takes.
+fn with_more(signature: Signature, more: Vec<TypeSignature>) -> Signature {
     match signature.type_signature {
         TypeSignature::OneOf(mut all) => {
-            all.push(interval);
+            all.extend(more);
             Signature::one_of(all, signature.volatility)
         }
-        it => Signature::one_of(vec![it, interval], signature.volatility),
+        it => Signature::one_of(std::iter::once(it).chain(more).collect(), signature.volatility),
     }
 }
 
@@ -91,6 +109,145 @@ fn of_intervals(input: Option<&DataType>) -> Option<&'static AggregateUDF> {
 
 /// `of_intervals` of what an accumulator is given.
 fn over_intervals(args: &AccumulatorArgs) -> Option<&'static AggregateUDF> { of_intervals(args.expr_fields.first().map(|f| f.data_type())) }
+
+/// The type of an average of a date, a timestamp or a time, as DuckDB has it: a TIMESTAMP(6) of a DATE or a TIMESTAMP, the
+/// same zone's TIMESTAMP of a TIMESTAMPTZ, a TIME(6) of a TIME. The values are summed as microseconds (`micros_of`). None for
+/// any other type.
+pub(crate) fn moment_type(input: &DataType) -> Option<DataType> {
+    match input {
+        DataType::Timestamp(_, zone) => Some(DataType::Timestamp(TimeUnit::Microsecond, zone.clone())),
+        DataType::Date32 | DataType::Date64 => Some(DataType::Timestamp(TimeUnit::Microsecond, None)),
+        DataType::Time32(_) | DataType::Time64(_) => Some(DataType::Time64(TimeUnit::Microsecond)),
+        _ => None,
+    }
+}
+
+/// `moment_type` of what an accumulator is given.
+fn moment_of(args: &AccumulatorArgs) -> Option<DataType> { args.expr_fields.first().and_then(|f| moment_type(f.data_type())) }
+
+/// The values of a date, a timestamp or a time as whole microseconds, in Int64s. Cast to `ty` (`moment_type`) without a value
+/// that doesn't fit, so a timestamp past the range is an error and not a NULL.
+fn micros_of(values: &ArrayRef, ty: &DataType) -> Result<ArrayRef> {
+    let safe = CastOptions { safe: false, ..Default::default() };
+    let micros = cast_with_options(values, ty, &safe)?;
+    Ok(cast_with_options(&micros, &DataType::Int64, &safe)?)
+}
+
+/// Means in microseconds (`micros`), as values of the type `ty` (`moment_type`).
+fn micros_array(micros: Vec<Option<i64>>, ty: &DataType) -> Result<ArrayRef> {
+    Ok(match ty {
+        DataType::Timestamp(_, zone) => Arc::new(TimestampMicrosecondArray::from(micros).with_timezone_opt(zone.clone())) as ArrayRef,
+        DataType::Time64(_) => Arc::new(Time64MicrosecondArray::from(micros)) as ArrayRef,
+        t => return exec_err!("an average of dates or times is not {t}"),
+    })
+}
+
+/// The mean of `n` microseconds whose sum is `sum`, to a whole microsecond: the sum over the count toward zero, and one more
+/// where the remainder is over half the count. (DuckDB's: {0, 3} past a second of 2020 is 1 µs, and of 1960, 2 µs.) `n` is
+/// above 0: the callers take a mean of no values as NULL.
+pub(crate) fn mean_of(sum: i128, n: i64) -> i64 {
+    let n = i128::from(n);
+    let (q, r) = (sum / n, sum % n);
+    (q + i128::from(r > n / 2)) as i64
+}
+
+/// The refusal of `avg(DISTINCT …)` of a date or a time where it isn't a GROUP BY's: beside other aggregates, or in a window.
+fn distinct_moments<T>() -> Result<T> {
+    not_impl_err!("avg(DISTINCT …) of a date or a time beside other aggregates, or in a window: average them in a query over SELECT DISTINCT")
+}
+
+/// One average of dates, timestamps or times (no GROUP BY, and windows: a frame that slides takes values back out). Its state is
+/// the count and the exact sum of microseconds, as `fvar`'s state of a mean holds them (`mean_state`), so partial rows merge.
+#[derive(Debug)]
+struct Moment {
+    n: i64,
+    sum: i128,
+    ty: DataType,
+}
+
+impl Moment {
+    /// Adds `sign` times each value that isn't NULL.
+    fn add(&mut self, values: &ArrayRef, sign: i128) -> Result<()> {
+        let micros = micros_of(values, &self.ty)?;
+        for v in micros.as_primitive::<Int64Type>().iter().flatten() {
+            self.sum += sign * i128::from(v);
+            self.n += sign as i64;
+        }
+        Ok(())
+    }
+}
+
+impl Accumulator for Moment {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.add(&values[0], 1) }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.add(&values[0], -1) }
+
+    fn supports_retract_batch(&self) -> bool { true }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let (counts, sums) = (states[0].as_primitive::<Int64Type>(), states[1].as_primitive::<Decimal128Type>());
+        for (n, s) in counts.iter().zip(sums.iter()) {
+            if let (Some(n), Some(s)) = (n, s) {
+                self.n += n;
+                self.sum += s;
+            }
+        }
+        Ok(())
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Int64(Some(self.n)), ScalarValue::Decimal128(Some(self.sum), 38, 0)])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let mean = (self.n > 0).then(|| mean_of(self.sum, self.n));
+        Ok(match &self.ty {
+            DataType::Timestamp(_, zone) => ScalarValue::TimestampMicrosecond(mean, zone.clone()),
+            _ => ScalarValue::Time64Microsecond(mean),
+        })
+    }
+
+    fn size(&self) -> usize { size_of::<Self>() }
+}
+
+/// Averages of dates, timestamps or times per group (GROUP BY): the whole-number sums of their microseconds per group
+/// (`fvar::wholes`, the states of a mean), each mean rounded once (`mean_of`).
+struct Moments {
+    sums: Box<dyn GroupsAccumulator>,
+    ty: DataType,
+}
+
+impl GroupsAccumulator for Moments {
+    fn update_batch(&mut self, values: &[ArrayRef], groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> Result<()> {
+        let micros = [micros_of(&values[0], &self.ty)?];
+        self.sums.update_batch(&micros, groups, filter, total)
+    }
+    fn merge_batch(&mut self, states: &[ArrayRef], groups: &[usize], total: usize) -> Result<()> {
+        self.sums.merge_batch(states, groups, total)
+    }
+    fn state(&mut self, emit: EmitTo) -> Result<Vec<ArrayRef>> { self.sums.state(emit) }
+    fn convert_to_state(&self, values: &[ArrayRef], filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
+        self.sums.convert_to_state(&[micros_of(&values[0], &self.ty)?], filter)
+    }
+    fn size(&self) -> usize { self.sums.size() }
+
+    // (the groups `emit` names, as the state takes them; a group of no values is NULL)
+    fn evaluate(&mut self, emit: EmitTo) -> Result<ArrayRef> {
+        match &self.sums.state(emit)?[..] {
+            [counts, sums] => {
+                let (counts, sums) = (counts.as_primitive::<Int64Type>(), sums.as_primitive::<Decimal128Type>());
+                let means: Vec<Option<i64>> = counts.iter().zip(sums.iter())
+                    .map(|(n, s)| match (n, s) {
+                        (Some(n), Some(s)) if n != 0 => Some(mean_of(s, n)),
+                        _ => None,
+                    })
+                    .collect();
+                micros_array(means, &self.ty)
+            }
+            state => exec_err!("avg of a date or a time kept {} values per group", state.len()),
+        }
+    }
+}
 
 /// How an average is worked out: its sum, at the values' scale, over its count, into the average's type.
 #[derive(Debug)]
@@ -166,7 +323,10 @@ impl AggregateUDFImpl for RoundedAvg {
         match (types.first().and_then(averaged), of_intervals(types.first())) {
             (Some(t), _) => Ok(t),
             (None, Some(intervals)) => intervals.return_type(types),
-            (None, None) => self.0.return_type(types),
+            (None, None) => match types.first().and_then(moment_type) {
+                Some(t) => Ok(t),
+                None => self.0.return_type(types),
+            },
         }
     }
 
@@ -178,6 +338,12 @@ impl AggregateUDFImpl for RoundedAvg {
             return match args.is_distinct {
                 true => not_impl_err!("avg(DISTINCT …) of intervals beside other aggregates: average them in a query over SELECT DISTINCT"),
                 false => intervals.accumulator(args),
+            };
+        }
+        if let Some(ty) = moment_of(&args) {
+            return match args.is_distinct {
+                true => distinct_moments(),
+                false => Ok(Box::new(Moment { n: 0, sum: 0, ty })),
             };
         }
         if args.expr_fields.first().is_some_and(|f| crate::fvar::is_whole(f.data_type())) {
@@ -200,6 +366,12 @@ impl AggregateUDFImpl for RoundedAvg {
         if let Some(intervals) = of_intervals(args.input_fields.first().map(|f| f.data_type())) {
             return intervals.state_fields(args);
         }
+        if args.input_fields.first().and_then(|f| moment_type(f.data_type())).is_some() {
+            return match args.is_distinct {
+                true => distinct_moments(),
+                false => Ok(crate::fvar::mean_state(args.name, true)),
+            };
+        }
         let double = |f: &FieldRef| f.data_type() == &DataType::Float64;
         let input = |f: &FieldRef| double(f) || crate::fvar::is_whole(f.data_type());
         match !args.is_distinct && double(&args.return_field) && args.input_fields.first().is_some_and(input) {
@@ -209,6 +381,9 @@ impl AggregateUDFImpl for RoundedAvg {
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        if moment_of(&args).is_some() {
+            return !args.is_distinct;
+        }
         match over_intervals(&args) {
             Some(_) => !args.is_distinct,
             None => self.0.groups_accumulator_supported(args),
@@ -221,6 +396,12 @@ impl AggregateUDFImpl for RoundedAvg {
         }
         if let Some(intervals) = over_intervals(&args) {
             return intervals.create_groups_accumulator(args);
+        }
+        if let Some(ty) = moment_of(&args) {
+            return match args.is_distinct {
+                true => distinct_moments(),
+                false => Ok(Box::new(Moments { sums: crate::fvar::wholes(crate::fvar::Of::Mean), ty })),
+            };
         }
         match keeper(&self.0, args)? {
             (inner, Some(by)) => Ok(Box::new(Averages { inner: self.0.create_groups_accumulator(inner)?, by })),
@@ -426,6 +607,90 @@ mod tests {
         assert_eq!((col(0).value(0), col(1).value(0)), (3002399751580331.0, 3002399751580331.0), "rounded once");
         assert!(col(2).is_null(0), "no rows: NULL");
         assert_eq!(col(3).value(0), col(0).value(0), "as avg answers");
+        Ok(())
+    }
+
+    /// `mean_of` rounds once, as DuckDB's average of timestamps does: {0, 3} and {0, 1, 1} and {0, 0, 1} past 2020's second and
+    /// 1960's, and the means near 0.
+    #[test]
+    fn a_mean_of_microseconds_rounds_once() {
+        let (y2020, y1960) = (1_577_836_800_000_000i64, -315_619_200_000_000i64);
+        assert_eq!(mean_of(2 * y2020 + 3, 2), y2020 + 1, "[0, 3] past 2020's second is 1 µs");
+        assert_eq!(mean_of(2 * y1960 + 3, 2), y1960 + 2, "[0, 3] of 1960 is 2 µs");
+        assert_eq!(mean_of(3 * y2020 + 2, 3), y2020 + 1, "[0, 1, 1] is 1 µs in 2020");
+        assert_eq!(mean_of(3 * y1960 + 2, 3), y1960 + 1, "[0, 1, 1] is 1 µs in 1960");
+        assert_eq!(mean_of(3 * y2020 + 1, 3), y2020, "[0, 0, 1] is 0 in 2020");
+        assert_eq!(mean_of(3 * y1960 + 1, 3), y1960 + 1, "[0, 0, 1] is 1 in 1960");
+        assert_eq!((mean_of(-2, 3), mean_of(-3, 2), mean_of(2, 3), mean_of(1, 2)), (0, -1, 1, 0), "the means near 0");
+    }
+
+    /// Partial states of moments merge to the answer of the whole, one group and per group.
+    #[test]
+    fn partial_moments_merge_to_the_whole() -> Result<()> {
+        let ty = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let base = 1_577_836_800_000_000i64;
+        let stamps = |v: Vec<Option<i64>>| -> ArrayRef { Arc::new(TimestampMicrosecondArray::from(v)) };
+
+        // One group: each part's state is merged into the merged accumulator, and the whole takes the same values.
+        let mut whole = Moment { n: 0, sum: 0, ty: ty.clone() };
+        let mut merged = Moment { n: 0, sum: 0, ty: ty.clone() };
+        for part in [vec![Some(base), None, Some(base + 3)], vec![Some(base + 1)]] {
+            let mut p = Moment { n: 0, sum: 0, ty: ty.clone() };
+            p.update_batch(&[stamps(part.clone())])?;
+            whole.update_batch(&[stamps(part)])?;
+            let state = p.state()?.iter().map(|s| s.to_array()).collect::<Result<Vec<ArrayRef>>>()?;
+            merged.merge_batch(&state)?;
+        }
+        assert_eq!(merged.evaluate()?, whole.evaluate()?);
+        assert_eq!(whole.evaluate()?, ScalarValue::TimestampMicrosecond(Some(base + 1), None), "base, base + 3 and base + 1: base + 1");
+
+        // Per group: group 1 holds only a NULL, so it is NULL.
+        let mut merged = Moments { sums: crate::fvar::wholes(crate::fvar::Of::Mean), ty: ty.clone() };
+        for (values, groups) in [(vec![Some(base), None, Some(base + 3)], vec![0usize, 1, 0]), (vec![Some(base + 1)], vec![0usize])] {
+            let mut part = Moments { sums: crate::fvar::wholes(crate::fvar::Of::Mean), ty: ty.clone() };
+            part.update_batch(&[stamps(values)], &groups, None, 2)?;
+            merged.merge_batch(&part.state(EmitTo::All)?, &[0, 1], 2)?;
+        }
+        let out = merged.evaluate(EmitTo::All)?;
+        assert_eq!(out.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>().iter().collect::<Vec<_>>(), vec![Some(base + 1), None]);
+        Ok(())
+    }
+
+    /// `avg` of dates, timestamps and times answers as DuckDB's does: per group, over a window (NULLs left out), FILTER, no
+    /// rows (NULL), a lone DISTINCT (a GROUP BY) and DISTINCT beside another aggregate (refused).
+    #[tokio::test]
+    async fn avg_of_moments_answers_as_duckdb() -> Result<()> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let t = "(VALUES (1, 'a', TIMESTAMP '2020-01-01 00:00:00'), (2, 'a', TIMESTAMP '2020-01-01 00:00:00.000003'), \
+                 (3, 'b', CAST(NULL AS TIMESTAMP)), (4, 'b', CAST(NULL AS TIMESTAMP)), (5, 'c', TIMESTAMP '1960-01-01 00:00:00'), \
+                 (6, 'c', TIMESTAMP '1960-01-01 00:00:00.000003')) t(i, k, x)";
+        let one = |sql: String| {
+            let ctx = ctx.clone();
+            async move {
+                let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+                (0..batches[0].num_columns()).map(|c| array_value_to_string(batches[0].column(c), 0).unwrap()).collect::<Vec<_>>()
+            }
+        };
+        // (the means in microseconds from 1970: {0, 3} is 1 past 2020's second, and 2 before 1970)
+        assert_eq!(one(format!("SELECT arrow_cast(avg(x), 'Int64') FROM {t} WHERE k = 'a'")).await, ["1577836800000001"]);
+        let by = format!("SELECT string_agg(coalesce(CAST(arrow_cast(a, 'Int64') AS VARCHAR), 'NULL'), ' ' ORDER BY k) FROM (SELECT k, avg(x) AS a FROM {t} GROUP BY k) u");
+        assert_eq!(one(by).await, ["1577836800000001 NULL -315619199999998"], "per group; a group of no values is NULL");
+        let frame = format!(
+            "SELECT string_agg(coalesce(CAST(arrow_cast(a, 'Int64') AS VARCHAR), 'NULL'), ' ' ORDER BY i) FROM \
+             (SELECT i, avg(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS a FROM {t} WHERE k <> 'c') u"
+        );
+        assert_eq!(one(frame).await, ["1577836800000000 1577836800000001 1577836800000003 NULL"], "a frame that slides, NULLs left out");
+        assert_eq!(one(format!("SELECT arrow_cast(avg(x) OVER (), 'Int64') FROM {t} WHERE k = 'a' LIMIT 1")).await, ["1577836800000001"]);
+        assert_eq!(one(format!("SELECT arrow_cast(avg(x) FILTER (WHERE i < 3), 'Int64') FROM {t}")).await, ["1577836800000001"]);
+        assert_eq!(one(format!("SELECT avg(x) IS NULL FROM {t} WHERE i > 100")).await, ["true"], "no rows");
+        let distinct = "SELECT arrow_cast(avg(DISTINCT x), 'Int64') FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00'), \
+                        (TIMESTAMP '2020-01-01 00:00:00.000003'), (TIMESTAMP '2020-01-01 00:00:00.000003')) v(x)";
+        assert_eq!(one(distinct.to_string()).await, ["1577836800000001"], "a lone DISTINCT is a GROUP BY's");
+        let dates = "SELECT arrow_cast(avg(tm), 'Int64'), arrow_cast(avg(d), 'Int64') FROM (VALUES (TIME '00:00:00', DATE '1969-12-30'), \
+                     (TIME '00:00:00.000003', DATE '1969-12-31')) v(tm, d)";
+        assert_eq!(one(dates.to_string()).await, ["1", "-129600000000"], "a time, and dates before 1970: -1.5 days");
+        let refused = async { ctx.sql(&format!("SELECT avg(DISTINCT x), count(*) FROM {t}")).await?.collect().await }.await;
+        assert!(refused.is_err(), "avg(DISTINCT …) of a timestamp beside another aggregate is refused");
         Ok(())
     }
 
