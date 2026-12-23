@@ -1798,7 +1798,10 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         let refused = bad.clone();
         // (only a flush with a keyed part looks at the rows the flush's earlier parts put in: the sets are built for it alone)
         let keyed = f.parts.iter().any(|p| p.src.as_ref().is_some_and(|s| s.keys.is_some()));
-        let (mut here, mut here_wide) = (HashSet::<&str>::new(), HashSet::<&str>::new());
+        // (rows no sender numbers aren't looked at below: they count from the start)
+        let unnumbered = f.parts.iter().enumerate().filter(|(i, p)| keyed && p.rows > 0 && !refused.contains(i) && p.src.as_ref().is_none_or(|s| s.producer.is_empty()));
+        let mut here: HashSet<&str> = unnumbered.map(|(_, p)| p.table.as_str()).collect();
+        let mut here_wide = HashSet::<&str>::new();
         for (i, src) in f.parts.iter().enumerate().filter(|(i, _)| !refused.contains(i)).filter_map(|(i, p)| Some((i, p.src.as_ref().filter(|s| !s.producer.is_empty())?))) {
             let meta = match (src.door, metas.get(&i)) {
                 (true, None) => match entry(&f.parts[i].table) {
@@ -2172,6 +2175,21 @@ mod tests {
         assert!(has(&[0x04, 0x22, 0x4D, 0x18]), "an LZ4 frame");
         assert!(!has(&[0x28, 0xB5, 0x2F, 0xFD]), "no ZSTD frame");
         assert_eq!(decode(&piece).unwrap(), vec![batch]);
+    }
+
+    /// A leader knows what came since its first commit alone (`Written::since`): keys looked up before that meet it, under a
+    /// lock or not (invariant 561). From then on a look under a lock is met by the rows no lock held, and one without by any.
+    #[test]
+    fn keys_looked_up_before_a_new_leader_are_looked_up_again() {
+        let of = |n: u64| HashMap::from([("t".to_string(), n)]);
+        let none = HashSet::new();
+        let at = |at, unlocked, w: &Written| met(&Looked { at, unlocked }, "t", w, &none, &none, &HashSet::new(), &HashSet::new());
+        let new = Written { since: 8, ..Default::default() };
+        assert_eq!([at(6, false, &new), at(6, true, &new), at(7, false, &new), at(7, true, &new)], [true, true, false, false]);
+        let rows = Written { since: 8, tables: of(9), ..Default::default() };
+        assert_eq!([at(8, false, &rows), at(8, true, &rows), at(9, true, &rows)], [false, true, false]);
+        let wide = Written { since: 8, tables: of(9), wide: of(9), ..Default::default() };
+        assert_eq!([at(8, false, &wide), at(9, false, &wide)], [true, false]);
     }
 
     /// A flush a node that doesn't lead refused (421: a leader killed and started again, back as a follower of the term

@@ -3260,7 +3260,8 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
     let n = rows.rows().num_rows();
     let mut met = 0;
     loop {
-        match land(&writer, &stored, rows.clone(), job, hold, j!({"rows": n}), Some(looked)).await? {
+        // (no rows, no keys: an INSERT … WHERE NOT EXISTS that finds nothing new meets no one)
+        match land(&writer, &stored, rows.clone(), job, hold, j!({"rows": n}), (n > 0).then_some(looked)).await? {
             Tried::Met if !looked.unlocked => return Ok(Tried::Met), // (under its locks: `autocommit` runs it again, as a refusal)
             Tried::Met if met == 2 => return Err(crate::locks::Wide.into()),
             Tried::Met => met += 1,

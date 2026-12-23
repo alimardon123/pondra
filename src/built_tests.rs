@@ -1212,6 +1212,19 @@ mod log {
         done(lake, dir).await
     }
 
+    /// A `Src` with no `keys` is written as it was before the field: no `keys` in its JSON, and a text without one reads back as None.
+    /// A look as of 7 not under a lock says `at` alone: `unlocked` is left out when it is false.
+    #[test]
+    fn src_without_keys_is_written_as_before() {
+        use crate::log::Looked;
+        let src = |keys: Option<Looked>| Src { producer: "a".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys };
+        let text = serde_json::to_string(&src(None)).unwrap();
+        assert!(!text.contains("\"keys\""), "{text}");
+        assert_eq!(serde_json::from_str::<Src>(&text).unwrap().keys, None);
+        let looked = serde_json::to_string(&src(Some(Looked { at: 7, unlocked: false }))).unwrap();
+        assert!(looked.contains(r#""keys":{"at":7}"#), "{looked}");
+    }
+
     /// A keyed write whose rows came after its keys were looked up (`Src::keys`) is met, not written: `Ack::met`, and its mark stays,
     /// so it is sent again with its keys looked up again. The same is so for a write met by a row of its own flush, and the other
     /// parts of that flush go in.
@@ -1240,6 +1253,9 @@ mod log {
         // (met by a row of its own flush: the look is as of now, so only the row before it in the flush can meet it)
         let now = s.next - 1;
         assert_eq!(met(&s.commit(pack(&lake, &[append("e", None), append("f", looked(now, true))]).await?).await), [false, true], "met by the row of the flush before it");
+        // (so does a row whose sender names no producer, which nothing else is asked of)
+        let now = s.next - 1;
+        assert_eq!(met(&s.commit(pack(&lake, &[append("", None), append("g", looked(now, true))]).await?).await), [false, true], "met by a nameless row of its flush");
         done(lake, dir).await
     }
 

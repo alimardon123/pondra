@@ -14471,11 +14471,17 @@ mod tests {
                 run_sql(&app, &node, &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, v BIGINT)")).await.unwrap();
                 let hold = app.seq.as_ref().unwrap().pause(&[table.to_string()]).await.unwrap();
                 let big_sql = big(table);
-                let (first, later, ()) = tokio::join!(run_sql(&app, &node, &big_sql), run_sql(&app, &node, second), async {
+                let big_job = format!("{table}-big"); // (named, so the landed one can be sent again under it)
+                let (first, later, ()) = tokio::join!(crate::write::on_node(&app, crate::write::parse(&big_sql).unwrap(), Some(big_job.clone()), &node), run_sql(&app, &node, second), async {
                     // (long enough for both to have worked their rows out and queued them behind the pause)
                     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                     drop(hold);
                 });
+                if first.is_ok() {
+                    // (the job that landed, sent again: a duplicate, and the table holds what it holds)
+                    let again = crate::write::on_node(&app, crate::write::parse(&big_sql).unwrap(), Some(big_job), &node).await.unwrap();
+                    assert_eq!(again, serde_json::json!({"duplicate": true}), "{table}");
+                }
                 let count: u64 = run_sql(&app, &node, &format!("SELECT count(*) FROM {table}")).await.unwrap().parse().unwrap();
                 // (each big insert is 12,000 rows; a small one, when it answered alone, is the one row)
                 let want = if first.is_ok() || table == "k1" { 12000 } else { 1 };
@@ -14488,6 +14494,27 @@ mod tests {
                     (first, later) => panic!("{table}: {first:?} and {later:?}: exactly one of the two must answer"),
                 }
             }
+            // (a key deleted while a big INSERT of other keys waits: both answer, and the table holds the INSERT's rows alone)
+            run_sql(&app, &node, "CREATE TABLE d (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO d VALUES (5, 1)").await.unwrap();
+            let hold = app.seq.as_ref().unwrap().pause(&["d".to_string()]).await.unwrap();
+            let (big_d, deleted, ()) = tokio::join!(run_sql(&app, &node, "INSERT INTO d SELECT i, 1 FROM generate_series(100, 12099) g(i)"), run_sql(&app, &node, "DELETE FROM d WHERE id = 5"), async {
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                drop(hold);
+            });
+            big_d.unwrap();
+            deleted.unwrap();
+            let count: u64 = run_sql(&app, &node, "SELECT count(*) FROM d").await.unwrap().parse().unwrap();
+            assert_eq!(count, 12000, "key 5 deleted, the 12,000 new keys in");
+            // (an INSERT … SELECT with no rows, in the same pause as a big INSERT, answers 0 rows: it carries no keys to look up)
+            run_sql(&app, &node, "CREATE TABLE e (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            let hold = app.seq.as_ref().unwrap().pause(&["e".to_string()]).await.unwrap();
+            let (big_e, none, ()) = tokio::join!(run_sql(&app, &node, "INSERT INTO e SELECT i, 1 FROM generate_series(1, 12000) g(i)"), crate::write::on_node(&app, crate::write::parse("INSERT INTO e SELECT i, 2 FROM generate_series(1, 5) g(i) WHERE false").unwrap(), None, &node), async {
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                drop(hold);
+            });
+            big_e.unwrap();
+            assert_eq!(none.unwrap()["rows"], 0, "no rows, so no keys to look up");
             marks.abort();
         }
         .await

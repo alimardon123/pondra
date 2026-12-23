@@ -316,7 +316,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 561. **A keyed write's keys are looked up again when rows came in after they were** (`log::Looked`, `Src::keys`, `Ack::met`,
    `log::met`, `txn::insert_as`, `txn::Tried::Met`): an autocommitted INSERT, UPDATE or MERGE says the commit its keys were looked
    up as of; the leader refuses its rows, unwritten, when a row of the table came after that commit (one under a key lock meets only
-   the rows of a write over `LOCK_MAX`, which takes none). So two writes of one new key are refused (23505) whichever comes first, and
+   the rows of an INSERT over `LOCK_MAX`, which takes none: a COMMIT and a change the leader carries out wait for it at the gate). So two writes of one new key are refused (23505) whichever comes first, and
    a big INSERT over `LOCK_MAX` that meets one is looked up again and sent again (twice at most). The mark of its producer stays where it was.
    `cargo test --lib two_writes_of_one_new_key_one_is_refused`, `a_keyed_write_met_by_rows_after_its_look_is_not_written`,
    `a_locked_keyed_write_is_met_only_by_an_unlocked_row`.
