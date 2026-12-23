@@ -2001,8 +2001,8 @@ mod tests {
     /// `writes` asks each statement of a text, so an EXECUTE of a prepared write is a write wherever it stands in the text
     /// (`EXECUTE p(1); SELECT 1` was missed when `set::executed` read only the last statement), and a text of queries and
     /// settings stays none. A name the session didn't prepare is no write.
-    #[test]
-    fn an_execute_of_a_prepared_write_is_a_write_wherever_it_stands() {
+    #[tokio::test] // (a session's end is a task's)
+    async fn an_execute_of_a_prepared_write_is_a_write_wherever_it_stands() {
         let (s, at) = ("stmt-writes".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named { name: s.clone(), at: at.clone() }), || {
             crate::temp::with(&s, false, |x| Ok(x.prepared.insert("put".into(), "PREPARE put AS INSERT INTO t VALUES ($1)".into()))).unwrap();
