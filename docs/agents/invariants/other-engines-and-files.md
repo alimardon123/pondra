@@ -178,4 +178,4 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that hands out a table's files takes its entry from `App::whole`, never from `table_meta_if`, and derives everything it
    answers from that one entry; `outside::publish_named` purges a torn table before its next version. `stamps::stamp` moves what
    torn versions changed to the purge's commit, so no history lists one. `harness.py every_table` ("a change never read half"),
-   `a_torn_table_is_handed_out_whole`, `a_change_is_torn_until_its_purge_and_a_door_asking_whole_purges_it`.
+   `a_torn_table_is_handed_out_whole`, `a_torn_table_tells_its_whole_version_and_its_purge_tells_its_own`.

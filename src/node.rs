@@ -19359,9 +19359,10 @@ mod tests {
 
     fn texts_of(v: Vec<&str>) -> datafusion::arrow::array::ArrayRef { std::sync::Arc::new(datafusion::arrow::array::StringArray::from(v)) }
 
-    /// A table without `publish` that UPDATE and DELETE made torn (its old rows and tombstones in its files, until a purge), then
-    /// a tier step: the entry the REST door reads (`App::whole`) is whole, purged as it is asked for, and the rows its load and its
-    /// plan name, less the rows the plan deletes, are the rows Pondra counts.
+    /// A table without `publish` whose changed rows are tiered after their tombstones and wait in its files, too few for a purge
+    /// (`tier::purge`): its record says it is torn. The entry a door reads (`App::whole`) is whole, purged as it is asked for, and
+    /// the rows its load and its plan name, less the rows the plan deletes, are the rows Pondra counts. Asked for lately, it is
+    /// purged in each round after.
     #[cfg(feature = "doors")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_torn_table_is_handed_out_whole() {
@@ -19370,11 +19371,13 @@ mod tests {
             let (app, marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
             run_sql(&app, &node, "CREATE TABLE torn (a BIGINT)").await.unwrap();
-            run_sql(&app, &node, "INSERT INTO torn VALUES (1), (2), (3), (4), (5), (6)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO torn SELECT value FROM generate_series(1, 100)").await.unwrap();
             app.tier_all(0).await.unwrap(); // (its rows in its files)
-            run_sql(&app, &node, "UPDATE torn SET a = 20 WHERE a = 2").await.unwrap();
+            run_sql(&app, &node, "UPDATE torn SET a = 200 WHERE a = 2").await.unwrap();
             run_sql(&app, &node, "DELETE FROM torn WHERE a = 6").await.unwrap();
             app.tier_all(0).await.unwrap(); // (the changes tiered: their old rows still in its files)
+            let (torn, olds) = (lake.table_meta("torn").await.unwrap(), lake.table_meta(&crate::sys::deleted("torn")).await.unwrap());
+            assert!(torn.torn.is_some() && torn.tiered <= olds.tiered, "torn, its tombstones in files up to its own mark: {} {}", torn.tiered, olds.tiered);
             let whole = app.whole(&lake, "torn").await.unwrap_or_else(|e| panic!("{e:?}")).expect("a table");
             assert!(whole.torn.is_none() && !crate::tier::unpurged(&lake, "torn", &whole).await.unwrap(), "whole: its changed rows out of its files");
             crate::iceberg::served(&lake, "torn", &whole, 60_000, true).await.unwrap_or_else(|e| panic!("{e:?}"));
@@ -19384,7 +19387,10 @@ mod tests {
                 t["data-file"]["record-count"].as_u64().unwrap() - deleted
             }).sum();
             let counted = run_sql(&app, &node, "SELECT count(*) FROM torn").await.unwrap();
-            assert_eq!((rows, counted.as_str()), (5, "5"), "the plan's rows less its deletes are Pondra's count");
+            assert_eq!((rows, counted.as_str()), (99, "99"), "the plan's rows less its deletes are Pondra's count");
+            run_sql(&app, &node, "UPDATE torn SET a = 300 WHERE a = 3").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            assert!(lake.table_meta("torn").await.unwrap().torn.is_none(), "asked for lately: purged in its round");
             marks.abort();
         }
         .await

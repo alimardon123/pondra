@@ -3167,42 +3167,6 @@ mod tests {
     }
 
 
-    /// An UPDATE on an append table is tiered after its tombstones, and leaves the table torn until a
-    /// purge takes the old rows out. Below the purge's threshold a purge does nothing until a door asked for the table whole
-    /// (`whole`); then each purge does, and clears the torn mark.
-    #[tokio::test]
-    async fn a_change_is_torn_until_its_purge_and_a_door_asking_whole_purges_it() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("pondra-torn-{}", uuid::Uuid::new_v4()));
-        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let seq = crate::log::Sequencer::start(lake.clone(), None).await?;
-        let scope = crate::rights::Scope::everything();
-        let me = ["me".to_string()];
-        let run = |job: &'static str, sql: String| {
-            let (lake, seq, scope) = (lake.clone(), seq.clone(), scope.clone());
-            async move { crate::change::run(&lake, &seq, &sql, None, job, &scope, None).await }
-        };
-        run("torn-create", "CREATE TABLE t (id BIGINT, n BIGINT)".into()).await?;
-        run("torn-insert", format!("INSERT INTO t VALUES {}", (1..=100).map(|i| format!("({i}, 0)")).collect::<Vec<_>>().join(", "))).await?;
-        run("torn-update", "UPDATE t SET n = 5 WHERE id = 1".into()).await?;
-        let upto = lake.visible();
-        all_to_files(&lake, "t", upto, &me, "me").await?;
-        let t = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
-        let d = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted("t"))).await?.unwrap();
-        assert_eq!((t.tiered, d.tiered), (upto, upto), "its tombstones are tiered with it");
-        assert!(t.torn.is_some(), "the old row it replaced is in its files, not yet purged");
-        assert!(!purge(&lake, "t", &me, "me", 0, false).await?, "below the threshold, and no door asked: nothing purged");
-        assert!(lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap().torn.is_some());
-        let asked = whole(&lake, "t", &me, "me", 0).await?.expect("the table");
-        assert!(asked.torn.is_none(), "asked whole: purged");
-        run("torn-update-2", "UPDATE t SET n = 6 WHERE id = 2".into()).await?;
-        all_to_files(&lake, "t", lake.visible(), &me, "me").await?;
-        assert!(purge(&lake, "t", &me, "me", 0, false).await?, "asked in the last ten minutes: each purge does");
-        assert!(lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap().torn.is_none());
-        lake.cat.close().await?;
-        std::fs::remove_dir_all(&dir).ok();
-        Ok(())
-    }
-
     /// A round's merge runs outside the lake's lock and takes it only to swap its files in (`maintain`, R1b): it merges
     /// while the lock is held elsewhere (a commit's); a file tiered meanwhile stays beside its output; and a merge whose
     /// files changed meanwhile (a purge's positions) is let go, its file deleted, the table as the change left it.
@@ -3276,5 +3240,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
-
 }
