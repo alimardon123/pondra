@@ -3,13 +3,12 @@
 **Date:** 2026-10-11 (one month to 1.0; the 2026-10-03 plan of rounds is in git) · **Status:** the
 month is the owner's (2026-10-11), the lanes my plan for it; the decisions at the end are his.
 
-**No release until the redesign is done** (the owner, 2026-11-07): 0.80.0-rc.1 and 0.80.0 are not
-tagged on 11-06 and 11-11 as planned. The redesign on main comes first, until its architecture is
-modular, flexible, reusable and easy to extend, and proven to work; then L1 recommends the version,
-and new features ship on it. `release/0.80` keeps 0.80 as it stands (its candidate passed every gate
-on 11-07), so the owner may still tag it himself later, once the gates run again on its head. On
-11-02 he had named the month's release 0.80.0, not 1.0, so a clean 1.0 has room to mature. 1.0
-follows the redesign, once every row below is proven; until then no release promises compatibility
+**The redesign is done** (2026-12-23): its steps are on main, each gate proven or measured, and the few
+that missed have their cause found (the project's closing summary lists them). It came before any
+release (the owner, 2026-11-07): 0.80.0-rc.1 and 0.80.0 weren't tagged on 11-06 and 11-11 as planned.
+**No release yet:** L1 recommends the version next and the owner decides, and new features ship on it.
+`release/0.80` keeps 0.80 as it stands (its candidate passed every gate on 11-07) until he says
+otherwise. 1.0 follows once every row below is proven; until then no release promises compatibility
 (the stability page's 1.x promises start at 1.0). "After 1.0" below still means after 1.0.
 
 **The bar** (the owner, 2026-10-03): reach 1.0 faster and more productively, with everything before
@@ -80,6 +79,7 @@ is `designs/one-month-to-1-0.md` in the project's files). Rounds 17 to 34 are re
 | 11-03 on | The review, once every feature works (above all one core with its forms and APIs: ADR-072), from scratch (the owner, 10-16): architecture, design, security and the code reviewed again, and simplified so the parts work together: modular, flexible, one reusable part in every place over copies, easy to add, swap or remove for maintainers and customers alike, still one small binary; every door tried as a new user would; the docs finished; the console's last fixes |
 | 11-06 | 0.80.0-rc.1 was planned, then the 24-hour soak on R2, the cluster bench, the gates and the upgrade check. Its candidate passed the gates on 11-07 |
 | 11-07 | **No release for now** (the owner, 11-07): rc.1 and 0.80.0 (planned for 11-11, and as 1.0.0 until 11-02) wait. The redesign comes first; a version follows once its architecture is done and proven |
+| 12-23 | **The redesign is done** on main. Next: the size and speed pass, kept answers in less time and memory, and the version L1 recommends |
 
 | Lane | Thread | By the freeze |
 |---|---|---|

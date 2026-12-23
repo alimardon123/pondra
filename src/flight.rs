@@ -578,7 +578,7 @@ fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
 /// the caller's role.
 async fn write(app: &App, who: crate::statement::Who, sql: &str, params: Given, trace: Option<String>) -> Result<i64, Status> {
     no_sql_transaction(sql)?;
-    if !statement::is_write(sql) {
+    if !statement::writes(sql) {
         return Err(refused("22023", "not a write statement"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };

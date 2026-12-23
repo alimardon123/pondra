@@ -235,9 +235,7 @@ pub struct Named {
 impl Named {
     /// Session `name` in `at`, for a request that is in no implicit block (yet).
     pub fn new(name: String, at: Arc<Sessions>) -> Named { Named { name, at, block: None } }
-}
 
-impl Named {
     /// A session for one change another node sent (`seq::telling`), with the settings `settings` of the one it was asked in
     /// there (`set::sent`), alone in a map of its own: the node's sessions aren't locked for it, woken by it (`changes`) or given
     /// a reaper, and it is gone with its last handle, a change dropped half way too.

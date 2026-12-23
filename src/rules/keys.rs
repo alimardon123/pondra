@@ -107,17 +107,45 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
     Ok(None)
 }
 
-/// For each row of `of`: is its key (the columns `key`) absent from `among`'s rows? `among`'s key
-/// columns are cast to `of`'s types first. A change uses it to tell which old rows a new version
-/// replaces: by key, so an UPDATE that moves a key frees the old one, and a DELETE and INSERT of one
-/// key in one change keep the key's new row.
-pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
-    use datafusion::arrow::row::{RowConverter, SortField};
-    let mine = spelled(of, key)?; // (each value as `=` has it, as in `twice`)
-    let converter = RowConverter::new(mine.iter().map(|a| SortField::new(a.data_type().clone())).collect())?;
-    let theirs = spelled(among, key)?.iter().zip(&mine).map(|(a, m)| datafusion::arrow::compute::cast(a, m.data_type())).collect::<std::result::Result<Vec<_>, _>>()?;
-    let held: std::collections::HashSet<Vec<u8>> = converter.convert_columns(&theirs)?.iter().map(|r| r.as_ref().to_vec()).collect();
-    Ok(datafusion::arrow::array::BooleanArray::from(converter.convert_columns(&mine)?.iter().map(|r| Some(!held.contains(r.as_ref()))).collect::<Vec<_>>()))
+/// For each row of `of`: is its key (the columns `key`) absent from `among`'s rows? A change uses it to tell which old rows a
+/// new version replaces: by key, so an UPDATE that moves a key frees the old one, and a DELETE and INSERT of one key in one
+/// change keep the key's new row.
+pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> { Held::of(std::slice::from_ref(among), key, of)?.absent(of) }
+
+/// The keys (the columns `key`) some rows hold, each value as `=` has it (`spelled`, as in `twice`), to ask of other rows whether
+/// theirs is among them. Made once, however many batches ask: a million rows ask in tens of milliseconds.
+pub struct Held<'a> {
+    key: &'a [String],
+    types: Vec<datafusion::arrow::datatypes::DataType>,
+    converter: datafusion::arrow::row::RowConverter,
+    keys: std::collections::HashSet<Box<[u8]>, datafusion::common::hash_utils::RandomState>,
+}
+
+impl<'a> Held<'a> {
+    /// The keys `among`'s rows hold, cast to the types `like`'s rows give theirs in.
+    pub fn of(among: &[RecordBatch], key: &'a [String], like: &RecordBatch) -> Result<Held<'a>> {
+        use datafusion::arrow::row::{RowConverter, SortField};
+        let types: Vec<_> = spelled(like, key)?.iter().map(|a| a.data_type().clone()).collect();
+        let converter = RowConverter::new(types.iter().cloned().map(SortField::new).collect())?;
+        let keys = std::collections::HashSet::with_hasher(datafusion::common::hash_utils::RandomState::with_seed(0));
+        let mut held = Held { key, types, converter, keys };
+        for b in among {
+            let rows = held.rows(b)?;
+            held.keys.extend(rows.iter().map(|r| r.as_ref().into()));
+        }
+        Ok(held)
+    }
+
+    /// Each row's key as its bytes.
+    fn rows(&self, b: &RecordBatch) -> Result<datafusion::arrow::row::Rows> {
+        let columns = spelled(b, self.key)?.iter().zip(&self.types).map(|(a, t)| datafusion::arrow::compute::cast(a, t)).collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(self.converter.convert_columns(&columns)?)
+    }
+
+    /// For each row of `of`: do these keys lack its key?
+    pub fn absent(&self, of: &RecordBatch) -> Result<datafusion::arrow::array::BooleanArray> {
+        Ok(self.rows(of)?.iter().map(|r| Some(!self.keys.contains(r.as_ref()))).collect())
+    }
 }
 
 /// Row `i` of these columns, as Postgres's DETAIL writes a key's values, each by its type's output function: `a@b.c, 2, \xfe, {1,2}`.
@@ -180,7 +208,7 @@ pub fn set(t: &Table, columns: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::rules::Column;
-    use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -274,6 +302,17 @@ mod tests {
         assert!(!absent(&jsonb("[1]"), &jsonb("[1.0]"), &key).unwrap().value(0), "marked: one key");
         let plain = |v: &str| RecordBatch::try_from_iter([("doc", Arc::new(StringArray::from(vec![v])) as ArrayRef)]).unwrap();
         assert!(absent(&plain("[1]"), &plain("[1.0]"), &key).unwrap().value(0), "unmarked: two keys");
+    }
+
+    #[test]
+    fn held_keys_are_found_whichever_batch_gave_them_and_whatever_their_type() {
+        let key = ["id".to_string()];
+        let long = |v: &[i64]| RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(v.to_vec())) as ArrayRef)]).unwrap();
+        let int = |v: &[i32]| RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(v.to_vec())) as ArrayRef)]).unwrap();
+        let held = Held::of(&[int(&[1, 2]), long(&[]), long(&[5_000_000_000])], &key, &long(&[])).unwrap();
+        let absent = held.absent(&long(&[2, 3, 5_000_000_000])).unwrap();
+        assert_eq!(absent.iter().flatten().collect::<Vec<_>>(), [false, true, false]);
+        assert!(held.absent(&long(&[])).unwrap().is_empty());
     }
 
     #[test]

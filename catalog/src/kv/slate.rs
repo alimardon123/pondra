@@ -1,6 +1,7 @@
 //! The catalog's key-value store on a node: SlateDB. The leader's writer and a follower's reader of the bucket, their
 //! block caches, and the upkeep (the compactor and the garbage collector) that runs beside the writer once the node
 //! serves. The only file that names SlateDB; `kv.rs` says what the catalog needs of any store.
+use super::snapshot::Changes;
 use super::{Error, Kv, Written};
 use crate::store::Store;
 use bytes::Bytes;
@@ -33,11 +34,10 @@ fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bo
 
 fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
     Box::pin(async move {
-        // (a reader of one view, which never polls, reads the catalog's snapshot when the bucket shows nothing newer: four
-        // requests, two after two, where SlateDB's open is about 25, mostly one after another)
+        // (a reader of one view, which never polls, reads the catalog's snapshot and the log after it: three requests, and
+        // one a log file since, where SlateDB's open is about 25, mostly one after another)
         if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
-            let latest = Box::pin(async { crate::terms::newest(&store).await.ok().flatten() });
-            if let Some(kv) = super::snapshot::opened(&store, latest, |mark| written_after(store.clone(), mark)).await {
+            if let Some(kv) = super::snapshot::opened(&store, |mark| log_after(store.clone(), mark)).await {
                 return Ok(kv);
             }
         }
@@ -48,16 +48,70 @@ fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: D
 /// The catalog's WAL: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
 const WAL: &str = "catalog/wal";
 
-/// Did anyone write to the catalog after WAL file `mark`: a commit, or a writer's open? One listing, from the file after.
-pub fn written_after(store: Store, mark: u64) -> BoxFuture<'static, Result<bool, Error>> {
+/// Most WAL files `log_after` reads: past this many after a snapshot, a reader opens the store instead.
+pub const LOG_FILES: usize = 32;
+
+/// How many WAL files `log_after` reads at once.
+const LOG_IN_FLIGHT: usize = 16;
+
+/// What the catalog's log changed after WAL file `mark`, in order: each file a flush or a writer's open made, from the file
+/// after `mark` on, read whole (`WholeWal`). None when the log cannot be laid over the snapshot: a file after `mark` is
+/// missing (SlateDB's collector takes the log's files before the newest manifest's replay point and keeps the one at it,
+/// so a file it took after `mark` shows as a hole here), there are more than `LOG_FILES` files or more than `WHOLE_KEPT` bytes of them, or an
+/// entry is a merge (the catalog writes none). Errors when a file cannot be read (one collected meanwhile).
+pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Changes>, Error>> {
     Box::pin(async move {
-        use futures::StreamExt;
+        use futures::{StreamExt, TryStreamExt};
         let after = object_store::path::Path::from(format!("{WAL}/{mark:020}.sst"));
-        match store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &after).next().await {
-            None => Ok(false),
-            Some(Ok(_)) => Ok(true),
-            Some(Err(e)) => Err(Error::new(false, e)),
+        let listed: Vec<object_store::ObjectMeta> = store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &after).take(LOG_FILES + 1).try_collect().await.map_err(|e| Error::new(false, e))?;
+        // (a file's id is in its name; anything else in the folder means the log is not what it should be)
+        let mut files = Vec::with_capacity(listed.len());
+        for m in &listed {
+            let id = m.location.filename().and_then(|f| f.strip_suffix(".sst")).and_then(|n| n.parse::<u64>().ok());
+            match id {
+                Some(id) if m.location == object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) => files.push((id, m.size)),
+                _ => return Ok(None),
+            }
         }
+        // (a folder lists in no order: by id, which is the order the files were written in)
+        files.sort_unstable();
+        if files.len() > LOG_FILES || files.iter().map(|(_, size)| *size).sum::<u64>() > WHOLE_KEPT as u64 {
+            return Ok(None);
+        }
+        if files.iter().enumerate().any(|(i, (id, _))| *id != mark + 1 + i as u64) {
+            return Ok(None);
+        }
+        let reader = Arc::new(slatedb::WalReader::new("catalog", WholeWal::over(store) as Store));
+        let read: Vec<Vec<slatedb::RowEntry>> = futures::stream::iter(files)
+            .map(|(id, size)| {
+                let reader = reader.clone();
+                async move {
+                    // (a zero-byte file is a writer's fence: no entries)
+                    if size == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let mut it = reader.get(id).iterator().await.map_err(|e| Error::new(false, e))?;
+                    let mut entries = Vec::new();
+                    while let Some(entry) = it.next().await.map_err(|e| Error::new(false, e))? {
+                        entries.push(entry);
+                    }
+                    // (the entries of one file come in the order they were written; by sequence number all the same)
+                    entries.sort_by_key(|e| e.seq);
+                    Ok::<_, Error>(entries)
+                }
+            })
+            .buffered(LOG_IN_FLIGHT)
+            .try_collect()
+            .await?;
+        let mut changes = Vec::new();
+        for entry in read.into_iter().flatten() {
+            match entry.value {
+                slatedb::ValueDeletable::Value(v) => changes.push((entry.key, Some(v))),
+                slatedb::ValueDeletable::Tombstone => changes.push((entry.key, None)),
+                slatedb::ValueDeletable::Merge(_) => return Ok(None),
+            }
+        }
+        Ok(Some(changes))
     })
 }
 

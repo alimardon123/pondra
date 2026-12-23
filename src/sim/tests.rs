@@ -794,6 +794,32 @@ async fn what_an_old_node_runs_writes_nothing_into_the_next_term() {
     }
 }
 
+/// A script that PREPAREs a write and EXECUTEs it, and whose node stops after the EXECUTE answered: its write is what the script
+/// wrote, so its next statement is refused as one that stands (40003), not as one never run (57P03). The EXECUTE counts as a
+/// write (`statement::writes`), where `is_write` alone saw a query in it.
+#[tokio::test(start_paused = true)]
+async fn a_prepared_write_that_ran_counts_as_written_in_its_script() {
+    for seed in seeds() {
+        let c = three(seed).await;
+        c.sql(0, "CREATE TABLE t (id BIGINT, x BIGINT)").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.until("member 1 sees it", Duration::from_secs(30), || async { count(&c, 1, "t").await == Some(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let old = c.node(1).expect("member 1 runs");
+        let text = "PREPARE p AS INSERT INTO t VALUES ($1, $2); EXECUTE p(1, 0); SELECT pg_sleep(20); UPDATE t SET x = x + 1".to_string();
+        let script = async { c.ask_with(1, "POST", "/sql", &[], text.into_bytes()).await.unwrap_or_else(|e| panic!("seed {seed}: {e}")) };
+        let back = async {
+            c.until("the EXECUTE's row is in", Duration::from_secs(10), || async { count(&c, 0, "t").await == Some(1) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            c.kill(0);
+            c.start(0).await.unwrap();
+            c.until("the leader leads the next term", Duration::from_secs(15), || async { c.role(0).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        };
+        let ((_, code, said), ()) = tokio::join!(script, back);
+        assert!(c.node(1).is_some_and(|n| n.id != old.id), "seed {seed}: a node of member 1 follows the next term beside the one that ran it");
+        assert_eq!(code.as_deref(), Some("40003"), "seed {seed}: {}", String::from_utf8_lossy(&said));
+        let rows = c.sql(0, "SELECT id, x FROM t").await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(rows, serde_json::json!([{"id": 1, "x": 0}]), "seed {seed}: the stopped script's UPDATE never ran");
+    }
+}
+
 /// A CREATE TABLE … AS whose leader came back between the table and its rows: its rows are of the term before, and refused;
 /// the table goes too, though its drop is an old node's (`Call::any_term`), so its client may send it again (57P03).
 #[tokio::test(start_paused = true)]
@@ -1986,11 +2012,11 @@ async fn a_cold_open_waits_on_few_bucket_calls_one_after_another() {
 }
 
 /// The catalog's snapshot (l1-wip/catalog-plan.md, piece 2): a `pondra sql` SELECT on a lake nobody serves opens its
-/// catalog from the snapshot the last writer left at its stop, never reading the store's own files; and never from one that
-/// something newer passed. Here a node leads after it (its open shuts the snapshot out), commits, and is killed before a
-/// snapshot of its own: the next read answers with that commit's row.
+/// catalog from the snapshot the last writer left at its stop, never reading the store's own files. Here a node leads after
+/// it (its open adds a WAL file after the snapshot's mark), commits, and is killed before a snapshot of its own: the next
+/// read lays that commit's log file over the snapshot and answers with its row, and reads no manifest of the store.
 #[tokio::test(start_paused = true)]
-async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one() {
+async fn a_cold_read_opens_from_the_catalogs_snapshot_and_its_log_never_the_stores_manifests() {
     for seed in seeds() {
         let c = Cluster::new(seed, 2);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
@@ -2014,7 +2040,8 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_never_from_a_stale_one
         let read = c.guest(1, select, "read again").await.unwrap();
         let calls = c.guest_faults(1).trips(began);
         assert_eq!(n(&read), Some(4), "seed {seed}: the read after a node's commit\n{}", met(&calls));
-        println!("seed {seed}: a cold read: {from_snapshot} bucket calls from the snapshot, {} once it was stale", calls.len());
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest")), "seed {seed}: the store's manifests read after the snapshot\n{}", met(&calls));
+        println!("seed {seed}: a cold read: {from_snapshot} bucket calls from the snapshot, {} with a killed node's log after it", calls.len());
     }
 }
 
