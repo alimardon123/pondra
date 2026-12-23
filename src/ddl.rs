@@ -551,9 +551,7 @@ pub enum Ddl {
     Shares(crate::shares::Change), // CREATE SHARE and RECIPIENT, GRANT SELECT ON SHARE (ADR-046: `shares.rs`)
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
     Replacing { name: String, then: Box<Ddl> },              // CREATE OR REPLACE MATERIALIZED VIEW: the old one dropped first (refused while another follows it)
-    // `pondra apply`: views changed and those that follow them, made again together, all of them or none (`remade`). `were`: what the
-    // answer of one done said they were, to put them back (`unmade`)
-    Remade { views: Vec<Ddl>, #[serde(default, skip_serializing_if = "Option::is_none")] were: Option<Were> },
+    Remade { views: Vec<Ddl> }, // `pondra apply`: views changed and those that follow them, made again together, all of them or none (`remake`)
     Staged { name: String, job: String, step: Step }, // CREATE OR REPLACE MATERIALIZED VIEW in steps: the new one made under `sys::next(name, job)`, then swapped in (`write::ddl_listed`)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
     SuspendView { name: String, suspended: bool },            // ALTER MATERIALIZED VIEW v SUSPEND | RESUME: one that runs its query again holds still (M17)
@@ -763,7 +761,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
                 (made, _) => made,
             }
         }
-        Ddl::Remade { views, were } => remade(lake, views, were, by).await,
+        Ddl::Remade { .. } => bail!("views made again together take the lake's lock themselves"), // (`write::ddl_here`: `remake`)
         Ddl::Staged { name, job, step } => staged(lake, &name, &job, step, by).await,
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
         Ddl::SuspendView { name, suspended } => crate::rerun::suspend(lake, &new_name(lake, &name).await?, suspended).await,
@@ -1428,25 +1426,21 @@ fn unready(said: String) -> anyhow::Error {
     crate::codes::coded(crate::codes::of(&e), format!("{e:#}"))
 }
 
+/// Is a view's failed fill a row's value's or the query's fault, which a try after it would meet again?
+fn rows_refuse(e: &anyhow::Error) -> bool {
+    let code = crate::codes::of(e);
+    ["22", "23", "42", "0A", "38"].iter().any(|c| code.starts_with(c))
+}
+
 /// `e`, a view's fill that fails (`filled`), as the statement that made `name` answers it: the view goes, as a refused CREATE
 /// makes nothing (`Step::Unmake`), when what fails is a row's value or the query, which a try after it would meet again. It
-/// stays for any other failure (a lost node, no memory left), and is filled by the leader's next try. Views made again together are
-/// put back as they were. `of`: the job it was sent with.
+/// stays for any other failure (a lost node, no memory left), and is filled by the leader's next try. `of`: the job it was sent with.
 pub(crate) async fn unmade<F, Fut>(lake: &Lake, d: &Ddl, answer: &Value, of: Option<&str>, e: anyhow::Error, send: F) -> anyhow::Error
 where
     F: Fn(Ddl) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
-    let code = crate::codes::of(&e);
-    let refused = ["22", "23", "42", "0A", "38"].iter().any(|c| code.starts_with(c));
     let name = match d {
-        Ddl::Remade { views, .. } if refused => {
-            let Ok(were) = serde_json::from_value(answer["were"].clone()) else { return e };
-            return match send(Ddl::Remade { views: views.clone(), were: Some(were) }).await {
-                Ok(_) => e,
-                Err(back) => back.context(format!("{e:#} (and not every view is back as it was)")),
-            };
-        }
         Ddl::CreateMaterialized { name, .. } => name,
         Ddl::Unless { then, .. } => match &**then {
             Ddl::CreateMaterialized { name, .. } if answer["exists"] != true => name, // (one there already isn't this statement's to drop)
@@ -1455,10 +1449,10 @@ where
         _ => return e,
     };
     let here = local(lake, name).unwrap_or_default();
-    if let (true, Ok(Some((_, view)))) = (refused, materialized_entry(lake, &here).await) {
+    if let (true, Ok(Some((_, view)))) = (rows_refuse(&e), materialized_entry(lake, &here).await) {
         let undo = Ddl::Staged { name: name.clone(), job: of.unwrap_or_default().to_string(), step: Step::Unmake { id: crate::views::identity(&view).to_string(), mark: crate::write::once_mark(of, d) } };
         if send(undo).await.is_ok_and(|v| v["dropped"].is_string()) {
-            return crate::codes::coded(code, format!("{e:#}. {here} isn't made"));
+            return crate::codes::coded(crate::codes::of(&e), format!("{e:#}. {here} isn't made"));
         }
     }
     crate::codes::coded(code, format!("{e:#}. {here} is made, and this is tried again: changes of the rows it reads wait until it is filled, or dropped"))
@@ -1529,7 +1523,7 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
         // EXISTS a materialized view only: one there already was filled when it was made, and a
         // routine there already may differ from the one asked for)
         Ddl::Replacing { then, .. } => return Box::pin(settle(lake, then)).await,
-        Ddl::Remade { views, .. } => {
+        Ddl::Remade { views } => {
             for v in views {
                 Box::pin(settle(lake, v)).await?;
             }
@@ -4801,9 +4795,9 @@ async fn made_over(lake: &Lake, here: &str, then: Ddl, meant: Option<Meant>, sai
     Ok(made)
 }
 
-/// Views as they were before a `Remade`, as its answer's `were` says them.
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct Were {
+/// Views as they were before a `Remade` (`remake`).
+#[derive(Default)]
+struct Were {
     views: Vec<(String, Option<Before>)>, // (in an order they can be made again in; None: not there)
     beside: Vec<(String, Value)>,         // (their comments, and the indexes on them: `objects::beside`)
     shares: Vec<(String, Vec<crate::shares::Shared>)>,
@@ -4811,46 +4805,89 @@ pub struct Were {
 
 /// `pondra apply` changes views that others follow, which a replace of one alone refuses (2BP01): a materialized view's, or a
 /// plain one's that a materialized view was made from. Each of `views`, a CREATE OR REPLACE, is made again as it now says, in
-/// the order given, and keeps what it meant, its comments and its shares. If one can't be, every one of them is put back as it
-/// was. All under the lake's lock, and nothing here waits for a fill (`settle`): one that fails is taken back by `unmade`, which
-/// sends what this answered (`were`). A SELECT takes no lock, so one that comes in between may miss a view, as in any replace
-/// that drops first.
-async fn remade(lake: &Lake, views: Vec<Ddl>, were: Option<Were>, by: &crate::auth::Principal) -> Result<Value> {
+/// the order given, and keeps what it meant, its comments and its shares. If one can't be, or its first run fails on the rows
+/// there, every one of them is put back as it was. All under the lake's lock but the first runs, which are waited for without it.
+/// On the leader, which alone knows that a first run fails; it goes on if its caller goes away (`write::ddl_led`). A SELECT takes
+/// no lock, so one that comes in between may miss a view, as in any replace that drops first.
+pub(crate) async fn remake(lake: &Lake, lock: &crate::lake_lock::LakeLock, views: Vec<Ddl>, by: &crate::auth::Principal) -> Result<Value> {
     let mut names = vec![];
     for d in &views {
         let (Ddl::Replacing { name, .. } | Ddl::CreateView { name, .. }) = d else { bail!("views alone are made again together") };
         names.push(new_name(lake, name).await?);
     }
-    if let Some(were) = were {
-        put_back(lake, were, by).await?;
-        return Ok(j!({"views": names}));
+    let done = remade(lake, lock, views, &names, by).await;
+    if done.is_err() {
+        // (those put back are filled before the error answers, 12-09 audit H1: for a minute at most)
+        let back = async {
+            for name in &names {
+                if is_materialized(lake, name).await.unwrap_or(false) {
+                    let _ = filled(lake, name).await;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(60), back).await;
     }
-    let mut were = Were { beside: crate::objects::beside(lake, &names).await?, ..Default::default() };
+    done.map(|()| j!({"views": names}))
+}
+
+/// `remake`'s work.
+async fn remade(lake: &Lake, lock: &crate::lake_lock::LakeLock, views: Vec<Ddl>, names: &[String], by: &crate::auth::Principal) -> Result<()> {
+    let mut _guard = Some(lock.lock().await);
+    others_follow(lake, names).await?;
+    let mut were = Were { beside: crate::objects::beside(lake, names).await?, ..Default::default() };
     let mut tables = vec![];
-    for name in &names {
+    for name in names {
         // (its rows couldn't be worked out again as they are)
-        let again = |why: &str, first: String| crate::codes::coded("0A000", format!("{name} {why}, and what follows it is made again with it: {first} first"));
+        let again = |why: &str, first: String| crate::codes::coded("0A000", format!("{name} {why}, and what follows a view that changes is made again with it: {first} first"));
+        let sql = crate::objects::name_sql(name);
         ensure!(feed_of(lake, name).await?.is_none(), again("reads a topic, which it would read from its start", "drop the views that follow it, or change it alone,".into()));
+        ensure!(!lake.cat.get::<StoredView>(&query_key(name)).await?.is_some_and(|v| v.external), external_table_taken(name));
         if let Some((entry, view)) = materialized_entry(lake, name).await? {
-            ensure!(!view.rerun.as_ref().is_some_and(|r| r.suspended), again("is suspended, and would be left without rows", format!("ALTER MATERIALIZED VIEW {} RESUME", crate::objects::name_sql(name))));
+            let rerun = view.rerun.as_ref();
+            ensure!(!rerun.is_some_and(|r| r.versions.is_some()), again("keeps the only past of its rows, which would start over", format!("ALTER MATERIALIZED VIEW {sql} DETACH (its rows stay, a table), or drop it,")));
+            ensure!(!rerun.is_some_and(|r| r.suspended), again("is suspended, and would be left without rows", format!("ALTER MATERIALIZED VIEW {sql} RESUME")));
             tables.extend(view_tables(&entry, &view));
         }
         were.views.push((name.clone(), Before::of(lake, name).await?));
     }
     were.shares = crate::shares::handing_out(lake, &tables).await?;
-    for (d, name) in views.iter().zip(&names) {
-        remakes(lake, d, name, &names, by).await.with_context(|| name.clone())?;
+    for (d, name) in views.iter().zip(names) {
+        remakes(lake, d, name, names, by).await.with_context(|| name.clone())?;
     }
     let (mut gone, mut made) = (vec![], 0);
-    let done = made_together(lake, views, &names, &were, (&mut gone, &mut made), by).await;
+    let mut done = made_together(lake, views.clone(), names, &were, (&mut gone, &mut made), by).await;
     // (the plain ones first, which others may be made from, then those that keep rows, the last to go first)
     were.views.sort_by_key(|(n, _)| gone.iter().rev().position(|g| g == n).map_or(0, |at| at + 1));
-    let Err(e) = done else { return Ok(j!({"views": names, "were": were})) };
-    were.views.retain(|(n, _)| gone.contains(n) || names[..made].contains(n));
+    if done.is_ok() {
+        _guard = None;
+        done = settle(lake, &Ddl::Remade { views }).await;
+        if done.as_ref().err().is_none_or(|e| !rows_refuse(e)) {
+            return done; // (a lost node, say: the leader's next try fills them)
+        }
+        _guard = Some(lock.lock().await);
+    } else {
+        were.views.retain(|(n, _)| gone.contains(n) || names[..made].contains(n));
+    }
+    let Err(e) = done else { return Ok(()) };
     Err(match put_back(lake, were, by).await {
         Ok(()) => e,
         Err(back) => back.context(format!("{e:#} (and not every one of the views {} is back)", names.join(", "))),
     })
+}
+
+/// Refused (2BP01) while something else than `names` follows one of them, as it would be left without rows: a materialized view or
+/// a task.
+async fn others_follow(lake: &Lake, names: &[String]) -> Result<()> {
+    for name in names {
+        let mut others = match materialized_entry(lake, name).await? {
+            Some((entry, view)) => view_followers(lake, &entry, name, crate::views::kept_table(&entry, &view).as_deref()).await?,
+            None => crate::views::made_from(lake, name).await?,
+        };
+        let known = |r: &str| view_label(r).is_some_and(|(kind, n)| kind == "VIEW" || names.iter().any(|x| x == n.trim_end_matches("$open")));
+        others.retain(|r| !known(r));
+        ensure!(others.is_empty(), still_used(name, "followed", &others, None));
+    }
+    Ok(())
 }
 
 /// What is wrong with `d`, which makes view `name` again, as far as it can be told while what it replaces still stands: one that
@@ -4886,11 +4923,21 @@ async fn made_together(lake: &Lake, views: Vec<Ddl>, names: &[String], were: &We
                 let said = said_inline(&mut then)?;
                 made_over(lake, name, *then, meant.clone(), said, by).await
             }
-            (d, _) => carry_out(lake, d, by).await,
+            (d, before) => {
+                if let (Ddl::CreateView { sql, .. }, Some(Before::Materialized { meant: Some((own, about)), .. })) = (&d, before) {
+                    // (one made plain: its entry with what it meant, which `create_view` keeps as a plain view's it replaces)
+                    let v = StoredView { object_id: Default::default(), sql: sql.clone(), external: false, facts: vec![], authored: None, about: about.iter().cloned().collect(), own: own.clone(), questions: vec![] };
+                    lake.cat.commit(vec![(query_key(name), json(&v))], &[]).await?;
+                }
+                carry_out(lake, d, by).await
+            }
         }
         .with_context(|| name.clone())?;
     }
-    crate::shares::given_back(lake, &were.shares).await
+    crate::shares::given_back(lake, &were.shares).await?;
+    let nothing = Value::Null;
+    crate::objects::follow(lake, &nothing).await?; // (what is said of a column that went, as after any DDL: `apply`)
+    crate::index::follow(lake, &nothing).await
 }
 
 /// Those of `names` that are materialized views dropped, each once none of the others follows it, whatever order they were made
@@ -4922,9 +4969,10 @@ async fn views_dropped(lake: &Lake, names: &[String], gone: &mut Vec<String>) ->
 }
 
 /// Views put back as they `were`, whatever stands under their names now, with their comments, indexes and shares. As many as can
-/// be: the first error is the answer.
+/// be: the first error is the answer. None where something made meanwhile follows one of the new ones.
 async fn put_back(lake: &Lake, were: Were, by: &crate::auth::Principal) -> Result<()> {
     let names: Vec<String> = were.views.iter().map(|(n, _)| n.clone()).collect();
+    others_follow(lake, &names).await?;
     let mut done = views_dropped(lake, &names, &mut vec![]).await;
     for (name, before) in were.views {
         let back = match before {
@@ -4933,19 +4981,14 @@ async fn put_back(lake: &Lake, were: Were, by: &crate::auth::Principal) -> Resul
         };
         done = done.and(back);
     }
-    let missing = async {
-        let mut puts = vec![];
-        for (key, v) in &were.beside {
-            if lake.cat.get::<Value>(key).await?.is_none() {
-                puts.push((key.clone(), json(v)));
-            }
-        }
+    let beside = async {
+        let puts: Vec<(String, Vec<u8>)> = were.beside.iter().map(|(key, v)| (key.clone(), json(v))).collect();
         if !puts.is_empty() {
             lake.cat.commit(puts, &[]).await?;
         }
         crate::shares::given_back(lake, &were.shares).await
     };
-    done.and(missing.await)
+    done.and(beside.await)
 }
 
 /// What a materialized view's outputs say inline (`expr AS name WITH (…)`), taken out of the statement that makes it.
@@ -4961,7 +5004,6 @@ type Meant = (crate::store::About, Vec<(String, crate::store::About)>);
 
 /// What a replace takes away under `name`, put back if anything after its drop fails (12-09 audit H1): a view's entry, or
 /// the statement that makes a materialized view (a topic's) again, as UNDROP does, and what it meant (`about::carry`).
-#[derive(Serialize, Deserialize, Clone)]
 enum Before {
     View(StoredView),
     Materialized { made: Vec<Ddl>, meant: Option<Meant>, suspended: bool },
@@ -4998,7 +5040,8 @@ impl Before {
             None => {
                 let Some((_, view)) = materialized_entry(lake, name).await? else { return Ok(None) };
                 let sql = made_again(lake, name, &view).await?;
-                let Some(crate::write::Stmt::Ddl(made)) = crate::write::parse(&sql) else {
+                // (as its own statement says it, not the one being run: its query as it was written, `authored::candidate`)
+                let Some(crate::write::Stmt::Ddl(made)) = crate::authored::sent(&sql, async { crate::write::parse(&sql) }).await else {
                     bail!("{name}'s definition doesn't read back as a statement: {sql}");
                 };
                 (made, view.rerun.as_ref().is_some_and(|r| r.suspended)) // (SUSPEND isn't in its statement)

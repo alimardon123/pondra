@@ -17423,6 +17423,18 @@ mod tests {
                 run_sql(&app, &node, after).await.unwrap();
             }
             assert_eq!(as_is().await, was);
+            let keeps = "CREATE MATERIALIZED VIEW past (PRIMARY KEY (id)) WITH (scd = 2) AS SELECT id, n FROM mv;\n";
+            apply(&format!("{first}{keeps}")).await.unwrap();
+            let stood = run_sql(&app, &node, "SELECT * FROM past ORDER BY id").await.unwrap();
+            let e = format!("{:#}", apply(&format!("{more}{keeps}")).await.map(|a| a.to_string()).expect_err("a view that is its rows' only past"));
+            assert!(e.contains("ALTER MATERIALIZED VIEW past DETACH"), "{e}");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM past ORDER BY id").await.unwrap(), stood);
+            run_sql(&app, &node, "DROP MATERIALIZED VIEW past").await.unwrap();
+            assert_eq!(as_is().await, was);
+            let Some(crate::write::Stmt::Ddl(views)) = crate::write::parse("CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT id, count(*) AS n FROM t GROUP BY id") else { panic!() };
+            let e = crate::write::ddl_led(&app, crate::ddl::Ddl::Remade { views }, &node, None).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "2BP01", "something else follows it: {e:#}");
+            assert_eq!(as_is().await, was);
 
             // A view, with a new one that reads what is new in it and one of its followers reading that.
             let more = format!("{more}CREATE VIEW newer AS SELECT id, m FROM mv;\n").replace("SELECT mv.id, mv.n,", "SELECT mv.id, newer.m, mv.n,").replace("FROM mv JOIN mw", "FROM mv JOIN newer USING (id) JOIN mw");
@@ -17441,8 +17453,20 @@ mod tests {
             // One made a plain view, another way round: what followed it is followed by it now.
             let turned = first.replace("CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v", "CREATE VIEW top AS SELECT id, n, 0 AS w FROM mv")
                 .replace("mv AS SELECT id, /* its rows */ count(*) AS n FROM pv", "mv AS SELECT id, count(*) AS n FROM pv WHERE v < 9");
-            apply(&turned).await.unwrap();
-            assert_eq!(run_sql(&app, &node, "SELECT * FROM seen ORDER BY id").await.unwrap(), "1 2\n2 1");
+            apply(first).await.unwrap();
+            run_sql(&app, &node, "ALTER MATERIALIZED VIEW top ALTER COLUMN n SET (label = 'how many')").await.unwrap();
+            let done = apply(&turned).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM seen ORDER BY id").await.unwrap(), "1 2\n2 1", "{done}");
+            assert!(crate::apply::current(&app.lake).await.unwrap()["view top"].sql.contains("how many"), "what its column means stays");
+            assert_eq!(apply(&turned).await.unwrap()["steps"], serde_json::json!([]), "one view of its name");
+
+            // One that reads what another changed view, which follows none of them, has new.
+            let side = format!("{first}CREATE VIEW side AS SELECT v, 1 AS one FROM t;\n");
+            apply(&side).await.unwrap();
+            let reads = side.replace("1 AS one", "1 AS one, v + 1 AS two").replace("count(*) AS n FROM pv", "count(*) AS n, max(v) AS m FROM pv")
+                .replace("mw.n AS w FROM mv JOIN mw ON mv.id = mw.v", "side.two AS w FROM mv JOIN mw ON mv.id = mw.v JOIN side ON side.v = mw.v");
+            let done = apply(&reads).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT DISTINCT id, w FROM top ORDER BY id").await.unwrap(), "1 2\n2 3", "{done}");
             apply(first).await.unwrap();
             let back = as_is().await;
             assert_eq!(comments(&back)[0], comments(&was)[0]); // (mv.n's went with the column)

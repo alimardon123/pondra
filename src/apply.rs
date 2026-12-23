@@ -463,8 +463,9 @@ fn after_what_it_mentions(all: Vec<Declared>, word: &str) -> Vec<Declared> {
 
 /// Does `sql` name `name` (as a whole word, its schema too)?
 pub(crate) fn mentions(sql: &str, name: &str) -> bool {
-    let (s, t) = crate::text::split(name);
-    let lower = sql.to_lowercase();
+    let name = name.to_lowercase();
+    let (s, t) = crate::text::split(&name);
+    let lower = sql.to_lowercase().replace('"', "").replace("public.", ""); // (`public.t` is `t`, quoted or not)
     let whole = |n: &str| lower.match_indices(n).any(|(i, _)| {
         let before = lower[..i].chars().next_back();
         let after = lower[i + n.len()..].chars().next();
@@ -704,7 +705,8 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             continue;
         }
         let step = |mark, what: &str, sql: Vec<String>| Step { mark, change: change_of(mark, d.kind), kind: d.kind.word().into(), name: d.name.clone(), what: what.into(), drift: false, replaced: None, sql };
-        let Some(cur) = now.get(&k) else {
+        // (a view that was the other kind is there, and is replaced)
+        let Some(cur) = now.get(&k).or_else(|| now.get(&other_view(&k)?)) else {
             // (grants, secrets and attachments aren't read back: compared with what the last apply made)
             match (d.kind.word(), mine.get(&k)) {
                 ("grant", Some(_)) => continue,
@@ -750,7 +752,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         let action = |a: &str| if drift { format!("changed outside an apply: {a}") } else { a.to_string() };
         match d.kind.word() {
             "view" | "materialized view" if together.iter().any(|t| t.key() == k) => {} // (it follows one that changes: made again with it)
-            "view" | "materialized view" => {
+            "view" | "materialized view" if !of_files(&d.sql) => {
                 let (mark, what) = match d.kind.is("view") {
                     true => ("~", what.to_string()),
                     false => ("↻", format!("{what}, from the rows already there")),
@@ -814,7 +816,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         // (a view this plan makes or changes that now reads one of them too: one of them may read it. In the project's order, what is
         // read first, and all at the last one's step, once what else they read is there)
         let mut last = 0;
-        for d in p.objects.iter().filter(|d| matches!(d.kind.word(), "view" | "materialized view")) {
+        for d in p.objects.iter().filter(|d| matches!(d.kind.word(), "view" | "materialized view") && !of_files(&d.sql)) {
             let Some(at) = steps.iter().position(|s| s.name == d.name && s.kind == d.kind.word()) else { continue };
             let known = together.iter().any(|t| t.key() == d.key());
             if known || together.iter().any(|t| mentions(&d.sql, &t.name)) {
@@ -823,6 +825,12 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                 together.extend((!known).then_some(d));
             }
         }
+        let read = |s: &Step| matches!(s.kind.as_str(), "view" | "materialized view" | "function") && !s.sql.is_empty() && together.iter().any(|t| mentions(&t.sql, &s.name));
+        if let Some(after) = steps.iter().rposition(read).filter(|at| *at > last) {
+            let step = steps.remove(last);
+            steps.insert(after, step); // (right after it)
+            last = after;
+        }
         steps[last].sql = p.objects.iter().filter(|d| together.iter().any(|t| t.key() == d.key())).map(|d| or_replace(&d.sql)).collect();
     }
     let declared: Vec<String> = p.objects.iter().map(Declared::key).collect();
@@ -830,8 +838,8 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     for k in mine.keys().filter(|k| !declared.contains(k)) {
         let (word, name) = split_key(k);
         let Some(kind) = Kind::of(word) else { continue };
-        if !matches!(word, "grant" | "attach" | "secret") && !now.contains_key(k) {
-            continue; // (dropped outside an apply already: a DROP of it would fail)
+        if !matches!(word, "grant" | "attach" | "secret") && !now.contains_key(k) || other_view(k).is_some_and(|o| declared.contains(&o)) {
+            continue; // (dropped outside an apply already: a DROP of it would fail. Or a view of the other kind now, replaced above)
         }
         if word == "secret" && !here.contains(name) {
             continue; // (not in the database's secrets: a DROP SECRET of it would fail)
@@ -891,10 +899,19 @@ fn new_database(all: &[Record], project: &str, empty: bool) -> bool {
     }
 }
 
+/// A definition's head: the comments before it, and what it makes.
+static HEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^((?:\s|--[^\n]*|/\*.*?\*/)*)CREATE\s+(?:OR\s+REPLACE\s+)?((?:MATERIALIZED\s+)?\w+)(?:\s+IF\s+NOT\s+EXISTS\b)?").expect("a regex"));
+
 /// `CREATE OR REPLACE …` for a statement that may not say it, or says IF NOT EXISTS. Comments before the head stay.
-fn or_replace(sql: &str) -> String {
-    static HEAD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^((?:\s|--[^\n]*|/\*.*?\*/)*)CREATE\s+(?:OR\s+REPLACE\s+)?((?:MATERIALIZED\s+)?\w+)(?:\s+IF\s+NOT\s+EXISTS\b)?").expect("a regex"));
-    HEAD.replace(sql, "${1}CREATE OR REPLACE ${2}").into_owned()
+fn or_replace(sql: &str) -> String { HEAD.replace(sql, "${1}CREATE OR REPLACE ${2}").into_owned() }
+
+/// Is this view one of files (`CREATE EXTERNAL TABLE`)?
+fn of_files(sql: &str) -> bool { HEAD.captures(sql).is_some_and(|c| c[2].eq_ignore_ascii_case("external")) }
+
+/// The key a view would have were it the other kind, plain or materialized; None for another object's.
+fn other_view(key: &str) -> Option<String> {
+    let plain = key.strip_prefix("materialized view ").map(|n| format!("view {n}"));
+    plain.or_else(|| key.strip_prefix("view ").map(|n| format!("materialized view {n}")))
 }
 
 /// A sequence's statement with its head (`CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS]`) made `ALTER
@@ -1294,7 +1311,7 @@ async fn together(app: &App, sqls: &[String], values: &HashMap<String, Value>, w
         let view = crate::authored::sent(sql, crate::routines::defined(&app.lake, sql, values, &who.scope)); // (kept as it is written)
         views.push(view.await.with_context(|| first_line(sql))?);
     }
-    let remade = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Remade { views, were: None }]);
+    let remade = crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Remade { views }]);
     crate::routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sqls.join(";\n"), crate::write::on_node_as(app, remade, Some(job), false, &who.asker())).await
 }
 
@@ -1545,6 +1562,7 @@ mod tests {
         assert_eq!(or_replace("-- what\ncreate materialized view if not exists v AS SELECT 1"), "-- what\nCREATE OR REPLACE materialized view v AS SELECT 1");
         assert_eq!(or_replace("CREATE OR REPLACE VIEW v AS SELECT 'CREATE VIEW'"), "CREATE OR REPLACE VIEW v AS SELECT 'CREATE VIEW'");
         assert_eq!(quoted("sales.order"), "sales.\"order\"");
+        assert!(mentions("SELECT * FROM public.t", "t") && mentions("SELECT * FROM \"sales\".\"Order\"", "sales.Order") && !mentions("SELECT * FROM sales.t", "t"));
     }
 
     #[test]

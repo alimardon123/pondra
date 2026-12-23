@@ -4436,7 +4436,7 @@ where
         },
         Err(e) => e,
     };
-    if matches!(d, crate::ddl::Ddl::Replacing { .. } | crate::ddl::Ddl::Remade { .. }) {
+    if matches!(d, crate::ddl::Ddl::Replacing { .. }) {
         // (a view put back is filled before the error answers, 12-09 audit H1: for a minute at most, as this node may not be told
         // that it can't be)
         let _ = tokio::time::timeout(std::time::Duration::from_secs(60), app.settle(d)).await;
@@ -4458,7 +4458,7 @@ pub(crate) async fn sent_one(app: &crate::app::App, d: crate::ddl::Ddl, job: &st
         crate::ddl::Ddl::FetchExtension { .. } => Box::pin(crate::extension::fetch(lake, lock, d.clone(), &by.name, &by.scope)).await,
         _ if app.members.by_inbox() => through_bucket_one(lake, Stmt::Ddl(vec![d.clone()]), job, files, &by.scope, None).await, // (a definition: no rows)
         _ => match &app.seq {
-            Some(seq) => ddl_here(lake, seq, &app.lock, d.clone(), by, named.then_some(job)).await,
+            Some(_) => ddl_led(app, d.clone(), by, named.then_some(job)).await,
             None => post(&app.lake.node, &app.members.leader().addr, &Request::Ddl(d.clone(), Some(job.into()))).await,
         },
     }
@@ -4552,7 +4552,7 @@ pub(crate) fn once_mark(job: Option<&str>, d: &crate::ddl::Ddl) -> Option<String
     // (a refresh, a backup's or a restore's run, a location's move: `ddl_here` runs them outside the lake's lock, so a check
     // then a mark can't hold; they are records of their own. A pin, an unpin and a backup's take are renewals that never
     // travel with a job: a frozen lake's catalog refuses their `p/` put. A staged step: its job's `sys::next` does the once.
-    // Views made again together, made once more, are as they were made; and put back, they are to be made again)
+    // Views made again together, made once more, are as they were made)
     // (a CTAS's undo, `made_drop`: `made_by` keeps it to the table its job made, so it runs again; a mark would answer a
     // retried statement's second undo as done and leave the table it made again, 12-13 audit L1)
     if matches!(d, Ddl::Refresh { .. } | Ddl::RefreshView { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. }
@@ -4782,8 +4782,21 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
         crate::ddl::Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (it waits for the view's run, which takes the lock)
         d @ (crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. }) => Box::pin(crate::backup::statement(lake, Some(lock), d, &by.scope)).await, // (on the heap, as in `sent_one`; a request the leader takes: its own owner, beside its lock)
+        crate::ddl::Ddl::Remade { views } => Box::pin(crate::ddl::remake(lake, lock, views, by)).await, // (it waits for the views' first runs, which take the lock)
         d => apply_once(lake, lock, d, by, job).await,
     }
+}
+
+/// `ddl_here` on `app`, which leads. Views made again together go on where their asker goes away (a timeout, a client that left):
+/// stopped halfway, some of them would be missing.
+pub(crate) async fn ddl_led(app: &crate::app::App, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
+    let leads = |app: &crate::app::App| app.seq.clone().context("this node leads no more");
+    if !matches!(d, crate::ddl::Ddl::Remade { .. }) {
+        return ddl_here(&app.lake, &leads(app)?, &app.lock, d, by, job).await;
+    }
+    let (app, by) = (app.clone(), by.clone());
+    let node = app.lake.node.clone();
+    node.tasks.spawn_as(crate::auth::caller(), Box::pin(async move { ddl_here(&app.lake, &leads(&app)?, &app.lock, d, &by, None).await })).await?
 }
 
 /// A statement's DDL carried out once per job: a resend with the job the mark `once_mark` names finds it, and answers as a
