@@ -28,6 +28,7 @@ impl From<slatedb::Error> for Error {
 /// SlateDB, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error says it
 /// "detected newer DB client".
 mod log_writer;
+mod log_reader;
 
 pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, view: log_writer::seen, fenced: "newer DB client" };
 
@@ -206,7 +207,7 @@ pub fn log_after(store: Store, files: Files, mark: u64, capped: bool) -> BoxFutu
 
 /// What the log files `files` (each's number and bytes, in order) change, as `log_after` lays them: None when one entry is a
 /// merge (the catalog writes none). An empty file adds nothing.
-async fn changes_in(files: &[(u64, Bytes)]) -> Result<Option<Changes>, Error> {
+pub(super) async fn changes_in(files: &[(u64, Bytes)]) -> Result<Option<Changes>, Error> {
     use futures::{StreamExt, TryStreamExt};
     // (SlateDB's reader reads the files from a store of their own, holding them under their names)
     let mem: Store = Arc::new(object_store::memory::InMemory::new());

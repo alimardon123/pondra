@@ -62,7 +62,7 @@ async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
             let (log, at) = tokio::join!(slate::log_after(store.clone(), files, mark, true), at);
             Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
         })
-    });
+    }, u64::MAX);
     let (read, unmoved) = tokio::join!(read, unmoved(store));
     let (names, _, all, log) = read.filter(|_| unmoved)?;
     Some(Seen { all, last: log.last, seed: log.seed?, names, unled: None })
