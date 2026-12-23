@@ -28,7 +28,6 @@ use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
 use crate::pg_casts::quoted;
 use crate::rules::create::{enum_labels, labelled, sql_type};
-use crate::rules::typed::length;
 use crate::rules::types::{add_label, exists, in_use, label_skipping, missing, skipping};
 
 pub use crate::rules::types::Change;
@@ -244,12 +243,6 @@ pub fn declared(written: &str) -> Result<Option<String>> {
         Ok(t) => sql_type(&t),
         Err(_) => Ok(None),
     }
-}
-
-/// A column held as `had` (None: as plain text) may be declared `wanted` from now on: its rows were
-/// checked against that, or against a shorter length.
-pub fn grows(had: Option<&str>, wanted: &str) -> bool {
-    had == Some(wanted) || matches!((had.and_then(length), length(wanted)), (Some(k), Some(n)) if n >= k)
 }
 
 /// `CREATE TYPE name AS ENUM (…)`, as `SHOW CREATE TYPE` writes it.

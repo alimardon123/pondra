@@ -2608,7 +2608,7 @@ pub struct Written {
 pub struct Checked {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     applied: Vec<String>,
-    /// The CHECKs and NOT NULLs (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
+    /// The CHECKs, NOT NULLs and VARCHAR lengths (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

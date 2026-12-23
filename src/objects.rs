@@ -1141,24 +1141,31 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         bail!("{table}.{c}: a column's enum can't change here (a type takes a new label with ALTER TYPE … ADD VALUE)");
     }
     let sql_types: BTreeMap<String, String> = serde_json::from_value(s["sql_types"].clone()).unwrap_or_default();
-    // (refused before anything changes: a uuid or a length the rows there were never checked against)
-    if let Some((c, t)) = was.iter().find_map(|(c, _)| sql_types.get(c).filter(|t| !crate::types::grows(old.col(c).and_then(|h| h.held.as_deref()), t)).map(|t| (c, t))) {
+    // (refused before anything changes: a uuid or JSON its rows were never checked as, as a column made so is. A length is looked at
+    // by the ALTER itself, as ALTER COLUMN … TYPE does: `ddl::shortened`)
+    if let Some((c, t)) = was.iter().find_map(|(c, _)| sql_types.get(c).filter(|t| matches!(t.as_str(), "uuid" | "json" | "jsonb") && old.col(c).and_then(|h| h.held.as_deref()) != Some(t.as_str())).map(|t| (c, t))) {
         let why = match t.as_str() {
             "uuid" => "a uuid: a column is a uuid only from when it is made, since the rows there were never checked as uuids".to_string(),
-            "json" | "jsonb" => format!("{0}: a column is {0} only from when it is made, since the rows there were never checked as {0}", t.to_uppercase()),
-            _ => format!("{}: a column's length holds only from when it is made, and only grows, since the rows there were never checked against it", t.to_uppercase()),
+            _ => format!("{0}: a column is {0} only from when it is made, since the rows there were never checked as {0}", t.to_uppercase()),
         };
         return Err(crate::codes::coded("42804", format!("{table}.{c} can't become {why}")));
     }
-    // Types widened, as ALTER COLUMN … TYPE does, which refuses by name one that would narrow, or
-    // check rows that were never checked (a uuid, a length); a uuid made text, a length grown.
-    let mut changed = vec![];
+    // Types widened, as ALTER COLUMN … TYPE does, which refuses by name one that would narrow, or check rows that were never checked
+    // (a uuid, JSON); a uuid made text, a length grown or shortened once its rows fit it.
+    let mut changes = vec![];
     for ((c, t), (_, new)) in was.iter().zip(&columns) {
         if crate::answer::dtype(t).ok() != crate::answer::dtype(new).ok() || sql_types.get(c) != old.col(c).and_then(|h| h.held.as_ref()) {
             let written = create.columns.iter().find(|d| d.name.value == *c || d.name.value.to_lowercase() == *c).map_or_else(|| crate::answer::cast_named(new), |d| d.data_type.to_string()); // (read by a plain session: `ddl::alter`)
-            alter(Ddl::AlterColumn { table: table.clone(), column: c.clone(), change: crate::ddl::Change::Type(written) }).await?;
-            changed.push(format!("{c} {}", sql_type(new)));
+            changes.push((c.clone(), written, sql_type(new)));
         }
+    }
+    // (a column whose rows are looked at first: a look that fails leaves the columns before it changed, so these go first, and two
+    // of them are still not all or nothing)
+    changes.sort_by_key(|(c, written, _)| !crate::ddl::shortened(&old, c, written).ok().flatten().is_some());
+    let mut changed = vec![];
+    for (c, written, shown) in changes {
+        alter(Ddl::AlterColumn { table: table.clone(), column: c.clone(), change: crate::ddl::Change::Type(written) }).await?;
+        changed.push(format!("{c} {shown}"));
     }
     // The table's columns as they are now, then the new ones (as `ALTER TABLE … ADD COLUMN` adds them).
     let now = lake.cat.get::<TableMeta>(&table_key(&table)).await?.context("the table")?.logical();

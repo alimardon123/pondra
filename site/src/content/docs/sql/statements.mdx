@@ -74,9 +74,10 @@ query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the ins
 
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
-22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A length only grows: `ALTER TABLE t ALTER COLUMN c TYPE
-VARCHAR(m)` takes an `m` at least `n`, or `TEXT`, which drops it; a `TEXT` column never takes one, since
-its rows were never checked against it. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
+22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A longer length is taken at once: `ALTER TABLE t ALTER COLUMN c TYPE
+VARCHAR(m)` with an `m` above `n`, or `TEXT`, which drops it. A shorter length, or a first one on a `TEXT` column, is taken once
+its rows there fit it: a row longer than `m` refuses the ALTER with 22001, names how many rows are longer, and leaves the column as it
+was (`UPDATE t SET c = left(c, m) WHERE length(c) > m` first). A row longer only by its last spaces counts too here, though Postgres takes those. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
 on bytes as they do on text. A `CAST` to bytes takes `BYTEA` only.
 
 ### Enum types

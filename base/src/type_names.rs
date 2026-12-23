@@ -255,10 +255,16 @@ pub const ENUM_MARK: &str = "enum:";
 /// A held type's one name (`Col::held`, as SHOW CREATE writes it: `varchar(3)`, `uuid`): `format_type`'s words, so
 /// `varchar(n)` is `character varying(n)`; the column types' own names (`uuid`, `json`, `jsonb`, `inet`, `file`) as they are.
 pub fn declared(held: &str) -> String {
-    match held.strip_prefix("varchar(").and_then(|n| n.strip_suffix(')')) {
+    match length(held) {
         Some(n) => format!("character varying({n})"),
         None => held.to_lowercase(),
     }
+}
+
+/// The most characters a `varchar(n)` column's values have (its held type's `n`), or None for any other type: the one place that
+/// reads a length, which the rules over a column's values and a table's entry (`TableMeta::held_to`) both use.
+pub fn length(t: &str) -> Option<usize> {
+    t.strip_prefix("varchar(")?.strip_suffix(')')?.parse().ok()
 }
 
 /// What lays the one names over DataFusion's tables of columns.

@@ -3665,6 +3665,22 @@ fn not_held(column: &str, t: &str) -> String {
     format!("{column} can't become {shown}: a column is {shown} only from when it is made, since the rows there were never checked as {shown} (a new {shown} column can take them: UPDATE … SET new = {column}::{t})")
 }
 
+/// The length a column's rows must fit for `sql_type` to be taken: Some(n) when it makes a text column shorter than it is held, or
+/// gives a first length to one (a column held as uuid, JSON, jsonb or an enum counts too, as Postgres casts them by assignment).
+/// None for a longer length (taken at once), the length it has, and any other type. `alter_column` looks at the rows for it before
+/// the entry changes (`length_held`), and a transaction's ALTER of it runs at once (`txn::alter_kept`).
+pub(crate) fn shortened(m: &TableMeta, column: &str, sql_type: &str) -> Result<Option<usize>> {
+    let Some(stored) = m.stored(column) else { return Ok(None) };
+    let Some(n) = crate::types::declared(sql_type)?.as_deref().and_then(crate::rules::typed::length) else { return Ok(None) };
+    let col = m.col(stored).expect("a live column");
+    let text = matches!(crate::answer::dtype(&col.dtype)?, datafusion::arrow::datatypes::DataType::Utf8 | datafusion::arrow::datatypes::DataType::LargeUtf8 | datafusion::arrow::datatypes::DataType::Utf8View);
+    let longer_or_same = match col.held.as_deref().and_then(crate::rules::typed::length) {
+        Some(k) => n >= k,
+        None => false,
+    };
+    Ok((text && !longer_or_same).then_some(n))
+}
+
 /// A column whose name says it is the system's (`_row_id`, `_deleted`, a stored name's `~2`…): no ALTER changes it.
 fn system_column(c: &str) -> bool { crate::text::NAMES.contains(&c) || c == "_old_version" || c == "_deleted" || c.contains('~') }
 
@@ -3715,7 +3731,19 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     }
     let was = (dropped && crate::links::holds(&m)).then(|| m.clone()); // (the tables its FOREIGN KEY named, let off once the DROP is in)
     let had = m.expect.clone();
+    // (a text column's rows that must fit a shorter length, or a first one, are looked at before the entry changes: `length_held`)
+    let looks = match &change {
+        Change::Type(sql_type) => shortened(&m, column, sql_type)?.map(|n| (n, m.clone())),
+        _ => None,
+    };
     let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
+    if let Some((n, before)) = looks {
+        length_held(lake, &name, &before, &m, column, n).await?;
+        if !m.publish.is_empty() {
+            crate::outside::publish_all(lake).await?; // (other engines see the new length at once, as the other type changes)
+        }
+        return Ok(j!({"table": name, "altered": what}));
+    }
     let mut puts = vec![(table_key(&name), json(&m))];
     puts.extend(carried);
     puts.extend(deleted_follows(lake, &name, &m).await?);
@@ -3730,6 +3758,24 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         crate::outside::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
     Ok(j!({"table": name, "altered": what}))
+}
+
+/// A text column's new length `n` (`alter_column`, `shortened`): its rows are looked at as SET NOT NULL's are (`held_from_now`). The
+/// entry keeps the length only when none of them is longer. `character_length` counts a row longer only by its last spaces too,
+/// though Postgres takes those and cuts them: such a row is told of here, and `UPDATE … SET c = left(c, n)` cuts it. A uuid or
+/// JSON column is cast to text (`CAST`), and every row is counted, not the asker's view of them.
+async fn length_held(lake: &Lake, table: &str, before: &TableMeta, after: &TableMeta, column: &str, n: usize) -> Result<()> {
+    let column_sql = column.replace('"', "\"\"");
+    let longer = format!("SELECT count(*) AS n FROM {} WHERE character_length(CAST(\"{column_sql}\" AS VARCHAR)) > {n}", crate::write::sql_name(table));
+    let back = before.clone();
+    let off = move |m: &mut TableMeta| *m = m.with_columns_of(&back); // (the columns as the ALTER found them, under the lake's lock)
+    match crate::constraints::held_from_now(lake, table, (before, after), off, &longer).await? {
+        0 => Ok(()),
+        rows => {
+            let e = crate::codes::coded("22001", format!("value too long for type character varying({n}) ({rows} rows of {table} are longer): UPDATE {table} SET {column} = left({column}, {n}) WHERE length({column}) > {n} first"));
+            Err(crate::codes::About::column(table, column).on(e))
+        }
+    }
 }
 
 /// `ALTER TABLE t RENAME COLUMN a TO b`, `DROP COLUMN [IF EXISTS] a`, `ALTER COLUMN a TYPE t` made to table `name`'s entry `m`, as
@@ -3831,18 +3877,21 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 }
                 return Ok(None);
             }
+            if held.is_some() && held == declared {
+                return Ok(None); // (the type it is held as already: unchanged)
+            }
             let ctx = datafusion::prelude::SessionContext::new();
             ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
             let new = crate::answer::stored(ctx.table("t").await?.schema().field(0).data_type());
             let old = crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?;
-            if let Some(wanted) = declared.filter(|_| old == new) {
-                // A length on text only grows: the rows there were checked against the one it had.
-                match (held.as_deref().and_then(crate::rules::typed::length), crate::rules::typed::length(&wanted)) {
-                    (Some(k), Some(n)) if n == k => return Ok(None),
-                    (Some(k), Some(n)) if n > k => {}
-                    (Some(k), _) => return Err(crate::codes::coded("42804", format!("{column} is VARCHAR({k}): its length only grows, since its rows may be {k} characters long (VARCHAR({k}) or more, or TEXT)"))),
-                    (None, _) => return Err(crate::codes::coded("42804", format!("{column} can't take a length: a column's length holds only from when it is made, since the rows there were never checked against one (a new {} column can take them: UPDATE … SET new = {column})", wanted.to_lowercase()))),
+            if let Some(wanted) = declared.clone().filter(|t| crate::rules::typed::length(t).is_some()).filter(|_| old == new) {
+                // A length on text: a longer one is taken at once; a shorter one, or a first one, once the rows there fit it, which
+                // `alter_column` looks at first (`shortened`). A column held as uuid, JSON or an enum is text too (Postgres casts
+                // them by assignment), so its held type and labels are taken off before the length is put on.
+                if !carry && shortened(m, column, &sql_type)?.is_some() {
+                    return Err(crate::codes::coded("42804", format!("{column}'s length changed meanwhile: its rows are looked at for a length when its ALTER runs, so run the ALTER again")));
                 }
+                m.hold_column(&stored, None);
                 m.hold_column(&stored, Some(wanted.clone()));
                 j!({"column": column, "type": wanted.to_lowercase()})
             } else {

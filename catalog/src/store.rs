@@ -1646,14 +1646,19 @@ impl TableMeta {
     /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
     pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()).chain(self.kept_for.as_deref()) }
 
-    /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
-    /// have no ids of their own (`rule_ids`). 0 with none.
+    /// What a row must be to be written at all, as one number: the CHECKs' conditions, the columns that are NOT NULL, which
+    /// have no ids of their own (`rule_ids`), and each VARCHAR(n) column's length (`name\x01varchar(n)`, so it never hashes as
+    /// a NOT NULL of the same name does). 0 with none.
     pub fn held_to(&self) -> u64 {
-        let given = self.list().columns.iter().filter(|c| c.not_null && !c.dropped).map(|c| c.stored_name());
-        let mut said = self.checks.iter().map(|(_, cond)| cond.as_str()).chain(given).peekable();
+        // (asked for every part of a commit: nothing is allocated)
+        let live = || self.list().columns.iter().filter(|c| !c.dropped);
+        let checks = self.checks.iter().flat_map(|(_, cond)| cond.bytes().chain([0]));
+        let given = live().filter(|c| c.not_null).flat_map(|c| c.stored_name().bytes().chain([0]));
+        let long = live().filter_map(|c| Some((c.stored_name(), c.held.as_deref().filter(|h| crate::type_names::length(h).is_some())?)));
+        let mut said = checks.chain(given).chain(long.flat_map(|(c, held)| c.bytes().chain([1]).chain(held.bytes()).chain([0]))).peekable();
         match said.peek() {
             None => 0,
-            Some(_) => crate::text::fnv_of(said.flat_map(|s| s.bytes().chain([0]))),
+            Some(_) => crate::text::fnv_of(said),
         }
     }
 

@@ -259,7 +259,7 @@ pub struct Part {
     /// Wire only: a segment keeps no such list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<String>>,
-    /// The CHECKs and NOT NULLs its rows were checked against (`TableMeta::held_to`), refused as stale the same way when the
+    /// The CHECKs, NOT NULLs and VARCHAR lengths its rows were checked against (`TableMeta::held_to`), refused as stale the same way when the
     /// table has other ones now (invariant 553). Wire only, and beside `rules`: a leader from before reads those alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<u64>,
