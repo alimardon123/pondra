@@ -1588,7 +1588,7 @@ pub(crate) fn expected_table(lake: &Lake) -> TableMeta {
 /// why, where the view `replaces` its rows.
 #[allow(clippy::too_many_arguments)]
 async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta: &TableMeta, expect: &[Expect], replaces: Option<&str>, scope: &crate::rights::Scope) -> Result<()> {
-    let empty = RecordBatch::new_empty(meta.schema()?);
+    let empty = RecordBatch::new_empty(meta.typed_schema()?); // (as `expected` plans them)
     let base = crate::defaults::base();
     let mut names = std::collections::HashSet::new();
     for e in expect {
@@ -1623,10 +1623,11 @@ fn refused(e: &anyhow::Error) -> bool { e.chain().any(|c| c.is::<crate::codes::V
 
 /// A row-by-row view's rows taken back (`{view}$deleted`), less those its expectations never let
 /// in: a view that adds them up must not take back what it never had.
-fn let_in(v: &View, rows: RecordBatch) -> Result<RecordBatch> {
+fn let_in(v: &View, meta: &TableMeta, rows: RecordBatch) -> Result<RecordBatch> {
     let mut keep = vec![true; rows.num_rows()];
+    let typed = meta.typed_rows(rows.clone())?; // (as `expected` reads them)
     for e in v.expect.iter().filter(|e| e.on != OnViolation::Keep) {
-        let bad = crate::rules::fit::breaking(crate::defaults::base(), &rows, &e.check)?;
+        let bad = crate::rules::fit::breaking(crate::defaults::base(), &typed, &e.check)?;
         keep.iter_mut().zip(bad.values().iter()).for_each(|(k, b)| *k &= !b);
     }
     Ok(match keep.iter().all(|k| *k) {
@@ -1639,9 +1640,9 @@ fn let_in(v: &View, rows: RecordBatch) -> Result<RecordBatch> {
 /// of `pondra$expectations` per expectation some broke and each whole-table rule's partial row (`totals`); and the rows it
 /// left out, as `pondra$rejects` keeps them (`checked_rows`; `run`, the job that brought them). A `FAIL` one refuses the
 /// write (`filling`: rows that were there when the view was made can't be refused any more: they are dropped, and kept as
-/// rejects too).
-fn expected(view: &str, v: &View, rows: RecordBatch, filling: bool, run: &str) -> Result<(RecordBatch, Vec<(String, RecordBatch)>, Option<RecordBatch>)> {
-    let (kept, found) = crate::rules::expected(&v.expect, view, rows, filling, crate::defaults::base(), None)?;
+/// rejects too). Planned over its table's columns with their types (`meta`): a jsonb compares as the view's reader has it.
+fn expected(view: &str, v: &View, meta: &TableMeta, rows: RecordBatch, filling: bool, run: &str) -> Result<(RecordBatch, Vec<(String, RecordBatch)>, Option<RecordBatch>)> {
+    let (kept, found) = crate::rules::expected(&v.expect, view, rows, filling, crate::defaults::base(), Some((&Default::default(), &meta.typed_schema()?)))?;
     let id = v.fill.as_ref().map_or("", |f| f.id.as_str());
     let (counts, rejected) = checked_rows(view, &|_| id.to_string(), v.shown(view), id, run, &found)?;
     Ok((kept, counts.map(|c| (EXPECTED.to_string(), c)).into_iter().chain(totals(&found)).collect(), rejected))
@@ -1653,13 +1654,14 @@ fn totals(found: &crate::rules::Expected) -> impl Iterator<Item = (String, Recor
 }
 
 /// The partial rows that take `rows` back from a view's whole-table rules (rows it had, going to `{view}$deleted`).
-fn taken_back(v: &View, rows: &RecordBatch) -> Result<Vec<(String, RecordBatch)>> {
+fn taken_back(v: &View, meta: &TableMeta, rows: &RecordBatch) -> Result<Vec<(String, RecordBatch)>> {
     if rows.num_rows() == 0 || !v.expect.iter().any(|e| !e.id.is_empty()) {
         return Ok(vec![]); // (a view's whole-table rules alone have ids)
     }
+    let rows = meta.typed_rows(rows.clone())?; // (as `expected` reads them)
     let plans = crate::rules::whole::planned(&v.expect, crate::defaults::base(), &rows.schema(), &Default::default())?;
     let mut found = crate::rules::Expected::default();
-    crate::rules::whole::add(&mut found, &v.expect, &plans, rows, true)?;
+    crate::rules::whole::add(&mut found, &v.expect, &plans, &rows, true)?;
     Ok(totals(&found).collect())
 }
 
@@ -2722,11 +2724,11 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
             let (now, was) = rework_rows(lake, &target, &v, &meta, &old, &new, joined).await?;
-            let (kept, also, rejected) = expected(&target, &v, now, false, &run)?;
+            let (kept, also, rejected) = expected(&target, &v, &meta, now, false, &run)?;
             out.push((target.clone(), kept.clone()));
             out.push((crate::sys::deleted(&target), was.clone()));
             out.extend(also);
-            out.extend(taken_back(&v, &was)?);
+            out.extend(taken_back(&v, &meta, &was)?);
             if let (Some(r), Some(with_id)) = (rejected, takes) {
                 out.push((crate::rejects::TABLE.to_string(), crate::rejects::as_taken(r, with_id)?));
             }
@@ -2763,7 +2765,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
             let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target)).await?;
-            let (kept, also, rejected) = expected(&target, &v, now, false, &run)?;
+            let (kept, also, rejected) = expected(&target, &v, &meta, now, false, &run)?;
             out.push((target.clone(), datafusion::arrow::compute::concat_batches(&marks.schema(), &[marks.clone(), crate::query::conform(&kept, &marks.schema())?])?));
             out.extend(also);
             if let (Some(r), Some(with_id)) = (rejected, takes) {
@@ -2780,7 +2782,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
                     Some(t) => crate::query::cast_as(&over(lake, t, rows.clone(), &v.sql).await?, &meta.schema()?)?,
                     None => view_rows(lake, &v, &meta, &rows, false).await?,
                 };
-                let (kept, also, rejected) = expected(&target, &v, rows_now, false, &run)?;
+                let (kept, also, rejected) = expected(&target, &v, &meta, rows_now, false, &run)?;
                 parts.push((target.clone(), kept, run.clone()));
                 parts.extend(also.into_iter().map(|(t, b)| (t, b, String::new())));
                 if let (Some(r), Some(with_id)) = (rejected, takes) {
@@ -2795,8 +2797,8 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             match () {
                 _ if !meta.merge.is_empty() => parts.push((target.clone(), negated(&view_rows(lake, &v, &meta, &gone, false).await?, &meta)?, String::new())),
                 _ if v.ids => {
-                    let back = let_in(&v, view_rows(lake, &v, &meta, &gone, true).await?)?;
-                    parts.extend(taken_back(&v, &back)?.into_iter().map(|(t, b)| (t, b, String::new())));
+                    let back = let_in(&v, &meta, view_rows(lake, &v, &meta, &gone, true).await?)?;
+                    parts.extend(taken_back(&v, &meta, &back)?.into_iter().map(|(t, b)| (t, b, String::new())));
                     parts.push((crate::sys::deleted(&target), back, String::new()));
                 }
                 _ => {}
@@ -3325,7 +3327,7 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
         false => RecordBatch::new_empty(meta.schema()?),
     };
     let run = v.fill.as_ref().map_or(String::new(), |f| format!("fill:{}", f.id)); // (the rows already there, brought by the view's filling)
-    let (out, also, rejected) = expected(name, v, out, true, &run)?;
+    let (out, also, rejected) = expected(name, v, &meta, out, true, &run)?;
     for (t, rows) in also {
         // (once each, as the filling is: its counts, and each whole-table rule's partial row)
         let part = if t == EXPECTED { "expect".to_string() } else { t.clone() };
@@ -4317,7 +4319,8 @@ mod tests {
         let v = View { object_id: Default::default(), source: "t".into(), sql: String::new(), emit: None, sessions: None, ids: true, join: None, fill: Some(Fill { id: "f1".into(), upto: None }), once: None, written: None, rerun: None, matches: None, from: vec![], authored: None, looks_up: vec![], defined: None, id: None, how: vec![],
             expect: vec![e("positive", "amount > 0", OnViolation::Drop, ""), e("balanced", "sum(amount) < 100", OnViolation::Keep, "w1")] };
         let rows = RecordBatch::try_from_iter(vec![("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef), ("amount", Arc::new(Int64Array::from(vec![-1, 5, 50])) as ArrayRef)])?;
-        let (kept, also, _) = expected("v", &v, rows, false, "")?;
+        let meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("amount".into(), "Int64".into())]);
+        let (kept, also, _) = expected("v", &v, &meta, rows, false, "")?;
         let value = |also: &[(String, RecordBatch)], prefix: &str| -> i64 {
             let b = &also.iter().find(|(t, _)| t == "pondra$rule$w1").expect("the rule's partial row").1;
             let c = b.schema().fields().iter().position(|f| f.name().starts_with(prefix)).expect("its column");
@@ -4325,10 +4328,10 @@ mod tests {
         };
         assert_eq!((kept.num_rows(), value(&also, "__sum"), value(&also, "__taken")), (2, 55, 0), "the rows it keeps: 5 + 50");
         assert!(also.iter().any(|(t, _)| t == EXPECTED), "and the count of the row rule some row broke");
-        let back = taken_back(&v, &kept)?;
+        let back = taken_back(&v, &meta, &kept)?;
         assert_eq!((value(&back, "__sum"), value(&back, "__taken")), (-55, 2), "taken back: negated, two rows taken");
         let plain = View { expect: vec![e("positive", "amount > 0", OnViolation::Drop, "")], ..v.clone() };
-        assert!(taken_back(&plain, &kept)?.is_empty(), "a view without a whole-table rule takes nothing back");
+        assert!(taken_back(&plain, &meta, &kept)?.is_empty(), "a view without a whole-table rule takes nothing back");
         Ok(())
     }
 

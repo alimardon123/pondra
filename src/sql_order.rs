@@ -64,7 +64,9 @@ fn float(t: &DataType) -> bool { matches!(t, DataType::Float32 | DataType::Float
 /// Whether a value orders by a key of its own and not as it is.
 pub(crate) fn keyed(f: &Field) -> bool { jsonb_order::is(f) || order_keys::keyed(f.data_type()) }
 
-/// `a`, a column of field `f`, with each value in the one spelling its equals share: a jsonb's numbers without their last zeros (`jsonb_order::sames`), any other type's as `order_keys::one_spelling` has it. For rows matched by their bytes; the rows kept keep their own.
+/// `a`, a column of field `f`, with each value in the one spelling its equals share: a jsonb's numbers without their last zeros
+/// (`jsonb_order::sames`), any other type's as `order_keys::one_spelling` has it. For rows matched by their bytes; the rows
+/// kept keep their own.
 pub(crate) fn one_spelling(f: &Field, a: &datafusion::arrow::array::ArrayRef) -> Result<datafusion::arrow::array::ArrayRef> {
     if !jsonb_order::is(f) {
         return order_keys::one_spelling(a);

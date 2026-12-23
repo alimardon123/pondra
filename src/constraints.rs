@@ -145,10 +145,7 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
 /// keys as a table of their own, so the files' key ranges prune. Returns the first key held, as Postgres's
 /// DETAIL writes it.
 pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch) -> Result<Option<String>> {
-    // (a jsonb key's point lookup matches the text as stored, which a row written before the column was a key may not hold as
-    // `=` does, `1.0` for `1`: such a key is looked up by value, as the table's rows are read, `holders`)
-    let jsonb = meta.key.iter().any(|k| meta.col(k).is_some_and(|c| c.held.as_deref() == Some("jsonb")));
-    if pointable(meta, keys.num_rows()) && !jsonb {
+    if pointable(meta, keys.num_rows()) {
         // (the first key held, in order, is the one named, as the keys' one-by-one lookups named it; 12-08 audit L6)
         let stored = crate::txn::stored_as(lake, table);
         let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;

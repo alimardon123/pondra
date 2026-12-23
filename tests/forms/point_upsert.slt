@@ -366,7 +366,7 @@ SELECT k, j::text FROM pj ORDER BY k
 1 {"c": 2, "d": 1}
 2 {"z": 0}
 
-# A JSONB key is kept in one spelling (C4 of the JSONB keys change): `{"a": 5.0}` and `{"a": 5}` are one key in a PRIMARY KEY,
+# A JSONB key is kept in one spelling: `{"a": 5.0}` and `{"a": 5}` are one key in a PRIMARY KEY,
 # an ON CONFLICT and a `WHERE doc = …`; a jsonb that was no key when rows were written, and is one after, is checked by value.
 statement ok
 CREATE TABLE k1 (doc JSONB PRIMARY KEY, v INT)

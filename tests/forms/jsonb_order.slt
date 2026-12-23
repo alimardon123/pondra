@@ -472,7 +472,7 @@ CREATE TABLE short_b (id INT, took INTERVAL CHECK (took <= INTERVAL '1 day'))
 statement ok
 INSERT INTO short_b VALUES (1, INTERVAL '24 hours')
 
-statement error 23514
+statement error violates check constraint
 INSERT INTO short_b VALUES (2, INTERVAL '36 hours')
 
 query I
@@ -486,7 +486,7 @@ CREATE TABLE big_j (id INT, doc JSONB CHECK (doc->'n' > '9'))
 statement ok
 INSERT INTO big_j VALUES (1, '{"n": 10}')
 
-statement error 23514
+statement error violates check constraint
 INSERT INTO big_j VALUES (2, '{"n": 8}')
 
 statement ok
