@@ -257,7 +257,7 @@ fn number_into(out: &mut Vec<u8>, n: &str) {
     }
 }
 
-fn sames(texts: &ArrayRef) -> Result<ArrayRef> { pointed(texts, same) }
+pub(crate) fn sames(texts: &ArrayRef) -> Result<ArrayRef> { pointed(texts, same) }
 
 /// Each of `texts` with a point in it as `read` has it, the others as they are.
 fn pointed(texts: &ArrayRef, read: fn(&str) -> Result<Cow<'_, str>>) -> Result<ArrayRef> {
