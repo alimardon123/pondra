@@ -1333,6 +1333,9 @@ mod duck {
             let map = MapArray::try_new(entries.clone(), OffsetBuffer::new(vec![0, len].into()), pairs, None, false)?;
             Ok(ScalarValue::Map(Arc::new(map)))
         }
+        fn size(&self) -> usize {
+            size_of_val(self) + ScalarValue::size_of_vec(&self.bins) + self.bin_keys.get_array_memory_size() + self.counts.capacity() * size_of::<u64>()
+        }
     }
 
     #[derive(Debug)]

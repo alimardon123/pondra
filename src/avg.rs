@@ -615,13 +615,14 @@ mod tests {
     #[test]
     fn a_mean_of_microseconds_rounds_once() {
         let (y2020, y1960) = (1_577_836_800_000_000i64, -315_619_200_000_000i64);
-        assert_eq!(mean_of(2 * y2020 + 3, 2), y2020 + 1, "[0, 3] past 2020's second is 1 µs");
-        assert_eq!(mean_of(2 * y1960 + 3, 2), y1960 + 2, "[0, 3] of 1960 is 2 µs");
-        assert_eq!(mean_of(3 * y2020 + 2, 3), y2020 + 1, "[0, 1, 1] is 1 µs in 2020");
-        assert_eq!(mean_of(3 * y1960 + 2, 3), y1960 + 1, "[0, 1, 1] is 1 µs in 1960");
-        assert_eq!(mean_of(3 * y2020 + 1, 3), y2020, "[0, 0, 1] is 0 in 2020");
-        assert_eq!(mean_of(3 * y1960 + 1, 3), y1960 + 1, "[0, 0, 1] is 1 in 1960");
-        assert_eq!((mean_of(-2, 3), mean_of(-3, 2), mean_of(2, 3), mean_of(1, 2)), (0, -1, 1, 0), "the means near 0");
+        let mean = |sum: i64, n: i64| mean_of(i128::from(sum), n);
+        assert_eq!(mean(2 * y2020 + 3, 2), y2020 + 1, "[0, 3] past 2020's second is 1 µs");
+        assert_eq!(mean(2 * y1960 + 3, 2), y1960 + 2, "[0, 3] of 1960 is 2 µs");
+        assert_eq!(mean(3 * y2020 + 2, 3), y2020 + 1, "[0, 1, 1] is 1 µs in 2020");
+        assert_eq!(mean(3 * y1960 + 2, 3), y1960 + 1, "[0, 1, 1] is 1 µs in 1960");
+        assert_eq!(mean(3 * y2020 + 1, 3), y2020, "[0, 0, 1] is 0 in 2020");
+        assert_eq!(mean(3 * y1960 + 1, 3), y1960 + 1, "[0, 0, 1] is 1 in 1960");
+        assert_eq!((mean(-2, 3), mean(-3, 2), mean(2, 3), mean(1, 2)), (0, -1, 1, 0), "the means near 0");
     }
 
     /// Partial states of moments merge to the answer of the whole, one group and per group.

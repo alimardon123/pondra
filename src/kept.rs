@@ -418,7 +418,7 @@ pub(crate) static SPARK_RULE_NAMES: &[&str] = &[
     "spark_btrim", "spark_count_if", "spark_date_from_unix_date", "spark_dense_rank", "spark_e", "spark_equal_null",
     "spark_every", "spark_first", "spark_from_unixtime", "spark_get", "spark_get_json_object", "spark_isnotnull",
     "spark_isnull", "spark_json_array_length", "spark_json_object_keys", "spark_last", "spark_lcase", "spark_left",
-    "spark_levenshtein", "spark_listagg", "spark_locate", "spark_log1p", "spark_make_ym_interval", "spark_map_contains_key",
+    "spark_levenshtein", "spark_listagg", "spark_locate", "spark_log", "spark_log1p", "spark_make_ym_interval", "spark_map_contains_key",
     "spark_max_by", "spark_min_by", "spark_nullifzero", "spark_overlay", "spark_percent_rank", "spark_percentile",
     "spark_positive", "spark_rank", "spark_regexp_replace", "spark_regexp_substr", "spark_right", "spark_rint",
     "spark_rlike", "spark_some", "spark_sort_array", "spark_split", "spark_std", "spark_timestamp_micros",

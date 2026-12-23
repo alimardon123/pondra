@@ -328,15 +328,16 @@ SELECT i, avg(t) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = CA
 
 statement error kept in parts of numbers alone
 CREATE MATERIALIZED VIEW stamp_means AS SELECT g, avg(t) AS a, count(*) AS n FROM stamps GROUP BY g
+
+statement ok
+DROP TABLE stamps
+
 # DuckDB's histogram(x, bins) (dialect_fns.rs): each bin counts the values above the one before it and at or under it; the
 # values past the last bin count under the greatest value of the type; a bin list is cast to x's type, 1.5 an INTEGER's 2
 query T
 SELECT map_keys(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
 ----
 [1, 2, 5, 2147483647]
-
-statement ok
-DROP TABLE stamps
 
 query T
 SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
