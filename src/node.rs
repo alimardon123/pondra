@@ -13692,6 +13692,32 @@ mod tests {
         .await
     }
 
+    /// A join by a name a side hasn't is refused in Postgres's words to one who may read its tables, and to one who may not read
+    /// one of them as any read of that one is: which columns it has isn't told.
+    #[tokio::test]
+    async fn a_join_by_a_name_a_side_lacks_says_so_only_to_who_may_read_it() {
+        use crate::users::{Access, Grant, On};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE ja (id INT, x INT)", "CREATE TABLE jb (id INT, y INT)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let scope = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "select".into(), on: On::Table("ja".into()), columns: vec![], rows: None }])));
+            let ann = crate::auth::Principal { name: "ann".into(), scope, ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking();
+            let sql = "SELECT 1 FROM ja JOIN jb USING (x)";
+            let told = run_sql(&app, &node, sql).await.expect_err(sql);
+            assert_eq!(crate::codes::of(&told), "42703");
+            assert!(format!("{told:#}").contains("column \"x\" specified in USING clause does not exist in right table"), "{told:#}");
+            let (e, read) = (run_sql(&app, &ann, sql).await.expect_err(sql), run_sql(&app, &ann, "SELECT 1 FROM jb").await.expect_err("jb"));
+            assert_eq!(crate::codes::of(&e), crate::codes::of(&read), "{e:#}; {read:#}");
+            assert!(!format!("{e:#}").contains("USING clause"), "{e:#}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// Text that names an offset is the instant it names in a Spark session in UTC, where none is given, as in Paris (12-09 audit
     /// H2): written by INSERT VALUES, INSERT SELECT, a cast, a TIMESTAMP literal and UPDATE's SET, and found by a comparison.
     /// Text with no offset is wall-clock time in the zone. 2024-01-02 03:04:05+02 is 01:04:05 UTC; 03:04:05 in Paris 02:04:05 UTC.
@@ -14265,6 +14291,10 @@ mod tests {
             let rows = |sql: &'static str| in_session_rows(&app, "s", sql);
             assert_eq!(rows("SELECT * FROM tk ORDER BY id").await.unwrap(), "1 a\n2 b", "its own columns");
             assert_eq!(rows("SELECT t.* FROM tk AS t JOIN ta USING (id)").await.unwrap(), "1 a", "and through a join");
+            for sql in ["CREATE TEMP TABLE tj (id INT PRIMARY KEY, n INT)", "INSERT INTO tj VALUES (1, 5), (3, 7)"] {
+                in_session(&app, "s", sql).await.unwrap();
+            }
+            assert_eq!(rows("SELECT * FROM tk NATURAL JOIN tj").await.unwrap(), "1 a 5", "two keyed ones have only their own names in common");
             assert_eq!(rows("SELECT * FROM ta").await.unwrap(), "1 a", "an append table's, as before");
             assert_eq!(rows("SELECT id, _deleted IS NULL FROM tk ORDER BY id").await.unwrap(), "1 true\n2 true", "named, it is read");
             in_session(&app, "s", "DELETE FROM tk WHERE id = 1").await.unwrap();
