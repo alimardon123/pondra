@@ -917,7 +917,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None, held: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -967,8 +967,9 @@ mod log {
         m
     }
 
-    /// An append of one row of column `a` into `table`, from `producer`, checked against `rules` (`Part::rules`).
-    fn one_row(table: &str, producer: &str, rules: Option<Vec<String>>) -> Append {
+    /// An append of one row of column `a` into `table`, from `producer`, checked against the rules of these ids (`Part::rules`).
+    fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
+        let rules = ids.map(|ids| crate::log::Against { ids, held: 0 });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
         Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
@@ -1012,6 +1013,68 @@ mod log {
         drop(seq.hold(&["t".to_string()]).await?);
         assert!(futures::poll!(before.as_mut()).is_ready(), "the flush before the hold is answered first");
         assert!(lake.cat.committed() > at, "and committed");
+        Ok(())
+    }
+
+    /// Flushes of one table in one batch are numbered in the order they came, a small one before a big one too (its segment an
+    /// object of its own): a key's newest row is the one with the highest number. The small ones shared a segment numbered after
+    /// every big one, so the older row stayed. Those of other tables still share one.
+    #[tokio::test]
+    async fn a_batchs_flushes_of_a_table_are_numbered_as_they_came() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        for t in ["t", "u"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let mut s = Seq::start(&lake, 0).await?;
+        let small = async |table: &str, producer: &str| pack(&lake, &[one_row(table, producer, None)]).await;
+        let big = async |table: &str, producer: &str| {
+            let mut f = small(table, producer).await?;
+            f.path = format!("log/{producer}.seg");
+            lake.put(&f.path, std::mem::take(&mut f.data)).await?;
+            anyhow::Ok(f)
+        };
+        let batch = vec![small("t", "1").await?, small("u", "2").await?, big("t", "3").await?, small("t", "4").await?, small("u", "5").await?, big("u", "6").await?];
+        let n: Vec<u64> = s.commit_all(batch).await.iter().map(acked).collect();
+        assert!(n[0] < n[2] && n[2] < n[3], "t's: {n:?}");
+        assert!(n[1] < n[4] && n[4] < n[5], "u's: {n:?}");
+        assert_eq!((n[0], n[3]), (n[1], n[4]), "small ones with no big one of theirs between share a segment");
+        for (at, tables) in [(n[0], vec!["t", "u"]), (n[2], vec!["t"]), (n[3], vec!["t", "u"]), (n[5], vec!["u"])] {
+            assert_eq!(segment(&lake, at).await?.parts.into_keys().collect::<Vec<_>>(), tables);
+        }
+        done(lake, dir).await
+    }
+
+    /// While a table's appends are paused (`Sequencer::pause`), a flush with rows for it waits in its place, and so does a later one
+    /// for a table it writes: they go in as they came once the pause ends. One made under the lake's lock goes in at once, and so
+    /// does one of other tables. (A hold sent them back, and each came again when its own wait was over: a later one first.)
+    #[tokio::test]
+    async fn paused_flushes_go_in_as_they_came() -> Result<()> {
+        let lake = crate::store::Lake::open(&format!("memory://pause-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for t in ["t", "u", "x"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let flush = async |tables: &[&str], producer: &str| pack(&lake, &tables.iter().map(|t| one_row(t, producer, None)).collect::<Vec<_>>()).await;
+        let paused = (seq.pause(&["t".to_string()]).await?, seq.pause(&["t".to_string()]).await?);
+        let mut waiting = vec![];
+        for (tables, producer) in [(vec!["t"], "1"), (vec!["t", "u"], "2"), (vec!["u"], "3")] {
+            waiting.push(Box::pin(seq.enqueue(flush(&tables, producer).await?).await?.outcome()));
+            seq.submit(Flush::default()).await?; // (it was seen, and waits, before the next one comes)
+        }
+        let mine = acked(&seq.submit(Flush { checked: true, ..flush(&["t"], "4").await? }).await?);
+        let other = acked(&seq.submit(flush(&["x"], "5").await?).await?);
+        drop(paused.0);
+        seq.submit(Flush::default()).await?;
+        for w in &mut waiting {
+            assert!(futures::poll!(w.as_mut()).is_pending(), "one pause is left");
+        }
+        drop(paused.1);
+        let mut n = vec![mine, other];
+        for w in waiting {
+            n.push(acked(&w.await?));
+        }
+        assert!(n.is_sorted(), "{n:?}");
+        assert!(other < n[2], "nothing of another table's waits: {n:?}");
         Ok(())
     }
 
@@ -1179,6 +1242,34 @@ mod log {
         done(lake, dir).await
     }
 
+    /// Rows checked before a CHECK or a NOT NULL came, went or changed are refused as stale too, though neither has an id
+    /// (`Part::held`, invariant 553): a node that hadn't seen the ALTER put a row that breaks it beside one that says it holds.
+    /// Rows that say nothing of it (a node from before) are taken, as they were.
+    #[tokio::test]
+    async fn a_part_checked_before_a_check_or_a_not_null_came_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let plain = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        let with = |f: fn(&mut TableMeta)| {
+            let mut m = plain.clone();
+            f(&mut m);
+            m
+        };
+        let kinds = [plain.clone(), with(|m| m.checks.push(("c".into(), "a > 0".into()))), with(|m| m.checks.push(("c".into(), "a > 1".into()))), with(|m| m.set_not_null("a", true))];
+        let mut s = Seq::start(&lake, 0).await?;
+        for (i, now) in kinds.iter().enumerate() {
+            lake.cat.commit(vec![(table_key("t"), json(now))], &[]).await?;
+            for (j, then) in kinds.iter().enumerate() {
+                let mut a = one_row("t", &format!("p{i}-{j}"), None);
+                a.rules = Some(then.against());
+                assert!(matches!(s.commit(pack(&lake, &[a]).await?).await, Outcome::Acks(a) if a[0].stale == (i != j)), "checked by {j}, into {i}");
+            }
+            let mut f = pack(&lake, &[one_row("t", &format!("old{i}"), Some(vec![]))]).await?;
+            f.parts[0].held = None;
+            assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a node from before says nothing of them");
+        }
+        done(lake, dir).await
+    }
+
     /// Audit 12-09 M3: rows made for one table (`Src::for_table`, its `TableMeta::marks`) go into no other that took its name
     /// since (`Ack::gone`, not committed, its producer's mark stays); the table they were made for takes them, and so does
     /// whichever table has the name when they name none (a node from before).
@@ -1267,7 +1358,7 @@ mod log {
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
             let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None };
-            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None }], ..Default::default() }
+            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
         for rounds in 0..2 {

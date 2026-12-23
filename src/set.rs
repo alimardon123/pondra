@@ -297,9 +297,8 @@ async fn assign(lake: &Lake, session: &str, variable: &str, value: String) -> Re
 /// calls read (`pondra:settings`, `ext_host::functions`).
 #[cfg(feature = "wasm-host")]
 pub fn of_extension(of: &str) -> Vec<(String, String)> {
-    let Some(s) = crate::temp::current() else { return vec![] };
     let prefix = format!("{of}.");
-    crate::temp::peek(&s, |x| Some(x.settings.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect())).unwrap_or_default()
+    given(|s| Some(s.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_string(), v.clone()))).collect())).unwrap_or_default()
 }
 
 /// `RESET name` in `session`, or `RESET ALL` for None. `name` as kept (`name`).
@@ -701,15 +700,51 @@ fn set(session: &str, variable: &str, value: String) -> Result<()> {
 /// Does the current session have settings of DataFusion's, or of an installed extension's (`h3.resolution`, the only other
 /// names with a dot `SET` keeps)? Its queries then run on its node, planned with them (an extension's calls read them as
 /// the query is planned: `ext_host::functions`), and aren't answered from what another query found.
-pub fn any() -> bool {
-    crate::temp::current().is_some_and(|s| crate::temp::with(&s, false, |s| Ok(s.settings.keys().any(|k| k.contains('.')))).unwrap_or(false))
+pub fn any() -> bool { given(|s| Some(s.keys().any(|k| k.contains('.')))).unwrap_or(false) }
+
+/// What a session's settings are kept as (`temp::Session`), by name.
+pub type Settings = std::collections::BTreeMap<String, String>;
+
+tokio::task_local! {
+    /// The settings of the session a change came from (`planning`), as its table's leader carries it out (`planned_as`).
+    static ASKER: Settings;
+    /// Set while the node's own work runs in a writer's task (`of_node`).
+    static OF_NODE: ();
+}
+
+/// `work` planned as the node's own, by none of the session's settings: a view's rows, whoever's write brings them.
+pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), work) }
+
+/// The settings the running statement is read and planned by: the current session's, or, on the leader a change was sent to,
+/// those of the session it was sent from (`planned_as`). None: neither, or `f` finds none in them, or the node's own work
+/// (`of_node`).
+fn given<T>(f: impl FnOnce(&Settings) -> Option<T>) -> Option<T> {
+    if OF_NODE.try_with(|_| ()).is_ok() {
+        return None;
+    }
+    match crate::temp::current() {
+        Some(s) => crate::temp::peek(&s, |x| f(&x.settings)),
+        None => ASKER.try_with(f).ok().flatten(),
+    }
+}
+
+/// Does setting `n` say how a statement is planned: one of DataFusion's or of an extension's (`any`), or the session's language?
+fn plans(n: &str) -> bool { n == "language" || n.contains('.') && !n.starts_with("datafusion.runtime.") }
+
+/// The settings the running statement is planned by, for the leader of the table it changes (`change::Asked`): an UPDATE's
+/// `at::TIMESTAMP` is in its session's time zone wherever it is carried out.
+pub fn planning() -> Settings { given(|s| Some(s.iter().filter(|(n, _)| plans(n)).map(|(n, v)| (n.clone(), v.clone())).collect())).unwrap_or_default() }
+
+/// `run`, a change sent from another node, planned by `settings`: its session's there (`planning`).
+pub fn planned_as<F: std::future::Future>(mut settings: Settings, run: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+    settings.retain(|n, _| plans(n)); // (what a session could set, whoever sent it)
+    ASKER.scope(settings, run)
 }
 
 /// A query's session with the current session's settings of DataFusion's. (Spark SQL's meaning is in the statement
 /// itself, its functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)
 pub async fn apply(ctx: SessionContext) -> Result<SessionContext> {
-    let kept = crate::temp::current().map(|s| crate::temp::with(&s, false, |s| Ok(s.settings.iter().filter(|(k, _)| k.starts_with("datafusion.")).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>())));
-    for (variable, value) in kept.transpose()?.unwrap_or_default() {
+    for (variable, value) in planning().into_iter().filter(|(n, _)| n.starts_with("datafusion.")) {
         ctx.execute_logical_plan(LogicalPlan::Statement(Plan::SetVariable(SetVariable { variable, value }))).await?; // (as DataFusion sets one: functions that read it told)
     }
     Ok(ctx)
@@ -731,8 +766,7 @@ pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>
 
 /// The name of `dialect`'s: the session's setting, else the node's, unless it names a language.
 fn dialect_name() -> Option<String> {
-    let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get(DIALECT).cloned()));
-    session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())
+    given(|s| s.get(DIALECT).cloned()).or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())
 }
 
 /// A row write sent in a session whose queries plan in another SQL dialect (its `SET datafusion.sql_parser.dialect`, or the
@@ -870,7 +904,7 @@ pub(crate) fn language_change(one: &str) -> Option<Option<String>> {
 
 /// The language the session itself set (`SET language`, or the dialect's setting that names one), not the node's.
 pub fn own_language() -> Option<&'static str> {
-    let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get("language").cloned()))?;
+    let session = given(|s| s.get("language").cloned())?;
     crate::languages::get().named(&session).map(|l| l.name)
 }
 

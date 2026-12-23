@@ -16,13 +16,15 @@ use crate::store::*;
 use crate::sys;
 use crate::text::ROW_ID;
 use anyhow::{bail, ensure, Context, Result};
+use futures::StreamExt;
 use datafusion::arrow::array::{ArrayRef, BooleanArray};
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast;
+use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// `MERGE INTO t [AS a] USING s ON … WHEN …`, as SQL pieces. Postgres's `UPDATE … FROM`,
 /// `DELETE … USING` and `INSERT … ON CONFLICT` are carried out as one too (`write::parse`).
@@ -729,8 +731,35 @@ fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Opti
     Box::pin(run_locked_body(lake, seq, sql, parsed, job, scope, by))
 }
 
-/// `run_locked`'s body, as its box polls it.
+/// `run_locked`'s body, as its box polls it: the change, worked out once more where a door's rows came into its table meanwhile.
 async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
+    let tables = match run_once(lake, seq, sql, parsed, job, scope, by).await {
+        Err(e) => [e.downcast::<Overtaken>()?.0],
+        done => return done,
+    };
+    // (once more is enough: the doors' next rows for it wait. Its other writers are let through first, `locks::close`: one that
+    // appends to it as this waits for them would wait for this)
+    let _gate = crate::locks::close(lake, &tables).await?;
+    let _paused = seq.pause(&tables).await?;
+    run_once(lake, seq, sql, None, job, scope, by).await.map_err(|e| match e.downcast::<Overtaken>() {
+        Ok(again) => crate::codes::coded("40001", again.to_string()),
+        Err(e) => e,
+    })
+}
+
+/// A loading door wrote a row of this table that a change of it writes too, or read past, as the change was worked out: nothing
+/// of the change was written, as its new versions would go over rows it never read (`log::Flush::read`, invariant 558).
+#[derive(Debug)]
+struct Overtaken(String);
+
+impl std::fmt::Display for Overtaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "could not serialize the change of {}: rows it changes were loaded as it was worked out. Run it again", self.0) }
+}
+
+impl std::error::Error for Overtaken {}
+
+/// `run_locked`'s change, worked out and written once. `Overtaken`: neither.
+async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
     let stmt = match parsed {
         Some(stmt) => stmt,
@@ -784,7 +813,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
         (point, _) => {
             let (old, new) = match point {
                 Some(p) => p,
-                None => rows_of(lake, &table, &meta, &rules, &stmt, upto, scope).await?,
+                None => rows_of(lake, &table, &meta, &rules, &stmt, upto, scope, None).await?,
             };
             match rules.decides() {
                 false => (old, new, Expected::default(), None),
@@ -837,7 +866,9 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
             crate::constraints::distinct_keys(&stored, &table, &new)?;
         }
     }
-    commit(lake, seq, &table, &stored, (old, new), job, plain, insert, (found, made_for), by).await
+    // (an append table's rows are nobody's to load over, but an upsert's target may be loaded as it is looked for)
+    let read = (!append || matches!(&stmt, crate::write::Stmt::Merge(m) if m.upsert.is_some())).then_some(upto);
+    commit(lake, seq, &table, &stored, read, (old, new), job, plain, insert, (found, made_for), by).await
 }
 
 /// A plain INSERT's rows into `table` (one with an enforced UNIQUE: `constraints.rs`), as of `upto`, shaped once
@@ -921,13 +952,17 @@ fn left(meta: &TableMeta, old: Vec<RecordBatch>, found: &Expected) -> Result<Vec
 /// so a row the filter doesn't hold is left as it is; and each new version must meet UPDATE's filter and SELECT's, and each
 /// row a MERGE inserts INSERT's, or the change is refused (`row_filter::held`: Postgres's WITH CHECK, its policy's USING when
 /// it has none, and a SELECT policy's USING on an UPDATE's new rows).
-pub async fn rows_of(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, stmt: &crate::write::Stmt, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+///
+/// `most`: the most rows an UPDATE or a DELETE may change (an autocommitted one's, `locks::LOCK_MAX`): its query is stopped as
+/// soon as it finds more, and it is its leader's to carry out (`locks::Wide`). None: any number.
+#[allow(clippy::too_many_arguments)]
+pub async fn rows_of(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::rules::Table>, stmt: &crate::write::Stmt, upto: u64, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
     let (old, new) = match stmt {
         crate::write::Stmt::Update(_, set, cond) => {
             crate::txn::refuse_change(lake, table, meta, stmt).await?;
-            update(lake, table, meta, set, cond, upto, &scope.writing(&Privilege::Update, table)).await?
+            update(lake, table, meta, set, cond, upto, &scope.writing(&Privilege::Update, table), most).await?
         }
-        crate::write::Stmt::Delete(_, cond) => (select(lake, table, meta, &[], &format!("FROM {} {}", from(table), filter(cond)), upto, &scope.writing(&Privilege::Delete, table)).await?.0, vec![]),
+        crate::write::Stmt::Delete(_, cond) => (select(lake, table, meta, &[], &format!("FROM {} {}", from(table), filter(cond)), upto, &scope.writing(&Privilege::Delete, table), most).await?.0, vec![]),
         // (its queries read the target as `query::TARGET_NAME`, with its system columns, and the tables it names as it names them)
         crate::write::Stmt::Merge(m) => crate::query::TARGET.scope((table.to_string(), columns_named(m), reads_itself(m, table)), merge(lake, table, meta, rules, m, upto, scope)).await?,
         _ => bail!("not an UPDATE, DELETE or MERGE"),
@@ -947,21 +982,23 @@ fn from(table: &str) -> String { format!("{} AS {}", crate::write::sql_name(tabl
 
 fn filter(cond: &Option<String>) -> String { cond.as_ref().map(|w| format!("WHERE {w}")).unwrap_or_default() }
 
-async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+#[allow(clippy::too_many_arguments)]
+async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
     ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && c != "_deleted"), "UPDATE sets the table's own columns");
     ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "system columns can't be set");
-    select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope).await
+    select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope, most).await
 }
 
 /// The old versions of the rows `rest` (FROM … WHERE …) selects, and, with `set`, their new ones.
-async fn select(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], rest: &str, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    select_as(lake, meta, Some(set).filter(|s| !s.is_empty()), None, rest, upto, &q(table.rsplit('.').next().unwrap_or(table)), scope).await
+#[allow(clippy::too_many_arguments)]
+async fn select(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], rest: &str, upto: u64, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    select_as(lake, meta, Some(set).filter(|s| !s.is_empty()), None, rest, upto, &q(table.rsplit('.').next().unwrap_or(table)), scope, most).await
 }
 
 /// One query of a change: target rows (old versions: `a`'s columns), and their new versions
-/// (`set`) or new rows (`insert`: values for the table's columns).
+/// (`set`) or new rows (`insert`: values for the table's columns). `most`: as `rows_of` says.
 #[allow(clippy::too_many_arguments)]
-async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
     let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
     let mut items = vec![];
     if insert.is_none() {
@@ -983,7 +1020,14 @@ async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)
     let ctx = session(lake, &sql, upto, scope).await?;
     let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
     draws_apart(planned.logical_plan())?;
-    let batches = planned.collect().await?;
+    let (mut found, mut batches, mut rows) = (planned.execute_stream().await?, vec![], 0);
+    while let Some(b) = found.next().await {
+        batches.push(b?);
+        rows += batches.last().map_or(0, RecordBatch::num_rows);
+        if most.is_some_and(|most| rows > most) {
+            return Err(crate::locks::Wide.into()); // (its query stops here, however many more rows it would find)
+        }
+    }
     let Some(first) = batches.first() else { return Ok((vec![], vec![])) };
     let all = concat_batches(&first.schema(), &batches)?;
     let old = if insert.is_none() { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
@@ -1154,10 +1198,10 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 (Kind::NotMatchedBySource, true, _) => format!("FROM {t} LEFT ANTI JOIN {s} ON {on} WHERE {when}"),
             };
             let (o, n) = match writes(meta, what, c)? {
-                Writes::Set(set) => select_as(lake, meta, Some(set), None, &rest, upto, &a, &scope.writing(&Privilege::Update, table)).await?,
-                Writes::Delete => select_as(lake, meta, None, None, &rest, upto, &a, &scope.writing(&Privilege::Delete, table)).await?,
+                Writes::Set(set) => select_as(lake, meta, Some(set), None, &rest, upto, &a, &scope.writing(&Privilege::Update, table), None).await?,
+                Writes::Delete => select_as(lake, meta, None, None, &rest, upto, &a, &scope.writing(&Privilege::Delete, table), None).await?,
                 Writes::Row(values) => {
-                    let (o, n) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope).await?;
+                    let (o, n) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope, None).await?;
                     match &unseen {
                         Some(on) => (o, not_unseen(lake, table, n, on, updates, upto).await?),
                         None => (o, n),
@@ -1288,7 +1332,6 @@ fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>>
 async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &str, twice: bool, upto: u64, scope: &crate::rights::Scope) -> Result<Option<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>>> {
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::Int64Type;
-    use futures::StreamExt;
     // (a NOT MATCHED clause's bare name is the source's, read as such only where it sees the source alone: `sourced` left one)
     let bare = |c: &Clause| match (&c.action, c.kind) {
         (Action::Insert(_, values), Kind::NotMatched) => c.when.iter().chain(values).filter(|t| !crate::rules::rows::is_word(t)).any(|t| expr(t).is_none_or(|mut e| sourced(&mut e, None, &[]))),
@@ -1465,49 +1508,93 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 /// are under their SQL names (the log takes them so: `log::pack`). `plain`: a plain INSERT's rows.
 /// `shaped`: the rows are a plain INSERT's that `run` shaped for `meta`. `job` was found new first (`run_locked_body`).
 /// `found`: what the change's checks that keep or leave out a row found (`decided`, `inserted`), committed with its rows, and
-/// the rules its new rows were checked for (`appends`' `made_for`).
+/// the rules its new rows were checked for (`appends`' `made_for`). `at`: the commit it was worked out as of; a keyed table
+/// whose rows a loading door changed since isn't written (`Overtaken`).
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
+async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, read: Option<u64>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
     let producer = format!("sql:{job}");
     let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, shaped, made_for, by).await?;
     carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
-    Ok(match submit(lake, seq, &pending).await? {
-        Outcome::Acks(acks) if acks.iter().all(|a| !a.duplicate) => j!({"rows": replaced + inserted, "updated": added - inserted, "deleted": replaced + inserted - added, "inserted": inserted}),
-        _ => j!({"duplicate": true}), // (this job's change is already in)
+    let as_of = |at: Option<u64>| With { read: at.map(|at| (table.to_string(), at)).into_iter().collect(), ..Default::default() };
+    let mut outcome = submit_with(lake, seq, &pending, &as_of(read)).await?;
+    if let (true, Some(at)) = (overtaken(&outcome), read) {
+        // (the rows that came are of other keys nearly always, and the change stands as if made before them: written with the
+        // doors' next ones waiting, no longer than this look and its commit)
+        let _paused = seq.pause(&[table.to_string()]).await?;
+        let now = lake.visible();
+        let mine = pending.iter().filter(|a| a.table == table).map(|a| &a.batch);
+        if meta.key.is_empty() || crate::txn::written_since(lake, table, &meta.logical_ref(), at, mine).await? {
+            return Err(Overtaken(table.to_string()).into());
+        }
+        outcome = submit_with(lake, seq, &pending, &as_of(Some(now))).await?;
+    }
+    Ok(match landed(outcome, || format!("could not serialize the change of {table}: the table changed as it was written. Run it again"))? {
+        false => j!({"rows": replaced + inserted, "updated": added - inserted, "deleted": replaced + inserted - added, "inserted": inserted}),
+        true => j!({"duplicate": true}), // (this job's change is already in)
     })
 }
 
-/// Appends as one flush, packed again while the views change under it.
-pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_defining(lake, seq, pending, &[], &[], &[]).await }
+/// Did a loading door's rows come into a table this flush's checks read, so that none of it was written (`Flush::read`)?
+pub(crate) fn overtaken(outcome: &Outcome) -> bool { matches!(outcome, Outcome::Acks(acks) if acks.iter().any(|a| a.behind)) }
 
-/// `submit`, writing `defined`'s entries in the same commit (`Flush::defined`: a transaction's new and altered tables, whose rows
-/// are packed for them), and the records `puts` and `deletes` (`Flush::puts`: its drops, and what goes with its ALTERs), for
-/// `txn::write_changes`.
-pub async fn submit_defining(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<Outcome> {
+/// What the sequencer said of a change's flush, which it writes whole or not at all (`Flush::checked`): written now (false), or
+/// in already, by an earlier send of it (true). Else none of it was written, and it says so: a table it writes went, moved a
+/// column or took a constraint as it was sent (`changed`'s words, 40001: the statement is run again), or the lake takes no writes.
+pub(crate) fn landed(outcome: Outcome, changed: impl FnOnce() -> String) -> Result<bool> {
+    let acks = match outcome {
+        Outcome::Acks(acks) => acks,
+        Outcome::Retry(_) => vec![crate::log::Ack { conflict: true, ..Default::default() }], // (its views changed: `submit` packs it again itself)
+        Outcome::Refused(why) => bail!(why),
+    };
+    if acks.iter().any(|a| !a.duplicate && (a.gone || a.refused || a.moved || a.stale || a.conflict || a.behind)) {
+        return Err(crate::codes::coded("40001", changed()));
+    }
+    Ok(acks.iter().any(|a| a.duplicate))
+}
+
+/// Appends as one flush, packed again while the views change under it.
+pub async fn submit(lake: &Lake, seq: &Sequencer, pending: &[Append]) -> Result<Outcome> { submit_with(lake, seq, pending, &With::default()).await }
+
+/// What a transaction's commit writes and asks beside its rows, for `txn::write_changes`.
+#[derive(Default)]
+pub struct With {
+    /// Its new and altered tables' entries, written in the same commit, whose rows are packed for them (`Flush::defined`).
+    pub defined: Vec<(String, Arc<TableMeta>)>,
+    /// The records it puts and deletes (`Flush::puts`): its drops, and what goes with its ALTERs.
+    pub puts: Vec<(String, Vec<u8>)>,
+    pub deletes: Vec<String>,
+    /// The tables whose rows its checks read, and the commit they read each at (`Flush::read`).
+    pub read: BTreeMap<String, u64>,
+}
+
+/// `submit`, with what a transaction's commit writes beside its rows.
+pub async fn submit_with(lake: &Lake, seq: &Sequencer, pending: &[Append], with: &With) -> Result<Outcome> {
     loop {
-        match queue_defining(lake, seq, pending, defined, puts, deletes).await?.outcome().await? {
+        match queue_with(lake, seq, pending, with).await?.outcome().await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
             o => return Ok(o),
         }
     }
 }
 
-/// `submit_defining`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
+/// `submit_with`'s flush, packed and queued in the log: its outcome is to be waited for (a transaction's commit in its turn
 /// of the lake's lock, `txn::write_changes`).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-pub fn queue_defining<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], defined: &'a [(String, Arc<TableMeta>)], puts: &'a [(String, Vec<u8>)], deletes: &'a [String]) -> futures::future::BoxFuture<'a, Result<crate::log::Queued>> {
-    Box::pin(queue_defining_body(lake, seq, pending, defined, puts, deletes))
+pub fn queue_with<'a>(lake: &'a Lake, seq: &'a Sequencer, pending: &'a [Append], with: &'a With) -> futures::future::BoxFuture<'a, Result<crate::log::Queued>> {
+    Box::pin(queue_with_body(lake, seq, pending, with))
 }
 
-/// `queue_defining`'s body, as its box polls it.
-async fn queue_defining_body(lake: &Lake, seq: &Sequencer, pending: &[Append], defined: &[(String, Arc<TableMeta>)], puts: &[(String, Vec<u8>)], deletes: &[String]) -> Result<crate::log::Queued> {
+/// `queue_with`'s body, as its box polls it.
+async fn queue_with_body(lake: &Lake, seq: &Sequencer, pending: &[Append], with: &With) -> Result<crate::log::Queued> {
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;
-    seq.enqueue(crate::log::Flush { checked: true, defined: defined.to_vec(), puts: puts.to_vec(), deletes: deletes.to_vec(), hold, ..crate::log::pack_as(lake, pending, defined).await? }).await
+    let With { defined, puts, deletes, read } = with;
+    let flush = crate::log::pack_as(lake, pending, defined).await?;
+    seq.enqueue(crate::log::Flush { checked: true, defined: defined.clone(), puts: puts.clone(), deletes: deletes.clone(), read: read.clone(), hold, ..flush }).await
 }
 
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):
@@ -1901,6 +1988,35 @@ fn relation_key(t: &ast::TableFactor) -> String {
 /// Tables a change reads that its leader can't: their names, and their rows (Arrow IPC, base64).
 pub type Sent = Vec<(String, String)>;
 
+/// What a change's node tells its leader beside the statement and the rows it reads: with it the leader carries it out as
+/// that node would have. (One object, whose fields a leader from before skips past those it knows.)
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Asked {
+    /// Who makes its rows (W1).
+    #[serde(flatten)]
+    pub by: Option<crate::log::By>,
+    /// Its session's settings that say how it is planned: its time zone, its language (`set::planning`).
+    #[serde(default, skip_serializing_if = "crate::set::Settings::is_empty")]
+    pub settings: crate::set::Settings,
+    /// An INSERT without a column list: the table, and the order its node puts the values by, which the leader checks
+    /// (`log::placed_for`): the node may not have seen a column move yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<(String, u64)>,
+}
+
+impl Asked {
+    /// Of the statement running here, whose rows are `by`'s.
+    pub fn here(by: Option<crate::log::By>) -> Asked { Asked { by, settings: crate::set::planning(), placed: crate::log::placed() } }
+}
+
+/// A change another node sent (`write::ChangeBody`), carried out here on its table's leader (`run`), the lake's lock held by
+/// the caller: over the rows sent with it, and as its node said (`Asked`).
+pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
+    let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.unwrap_or_default());
+    let run = crate::query::SENT.scope(sent, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref()));
+    crate::log::placed_as(asked.placed, crate::set::planned_as(asked.settings, run)).await
+}
+
 /// `sql`, a change of `target`'s table written `written` (`local` in that lake), for that lake's
 /// leader: the target as that lake names it, and each other relation it reads that the leader
 /// can't — another lake's table or view, a file or table function here, this session's temporary
@@ -2018,6 +2134,19 @@ mod tests {
     fn merge(sql: &str) -> Merge {
         let ast::Statement::Merge(m) = Parser::parse_sql(&GenericDialect {}, sql).expect("parses").pop().expect("a statement") else { panic!("not a MERGE") };
         merge_of(&m).expect("a MERGE Pondra takes")
+    }
+
+    /// What the sequencer refused of a change is never answered as written: it is run again (40001), or the lake's own words.
+    #[test]
+    fn a_change_the_sequencer_refused_is_not_written() {
+        use crate::log::Ack;
+        let said = |ack: Ack| super::landed(Outcome::Acks(vec![Ack::default(), ack]), || "changed".into());
+        assert!(!said(Ack::default()).unwrap(), "written now");
+        assert!(said(Ack { duplicate: true, ..Default::default() }).unwrap(), "in already");
+        for ack in [Ack { gone: true, ..Default::default() }, Ack { refused: true, ..Default::default() }, Ack { moved: true, ..Default::default() }, Ack { stale: true, ..Default::default() }, Ack { conflict: true, ..Default::default() }] {
+            assert_eq!(crate::codes::of(&said(ack).unwrap_err()), "40001");
+        }
+        assert_eq!(super::landed(Outcome::Refused("frozen".into()), || "changed".into()).unwrap_err().to_string(), "frozen");
     }
 
     /// A merge's own parse, handed on to the change on its node (`run`'s `parsed`, from `write::run_listed`), is the merge its

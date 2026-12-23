@@ -105,6 +105,17 @@ fn refused(e: &anyhow::Error) -> bool {
     hooks().iter().any(|h| (h.refused)(e))
 }
 
+/// What a write's node worked its rows out by, which the table's leader holds against the table as it is then (`routed`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct WorkedBy {
+    /// The ids of the rules it checked them against (`TableMeta::rule_ids`), None from a node from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<String>>,
+    /// An INSERT without a column list: the order it put their values by (`placed_for`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed: Option<u64>,
+}
+
 /// What the engine does to a door's rows on their way into the log, whichever door they came by (redesign step 16): the
 /// engine registers both (`engine::ENGINE`), and the log calls them without knowing the rules.
 #[derive(Default)]
@@ -112,7 +123,7 @@ pub struct Checks {
     /// Rows as the table (its rules, its name) holds them, checked: NOT NULL, CHECK, a held type in its own form (`rules::logged`).
     pub rows: Option<fn(&crate::table_record::Table, &str, RecordBatch) -> Result<RecordBatch>>,
     /// A write the leader checks (`routed`), queued there (`constraints::routed`), with the table's entry the log read for it.
-    pub routed: Option<fn(Arc<Lake>, Arc<TableMeta>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
+    pub routed: Option<fn(Arc<Lake>, Arc<TableMeta>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, WorkedBy) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
 }
 
 impl crate::registry::Section for Checks {
@@ -171,6 +182,9 @@ pub enum Stands {
 }
 
 impl Src {
+    /// Does the table with the name now (`meta`) take these rows: the one they were made for (`for_table`), or whichever it is?
+    pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.marks }
+
     /// How this batch stands to its producer's mark, `last`.
     ///
     /// A mark only goes up, and a Kafka producer's numbers go round: 31 bits, 0 again after 2,147,483,647 records. So
@@ -224,6 +238,27 @@ pub struct Part {
     /// Wire only: a segment keeps no such list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<Vec<String>>,
+    /// The CHECKs and NOT NULLs its rows were checked against (`TableMeta::held_to`), refused as stale the same way when the
+    /// table has other ones now (invariant 553). Wire only, and beside `rules`: a leader from before reads those alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<u64>,
+}
+
+impl Part {
+    /// Were its rows checked against other rules than the ones `m`, the table now, has: they are checked again where they
+    /// were made. Never so for rows that say nothing of it (`rules`).
+    fn outdated(&self, m: &TableMeta) -> bool {
+        self.rules.as_ref().is_some_and(|ids| !ids.iter().map(String::as_str).eq(m.rule_ids())) || self.held.is_some_and(|held| held != m.held_to())
+    }
+}
+
+/// The rules a write's rows were checked against, as the node that wrote them had the table (`TableMeta::against`): the ids of
+/// those that keep, leave out or count a row (`TableMeta::rule_ids`), and what every row is held to (`TableMeta::held_to`). By
+/// default, those of a table with none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Against {
+    pub ids: Vec<String>,
+    pub held: u64,
 }
 
 /// One node's flush: its parts, whose bytes are at `path` (written by the node) or in `data`. Or,
@@ -250,9 +285,10 @@ pub struct Flush {
     /// No rows: a sequence's counter to move (`seq.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<crate::sequencer::Op>,
-    /// Made by the leader's change path (`change::submit`), which checked its rows against the
-    /// tables' UNIQUE constraints under the lake's lock. Never sent: a flush from another node is
-    /// never checked.
+    /// Made under the lake's lock: by the leader's change path (`change::submit`), which checked its rows against the
+    /// tables' UNIQUE constraints, or a file commit's (`adopt::file`). One change, written whole or not at all (the rows it
+    /// takes out of an append table went without the ones it put in their place, invariant 550), and no hold stops it. Never
+    /// sent: a flush from another node is never checked.
     #[serde(skip)]
     pub checked: bool,
     /// Tables' entries to write in this commit (a transaction's CREATE TABLEs and ALTER TABLEs, made by the leader under the
@@ -271,9 +307,14 @@ pub struct Flush {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub packed: u64,
     /// The appends to these tables held while it is sequenced (`views::holding`: the sources of the GROUP BY views that join
-    /// a table it writes, M18b2), it alone let through. Never sent.
+    /// a table it writes, M18b2). Never sent.
     #[serde(skip)]
     pub hold: Option<Hold>,
+    /// The tables whose rows it was worked out from, or its checks read, each with the commit they were read at (a change's keyed
+    /// table, `change::commit`; a transaction's COMMIT, `txn::write_changes`): rows a loading door sequenced since, which waits for
+    /// no lock and no gate, send it back (`Ack::behind`, invariant 558). Never sent.
+    #[serde(skip)]
+    pub read: BTreeMap<String, u64>,
 }
 
 impl Flush {
@@ -331,6 +372,8 @@ pub struct Ack {
     pub stale: bool, // rows a node packed before the table's rules changed or views joined it (`Part::rules`, `TableMeta::looked_up`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kept: bool, // rows for a table another format keeps (I9d's net: its rows never go through Pondra's log); `refused` is set too
+    #[serde(skip)]
+    pub behind: bool, // a table it read took a door's rows since (`Flush::read`): its leader, who alone asks, reads it again
     #[serde(default)]
     pub row: u64, // where the rows start among the table's rows in `seg` (their `_ord`: `ord(seg, row)`)
     #[serde(default)]
@@ -384,9 +427,9 @@ pub struct Append {
     pub batch: RecordBatch, // may be empty: then only the producer's seq advances
     pub ack: oneshot::Sender<Result<Ack, Refusal>>,
     pub placed: Option<u64>, // (`Part::placed`: an INSERT without a column list's, `placed_for`)
-    /// The ids of the rules the rows were checked against (`Part::rules`): None for a leader's own append, which is checked
+    /// The rules the rows were checked against (`Part::rules`, `Part::held`): None for a leader's own append, which is checked
     /// under the lake's lock, so it never looks stale.
-    pub rules: Option<Vec<String>>,
+    pub rules: Option<Against>,
     /// Rows its own rows' checks derived (their counts and the rows they left out: `views::table_checked`), committed in its
     /// flush as parts no producer names, packed after every append's part (`pack_seeded`): a duplicate takes them out of the
     /// flush with it (`commit`'s `Retry`), so they commit once, with its rows.
@@ -649,7 +692,7 @@ impl Log {
             return Err(crate::frozen::refused(Some(&self.lake.url))); // (every door's rows: HTTP, Kafka, Flight, COPY)
         }
         // (the rules the rows are checked against: this node's entry, as they are shaped or checked here, `Part::rules`)
-        let (batch, rules): (RecordBatch, Vec<String>) = match self.lake.cat.meta(&table_key(&table)).await? {
+        let (batch, against) = match self.lake.cat.meta(&table_key(&table)).await? {
             Some(m) => {
                 let rules = m.rules()?;
                 let batch = match &made_for {
@@ -660,22 +703,23 @@ impl Log {
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
-                let ids: Vec<String> = m.rule_ids().map(str::to_string).collect();
+                let against = m.against();
                 if routed(&m) {
+                    let by = WorkedBy { rules: Some(against.ids), placed: placed_for(&table) };
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
                     // change follow: the rows its batch replaces handed back to them there, B3)
-                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, Some(ids))?));
+                    return Ok(Either::Right(checks(|c| c.routed)?(self.lake.clone(), m, table, src, batch, also, by)?));
                 }
-                (batch, ids)
+                (batch, against)
             }
-            None => (batch, vec![]),
+            None => (batch, Against::default()),
         };
         let (ack, rx) = oneshot::channel();
         crate::metrics::add(&self.lake.node.metrics.rows_in, batch.num_rows() as u64);
         let placed = placed_for(&table);
         let producer = src.producer.clone(); // (what its producer hears of an answer lost: `Refusal::told`)
-        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(rules), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
+        self.tx.send(Append { table, src, batch, ack, placed, rules: Some(against), also, followed: None }).await.map_err(|_| anyhow!("log closed"))?;
         Ok(Either::Left(async move {
             match rx.await {
                 Ok(answer) => answer.map_err(|r| r.told(&producer)),
@@ -791,6 +835,7 @@ pub fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
         return Err(kept(&a.table).into());
     }
     match (ack.refused, ack.gone, ack.moved, ack.stale) {
+        (_, true, _, _) if a.src.for_table.is_some() => Err(gone(&a.table).into()),
         (true, _, _, _) => Err(format!("{} has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", a.table).into()),
         (_, true, _, _) => Err(format!("no table {}", a.table).into()),
         (_, _, true, _) => Err(moved(&a.table).into()),
@@ -809,9 +854,10 @@ tokio::task_local! {
 /// (`write::in_sql_order`): what its rows (`Part::placed`) and files (`write::Files`) take to the leader, which refuses
 /// them as 40001 when the table's columns moved since (`moved`). A node that hadn't seen a move yet filled the old order
 /// (11-03 audit M9).
-pub fn placed_for(table: &str) -> Option<u64> {
-    PLACED.try_with(|(t, placed)| (t == table).then_some(*placed)).ok().flatten()
-}
+pub fn placed_for(table: &str) -> Option<u64> { placed().filter(|(t, _)| t == table).map(|(_, placed)| placed) }
+
+/// The running statement's table and that order, for the leader a statement is sent to whole (`placed_for`).
+pub fn placed() -> Option<(String, u64)> { PLACED.try_with(Clone::clone).ok() }
 
 /// `run` with the statement's `placed` (`write::in_sql_order`): an INSERT without a column list, or one a page put by its
 /// own order (`writer::insert_staged`), whose order is kept. A plain fn, so `run` is held once: an async fn would keep it as
@@ -836,6 +882,12 @@ pub fn stale(table: &str) -> String {
     format!("could not serialize the write into {table}: its checks or the views that join it changed while its rows were written. Run it again")
 }
 
+/// What the leader says of rows made for one table (`Src::for_table`) whose name is no table's now, or another's (a DROP, a
+/// RENAME or a SWAP came between, `Ack::gone`): 40001, so the statement is run again, on the table that has the name.
+pub fn gone(table: &str) -> String {
+    format!("could not serialize the write into {table}: it was dropped, or its name went to another table, while the write's rows were worked out. Run it again")
+}
+
 /// Encode the producers' batches and their views' output into one flush.
 pub async fn pack(lake: &Lake, pending: &[Append]) -> Result<Flush> { pack_as(lake, pending, &[]).await }
 
@@ -852,12 +904,13 @@ pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<Strin
 async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>, entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> {
     let packed = lake.visible(); // (its views read the tables they join as of this commit, or a later one: M18b2)
     let (mut data, mut parts) = (vec![], vec![]);
-    let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>, rules: Option<Vec<String>>| -> Result<()> {
+    let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>, against: Option<Against>| -> Result<()> {
         let off = data.len() as u64;
         if batch.num_rows() > 0 {
             data.extend(encode_ipc(&[crate::row_stamps::compact(batch)?])?);
         }
-        parts.push(Part { table: table.into(), off, len: data.len() as u64 - off, rows: batch.num_rows() as u64, src, placed, rules });
+        let (rules, held) = against.map(|a| (a.ids, a.held)).unzip();
+        parts.push(Part { table: table.into(), off, len: data.len() as u64 - off, rows: batch.num_rows() as u64, src, placed, rules, held });
         Ok(())
     };
     // (each batch's producer, in its place: a view names the run its dropped rows came with, its hook's `derive`)
@@ -913,9 +966,11 @@ pub fn decode_flush(body: Bytes) -> Result<Flush> {
 // ---------------------------------------------------------------- the sequencer (leader)
 
 pub struct Sequencer {
-    tx: mpsc::Sender<(Flush, oneshot::Sender<Outcome>)>,
+    tx: mpsc::Sender<Arrival>,
     pub commit_ms: Arc<Mutex<Vec<f64>>>, // catalog commit latencies, for /stats
     held: Held,
+    paused: Held,
+    ended: Arc<tokio::sync::Notify>, // (a pause, whose flushes wait in the sequencer's loop: `Hold::waiting`)
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
     awaited: Arc<std::sync::atomic::AtomicUsize>, // (those who wait for the flushes left: no pause holds them up, `settled`)
     left: Arc<crate::lake_lock::Left>, // the flushes whose asker went away before they were committed (`settled`)
@@ -943,14 +998,17 @@ impl Drop for Counted {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
-/// The tables whose appends wait while their entries move (`Sequencer::hold`), each with how many
-/// holds name it.
+/// The tables whose appends wait, while their entries move (`Sequencer::hold`) or their rows are read (`Sequencer::pause`),
+/// each with how many holds name it.
 pub type Held = Arc<Mutex<HashMap<String, usize>>>;
 
-/// While kept, a flush with rows for these tables goes back to its node, which sends it again.
+/// While kept, a flush with rows for these tables goes back to its node, which sends it again (`Sequencer::hold`), or waits
+/// here in its place (`Sequencer::pause`). Taken by whoever holds the lake's lock, or a turn of it: a flush made under it too
+/// (`Flush::checked`) goes through.
 pub struct Hold {
     held: Held,
     tables: Vec<String>,
+    waiting: Option<Arc<tokio::sync::Notify>>, // (a pause's: rung as it ends, for the flushes that wait here)
 }
 
 impl Drop for Hold {
@@ -964,7 +1022,32 @@ impl Drop for Hold {
                 }
             }
         }
+        drop(held);
+        if let Some(waiting) = &self.waiting {
+            waiting.notify_one();
+        }
     }
+}
+
+/// A flush in the sequencer's queue, and where its answer goes.
+type Arrival = (Flush, oneshot::Sender<Outcome>);
+
+/// `batch` in two, each in the order it came: the flushes that may go in now, and those that wait for a pause to end, with rows
+/// for a table of `paused` or for one a flush waiting before them writes, so what a node or a door sent first is in first. A
+/// flush made under the lake's lock never waits: the lock, and its rows' own, order it among the others (`LakeLock::turn`).
+fn parted(batch: Vec<Arrival>, paused: &Mutex<HashMap<String, usize>>) -> (Vec<Arrival>, Vec<Arrival>) {
+    let mut behind: std::collections::HashSet<String> = paused.lock().unwrap().keys().cloned().collect();
+    if behind.is_empty() {
+        return (batch, vec![]);
+    }
+    batch.into_iter().partition(|(f, _)| {
+        let writes = || f.parts.iter().filter(|p| p.rows > 0).map(|p| &p.table);
+        let goes = f.checked || !writes().any(|t| behind.contains(t));
+        if !goes {
+            behind.extend(writes().cloned());
+        }
+        goes
+    })
 }
 
 impl Sequencer {
@@ -991,12 +1074,13 @@ impl Sequencer {
             lake.backlog.fetch_add(rows, Ordering::Relaxed);
         }
         lake.node.trace("the log's backlog counted");
-        let (tx, mut rx) = mpsc::channel::<(Flush, oneshot::Sender<Outcome>)>(10_000);
+        let (tx, mut rx) = mpsc::channel::<Arrival>(10_000);
         let commit_ms = Arc::new(Mutex::new(vec![]));
         let ms = commit_ms.clone();
         let (me, held, tiering) = (lake.clone(), Held::default(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let awaited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (holds, tiers, asked) = (held.clone(), tiering.clone(), awaited.clone());
+        let (paused, ended) = (Held::default(), Arc::new(tokio::sync::Notify::new()));
+        let (holds, tiers, asked, pauses, pause_ends) = (held.clone(), tiering.clone(), awaited.clone(), paused.clone(), ended.clone());
         let mut producers = Producers::start(&lake, now_ms).await?;
         let node = lake.node.clone();
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
@@ -1004,27 +1088,31 @@ impl Sequencer {
             let mut written = Written { since: next, ..Default::default() };
             let in_flight = Arc::new(tokio::sync::Semaphore::new(COMMITS_IN_FLIGHT));
             let disk = (!lake.url.contains("://")).then(|| std::path::PathBuf::from(&lake.url)); // (a lake on local disk)
+            let mut waiting: Vec<Arrival> = vec![]; // (the flushes a pause keeps here, `parted`)
             loop {
                 // (the marks' upkeep when it has work, between commits: on time while writes are idle too)
                 let expiries = || lake.cat.tallies().is_none_or(|t| t.1 > 0);
+                // (the next flush; none when a pause ended first, or the marks' upkeep is due; the outer None: closed)
+                let arrives = async {
+                    tokio::select! {
+                        _ = pause_ends.notified(), if !waiting.is_empty() => Some(None),
+                        f = rx.recv() => f.map(Some),
+                    }
+                };
                 let first = match producers.wait(producers.now(), expiries()) {
-                    Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), rx.recv()).await {
-                        Ok(got) => got.map(Some),
-                        Err(_) => Some(None),
-                    },
-                    None => rx.recv().await.map(Some),
+                    Some(ms) => tokio::time::timeout(Duration::from_millis(ms), arrives).await.unwrap_or(Some(None)),
+                    None => arrives.await,
                 };
                 let Some(first) = first else { break }; // (closed)
                 if producers.due(producers.now(), expiries()) {
                     match tend(&lake, &mut producers).await {
                         Ok(tended) => tended.into_iter().for_each(crate::lake_lock::Answer::unawaited),
-                        Err(e) => {
-                            eprintln!("sequencer failed: {e:#}");
-                            lake.node.life.restart("the sequencer failed", &[]);
-                        }
+                        Err(e) => return crate::store::unsure("the sequencer", &e, &*lake.node.life),
                     }
                 }
-                let Some(first) = first else { continue };
+                if first.is_none() && waiting.is_empty() {
+                    continue;
+                }
                 let waited = Instant::now();
                 let slot = in_flight.clone().acquire_owned().await.expect("never closed");
                 lake.cat.stage("slot", waited); // (COMMITS_IN_FLIGHT not yet durable: `PONDRA_TRACE_COMMIT`)
@@ -1046,19 +1134,22 @@ impl Sequencer {
                     }
                     eprintln!("writes go on: room on the lake's disk again, or the lake's lock is held for them");
                 }
-                // Everything that queued up during the previous commit goes into this one.
-                let mut batch = vec![first];
+                // Everything that queued up during the previous commit goes into this one, after the flushes a pause kept.
+                let mut batch = std::mem::take(&mut waiting);
+                batch.extend(first);
                 while let Ok(f) = rx.try_recv() {
                     batch.push(f);
                 }
+                (batch, waiting) = parted(batch, &pauses);
+                if batch.is_empty() {
+                    continue;
+                }
                 if let Err(e) = commit(&lake, &mut next, &mut block, &mut producers, &mut sequences, &holds, &mut written, batch, &ms, slot).await {
-                    // Committed or not, we can't tell: restart and reload the state from the catalog.
-                    eprintln!("sequencer failed: {e:#}");
-                    lake.node.life.restart("the sequencer failed", &[]);
+                    return crate::store::unsure("the sequencer", &e, &*lake.node.life);
                 }
             }
         });
-        let seq = Arc::new(Sequencer { tx, commit_ms, held, tiering, awaited, left: Default::default() });
+        let seq = Arc::new(Sequencer { tx, commit_ms, held, paused, ended, tiering, awaited, left: Default::default() });
         let _ = me.to.set(To::Local(seq.clone())); // (where this process's own sequence values come from)
         Ok(seq)
     }
@@ -1075,10 +1166,17 @@ impl Sequencer {
     /// rows for one goes back to its node, which sends it again, until the hold is dropped (a flush's rows derived for a held
     /// table go back too: step 1 of `commit`). Answered once every flush sequenced before it is committed, so nothing more for
     /// them is on its way.
-    pub async fn hold(&self, tables: &[String]) -> Result<Hold> {
-        let hold = Hold { held: self.held.clone(), tables: tables.to_vec() };
+    pub async fn hold(&self, tables: &[String]) -> Result<Hold> { self.held_in(&self.held, tables, None).await }
+
+    /// Hold `tables`' appends while a change or a COMMIT is checked against their rows (`Flush::read`): from now on a flush with
+    /// rows for one, which no lock orders, waits here until the pause is dropped, and then goes in before those that came after
+    /// it. Their entries stay as they are, so it needn't be packed again. Answered as `hold` is.
+    pub async fn pause(&self, tables: &[String]) -> Result<Hold> { self.held_in(&self.paused, tables, Some(self.ended.clone())).await }
+
+    async fn held_in(&self, held: &Held, tables: &[String], waiting: Option<Arc<tokio::sync::Notify>>) -> Result<Hold> {
+        let hold = Hold { held: held.clone(), tables: tables.to_vec(), waiting };
         {
-            let mut held = self.held.lock().unwrap();
+            let mut held = held.lock().unwrap();
             tables.iter().for_each(|t| *held.entry(t.clone()).or_default() += 1);
         }
         self.barrier().await?;
@@ -1094,8 +1192,9 @@ impl Sequencer {
         }
     }
 
-    /// The flushes whose asker went away before they were committed are committed, or made nothing (`lake_lock::Left`). At
-    /// once when there are none, as there nearly always are.
+    /// The flushes whose asker went away before they were committed are committed, or made nothing (`lake_lock::Left`), but for
+    /// a loading door's that waits for a pause, which goes in as that ends (`pause`). At once when there are none, as there
+    /// nearly always are.
     pub async fn settled(&self) {
         let landed = async {
             let _awaited = Counted::on(&self.awaited);
@@ -1424,6 +1523,9 @@ pub struct Written {
     /// Each table's last commit with rows or files for it, since `since` (this leader's first): what a flush whose views
     /// read a table it doesn't carry was packed before (`Owes::joins`, M18b2).
     tables: HashMap<String, u64>,
+    /// Each table's last commit with rows no lock of the leader's ordered (a loading door's: `Flush::checked` is false), since
+    /// `since`: what a change or a COMMIT's checks may have missed (`Flush::read`).
+    loaded: HashMap<String, u64>,
     since: u64,
 }
 
@@ -1470,6 +1572,34 @@ impl Authors {
     }
 }
 
+/// A batch's inline flushes, which go into one segment: their bytes, its parts, and who made each.
+#[derive(Default)]
+struct Inline {
+    data: Vec<u8>,
+    parts: BTreeMap<String, Vec<(u64, u64, u64)>>,
+    authors: Authors,
+}
+
+impl Inline {
+    /// Their segment as the commit's next, `*next` its number, which the acks waiting for it (`u64::MAX`) take. None: no rows.
+    fn seal(&mut self, next: &mut u64, puts: &mut Vec<(String, Vec<u8>)>, replies: &mut [(oneshot::Sender<Outcome>, Outcome)]) {
+        if self.parts.is_empty() {
+            return;
+        }
+        let Inline { data, parts, authors } = std::mem::take(self);
+        let seg = *next;
+        *next += span(&parts, &BTreeMap::new());
+        puts.push((data_key(seg), data));
+        let (authors, by) = authors.fields();
+        puts.push((seg_key(seg), json(&Segment { path: String::new(), parts, ts_ms: now_ms(), files: BTreeMap::new(), authors, by })));
+        for (_, o) in replies.iter_mut() {
+            if let Outcome::Acks(acks) = o {
+                acks.iter_mut().filter(|a| a.seg == u64::MAX).for_each(|a| a.seg = seg);
+            }
+        }
+    }
+}
+
 /// Sequence a batch of flushes and write them as one catalog commit. Without waiting for it to
 /// be committed, the next batch can follow; acks go out once this one is.
 #[allow(clippy::too_many_arguments)]
@@ -1504,8 +1634,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     let (this, acked) = (written.issued, written.acked.clone());
     let (mut puts, mut seqs, mut replies) = (vec![], HashMap::<String, u64>::new(), vec![]);
     let mut lost: Vec<String> = vec![]; // (keys the filings of this commit delete: `Filing::gone`)
-    let (mut inline, mut inline_parts) = (vec![], BTreeMap::<String, Vec<(u64, u64, u64)>>::new()); // all inline flushes: one segment
-    let mut inline_authors = Authors::default(); // (the inline segment's `authors` and `by`, as its parts)
+    let mut inline = Inline::default(); // (the inline flushes: one segment, but for the tables an object flush writes too, step 4)
     for p in std::mem::take(&mut *lake.log.forgotten.lock().unwrap()) {
         producers.forget(&p);
     }
@@ -1527,6 +1656,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         changes.extend(change);
     }
     let mut touched = std::collections::HashSet::new(); // (the tables this commit writes: `Written::tables`)
+    let mut loaded = std::collections::HashSet::new(); // (those it writes rows into that no lock ordered: `Written::loaded`)
     let mut takes = None; // (only numbers taken, sequences' blocks, row ids' blocks, a bulk write's commit: a commit no read sees)
     for (mut f, reply) in batch {
         if let Some(op) = f.sequence.take() {
@@ -1577,15 +1707,13 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         }
         // 1. Rows for a table whose entry is moving (a rename, a swap, a drop: `Sequencer::hold`)
         // go back to be sent again once it has moved, to whichever table has the name then.
-        // (a table this flush makes is a new one under the name, not the held one: a transaction that dropped and made it again)
-        let written = |p: &&Part| p.src.is_some() && p.rows > 0;
-        let made_here = |p: &&Part| f.defined.iter().any(|(n, _)| *n == p.table);
-        let holds = |t: &str| was_held.get(t).copied().max(held.lock().unwrap().get(t).copied());
-        let others = |t: &str| holds(t).is_some_and(|n| n > f.hold.as_ref().is_some_and(|h| h.tables.iter().any(|h| h == t)) as usize); // (its own hold lets it through)
+        let carries = |p: &&Part| p.src.is_some() && p.rows > 0; // (a writer's own rows)
+        let holds = |t: &str| was_held.contains_key(t) || held.lock().unwrap().contains_key(t);
         // (a held table's rows go back whether written or derived from another table's, as a plain view's rows derived from its
         // source's flush are: a materialized view's rename holds its tables, `ddl::rename_view`. The source's flush goes back whole,
         // and is packed again with the views as they are then; a row that met the old name would be lost to the renamed view)
-        if f.parts.iter().filter(|p| p.rows > 0).filter(|p| !made_here(p)).any(|p| others(&p.table)) {
+        // (never a flush made under the lake's lock, as every hold is: the hold is its maker's own)
+        if !f.checked && f.parts.iter().any(|p| p.rows > 0 && holds(&p.table)) {
             replies.push((reply, Outcome::Retry(vec![])));
             continue;
         }
@@ -1593,8 +1721,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // dropped yet), and into one with a UNIQUE constraint only from the leader's check (a node
         // may not know of an ALTER TABLE … ADD CONSTRAINT a moment ago), and an INSERT without a column list's
         // only by the columns' order the table has (a node may not have seen a move: `Part::placed`). Rows that
-        // a node checked against the rules that keep or leave out a row (EXPECT, FOREIGN KEY) are refused, as stale,
-        // when the table's rules are other ones now (`Part::rules`): the node that wrote them checks them again. Rows a node
+        // a node checked against other rules than the table has now, one of them added, dropped or changed meanwhile, are
+        // refused, as stale (`Part::outdated`): the node that wrote them checks them again. Rows a node
         // packed before views joined the table (it was not `looked_up` then) are stale too: sent again, they go through the
         // leader's lock (`routed`), where the views see their groups. So are rows a node packed before views kept from each
         // change followed a keyed table (`taken_back`): sent again, they go through the leader's lock, which hands the views
@@ -1603,14 +1731,14 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
         // (a table this flush makes is its own entry: `defined`)
         let entry = |t: &str| f.defined.iter().find(|(n, _)| n == t).map(|(_, m)| m.clone());
-        for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| written(p)) {
+        for (i, p) in f.parts.iter().enumerate().filter(|(_, p)| carries(p)) {
             let meta = match entry(&p.table) {
                 Some(m) => Some(m),
                 None => lake.cat.meta(&table_key(&p.table)).await?,
             };
             match meta {
                 None => acks[i].gone = true,
-                Some(m) if p.src.as_ref().and_then(|s| s.for_table.as_deref()).is_some_and(|id| m.marks.as_deref() != Some(id)) => acks[i].gone = true, // (made for another table that had the name: `Src::for_table`)
+                Some(m) if p.src.as_ref().is_some_and(|s| !s.takes(&m)) => acks[i].gone = true, // (made for another table that had the name: `Src::for_table`)
                 Some(m) if m.kept_by().is_some() => {
                     // (I9d's safety net: a node refuses them first, `TableMeta::rules`; a pointer move's file commit carries no rows)
                     acks[i].refused = true;
@@ -1618,7 +1746,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 }
                 Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
                 Some(m) if !f.checked && (m.looked_up || m.taken_back) => acks[i].stale = true,
-                Some(m) if !f.checked && p.rules.as_ref().is_some_and(|r| !r.iter().map(String::as_str).eq(m.rule_ids())) => acks[i].stale = true,
+                Some(m) if !f.checked && p.outdated(&m) => acks[i].stale = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
                 Some(m) => {
                     metas.insert(i, m);
@@ -1649,8 +1777,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             }
             bad.push(i);
         }
-        if !bad.is_empty() && (!f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
-            replies.push((reply, Outcome::Acks(acks))); // (a file commit already in: its job's seq; new tables and their rows, or drops: neither)
+        if !bad.is_empty() && (f.checked || !f.filed.is_empty() || !f.defined.is_empty() || !f.puts.is_empty() || !f.deletes.is_empty()) {
+            replies.push((reply, Outcome::Acks(acks))); // (a change; a file commit already in: its job's seq; new tables and their rows, or drops: neither)
             continue;
         }
         if !bad.is_empty() && f.parts.iter().any(|p| p.src.is_none()) {
@@ -1658,8 +1786,17 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             replies.push((reply, Outcome::Retry(bad.iter().map(|&i| (i, acks[i])).collect())));
             continue;
         }
+        // A change or a COMMIT that read a table which took a door's rows since goes back, to read it again: they may be of a row
+        // it writes, which its own would go over as if never written (`Flush::read`).
+        if f.read.iter().any(|(t, at)| at + 1 < written.since || loaded.contains(t) || written.loaded.get(t).is_some_and(|n| n > at)) {
+            replies.push((reply, Outcome::Acks(vec![Ack { behind: true, ..Default::default() }])));
+            continue;
+        }
         seqs.extend(mine);
         touched.extend(f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+        if !f.checked {
+            loaded.extend(f.parts.iter().enumerate().filter(|(i, p)| carries(p) && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+        }
         touched.extend(f.filed.iter().filter(|x| !x.added.is_empty() || !x.removed.is_empty() || !x.deleted.is_empty()).map(|x| x.table.clone()));
         // (new tables' entries, in the commit that appends their first rows: `txn::write_changes`)
         for (table, meta) in std::mem::take(&mut f.defined) {
@@ -1669,14 +1806,19 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         puts.append(&mut f.puts);
         lost.append(&mut f.deletes);
         // 4. An object flush becomes the next segment, and so does a file commit; inline flushes
-        // all go into one (below).
+        // all go into one (below). A segment's number says which row of a key is the newest, so the flushes of a table are
+        // numbered in the order they came: the inline ones before this get theirs first where it writes a table of theirs.
         let filings = std::mem::take(&mut f.filed);
         let inlined = f.path.is_empty() && filings.is_empty();
-        let base = if inlined { inline.len() as u64 } else { 0 };
+        let theirs = |t: &String| inline.parts.contains_key(t);
+        if !inlined && (f.parts.iter().any(|p| p.rows > 0 && theirs(&p.table)) || filings.iter().any(|x| theirs(&x.table))) {
+            inline.seal(next, &mut puts, &mut replies);
+        }
+        let base = if inlined { inline.data.len() as u64 } else { 0 };
         let mut parts: BTreeMap<String, Vec<(u64, u64, u64)>> = BTreeMap::new();
-        let mut own = Authors::default(); // (this flush's own segment's; an inlined flush's go into `inline_authors`)
-        let into = if inlined { &mut inline_authors } else { &mut own };
-        let before = |t: &str| if inlined { inline_parts.get(t).map_or(0, |v| v.iter().map(|p| p.2).sum()) } else { 0 };
+        let mut own = Authors::default(); // (this flush's own segment's; an inlined flush's go into `inline.authors`)
+        let into = if inlined { &mut inline.authors } else { &mut own };
+        let before = |t: &str| if inlined { inline.parts.get(t).map_or(0, |v| v.iter().map(|p| p.2).sum()) } else { 0 };
         for (i, p) in f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)) {
             let rows = parts.entry(p.table.clone()).or_default();
             acks[i].row = before(&p.table) + rows.iter().map(|p| p.2).sum::<u64>();
@@ -1687,9 +1829,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         let seg = match (parts.is_empty() && filings.is_empty(), inlined) {
             (true, _) => 0,
             (false, true) => {
-                inline.extend_from_slice(&f.data);
-                parts.into_iter().for_each(|(t, p)| inline_parts.entry(t).or_default().extend(p));
-                u64::MAX // the inline segment's number, set below
+                inline.data.extend_from_slice(&f.data);
+                parts.into_iter().for_each(|(t, p)| inline.parts.entry(t).or_default().extend(p));
+                u64::MAX // the inline segment's number, set as it gets one (`Inline::seal`)
             }
             (false, false) => {
                 let (seg, ts) = (*next, now_ms());
@@ -1715,19 +1857,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         acks.iter_mut().enumerate().filter(|(i, _)| !bad.contains(i)).for_each(|(_, a)| a.seg = seg);
         replies.push((reply, Outcome::Acks(acks)));
     }
-    if !inline_parts.is_empty() {
-        let seg = *next;
-        *next += span(&inline_parts, &BTreeMap::new());
-        puts.push((data_key(seg), inline));
-        let (authors, by) = inline_authors.fields();
-        puts.push((seg_key(seg), json(&Segment { path: String::new(), parts: inline_parts, ts_ms: now_ms(), files: BTreeMap::new(), authors, by })));
-        for (_, o) in replies.iter_mut() {
-            if let Outcome::Acks(acks) = o {
-                acks.iter_mut().filter(|a| a.seg == u64::MAX).for_each(|a| a.seg = seg);
-            }
-        }
-    }
+    inline.seal(next, &mut puts, &mut replies);
     written.tables.extend(touched.into_iter().map(|t| (t, *next - 1))); // (this commit's last number: `since`)
+    written.loaded.extend(loaded.into_iter().map(|t| (t, *next - 1)));
     // 5. One catalog write for everything; acks once it's committed (see `Lake::commits`).
     puts.extend(producers.keyed(&seqs)); // (the marks' expiries: those due go in an upkeep commit, `tend`)
     puts.extend(seqs.iter().map(|(p, s)| (producer_key(p), json(s))));
