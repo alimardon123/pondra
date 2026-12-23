@@ -37,6 +37,12 @@ impl Machine for Os {
     /// The machine's cores (its cgroup's, as the standard library reads them), else 2.
     fn cores(&self) -> usize { std::thread::available_parallelism().map_or(2, |n| n.get()) }
 
+    /// The kernel's own id of this start, or the time it was at.
+    fn boot(&self) -> Option<String> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|id| id.trim().to_string());
+        id.or_else(|| Some(sysinfo::System::boot_time()).filter(|t| *t > 0).map(|t| t.to_string()))
+    }
+
     fn space(&self, dir: &Path) -> Option<(u64, u64)> {
         #[cfg(unix)]
         {
