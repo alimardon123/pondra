@@ -1,0 +1,572 @@
+# Forms the planner takes and answers wrongly, which the front writes out first (`src/meant.rs`): windows that copy a named
+# one, rows compared, `ARRAY(SELECT …)`, and an ORDER BY position whose item holds an aggregate. Each answer is Postgres's.
+statement ok
+CREATE TABLE m (id INT, g TEXT, i INT)
+
+statement ok
+INSERT INTO m VALUES (1, 'x', 10), (2, 'x', 20), (3, 'y', NULL), (4, 'y', 10), (5, NULL, 10)
+
+# A window that copies another, with an order or a frame of its own, and one named in an ORDER BY.
+query III
+SELECT id, sum(i) OVER (w ORDER BY id), count(*) OVER (w ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM m WINDOW w AS (PARTITION BY g) ORDER BY id
+----
+1 10 1
+2 30 2
+3 NULL 1
+4 10 2
+5 10 1
+
+query III
+SELECT id, row_number() OVER w2, lag(i) OVER (w ORDER BY id) + 1 FROM m WINDOW w AS (PARTITION BY g), w2 AS (w ORDER BY id DESC) ORDER BY id
+----
+1 2 NULL
+2 1 11
+3 2 NULL
+4 1 NULL
+5 1 NULL
+
+query I
+SELECT id FROM m WINDOW w AS (PARTITION BY g ORDER BY id) ORDER BY row_number() OVER w, id
+----
+1
+3
+5
+2
+4
+
+statement error cannot override PARTITION BY clause of window "w"
+SELECT sum(i) OVER (w PARTITION BY g) FROM m WINDOW w AS (PARTITION BY g)
+
+# Rows compared, item by item: a NULL item leaves the answer open unless another item settles it.
+query TTTTTT
+SELECT (1, 2) = (1, NULL), (1, 2) = (2, NULL), (NULL::int, 2) < (1, 3), (1, NULL::int) < (2, 3), (1, 2) <> (1, 3), (1, 2, 3) >= (1, 2, 3)
+----
+NULL false NULL true true true
+
+query TTT
+SELECT (1, 2) IS DISTINCT FROM (1, NULL), (1, NULL::int) IS NOT DISTINCT FROM (1, NULL), ROW(1, 'a') = ROW(1, 'a')
+----
+true true true
+
+query I
+SELECT id FROM m WHERE (g, id) IN (('x', 1), ('y', 4), ('z', NULL)) ORDER BY id
+----
+1
+4
+
+query IT
+SELECT id, (g, id) IN (('x', 1), ('y', 4), ('y', NULL)) FROM m ORDER BY id
+----
+1 true
+2 false
+3 NULL
+4 true
+5 NULL
+
+query I
+SELECT id FROM m WHERE (id, i) BETWEEN (2, 0) AND (4, 10) ORDER BY id
+----
+2
+3
+4
+
+query ITT
+SELECT id, (g, i) IS NULL, (g, i) IS NOT NULL FROM m ORDER BY id
+----
+1 false true
+2 false true
+3 false false
+4 false true
+5 false false
+
+query I
+SELECT id FROM m WHERE (i, id) IN (SELECT i, max(id) FROM m GROUP BY i) ORDER BY id
+----
+2
+5
+
+query I
+SELECT id FROM m WHERE (i, id) NOT IN (SELECT i, max(id) FROM m WHERE i IS NOT NULL GROUP BY i) ORDER BY id
+----
+1
+3
+4
+
+query IT
+SELECT id, (i, id) IN (SELECT i, max(id) FROM m GROUP BY i) FROM m ORDER BY id
+----
+1 false
+2 true
+3 NULL
+4 false
+5 true
+
+statement ok
+DELETE FROM m WHERE (g, i) = ('y', 10)
+
+query I
+SELECT id FROM m ORDER BY id
+----
+1
+2
+3
+5
+
+statement error unequal number of entries in row expressions
+SELECT (1, 2) = (1, 2, 3)
+
+# A query's rows as a list, in its order, with its LIMIT, for each row it is asked for, and empty for no rows.
+query TTI
+SELECT array_to_string(ARRAY(SELECT id * 2 FROM m ORDER BY id DESC), ','), array_to_string(ARRAY(SELECT DISTINCT i FROM m WHERE i > 0 ORDER BY i LIMIT 1), ','), cardinality(ARRAY(SELECT id FROM m WHERE id > 100))
+----
+10,6,4,2 10 0
+
+query IT
+SELECT m.id, array_to_string(ARRAY(SELECT o.id FROM m AS o WHERE o.g = m.g ORDER BY o.id DESC), ',') FROM m ORDER BY id
+----
+1 2,1
+2 2,1
+3 3
+5 (empty)
+
+query T
+SELECT array_to_string(ARRAY(SELECT i FROM m UNION SELECT 7 ORDER BY 1), ',', '-')
+----
+7,10,20,-
+
+query T
+SELECT array_to_string(ARRAY(VALUES (3), (1)), ',')
+----
+3,1
+
+# An ORDER BY position of an item that holds an aggregate and has no name.
+query TI
+SELECT g, coalesce(sum(i), 0) + 1 FROM m GROUP BY g ORDER BY 2 DESC, 1
+----
+x 31
+NULL 11
+y 1
+
+query IT
+SELECT count(*) * 10, g FROM m GROUP BY g ORDER BY 1 DESC, g
+----
+20 x
+10 y
+10 NULL
+
+# A list's rows in a FROM are a column of the alias's name, or the function's.
+query I
+SELECT x * 2 FROM unnest(ARRAY[3, 1, 2]) AS x ORDER BY x
+----
+2
+4
+6
+
+query I
+SELECT unnest FROM unnest(ARRAY[3, 1, 2]) WHERE unnest > 1 ORDER BY 1
+----
+2
+3
+
+query II
+SELECT count(*), max(u.v) FROM unnest(ARRAY[3, 1, 2]) AS u(v)
+----
+3 3
+
+# An aggregate's own order over rows that come sorted the other way.
+query TT
+SELECT array_to_string(array_agg(id * 2 ORDER BY id DESC), ','), string_agg((id + 1)::text, '/' ORDER BY id DESC) FROM (SELECT id FROM m ORDER BY id LIMIT 3) AS s
+----
+6,4,2 4/3/2
+
+query T
+SELECT array_to_string(array_agg(g * 2 ORDER BY g DESC), ',') FROM generate_series(1, 3) AS g
+----
+6,4,2
+
+# A number in an aggregate's own ORDER BY is a constant, no position; `every` is `bool_and`.
+query TTTBB
+SELECT g, string_agg(s, ',' ORDER BY 1, s) AS a, string_agg(s, ',' ORDER BY s DESC, 2) AS b, every(n > 1) AS c, every(n > 1) FILTER (WHERE n < 3) AS d FROM (VALUES (3, 'b', 'x'), (1, 'c', 'x'), (2, 'a', 'x'), (2, NULL, 'y')) AS t(n, s, g) GROUP BY g ORDER BY 1
+----
+x a,b,c c,b,a false false
+y NULL NULL true true
+
+query I
+SELECT (array_agg(n ORDER BY 5))[1] AS a FROM (VALUES (7)) AS t(n)
+----
+7
+
+query BI
+SELECT every(b) OVER (ORDER BY n) AS e, n FROM (VALUES (1, true), (2, NULL), (3, false), (4, true)) AS t(n, b) ORDER BY n
+----
+true 1
+true 2
+false 3
+false 4
+
+
+# Two aggregates of one GROUP BY, each in an order of its own.
+query TT
+SELECT string_agg(s, ',' ORDER BY s) AS a, string_agg(n::text, ',' ORDER BY n DESC) AS b FROM (VALUES (3, 'b', 'x'), (1, 'c', 'x'), (2, 'a', 'y')) AS t(n, s, g)
+----
+a,b,c 3,2,1
+
+query TTTTT
+SELECT g, string_agg(s, ',' ORDER BY s) AS a, string_agg(n::text, ',' ORDER BY n DESC) AS b, array_to_string(array_agg(n ORDER BY s DESC, n), ',') AS c, string_agg(DISTINCT s, '' ORDER BY s) AS d FROM (VALUES (3, 'b', 'x'), (1, 'c', 'x'), (2, 'a', 'y'), (4, 'b', 'x'), (5, NULL, 'y')) AS t(n, s, g) GROUP BY ROLLUP (g) ORDER BY 1
+----
+x b,b,c 4,3,1 1,3,4 bc
+y a 5,2 5,2 a
+NULL a,b,b,c 5,4,3,2,1 5,1,3,4,2 abc
+
+query TT
+SELECT encode(string_agg(s::bytea, ','::bytea ORDER BY s), 'escape') AS a, string_agg(s, ',' ORDER BY n) AS b FROM (VALUES (3, 'b'), (1, 'c'), (2, 'a')) AS t(n, s)
+----
+a,b,c c,a,b
+
+
+
+# An ORDER BY's position of an expression of a grouped SELECT, or of a DISTINCT ON; one expression written two ways.
+statement ok
+CREATE TABLE pos (a TEXT, n INT, d DATE)
+
+statement ok
+INSERT INTO pos VALUES ('q', 9, '2024-03-01'), ('r', 10, '2024-01-05'), ('p', 9, '2024-03-09'), ('q', NULL, NULL), (NULL, 3, '2023-12-31')
+
+query TI
+SELECT upper(a), count(*) FROM pos GROUP BY a ORDER BY 1
+----
+P 1
+Q 2
+R 1
+NULL 1
+
+query II
+SELECT n + 1, count(*) FROM pos GROUP BY n ORDER BY 1 DESC
+----
+NULL 1
+11 1
+10 2
+4 1
+
+query TII
+SELECT a || '!', n * 2, count(*) FROM pos GROUP BY a, n ORDER BY 2, 1
+----
+NULL 6 1
+p! 18 1
+q! 18 1
+r! 20 1
+q! NULL 1
+
+query TI
+SELECT CASE WHEN n > 9 THEN 'big' ELSE a END, max(n) FROM pos GROUP BY n, a ORDER BY 1, 2
+----
+big 10
+p 9
+q 9
+q NULL
+NULL 3
+
+query TI
+SELECT to_char(d, 'YYYY-MM'), count(*) FROM pos GROUP BY to_char(d, 'YYYY-MM') ORDER BY 1
+----
+2023-12 1
+2024-01 1
+2024-03 2
+NULL 1
+
+query TI
+SELECT upper(a), sum(n) + 1 FROM pos GROUP BY a ORDER BY 2 DESC NULLS LAST, 1
+----
+R 11
+P 10
+Q 10
+NULL 4
+
+query TI
+SELECT upper(a), rank() OVER (ORDER BY a DESC) FROM pos GROUP BY a ORDER BY 2, 1
+----
+NULL 1
+R 2
+Q 3
+P 4
+
+query TI
+SELECT lower(upper(a)), count(*) FROM pos GROUP BY ROLLUP (a) ORDER BY 1, 2
+----
+p 1
+q 2
+r 1
+NULL 1
+NULL 5
+
+query TI
+SELECT DISTINCT upper(a), 1 + 1 FROM pos GROUP BY a, n ORDER BY 2, 1
+----
+P 2
+Q 2
+R 2
+NULL 2
+
+query I
+SELECT sum(n) + 1 FROM pos ORDER BY 1
+----
+32
+
+query I
+SELECT 1 + 1 FROM pos HAVING count(*) > 2 ORDER BY 1
+----
+2
+
+query T
+SELECT upper(a) FROM pos GROUP BY a HAVING count(*) > 1 ORDER BY 1 LIMIT 1
+----
+Q
+
+query TT
+SELECT a, (SELECT string_agg(u, ',' ORDER BY u) FROM (SELECT upper(a) AS u FROM pos GROUP BY a ORDER BY 1) q) FROM pos GROUP BY a ORDER BY 1
+----
+p P,Q,R
+q P,Q,R
+r P,Q,R
+NULL P,Q,R
+
+query T
+SELECT q.u FROM (SELECT upper(a), min(n) FROM pos GROUP BY a ORDER BY 1 DESC NULLS LAST LIMIT 2) AS q(u, n) ORDER BY 1
+----
+Q
+R
+
+query TI
+SELECT DISTINCT ON (upper(a)) upper(a), n FROM pos ORDER BY 1, 2
+----
+P 9
+Q 9
+R 10
+NULL 3
+
+query TI
+SELECT DISTINCT ON (1) a, n FROM pos ORDER BY 1, 2 DESC
+----
+p 9
+q NULL
+r 10
+NULL 3
+
+query IT
+SELECT DISTINCT ON (1) n % 2, a FROM pos ORDER BY 1, 2 DESC
+----
+0 r
+1 NULL
+NULL q
+
+query TIT
+SELECT DISTINCT ON (2, 1) a AS x, n AS b, d FROM pos ORDER BY 2 DESC, 1, 3
+----
+q NULL NULL
+r 10 2024-01-05
+p 9 2024-03-09
+q 9 2024-03-01
+NULL 3 2023-12-31
+
+query ITI
+SELECT DISTINCT ON (1) n % 2 AS a, a AS b, n AS c FROM pos ORDER BY 1, 2 DESC, 3
+----
+0 r 10
+1 NULL 3
+NULL q NULL
+
+query TTT
+SELECT upper(a), upper(pos.a), upper(a) FROM pos ORDER BY 1
+----
+P P P
+Q Q Q
+Q Q Q
+R R R
+NULL NULL NULL
+
+query IIII
+SELECT sum(n), sum(pos.n), sum(n) + 1, (sum(n) + 1) FROM pos
+----
+31 31 32 32
+
+query IIII
+SELECT n + 1, pos.n + 1, (n + 1), ((pos.n+1)) FROM pos ORDER BY 1
+----
+4 4 4 4
+10 10 10 10
+10 10 10 10
+11 11 11 11
+NULL NULL NULL NULL
+
+query TT
+SELECT upper(x.a), upper(y.a) FROM pos x JOIN pos y ON x.n = y.n ORDER BY 1, 2
+----
+P P
+P Q
+Q P
+Q Q
+R R
+NULL NULL
+
+
+# A cast to VARCHAR(n) or CHAR(n) cuts its text to n characters
+statement ok
+CREATE TABLE cuts (id INT PRIMARY KEY, name TEXT, n INT)
+
+statement ok
+INSERT INTO cuts VALUES (1, 'abcdef', 12345), (2, 'ab', 7), (3, NULL, NULL), (4, 'éàüö', -120)
+
+query ITTTT
+SELECT id, name::varchar(3), CAST(name AS CHARACTER VARYING(2)), n::varchar(3), upper(name)::char(1) FROM cuts ORDER BY id
+----
+1 abc ab 123 A
+2 ab ab 7 A
+3 NULL NULL NULL NULL
+4 éàü éà -12 É
+
+query I
+SELECT id FROM cuts WHERE name::varchar(2) = 'ab' ORDER BY id
+----
+1
+2
+
+query TI
+SELECT name::varchar(2) AS s, count(*) FROM cuts GROUP BY 1 ORDER BY 1
+----
+ab 2
+éà 1
+NULL 1
+
+query TTTITTT
+SELECT 'abcdef'::varchar(3), 'abc'::varchar(10), 'abcdef'::char(2) || '|', length('abcdef'::varchar(4)), 12.5::varchar(3), true::varchar(2), '2024-01-02'::date::varchar(4)
+----
+abc abc ab| 4 12. tr 2024
+
+query T
+SELECT s FROM (SELECT name::varchar(3) AS s, id FROM cuts) q WHERE s LIKE '%c' ORDER BY id
+----
+abc
+
+statement error 22023 at least 1
+SELECT 'a'::varchar(0)
+
+statement ok
+DROP TABLE cuts
+
+# list_first of one list is its first item, and array_push_front takes the list first, as DuckDB has it.
+query IT
+SELECT list_first([1,2]), array_push_front([1], 0)::text
+----
+1 [0, 1]
+
+# A name that no column has is refused in an EXCLUDE, REPLACE or RENAME of a star.
+statement error 42703 No field named nope
+SELECT * EXCLUDE (nope) FROM (VALUES (1)) t(a)
+
+statement error 42703 No field named nope. Valid fields are a.
+SELECT * REPLACE (1 AS nope) FROM (VALUES (1)) t(a)
+
+statement error 42703 No field named nope. Valid fields are a.
+SELECT * EXCLUDE (nope) RENAME (a AS z) FROM (VALUES (1)) t(a)
+
+# A signed whole number in an ORDER BY is a position, which a select list may not hold: Postgres refuses it.
+statement error 42P10 ORDER BY position -1 is not in select list
+SELECT g, count(*) FROM (VALUES (1, 2)) t(g, x) GROUP BY g ORDER BY -1
+
+statement error 42P10 ORDER BY position -1 is not in select list
+SELECT 1 ORDER BY -1
+
+# Rows against ANY and ALL of a subquery: = ANY is IN and <> ALL is NOT IN, with the NULLs Postgres gives.
+statement ok
+CREATE TABLE rv (id INT, a INT, b INT)
+
+statement ok
+INSERT INTO rv VALUES (1, 1, 2), (2, 3, NULL), (3, NULL, 4), (4, 5, 6), (5, 1, 2)
+
+statement ok
+CREATE TABLE ru (p INT, q INT)
+
+statement ok
+INSERT INTO ru VALUES (1, 2), (3, NULL)
+
+query I
+SELECT id FROM rv WHERE (a, b) = ANY (SELECT p, q FROM ru) ORDER BY id
+----
+1
+5
+
+query I
+SELECT id FROM rv WHERE (a, b) <> ALL (SELECT p, q FROM ru) ORDER BY id
+----
+4
+
+query IBB
+SELECT id, (a, b) = ANY (SELECT p, q FROM ru), (a, b) <> ALL (SELECT p, q FROM ru) FROM rv ORDER BY id
+----
+1 true false
+2 NULL NULL
+3 NULL NULL
+4 false true
+5 true false
+
+# A row against a subquery's row is refused under any comparison, and a row against ANY or ALL with another operator too.
+statement error 0A000 a row can't be compared with a subquery's row
+SELECT id FROM rv WHERE (a, b) = (SELECT p, q FROM ru LIMIT 1)
+
+statement error 0A000 compare with = ANY and <> ALL only
+SELECT id FROM rv WHERE (a, b) < ANY (SELECT p, q FROM ru)
+
+# A list of over 200 rows of literals, each column of one kind, is joined in a WHERE: the rows that are the same count.
+query I
+SELECT count(*) FROM rv WHERE (a, b) IN ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (7, 8), (8, 9), (9, 10), (10, 11), (11, 12), (12, 13), (13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19), (19, 20), (20, 21), (21, 22), (22, 23), (23, 24), (24, 25), (25, 26), (26, 27), (27, 28), (28, 29), (29, 30), (30, 31), (31, 32), (32, 33), (33, 34), (34, 35), (35, 36), (36, 37), (37, 38), (38, 39), (39, 40), (40, 41), (41, 42), (42, 43), (43, 44), (44, 45), (45, 46), (46, 47), (47, 48), (48, 49), (49, 50), (50, 51), (51, 52), (52, 53), (53, 54), (54, 55), (55, 56), (56, 57), (57, 58), (58, 59), (59, 60), (60, 61), (61, 62), (62, 63), (63, 64), (64, 65), (65, 66), (66, 67), (67, 68), (68, 69), (69, 70), (70, 71), (71, 72), (72, 73), (73, 74), (74, 75), (75, 76), (76, 77), (77, 78), (78, 79), (79, 80), (80, 81), (81, 82), (82, 83), (83, 84), (84, 85), (85, 86), (86, 87), (87, 88), (88, 89), (89, 90), (90, 91), (91, 92), (92, 93), (93, 94), (94, 95), (95, 96), (96, 97), (97, 98), (98, 99), (99, 100), (100, 101), (101, 102), (102, 103), (103, 104), (104, 105), (105, 106), (106, 107), (107, 108), (108, 109), (109, 110), (110, 111), (111, 112), (112, 113), (113, 114), (114, 115), (115, 116), (116, 117), (117, 118), (118, 119), (119, 120), (120, 121), (121, 122), (122, 123), (123, 124), (124, 125), (125, 126), (126, 127), (127, 128), (128, 129), (129, 130), (130, 131), (131, 132), (132, 133), (133, 134), (134, 135), (135, 136), (136, 137), (137, 138), (138, 139), (139, 140), (140, 141), (141, 142), (142, 143), (143, 144), (144, 145), (145, 146), (146, 147), (147, 148), (148, 149), (149, 150), (150, 151), (151, 152), (152, 153), (153, 154), (154, 155), (155, 156), (156, 157), (157, 158), (158, 159), (159, 160), (160, 161), (161, 162), (162, 163), (163, 164), (164, 165), (165, 166), (166, 167), (167, 168), (168, 169), (169, 170), (170, 171), (171, 172), (172, 173), (173, 174), (174, 175), (175, 176), (176, 177), (177, 178), (178, 179), (179, 180), (180, 181), (181, 182), (182, 183), (183, 184), (184, 185), (185, 186), (186, 187), (187, 188), (188, 189), (189, 190), (190, 191), (191, 192), (192, 193), (193, 194), (194, 195), (195, 196), (196, 197), (197, 198), (198, 199), (199, 200), (1, 2))
+----
+3
+
+# The codes of errors whose words name them: an aggregate in a WHERE, ORDER BY past the columns, a derived table's names, a regex, a
+# date_trunc unit and a SIMILAR TO escape.
+statement error 42803 not allowed in the WHERE clause
+SELECT id FROM rv WHERE sum(a) > 1
+
+statement error 42P10 Order by column out of bounds
+SELECT a, count(*) FROM rv GROUP BY a ORDER BY 5
+
+statement error 42P10 names given as column alias
+SELECT * FROM (SELECT a, b FROM rv) AS d(x, y, z)
+
+statement error 2201B Invalid regex
+SELECT id FROM rv WHERE 'a' ~ '('
+
+statement error 22023 Unsupported date_trunc granularity
+SELECT date_trunc('foo', TIMESTAMP '2020-01-01 00:00:00') FROM rv
+
+statement error 22025 Invalid escape character in SIMILAR TO
+SELECT 'abc' SIMILAR TO 'a#%' ESCAPE '##'
+
+statement ok
+DROP TABLE rv
+
+statement ok
+DROP TABLE ru
+
+# A text's length says nothing in a function's types, as in Postgres: it cuts neither an argument nor an answer
+statement ok
+CREATE FUNCTION as_given(s VARCHAR(4)) RETURNS VARCHAR(3) LANGUAGE sql AS $$ SELECT s $$
+
+statement ok
+CREATE FUNCTION rows_given(s CHAR(2)) RETURNS TABLE (a VARCHAR(3), b TEXT) LANGUAGE sql AS $$ SELECT s, s $$
+
+query TTT
+SELECT as_given('abcdef'), as_given('abcdef'::varchar(5)), as_given('ab')
+----
+abcdef abcde ab
+
+query TT
+SELECT * FROM rows_given('abcdef')
+----
+abcdef abcdef
+
+statement ok
+DROP FUNCTION as_given
+
+statement ok
+DROP FUNCTION rows_given

@@ -197,10 +197,12 @@ fn aggregating(e: &ast::Expr, aggregates: &HashSet<String>) -> bool {
 }
 
 impl Split {
-    /// The finish's SQL, once the partial query's types are known: `decimal` says whether a column of
-    /// it is a decimal, and `casts` the type each answer column is cast to, if any (Arrow's name).
-    pub fn finish(&self, decimal: impl Fn(&str) -> bool, casts: &[Option<String>]) -> String {
-        // (an average divides a sum by a count: as `avg` does for a decimal sum, else as doubles)
+    /// The finish's SQL, once the partial query's columns (`kept`) are known; `casts` is the type each answer column is
+    /// cast to, if any (Arrow's name).
+    pub fn finish(&self, kept: &datafusion::arrow::datatypes::Schema, casts: &[Option<String>]) -> String {
+        use datafusion::arrow::datatypes::DataType;
+        // (an average divides a sum by a count: as `avg` does for a decimal's or an interval's sum, else as doubles)
+        let exact = |c: &str| kept.field_with_name(c).is_ok_and(|f| matches!(f.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..) | DataType::Interval(_)));
         let mut q = self.finish.clone();
         if let ast::SetExpr::Select(s) = q.body.as_mut() {
             for (item, to) in s.projection.iter_mut().zip(casts) {
@@ -214,7 +216,7 @@ impl Split {
                 if lower(&f.name) == AVG {
                     let a = args(f);
                     let (s, n) = (crate::text::print(&a[0]), crate::text::print(&a[1]));
-                    let average = match decimal(s.trim_matches('"')) {
+                    let average = match exact(s.trim_matches('"')) {
                         true => format!("pondra_avg_of({s}, {n})"),
                         false => format!("CAST({s} AS DOUBLE) / NULLIF({n}, 0)"),
                     };
@@ -502,11 +504,13 @@ pub fn negated(a: &ArrayRef) -> Result<ArrayRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Schema;
 
     fn split_of(sql: &str, names: &[&str]) -> Option<(String, String)> {
         let aggregates: HashSet<String> = ["count", "sum", "min", "max", "avg", "stddev", "var_pop", "bool_and", "median"].map(String::from).into();
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        split(sql, &names, &aggregates, false).unwrap().map(|s| (s.partial.clone(), s.finish(|c| c == "__sum_1", &[])))
+        let sums = Schema::new(vec![datafusion::arrow::datatypes::Field::new("__sum_1", datafusion::arrow::datatypes::DataType::Decimal128(20, 2), true)]);
+        split(sql, &names, &aggregates, false).unwrap().map(|s| (s.partial.clone(), s.finish(&sums, &[])))
     }
 
     #[test]
@@ -532,7 +536,7 @@ mod tests {
         let ctx = datafusion::prelude::SessionContext::new();
         ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1, 4, 2), (1, 9, 6)) AS v(k, a, b)").await.unwrap().collect().await.unwrap();
         ctx.register_table(PARTIAL, ctx.sql(&s.partial).await.unwrap().into_view()).unwrap();
-        let finish = s.finish(|_| false, &[]);
+        let finish = s.finish(&Schema::empty(), &[]);
         let q = format!("SELECT CAST(r AS DOUBLE) AS r, CAST(h AS DOUBLE) AS h, CAST(i AS DOUBLE) AS i FROM ({finish}) AS f");
         let b = &ctx.sql(&q).await.unwrap().collect().await.unwrap()[0];
         use datafusion::arrow::array::AsArray;
@@ -555,7 +559,7 @@ mod tests {
         ctx.sql("CREATE TABLE t AS SELECT k, CAST(i AS INT) AS i, 1.0e9 + x AS x, CAST(d AS DECIMAL(10, 2)) AS d \
                  FROM (VALUES (1, 4, 0.1, 0.10), (1, 9, 0.2, 0.25), (1, 2, 0.3, 0.05), (2, 7, 0.4, 1.05)) AS v(k, i, x, d)").await.unwrap().collect().await.unwrap();
         ctx.register_table(PARTIAL, ctx.sql(&s.partial).await.unwrap().into_view()).unwrap();
-        let finish = s.finish(|_| false, &[]);
+        let finish = s.finish(&Schema::empty(), &[]);
         let show = |q: String| { let ctx = ctx.clone(); async move { datafusion::arrow::util::pretty::pretty_format_batches(&ctx.sql(&q).await.unwrap().collect().await.unwrap()).unwrap().to_string() } };
         assert_eq!(show(format!("{finish} ORDER BY k")).await, show(format!("{sql} ORDER BY k")).await, "{finish}");
     }
@@ -568,7 +572,7 @@ mod tests {
         let names: Vec<String> = ["k", "d", "f"].map(String::from).into();
         let s = split("SELECT k, approx_distinct(x) AS d, approx_distinct(x) FILTER (WHERE x > 0) AS f FROM t GROUP BY k", &names, &aggregates, true).unwrap().unwrap();
         assert_eq!(s.partial, "SELECT k AS \"k\", hll_accumulate(x) AS \"__hll_combine_1\", hll_accumulate(x) FILTER (WHERE x > 0) AS \"__hll_combine_2\", count(*) AS \"__count\" FROM t GROUP BY 1");
-        assert_eq!(s.finish(|_| false, &[]), "SELECT \"k\" AS \"k\", hll_estimate(\"__hll_combine_1\") AS \"d\", hll_estimate(\"__hll_combine_2\") AS \"f\" FROM __partial");
+        assert_eq!(s.finish(&Schema::empty(), &[]), "SELECT \"k\" AS \"k\", hll_estimate(\"__hll_combine_1\") AS \"d\", hll_estimate(\"__hll_combine_2\") AS \"f\" FROM __partial");
         assert_eq!(s.columns.iter().map(|(_, _, kind)| *kind).collect::<Vec<_>>(), ["hll_combine", "hll_combine", "count"]);
         assert!(split("SELECT k, hll_accumulate(x) AS s, hll_combine(y) AS c FROM t GROUP BY k", &["k".into(), "s".into(), "c".into()], &aggregates, true).unwrap().is_none());
     }
@@ -584,7 +588,7 @@ mod tests {
         ).unwrap().unwrap();
         assert_eq!(s.partial, "SELECT k AS \"k\", approx_percentile_accumulate(x) AS \"__approx_percentile_combine_1\", \
             approx_percentile_accumulate(x) FILTER (WHERE x > 0) AS \"__approx_percentile_combine_2\", count(*) AS \"__count\" FROM t GROUP BY 1");
-        assert_eq!(s.finish(|_| false, &[]), "SELECT \"k\" AS \"k\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.9) AS \"a\", \
+        assert_eq!(s.finish(&Schema::empty(), &[]), "SELECT \"k\" AS \"k\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.9) AS \"a\", \
             approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.5) AS \"b\", approx_percentile_estimate(\"__approx_percentile_combine_1\", 0.25) AS \"c\", \
             approx_percentile_estimate(\"__approx_percentile_combine_2\", 0.5) AS \"d\" FROM __partial");
         assert!(of("SELECT k, approx_percentile_accumulate(x) AS s FROM t GROUP BY k", &["k", "s"]).unwrap().is_none());

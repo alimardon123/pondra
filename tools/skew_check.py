@@ -11,8 +11,8 @@ key 0. The same queries run twice: with hot partitions shared out (`PONDRA_SKEW_
 without (a threshold nothing reaches). What this proves:
 
 - every answer equals one node's, both ways: an inner join, a LEFT JOIN keeping the fact rows, a
-  semi join (IN), an aggregation by the join key (whose partitions must not be shared out), and a join whose hot key
-  is on its build side (table h: key 0 in 99% of its rows, against f's few rows of key 0 outside the hot half);
+  semi join (IN), an aggregation by the join key and an EXCEPT ALL over it (whose partitions must not be shared out), and a
+  join whose hot key is on its build side (table h: key 0 in 99% of its rows, against f's few rows of key 0 outside the hot half);
 - with sharing, hot partitions were shared out (`pondra_skew_splits_total`), and the busiest node
   read much less than without (`pondra_shuffle_received_bytes_total`: busiest over average, over the queries above).
   Each query's time both ways is in the report (`spread_secs`; `hot_keys` puts the hot ones side by side): at the
@@ -60,6 +60,10 @@ QUERIES = {
     # (20,000 of them: past an in-list's 128 KB, so they go as a Bloom filter, and a fifth of f's rows away from the hot
     # key match one, a tenth of all; TPC-H q22's 63 K customers against 15 M orders, 12-03)
     MANY: "SELECT count(*) AS n, sum(f.v) AS s FROM f JOIN (SELECT k FROM d WHERE (k * 7919) % 100000 BETWEEN 1 AND 20000) g ON f.k = g.k",
+    # (a row's copies counted over a join: they have to be on one node, so neither its hot partition is shared out nor its
+    # small side sent whole; after the others, whose hot partitions are. The other side has each key as often, or nearly, as the join: more often than one node's share of it)
+    "copies over a hot key": "SELECT count(*) AS n FROM (SELECT f.k FROM f JOIN d ON f.k = d.k EXCEPT ALL (SELECT k FROM f UNION ALL SELECT k FROM f)) e",
+    "copies over a small side": "SELECT count(*) AS n FROM (SELECT f.k FROM f JOIN (SELECT k FROM f WHERE (id * 7919) % 1000 < 30 AND id < 100000) g ON f.k = g.k WHERE f.k <> 0 EXCEPT ALL SELECT k FROM f WHERE k <> 0) e",
 }
 
 
@@ -98,7 +102,7 @@ def run(lake, skew_mb, first, broadcast_mb=0):
     out, secs, moved = {}, {}, {}
     received = lambda: sum(metrics(A.port + i).get("pondra_shuffle_received_bytes_total", 0) for i in range(A.nodes))
     for name, sql in QUERIES.items():
-        if name == PLANTED:  # (the last ones, their bytes apart: they have no hot key, so they would even out the busiest node's share)
+        if name == PLANTED:  # (it and the ones after it, their bytes apart: no hot partition of theirs is shared out)
             hot = [metrics(A.port + i) for i in range(A.nodes)]
         once = lambda: (sql + f" -- {next(RUNS)}").encode()
         one = call(port, "POST", "/sql?spread=0", once(), timeout=3600)

@@ -15,7 +15,7 @@
 //! DataFusion reads it: in each relation as it is planned (`Relations`: what a SELECT may name beside its GROUP BY, and a
 //! window's frame), and before each optimizer rule that goes by keys (`ByKeys`), since the rules before make nodes anew.
 
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies, Result};
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, TableScan, Unnest};
@@ -96,7 +96,7 @@ fn grouped(a: &Aggregate) -> FunctionalDependencies {
 
 /// `plan` with what its columns tell put right, from the lowest node up.
 fn kept(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-    let below = plan.map_children(kept)?.transform_data(|p| p.map_subqueries(kept))?;
+    let below = crate::optimize::inputs_mapped(plan, &mut kept)?.transform_data(|p| crate::optimize::subqueries_mapped(p, &mut kept))?;
     let (plan, changed) = (below.data, below.transformed);
     let says_its_inputs = matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Window(_) | LogicalPlan::Join(_));
     let plan = if changed && says_its_inputs { plan.recompute_schema()? } else { plan };
