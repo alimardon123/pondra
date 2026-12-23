@@ -14521,6 +14521,83 @@ mod tests {
         .await
     }
 
+    /// A big INSERT beside other writes of its table answers while the lake's lock is held, as a tiering pass holds it for seconds:
+    /// met by their rows, it is landed by its leader alone (`constraints::landed_alone`), which takes no lake lock (invariant 561).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_big_insert_beside_others_never_waits_for_the_lakes_lock() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            let tiering = app.lock.lock().await; // (a tiering pass holds the lake's lock: nothing of the writes may wait for it)
+            let bigs = (0..4i64).map(|k| run_sql(&app, &node, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * 100_000 + 1, k * 100_000 + 12_000)));
+            let ones = async {
+                for n in 0..20 {
+                    run_sql(&app, &node, &format!("INSERT INTO big VALUES ({}, 1)", 900_000 + n)).await.unwrap();
+                }
+            };
+            let (answers, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async { tokio::join!(futures::future::join_all(bigs), ones) })
+                .await
+                .expect("all of them answered within 60 s, with the lake's lock held");
+            for answer in answers {
+                answer.unwrap();
+            }
+            drop(tiering);
+            let count: u64 = run_sql(&app, &node, "SELECT count(*) FROM big").await.unwrap().parse().unwrap();
+            assert_eq!(count, 48_020, "four big INSERTs of 12,000 new keys and twenty one-row ones");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A write its leader lands alone (`Looked::alone`, `constraints::leader`) lands its new keys with the lake's lock held, each row
+    /// with its identity. A key a commit after its look wrote is met and not written; rules its node checked against since changed
+    /// are refused (40001); and a hold of its table delays it until the hold ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_landed_alone() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE a (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            let (lake, seq) = (app.lake.clone(), app.seq.clone().expect("leads"));
+            let tiering = app.lock.lock().await; // (the lake's lock is held: the writes below do not need it)
+            let rows = |ids: &[i64]| RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef), ("v", Arc::new(Int64Array::from(vec![1; ids.len()])) as ArrayRef)]).unwrap();
+            let send = |producer: &str, at: u64, ids: &[i64], by: crate::log::WorkedBy| {
+                let src = crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: Some(crate::log::Looked { at, unlocked: true, alone: true }) };
+                crate::constraints::leader(lake.clone(), seq.clone(), "a".into(), src, rows(ids), vec![], by)
+            };
+            async fn rows_of_a(app: &crate::app::App, node: &crate::auth::Principal) -> u64 {
+                run_sql(app, node, "SELECT count(*) FROM a").await.unwrap().parse().unwrap()
+            }
+            let before = lake.visible();
+            assert!(!send("alone-1", before, &[1, 2], Default::default()).await.unwrap().met, "new keys: nothing came after their look");
+            assert_eq!(rows_of_a(&app, &node).await, 2);
+            // (key 2 came in after `before`: met, and nothing of the batch is written)
+            assert!(send("alone-2", before, &[2, 3], Default::default()).await.unwrap().met, "key 2 came after its look");
+            assert_eq!(rows_of_a(&app, &node).await, 2, "a met write writes nothing");
+            // (rules its node checked against, which the table has not got: refused as stale, 40001)
+            let stale = send("alone-3", lake.visible(), &[5], crate::log::WorkedBy { rules: Some(vec!["gone".into()]), placed: None }).await.unwrap_err();
+            assert_eq!(crate::codes::of(&stale), "40001", "{stale:#}");
+            // (a DDL's hold sends the write back until it ends: it lands after, and not before)
+            let hold = seq.hold(&["a".to_string()]).await.unwrap();
+            let started = std::time::Instant::now();
+            let (landed, ()) = tokio::join!(send("alone-4", lake.visible(), &[7], Default::default()), async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                drop(hold);
+            });
+            assert!(!landed.unwrap().met);
+            assert!(started.elapsed() >= std::time::Duration::from_millis(300), "it waited for the hold");
+            assert_eq!(rows_of_a(&app, &node).await, 3);
+            drop(tiering); // (an UPDATE takes the lake's lock itself)
+            run_sql(&app, &node, "UPDATE a SET v = 9 WHERE id = 1").await.unwrap(); // (each row has its identity: an UPDATE finds it)
+            assert_eq!(run_sql(&app, &node, "SELECT v FROM a WHERE id = 1").await.unwrap().parse::<u64>().unwrap(), 9);
+            marks.abort();
+        }
+        .await
+    }
+
     /// A change's rows go into the table they were worked out from, or it is run again (invariant 552): never into another that
     /// took its name as they were written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

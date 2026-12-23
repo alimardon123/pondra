@@ -1079,6 +1079,37 @@ mod log {
         Ok(())
     }
 
+    /// A landing flush (`Sequencer::land`, `Flush::landing`) is made under its own land hold, so it passes that hold, but it waits for
+    /// a pause, as the flushes after it do. An ordinary flush waits for the land hold as well as for a pause.
+    #[tokio::test]
+    async fn a_landing_flush_passes_a_land_and_waits_for_a_pause() -> Result<()> {
+        let lake = Lake::open(&format!("memory://land-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for t in ["t", "u"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let flush = async |table: &str, producer: &str| pack(&lake, &[one_row(table, producer, None)]).await;
+        let landing = |f: Flush| Flush { landing: true, ..f };
+        let (t, land) = (["t".to_string()], seq.land(&["t".to_string()]).await?);
+        let first = acked(&seq.submit(landing(flush("t", "1").await?)).await?); // (it passes the land hold: its own)
+        let paused = seq.pause(&t).await?;
+        let mut waiting = Box::pin(seq.enqueue(landing(flush("t", "2").await?)).await?.outcome());
+        seq.submit(Flush::default()).await?; // (it was seen, and waits for the pause)
+        assert!(futures::poll!(waiting.as_mut()).is_pending(), "a landing flush waits for a pause");
+        let mut ordinary = Box::pin(seq.enqueue(flush("t", "3").await?).await?.outcome());
+        seq.submit(Flush::default()).await?;
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "an ordinary flush waits for the pause and the land hold");
+        drop(paused);
+        let second = acked(&waiting.await?);
+        assert!(first < second, "the first landing went in before the second: {first} {second}");
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "one land hold is left");
+        drop(land);
+        seq.submit(Flush::default()).await?;
+        let third = acked(&ordinary.await?);
+        assert!(second < third, "the ordinary flush came after the landing: {second} {third}");
+        Ok(())
+    }
+
     /// A door's producer's sequence is the table's, as it was made (`mark_name`): another table, or one dropped and made
     /// again under the name, starts it over, where its batches were taken for the old table's retries and lost (12-01 GCP
     /// benchmark). A table made before keeps the lake's marks, by name alone (a batch sent again across an upgrade is the
@@ -1221,7 +1252,7 @@ mod log {
         let text = serde_json::to_string(&src(None)).unwrap();
         assert!(!text.contains("\"keys\""), "{text}");
         assert_eq!(serde_json::from_str::<Src>(&text).unwrap().keys, None);
-        let looked = serde_json::to_string(&src(Some(Looked { at: 7, unlocked: false }))).unwrap();
+        let looked = serde_json::to_string(&src(Some(Looked { at: 7, unlocked: false, alone: false }))).unwrap();
         assert!(looked.contains(r#""keys":{"at":7}"#), "{looked}");
     }
 
@@ -1235,7 +1266,7 @@ mod log {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
-        let looked = |at: u64, unlocked: bool| Some(Looked { at, unlocked });
+        let looked = |at: u64, unlocked: bool| Some(Looked { at, unlocked, alone: false });
         let met = |o: &Outcome| match o {
             Outcome::Acks(a) => a.iter().map(|a| a.met).collect::<Vec<_>>(),
             _ => panic!("acks, not a retry or a refusal"),
@@ -1272,14 +1303,14 @@ mod log {
             Outcome::Acks(a) => a[0].met,
             _ => panic!("acks, not a retry or a refusal"),
         };
-        let locked = |at: u64| Some(Looked { at, unlocked: false });
+        let locked = |at: u64| Some(Looked { at, unlocked: false, alone: false });
         let mut s = Seq::start(&lake, 0).await?;
         assert!(!met(&s.commit(pack(&lake, &[append("a", None)]).await?).await));
         assert!(!met(&s.commit(pack(&lake, &[append("b", locked(0))]).await?).await), "a row under a lock after its look doesn't meet a lock");
         assert!(!met(&s.commit(pack(&lake, &[append("c", locked(0))]).await?).await), "nor a second one");
         // (an unlocked row looked up as of now is written; a locked write looked up as of 0 then meets it, and no other row of a lock)
         let now = s.next - 1;
-        assert!(!met(&s.commit(pack(&lake, &[append("u", Some(Looked { at: now, unlocked: true }))]).await?).await), "unlocked, looked up as of now: in");
+        assert!(!met(&s.commit(pack(&lake, &[append("u", Some(Looked { at: now, unlocked: true, alone: false }))]).await?).await), "unlocked, looked up as of now: in");
         assert!(met(&s.commit(pack(&lake, &[append("d", locked(0))]).await?).await), "met by the unlocked row");
         done(lake, dir).await
     }

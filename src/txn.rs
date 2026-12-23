@@ -3111,11 +3111,12 @@ impl Job<'_> {
 pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &crate::auth::Principal) -> Result<Value> {
     const TRIES: usize = 3;
     let mut tries = 1;
+    let mut met = 0; // (the times its rows came after their keys were looked up: from the first, its leader lands them)
     loop {
         let owner = format!("auto-{}", uuid::Uuid::new_v4().simple());
         let taken = AtomicBool::new(false);
         let mut hold = Hold::new((Arc::downgrade(&app.lake), leader_of(app), owner.clone()));
-        let out = autocommit_as(app, stmt, job, &owner, &taken, &mut hold, by).await;
+        let out = autocommit_as(app, stmt, job, &owner, &taken, &mut hold, by, met > 0).await;
         // (after its append's answer, or its refusal: its locks go only if it took any, and a dropped statement's went on the drop)
         hold.finish(taken.load(Ordering::SeqCst));
         let (why, was) = match out? {
@@ -3125,6 +3126,7 @@ pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &c
                 // (rows came in after its keys were looked up, and it wrote none: looked up again, as a refusal's is)
                 crate::write::seen_here(app).await;
                 tries += 1;
+                met += 1;
                 continue;
             }
             Tried::Refused(why, was) => (why, was),
@@ -3167,7 +3169,8 @@ async fn land(writer: &crate::writer::Writer, stored: &Arc<TableMeta>, rows: cra
     }
 }
 
-async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Tried> {
+#[allow(clippy::too_many_arguments)]
+async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal, alone: bool) -> Result<Tried> {
     let (lake, scope) = (&app.lake, &by.scope);
     // (a job whose append is in is a duplicate, found before anything is worked out: an INSERT would meet its own keys, a
     // DELETE find no row and say 0, and a table changed since refuse what is done: `change::run`)
@@ -3175,7 +3178,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
         return Ok(Tried::Done(j!({"duplicate": true})));
     }
     if matches!(stmt, Stmt::Insert(..)) {
-        return insert_as(app, stmt, job, owner, taken, hold, by).await;
+        return insert_as(app, stmt, job, owner, taken, hold, by, alone).await;
     }
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
@@ -3226,7 +3229,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     };
     // (a keyed table's key change or one-row upsert: its keys were looked up as of the commit its rows were worked out from, under
     // its locks, which hold the keys it writes; rows of the table after that meet it)
-    let keys = (stored.key_checked() && (upsert || sets_key(&meta, stmt))).then_some(crate::log::Looked { at, unlocked: false });
+    let keys = (stored.key_checked() && (upsert || sets_key(&meta, stmt))).then_some(crate::log::Looked { at, unlocked: false, alone });
     land(&writer, &stored, rows, job, hold, out, keys).await
 }
 
@@ -3236,8 +3239,12 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
 /// `views::can_follow`, `views::filling`). `key_check` runs after the keys are looked up, and the keys' look is as of a commit
 /// (`Looked::at`, taken before `key_check` reads the table): the leader refuses the rows if a commit after it wrote one of their
 /// keys (`Tried::Met`). Over `LOCK_MAX` keys no lock is taken, so such rows are sent again, each time with the keys looked up
-/// again (`written_since`), at most twice, and then by the leader (`locks::Wide`).
-async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal) -> Result<Tried> {
+/// again (`written_since`). Met the first time, they are sent again as they are; met again, they are sent `alone`: their leader
+/// looks the keys up and lands the rows itself, under the table's land hold and without the lake's lock (`constraints::landed_alone`,
+/// invariant 561), so a tiering pass holding that lock delays nothing. Met more than four times, the statement goes to its leader
+/// (`locks::Wide`).
+#[allow(clippy::too_many_arguments)]
+async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal, alone: bool) -> Result<Tried> {
     let (lake, scope) = (&app.lake, &by.scope);
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
@@ -3249,7 +3256,7 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
     let (rows, _, locked) = insert_rows(&l, &writer, sql, lake.visible(), files).await?;
     // (the keys are looked up as of this commit, which is read before `key_check` reads the table: a commit after it that wrote
     // one of the keys is found by the leader, `Ack::met`. Over `LOCK_MAX` keys nothing is locked: `unlocked`)
-    let mut looked = crate::log::Looked { at: lake.visible(), unlocked: locked.is_none() };
+    let mut looked = crate::log::Looked { at: lake.visible(), unlocked: locked.is_none(), alone };
     // (the lock's grant brought this node up to its leader's commit, so a retry whose append landed while it waited is seen
     // here: the check before the locks can't see it, and the key check would meet the job's own rows)
     if job.sent(lake).await? {
@@ -3263,10 +3270,12 @@ async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str
         // (no rows, no keys: an INSERT … WHERE NOT EXISTS that finds nothing new meets no one)
         match land(&writer, &stored, rows.clone(), job, hold, j!({"rows": n}), (n > 0).then_some(looked)).await? {
             Tried::Met if !looked.unlocked => return Ok(Tried::Met), // (under its locks: `autocommit` runs it again, as a refusal)
-            Tried::Met if met == 2 => return Err(crate::locks::Wide.into()),
+            Tried::Met if met == 4 => return Err(crate::locks::Wide.into()),
             Tried::Met => met += 1,
             done => return Ok(done),
         }
+        // (met twice: its leader looks the keys up and lands the rows itself, `constraints::landed_alone`, without the lake's lock)
+        looked.alone |= met >= 2;
         // (its rows are the same, as they were worked out: only the keys are looked up again, and the rows are sent again with them)
         crate::write::seen_here(app).await; // (the commits that came in are here)
         if job.sent(lake).await? {
