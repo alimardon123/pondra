@@ -1289,8 +1289,8 @@ fn spelled_columns(cols: &str) -> Result<String> {
 /// The `sql_types` of a table made from `sql`, whose columns are `names`: the query's output columns in its order, as
 /// the table names them. Those the query takes from a uuid, json or jsonb (or a maker) keep their type, as `CREATE TABLE
 /// … AS` keeps them and a view's table does too (`pg_types::columns`). A query that gives another number of columns
-/// than `names` gives none: a type matched to the wrong name would be a guess. (A view kept as partial rows is no
-/// query's columns: its caller passes none, `finish.rs`.)
+/// than `names` gives none: a type matched to the wrong name would be a guess. (A view kept as partial rows is named by its
+/// partial query's columns: its caller passes that query, `views::create`.)
 pub async fn query_types(lake: &Lake, sql: &str, names: &[String], scope: &crate::rights::Scope) -> BTreeMap<String, String> {
     let shape = crate::pg_types::columns(lake, sql, scope).await;
     if shape.types.len() != names.len() {

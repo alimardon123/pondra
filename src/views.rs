@@ -1284,14 +1284,14 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         // (0.32 would read its partial rows as the view's: ADR-055)
         crate::format::require(lake, 2, "a materialized view that works its answers out as it is read (avg, stddev, HAVING, …)").await?;
     }
-    // (a uuid, json or jsonb column, as CREATE TABLE … AS keeps it; a view with a last step holds partial columns, which the query doesn't give)
-    let sql_types = if finish.is_none() {
+    // (a uuid, json or jsonb column, as CREATE TABLE … AS keeps it; a view with a last step (DISTINCT, avg, HAVING) keeps the
+    // columns of its partial query, `sql`, which its table names: their types are that query's, so its keys keep theirs too)
+    let sql_types = {
         let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-        let mut held = crate::write::query_types(lake, written, &names, scope).await;
+        let query = if finish.is_none() { written } else { sql };
+        let mut held = crate::write::query_types(lake, query, &names, scope).await;
         held.extend(crate::column_types::held_in(crate::query::run_schema(&ctx, &plan)?.fields())); // (an INET column's: its mark)
         held
-    } else {
-        Default::default()
     };
     let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&not_null_read(lake, &plan).await?); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `outside::left_out`)
