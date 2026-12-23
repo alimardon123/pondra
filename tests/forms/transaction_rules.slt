@@ -1,0 +1,238 @@
+# SET NOT NULL, a CHECK, a UNIQUE and a unique index in a transaction, after writes of the same table, as a migration that adds a
+# column, fills it and gives it its rules sends them: each looks at the rows as the transaction has them, COMMIT keeps it, and
+# ROLLBACK and ROLLBACK TO leave nothing of it (the answers are Postgres 16's, checked; `tr_` names).
+
+statement ok
+CREATE TABLE tr_a (id INT PRIMARY KEY, n INT, s TEXT)
+
+statement ok
+INSERT INTO tr_a VALUES (1, NULL, 'x'), (2, 20, 'y'), (3, 30, 'y')
+
+# A column added, filled by an UPDATE that reads a query six deep, and given its rules
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE tr_a ADD COLUMN slug TEXT
+
+statement ok
+UPDATE tr_a SET slug = (SELECT v FROM (SELECT v FROM (SELECT v FROM (SELECT v FROM (SELECT v FROM (SELECT 'slug' AS v) AS a) AS b) AS c) AS d) AS e) || '-' || id
+
+statement ok
+ALTER TABLE tr_a ALTER COLUMN slug SET NOT NULL
+
+statement ok
+CREATE UNIQUE INDEX tr_a_slug ON tr_a (slug)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS tr_a_slug ON tr_a (slug)
+
+statement ok
+UPDATE tr_a SET n = 10 WHERE n IS NULL
+
+statement ok
+ALTER TABLE tr_a ALTER COLUMN n SET NOT NULL
+
+statement ok
+ALTER TABLE tr_a ADD CONSTRAINT tr_deep CHECK (((((((n > 0) AND (n < 1000)) OR (s = 'free')) AND (coalesce(n, 0) <> 13)) AND (length(slug) > 2))))
+
+statement ok
+INSERT INTO tr_a VALUES (4, 40, 'z', 'slug-4')
+
+statement ok
+COMMIT
+
+query IITT
+SELECT id, n, s, slug FROM tr_a ORDER BY id
+----
+1 10 x slug-1
+2 20 y slug-2
+3 30 y slug-3
+4 40 z slug-4
+
+statement error 23502
+INSERT INTO tr_a VALUES (5, 50, 'z', NULL)
+
+statement error 23502
+INSERT INTO tr_a VALUES (5, NULL, 'z', 'slug-5')
+
+statement error 23505
+INSERT INTO tr_a VALUES (5, 50, 'z', 'slug-1')
+
+statement error 23514
+INSERT INTO tr_a VALUES (5, 13, 'z', 'slug-5')
+
+# Refused where a row breaks it as the transaction has the rows: one that was there, one it wrote, two of one value
+statement ok
+CREATE TABLE tr_b (id INT PRIMARY KEY, n INT, m INT)
+
+statement ok
+INSERT INTO tr_b VALUES (1, NULL, 1), (2, 2, 2)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tr_b VALUES (3, 3, 2)
+
+statement ok
+SAVEPOINT s
+
+statement error 23502
+ALTER TABLE tr_b ALTER COLUMN n SET NOT NULL
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+ALTER TABLE tr_b ADD CONSTRAINT tr_once UNIQUE (m)
+
+statement ok
+ROLLBACK TO s
+
+statement error 23514
+ALTER TABLE tr_b ADD CHECK (m < 2)
+
+statement ok
+ROLLBACK TO s
+
+# … and taken once the transaction mends them: the row it deletes, the value it changes
+statement ok
+DELETE FROM tr_b WHERE n IS NULL
+
+statement ok
+ALTER TABLE tr_b ALTER COLUMN n SET NOT NULL
+
+statement ok
+UPDATE tr_b SET m = 3 WHERE id = 3
+
+statement ok
+ALTER TABLE tr_b ADD CONSTRAINT tr_once UNIQUE (m)
+
+statement ok
+SAVEPOINT s2
+
+statement error 23505
+INSERT INTO tr_b VALUES (4, 4, 3)
+
+statement ok
+ROLLBACK TO s2
+
+statement ok
+COMMIT
+
+query III
+SELECT id, n, m FROM tr_b ORDER BY id
+----
+2 2 2
+3 3 3
+
+statement error 23505
+INSERT INTO tr_b VALUES (5, 5, 2)
+
+# ROLLBACK leaves no rule, of a table the transaction wrote and of one it didn't
+statement ok
+CREATE TABLE tr_c (id INT PRIMARY KEY, n INT)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE tr_c ALTER COLUMN n SET NOT NULL
+
+statement ok
+ALTER TABLE tr_c ADD CONSTRAINT tr_small CHECK (n < 10)
+
+statement ok
+INSERT INTO tr_c VALUES (1, 1)
+
+statement ok
+CREATE UNIQUE INDEX tr_c_n ON tr_c (n)
+
+statement ok
+ROLLBACK
+
+statement ok
+INSERT INTO tr_c VALUES (1, NULL), (2, 11), (3, 11)
+
+# A rule dropped in the transaction that added it is in no entry, and one the table has is off at COMMIT
+statement ok
+DELETE FROM tr_c
+
+statement ok
+ALTER TABLE tr_c ADD CONSTRAINT tr_old CHECK (n < 10)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tr_c VALUES (1, 1)
+
+statement ok
+ALTER TABLE tr_c ADD CONSTRAINT tr_new CHECK (n > 0)
+
+statement ok
+ALTER TABLE tr_c DROP CONSTRAINT tr_new
+
+statement ok
+ALTER TABLE tr_c DROP CONSTRAINT tr_old
+
+statement ok
+INSERT INTO tr_c VALUES (2, -100), (3, 100)
+
+statement ok
+COMMIT
+
+query II
+SELECT id, n FROM tr_c ORDER BY id
+----
+1 1
+2 -100
+3 100
+
+# A name the table has already, and a column it hasn't
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tr_c VALUES (4, 4)
+
+statement ok
+ALTER TABLE tr_c ADD CONSTRAINT tr_twice CHECK (n < 1000)
+
+statement ok
+SAVEPOINT s
+
+statement error 42710
+ALTER TABLE tr_c ADD CONSTRAINT tr_twice CHECK (n < 2000)
+
+statement ok
+ROLLBACK TO s
+
+statement error 42703
+ALTER TABLE tr_c ADD CONSTRAINT tr_none UNIQUE (nope)
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+COMMIT
+
+statement error 23514
+INSERT INTO tr_c VALUES (5, 1000)
+
+# The actions of one ALTER TABLE are kept together or not at all, in no transaction too
+statement ok
+CREATE TABLE tr_d (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO tr_d VALUES (1, 1), (2, 1)
+
+statement error 23505
+ALTER TABLE tr_d ADD COLUMN c INT, ADD UNIQUE (n)
+
+query T
+SELECT column_name FROM information_schema.columns WHERE table_name = 'tr_d' ORDER BY ordinal_position
+----
+id
+n

@@ -40,11 +40,22 @@ Postgres 16, and what each tool then read back was compared. What still stopped 
    a session-level lock and a transaction's rows, whose parties differ (`lock_timeout` ends such a wait). The leader keeps the locks
    in memory, renewed by the sessions that hold them, so a leader that restarts, or a node that can't reach it for a lease, loses them
    without a word to the session. Migration tools need nothing more than the functions.
+7. **A rule added in a transaction is the transaction's until COMMIT**, after writes of the same table too. A migration adds a column,
+   fills it and says `SET NOT NULL`; that was refused (0A000), or ran at once and stayed after a ROLLBACK. SET NOT NULL, a CHECK, a
+   UNIQUE and `CREATE UNIQUE INDEX` are kept as a FOREIGN KEY is (ADR-100): in the transaction's own entry of the table, which
+   nobody else reads (`txn::Alter`). The rows are looked at twice: by the statement, as the transaction has them, so a row it
+   mended or deleted breaks nothing, and by COMMIT, only where a row came into the table since (`txn::rules_proved`, invariant 566).
+   `DROP CONSTRAINT` is kept the same way. Every action of one `ALTER TABLE` is kept or none, in a transaction and in none.
+   - Still at once, or refused after a write of the table: `ADD COLUMN` with a `DEFAULT` (the refusal names the statements that do the
+     same and are kept), `ADD` and `DROP PRIMARY KEY`, `RENAME TO`, an `EXPECT` rule, another format's table.
+   - DDL that can't be kept runs at once, and what the transaction kept before it. Where the rows there break a rule until the
+     COMMIT that mends them, that is refused before any of it runs (`txn::rules_held_by_lake`).
 
 ## What it costs
 
 Nothing for a table with no such column: a write asks for a column's digits once a batch, and a batch with none keeps its arrays.
-An `ALTER` to less reads the column once; one to more changes the catalog alone, as before.
+An `ALTER` to less reads the column once; one to more changes the catalog alone, as before. A COMMIT that adds no rule asks nothing more; one
+that does reads the columns of its rules again only where another commit wrote the table since the `ALTER`.
 
 ## Left
 
