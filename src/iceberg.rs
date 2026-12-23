@@ -625,9 +625,14 @@ async fn folder(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
     let c = metadata["last-sequence-number"].as_u64().context("a version's sequence number")?;
     let dir = metadata_dir(meta.folder(table));
     let (hint, file) = (format!("{dir}/version-hint.text"), |v: u64| format!("{dir}/v{v}.metadata.json"));
-    let before = lake.object(&hint).await.ok().and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().parse::<u64>().ok()));
+    // (no version yet is one thing, a bucket that couldn't say another: then this fails, and the next publish writes it)
+    let read = async |f: &str| match lake.object(f).await {
+        Err(e) if missing(&e) => Ok(None),
+        read => read.map(Some),
+    };
+    let before = read(&hint).await?.and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().parse::<u64>().ok()));
     let then: Value = match before {
-        Some(b) => lake.object(&file(b)).await.ok().and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default(),
+        Some(b) => read(&file(b)).await?.and_then(|x| serde_json::from_slice(&x).ok()).unwrap_or_default(),
         None => Value::Null,
     };
     // (a lake moved, its files with it (`ALTER DATABASE … SET LOCATION`): the metadata there names where it was, so the

@@ -196,3 +196,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    gone, and a branch's backup restored its base's files (`backup::BASES`). A write whose files may have waited past the
    sweep's day looks that each is there as it is recorded (`adopt::still_there`, 54000). `cargo test --lib the_sweep_keeps`,
    `a_file_let_go_of_stays`, `a_write_whose_first_files_the_sweep_took`.
+556. **The SSD tier holds no file a loss of power may have cut short** (`cache::Disk::open`, `Machine::boot`): none is synced, as
+   the bucket has them all. At the first open after another start of the machine the files of the last two minutes before it are
+   let go, an empty one at any, and a read past a file's end forgets it. `cargo test -p pondra-catalog files_written_just_before`.

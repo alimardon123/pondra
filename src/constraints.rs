@@ -18,7 +18,7 @@
 //! replaces or deletes, so an UPDATE or an upsert of a key still replaces its row, and the loading
 //! doors keep doing so, which is what a keyed stream is.
 use crate::text::quoted;
-use crate::log::{Ack, Append, Outcome, Sequencer, Src, Stands, To};
+use crate::log::{Ack, Append, Outcome, Sequencer, Src, Stands, To, WorkedBy};
 use crate::rules::keys::{once, pkey, shown, twice, violated};
 use crate::store::{Lake, TableMeta};
 use anyhow::{bail, ensure, Result};
@@ -471,6 +471,63 @@ async fn kept_then_settled(lake: &Lake, puts: Vec<(String, Vec<u8>)>) -> Result<
     Ok(())
 }
 
+/// Leader, under the lake's lock: a rule on `table`'s entry (`after`; `before` it as it was, `off` takes the rule off one) kept
+/// first, and with it `also`, so every write from here on is held to it (refused, from a node that doesn't know of it yet:
+/// `log::commit`); then, once the flushes sequenced before it are in, what `look` finds among the rows there. Unless that
+/// `holds`, the entry is as it was again. So it is too when whoever asked goes away meanwhile (`Unproved`).
+async fn kept_while<T>(lake: &Lake, table: &str, (before, after): (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, also: Vec<(String, Vec<u8>)>, look: impl std::future::Future<Output = Result<T>>, holds: impl Fn(&T) -> bool) -> Result<T> {
+    let entry = |m: &TableMeta| (crate::store::table_key(table), crate::store::json(m));
+    let unproved = Unproved { lock: lock_of(lake), table: table.to_string(), of: after.itself(table), off: Box::new(off) };
+    let found = async {
+        kept_then_settled(lake, also.into_iter().chain([entry(after)]).collect()).await?;
+        look.await
+    }
+    .await;
+    if !found.as_ref().is_ok_and(holds) {
+        lake.cat.commit(vec![entry(before)], &[]).await?; // (under the lock: nothing else rewrote the entry)
+    }
+    unproved.settled();
+    found
+}
+
+/// A rule kept on a table's entry whose rows are still looked at (`kept_while`). Dropped so, its ALTER was cancelled, ran out
+/// of time or lost its client, and let go of the lake's lock too: the rule comes off again, under the lock, as that ALTER was
+/// never answered. (A leader that dies meanwhile leaves it on.)
+struct Unproved {
+    lock: Option<Arc<crate::lake_lock::LakeLock>>,
+    table: String,
+    of: crate::store::Itself,
+    off: Box<dyn Fn(&mut TableMeta) + Send + Sync>,
+}
+
+impl Unproved {
+    /// Its rows hold it, or it is off.
+    fn settled(mut self) { self.lock = None }
+}
+
+impl Drop for Unproved {
+    fn drop(&mut self) {
+        let Some((lock, lake)) = self.lock.take().and_then(|l| l.lake().map(|lake| (l, lake))) else { return };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return; // (no runtime: the node is gone)
+        }
+        let (table, of, off) = (self.table.clone(), self.of.clone(), std::mem::replace(&mut self.off, Box::new(|_| ())));
+        let node = lake.node.clone();
+        node.tasks.spawn_as(crate::auth::caller(), async move {
+            let _one = lock.lock().await;
+            let key = crate::store::table_key(&table);
+            let undone = async {
+                let Some(mut m) = lake.cat.get::<TableMeta>(&key).await?.filter(|m| m.itself(&table) == of) else { return Ok(()) }; // (dropped, or made anew)
+                off(&mut m);
+                lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.map(|_| ())
+            };
+            if let Err(e) = undone.await {
+                eprintln!("{table} keeps a rule whose ALTER TABLE was stopped before its rows were looked at: {e:#}. Drop it, or add it again");
+            }
+        });
+    }
+}
+
 /// Leader, under the lake's lock: carry out a change of `table`'s constraints. A UNIQUE or a CHECK
 /// added must hold for every row already there.
 pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_json::Value> {
@@ -516,39 +573,30 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if c.on == Some(OnViolation::Fail) {
                 // (the rows already there are counted as the node reads them. A node that checked a write's rows against the old
                 // entry has its flush refused by the leader (`log`'s step 2, `Ack::stale`), its checked append (`append`), or its
-                // transaction's COMMIT (`txn::Commit::met`), and the rows are sent again, checked. This covers the rules that keep,
-                // leave out or count a row (EXPECT, links: `rule_ids`), not CHECK or NOT NULL.)
-                puts.push((key.clone(), crate::store::json(&m)));
-                let found = async { kept_then_settled(lake, std::mem::take(&mut puts)).await?; violations(lake, table, &c, lake.visible()).await }.await;
-                if let Ok(None | Some(0)) = found {
+                // transaction's COMMIT (`txn::Commit::met`), and the rows are sent again, checked.)
+                let look = async { Ok(violations(lake, table, &c, lake.visible()).await?.unwrap_or_default()) };
+                let n = kept_while(lake, table, (&before, &m), unnamed(&name), puts, look, |n| *n == 0).await?;
+                if n == 0 {
                     return Ok(serde_json::json!({"table": table, "constraint": name}));
                 }
-                lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?; // (under the lock: nothing else rewrote the entry)
-                let n = found?.unwrap_or_default();
                 let (rows, have) = if n == 1 { ("row", "has") } else { ("rows", "have") };
                 let parent = c.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
                 return Err(anyhow::Error::new(crate::codes::Violation(format!("insert or update on table \"{table}\" violates foreign key constraint \"{name}\": {n} {rows} already there {have} a key no row of \"{parent}\" holds (delete or fix them first, or add it without ON VIOLATION FAIL, which counts them)"), "23503")));
             }
             if c.enforced {
-                // Kept first, so every write from here on is checked (or refused, from a node
-                // that doesn't know of it yet: `log::commit`); then, once the flushes sequenced
-                // before it are in, the rows already there are checked, and it goes if two share a value.
-                kept_then_settled(lake, vec![(key.clone(), crate::store::json(&m))]).await?;
+                // (it goes if two rows already there share a value)
                 let cols = c.columns.iter().map(|c| quoted(c)).collect::<Vec<_>>().join(", ");
                 let given = c.columns.iter().map(|c| format!("{} IS NOT NULL", quoted(c))).collect::<Vec<_>>().join(" AND ");
                 let sql = format!("SELECT {cols} FROM {} WHERE {given} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(table));
                 // (every row, granted or not: the node's own scope, as the leader's checks of a write are, `held`)
-                let found = async { crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await.map_err(anyhow::Error::from) }.await;
-                let twice = match &found {
-                    Ok(found) => found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)),
-                    Err(_) => None,
+                let look = async {
+                    let found = crate::engine::sql(&every_row(lake, &sql, lake.visible()).await?, &sql).await?.collect().await?;
+                    Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| shown(b.columns(), 0)))
                 };
-                if found.is_err() || twice.is_some() {
-                    lake.cat.commit(vec![(key, crate::store::json(&before))], &[]).await?; // (under the lock: nothing else rewrote the entry)
-                    found?;
-                    return Err(crate::codes::coded("23505", format!("could not create unique constraint \"{name}\": Key ({})=({}) is duplicated", c.columns.join(", "), twice.unwrap_or_default())));
-                }
-                return Ok(serde_json::json!({"table": table, "constraint": name}));
+                return match kept_while(lake, table, (&before, &m), unnamed(&name), vec![], look, Option::is_none).await? {
+                    None => Ok(serde_json::json!({"table": table, "constraint": name})),
+                    Some(twice) => Err(crate::codes::coded("23505", format!("could not create unique constraint \"{name}\": Key ({})=({twice}) is duplicated", c.columns.join(", ")))),
+                };
             }
             match c.on {
                 Some(_) => serde_json::json!({"table": table, "constraint": name, "link": c}), // (Keep or DROP ROW: `write::breaking` counts its rows)
@@ -563,13 +611,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if taken(&m, &name) {
                 return Err(crate::codes::coded("42710", format!("constraint \"{name}\" for relation \"{table}\" already exists")));
             }
-            let sql = format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table));
-            let n = counted(lake, &sql, lake.visible()).await?;
-            if n > 0 {
-                return Err(anyhow::Error::new(crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514")));
-            }
-            m.checks.push((name.clone(), cond));
-            serde_json::json!({"table": table, "constraint": name})
+            return added_check(lake, table, m, name, cond).await;
         }
         Change::Drop { name, if_exists } => {
             let before = m.constraints.len() + m.checks.len() + m.expect.len();
@@ -590,6 +632,37 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     puts.push((key, crate::store::json(&m)));
     lake.cat.commit(puts, &gone).await?;
     Ok(out)
+}
+
+/// A CHECK (`name`, its condition `cond`) added to `table` (its entry `m`): every row there holds it, and each written from
+/// here on.
+async fn added_check(lake: &Lake, table: &str, mut m: TableMeta, name: String, cond: String) -> Result<serde_json::Value> {
+    let (before, breaks) = (m.clone(), format!("SELECT count(*) AS n FROM {} WHERE NOT ({cond})", crate::write::sql_name(table)));
+    m.checks.push((name.clone(), cond));
+    match held_from_now(lake, table, (&before, &m), unnamed(&name), &breaks).await? {
+        0 => Ok(serde_json::json!({"table": table, "constraint": name})),
+        n => Err(anyhow::Error::new(crate::codes::Violation(format!("check constraint \"{name}\" of relation \"{table}\" is violated by {n} row{}", if n == 1 { "" } else { "s" }), "23514"))),
+    }
+}
+
+/// Takes the constraint or check `name` off a table's entry.
+fn unnamed(name: &str) -> impl Fn(&mut TableMeta) + Send + Sync + 'static {
+    let name = name.to_string();
+    move |m| {
+        m.constraints.retain(|c| c.name != name);
+        m.checks.retain(|(c, _)| *c != name);
+    }
+}
+
+/// Leader, under the lake's lock: what every row of `table` must be from here on (a CHECK, a NOT NULL), added to its entry
+/// (before, then after; `off` takes it off). How many of the rows already there break it (`breaks`, a SELECT of their count):
+/// with any, the entry is put back. It is kept first and the rows counted after (`kept_while`), so none slips in between: a
+/// node that checked a write's rows against the old entry has them refused by the leader (`log::Part::held`, invariant 553), and
+/// those sequenced before it are in when the count is made.
+pub(crate) async fn held_from_now(lake: &Lake, table: &str, entries: (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, breaks: &str) -> Result<u64> {
+    crate::engine::sql(&every_row(lake, breaks, lake.visible()).await?, breaks).await?; // (one that isn't a condition here is refused with nothing kept)
+    let look = async { counted(lake, breaks, lake.visible()).await };
+    kept_while(lake, table, entries, off, vec![], look, |n| *n == 0).await
 }
 
 /// Is `n` the name of one of a table's constraints or checks.
@@ -714,10 +787,10 @@ pub(crate) fn lock_of(lake: &Lake) -> Option<Arc<crate::lake_lock::LakeLock>> {
 /// this in place of its own path, which such a table's rows never take, once it has checked the rows). The future answers once the leader has
 /// committed the rows (`leader`), or refused them. The guard of `TURN` is taken when the future is first polled: a
 /// producer that awaits its batches in order (Flight, Kafka) sends them in order, one answered before the next goes.
-/// `also`: the rows its checks derived (`log::Append::also`), committed with it. `rules`: the ids of the rules its node checked
-/// the rows against (`TableMeta::rule_ids`), None from a node from before. `meta`: the table's entry the log checked them by,
-/// which its keys are looked up by (`txn::found_in`): a table no view takes rows back from reads no entry for it.
-pub fn queue(lake: Arc<Lake>, meta: Arc<TableMeta>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>) -> Result<impl Future<Output = Result<Ack>> + use<>> {
+/// `also`: the rows its checks derived (`log::Append::also`), committed with it. `by`: what its node worked the rows out by.
+/// `meta`: the table's entry the log checked them by, which its keys are looked up by (`txn::found_in`): a table no view takes
+/// rows back from reads no entry for it.
+pub fn queue(lake: Arc<Lake>, meta: Arc<TableMeta>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: WorkedBy) -> Result<impl Future<Output = Result<Ack>> + use<>> {
     crate::metrics::add(&lake.node.metrics.rows_in, batch.num_rows() as u64);
     let to = lake.to.get().cloned().ok_or_else(|| anyhow::anyhow!("no leader for {table} yet"))?;
     Ok(async move {
@@ -725,38 +798,38 @@ pub fn queue(lake: Arc<Lake>, meta: Arc<TableMeta>, table: String, src: Src, bat
             To::Local(seq) => {
                 // (in line for its turn from its first poll, as ever; its keys looked up meanwhile, while the batches ahead commit)
                 let (_turn, found) = futures::join!(TURN.lock(), crate::txn::found_in(&lake, &table, &meta, &batch)); // (held until the answer)
-                leader_with(lake, seq, table, src, batch, also, rules, found).await
+                leader_with(lake, seq, table, src, batch, also, by, found).await
             }
             To::Leader(addr, _, _) => {
                 let _turn = TURN.lock().await; // (held until the answer)
-                send(&lake.node, &addr, &table, &src, &batch, &also, rules.as_deref()).await
+                send(&lake.node, &addr, &table, &src, &batch, &also, &by).await
             }
         }
     })
 }
 
 /// `queue`, as the log hands it a routed write (`log::Checks::routed`).
-pub fn routed(lake: Arc<Lake>, meta: Arc<TableMeta>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>) -> Result<futures::future::BoxFuture<'static, Result<Ack>>> { Ok(Box::pin(queue(lake, meta, table, src, batch, also, rules)?)) }
+pub fn routed(lake: Arc<Lake>, meta: Arc<TableMeta>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: WorkedBy) -> Result<futures::future::BoxFuture<'static, Result<Ack>>> { Ok(Box::pin(queue(lake, meta, table, src, batch, also, by)?)) }
 
 /// Leader: a checked append, under the lake's lock. The work runs in a task of its own, so a request
 /// that goes away mid-way still holds the lock until its commit is in: the next check then sees the
 /// rows (a dropped future would release the lock with the commit still on its way). The rows a keyed table's batch replaces
 /// are looked up before the lock (`txn::found_before`), while other nodes' batches commit.
-pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>) -> Result<Ack> {
+pub async fn leader(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: WorkedBy) -> Result<Ack> {
     let found = crate::txn::found_before(&lake, &table, &batch).await;
-    leader_with(lake, seq, table, src, batch, also, rules, found).await
+    leader_with(lake, seq, table, src, batch, also, by, found).await
 }
 
 /// `leader`, with what the batch's keys found before the lock (`found`).
 #[allow(clippy::too_many_arguments)]
-async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<Vec<String>>, found: Option<crate::txn::Found>) -> Result<Ack> {
+async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: WorkedBy, found: Option<crate::txn::Found>) -> Result<Ack> {
     // (no lock yet: this process's router isn't made, so the node is still starting; a retry reaches it)
     let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
     let node = lake.node.clone();
     // (the check is the node's own work, whoever's rows: a UNIQUE or a key reads every row, granted or not)
     let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, async move {
         let _one = lock.lock().await;
-        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, rules.as_deref(), found)).await // (its views' reworks: `views::derive`)
+        crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, &by, found)).await // (its views' reworks: `views::derive`)
     }));
     match task.await {
         Ok(Ok(ack)) => ack,
@@ -771,8 +844,12 @@ async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: S
 /// the table (`change::appends` runs `rules::checked` and `constraints::check`) and committed as one flush whose
 /// table append carries the producer's seq, so the sequencer's progress moves with the rows.
 #[allow(clippy::too_many_arguments)]
-async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, rules: Option<&[String]>, found: Option<crate::txn::Found>) -> Result<Ack> {
-    let meta = lake.cat.meta(&crate::store::table_key(table)).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
+async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: &WorkedBy, found: Option<crate::txn::Found>) -> Result<Ack> {
+    let meta = match lake.cat.meta(&crate::store::table_key(table)).await? {
+        Some(m) if src.takes(&m) => m,
+        None if src.for_table.is_none() => bail!("no table {table}"),
+        _ => return Err(crate::codes::coded("40001", crate::log::gone(table))), // (made for another table that had the name, or for one dropped since)
+    };
     if !src.producer.is_empty() {
         let last = lake.cat.get::<u64>(&crate::store::producer_key(&crate::log::mark_name(&src, &meta))).await?.unwrap_or(0);
         match src.stands(last) {
@@ -784,8 +861,11 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     // (rows its node checked against other rules than the table has now, as a node that hadn't seen an ALTER yet: what
     // those checks found is theirs, and a rule added since never met the rows. Refused as the log refuses a stale part,
     // `log::stale`: the writer sends them again, checked against the table as it is then)
-    if rules.is_some_and(|ids| !meta.rule_ids().eq(ids.iter().map(String::as_str))) {
+    if by.rules.as_ref().is_some_and(|ids| !meta.rule_ids().eq(ids.iter().map(String::as_str))) {
         return Err(crate::codes::coded("40001", crate::log::stale(table)));
+    }
+    if by.placed.is_some_and(|placed| !meta.places(placed)) {
+        return Err(crate::codes::coded("40001", crate::log::moved(table))); // (its columns moved since its node put the values in them)
     }
     // (a table GROUP BY views join: they work the groups its rows touch out again in its commit, as for an INSERT: M18b2)
     if meta.looked_up && batch.num_rows() > 0 {
@@ -832,8 +912,8 @@ const ANSWERS: [&str; 6] = ["23505", "23514", "23502", "22P02", "42P01", "40001"
 /// A checked append to the leader over HTTP (`/cluster/checked`). A refusal is the leader's own words
 /// with the SQLSTATE its `x-pondra-sqlstate` header carries (`server::E` writes it), so a client on
 /// this node sees exactly what a client on the leader sees.
-async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)], rules: Option<&[String]>) -> Result<Ack> {
-    let write = crate::calls::Call::post("/cluster/checked", encode(table, src, batch, also, rules)?);
+async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)], by: &WorkedBy) -> Result<Ack> {
+    let write = crate::calls::Call::post("/cluster/checked", encode(table, src, batch, also, by)?);
     let res = crate::log::ask_leader(node, addr, write, || src.producer.clone()).await?;
     if res.ok() {
         return Ok(res.json().await?);
@@ -847,18 +927,18 @@ async fn send(node: &crate::node_state::NodeState, addr: &str, table: &str, src:
 }
 
 /// A checked append as the leader is sent it: u32 header length | JSON (table, src) | Arrow IPC. With rows its checks derived
-/// (`also`), the header is (table, src, [(their table, their IPC's length)]) and their IPC comes before the rows'. With the
-/// rule ids its node checked against (`rules`), they are a field of src's object (`Sent`): never a fourth element.
-fn encode(table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)], rules: Option<&[String]>) -> Result<Vec<u8>> {
+/// (`also`), the header is (table, src, [(their table, their IPC's length)]) and their IPC comes before the rows'. What its
+/// node worked the rows out by (`by`) is fields of src's object (`Sent`): never a fourth element.
+fn encode(table: &str, src: &Src, batch: &RecordBatch, also: &[(String, RecordBatch)], by: &WorkedBy) -> Result<Vec<u8>> {
     let derived = also.iter().map(|(t, b)| Ok((t.clone(), crate::log::encode_ipc(std::slice::from_ref(b))?))).collect::<Result<Vec<_>>>()?;
-    framed(table, src, &derived, rules, &crate::log::encode_ipc(std::slice::from_ref(batch))?)
+    framed(table, src, &derived, by, &crate::log::encode_ipc(std::slice::from_ref(batch))?)
 }
 
 /// `encode`'s body around the IPC bytes.
-fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rules: Option<&[String]>, rows: &[u8]) -> Result<Vec<u8>> {
+fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], by: &WorkedBy, rows: &[u8]) -> Result<Vec<u8>> {
     let lens = || also.iter().map(|(t, b)| (t, b.len())).collect::<Vec<_>>();
-    // (the rule ids ride inside src: a leader from before reads the header as it always did, its `Src` skipping them)
-    let sent = Sent { src, rules: rules.map(<[String]>::to_vec) };
+    // (`by` rides inside src: a leader from before reads the header as it always did, its `Src` skipping what it doesn't know)
+    let sent = Sent { src, by: by.clone() };
     let head = match also.is_empty() {
         true => serde_json::to_vec(&(table, sent))?,
         false => serde_json::to_vec(&(table, sent, lens()))?,
@@ -869,14 +949,14 @@ fn framed(table: &str, src: &Src, also: &[(String, Vec<u8>)], rules: Option<&[St
     Ok(body)
 }
 
-/// A checked append's source and the rule ids it was checked against, as one object: the ids are a field beside `Src`'s,
-/// which an older leader's `Src` skips (12-09 audit L11).
+/// A checked append's source and what its rows were worked out by, as one object: the latter's fields are beside `Src`'s,
+/// and an older leader's `Src` skips them (12-09 audit L11).
 #[derive(Serialize, Deserialize)]
 struct Sent<S> {
     #[serde(flatten)]
     src: S,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rules: Option<Vec<String>>,
+    #[serde(flatten)]
+    by: WorkedBy,
 }
 
 /// The header of a checked append (`framed`): without derived rows or with them.
@@ -888,14 +968,14 @@ enum Head {
 }
 
 /// `encode`'s body, read back: a body cut short is an error (`tools/fuzz_doors.py` sends such).
-pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(String, RecordBatch)>, Option<Vec<String>>)> {
+pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(String, RecordBatch)>, WorkedBy)> {
     let cut = || anyhow::anyhow!("an append cut short");
     let n = u32::from_le_bytes(body.get(..4).ok_or_else(|| anyhow::anyhow!("an empty append"))?.try_into()?) as usize;
     let (table, sent, lens) = match serde_json::from_slice(body.get(4..4usize.saturating_add(n)).ok_or_else(cut)?)? {
         Head::Plain(t, s) => (t, s, vec![]),
         Head::Derived(t, s, l) => (t, s, l),
     };
-    let (src, rules) = (sent.src, sent.rules);
+    let (src, by) = (sent.src, sent.by);
     let (mut at, mut also) = (4 + n, vec![]);
     for (t, len) in lens {
         let ipc = body.get(at..at.checked_add(len).ok_or_else(cut)?).ok_or_else(cut)?;
@@ -909,7 +989,7 @@ pub fn decode(body: bytes::Bytes) -> Result<(String, Src, RecordBatch, Vec<(Stri
         1 => rows.remove(0),
         _ => datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?,
     };
-    Ok((table, src, batch, also, rules))
+    Ok((table, src, batch, also, by))
 }
 
 #[cfg(test)]
@@ -954,7 +1034,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef)])?;
         let src = Src { producer: "p".into(), seq: 1, prev: None, door: false, for_table: None, by: None };
         for k in [1, 3] {
-            let body = framed("s.t", &src, &[], None, &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
+            let body = framed("s.t", &src, &[], &WorkedBy::default(), &crate::log::encode_sliced(std::slice::from_ref(&batch), |_| k)?)?;
             let (table, back, rows, also, _) = decode(body.into())?;
             assert_eq!((table.as_str(), back.seq, &rows, also.len()), ("s.t", 1, &batch, 0), "{k} slices");
         }
@@ -970,7 +1050,7 @@ mod tests {
         let rejects = RecordBatch::try_from_iter([("row", Arc::new(StringArray::from(vec!["{}", "{}"])) as ArrayRef)])?;
         let src = Src { producer: "p".into(), seq: 2, prev: None, door: false, for_table: None, by: None };
         let also = vec![("pondra$expectations".to_string(), counts.clone()), ("pondra$rejects".to_string(), rejects.clone())];
-        let body = encode("s.t", &src, &batch, &also, None)?;
+        let body = encode("s.t", &src, &batch, &also, &WorkedBy::default())?;
         let (table, back, rows, got, _) = decode(body.clone().into())?;
         assert_eq!((table.as_str(), back.seq, &rows), ("s.t", 2, &batch));
         assert_eq!(got, also);
@@ -979,51 +1059,51 @@ mod tests {
         Ok(())
     }
 
-    /// 12-08 audit L5: the ids of the rules a checked append's rows were checked against reach the leader with them, with
-    /// or without derived rows; a node from before sends none.
+    /// 12-08 audit L5: the ids of the rules a checked append's rows were checked against, and the order of the columns they
+    /// were put in by, reach the leader with them, with or without derived rows; a node from before sends none.
     #[test]
     fn a_checked_appends_rule_ids_reach_the_leader_with_it() -> Result<()> {
         let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..3)) as ArrayRef)])?;
         let src = Src { producer: "p".into(), seq: 3, prev: None, door: false, for_table: None, by: None };
-        let ids = ["e1".to_string(), "k1".to_string()];
-        let body = encode("s.t", &src, &batch, &[], Some(&ids))?;
-        let (table, back, rows, also, rules) = decode(body.into())?;
+        let ids = WorkedBy { rules: Some(vec!["e1".into(), "k1".into()]), placed: Some(7) };
+        let empty = WorkedBy { rules: Some(vec![]), placed: None };
+        let before = WorkedBy::default();
+        let body = encode("s.t", &src, &batch, &[], &ids)?;
+        let (table, back, rows, also, by) = decode(body.into())?;
         assert_eq!((table.as_str(), back.seq, &rows, also.len()), ("s.t", 3, &batch, 0));
-        assert_eq!(rules, Some(vec!["e1".to_string(), "k1".to_string()]));
+        assert_eq!(by, ids);
         // (with derived rows, and no rule ids: the rows and their rows come back, the rules none)
         let counts = RecordBatch::try_from_iter([("failed", Arc::new(Int64Array::from(vec![3])) as ArrayRef)])?;
         let also = vec![("pondra$expectations".to_string(), counts.clone())];
-        let (_, _, rows, got, rules) = decode(encode("s.t", &src, &batch, &also, Some(&[]))?.into())?;
-        assert_eq!((&rows, got.len(), rules), (&batch, 1, Some(vec![])));
+        let (_, _, rows, got, by) = decode(encode("s.t", &src, &batch, &also, &empty)?.into())?;
+        assert_eq!((&rows, got.len(), &by), (&batch, 1, &empty));
         assert_eq!(got, vec![("pondra$expectations".to_string(), counts.clone())]);
-        let (_, _, _, got, rules) = decode(encode("s.t", &src, &batch, &also, None)?.into())?;
-        assert_eq!((got.len(), rules), (1, None));
+        let (_, _, _, got, by) = decode(encode("s.t", &src, &batch, &also, &before)?.into())?;
+        assert_eq!((got.len(), &by), (1, &before));
         // (a leader from before 12-08 reads a header of 2 or 3 elements, never 4: the ids ride inside src, which its `Src` skips)
         let header = |body: &[u8]| -> Result<Vec<u8>> {
             let head = 4 + u32::from_le_bytes(body[..4].try_into()?) as usize;
             Ok(body[4..head].to_vec())
         };
         for (body, len) in [
-            (encode("s.t", &src, &batch, &[], Some(&ids))?, 2),
-            (encode("s.t", &src, &batch, &also, Some(&ids))?, 3),
-            (encode("s.t", &src, &batch, &also, Some(&[]))?, 3),
-            (encode("s.t", &src, &batch, &[], None)?, 2),
+            (encode("s.t", &src, &batch, &[], &ids)?, 2),
+            (encode("s.t", &src, &batch, &also, &ids)?, 3),
+            (encode("s.t", &src, &batch, &also, &empty)?, 3),
+            (encode("s.t", &src, &batch, &[], &before)?, 2),
         ] {
             let value: serde_json::Value = serde_json::from_slice(&header(&body)?)?;
             assert_eq!(value.as_array().map(Vec::len), Some(len), "{value}");
         }
         // (an older leader's reading of a plain header: its `Src` is read, the rule ids beside it are not)
-        let body = encode("s.t", &src, &batch, &[], Some(&ids))?;
+        let body = encode("s.t", &src, &batch, &[], &ids)?;
         let (table, old): (String, crate::log::Src) = serde_json::from_slice(&header(&body)?)?;
         assert_eq!((table.as_str(), old.seq), ("s.t", 3));
-        let (_, _, _, _, rules) = decode(body.into())?;
-        assert_eq!(rules, Some(ids.to_vec()));
+        assert_eq!(decode(body.into())?.4, ids);
         // (a node from before: no rule ids, a 2-element header)
-        let body = encode("s.t", &src, &batch, &[], None)?;
+        let body = encode("s.t", &src, &batch, &[], &before)?;
         let value: serde_json::Value = serde_json::from_slice(&header(&body)?)?;
         assert_eq!(value.as_array().map(Vec::len), Some(2));
-        let (_, _, _, _, rules) = decode(body.into())?;
-        assert_eq!(rules, None);
+        assert_eq!(decode(body.into())?.4, before);
         Ok(())
     }
 

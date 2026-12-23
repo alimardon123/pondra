@@ -304,3 +304,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    minutes, and a SWAP, a RENAME or a DROP and CREATE may give the name to another table meanwhile: the rows went into that
    one, or their files lay in a folder of no table for the sweep. A table is itself while its making, its columns' marks and
    its folder are the same; its rows and options may change. `cargo test --lib a_bulk_write_goes_into`.
+550. **A change is written whole or not at all, and answered as what it was** (`log::Flush::checked`, `change::landed`, ADR-092):
+   the sequencer refuses a checked flush for any one of its parts, and a change it refused is 40001, never "written". An append's
+   flush keeps its good parts. `cargo test --lib a_change_the_sequencer_refused`.
+551. **A write's rows are worked out under locks that hold them, or by the table's leader** (`locks::Wide`, `write::by_leader`): an
+   autocommitted UPDATE, DELETE or MERGE of over `LOCK_MAX` rows, and every one of another database's table, is sent as the
+   statement (`Request::Change`), never as rows made from a read point. With it go its session's settings that say how it is planned
+   and the order its values were put in the columns by (`change::Asked`), so the leader works out what its node would have.
+   `cargo test --lib two_changes_of_one_row_at_once`, `a_change_sent_to_its_leader_is_its_sessions`.
+552. **Rows made for one table go into no other that took its name** (`Src::for_table`, `Src::takes`): every autocommitted write says
+   its table's `marks`, and runs again when the sequencer has another there. `cargo test --lib a_changes_rows_go_into`.
+553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,
+   `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs and NOT NULLs. The leader
+   refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
+   it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
+   `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.

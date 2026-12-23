@@ -179,3 +179,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers from that one entry; `outside::publish_named` purges a torn table before its next version. `stamps::stamp` moves what
    torn versions changed to the purge's commit, so no history lists one. `harness.py every_table` ("a change never read half"),
    `a_torn_table_is_handed_out_whole`, `a_torn_table_tells_its_whole_version_and_its_purge_tells_its_own`.
+555. **What is kept of an object is for that object, not for its name** (`read_delta::Log::tip`, `cache::renewed`): a table deleted and
+   written again at the same place, or published again, starts its log over at 0. A Delta log kept from an earlier read is gone on
+   from only while its newest commit is the file it was read from (its e-tag, or its time and size; at a web server its bytes too,
+   as one may name another e-tag each time), and of a web server's, once the commits after it are read, still is. The node's memory and SSD tier never keep a name that is written again: a Delta log's,
+   `v3.metadata.json`, `version-hint.text`. `cargo test --lib a_table_written_again`,
+   `a_server_that_names_another_tag`, `a_name_that_is_written_again`.

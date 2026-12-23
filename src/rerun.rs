@@ -3205,7 +3205,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
         let name = if a.table == view { producer.clone() } else { format!("{producer}:deleted") };
         a.src = crate::log::Src { producer: name, seq: now, prev: Some(done.unwrap_or(0)), door: false, for_table: None, by: None };
     }
-    match waiting(waited, crate::change::submit_defining(lake, seq, &pending, &[], &marks, &[])).await? {
+    match waiting(waited, crate::change::submit_with(lake, seq, &pending, &crate::change::With { puts: marks, ..Default::default() })).await? {
         crate::log::Outcome::Acks(acks) => {
             if acks.iter().any(|a| a.conflict) {
                 eprintln!("materialized view {view}: another run committed first; the next one reads on from it");
