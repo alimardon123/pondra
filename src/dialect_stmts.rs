@@ -19,6 +19,7 @@
 //! - Snowflake's `CREATE STREAM … ON TABLE` and `FLATTEN(INPUT => …)`;
 //! - DuckDB's and SQLite's `PRAGMA …`, CockroachDB's `UPSERT INTO`, and Postgres's `CREATE EXTENSION` (Pondra's
 //!   INSTALL and LOAD);
+//! - Postgres's `COMMIT PREPARED` and `ROLLBACK PREPARED`, whose `PREPARE TRANSACTION` isn't built here;
 //! - MySQL's executable comment `/*! … */` anywhere outside a string or another comment (`text::hint`): the parser reads
 //!   its words as code and Postgres and DuckDB as a comment, so `SELECT /*! 1 + */ 2` would be 3, and the `DROP` of
 //!   `SELECT 1 /*! ; DROP TABLE t */` a statement of its own.
@@ -45,6 +46,8 @@ pub(crate) fn user_variable(v: &str) -> String { format!("SET @{v} is MySQL's fo
 static REFUSED: &[Refused] = &[
     theirs(&["PRAGMA"], "PRAGMA table_info('orders')"),
     theirs(&["UPSERT"], "UPSERT INTO orders VALUES (1, 'new')"),
+    theirs(&["COMMIT", "PREPARED"], "COMMIT PREPARED 'order-5'"),
+    theirs(&["ROLLBACK", "PREPARED"], "ROLLBACK PREPARED 'order-5'"),
     theirs(&["CREATE", "EXTENSION"], "CREATE EXTENSION IF NOT EXISTS pg_trgm"),
     theirs(&["CREATE", "STREAM"], "CREATE STREAM orders_stream ON TABLE orders"),
     theirs(&["CREATE", "OR", "REPLACE", "STREAM"], "CREATE OR REPLACE STREAM orders_stream ON TABLE orders"),
@@ -144,7 +147,7 @@ pub(crate) fn skip_locked_pass() -> crate::passes::Pass {
 }
 
 /// Refused (0A000) when a statement of `sql` says SKIP LOCKED, as words (in a string or a comment, or quoted, they are not).
-/// Outside a transaction a locking read is a plain read, but nothing skips a locked row here, whatever the session.
+/// Nothing skips a locked row here, whatever the session.
 fn skip_locked(sql: &str) -> anyhow::Result<()> {
     let Some(tokens) = crate::text::tokens(sql) else { return Ok(()) }; // (the parse reports it)
     match tokens.solid_refs().windows(2).any(|w| word(Some(w[0])).as_deref() == Some("SKIP") && word(Some(w[1])).as_deref() == Some("LOCKED")) {
@@ -197,7 +200,7 @@ fn refusal(sql: &str) -> Option<String> {
 fn refusal_in(sql: &str, code: &str) -> Option<String> {
     static LOOK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?is)\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify)\b|\b(?:cross|outer)\s+apply\b",
+            r"(?is)\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify|using)\b|\b(?:cross|outer)\s+apply\b",
             r"|\]\s*\.|\.\s*\[|\[dbo\]|\b(?:from|join|into|update|table)\s+\[",
             r"|\boutput\s+(?:inserted|deleted)\s*\.|\bflatten\s*\(\s*input\b|\b(?:database|schema|user|current_user|session_user|system_user)\s*\(\s*\)",
             r"|\boption\s*\(|\b(?:un)?pivot\b[^;]*\bin\s*\(\s*\["))
@@ -399,6 +402,10 @@ fn clauses(s: &[Token]) -> Option<String> {
             match w(after).as_deref() {
                 Some("CHANGE") => Some(format!("ALTER TABLE … CHANGE is MySQL's: write ALTER TABLE {t} RENAME COLUMN a TO b, then ALTER TABLE {t} ALTER COLUMN b TYPE type")),
                 Some("MODIFY") => Some(format!("ALTER TABLE … MODIFY is MySQL's: write ALTER TABLE {t} ALTER COLUMN c TYPE type (SET NOT NULL, SET DEFAULT v; AFTER b or FIRST moves it)")),
+                // (Postgres's USING on a change of type: read where it says what TYPE does by itself, `friendly::own_cast`)
+                Some("ALTER") => (after..s.len()).find(|&i| is(i, "USING") && (after..i).any(|k| is(k, "TYPE")) && crate::friendly::own_cast(s, i).is_none()).map(|_| {
+                    format!("ALTER COLUMN … TYPE … USING takes the column's own cast, as TYPE makes it (USING c::type): for another value write ALTER TABLE {t} ADD COLUMN new type, then UPDATE {t} SET new = …")
+                }),
                 _ => None,
             }
         }
@@ -465,6 +472,7 @@ fn headed(s: &[Token]) -> Option<String> {
                     .then(|| format!("SET {option} is SQL Server's, and nothing here reads it: a setting is SET name = value, and SHOW ALL lists them"))
             }
         },
+        "COMMIT" | "ROLLBACK" if is(1, "PREPARED") => Some(format!("{first} PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write {first} in the session that began it")),
         "PREPARE" if is(2, "FROM") => Some(format!("PREPARE … FROM is MySQL's: write PREPARE {} AS statement, with $1, $2 … for its ? marks", w(1).map_or("name".into(), |n| n.to_lowercase()))),
         "DECLARE" => match s.get(1) {
             Some(Token::Word(v)) if v.value.starts_with('@') => {
@@ -520,6 +528,8 @@ mod tests {
         assert!(said("UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.tags = 'uk'").starts_with("UPDATE … JOIN … SET is MySQL's: write UPDATE orders SET … FROM other"));
         assert!(said("ALTER TABLE t_case_401 CHANGE COLUMN flag is_flagged TINYINT(1)").contains("RENAME COLUMN a TO b, then ALTER TABLE t_case_401 ALTER COLUMN b TYPE type"));
         assert!(said("ALTER TABLE s.t MODIFY note TEXT").contains("ALTER TABLE s.t ALTER COLUMN c TYPE type"));
+        assert!(said("ALTER TABLE s.t ALTER COLUMN c TYPE BIGINT USING length(c)").contains("ALTER TABLE s.t ADD COLUMN new type"));
+        assert!(said("ALTER TABLE t ALTER c TYPE INT USING (c::TEXT)::INT").starts_with("ALTER COLUMN … TYPE … USING takes the column's own cast"));
         assert!(said("SELECT c.name, x.id FROM customers AS c CROSS APPLY (SELECT TOP 1 o.id FROM orders AS o) AS x").starts_with("CROSS APPLY is SQL Server's: write CROSS JOIN LATERAL"));
         assert!(said("SELECT [o].[id] FROM [dbo].[orders] AS [o]").starts_with("[o] is SQL Server's quoting of a name: write \"o\""));
         let pivot = "SELECT * FROM (SELECT customer_id, status, amount FROM orders) AS src PIVOT (SUM(amount) FOR status IN ([paid], [shipped])) AS p";
@@ -536,6 +546,9 @@ mod tests {
         assert_eq!(said("SELECT VERSION(), DATABASE(), CURRENT_USER()"), "DATABASE() is MySQL's: write current_database()");
         assert_eq!(said("select user()"), "USER() is MySQL's: write current_user (no parentheses)");
         assert!(said("CREATE OR REPLACE STREAM orders_stream ON TABLE orders").contains("GET /watch/orders?changes=true"));
+        assert_eq!(said("commit prepared 'order-5'"), "COMMIT PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write COMMIT in the session that began it");
+        assert!(said("ROLLBACK /* now */ PREPARED 'order-5'").starts_with("ROLLBACK PREPARED ends a transaction"));
+        assert!(refusal("COMMIT").is_none() && refusal("ROLLBACK AND CHAIN").is_none());
     }
 
     #[test]
@@ -582,7 +595,7 @@ mod tests {
             "DESCRIBE customers", "DESC customers", "EXPLAIN VERBOSE SELECT 1", "EXPLAIN FORMAT tree SELECT 1", "SHOW TABLES", "SHOW search_path", "SELECT 'show tables dropped' AS s", "CREATE OR REPLACE VIEW v AS SELECT 1", "CREATE OR ALTER TABLE t (a INT)",
             "CREATE UNIQUE INDEX i ON t (a)", "SET search_path = s", "SET TIME ZONE 'UTC'", "PREPARE p AS SELECT $1", "DECLARE $x = 5", "DECLARE $n BIGINT DEFAULT 3", "DECLARE PARAMETER $top BIGINT DEFAULT 3", "DECLARE c CURSOR FOR SELECT 1",
             "DECLARE c NO SCROLL CURSOR WITH HOLD FOR SELECT x DEFAULT FROM t", "DELETE FROM t USING o WHERE t.id = o.id", "UPDATE t SET a = 1 FROM o WHERE t.id = o.id",
-            "UPDATE t SET a = (SELECT b FROM o JOIN p ON o.k = p.k LIMIT 1)", "ALTER TABLE t ALTER COLUMN change TYPE INT", "ALTER TABLE t RENAME COLUMN modify TO m",
+            "UPDATE t SET a = (SELECT b FROM o JOIN p ON o.k = p.k LIMIT 1)", "ALTER TABLE t ALTER COLUMN change TYPE INT", "ALTER TABLE t ALTER COLUMN c TYPE BIGINT USING (c::BIGINT)", "ALTER TABLE t RENAME COLUMN type TO \"using\"", "ALTER TABLE t RENAME COLUMN modify TO m",
             "SELECT l[1] FROM t", "SELECT [1, 2] AS a, x.apply FROM t x", "SELECT 'CROSS APPLY' AS s", "SELECT 1 -- SET NOCOUNT ON", "SELECT a FROM t JOIN u ON t.k = u.k",
             "INSERT OR REPLACE INTO t VALUES (1)", "CREATE OR REPLACE MACRO m(x) AS x + 1", "CREATE TEMP TABLE t (a INT)", "CREATE TEMP VIEW v AS SELECT 1", "CREATE TEMP MACRO m(x) AS x + 1", "CREATE OR REPLACE TEMPORARY FUNCTION f(x INT) RETURN x", "ALTER TABLE t ADD COLUMN after INT",
             "ALTER TABLE t ADD COLUMN first INT", "ALTER TABLE t ADD COLUMN channel VARCHAR(20) AFTER note", "ALTER TABLE t ADD c INT FIRST", "ALTER TABLE t ALTER COLUMN c AFTER b", "ALTER VIEW v ALTER COLUMN c FIRST", "ALTER MATERIALIZED VIEW m ALTER c AFTER b",

@@ -62,5 +62,22 @@ else
   rc=$try/.bashrc; [ "$(uname -s)" != Darwin ] || rc=$try/.bash_profile
   found=$(env -i HOME="$try" PATH=/usr/bin:/bin bash -c ". '$rc' && command -v pondra && pondra --version")
   [ "$(echo "$found" | head -1)" = "$try/installed/pondra" ] || { echo "the installer left pondra off PATH: $found"; exit 1; }
+  # a release: its .tar.xz where it has one, its .tar.gz where it has none (`curl` here serves the
+  # folder `release`, and the program is a line of sh)
+  if [ "$(uname -s)" = Darwin ] || command -v xz > /dev/null; then
+    mkdir -p "$try/release" "$try/serve" "$try/small"
+    printf '#!/bin/sh\necho "pondra $*"\n' > "$try/small/pondra"; chmod +x "$try/small/pondra"
+    printf '#!/bin/sh\n[ -f "%s/${2##*/}" ] || exit 22\necho "${2##*/}" >> "%s/took"; exec cp "%s/${2##*/}" "$4"\n' "$try/release" "$try" "$try/release" > "$try/serve/curl"
+    chmod +x "$try/serve/curl"
+    for kind in gz xz; do
+      name=pondra-$platform.tar.$kind
+      case $kind in gz) z=z ;; xz) z=J ;; esac
+      tar -C "$try/small" -c${z}f "$try/release/$name" pondra
+      (cd "$try/release" && rm -f SHA256SUMS && (sha256sum -- * 2>/dev/null || shasum -a 256 -- *) > "$try/sums" && mv "$try/sums" SHA256SUMS)
+      rm -f "$try/took"
+      env -u PONDRA_VERSION PATH="$try/serve:$PATH" SHELL=/bin/bash HOME="$try/hashed-home" PONDRA_INSTALL="$try/of-$kind" sh "$root/install.sh" > /dev/null
+      [ -x "$try/of-$kind/pondra" ] && [ "$(head -1 "$try/took")" = "$name" ] || { echo "install.sh took $(cat "$try/took") of a release with a .tar.$kind" >&2; exit 1; }
+    done
+  fi
 fi
 echo "packages and installer ok"

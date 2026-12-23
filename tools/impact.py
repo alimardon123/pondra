@@ -41,16 +41,19 @@ CRATE_DIRS = list(SHOWN.values())
 
 MAX_AGE_DAYS = 4
 
-# The most harness parts a run deals the sections into, side by side (build.yml's `suite`, by their measured times:
-# harness.py `shard`): a whole run's, the train's and main's, takes them all; a pull request's as many as its sections
-# fill, about `--part-secs` each. Six, from 12-15: five parts took 601-649 s of sections each (12-14) and six about 515;
-# the frames, console and docs part beside them takes 8-10 minutes.
-PARTS = 6
+# The most shards a run deals the harness's sections into (by their measured times: harness.py `shard`), and how many go
+# side by side on one machine (tools/together.py): a whole run's, the train's and main's, takes them all; a pull
+# request's as many as its sections fill, about `--part-secs` each. Six, a machine each, from 12-15 to 12-23: they waited
+# on their nodes, and four at once on 4 cores took as long as apart.
+SHARDS = 8
+BESIDE = 4
 
 
-def shards(n, **only):
-    """`n` harness parts as build.yml's suite matrix names and deals them: part k of n, its `--shard k/n`."""
-    return [{"part": f"harness, {k} of {n}", "shard": f"{k}/{n}", **only} for k in range(1, n + 1)]
+def machines(n, **only):
+    """`n` shards as build.yml's suite matrix takes them, a machine an entry: its name, and its `k/n` shards."""
+    of = -(-n // BESIDE)
+    return [{"part": f"harness, {m} of {of}", "shard": " ".join(f"{k}/{n}" for k in range(m, n + 1, of)), **only} for m in range(1, of + 1)]
+
 
 # The checks besides the harness's sections, by unit: the scripts each runs (a change to one runs the unit). The suite's
 # part without a shard (build.yml `suite`), upgrade.yml's steps and resilience.yml's parts.
@@ -925,7 +928,7 @@ def select(a):
 
 def plan(a):
     """select's JSON (stdin) as build.yml's plan says it: the harness's parts, the suite's other part's units, upgrade's
-    legs and units, resilience's parts, and a line for the run's summary."""
+    units, resilience's parts, and a line for the run's summary."""
     p = json.loads(sys.stdin.read())
     text = open("tools/harness.py").read()
     every = sorted(sections_of(text))
@@ -945,14 +948,13 @@ def plan(a):
     why = "; ".join(p.get("why") or [])
     out = {
         "every": p["every"],
-        "harness": shards(n, **only),
+        "harness": machines(n, **only),
         "part": " ".join(part),
-        "upgrade_legs": [leg for leg, us in UPGRADE.items() if any(u in ups for u in us)],
         "upgrade_units": " ".join(ups),
         "resilience_legs": [{"name": leg, "parts": " ".join(x for x in ps if x in res)} for leg, ps in RESILIENCE_LEGS.items() if any(x in res for x in ps)],
         "summary": (f"Every check runs{f' ({why})' if why else ''}." if p["every"] else
                     f"Only what this pull request's changes reach runs, by main's coverage map of {p['map'][:9]} ({p['made']}): "
-                    f"{len(sections)} of {len(every)} harness sections (about {total} s, in {n} part{'' if n == 1 else 's'}); "
+                    f"{len(sections)} of {len(every)} harness sections (about {total} s, in {n} shard{'' if n == 1 else 's'}); "
                     f"the suite's other part: {', '.join(part) or 'nothing'}; upgrade: {', '.join(ups) or 'nothing'}; "
                     f"resilience: {', '.join(res) or 'nothing'}. The train and main run every check."
                     + (f" Whole files: {why}." if why else "")),
@@ -975,8 +977,8 @@ if __name__ == "__main__":
     s.add_argument("--main", default="HEAD^1")
     s.add_argument("--head", default="HEAD")
     pl = sub.add_parser("plan", help="select's JSON, from stdin, as build.yml's plan outputs")
-    pl.add_argument("--part-secs", type=int, default=300, help="about how long a harness part's sections take")
-    pl.add_argument("--parts", type=int, default=PARTS, help="the most harness parts")
+    pl.add_argument("--part-secs", type=int, default=300, help="about how long a harness shard's sections take")
+    pl.add_argument("--parts", type=int, default=SHARDS, help="the most harness shards")
     sub.add_parser("parts", help="a whole run's harness parts, as build.yml's suite matrix takes them (JSON)")
     a = ap.parse_args()
-    {"collect": collect, "select": select, "plan": plan, "parts": lambda a: print(json.dumps(shards(PARTS)))}[a.cmd](a)
+    {"collect": collect, "select": select, "plan": plan, "parts": lambda a: print(json.dumps(machines(SHARDS)))}[a.cmd](a)

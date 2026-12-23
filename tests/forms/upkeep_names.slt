@@ -1,0 +1,115 @@
+# ANALYZE and VACUUM name a table as any statement does: by the session's search_path, its temporary tables first. Each answer is
+# Postgres 16's (the path was not read, and a table it alone finds was refused).
+statement ok
+CREATE SCHEMA un
+
+statement ok
+CREATE TABLE un.un_orders (id BIGINT)
+
+statement ok
+CREATE TABLE public.un_public (id BIGINT)
+
+statement error 42P01
+ANALYZE un_orders
+
+statement ok
+SET search_path = un
+
+statement ok
+ANALYZE un_orders
+
+statement ok
+VACUUM un_orders
+
+statement ok
+VACUUM ANALYZE un_orders (id), public.un_public
+
+statement ok
+CREATE TEMP TABLE un_mine (id BIGINT)
+
+statement ok
+ANALYZE un_mine
+
+statement error 42P01
+ANALYZE un_public
+
+statement error 42P01
+ANALYZE public.un_orders
+
+statement ok
+SET search_path = un, public
+
+statement ok
+ANALYZE un_orders, un_public
+
+statement ok
+RESET search_path
+
+statement ok
+DROP TABLE un.un_orders
+
+statement ok
+DROP TABLE public.un_public
+
+# A session's temporary table stands over a stored view of its name, until it is dropped
+statement ok
+CREATE TABLE un_base (x INT)
+
+statement ok
+INSERT INTO un_base VALUES (1)
+
+statement ok
+CREATE VIEW un_over AS SELECT x FROM un_base
+
+statement ok
+CREATE TEMP TABLE un_over (x INT)
+
+statement ok
+INSERT INTO un_over VALUES (7), (8)
+
+query I
+SELECT x FROM un_over ORDER BY x
+----
+7
+8
+
+statement ok
+DROP TABLE un_over
+
+query I
+SELECT x FROM un_over
+----
+1
+
+statement ok
+DROP VIEW un_over
+
+statement ok
+DROP TABLE un_base
+
+# A session's own view whose table is gone is refused where it is read, and stops no statement that only says its name
+
+statement ok
+CREATE TEMP TABLE un_gone (x INT)
+
+statement ok
+CREATE TEMP VIEW un_left AS SELECT x FROM un_gone
+
+statement ok
+DROP TABLE un_gone
+
+query T
+SELECT 'un_left'
+----
+un_left
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'un_left'
+----
+0
+
+statement error
+SELECT * FROM un_left
+
+statement ok
+DROP VIEW un_left

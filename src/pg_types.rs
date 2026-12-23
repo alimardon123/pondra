@@ -15,7 +15,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::sql::sqlparser::ast::{self, Expr, Statement};
 
 use crate::pg_names;
-use crate::pg_trace::{first_arg, known, param, Known, Trace};
+use crate::pg_trace::{first_arg, known, param, Known, Place, Trace};
 pub(crate) use crate::pg_trace::{one, Ty};
 use crate::store::Lake;
 use crate::text::object;
@@ -39,17 +39,22 @@ pub fn char_field(f: Field) -> Field {
     f.with_metadata(meta)
 }
 
-/// What an answer's columns are, from its statement as written: which types they are (`columns`), and the
-/// names Postgres gives them (`pg_names::of`; None when they can't be read the same way as the columns).
+/// Which table's column each column of an answer is, where it is one as it stands (`pg_trace::Place`): RowDescription says it,
+/// and pgjdbc's updatable ResultSet and `getTableName` read it, as PHP's `getColumnMeta` does.
+pub type Places = Arc<[Option<Place>]>;
+
+/// What an answer's columns are, from its statement as written: which types they are (`columns`), the
+/// names Postgres gives them (`pg_names::of`; None when they can't be read the same way as the columns), and which tables'.
 #[derive(Default, Clone)]
 pub struct Shape {
     pub types: Vec<Option<Ty>>,
     names: Option<Vec<pg_names::Item>>,
+    pub places: Places,
 }
 
-impl From<Vec<Option<Ty>>> for Shape {
-    /// A key lookup's types (`serve::point`), with no names of their own.
-    fn from(types: Vec<Option<Ty>>) -> Self { Shape { types, names: None } }
+impl Shape {
+    /// A key lookup's (`serve::Point::shape`): its columns have no names of their own.
+    pub fn unnamed(types: Vec<Option<Ty>>, places: Places) -> Shape { Shape { types, names: None, places } }
 }
 
 /// `schema` as an answer sends it: the columns `shape` marks with a type, and each column's Postgres name in its
@@ -76,7 +81,7 @@ pub async fn stamped(lake: &Lake, stmt: &Statement, text: &str, scope: &crate::r
         return schema.clone();
     }
     let known = known(&crate::host::Asking::of(lake, scope), stmt).await; // (names and types, traced for the asker)
-    let types: Vec<Option<Ty>> = Trace::new(&known).statement(stmt).map(|c| c.into_iter().map(|(_, t)| t).collect()).unwrap_or_default();
+    let types: Vec<Option<Ty>> = Trace::new(&known).statement(stmt).map(|c| c.into_iter().map(|(_, t, _)| t).collect()).unwrap_or_default();
     marked(schema, &types)
 }
 
@@ -109,17 +114,30 @@ fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {
 }
 
 /// The shape of the answer `sql` gives: which types its columns are, in order (a query's, or a write's
-/// RETURNING; none when none is, or when it can't tell), and the Postgres names of its columns. A catalog
-/// query gets names only, as before: its types are never traced. The statement is parsed once for both.
+/// RETURNING; none when none is, or when it can't tell), the Postgres names of its columns, and which tables' they are. A
+/// catalog query gets names only, as before: its types are never traced. The statement is parsed once for all.
 pub async fn columns(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Shape {
     let Some(stmt) = one(sql) else { return Shape::default() };
     let names = pg_names::of(&stmt);
     if crate::pg_catalog::wanted(sql) {
-        return Shape { types: vec![], names };
+        return Shape { names, ..Default::default() };
     }
-    let known = known(&crate::host::Asking::of(lake, scope), &stmt).await; // (names and types, traced for the asker)
-    let types: Vec<Option<Ty>> = Trace::new(&known).statement(&stmt).map(|c| c.into_iter().map(|(_, t)| t).collect()).unwrap_or_default();
-    Shape { types, names }
+    let mut known = known(&crate::host::Asking::of(lake, scope), &stmt).await; // (names and types, traced for the asker)
+    placed(lake, &mut known, scope).await;
+    let (types, places): (Vec<_>, Vec<_>) = Trace::new(&known).statement(&stmt).unwrap_or_default().into_iter().map(|(_, t, at)| (t, at)).unzip();
+    Shape { types, names, places: places.into() }
+}
+
+/// Gives the columns of `known`'s relations their places in Postgres's catalog, as `scope` reads it there: a view's are the
+/// view's own, as Postgres says them.
+async fn placed(lake: &Lake, known: &mut Known, scope: &crate::rights::Scope) {
+    for (name, cols) in known.iter_mut() {
+        let Some(cols) = cols else { continue };
+        let Some(oid) = crate::pg_catalog::relation_oid(lake, name, scope).await else { continue };
+        for ((_, _, at), n) in cols.iter_mut().zip(1..) {
+            *at = Some((oid, n));
+        }
+    }
 }
 
 /// `columns`, kept by the statement's text and its asker while the catalog stays at the version it was traced at, as
@@ -170,7 +188,7 @@ impl Shape {
     /// About what it holds, as `Shapes` charges it.
     fn bytes(&self) -> usize {
         let named = |i: &pg_names::Item| 32 + match i { pg_names::Item::Named(n) => n.len(), pg_names::Item::Spread => 0 };
-        self.types.len() * 32 + self.names.as_ref().map_or(0, |n| n.iter().map(named).sum())
+        self.types.len() * 32 + std::mem::size_of_val(&*self.places) + self.names.as_ref().map_or(0, |n| n.iter().map(named).sum())
     }
 }
 
@@ -187,11 +205,12 @@ impl crate::lake_state::LakeState for Shapes {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn crate::ledger::Charged>> { Some(self.0.clone()) }
 }
 
-/// Which of `sql`'s parameters are uuids or jsonbs, by their number less one (`$1` is 0), with that type. A uuid: one cast
+/// Which of `sql`'s parameters are uuids, jsons or jsonbs, by their number less one (`$1` is 0), with that type. A uuid: one cast
 /// to uuid, one a uuid column is compared with in any expression (a WHERE, a join's ON, an item, a CASE), an INSERT's
 /// value for a uuid column, an UPDATE's `SET c = $1`. A jsonb: one a jsonb column is compared with by equality, as its
-/// string would be read as jsonb's text (`Trace::jsonb_string`).
-pub async fn params(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Vec<(usize, Ty)> {
+/// string would be read as jsonb's text (`Trace::jsonb_string`). With `written`, for a Describe, also those a json or jsonb
+/// column takes (`Trace::json_params`), whose text the write reads as well untyped.
+pub async fn params(lake: &Lake, sql: &str, scope: &crate::rights::Scope, written: bool) -> Vec<(usize, Ty)> {
     if !sql.contains('$') {
         return vec![];
     }
@@ -207,7 +226,8 @@ pub async fn params(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Vec
         ControlFlow::<()>::Continue(())
     });
     let uuids = t.params.into_inner().into_iter().map(|i| (i, Ty::Uuid));
-    uuids.chain(t.jsonb_params.into_inner().into_iter().map(|i| (i, Ty::Jsonb))).collect()
+    let json = t.json_params.into_inner().into_iter().filter(|_| written);
+    uuids.chain(t.jsonb_params.into_inner().into_iter().map(|i| (i, Ty::Jsonb))).chain(json).collect()
 }
 
 /// `sql` parsed, with the columns of every table and view it names. None for one with nothing to trace:
