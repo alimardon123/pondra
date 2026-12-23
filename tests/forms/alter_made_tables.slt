@@ -433,3 +433,78 @@ SELECT * FROM amt_z
 
 statement ok
 DROP TABLE amt_parent
+
+# A UNIQUE's values are the table's: a table dropped and made again under its name has none of the old one's.
+statement ok
+CREATE TABLE amt_u (id BIGINT PRIMARY KEY, c BIGINT UNIQUE)
+
+statement ok
+INSERT INTO amt_u VALUES (1, 5)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement error 23505
+INSERT INTO amt_u VALUES (2, 5)
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+DROP TABLE amt_u
+
+statement ok
+CREATE TABLE amt_u (id BIGINT PRIMARY KEY, c BIGINT UNIQUE)
+
+statement ok
+INSERT INTO amt_u VALUES (2, 5)
+
+statement ok
+ROLLBACK TO s
+
+statement error 23505
+INSERT INTO amt_u VALUES (2, 5)
+
+statement ok
+ROLLBACK
+
+# A DROP CONSTRAINT refused for the key that rests on it has done nothing of what the transaction kept before it.
+statement ok
+CREATE TABLE amt_v (c BIGINT REFERENCES amt_u (c))
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE amt_w (a BIGINT)
+
+statement error 2BP01
+ALTER TABLE amt_u DROP CONSTRAINT amt_u_c_key
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+SELECT * FROM amt_w
+
+# (and with the key's table dropped first it goes)
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE amt_v
+
+statement ok
+ALTER TABLE amt_u DROP CONSTRAINT amt_u_c_key
+
+statement ok
+COMMIT
+
+statement ok
+INSERT INTO amt_u VALUES (2, 5)
+
+statement ok
+DROP TABLE amt_u

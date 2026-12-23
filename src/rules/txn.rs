@@ -147,6 +147,12 @@ pub fn rule_pending(name: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("this DDL runs at once, and before it the constraints this transaction adds to {name}, which rows of {name} break until the COMMIT that changes them: run it after COMMIT"))
 }
 
+/// DDL that runs at once in a transaction that renamed a table it made since one of its savepoints (0A000): the table would be there under
+/// its new name, and a ROLLBACK TO would make it again under the old.
+pub fn renamed_since_savepoint() -> anyhow::Error {
+    crate::codes::coded("0A000", "this DDL runs at once, and before it the table this transaction made and renamed since a savepoint: RELEASE the savepoint first, or run it after COMMIT")
+}
+
 /// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,
 /// "the RENAME of a to b, …").
 pub fn ran_before_write(table: &str, ran: &str) -> String {

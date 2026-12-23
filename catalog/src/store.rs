@@ -1648,14 +1648,16 @@ impl TableMeta {
 
     /// What a row must be to be written at all, as one number: the CHECKs' conditions, the columns that are NOT NULL, which
     /// have no ids of their own (`rule_ids`), and each column's length or digits (`name\x01varchar(n)`, `name\x01timestamp(3)`, so
-    /// it never hashes as a NOT NULL of the same name does). 0 with none.
+    /// it never hashes as a NOT NULL of the same name does). Beside a CHECK, which column each renamed one is (`name\x02stored`), as
+    /// its condition says names that may move to other columns. 0 with none.
     pub fn held_to(&self) -> u64 {
         // (asked for every part of a commit: nothing is allocated)
         let live = || self.list().columns.iter().filter(|c| !c.dropped);
         let checks = self.checks.iter().flat_map(|(_, cond)| cond.bytes().chain([0]));
         let given = live().filter(|c| c.not_null).flat_map(|c| c.stored_name().bytes().chain([0]));
         let long = live().filter_map(|c| Some((c.stored_name(), c.held.as_deref().filter(|h| crate::type_names::length(h).is_some() || crate::type_names::rounded_to(h).is_some())?)));
-        let mut said = checks.chain(given).chain(long.flat_map(|(c, held)| c.bytes().chain([1]).chain(held.bytes()).chain([0]))).peekable();
+        let renamed = live().filter(|c| !self.checks.is_empty() && c.stored_name() != c.name).flat_map(|c| c.name.bytes().chain([2]).chain(c.stored_name().bytes()).chain([0]));
+        let mut said = checks.chain(given).chain(long.flat_map(|(c, held)| c.bytes().chain([1]).chain(held.bytes()).chain([0]))).chain(renamed).peekable();
         match said.peek() {
             None => 0,
             Some(_) => crate::text::fnv_of(said),

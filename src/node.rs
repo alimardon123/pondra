@@ -17386,6 +17386,85 @@ mod tests {
         .await
     }
 
+    /// A script's transaction whose COMMIT was refused is run whole when its job is sent again: the table it made, altered and filled
+    /// is written before the rest of the COMMIT, under marks of its own, which don't say that the whole went in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_named_jobs_transaction_runs_again_after_its_commit_was_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let send = async || {
+                let how = crate::statement::How { job: Some("m1"), ..crate::statement::How::NONE };
+                let sql = "BEGIN; CREATE TABLE t (id BIGINT PRIMARY KEY); ALTER TABLE t ADD COLUMN c BIGINT; INSERT INTO t VALUES (1, 2); SELECT pg_sleep(1); COMMIT".into();
+                let req = crate::routines::Request { sql, ..Default::default() };
+                crate::statement::run(&app, req, how, crate::routines::Who::signed(node.clone(), node.role, false), crate::answer::Takes::Rows).await.map(drop)
+            };
+            let other = async {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                node_write(&app, &node, "CREATE TABLE t (z BIGINT)", None).await
+            };
+            let (first, other) = tokio::join!(send(), other);
+            other.unwrap();
+            refused(first, "42P07"); // (its name was taken as it waited)
+            node_write(&app, &node, "DROP TABLE t", None).await.unwrap();
+            for _ in 0..2 {
+                send().await.unwrap(); // (the second time it is in: a duplicate)
+                assert_eq!(run_sql(&app, &node, "SELECT string_agg(id || ' ' || c, ', ') FROM t").await.unwrap(), "1 2");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A column that takes another's name in a transaction is the column the COMMIT looks at: a CHECK added again in the same words is held
+    /// to its rows, which another session wrote meanwhile, and a key's rows are told apart by the name the lake has for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_that_took_anothers_name_is_the_one_a_commit_looks_at() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, c BIGINT CHECK (c > 0), c_new BIGINT)").await.unwrap();
+            run("INSERT INTO t VALUES (1, 1, 1)").await.unwrap();
+            let s = "names-1";
+            for sql in ["BEGIN", "ALTER TABLE t DROP COLUMN c", "ALTER TABLE t RENAME COLUMN c_new TO c", "ALTER TABLE t ADD CHECK (c > 0)"] {
+                in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            run("INSERT INTO t VALUES (2, 1, -5)").await.unwrap(); // (the old c holds its CHECK)
+            refused(in_session(&app, s, "COMMIT").await, "23514");
+            for sql in ["BEGIN", "UPDATE t SET c = 7 WHERE id = 1", "ALTER TABLE t RENAME COLUMN id TO uid", "ALTER TABLE t RENAME COLUMN c TO d"] {
+                in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            run("INSERT INTO t VALUES (9, 9, 9)").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap(); // (another row's key: nothing they share)
+            assert_eq!(run_sql(&app, &node, "SELECT string_agg(uid || ' ' || d, ', ' ORDER BY uid) FROM t").await.unwrap(), "1 7, 2 1, 9 9");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// DDL that runs at once, and what the transaction kept before it, is refused while a savepoint has a table it made by the name it had
+    /// before a RENAME: a ROLLBACK TO would make it again beside the one that ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ddl_at_once_waits_for_no_savepoint_from_before_a_rename() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let s = "past-1";
+            for sql in ["BEGIN", "CREATE TABLE a (x BIGINT)", "SAVEPOINT s", "ALTER TABLE a RENAME TO b"] {
+                in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(in_session(&app, s, "CREATE VIEW v AS SELECT 1 AS x").await, "0A000");
+            in_session(&app, s, "ROLLBACK TO s").await.unwrap();
+            in_session(&app, s, "CREATE VIEW v AS SELECT 1 AS x").await.unwrap(); // (the table is what the savepoint has it as)
+            in_session(&app, s, "COMMIT").await.unwrap();
+            let tables = "SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM information_schema.tables WHERE table_name IN ('a', 'b', 'v')";
+            assert_eq!(run_sql(&app, &node, tables).await.unwrap(), "a v");
+            marks.abort();
+        }
+        .await
+    }
+
     /// The actions of one ALTER TABLE are kept as one, in a transaction and in none: `ADD COLUMN d, ADD UNIQUE (c)` where two rows
     /// share a `c` is refused (23505), and the table has no column d.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -19304,7 +19383,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t SELECT i FROM generate_series(1, 300000) g(i)").await.unwrap();
             let checks = async || app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap().checks.len();
             {
-                let mut alter = std::pin::pin!(run_sql(&app, &node, "ALTER TABLE t ADD CONSTRAINT slow CHECK (length(md5(repeat(a::TEXT, 200))) > 0 AND a < 0)"));
+                let mut alter = std::pin::pin!(run_sql(&app, &node, "ALTER TABLE t ADD CONSTRAINT slow CHECK (length(md5(repeat(a::TEXT, 2000))) > 0 AND a < 0)"));
                 while checks().await == 0 {
                     assert!(tokio::time::timeout(std::time::Duration::from_millis(1), alter.as_mut()).await.is_err(), "stopped as it looks at the rows");
                 }

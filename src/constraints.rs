@@ -1195,11 +1195,13 @@ pub(crate) fn unruled(m: &mut TableMeta, name: &str) -> Option<Vec<String>> {
 }
 
 /// The rules `m` (a table's entry as a COMMIT or an ALTER leaves it) has that `now` (the lake's) hasn't, by SQL's names: a NOT NULL on a
-/// column `now` doesn't hold so, a CHECK it hasn't, an enforced UNIQUE it hasn't. Compared by stored column, which a rename keeps, so a
-/// rule the lake already has is never looked at again; one `m` dropped again is in neither.
+/// column `now` doesn't hold so, a CHECK it hasn't, an enforced UNIQUE it hasn't. Compared by stored column, which a rename keeps: a rule
+/// the lake already has is never looked at again, and one of the same words over a column that took another's name is; one `m` dropped
+/// again is in neither.
 pub(crate) fn rules_new(m: &TableMeta, now: &TableMeta) -> Vec<Rule> {
     let nulls = m.live().filter(|(s, _, _)| m.col(s).is_some_and(|c| c.not_null) && !now.col(s).is_some_and(|c| c.not_null)).map(|(_, n, _)| Rule::NotNull(n.to_string()));
-    let checks = m.checks.iter().filter(|(n, e)| !now.checks.iter().any(|(on, oe)| on == n && oe == e)).map(|(n, e)| Rule::Check(n.clone(), e.clone()));
+    let stored = |t: &TableMeta, e: &str| crate::rules::alter::check_by_stored(e, t.live().map(|(s, n, _)| (n, s)));
+    let checks = m.checks.iter().filter(|(n, e)| !now.checks.iter().any(|(on, oe)| on == n && stored(now, oe) == stored(m, e))).map(|(n, e)| Rule::Check(n.clone(), e.clone()));
     let uniques = m.constraints.iter().filter(|c| c.is_checked_unique() && !now.constraints.iter().any(|o| o.is_checked_unique() && o.name == c.name && o.columns == c.columns)).map(|c| {
         let columns = c.columns.iter().map(|s| m.name_of(s).to_string()).collect();
         Rule::Key(Constraint { columns, ..c.clone() })
