@@ -335,7 +335,7 @@ fn entries(key: &DataType) -> FieldRef {
 
 /// The largest value of `t`, the key of the values in no bin (DuckDB's: INTEGER 2147483647, text '', DATE 9999-12-31); a type
 /// without one is refused (42883).
-fn largest(t: &DataType) -> Result<ScalarValue> {
+pub(crate) fn largest(t: &DataType) -> Result<ScalarValue> {
     Ok(match t {
         DataType::Int8 => ScalarValue::Int8(Some(i8::MAX)),
         DataType::Int16 => ScalarValue::Int16(Some(i16::MAX)),
@@ -351,6 +351,15 @@ fn largest(t: &DataType) -> Result<ScalarValue> {
         DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(String::new())),
         _ => return Err(refuse("42883", format!("histogram_exact takes a whole number, a DOUBLE, a DATE or text, not {t}"))),
     })
+}
+
+/// The bins a histogram aggregate reads from the literal list its second argument is, as the list's own values (`who` names
+/// the aggregate in the refusals): a list that is not a literal, or is NULL, is refused (22023).
+pub(crate) fn literal_bins(args: &AccumulatorArgs, who: &str) -> Result<ArrayRef> {
+    match literal(&args.exprs[1], &format!("{who}'s bins"))? {
+        ScalarValue::List(l) if l.len() == 1 && l.is_valid(0) => Ok(l.value(0)),
+        _ => Err(refuse("22023", format!("{who}'s bins must be a literal list"))),
+    }
 }
 
 /// `histogram_exact(x, bins)`: a MAP of x's type to UBIGINT, from each bin (a literal list, in the bins' order) to how many x
@@ -373,10 +382,7 @@ impl AggregateUDFImpl for HistogramExact {
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let key = args.expr_fields[0].data_type().clone();
-        let column = match literal(&args.exprs[1], "histogram_exact's bins")? {
-            ScalarValue::List(l) if l.len() == 1 && l.is_valid(0) => crate::order_keys::zeroed(&cast(&l.value(0), &key)?), // (a bin of -0.0 is 0.0's, as `=` has them)
-            _ => return Err(refuse("22023", "histogram_exact's bins must be a literal list")),
-        };
+        let column = crate::order_keys::zeroed(&cast(&literal_bins(&args, "histogram_exact")?, &key)?); // (a bin of -0.0 is 0.0's, as `=` has them)
         if column.null_count() > 0 {
             return Err(refuse("22004", "histogram_exact's bin cannot be NULL"));
         }

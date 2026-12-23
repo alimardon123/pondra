@@ -889,18 +889,20 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// `string_split`, `string_split_regex` and Postgres's `regexp_split_to_array` (`split`), and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
 /// `kurtosis_pop` and `entropy`.
 mod duck {
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
+    use datafusion::arrow::array::{make_comparator, new_empty_array, Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
+    use datafusion::arrow::compute::{cast, SortOptions};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::UInt64Type;
     use datafusion::logical_expr::ReturnFieldArgs;
     use std::collections::HashMap;
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
-    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
+    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
     use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-    use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+    use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
     use std::sync::Arc;
     use pondra_base::columnar;
+    use crate::codes::refused;
 
     pub(super) fn len() -> ScalarUDF { ScalarUDF::new_from_impl(Len(Signature::any(1, Volatility::Immutable))) }
 
@@ -935,7 +937,9 @@ mod duck {
         ScalarUDF::new_from_impl(Split { how, signature: Signature::string(2, Volatility::Immutable), aliases })
     }
 
-    pub(super) fn histogram() -> AggregateUDF { AggregateUDF::from(Histogram(Signature::any(1, Volatility::Immutable))) }
+    pub(super) fn histogram() -> AggregateUDF {
+        AggregateUDF::from(Histogram(Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable)))
+    }
 
     pub(super) fn bit_not() -> ScalarUDF { ScalarUDF::new_from_impl(BitNot(Signature::any(1, Volatility::Immutable))) }
 
@@ -1172,7 +1176,7 @@ mod duck {
     }
 
     /// DuckDB's `histogram(x)`: a MAP of each value to how many rows hold it, the values in order, NULLs left out; NULL
-    /// over no value.
+    /// over no value. `histogram(x, bins)` counts the values in bins instead (`Binned`).
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct Histogram(Signature);
 
@@ -1186,15 +1190,27 @@ mod duck {
         fn name(&self) -> &str { "histogram" }
         fn signature(&self) -> &Signature { &self.0 }
         fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-            let [t] = args else { return plan_err!("histogram takes one value") };
+            let Some(t) = args.first() else { return plan_err!("histogram takes a value, and its bins if it has them") };
             Ok(DataType::Map(entries(t), false))
         }
         fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
             let DataType::Map(entries, _) = args.return_field.data_type() else { return exec_err!("histogram's answer is a MAP") };
             let DataType::Struct(pair) = entries.data_type() else { return exec_err!("histogram's entries are pairs") };
-            Ok(Box::new(Counted { key: pair[0].data_type().clone(), counts: HashMap::new() }))
+            let key = pair[0].data_type().clone();
+            if args.exprs.len() == 2 {
+                let raw = crate::duck_aggs::literal_bins(&args, "histogram")?;
+                return Ok(Box::new(Binned::new(&key, &raw)?));
+            }
+            Ok(Box::new(Counted { key, counts: HashMap::new() }))
         }
-        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(counted_fields(args.name, args.input_fields[0].data_type())) }
+        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+            if args.input_fields.len() == 2 {
+                // (the counts of the bins and of the values past them, as a list, which partial counts merge by)
+                let counts = DataType::List(Arc::new(Field::new_list_field(DataType::UInt64, true)));
+                return Ok(vec![Arc::new(Field::new(format!("{}[counts]", args.name), counts, true))]);
+            }
+            Ok(counted_fields(args.name, args.input_fields[0].data_type()))
+        }
     }
 
     /// A count-by-value's state, its values and their counts as two lists (`Counted` merges them): the one state
@@ -1205,6 +1221,118 @@ mod duck {
             Arc::new(Field::new(format!("{name}[keys]"), list(key), true)),
             Arc::new(Field::new(format!("{name}[counts]"), list(&DataType::UInt64), true)),
         ]
+    }
+
+    /// `histogram(x, bins)`'s accumulator, DuckDB's: each bin of the list counts the values above the bin before it and at or
+    /// under it, the bins in order and with no repeats; the values past the last bin count under the greatest value of the type
+    /// (`greatest`). A value that is NaN is in the first bin. Its state is the counts, so partial counts merge.
+    #[derive(Debug)]
+    struct Binned {
+        key: DataType,
+        bins: Vec<ScalarValue>,
+        bin_keys: ArrayRef,
+        greatest: ScalarValue,
+        counts: Vec<u64>,
+    }
+
+    impl Binned {
+        /// The bins over `raw` (the list's values as they are): cast to x's type, a fraction rounded to the nearest whole number
+        /// half away from zero where that type is an integer (DuckDB's cast), sorted, without repeats. A NULL bin is 22004.
+        fn new(key: &DataType, raw: &ArrayRef) -> Result<Self> {
+            let whole = key.is_integer() && (raw.data_type().is_floating() || raw.data_type().is_decimal());
+            let raw = match whole {
+                true => {
+                    let f = cast(raw, &DataType::Float64)?;
+                    Arc::new(f.as_primitive::<Float64Type>().unary::<_, Float64Type>(f64::round)) as ArrayRef
+                }
+                false => raw.clone(),
+            };
+            let bins = crate::order_keys::zeroed(&cast(&raw, key)?);
+            if bins.null_count() > 0 {
+                return Err(refused("22004", "histogram's bin cannot be NULL"));
+            }
+            let mut sorted: Vec<ScalarValue> = (0..bins.len()).map(|i| ScalarValue::try_from_array(&bins, i)).collect::<Result<_>>()?;
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            sorted.dedup();
+            let bin_keys = match sorted.is_empty() {
+                true => new_empty_array(key),
+                false => ScalarValue::iter_to_array(sorted.clone())?,
+            };
+            let counts = vec![0; sorted.len() + 1];
+            Ok(Binned { key: key.clone(), bins: sorted, bin_keys, greatest: greatest(key)?, counts })
+        }
+    }
+
+    /// The key of the values past the last bin: the greatest value of the type, which a DATE's and a TIMESTAMP's is their
+    /// infinity (as DuckDB has it), and `largest`'s for the other types (`histogram_exact`'s).
+    fn greatest(t: &DataType) -> Result<ScalarValue> {
+        Ok(match t {
+            DataType::Date32 => ScalarValue::Date32(Some(i32::MAX)),
+            DataType::Timestamp(TimeUnit::Second, tz) => ScalarValue::TimestampSecond(Some(i64::MAX), tz.clone()),
+            DataType::Timestamp(TimeUnit::Millisecond, tz) => ScalarValue::TimestampMillisecond(Some(i64::MAX), tz.clone()),
+            DataType::Timestamp(TimeUnit::Microsecond, tz) => ScalarValue::TimestampMicrosecond(Some(i64::MAX), tz.clone()),
+            DataType::Timestamp(TimeUnit::Nanosecond, tz) => ScalarValue::TimestampNanosecond(Some(i64::MAX), tz.clone()),
+            _ => crate::duck_aggs::largest(t).map_err(|_| refused("42883", format!("histogram takes a whole number, a DOUBLE, a DATE, a TIMESTAMP or text, not {t}")))?,
+        })
+    }
+
+    /// Whether `a`'s value at `i` is a NaN (a float's only; any other type's values are never).
+    fn is_nan(a: &ArrayRef, i: usize) -> bool {
+        match a.data_type() {
+            DataType::Float64 => a.as_primitive::<Float64Type>().value(i).is_nan(),
+            DataType::Float32 => a.as_primitive::<Float32Type>().value(i).is_nan(),
+            _ => false,
+        }
+    }
+
+    impl Accumulator for Binned {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            let x = &crate::order_keys::zeroed(&values[0]);
+            let cmp = make_comparator(&crate::order_keys::keys(x)?, &crate::order_keys::keys(&self.bin_keys)?, SortOptions::default())?;
+            let bins = self.bins.len();
+            for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
+                // (the first bin that is at or over the value, found by halves; past them all, the values past the last bin)
+                let (mut low, mut high) = (0, if is_nan(x, i) { 0 } else { bins });
+                while low < high {
+                    let mid = (low + high) / 2;
+                    if cmp(i, mid) == std::cmp::Ordering::Greater { low = mid + 1 } else { high = mid }
+                }
+                self.counts[low] += 1;
+            }
+            Ok(())
+        }
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            let lists = states[0].as_list::<i32>();
+            for row in (0..lists.len()).filter(|&r| lists.is_valid(r)) {
+                let counts = lists.value(row);
+                for (c, n) in self.counts.iter_mut().zip(counts.as_primitive::<UInt64Type>().values().iter()) {
+                    *c += *n;
+                }
+            }
+            Ok(())
+        }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            let items: Vec<ScalarValue> = self.counts.iter().map(|n| ScalarValue::UInt64(Some(*n))).collect();
+            Ok(vec![ScalarValue::List(ScalarValue::new_list_nullable(&items, &DataType::UInt64))])
+        }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            if self.counts.iter().all(|c| *c == 0) {
+                return ScalarValue::try_from(&DataType::Map(entries(&self.key), false));
+            }
+            let n = self.bins.len();
+            let mut tally: Vec<(ScalarValue, u64)> = self.bins.iter().cloned().zip(self.counts.iter().copied()).collect();
+            if self.counts[n] > 0 {
+                tally.push((self.greatest.clone(), self.counts[n]));
+            }
+            let len = tally.len() as i32;
+            let (keys, counts): (Vec<ScalarValue>, Vec<u64>) = tally.into_iter().unzip();
+            let entries = entries(&self.key);
+            let DataType::Struct(pair) = entries.data_type() else { return exec_err!("histogram's entries are pairs") };
+            let columns: Vec<ArrayRef> = vec![ScalarValue::iter_to_array(keys)?, Arc::new(UInt64Array::from(counts))];
+            let pairs = StructArray::try_new(pair.clone(), columns, None)?;
+            let map = MapArray::try_new(entries.clone(), OffsetBuffer::new(vec![0, len].into()), pairs, None, false)?;
+            Ok(ScalarValue::Map(Arc::new(map)))
+        }
     }
 
     #[derive(Debug)]
@@ -2129,6 +2257,46 @@ mod tests {
             let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
             assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
         }
+    }
+
+    /// The first column's first value as text, over one engine's session.
+    async fn first_text(sql: &str) -> String {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
+        datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap()
+    }
+
+    /// DuckDB's `histogram(x, bins)`: a bin counts the values above the one before it and at or under it, the bins cast to x's
+    /// type (1.5 is 2 for an INTEGER), sorted, repeats dropped; the values past the last bin count under the type's greatest
+    /// value; a value that is NaN is in the first bin; no value at all is NULL.
+    #[tokio::test]
+    async fn histogram_counts_each_bin_and_the_values_past_them() {
+        // (DuckDB 2.0: {1=2, 2=1, 5=2, 2147483647=1})
+        let ints = "FROM (VALUES (CAST(0 AS INTEGER)), (1), (2), (3), (5), (6)) t(x)";
+        assert_eq!(first_text(&format!("SELECT map_keys(histogram(x, [1, 2, 5])) {ints}")).await, "[1, 2, 5, 2147483647]");
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [1, 2, 5])) {ints}")).await, "[2, 1, 2, 1]");
+        // (DuckDB: {2=3, 5=2, 2147483647=1}: 1.5 is 2 for an INTEGER, and the repeat of 2 goes)
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [1.5, 2, 5])) {ints}")).await, "[3, 2, 1]");
+        // (DuckDB: {1=1, 2=1, 5=2, 2147483647=1}: the bins sorted, the repeat of 2 dropped)
+        assert_eq!(first_text("SELECT map_values(histogram(x, [5, 2, 2, 1])) FROM (VALUES (1), (2), (3), (5), (6)) t(x)").await, "[1, 1, 2, 1]");
+        // (DuckDB: {2020-01-02=2, 2020-01-05=0, infinity=1})
+        let dates = "FROM (VALUES (DATE '2020-01-01'), (DATE '2020-01-09'), (DATE '2020-01-02')) t(x)";
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [DATE '2020-01-02', DATE '2020-01-05'])) {dates}")).await, "[2, 0, 1]");
+        // (DuckDB: {'1'=1, '2'=2, '5'=0, ''=1}: strings compare as text, and the greatest text is the empty one)
+        let texts = "FROM (VALUES ('1'), ('10'), ('2'), ('abc')) t(x)";
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, ['1', '2', '5'])) {texts}")).await, "[1, 2, 0, 1]");
+        // (DuckDB: {1=0, 2=0, 2147483647=1} for 3)
+        assert_eq!(first_text("SELECT map_values(histogram(x, [1, 2])) FROM (VALUES (3)) t(x)").await, "[0, 0, 1]");
+        assert_eq!(first_text("SELECT map_keys(histogram(x, [0, 2])) FROM (VALUES (0), (-1), (2)) t(x)").await, "[0, 2]");
+        assert_eq!(first_text("SELECT map_values(histogram(x, [])) FROM (VALUES (1), (2)) t(x)").await, "[2]");
+        let no_value = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let batches = crate::engine::sql(&no_value, "SELECT histogram(x, [1, 2]) FROM (SELECT 1 AS x WHERE false) t").await.unwrap().collect().await.unwrap();
+        assert!(batches[0].column(0).is_null(0));
+        let refusal = match crate::engine::sql(&no_value, "SELECT histogram(x, [1, NULL, 5]) FROM (VALUES (1)) t(x)").await {
+            Err(e) => format!("{e:#}"),
+            Ok(df) => df.collect().await.unwrap_err().to_string(),
+        };
+        assert!(refusal.contains("histogram's bin cannot be NULL"), "{refusal}");
     }
 
     #[tokio::test]

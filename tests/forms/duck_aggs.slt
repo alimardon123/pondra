@@ -293,6 +293,13 @@ SELECT avg(tz) = TIMESTAMPTZ '2020-01-01 00:00:00.000001+00' FROM (VALUES (TIMES
 ----
 true
 
+# the same on a table's rows: a GROUP BY (a group of NULLs is NULL), a window whose frame slides, and a materialized view refused
+statement ok
+CREATE TABLE stamps (id INT, g TEXT, t TIMESTAMP, d DATE, tm TIME)
+
+statement ok
+INSERT INTO stamps VALUES (1, 'a', TIMESTAMP '1960-01-01 00:00:00', DATE '1960-01-01', TIME '01:00:00.000001'), (2, 'a', TIMESTAMP '1960-01-01 00:00:00.000003', DATE '1960-01-02', TIME '01:00:00.000002'), (3, 'a', NULL, NULL, NULL), (4, 'b', TIMESTAMP '2020-01-01 00:00:00', DATE '1969-12-30', TIME '00:00:00'), (5, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', TIME '00:00:00.000003'), (6, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', NULL), (7, 'c', NULL, NULL, NULL), (8, 'c', NULL, NULL, NULL), (9, 'd', TIMESTAMP '2021-06-01 12:00:00', DATE '2021-06-01', TIME '12:00:00'), (10, 'd', TIMESTAMP '2021-06-01 12:00:00.000001', DATE '2021-06-02', TIME '12:00:00.000001')
+
 query TB
 SELECT g, avg(t) = CASE g WHEN 'a' THEN TIMESTAMP '1960-01-01 00:00:00.000002' WHEN 'b' THEN TIMESTAMP '2020-01-01 00:00:00.000002' ELSE TIMESTAMP '2021-06-01 12:00:00' END FROM stamps GROUP BY g ORDER BY g
 ----
@@ -300,13 +307,6 @@ a true
 b true
 c NULL
 d true
-
-# the same on a table's rows: a GROUP BY (a group of NULLs is NULL), a window whose frame slides, and a materialized view refused
-statement ok
-CREATE TABLE stamps (id INT, g TEXT, t TIMESTAMP, d DATE, tm TIME)
-
-statement ok
-INSERT INTO stamps VALUES (1, 'a', TIMESTAMP '1960-01-01 00:00:00', DATE '1960-01-01', TIME '01:00:00.000001'), (2, 'a', TIMESTAMP '1960-01-01 00:00:00.000003', DATE '1960-01-02', TIME '01:00:00.000002'), (3, 'a', NULL, NULL, NULL), (4, 'b', TIMESTAMP '2020-01-01 00:00:00', DATE '1969-12-30', TIME '00:00:00'), (5, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', TIME '00:00:00.000003'), (6, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', NULL), (7, 'c', NULL, NULL, NULL), (8, 'c', NULL, NULL, NULL), (9, 'd', TIMESTAMP '2021-06-01 12:00:00', DATE '2021-06-01', TIME '12:00:00'), (10, 'd', TIMESTAMP '2021-06-01 12:00:00.000001', DATE '2021-06-02', TIME '12:00:00.000001')
 
 query BB
 SELECT avg(d) = TIMESTAMP '1969-12-30 16:00:00', avg(tm) = TIME '00:00:00.000001' FROM stamps WHERE g = 'b'
@@ -328,3 +328,85 @@ SELECT i, avg(t) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = CA
 
 statement error kept in parts of numbers alone
 CREATE MATERIALIZED VIEW stamp_means AS SELECT g, avg(t) AS a, count(*) AS n FROM stamps GROUP BY g
+# DuckDB's histogram(x, bins) (dialect_fns.rs): each bin counts the values above the one before it and at or under it; the
+# values past the last bin count under the greatest value of the type; a bin list is cast to x's type, 1.5 an INTEGER's 2
+query T
+SELECT map_keys(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[1, 2, 5, 2147483647]
+
+statement ok
+DROP TABLE stamps
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[2, 1, 2, 1]
+
+query T
+SELECT map_values(histogram(x, [1.5, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[3, 2, 1]
+
+query T
+SELECT map_keys(histogram(x, [1.5, 2.5, -1.5, 0.5, 3.5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0)) v(x)) t
+----
+[-2, 1, 2, 3, 4]
+
+query T
+SELECT map_values(histogram(x, [1.5, 2.5, -1.5, 0.5, 3.5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0)) v(x)) t
+----
+[0, 1, 0, 0, 0]
+
+query T
+SELECT map_keys(histogram(x, [5, 2, 2, 1]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (1), (2), (3), (5), (6)) v(x)) t
+----
+[1, 2, 5, 2147483647]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (VALUES (CAST(0.5 AS DOUBLE)), (1.0), (2.0), (3.0), (5.0), (6.0)) v(x)
+----
+[2, 1, 2, 1]
+
+query T
+SELECT map_values(histogram(x, ['1', '2', '5']))::text FROM (VALUES ('1'), ('10'), ('2'), ('abc')) v(x)
+----
+[1, 2, 0, 1]
+
+query T
+SELECT map_values(histogram(x, [DATE '2020-01-02', DATE '2020-01-05']))::text FROM (VALUES (DATE '2020-01-01'), (DATE '2020-01-02'), (DATE '2020-01-03'), (DATE '2020-01-05'), (DATE '2020-01-09')) v(x)
+----
+[2, 2, 1]
+
+query T
+SELECT map_values(histogram(x, [TIMESTAMP '2020-01-02 00:00:00', TIMESTAMP '2020-01-05 00:00:00']))::text FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-02 00:00:00'), (TIMESTAMP '2020-01-09 00:00:00')) v(x)
+----
+[2, 0, 1]
+
+# a NaN is in the first bin, an infinity past the last
+query T
+SELECT map_values(histogram(x, [1, 2]))::text FROM (VALUES (CAST('nan' AS DOUBLE))) v(x)
+----
+[1, 0]
+
+query T
+SELECT map_values(histogram(x, [1, 2]))::text FROM (VALUES (CAST('inf' AS DOUBLE))) v(x)
+----
+[0, 0, 1]
+
+# no bins: every value is past them; no value at all, or NULL values only, is NULL
+query T
+SELECT map_values(histogram(x, []))::text FROM (VALUES (1), (2)) v(x)
+----
+[2]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (CAST(NULL AS INTEGER))) v(x)) t
+----
+NULL
+
+statement error 22004
+SELECT histogram(x, [1, NULL, 5]) FROM (VALUES (1)) t(x)
+
+statement error 22023
+SELECT histogram(x, NULL) FROM (VALUES (1)) t(x)

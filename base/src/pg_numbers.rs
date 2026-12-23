@@ -5,16 +5,18 @@
 //! is formatted by printf's rules, as Postgres formats it. `to_number` reads what the text has, at the template's
 //! places (`Reading`); the digits after the point that the template has no room for are cut. And whether a float's text is past
 //! its type's range (`past_range`).
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float32Array, Float64Array, Int32Array, StringBuilder};
+use datafusion::arrow::array::{make_comparator, Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float32Array, Float64Array, Int32Array, StringBuilder};
 use datafusion::arrow::array::Decimal128Builder;
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{cast, SortOptions};
 use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, Decimal256Type, Field, FieldRef, Float32Type, Float64Type, Int32Type, Int64Type};
 use datafusion::common::{Result, ScalarValue};
+use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::codes::{coded, for_datafusion, refused};
+use crate::order_keys;
 
 type Res<T> = std::result::Result<T, anyhow::Error>;
 
@@ -1166,6 +1168,104 @@ fn bucket<T: PartialOrd + Copy + std::ops::Sub<Output = T>>(x: T, low: T, high: 
 /// The bucket past the last one: `count + 1`, which an INTEGER may not hold.
 fn past(count: i32) -> Result<i32> { count.checked_add(1).ok_or_else(|| refused("22003", "integer out of range")) }
 
+/// Postgres's `width_bucket(operand, thresholds)`: how many of the thresholds the operand is at or past, as Postgres's own
+/// search finds it over the array, which is not checked to be sorted (`width_bucket(5, ARRAY[6,3,1])` is 3). The operand and
+/// the items meet in one type and compare as `order_keys` orders them. A NULL operand or array is NULL, an empty array is 0,
+/// and a NULL item or a list of lists is refused (22004, 2202E).
+pub fn width_bucket_in(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    let (x, list) = (&a[0], &a[1]);
+    if x.data_type().is_null() || list.data_type().is_null() {
+        return Ok(Arc::new(Int32Array::new_null(n)));
+    }
+    let Some(list) = list.as_list_opt::<i32>() else {
+        return Err(refused("42883", format!("function width_bucket({}, {}) does not exist: its second argument is an array", x.data_type(), list.data_type())));
+    };
+    let item = list.value_type();
+    if matches!(item, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) {
+        return Err(refused("2202E", "thresholds must be one-dimensional array"));
+    }
+    // (text meets text only: an INTEGER and a text are no common type in Postgres, though DataFusion reads the text as a number)
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let common = match text(x.data_type()) == text(&item) {
+        true => comparison_coercion(x.data_type(), &item),
+        false => None,
+    };
+    let Some(common) = common else {
+        return Err(refused("42883", format!("function width_bucket({}, {}) does not exist: the operand and the thresholds are not one type", x.data_type(), item)));
+    };
+    let (values, ends) = (list.values(), list.value_offsets());
+    let items = cast(values, &common)?;
+    let cmp = make_comparator(&order_keys::keys(&cast(x, &common)?)?, &order_keys::keys(&items)?, SortOptions::default())?;
+    let answers = (0..n)
+        .map(|i| -> Result<Option<i32>> {
+            if x.is_null(i) || list.is_null(i) {
+                return Ok(None);
+            }
+            let (start, end) = (ends[i] as usize, ends[i + 1] as usize);
+            if values.null_count() > 0 && (start..end).any(|j| values.is_null(j)) {
+                return Err(refused("22004", "thresholds array must not contain NULLs"));
+            }
+            let (mut left, mut right) = (0, end - start);
+            while left < right {
+                let mid = (left + right) / 2;
+                match cmp(i, start + mid) {
+                    std::cmp::Ordering::Less => right = mid,
+                    _ => left = mid + 1,
+                }
+            }
+            Ok(Some(i32::try_from(left).map_err(|_| refused("22003", "integer out of range"))?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(Int32Array::from(answers)))
+}
+
+/// Postgres's `scale(numeric)`: the digits after the point, which a DECIMAL's type has (its scale), 0 for a whole number
+/// and NULL for NULL. A DOUBLE or a text is refused (42883).
+pub fn scale(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    let x = &a[0];
+    if x.data_type().is_null() {
+        return Ok(Arc::new(Int32Array::new_null(n)));
+    }
+    let s = type_scale("scale", x.data_type())?;
+    Ok(Arc::new((0..n).map(|i| (!x.is_null(i)).then_some(s)).collect::<Int32Array>()))
+}
+
+/// Postgres's `min_scale(numeric)`: the least scale that loses no digit, value by value (1.50 is 1, 100.00 is 0, -1.250 is 2).
+/// A whole number's is 0, a NULL's NULL, and a DOUBLE or a text is refused (42883).
+pub fn min_scale(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    let x = &a[0];
+    if x.data_type().is_null() {
+        return Ok(Arc::new(Int32Array::new_null(n)));
+    }
+    let s = type_scale("min_scale", x.data_type())?;
+    let answers: Vec<Option<i32>> = match x.data_type() {
+        DataType::Decimal128(..) => x.as_primitive::<Decimal128Type>().iter().map(|v| v.map(|v| least_scale(i256::from_i128(v), s))).collect(),
+        DataType::Decimal256(..) => x.as_primitive::<Decimal256Type>().iter().map(|v| v.map(|v| least_scale(v, s))).collect(),
+        _ => (0..n).map(|i| (!x.is_null(i)).then_some(0)).collect(),
+    };
+    Ok(Arc::new(Int32Array::from(answers)))
+}
+
+/// The scale a type has: a DECIMAL's, and 0 for a whole number; any other type is refused (42883).
+fn type_scale(name: &str, t: &DataType) -> Result<i32> {
+    match t {
+        DataType::Decimal128(_, s) | DataType::Decimal256(_, s) => Ok(i32::from(*s)),
+        t if t.is_integer() => Ok(0),
+        t => Err(refused("42883", format!("function {name}({t}) does not exist: it takes a whole number or a DECIMAL"))),
+    }
+}
+
+/// The least scale (at most `scale`) that keeps `v`'s value: each zero at the end of its digits lets the scale drop by one.
+fn least_scale(mut v: i256, scale: i32) -> i32 {
+    let ten = i256::from_i128(10);
+    let mut places = scale;
+    while places > 0 && v.checked_rem(ten) == Some(i256::ZERO) {
+        v = v.checked_div(ten).unwrap_or(v);
+        places -= 1;
+    }
+    places
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1497,5 +1597,45 @@ mod tests {
             let arr = hex_rows(&col).expect("to_hex");
             assert_eq!(arr.as_string::<i32>().value(0), *out, "to_hex({kind} {value:?})");
         }
+    }
+
+    fn as_ints(a: &ArrayRef) -> Vec<Option<i32>> { a.as_primitive::<Int32Type>().iter().collect() }
+
+    #[test]
+    fn scale_and_min_scale_read_the_scale_of_a_decimal() {
+        // (1.50, 100.00, 1.00, 0.00 and NULL, a column of scale 2)
+        let two: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(150), Some(10000), Some(100), Some(0), None]).with_precision_and_scale(38, 2).unwrap());
+        assert_eq!(as_ints(&scale(&[two.clone()], 5).unwrap()), vec![Some(2), Some(2), Some(2), Some(2), None]);
+        assert_eq!(as_ints(&min_scale(&[two], 5).unwrap()), vec![Some(1), Some(0), Some(0), Some(0), None]);
+        // (-1.250 and 1.000, a column of scale 3)
+        let three: ArrayRef = Arc::new(Decimal128Array::from(vec![Some(-1250), Some(1000)]).with_precision_and_scale(38, 3).unwrap());
+        assert_eq!(as_ints(&min_scale(&[three], 2).unwrap()), vec![Some(2), Some(0)]);
+        let whole = column_of("int8", "7").unwrap();
+        assert_eq!(as_ints(&scale(&[whole.clone()], 1).unwrap()), vec![Some(0)]);
+        assert_eq!(as_ints(&min_scale(&[whole], 1).unwrap()), vec![Some(0)]);
+        let float = column_of("float8", "1.5").unwrap();
+        assert!(scale(&[float.clone()], 1).unwrap_err().to_string().contains("function scale(Float64) does not exist"));
+        assert!(min_scale(&[float], 1).unwrap_err().to_string().contains("function min_scale(Float64) does not exist"));
+    }
+
+    #[test]
+    fn width_bucket_over_an_array_searches_it_as_postgres_does() {
+        use datafusion::arrow::array::ListArray;
+        let lists = |rows: Vec<Option<Vec<Option<i64>>>>| -> ArrayRef { Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows)) };
+        let x: ArrayRef = Arc::new(Int64Array::from(vec![5, 5, 0, 9]));
+        let same = lists(vec![Some(vec![Some(6), Some(3), Some(1)]); 4]);
+        assert_eq!(as_ints(&width_bucket_in(&[x.clone(), same], 4).unwrap()), vec![Some(3), Some(3), Some(0), Some(3)]);
+        // (each row has its own array: [1, 3] for 2 is 1, [6] for 5 is 0)
+        let each = lists(vec![Some(vec![Some(1), Some(3)]), Some(vec![Some(6)])]);
+        assert_eq!(as_ints(&width_bucket_in(&[Arc::new(Int64Array::from(vec![2, 5])) as ArrayRef, each], 2).unwrap()), vec![Some(1), Some(0)]);
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![5.5]));
+        assert_eq!(as_ints(&width_bucket_in(&[floats, lists(vec![Some(vec![Some(1), Some(6)])])], 1).unwrap()), vec![Some(1)]);
+        let empty = lists(vec![Some(vec![])]);
+        assert_eq!(as_ints(&width_bucket_in(&[column_of("int8", "1").unwrap(), empty], 1).unwrap()), vec![Some(0)]);
+        let nothing: ArrayRef = Arc::new(Int64Array::from(vec![None::<i64>]));
+        assert_eq!(as_ints(&width_bucket_in(&[nothing, lists(vec![Some(vec![Some(1)])])], 1).unwrap()), vec![None]);
+        let with_null = lists(vec![Some(vec![Some(1), None])]);
+        let refused = width_bucket_in(&[column_of("int8", "1").unwrap(), with_null], 1).unwrap_err().to_string();
+        assert!(refused.contains("thresholds array must not contain NULLs"), "{refused}");
     }
 }
