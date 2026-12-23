@@ -424,7 +424,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod tasks;
 #[cfg(feature = "lake")] mod temp;
 #[cfg(feature = "lake")] use pondra_catalog::terms;
-#[cfg(feature = "lake")] use pondra_catalog::unled;
+#[cfg(feature = "doors")] use pondra_catalog::unled;
 #[cfg(feature = "lake")] mod tier;
 #[cfg(feature = "lake")] mod udf;
 #[cfg(feature = "lake")] mod users;
