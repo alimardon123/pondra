@@ -1920,7 +1920,7 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
 
 /// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
 /// a constraint, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
-/// run. Each has its notice.
+/// run. Each has its notice. A key refused so takes the column added for it along (`added_for`).
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;
     let all = || async {
@@ -1942,12 +1942,38 @@ async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, jo
         if let Some(n) = notice {
             heard(crate::answer::Notice::notice(n.as_str()));
         }
-        last = Some(one_of(app, step, who.clone(), job.as_ref().map(|j| part_of(j, steps.len() - 1 - i)), true).await?);
+        last = match one_of(app, step, who.clone(), job.as_ref().map(|j| part_of(j, steps.len() - 1 - i)), true).await {
+            Ok(out) => Some(out),
+            Err(e) => {
+                if let Some(undo) = i.checked_sub(1).and_then(|before| added_for(&steps[before].0, step)) {
+                    let _ = one_of(app, &undo, who.clone(), None, true).await; // (what is said is why the key was refused)
+                }
+                return Err(e);
+            }
+        };
     }
     if let Some(j) = &job {
         crate::txn::mark_done(app, j).await?;
     }
     last.context("no statement to run")
+}
+
+/// The DROP of the column that `add` added, where `key` is the FOREIGN KEY on that column alone: `ADD c … DEFAULT 9 REFERENCES p` of a
+/// table with rows writes them again at once, so its key, refused for them, finds the column there, and Postgres leaves none.
+fn added_for(add: &str, key: &str) -> Option<String> {
+    let op = |sql: &str| match crate::parsed::once(sql).ok()?.pop()? {
+        Statement::AlterTable(mut a) if a.operations.len() == 1 => a.operations.pop().map(|op| (a, op)),
+        _ => None,
+    };
+    let ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } = op(key)?.1 else { return None };
+    let (mut a, added) = op(add)?;
+    let ast::AlterTableOperation::AddColumn { if_not_exists: false, column_def: c, .. } = added else { return None };
+    if f.columns != [c.name.clone()] {
+        return None;
+    }
+    let gone = ast::AlterTableOperation::DropColumn { has_column_keyword: true, column_names: vec![c.name], if_exists: true, drop_behavior: None };
+    a.operations = vec![gone];
+    Some(crate::text::sql(&Statement::AlterTable(a)))
 }
 
 /// The job of a step that `after` others follow (`run_steps`). Counted from the last, which is always the DROP the statement
