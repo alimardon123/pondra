@@ -191,21 +191,25 @@ fn parsed(r: &Returning) -> Result<Stmt> {
 }
 
 /// The write, run where its rows are worked out on this node: as it always runs, or, for a change the leader would work out
-/// (`write::changes`; a one-row upsert of one key is not one), as a transaction of its own (`txn::alone`).
+/// (`write::changes`; a one-row upsert of one key is not one, an UPDATE or DELETE of more rows than row locks are taken for is,
+/// `locks::Wide`), as a transaction of its own (`txn::alone`).
 async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let leaders = match &stmt {
         Stmt::InsertInto(t, ..) => crate::write::changes(&app.lake, &Stmt::Insert(t.clone(), String::new()), &by.scope).await?, // (its columns don't decide it)
         s => crate::write::changes(&app.lake, s, &by.scope).await?,
     };
-    if leaders.is_some() && !crate::txn::open() {
-        if let Some(j) = &job {
-            if crate::txn::committed(&app.lake, j, table).await? {
-                return Ok(serde_json::json!({"duplicate": true})); // (asked first: run again, a row it wrote may refuse it, a key it holds)
-            }
+    if leaders.is_none() || crate::txn::open() {
+        match crate::write::on_node_as(app, stmt, job.clone(), files, by).await {
+            Err(e) if e.is::<crate::locks::Wide>() => {} // (more rows than row locks are taken for: the leader's too)
+            out => return out,
         }
-        return crate::txn::alone(app, &r.write, job, files, by).await;
     }
-    crate::write::on_node_as(app, stmt, job, files, by).await
+    if let Some(j) = &job {
+        if crate::txn::committed(&app.lake, j, table).await? {
+            return Ok(serde_json::json!({"duplicate": true})); // (asked first: run again, a row it wrote may refuse it, a key it holds)
+        }
+    }
+    crate::txn::alone(app, &r.write, job, files, by).await
 }
 
 /// The table a write changes, as the lake names it, and its columns as RETURNING sees them: as SQL names them, with no

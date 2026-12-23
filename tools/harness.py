@@ -1886,7 +1886,7 @@ def tiering():
         call(A.port, "POST", "/tier", timeout=600)
     # (an interval's text as Postgres writes it: 12 months are `1 year`, the time `+hh:mm:ss.f`)
     year_mons = lambda r: " ".join(p for p in [f"{r // 12} year{'s' * (r // 12 != 1)}" * (r >= 12), f"{r % 12} mon{'s' * (r % 12 != 1)}" * (r % 12 != 0)] if p)
-    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r} hours", None]} for r in range(1, rounds + 1)]
+    want = [{"k": r, "i": f"{year_mons(r)} {-r + (r == 2)} days +00:00:{r:02d}.000000001", "l": [f"{r:02d}:00:00", None]} for r in range(1, rounds + 1)]
     spans = sql(A.port, "SELECT k, CAST(i AS VARCHAR) AS i, l FROM spans ORDER BY k") == want
     out = subprocess.run([BIN, "catalog", "--dir", lake, "t/"], capture_output=True, text=True).stdout
     files = {l.split(" ", 1)[0][2:]: len(json.loads(l.split(" ", 1)[1])["files"]) for l in out.splitlines()}
@@ -5116,7 +5116,7 @@ def schemas():
     A query over a view spreads with the view's tables sliced too; a dropped table's rows never
     come back with a new table of its name; names are checked; Postgres, Flight SQL and the Iceberg
     REST catalog list the schemas."""
-    import psycopg, adbc_driver_flightsql.dbapi as adbc, pyarrow as pa
+    import concurrent.futures, psycopg, adbc_driver_flightsql.dbapi as adbc, pyarrow as pa
     lake, other = new_lake(), new_lake()
     b = Node(other, A.port + 5).start()
     for s in ("CREATE TABLE sales (id BIGINT, amount DOUBLE)", "INSERT INTO sales VALUES (1, 10.0), (2, 20.0)",
@@ -5214,9 +5214,10 @@ def schemas():
     q("CREATE VIEW vc_all (a, b) AS SELECT * FROM vc")
     q("CREATE MATERIALIZED VIEW vc_m (key, total) AS SELECT k, sum(v) AS s FROM vc GROUP BY k", 2)
     want = [{"key": 1, "total": 3.0}, {"key": 2, "total": 5.0}]
-    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a count that differs refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
+    checks["CREATE [MATERIALIZED] VIEW v (a, b): its columns named so, over * too; a shorter list names the first ones, as Postgres reads it, and a longer is refused"] = q("SELECT key, total FROM vc_sum ORDER BY key") == want \
         and q("SELECT key, total FROM vc_m ORDER BY key", 1) == want and q("SELECT sum(b) AS b FROM vc_all WHERE a = 1") == [{"b": 3.0}] \
-        and err("SELECT k FROM vc_sum") is not None and (err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is not None or err("SELECT a FROM vc_short") is not None)
+        and err("SELECT k FROM vc_sum") is not None and err("CREATE VIEW vc_short (a) AS SELECT k, v FROM vc") is None and q("SELECT sum(v) AS v FROM vc_short WHERE a = 1") == [{"v": 3.0}] \
+        and err("CREATE VIEW vc_long (a, b, c) AS SELECT k, v FROM vc") is not None
     # a query over a view, spread over the three nodes: the view reads each node's share
     spread = lambda s: (lambda before: (q(s, spread=0), q(s, spread=1), metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"] - before))(
         metrics_of(A.port)["pondra_spread_queries_total"] + metrics_of(A.port)["pondra_shuffled_queries_total"])
@@ -5323,6 +5324,12 @@ def schemas():
     checks["FROM t is SELECT * FROM t (alone, a subquery, a view's); UPDATE on an attached lake, from any node, is its leader's"] = \
         from_first[0] == [{"id": 1, "qty": 100}, {"id": 2, "qty": 200}, {"id": 3, "qty": 300}] and from_first[1] == [{"n": 3}] and from_first[2] == from_first[0] \
         and change.get("updated") == 1 and until(lambda: sql(A.port + 6, "SELECT qty FROM stock WHERE id = 1"), [{"qty": 101}], 15) == [{"qty": 101}]
+    # (each was written from the rows its own node had read, over the other's: invariant 551)
+    with concurrent.futures.ThreadPoolExecutor() as ex:
+        mores = ex.map(lambda i: [_try(lambda: q("UPDATE warehouse.stock SET qty = qty + 1 WHERE id = 3", i)) for _ in range(6)], (0, 2))
+        counted = sum(isinstance(a, dict) and a.get("updated") == 1 for m in mores for a in m)
+    checks["UPDATEs of one row of an attached lake from two nodes at once: every one answered counts"] = \
+        counted >= 6 and until(lambda: sql(A.port + 6, "SELECT qty FROM stock WHERE id = 3"), [{"qty": 300 + counted}], 15) == [{"qty": 300 + counted}]
     # an attached lake's table read as it was (11-03 audit L7: "no table warehouse.stock"), by either name; a view over it
     # read at a time reads it then (V4), and by this lake's version is refused, naming it (0A000), not "no table"
     pasts = [until(lambda i=i, s=s: _try(lambda: q(f"SELECT qty FROM {s} AT (VERSION => {before_change}) WHERE id = 1", i)), [{"qty": 100}], 15)
@@ -8050,6 +8057,14 @@ $$""")
         state("CALL py_fail()") == (400, "38000") and state("SELECT py_raise(id) AS v FROM orders WHERE id < 3") == (400, "38000") \
         and "ZeroDivisionError" in err("SELECT py_raise(3) AS v") and state("DO LANGUAGE python $$\n1 / 0\n$$") == (400, "38000") \
         and state("CREATE FUNCTION py_unparsed(x BIGINT) RETURNS BIGINT LANGUAGE python AS $$\nreturn x +\n$$") == (400, "42601")
+    q("CREATE TABLE py_hosts (ip INET)")
+    q("INSERT INTO py_hosts VALUES ('10.0.0.1'), (NULL)")
+    q("""CREATE FUNCTION py_ip(ip INET, n BIGINT) RETURNS VARCHAR LANGUAGE python AS $$
+return f"{type(ip).__name__} {ip} {n}"
+$$""")
+    checks["a Python function takes an INET, a column's or a text, as its text; a text that isn't one is refused"] = \
+        q("SELECT py_ip(ip, 1) AS a, py_ip('10.0.0.2/32', 2) AS b FROM py_hosts ORDER BY ip") == [{"a": "str 10.0.0.1 1", "b": "str 10.0.0.2 2"}, {"a": "NoneType None 1", "b": "str 10.0.0.2 2"}] \
+        and state("SELECT py_ip('x', 1) AS a") == (400, "22P02")
     q("""CREATE PROCEDURE py_deep(n BIGINT) LANGUAGE python AS $$
 con.call("py_deep", n + 1)
 $$""")
@@ -12164,7 +12179,7 @@ def found():
     zoned = q("SELECT to_timestamp(v) AS a, to_timestamp(d, '%Y-%m-%d') AS b, to_timestamp_millis(d, '%Y-%m-%d') AS c FROM (VALUES ('2020-09-09T00:00:00+02:00', '2020-09-08')) AS x(v, d)")
     checks["to_timestamp(column) and to_timestamp_millis(column, format): TIMESTAMP (no zone; UTC's time for text with one), as over a literal"] = zoned == [{"a": "2020-09-08T22:00:00", "b": "2020-09-08T00:00:00", "c": "2020-09-08T00:00:00"}]
     kinds = q("SELECT arrow_typeof(to_timestamp('2020-09-08 13:42:29')) AS a, arrow_typeof(to_timestamp_millis(d)) AS b, arrow_typeof(now()) AS c FROM (VALUES ('2020-09-08')) AS x(d)")
-    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(ns, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Nanosecond, Some("+00:00"))'}]
+    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC, to the microsecond as Postgres's"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(µs, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Microsecond, Some("+00:00"))'}]
     listing = lambda: [r["path"] for r in q("SELECT path FROM files('listed/')")]
     first = listing()
     call(port, "PUT", "/files/listed/a.txt", b"a")
@@ -23950,7 +23965,7 @@ def objects():
                                      "MERGE INTO orders USING t ON orders.id = t.a WHEN MATCHED THEN UPDATE SET amount = 1, amount = 2",
                                      "MERGE INTO orders o USING t AS o ON o.id = o.a WHEN MATCHED THEN DELETE")]
     interval = q("SELECT 3 * INTERVAL '37 seconds' AS a, INTERVAL '1 month' * 2.5 AS b")
-    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "1 mins 51.000000000 secs", "b": "2 mons 15 days"}]
+    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 500, 500] and interval == [{"a": "00:01:51", "b": "2 mons 15 days"}]
     # Other engines' spellings of what Pondra does, and what a write may say that it doesn't, refused
     # (each was read and then dropped: the table had no partitions, OR IGNORE replaced the row)
     q("CREATE TABLE laid (ts TIMESTAMP, user_id BIGINT, url VARCHAR) PARTITION BY days(ts) CLUSTER BY (user_id, url)")

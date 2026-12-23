@@ -63,11 +63,8 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize) -> Result<datafu
     let fields = schema.fields().iter().zip(text).map(|(f, &t)| match (f.data_type().is_integer(), t) {
         (true, true) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8View)),
         (true, false) => Arc::new(f.as_ref().clone().with_data_type(DataType::Float64)),
-        // (a type whose storage isn't its text, INET, is given as its text: `whole_batch` reads it; a struct, FILE, as its object)
-        (false, _) if !f.data_type().is_nested() && crate::column_types::of(f).is_some_and(|t| t.parse.is_some()) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)),
-        // (a TIMESTAMP's or an INTERVAL's, as its text: `whole_batch` reads it as INSERT does)
-        (false, _) if as_inserted(f.data_type()) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8)),
-        (false, _) => f.clone(),
+        // (a TIMESTAMP's, an INTERVAL's or an INET's, as its text: `whole_batch` reads it as INSERT does)
+        (false, _) => given_as(f.data_type()).map_or_else(|| f.clone(), |t| Arc::new(f.as_ref().clone().with_data_type(t))),
     });
     let read = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
     Ok(datafusion::arrow::json::ReaderBuilder::new(read).with_coerce_primitive(true).with_batch_size(rows).build_decoder()?)
@@ -87,7 +84,7 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], rows_
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
-            (false, _) if as_inserted(t) && c.data_type() == &DataType::Utf8 => inserted(c, f, strings.as_ref().and_then(|s| digits.iter().position(|n| n == f.name()).map(|i| &s[i])))?,
+            (false, _) if given_as(t).is_some_and(|given| given == *c.data_type()) => inserted(c, f, strings.as_ref().and_then(|s| digits.iter().position(|n| n == f.name()).map(|i| &s[i])))?,
             (false, _) => crate::column_types::parsed(c, f).transpose()?.unwrap_or_else(|| c.clone()), // (an INET's text: its bytes)
             (true, true) => text_column(c.as_string_view(), t)?,
             (true, false) => match doubles(c.as_primitive::<Float64Type>(), t) {
@@ -108,18 +105,28 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], rows_
 }
 
 /// A column type whose text JSON gives is read as INSERT reads it (12-09 audit M5), not by arrow's rules: a TIMESTAMP with no
-/// zone, its text the wall-clock time it writes (arrow kept an offset's instant), and an INTERVAL, as Postgres reads one.
-fn as_inserted(t: &DataType) -> bool {
-    matches!(t, DataType::Timestamp(_, None) | DataType::Interval(_))
+/// zone, its text the wall-clock time it writes (arrow kept an offset's instant), an INTERVAL, as Postgres reads one, and an
+/// INET, those two inside a list, a struct or a map too. The type arrow reads its values as (text, or a list of texts); None for
+/// any other.
+fn given_as(t: &DataType) -> Option<DataType> {
+    use pondra_base::nested::{holds, retyped};
+    let text = |t: &DataType| (matches!(t, DataType::Interval(_)) || crate::column_types::own(t).is_some()).then_some(DataType::Utf8);
+    match t {
+        DataType::Timestamp(_, None) => Some(DataType::Utf8),
+        t => holds(t, &|t| text(t).is_some()).then(|| retyped(t, &text)),
+    }
 }
 
-/// Text JSON gave for a column `as_inserted` names, as INSERT reads it (`fit::strict_to`). A JSON number for a TIMESTAMP is the
+/// Text JSON gave for a column `given_as` names, as INSERT reads it (`fit::strict_to`). A JSON number for a TIMESTAMP is the
 /// count of its unit since 1970, as arrow reads it (Kafka's rows: their microseconds). A JSON string is its text, as INSERT
 /// reads it, digits too (`'20240102'`, 12-10 audit L4): `strings` says which rows gave a string (`strings_of`; None: none did).
 fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, strings: Option<&Vec<bool>>) -> Result<ArrayRef> {
+    if !matches!(f.data_type(), DataType::Timestamp(..)) {
+        return crate::rules::fit::strict_to(c, f);
+    }
     let texts = c.as_string::<i32>();
     let number = |s: &str| s.parse::<i64>().ok();
-    if !matches!(f.data_type(), DataType::Timestamp(..)) || !texts.iter().flatten().any(|s| number(s).is_some()) {
+    if !texts.iter().flatten().any(|s| number(s).is_some()) {
         return crate::rules::fit::strict_to(c, f);
     }
     let string = |i: usize| strings.is_some_and(|s| s[i]);

@@ -20,7 +20,7 @@
 use crate::join_filters::{fit, Fit, Widened};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, JoinType, Result, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
@@ -52,32 +52,30 @@ impl Unmixed {
 impl PhysicalOptimizerRule for Unmixed {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         // (no node misled, and every join's own filter right: DataFusion's rule as it is, the common case)
-        if !plan.exists(|p| Ok(misled(p) || own(p).is_some()))? {
+        if !crate::optimize::any_exec(&plan, &mut |p| misled(p) || own(p).is_some()) {
             return self.0.optimize(plan, config);
         }
-        let guarded = plan
-            .transform_up(|p| {
-                let (above, below) = (misled(&p), own(&p));
-                let p = match below {
-                    Some(own) => {
-                        let [build, probe] = p.children()[..] else { return Err(DataFusionError::Internal("a hash join has two sides".into())) };
-                        let probe = Arc::new(Guard { of: probe.clone(), own: Some(own) }) as Arc<dyn ExecutionPlan>;
-                        let sides = vec![build.clone(), probe];
-                        replace_children_if_necessary(p, sides)?
-                    }
-                    None if !above => return Ok(Transformed::no(p)),
-                    None => p,
-                };
-                Ok(Transformed::yes(if above { Arc::new(Guard { of: p, own: None }) } else { p }))
-            })
-            .data()?;
+        let guarded = crate::optimize::execs_up(plan, &mut |p| {
+            let (above, below) = (misled(&p), own(&p));
+            let p = match below {
+                Some(own) => {
+                    let [build, probe] = p.children()[..] else { return Err(DataFusionError::Internal("a hash join has two sides".into())) };
+                    let probe = Arc::new(Guard { of: probe.clone(), own: Some(own) }) as Arc<dyn ExecutionPlan>;
+                    let sides = vec![build.clone(), probe];
+                    replace_children_if_necessary(p, sides)?
+                }
+                None if !above => return Ok(Transformed::no(p)),
+                None => p,
+            };
+            Ok(Transformed::yes(if above { Arc::new(Guard { of: p, own: None }) } else { p }))
+        })
+        .data()?;
         let pushed = self.0.optimize(guarded, config)?;
-        pushed
-            .transform_up(|p| match p.downcast_ref::<Guard>() {
-                Some(g) => Ok(Transformed::yes(g.of.clone())),
-                None => Ok(Transformed::no(p)),
-            })
-            .data()
+        crate::optimize::execs_up(pushed, &mut |p| match p.downcast_ref::<Guard>() {
+            Some(g) => Ok(Transformed::yes(g.of.clone())),
+            None => Ok(Transformed::no(p)),
+        })
+        .data()
     }
 
     fn name(&self) -> &str {

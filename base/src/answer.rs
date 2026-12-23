@@ -717,43 +717,45 @@ pub fn json<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Ve
 
 /// The registry's text answers section: how a column of a type whose storage isn't its text (INET's 17 bytes, FILE's struct)
 /// shows in a JSON or CSV answer, asked of its field. The column types fill it (`column_types::show_of`, a floor above this
-/// one); a JSON answer writes a struct as its own object, and an Arrow answer keeps the storage and the type's extension name.
+/// one); a JSON answer writes a struct as its own object, and an Arrow answer keeps the storage and the type's extension name,
+/// which `marked` gives a field that says neither (`max(ip)`, the items of `array_agg(ip)`).
 #[derive(Default)]
-pub struct Shown(Option<fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>>);
+pub struct Shown {
+    show_of: Option<ShowOf>,
+    marked: Option<fn(&Field) -> Option<Field>>,
+}
+
+type ShowOf = fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>;
 
 impl crate::registry::Section for Shown {
     const NAME: &'static str = "text answers";
 }
 
 impl Shown {
-    pub fn set(&mut self, show_of: fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>) { self.0 = Some(show_of) }
+    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>) { *self = Shown { show_of: Some(show_of), marked: Some(marked) } }
 }
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
-/// answer (`json`) writes as JSON itself, a struct (FILE's object). A batch with no field metadata, nearly every one, is as
-/// it was.
+/// answer (`json`) writes as JSON itself, a struct marked as one (FILE's object); and each address and interval inside a list,
+/// a struct or a map as its text (`interval_math::spans_as_text`). A batch with none, nearly every one, is as it was.
 pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+    use crate::interval_math::{holds_spans, spans_as_text};
     use std::borrow::Cow;
-    if b.schema_ref().fields().iter().all(|f| f.metadata().is_empty()) {
-        return Ok(Cow::Borrowed(b));
-    }
-    let Some(registered) = crate::registry::get().find::<Shown>().and_then(|s| s.0) else { return Ok(Cow::Borrowed(b)) };
-    let show_of = |f: &Field| registered(f).filter(|_| !(json && f.data_type().is_nested()));
-    if !b.schema_ref().fields().iter().any(|f| show_of(f).is_some()) {
+    let registered = crate::registry::get().find::<Shown>().and_then(|s| s.show_of);
+    let object = |f: &Field| f.data_type().is_nested() && f.metadata().contains_key(crate::type_names::MARK);
+    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && object(f)));
+    if !b.schema_ref().fields().iter().any(|f| holds_spans(f.data_type()) || show_of(f).is_some()) {
         return Ok(Cow::Borrowed(b));
     }
     let (mut fields, mut columns) = (vec![], vec![]);
     for (f, c) in b.schema_ref().fields().iter().zip(b.columns()) {
-        match show_of(f) {
-            Some(show) => {
-                columns.push(show(c)?);
-                fields.push(Field::new(f.name(), DataType::Utf8, f.is_nullable()));
-            }
-            None => {
-                columns.push(c.clone());
-                fields.push(f.as_ref().clone());
-            }
-        }
+        let (field, c) = match show_of(f) {
+            Some(show) => (Field::new(f.name(), DataType::Utf8, f.is_nullable()), show(c)?),
+            None => (f.as_ref().clone(), c.clone()),
+        };
+        let c = spans_as_text(&c)?;
+        fields.push(field.with_data_type(c.data_type().clone()));
+        columns.push(c);
     }
     let schema = Arc::new(Schema::new_with_metadata(fields, b.schema_ref().metadata().clone()));
     Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
@@ -1404,8 +1406,12 @@ pub fn arrow_schema(schema: &Schema) -> Schema {
 
 /// A field as the encoder sends it (arrow-flight's `prepare_field_for_flight`, in its default, hydrated form):
 /// a dictionary is its values' type, and a string or binary view its string or binary type, at any depth. Its name,
-/// nullability and metadata stay as they are.
-fn sent_field(f: &Field) -> Field { Field::new(f.name(), sent_type(f.data_type()), f.is_nullable()).with_metadata(f.metadata().clone()) }
+/// nullability and metadata stay as they are, with its type's names where its storage alone says it (`Shown`).
+fn sent_field(f: &Field) -> Field {
+    let marked = crate::registry::get().find::<Shown>().and_then(|s| s.marked).and_then(|marked| marked(f));
+    let metadata = marked.as_ref().unwrap_or(f).metadata().clone();
+    Field::new(f.name(), sent_type(f.data_type()), f.is_nullable()).with_metadata(metadata)
+}
 
 /// A type as the encoder sends it (`sent_field`'s). It is also how the Postgres door types a column (`pg::pg_type`).
 pub fn sent_type(t: &DataType) -> DataType {
@@ -1584,6 +1590,7 @@ pub fn cast_name(d: &DataType) -> String {
         D::Float16 | D::Float32 => "REAL".into(),
         D::Float64 => "DOUBLE".into(),
         D::Utf8 | D::LargeUtf8 | D::Utf8View => "VARCHAR".into(),
+        D::FixedSizeBinary(crate::type_names::INET_BYTES) => "INET".into(),
         D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => "BYTEA".into(),
         D::Date32 | D::Date64 => "DATE".into(),
         D::Time32(_) | D::Time64(_) => "TIME".into(),
@@ -1826,17 +1833,8 @@ pub fn stored(t: &DataType) -> DataType {
 
 /// `t` as Parquet keeps it (`storable`): an interval as its text, at any depth.
 pub fn storable_type(t: &DataType) -> DataType {
-    use datafusion::arrow::datatypes::{Field, IntervalUnit};
-    let item = |f: &std::sync::Arc<Field>| std::sync::Arc::new(f.as_ref().clone().with_data_type(storable_type(f.data_type())));
-    match t {
-        DataType::Interval(IntervalUnit::MonthDayNano) => DataType::Utf8,
-        DataType::List(f) => DataType::List(item(f)),
-        DataType::LargeList(f) => DataType::LargeList(item(f)),
-        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(item(f), *n),
-        DataType::Struct(fs) => DataType::Struct(fs.iter().map(item).collect()),
-        DataType::Map(f, sorted) => DataType::Map(item(f), *sorted),
-        t => t.clone(),
-    }
+    use datafusion::arrow::datatypes::IntervalUnit;
+    crate::nested::retyped(t, &|t| matches!(t, DataType::Interval(IntervalUnit::MonthDayNano)).then_some(DataType::Utf8))
 }
 
 /// `batch` as Parquet can hold it. Parquet has no type for Arrow's intervals of months, days and
@@ -1845,7 +1843,6 @@ pub fn storable_type(t: &DataType) -> DataType {
 /// as it was, a table with an `INTERVAL` column never left the log, and its failing round stopped
 /// every other table's too.
 pub fn storable(batch: &RecordBatch) -> Result<RecordBatch> {
-    use datafusion::arrow::datatypes::{Field, Schema};
     let schema = batch.schema();
     if schema.fields().iter().all(|f| storable_type(f.data_type()) == *f.data_type()) {
         return Ok(batch.clone());

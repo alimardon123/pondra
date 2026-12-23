@@ -130,3 +130,162 @@ query I
 SELECT count(*) FROM written WHERE ts = '2024-01-02 03:04:05+02' AND iv = CAST('5' AS INTERVAL)
 ----
 1
+
+# A date beside a timestamp is read as one, in every year: an open version's end is '9999-12-31'
+statement ok
+CREATE TABLE stays (id BIGINT, since TIMESTAMP, until TIMESTAMP, day DATE)
+
+statement ok
+INSERT INTO stays VALUES (1, '2024-01-01 10:00', '9999-12-31', '2024-01-02'), (2, '1500-01-01', '1600-05-05', '9999-12-31'), (3, '2024-01-01', NULL, '2024-01-01')
+
+query IBBBBB
+SELECT id, since < day, until > day, since = day, until IN (day, DATE '9999-12-31'), day BETWEEN since AND until FROM stays ORDER BY id
+----
+1 true true false true true
+2 true false false false false
+3 false NULL true NULL NULL
+
+query I
+SELECT id FROM stays WHERE until > DATE '2024-06-01' ORDER BY id
+----
+1
+
+query II
+SELECT a.id, b.id FROM stays a JOIN stays b ON a.until = b.day ORDER BY 1, 2
+----
+1 2
+
+query I
+SELECT id FROM stays WHERE until IN (SELECT day FROM stays) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM stays WHERE day IN (SELECT until FROM stays) ORDER BY id
+----
+2
+
+query I
+SELECT id FROM stays WHERE day > ANY (SELECT until FROM stays) ORDER BY id
+----
+1
+2
+3
+
+# The type the two become is the timestamp's
+query ITTTT
+SELECT id, coalesce(until, day), greatest(since, day), least(until, day), CASE WHEN id = 1 THEN day ELSE since END FROM stays ORDER BY id
+----
+1 9999-12-31T00:00:00 2024-01-02T00:00:00 2024-01-02T00:00:00 2024-01-02T00:00:00
+2 1600-05-05T00:00:00 9999-12-31T00:00:00 1600-05-05T00:00:00 1500-01-01T00:00:00
+3 2024-01-01T00:00:00 2024-01-01T00:00:00 2024-01-01T00:00:00 2024-01-01T00:00:00
+
+query T
+SELECT until AS t FROM stays UNION ALL SELECT day FROM stays ORDER BY 1
+----
+1600-05-05T00:00:00
+2024-01-01T00:00:00
+2024-01-02T00:00:00
+9999-12-31T00:00:00
+9999-12-31T00:00:00
+NULL
+
+query T
+SELECT x FROM (VALUES (TIMESTAMP '9999-12-31'), (DATE '1500-01-01'), (NULL)) v(x) ORDER BY 1
+----
+1500-01-01T00:00:00
+9999-12-31T00:00:00
+NULL
+
+query ITT
+SELECT count(*), min(x), max(x) FROM (SELECT until AS x FROM stays INTERSECT SELECT day FROM stays) q
+----
+1 9999-12-31T00:00:00 9999-12-31T00:00:00
+
+query TB
+SELECT nullif(TIMESTAMP '9999-12-31', DATE '9999-12-31'), TIMESTAMPTZ '9999-12-31 00:00:00+00' > DATE '2024-01-01'
+----
+NULL true
+
+query T
+SELECT [TIMESTAMP '9999-12-31', DATE '1500-01-01'] AS l
+----
+[9999-12-31T00:00:00, 1500-01-01T00:00:00]
+
+# The days between two far dates, and the span between a timestamp and a date
+query IT
+SELECT DATE '9999-12-31' - DATE '1500-01-01', (TIMESTAMP '9999-12-31 01:00' - DATE '1500-01-01')::text
+----
+3104560 3104560 days 01:00:00
+
+
+# dates past 2262, where nanoseconds end: an open version's end beside the statement's moment
+statement ok
+CREATE TABLE versions (id INT, valid_to DATE, closed TIMESTAMP)
+
+statement ok
+INSERT INTO versions VALUES (1, '9999-12-31', '9999-12-31 00:00:00'), (2, '1500-06-01', '1500-06-01 00:00:00'), (3, '2024-05-01', NULL)
+
+query I
+SELECT id FROM versions WHERE valid_to > now() ORDER BY id
+----
+1
+
+query I
+SELECT id FROM versions WHERE valid_to > current_timestamp - INTERVAL '900 years' ORDER BY id
+----
+1
+2
+3
+
+query IB
+SELECT id, coalesce(closed, now()) > now() AS open FROM versions ORDER BY id
+----
+1 true
+2 false
+3 false
+
+query I
+SELECT id FROM versions WHERE valid_to >= TIMESTAMP '2024-05-01 00:00:00' ORDER BY id
+----
+1
+3
+
+query I
+SELECT count(*) AS n FROM versions WHERE greatest(valid_to, now()) = now()
+----
+2
+
+query IT
+SELECT id, CASE WHEN id = 1 THEN valid_to ELSE TIMESTAMP '2024-01-01' END AS v FROM versions ORDER BY id
+----
+1 9999-12-31T00:00:00
+2 2024-01-01T00:00:00
+3 2024-01-01T00:00:00
+
+query I
+SELECT id FROM versions WHERE valid_to IN (TIMESTAMP '2024-05-01', TIMESTAMP '9999-12-31') ORDER BY id
+----
+1
+3
+
+query IT
+SELECT id, date_trunc('month', valid_to::timestamp) AS v FROM versions ORDER BY id
+----
+1 9999-12-01T00:00:00
+2 1500-06-01T00:00:00
+3 2024-05-01T00:00:00
+
+statement ok
+DROP TABLE versions
+
+# the moment's other names
+query BRR
+SELECT localtimestamp = current_timestamp::timestamp AS same, extract(microseconds FROM current_timestamp(0)) % 1000000 AS cut, extract(microseconds FROM localtimestamp(3)) % 1000 AS cut3
+----
+true 0 0
+
+query BB
+SELECT clock_timestamp() >= now() AS later, localtime IS NOT NULL AS read
+----
+true true

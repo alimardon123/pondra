@@ -131,14 +131,18 @@ thread_local! {
 }
 
 impl RelationPlanner for Relations {
-    fn plan_relation(&self, relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
+    fn plan_relation(&self, mut relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
         if ASKED.replace(false) {
             return Ok(RelationPlanning::Original(Box::new(relation)));
         }
+        let names = crate::short_lists::taken(&mut relation);
         ASKED.set(true); // (the planner asks its planners first, so the call below clears it before it plans anything within)
         let plan = context.plan(relation);
         ASKED.set(false);
-        let plan = plan?;
+        let plan = match names.is_empty() {
+            true => plan?,
+            false => crate::short_lists::named(plan?, names.into_iter().map(|c| context.normalize_ident(c.name)).collect())?,
+        };
         let plan = if doubts(&plan) { kept(plan)?.data } else { plan };
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, None))))
     }

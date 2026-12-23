@@ -387,10 +387,10 @@ impl KeysBelow {
 
 impl PhysicalOptimizerRule for KeysBelow {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if !config.optimizer.enable_join_dynamic_filter_pushdown || !self.step && crate::optimize::spread(&plan)? {
+        if !config.optimizer.enable_join_dynamic_filter_pushdown || !self.step && crate::optimize::spread(&plan) {
             return Ok(plan);
         }
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
             let (build, probe) = (j.left().clone(), j.right().clone()); // (DataFusion's probe side is the right)
             let probe = match under_aggregate(&probe)? {
@@ -520,7 +520,7 @@ impl PhysicalOptimizerRule for KeysUnused {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        plan.transform_up(|p| match p.downcast_ref::<KeysExec>() {
+        crate::optimize::execs_up(plan, &mut |p| match p.downcast_ref::<KeysExec>() {
             Some(k) if k.filters.is_empty() => Ok(Transformed::yes(k.input.clone())),
             Some(k) => {
                 let mut waits = vec![];
@@ -561,7 +561,7 @@ impl crate::optimize::PhysicalLooks for TypedNulls {
 
 impl PhysicalOptimizerRule for TypedNulls {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| j.null_equality() == NullEquality::NullEqualsNull) else { return Ok(Transformed::no(p)) };
             let (l, r) = (j.left().schema(), j.right().schema());
             let null = |e: &Arc<dyn PhysicalExpr>, s: &Schema| e.data_type(s).is_ok_and(|t| t == DataType::Null);

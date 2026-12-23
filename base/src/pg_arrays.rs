@@ -23,7 +23,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::utils::list_ndims;
 use datafusion::common::Result as DfResult;
 use datafusion::functions_nested::concat::{ArrayAppend, ArrayPrepend};
-use datafusion::logical_expr::type_coercion::binary::type_union_resolution;
+use crate::united::united;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -142,7 +142,7 @@ fn with_leaf(t: &DataType, u: &DataType) -> DataType {
 
 /// The one type that holds all of `ts` (a NULL holds none): the arguments meet there, as Postgres's rules have them.
 fn union(ts: &[DataType]) -> anyhow::Result<DataType> {
-    type_union_resolution(ts).ok_or_else(|| {
+    united(ts).ok_or_else(|| {
         let names: Vec<String> = ts.iter().map(|t| t.to_string()).collect();
         coded("42804", format!("types {} cannot be matched", names.join(" and ")))
     })

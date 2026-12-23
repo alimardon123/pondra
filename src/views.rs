@@ -2762,7 +2762,7 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     // (each group once: a group the old and the new rows both touch is one marker)
     let marks = {
         let converter = datafusion::arrow::row::RowConverter::new(keys.columns().iter().map(|c| datafusion::arrow::row::SortField::new(c.data_type().clone())).collect())?;
-        let rows = converter.convert_columns(&keys.columns().iter().map(crate::zeros_in::zeroed).collect::<Vec<_>>())?; // (-0.0 and 0.0 are one group)
+        let rows = converter.convert_columns(&keys.columns().iter().map(crate::order_keys::one_spelling).collect::<datafusion::common::Result<Vec<_>>>()?)?; // (-0.0 and 0.0 are one group, and 24 hours and a day)
         let mut seen = std::collections::HashSet::new();
         let once = datafusion::arrow::array::BooleanArray::from((0..keys.num_rows()).map(|i| Some(seen.insert(rows.row(i).as_ref().to_vec()))).collect::<Vec<_>>());
         filter_record_batch(&keys, &once)?
@@ -3005,7 +3005,7 @@ fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, 
         if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
             return Ok(vec![]);
         }
-        Box::pin(derive(lake, new, by, views)).await
+        crate::set::of_node(Box::pin(derive(lake, new, by, views))).await
     })
 }
 
