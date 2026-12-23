@@ -2928,7 +2928,7 @@ impl Lake {
     }
 
     /// The lake at `url` for a leader that lives for one statement: over the catalog's `view` it may go on from
-    /// (`kv::log_writer::proven`), or with none as `open` opens it for a writer.
+    /// (`kv::proven`), or with none as `open` opens it for a writer.
     pub async fn open_as(url: &str, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         Self::open_with(url, true, false, READER_POLL, None, view, node).await
     }
@@ -2977,7 +2977,7 @@ impl Lake {
         // The catalog's own files go on the SSD tier too (next to the lake's objects), so catalog
         // reads — the leader's, a new node's, a reader's without a live leader — are local.
         let cache_dir = disk.as_ref().map(|d| d.dir.with_extension("catalog"));
-        // (a view was checked for the torn move where it was made, `kv::log_writer::view`)
+        // (a view was checked for the torn move where it was made, `kv::view`)
         let check_torn = given.is_none() && view.is_none();
         let opening = async {
             Ok::<_, anyhow::Error>(match writer {

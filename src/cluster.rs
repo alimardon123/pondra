@@ -22,7 +22,7 @@
 use crate::calls::Call;
 use crate::log::now_ms;
 use crate::needs::Need;
-use crate::kv::log_writer;
+use crate::kv;
 use crate::members::{self, Members};
 use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
@@ -174,12 +174,12 @@ impl Cluster {
     /// another node serves (`pondra://`): it is never led, so a write whose holder doesn't answer is an error, not a wait.
     /// A lake on a read-only reach (`write::across`) is refused by `Node::start` before this runs.
     /// A writer that leads comes with the catalog as it stands, read beside its look at the holder, when it may go on from it
-    /// without opening the store (`kv::log_writer::proven`, ADR-094).
-    pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<log_writer::View>)> {
+    /// without opening the store (`kv::proven`, ADR-094).
+    pub async fn guest(store: &Store, lake: &str, guest: Guest, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> Result<(Arc<Cluster>, Option<kv::View>)> {
         let writes = guest == Guest::Writes;
         let not_led = || anyhow::anyhow!("the node that serves this store doesn't lead it or answer from here, and a write can't go another way: start it, or read");
         loop {
-            let view = async { if writes && may_lead { log_writer::view(store).await } else { None } };
+            let view = async { if writes && may_lead { kv::view(store).await } else { None } };
             let (held, view) = futures::join!(holder(store, Some(node.at(lake))), view);
             match held? {
                 Holder::Led(t) => {
@@ -211,7 +211,7 @@ impl Cluster {
                     }
                     let before = t.map_or(0, |t| t.n);
                     if let Some((term, left)) = claim_beside(store, before + 1, "", node.at(lake), log_left_at(store, before)).await? {
-                        let view = log_writer::proven(view, left, store).await;
+                        let view = kv::proven(view, left, store).await;
                         return Ok((made("", term, false, true, false, (false, false), node.clone()), view));
                     }
                     // (someone else claimed it just now: look again)
