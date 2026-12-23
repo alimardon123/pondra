@@ -54,6 +54,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 ├── files/                      objects put there with PUT /files/<path>: images, PDFs, models —
 │                               what a table's rows point at (files('…'), file_read(path));
 │                               `.versions/` keeps each file's earlier saves
+├── ext/<name>/<version>/       an installed extension's file (<sha256>.wasm), which every node loads
 ├── stage/<user>/<job>/         a joined page's INSERT, as Parquet, before its node writes the rows
 └── data/<folder>/              one folder per table (views, task outputs, a table's deleted rows
     │                           (`<name>$deleted`) and Pondra's own `pondra$…` are tables too): its
