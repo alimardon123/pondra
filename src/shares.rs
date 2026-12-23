@@ -350,6 +350,34 @@ pub async fn tables_moved(lake: &Lake, moved: &[(&str, Option<&str>)]) -> Result
     Ok((puts, names))
 }
 
+/// What the shares hand out of `tables`, by share.
+pub(crate) async fn handing_out(lake: &Lake, tables: &[String]) -> Result<Vec<(String, Vec<Shared>)>> {
+    let of = |s: Share| -> Vec<Shared> { s.tables.into_iter().filter(|t| tables.contains(&t.table)).collect() };
+    Ok(shares(lake).await?.into_iter().map(|(n, s)| (n, of(s))).filter(|(_, t)| !t.is_empty()).collect())
+}
+
+/// Tables that went and were made again under their names, handed out as they were (`handing_out`): each share still there, of
+/// each table that can be shared as it now is.
+pub(crate) async fn given_back(lake: &Lake, were: &[(String, Vec<Shared>)]) -> Result<()> {
+    let mut puts = vec![];
+    for (name, tables) in were {
+        let Some(mut now) = share(lake, name).await? else { continue };
+        let before = now.tables.len();
+        for t in tables {
+            if !now.tables.iter().any(|n| n.id == t.id) && shareable(lake, &t.table).await.is_ok() {
+                now.tables.push(t.clone());
+            }
+        }
+        if now.tables.len() > before {
+            puts.push((share_key(name), json(&now)));
+        }
+    }
+    match puts.is_empty() {
+        true => Ok(()),
+        false => lake.cat.commit(puts, &[]).await,
+    }
+}
+
 /// Leader: carry out a change (under the lake's lock). A recipient's profile names where it reaches the door: the
 /// leader's, whichever node the statement came to (`endpoint`), unless the change says.
 pub async fn apply(lake: &Lake, mut c: Change) -> Result<Value> {

@@ -354,6 +354,7 @@ pub(crate) fn sent(d: &Ddl) -> Result<()> {
         Ddl::Backup(t) => ensure!(!t.fresh && !t.restore, crate::codes::coded("42501", "a backup's first run or a restore is led for its new place by the statement that asked (BACKUP DATABASE, RESTORE), never sent to a node")),
         Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => sent(then)?, // (what they wrap is applied as it is: ddl.rs)
         Ddl::Staged { step: crate::ddl::Step::Make(then), .. } => sent(then)?,
+        Ddl::Remade { views, .. } => views.iter().try_for_each(sent)?,
         _ => {}
     }
     Ok(())
@@ -811,7 +812,9 @@ async fn folder_of(from: &Lake, to: &Store, folder: &str) -> Result<(u64, u64)> 
     }
     let theirs: BTreeSet<String> = theirs.iter().map(|o| o.location.to_string()).collect();
     for gone in mine.keys().filter(|p| !theirs.contains(*p)) {
-        let _ = to.delete(&Path::from(gone.as_str())).await;
+        if let Ok(at) = Path::parse(gone) {
+            let _ = to.delete(&at).await;
+        }
     }
     Ok((copied, bytes))
 }

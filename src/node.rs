@@ -7015,6 +7015,127 @@ mod tests {
         .await
     }
 
+    /// A COPY's files hold what an answer of the same query shows, as they are written (CSV's and JSON's empty string, NULL,
+    /// bytes, NaN and infinities; a map's NULL value; an INTERVAL and an INET in Parquet), and read back by the readers.
+    #[test]
+    fn a_copys_files_hold_what_an_answer_shows() {
+        on_big_stack(copys_files_steps);
+    }
+
+    async fn copys_files_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let at = std::env::temp_dir().join(format!("pondra-copied-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&at).unwrap();
+            let at = at.display().to_string();
+            for sql in [
+                "CREATE TABLE c (k INT, s TEXT, b BYTEA, ip INET, d DOUBLE, iv INTERVAL)",
+                r"INSERT INTO c VALUES (1, 'a,b', '\x00ff', '10.0.0.1', 'NaN', INTERVAL '1 month 2 days 3 seconds')",
+                r"INSERT INTO c VALUES (2, '', '', '::3', '-Infinity', NULL)",
+                "INSERT INTO c VALUES (3, NULL, NULL, NULL, 1.5, NULL)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            // (the file's query, its name and its options, and the file's bytes)
+            let copies: [(&str, &str, &str, &str); 7] = [
+                ("SELECT k, s, b, ip FROM c ORDER BY k", "a.csv", "", "k,s,b,ip\n1,\"a,b\",\\x00ff,10.0.0.1\n2,\"\",\\x,::3\n3,,,\n"),
+                ("SELECT k, s, b, ip, d FROM c ORDER BY k", "a.json", "", "{\"k\":1,\"s\":\"a,b\",\"b\":\"\\\\x00ff\",\"ip\":\"10.0.0.1\",\"d\":\"NaN\"}\n{\"k\":2,\"s\":\"\",\"b\":\"\\\\x\",\"ip\":\"::3\",\"d\":\"-Infinity\"}\n{\"k\":3,\"d\":1.5}\n"),
+                ("SELECT MAP {1: 'x', 2: NULL} AS m", "m.json", "", "{\"m\":{\"1\":\"x\",\"2\":null}}\n"),
+                ("SELECT k, s FROM c WHERE k = 2", "h.csv", "(HEADER false)", "2,\"\"\n"),
+                ("SELECT k, s FROM c WHERE k = 9", "n.csv", "", "k,s\n"),
+                ("SELECT s FROM c WHERE k = 3", "o.csv", "", "s\n\"\"\n"),
+                ("SELECT k, b, ip FROM c WHERE k = 1", "q.csv", "(QUOTE_STYLE 'Always')", "\"k\",\"b\",\"ip\"\n\"1\",\"\\x00ff\",\"10.0.0.1\"\n"),
+            ];
+            for (query, file, options, bytes) in copies {
+                let sql = format!("COPY ({query}) TO '{at}/{file}' {options}");
+                crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert_eq!(std::fs::read_to_string(format!("{at}/{file}")).unwrap(), bytes, "{file}");
+            }
+            // (the CSV answer of a.csv's query is a.csv's bytes: the same rows, as an answer writes them)
+            use futures::TryStreamExt;
+            let req = crate::routines::Request { sql: "SELECT k, s, b, ip FROM c ORDER BY k".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("csv"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            let csv = answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat();
+            assert_eq!(csv, std::fs::read(format!("{at}/a.csv")).unwrap(), "the CSV answer and a.csv");
+            // (an INTERVAL and an INET are Parquet's text, and read back as their types; the parquet answer's bytes read back too)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip, iv FROM c ORDER BY k) TO '{at}/a.parquet'"))).await.unwrap();
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1"))).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
+            let req = crate::routines::Request { sql: "SELECT ip FROM c WHERE k = 1".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("parquet"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1");
+            // (a name ending .tsv is written with tabs, unless the statement names another delimiter or a format; the bare name reads tabs)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/t.tsv'"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/u.csv' (DELIMITER E'\\t')"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/v.tsv' (FORMAT csv)"))).await.unwrap();
+            assert_eq!(std::fs::read_to_string(format!("{at}/t.tsv")).unwrap(), "k\ts\n1\ta,b\n", "t.tsv");
+            assert_eq!(std::fs::read_to_string(format!("{at}/u.csv")).unwrap(), "k\ts\n1\ta,b\n", "u.csv");
+            assert_eq!(std::fs::read_to_string(format!("{at}/v.tsv")).unwrap(), "k,s\n1,\"a,b\"\n", "v.tsv");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT s FROM '{at}/t.tsv'"))).await.unwrap(), "a,b");
+            // (a folder of partitions by k reads back as the rows)
+            // (a folder of partitions by k reads back as the rows)
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip FROM c WHERE k < 3) TO '{at}/p/' (FORMAT csv, PARTITION_BY (k))")))
+                .await
+                .unwrap();
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip FROM read_csv('{at}/p/', hive_partitioning => true) ORDER BY k"))).await.unwrap(), "1 10.0.0.1\n2 ::3");
+            // (a file written as the bytes it shows reads back as them: the same bytes, the same row's key and address)
+            for (f, table) in [("csv", "back_csv"), ("json", "back_json")] {
+                run_sql(&app, &node, &format!("CREATE TABLE {table} (k INT, s TEXT, b BYTEA, ip INET)")).await.unwrap();
+                let sql = format!("COPY (SELECT k, s, b, ip FROM c ORDER BY k) TO '{at}/back.{f}'");
+                crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap();
+                crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'"))).await.unwrap();
+                assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table} x JOIN c ON x.k = c.k WHERE x.b = c.b AND x.ip = c.ip")).await.unwrap(), "2", "{f}");
+            }
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k"))).await.unwrap(), "NaN\n-inf\n1.5");
+            std::fs::remove_dir_all(&at).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A row read by its key, or followed from the log, shows an INET as its text, as a query does (`TableMeta::marked`,
+    /// `Point::new`): each door that reads rows of a table by these had the address as its 17 bytes.
+    #[cfg(feature = "doors")]
+    #[tokio::test]
+    async fn a_row_read_by_its_key_or_followed_shows_an_inet_as_its_text() {
+        use futures::TryStreamExt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE leases (k INT PRIMARY KEY, ip INET)",
+                "INSERT INTO leases VALUES (1, '10.0.0.1')",
+                "CREATE TABLE tops (k INT PRIMARY KEY, ip INET, ts BIGINT) WITH (order_by = 'ts')",
+                "INSERT INTO tops VALUES (1, '10.0.0.1', 5)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let by_key = crate::statement::key_row(&app.lake, "leases", "1", &node).await.unwrap();
+            assert_eq!(String::from_utf8(crate::answer::json_lines(&by_key).unwrap()).unwrap(), "{\"k\":1,\"ip\":\"10.0.0.1\"}\n");
+            let by_key = crate::statement::key_row(&app.lake, "tops", "1", &node).await.unwrap();
+            assert_eq!(String::from_utf8(crate::answer::json_lines(&by_key).unwrap()).unwrap(), "{\"k\":1,\"ip\":\"10.0.0.1\",\"ts\":5}\n");
+            for kind in [crate::follow::Kind::Rows, crate::follow::Kind::Changes] {
+                let rows = crate::follow::read(&app.lake, "leases", 0, app.lake.visible(), kind).await.unwrap();
+                let text = String::from_utf8(crate::answer::json_lines(&rows).unwrap()).unwrap();
+                assert!(text.contains("\"ip\":\"10.0.0.1\""), "{kind:?}: {text}");
+            }
+            let req = crate::routines::Request { sql: "SELECT ip AS a FROM leases WHERE k = 1".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("json"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            assert_eq!(String::from_utf8(answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap(), "[{\"a\":\"10.0.0.1\"}]");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A column named with a double quote (`b"c`, written `"b""c"`) reads and writes in every kind of table: plain, keyed (an
     /// UPDATE by it too), merge (two INSERTs of one key, their sum shown) and ordered (`order_by`). Each of the keyed, merge and
     /// ordered ones was refused or read wrong, as its name went into SQL text in double quotes with its own unescaped.
@@ -17873,6 +17994,136 @@ mod tests {
         }
         .await
         .unwrap();
+    }
+
+    /// `pondra apply` changes views that others follow all together or not at all (`Ddl::Remade`): each keeps its comments, a changed
+    /// view's follower may read what is new in it, and one that can't be made, or fails on the rows there, leaves every view and its
+    /// rows as they were (they were dropped one by one before, and stayed gone).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_apply_changes_views_and_what_follows_them_or_changes_nothing() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let apply = |views: &str| {
+                let files = [("pondra.toml", "[project]\nname = \"sales\"\n".to_string()), ("objects/a.sql", format!("CREATE TABLE t (id INT, v INT);\n{views}"))];
+                let ask = crate::apply::Ask { files: files.into_iter().map(|(p, t)| (p.to_string(), t)).collect(), ..Default::default() };
+                crate::apply::ask(&app, crate::apply::Verb::Apply, ask, crate::routines::Who::signed(node.clone(), node.role, false))
+            };
+            let as_is = || async {
+                let mut all: Vec<String> = crate::apply::current(&app.lake).await.unwrap().into_values().map(|c| c.sql).collect();
+                for v in ["pv", "mv", "mw", "top", "seen", "alone", "each", "pondra.shares"] {
+                    all.push(run_sql(&app, &node, &format!("SELECT * FROM {v} ORDER BY 1, 2, {}", if v == "pondra.shares" { 3 } else { 1 })).await.unwrap());
+                }
+                all.push(run_sql(&app, &node, "SELECT name, comment FROM pondra.objects WHERE comment IS NOT NULL ORDER BY name").await.unwrap());
+                all.push(run_sql(&app, &node, "SELECT object, name, comment FROM pondra.parts WHERE comment IS NOT NULL ORDER BY 1, 2").await.unwrap());
+                all
+            };
+            let first = "CREATE VIEW pv AS SELECT id, v FROM t WHERE v > 0;
+                -- what each id has
+                CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id, /* its rows */ count(*) AS n FROM pv GROUP BY id;
+                CREATE MATERIALIZED VIEW each AS SELECT id, v FROM pv;
+                CREATE MATERIALIZED VIEW mw AS SELECT v, count(*) AS n FROM t GROUP BY v;
+                CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v;
+                CREATE VIEW seen AS SELECT id, n FROM top;
+                CREATE MATERIALIZED VIEW alone AS SELECT id, v * 2 AS s FROM t;\n";
+            apply(first).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 2), (1, 3), (2, 1), (3, 0)").await.unwrap();
+            run_sql(&app, &node, "REFRESH MATERIALIZED VIEW top").await.unwrap(); // (run whole: no leader's loop runs it here)
+            for said in ["MATERIALIZED VIEW mv IS 'ids'", "COLUMN mv.n IS 'rows'", "MATERIALIZED VIEW top IS 'both'", "VIEW seen IS 'shown'", "MATERIALIZED VIEW alone IS 'twice'"] {
+                run_sql(&app, &node, &format!("COMMENT ON {said}")).await.unwrap();
+            }
+            for said in ["CREATE SHARE out", "ALTER SHARE out ADD TABLE each", "ALTER SHARE out ADD TABLE alone"] {
+                run_sql(&app, &node, said).await.unwrap();
+            }
+            let comments = |all: &[String]| all[all.len() - 2..].to_vec();
+            let was = as_is().await;
+            assert!(comments(&was)[0].contains("both") && comments(&was)[1].contains("rows"), "{:?}", comments(&was));
+
+            // What can't be made changes nothing: the view changed, one that follows it, one no other follows, one whose first run fails
+            // on a row there (with a column gone, whose comment is back too, and views made new), and the plain view others are made from.
+            let more = first.replace("count(*) AS n FROM pv", "count(*) AS n, max(v) AS m FROM pv");
+            let fails = first.replace("count(*) AS n FROM pv", "count(*) AS n1, max(1 / (v - 3)) AS m FROM pv").replace("mv.n, mw.n AS w", "mv.n1 AS n, mw.n AS w");
+            for (what, wrong) in [
+                ("the view", more.replace("max(v)", "max(vv)")),
+                ("what follows it", more.replace("SELECT mv.id, mv.n,", "SELECT mv.id, mv.n, mv.mm,")),
+                ("a view alone", first.replace("v * 2", "vv * 2")),
+                ("a row", format!("{fails}CREATE VIEW newer AS SELECT id, m FROM mv;\nCREATE MATERIALIZED VIEW newest AS SELECT id, m FROM newer;\n")),
+                ("a row of the plain view", first.replace("SELECT id, v FROM t", "SELECT id, 1 / (v - 3) AS v FROM t")),
+            ] {
+                let e = apply(&wrong).await.map(|a| a.to_string()).expect_err(what);
+                assert_eq!(as_is().await, was, "{what}: {e:#}");
+            }
+
+            // Nor does what would lose rows, or what isn't in the project: one is told what to do first.
+            for (before, after, says) in [
+                ("CREATE MATERIALIZED VIEW byhand AS SELECT id FROM mv", "DROP MATERIALIZED VIEW byhand", "byhand follows mv and isn't in the project"),
+                ("ALTER MATERIALIZED VIEW top SUSPEND", "ALTER MATERIALIZED VIEW top RESUME", "ALTER MATERIALIZED VIEW top RESUME first"),
+            ] {
+                run_sql(&app, &node, before).await.unwrap();
+                let stood = as_is().await;
+                let e = format!("{:#}", apply(&more).await.map(|a| a.to_string()).expect_err(says));
+                assert!(e.contains(says), "{e}");
+                assert_eq!(as_is().await, stood, "{says}");
+                run_sql(&app, &node, after).await.unwrap();
+            }
+            assert_eq!(as_is().await, was);
+            let keeps = "CREATE MATERIALIZED VIEW past (PRIMARY KEY (id)) WITH (scd = 2) AS SELECT id, n FROM mv;\n";
+            apply(&format!("{first}{keeps}")).await.unwrap();
+            let stood = run_sql(&app, &node, "SELECT * FROM past ORDER BY id").await.unwrap();
+            let e = format!("{:#}", apply(&format!("{more}{keeps}")).await.map(|a| a.to_string()).expect_err("a view that is its rows' only past"));
+            assert!(e.contains("ALTER MATERIALIZED VIEW past DETACH"), "{e}");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM past ORDER BY id").await.unwrap(), stood);
+            run_sql(&app, &node, "DROP MATERIALIZED VIEW past").await.unwrap();
+            assert_eq!(as_is().await, was);
+            let Some(crate::write::Stmt::Ddl(views)) = crate::write::parse("CREATE OR REPLACE MATERIALIZED VIEW mv AS SELECT id, count(*) AS n FROM t GROUP BY id") else { panic!() };
+            let e = crate::write::ddl_led(&app, crate::ddl::Ddl::Remade { views }, &node, None).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "2BP01", "something else follows it: {e:#}");
+            assert_eq!(as_is().await, was);
+
+            // A view, with a new one that reads what is new in it and one of its followers reading that.
+            let more = format!("{more}CREATE VIEW newer AS SELECT id, m FROM mv;\n").replace("SELECT mv.id, mv.n,", "SELECT mv.id, newer.m, mv.n,").replace("FROM mv JOIN mw", "FROM mv JOIN newer USING (id) JOIN mw");
+            let done = apply(&more).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, m, n, w FROM top ORDER BY id").await.unwrap(), "1 3 2 1\n2 1 1 1", "{done}");
+            assert_eq!(comments(&as_is().await), comments(&was));
+            assert!(crate::apply::current(&app.lake).await.unwrap()["materialized view mv"].sql.contains("/* its rows */"), "kept as it is written");
+            assert_eq!(apply(&more).await.unwrap()["steps"], serde_json::json!([]), "applied again, nothing changes");
+
+            // Two views with one follower, and the plain view one of them was made from.
+            let two = first.replace("count(*) AS n FROM pv", "count(*) AS n1 FROM pv").replace("SELECT v, count(*) AS n FROM t", "SELECT v, count(*) AS n2 FROM t").replace("mv.n, mw.n AS w", "mv.n1 AS n, mw.n2");
+            apply(&two.replace("v > 0", "v > 2")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, n, n2 FROM top ORDER BY id").await.unwrap(), "1 1 1");
+            let shared = "SELECT share, \"table\" FROM pondra.shares ORDER BY 2";
+            assert_eq!(run_sql(&app, &node, shared).await.unwrap(), "out alone\nout each", "made again, and shared as it was");
+
+            // One that no other follows, replaced alone, stays shared too.
+            apply(&two.replace("v > 0", "v > 2").replace("v * 2 AS s", "v * 2 + 1 AS s")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id, s FROM alone ORDER BY id, s").await.unwrap(), "1 5\n1 7\n2 3\n3 1");
+            assert_eq!(run_sql(&app, &node, shared).await.unwrap(), "out alone\nout each");
+
+            // One made a plain view, another way round: what followed it is followed by it now.
+            let turned = first.replace("CREATE MATERIALIZED VIEW top AS SELECT mv.id, mv.n, mw.n AS w FROM mv JOIN mw ON mv.id = mw.v", "CREATE VIEW top AS SELECT id, n, 0 AS w FROM mv")
+                .replace("mv AS SELECT id, /* its rows */ count(*) AS n FROM pv", "mv AS SELECT id, count(*) AS n FROM pv WHERE v < 9");
+            apply(first).await.unwrap();
+            run_sql(&app, &node, "ALTER MATERIALIZED VIEW top ALTER COLUMN n SET (label = 'how many')").await.unwrap();
+            let done = apply(&turned).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM seen ORDER BY id").await.unwrap(), "1 2\n2 1", "{done}");
+            let kept = app.lake.cat.get_raw(&crate::ddl::query_key("top")).await.unwrap().unwrap();
+            assert!(String::from_utf8_lossy(&kept).contains("how many"), "what its column means stays");
+            assert_eq!(apply(&turned).await.unwrap()["steps"], serde_json::json!([]), "one view of its name");
+
+            // One that reads what another changed view, which follows none of them, has new.
+            let side = format!("{first}CREATE VIEW side AS SELECT v, 1 AS one FROM t;\n");
+            apply(&side).await.unwrap();
+            let reads = side.replace("1 AS one", "1 AS one, v + 1 AS two").replace("count(*) AS n FROM pv", "count(*) AS n, max(v) AS m FROM pv")
+                .replace("mw.n AS w FROM mv JOIN mw ON mv.id = mw.v", "side.two AS w FROM mv JOIN mw ON mv.id = mw.v JOIN side ON side.v = mw.v");
+            let done = apply(&reads).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT DISTINCT id, w FROM top ORDER BY id").await.unwrap(), "1 2\n2 3", "{done}");
+            apply(first).await.unwrap();
+            let back = as_is().await;
+            assert_eq!(comments(&back)[0], comments(&was)[0]); // (mv.n's went with the column)
+            marks.abort();
+        }
+        .await
     }
 
     /// An own table is the project's in apply and export: listed, planned as unchanged, and an ALTER of it refused in the plan.

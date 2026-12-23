@@ -36,7 +36,7 @@ pub fn struct_fields(t: &datafusion::arrow::datatypes::DataType) -> Option<&data
 /// A struct column's fields by its stored type's text (`Column::dtype`): each one's name, type's text and whether it may be
 /// NULL (`struct_fields`).
 pub fn struct_fields_of(dtype: &str) -> Option<Vec<(String, String, bool)>> {
-    let t = dtype.starts_with("Struct(").then(|| dtype.parse::<datafusion::arrow::datatypes::DataType>().ok()).flatten()?;
+    let t = dtype.starts_with("Struct(").then(|| crate::answer::dtype(dtype).ok()).flatten()?;
     Some(struct_fields(&t)?.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()), f.is_nullable())).collect())
 }
 

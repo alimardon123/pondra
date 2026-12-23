@@ -969,7 +969,7 @@ fn view_columns<'a>(lake: &'a Lake, view: &'a str, scope: &'a Scope) -> BoxFutur
 
 /// Does carrying out `d` drop or rename something a comment may be on?
 pub fn moves(d: &Ddl) -> bool {
-    matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
+    matches!(d, Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::DropTable { .. } | Ddl::ReplaceTable { .. } | Ddl::DropView { .. } | Ddl::Replacing { .. } | Ddl::Remade { .. } | Ddl::CreateView { replace: true, .. } | Ddl::DropSchema { .. } | Ddl::DropRoutine { .. } | Ddl::DropTask { .. } | Ddl::DropSecret { .. } | Ddl::Staged { .. }
         | Ddl::Detach { .. } | Ddl::DropDatabase { .. } | Ddl::RenameTable { .. } | Ddl::AlterColumn { .. } | Ddl::Users(_) | Ddl::Entry { .. })
         || matches!(d, Ddl::Shares(c) if c.drops())
 }
@@ -982,6 +982,21 @@ fn moved_key(prefix: &str, rest: &str, family: &str, from: &str, to: &str) -> Op
     } else {
         rest.strip_prefix(&format!("column/{from}/")).filter(|_| family == "relation").map(|c| format!("{prefix}column/{to}/{c}"))
     }
+}
+
+/// The catalog's entries beside relations `names` that go when they do (`follow`, `index::follow`): what is said of them and of
+/// their columns, and their indexes.
+pub(crate) async fn beside(lake: &Lake, names: &[String]) -> Result<Vec<(String, Value)>> {
+    let mut out = vec![];
+    for of in [crate::records::Of::<Value>::new("cm/"), crate::records::Of::new("ab/"), crate::records::Of::new("ix/")] {
+        for (k, v) in of.all(&lake.cat).await? {
+            let on = |n: &String| moved_key(of.prefix, &k, "relation", n, n).is_some() || of.prefix == "ix/" && v["table"] == n.as_str();
+            if names.iter().any(on) {
+                out.push((of.key(&k), v));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// After a drop or a rename (`out`: what it answered): comments follow a renamed table or view, and

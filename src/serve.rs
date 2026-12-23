@@ -178,6 +178,8 @@ impl Point {
             crate::answer::schema(&columns)
         };
         let (schema, read) = (schema_of(&shown)?, schema_of(&names)?);
+        // (an INET and the like are marked as their type, so the answer shows its text; `read` stays as the row is read)
+        let schema = crate::column_types::parsing(schema, |n| shown.iter().position(|s| s == n).and_then(|i| meta.held_of(&names[i])));
         Ok(Point { table, meta, names, shown, key, params, schema, read })
     }
 

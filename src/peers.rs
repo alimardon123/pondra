@@ -524,11 +524,16 @@ async fn ddl_as(app: App, headers: HeaderMap, role: Option<axum::Extension<crate
     crate::protect::stamp(&mut d, &by.name); // (who lifts a protection, when the statement doesn't say)
     crate::branch::said_release(&mut d, crate::format::said(&headers).0); // (who pins: the release its server runs, N1)
     let out = match &app.seq {
-        Some(seq) => crate::write::ddl_here(&app.lake, seq, &app.lock, d.clone(), by, job.as_deref()).await?,
+        Some(_) => {
+            let done = crate::write::ddl_led(&app, d.clone(), by, job.as_deref()).await;
+            Box::pin(crate::write::made_ready(&app, &d, done, job.as_deref(), |s| crate::write::ddl_led(&app, s, by, None))).await?
+        }
         None if !app.members.is_leader() => Box::pin(crate::write::send_as(&app.lake.url, crate::write::Request::Ddl(d.clone(), job.clone()), credential.token(), &app.lake.node)).await?, // (the leader makes it)
         None => crate::write::apply_once(&app.lake, &app.lock, d.clone(), by, job.as_deref()).await?,
     };
-    app.settle(&d).await?; // (ATTACH, CREATE DATABASE: the leader too at once, not in a second)
+    if app.seq.is_none() {
+        app.settle(&d).await?; // (ATTACH, CREATE DATABASE: at once, not in a second)
+    }
     let mut out = out;
     if key.is_some() {
         // (a renewal by a branch's key gets no key back: one given before the lake's keys were sealed would get the

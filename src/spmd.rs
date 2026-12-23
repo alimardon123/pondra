@@ -3454,7 +3454,7 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     config.optimizer.enable_join_dynamic_filter_pushdown = state.config().get_extension::<StepFilters>().is_some_and(|f| f.0);
     let top = crate::keys_below::KeysBelow::in_step().optimize(crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?, &config)?;
     let top = match job.probes.get(&sh.step) {
-        None => crate::same_names::Unmixed::post().optimize(top, &config)?,
+        None => crate::join_filters::pushed(top, &config)?,
         Some(filter) => {
             let mut wait = None;
             match sh.filters.iter().find(|(k, _)| *k == sh.step) {
@@ -4513,6 +4513,30 @@ mod tests {
         let mut sent = vec![];
         assert_eq!(spread(&join(demo, customer, "cd_id", "c_cdemo"), &mut sent), Some(Spread::Ranged));
         assert!(sent.is_empty(), "met where they are");
+    }
+
+    /// A table sliced by `k`'s ranges: its groups stay where they are, unless they are of several sets, some without `k`.
+    #[test]
+    fn a_set_that_leaves_the_range_key_out_is_shuffled() {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+        use datafusion::physical_plan::{empty::EmptyExec, expressions::{lit, Column}, repartition::RepartitionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let col = |name: &str, i: usize| (Arc::new(Column::new(name, i)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>, name.to_string());
+        let none = |name: &str| (lit(datafusion::common::ScalarValue::Int64(None)), name.to_string());
+        let sent = |sets: Vec<Vec<bool>>| {
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "p", 1000, Some("k".into()), None).unwrap());
+            let by = PhysicalGroupBy::new(vec![col("k", 0), col("v", 1)], vec![none("k"), none("v")], sets.clone(), sets.len() > 1);
+            let partial = Arc::new(AggregateExec::try_new(AggregateMode::Partial, by.clone(), vec![], vec![], share, schema.clone()).unwrap());
+            let keys = partial.output_group_expr();
+            let hashed = Arc::new(RepartitionExec::try_new(partial, Partitioning::Hash(keys, 2)).unwrap());
+            let whole: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(AggregateMode::FinalPartitioned, by.as_final(), vec![], vec![], hashed, schema.clone()).unwrap());
+            let mut sent = vec![];
+            (spread(&whole, &mut sent), sent.len())
+        };
+        assert_eq!(sent(vec![vec![false, false]]), (Some(Spread::Ranged), 0), "(k, v): on k's node");
+        assert_eq!(sent(vec![vec![false, true], vec![true, true]]), (Some(Spread::Keyed), 1), "ROLLUP (k): the total is on every node");
+        assert_eq!(sent(vec![vec![false, true], vec![true, false]]), (Some(Spread::Keyed), 1), "(k) and (v)");
     }
 
     /// A job's kept buckets are a cache on the node's line (step 11.6): what they hold in memory is counted, and giving back

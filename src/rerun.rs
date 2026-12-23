@@ -1789,6 +1789,9 @@ pub async fn run_all(app: &crate::app::App, seq: &Arc<crate::log::Sequencer>) ->
     for (name, v) in views {
         let r = v.rerun.as_ref().expect("filtered");
         let job = crate::views::job_id(&name, &v).to_string();
+        if kept.pace.with(&name, |runs| runs.of() != r.id || runs.own.started.is_none()).unwrap_or(true) && waits_for_first_rows(lake, &name, &v).await? {
+            continue; // (the filling's commit, or that view's first run's, is the next look)
+        }
         let tick = match (&r.moves.cron, &r.moves.after[..]) {
             (Some(cron), _) => match cron_tick(lake, &name, &job, cron).await {
                 Ok(t) => t,
@@ -2072,6 +2075,28 @@ pub fn follows(v: &View) -> Vec<String> {
             tables
         }
     }
+}
+
+/// Whether `v`'s first run waits: a materialized view it reads has yet to get its own first rows, and a run before them would say
+/// that view is empty. Those made one at a time find what they read filled; `pondra apply` makes a set at once (`ddl::remake`).
+/// One whose filling or first run fails, or that is held still, is not waited for.
+async fn waits_for_first_rows(lake: &Lake, name: &str, v: &View) -> Result<bool> {
+    let there = |mark: String| async move { lake.cat.get::<u64>(&mark).await.map(|m| m.is_some()) };
+    let Some(own) = crate::views::first_mark(name, v) else { return Ok(false) };
+    if there(own).await? {
+        return Ok(false);
+    }
+    for t in follows(v) {
+        let Some((entry, on)) = crate::ddl::materialized_entry(lake, &t).await? else { continue };
+        let id = crate::views::identity(&on);
+        let stuck = on.rerun.as_ref().is_some_and(|r| r.suspended) || failing(lake, &entry, id).or_else(|| crate::views::failing(lake, &entry, id)).is_some();
+        if let (false, Some(mark)) = (stuck, crate::views::first_mark(&entry, &on)) {
+            if !there(mark).await? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Did commits (after, upto] change any of `tables`?
