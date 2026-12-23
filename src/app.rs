@@ -56,10 +56,10 @@ pub struct Parts {
 }
 
 /// What a tier step has to do (`App::due`): the tables it folds outside the lake's lock, those it folds under it with their purge
-/// (`held`), and those it purges.
+/// (`held`), each after its tombstones where the log holds some (their table, first), and those it purges.
 struct Due {
-    outside: Vec<String>,
-    held: Vec<String>,
+    outside: Vec<(Option<String>, String)>,
+    held: Vec<(Option<String>, String)>,
     purges: Vec<String>,
 }
 
@@ -608,6 +608,53 @@ impl App {
         crate::write::record_pointer(&self.lake, seq, ps).await
     }
 
+    /// Table `table`'s entry once none of its changed rows waits in its files (`tier::whole`), as a door that hands its files to
+    /// other engines asks for it: on the leader, under the lake's lock, else asked of the leader (`/cluster/whole`). `null`: no
+    /// such table.
+    #[cfg(feature = "doors")]
+    pub async fn made_whole(&self, table: String) -> anyhow::Result<Value> {
+        if self.seq.is_none() {
+            return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Whole(table)).await;
+        }
+        let _upkeep = self.upkeep().await;
+        let nodes = self.workers();
+        Ok(serde_json::to_value(crate::tier::whole(&self.lake, &table, &nodes, self.members.me(), self.retain_ms).await?)?)
+    }
+
+    /// Table `table` of `lake` (this node's, or an attached one) as a door reads it when it hands the table's files to other
+    /// engines: its entry, if none of its changed rows waits in its files (`tier::unpurged`); else the leader's whole version
+    /// (`made_whole`), asked in a task of the node's own, so a client that hangs up leaves the purge to finish. An ask that
+    /// fails gives the entry as it is when its files are whole already (`torn` None: only older versions are whole); a torn
+    /// one has no whole version to give, so the failure is the answer. None: no such table.
+    #[cfg(feature = "doors")]
+    pub async fn whole(&self, lake: &Arc<Lake>, table: &str) -> anyhow::Result<Option<Arc<TableMeta>>> {
+        let Some(meta) = lake.table_meta_if(table).await? else { return Ok(None) };
+        if meta.torn.is_none() && !crate::tier::unpurged(lake, table, &meta).await? {
+            return Ok(Some(meta));
+        }
+        let asked = if Arc::ptr_eq(lake, &self.lake) {
+            let (me, node, owned) = (self.clone(), self.lake.node.clone(), table.to_string());
+            let task = node.tasks.spawn_node(crate::spawns::Vital::Own, crate::panics::door(&node, async move { me.made_whole(owned).await }));
+            match task.await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(panic)) => Err(anyhow::anyhow!(panic)),
+                Err(e) => Err(anyhow::anyhow!(e)),
+            }
+        } else {
+            crate::write::send(&lake.url, crate::write::Request::Whole(table.to_string()), &lake.node).await
+        };
+        let entry = match asked {
+            Ok(answer) => serde_json::from_value::<Option<TableMeta>>(answer)?,
+            Err(_) if meta.torn.is_none() => return Ok(Some(meta)),
+            Err(e) => return Err(e),
+        };
+        // (the answer's version is in this node's catalog too, so a plan that names it finds it here)
+        if let Some(m) = &entry {
+            let _ = crate::write::holds(lake, m.at, Duration::from_secs(5)).await;
+        }
+        Ok(entry.map(Arc::new))
+    }
+
     /// Where this node gets commit numbers (`log::To::reserve`): its own sequencer, or the leader's.
     pub fn to(&self) -> crate::log::To {
         match &self.seq {
@@ -684,12 +731,13 @@ impl App {
         // Up to 4 tables at once: on object storage each round is a few storage round trips, so tables side by side finish in
         // the time of one (memory stays bounded: `tier::FOLD_ROWS` a job). Each table's work is its own: one that fails (rows
         // its files can't hold, say) is named once the step is done, and stops no other table's.
-        let folds: Vec<_> = first.outside.iter().map(|t| async move { (t, self.tier_one(t, hwm, nodes, Some(&self.lock)).await) }).collect();
+        let folds: Vec<_> = first.outside.iter().map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, Some(&self.lock)).await) }).collect();
         let mut rows: u64 = each(folds, failed).await.iter().sum();
         let _upkeep = self.upkeep().await;
-        let due = self.due(min_rows, leave, hwm, &first.outside).await?; // (as of those folds, and of the merges that swapped or were let go: read under the lock)
+        let folded: Vec<String> = first.outside.into_iter().map(|(_, t)| t).collect();
+        let due = self.due(min_rows, leave, hwm, &folded).await?; // (as of those folds, and of the merges that swapped or were let go: read under the lock)
         // (those not folded above too: tiering is behind, or a purge that was due is no more)
-        let held: Vec<_> = due.held.iter().chain(due.outside.iter().filter(|t| !first.outside.contains(t))).map(|t| async move { (t, self.tier_one(t, hwm, nodes, None).await) }).collect();
+        let held: Vec<_> = due.held.iter().chain(due.outside.iter().filter(|(_, t)| !folded.contains(t))).map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, None).await) }).collect();
         rows += each(held, failed).await.iter().sum::<u64>();
         // Changed rows out of the files (published tables: before they are published).
         let purge: Vec<_> = due.purges.iter().map(|t| async move { (t, crate::tier::purge(&self.lake, t, nodes, self.members.me(), self.retain_ms, false).await) }).collect();
@@ -709,14 +757,9 @@ impl App {
         // (each table's rows after its own mark: an idle table keeps an old one, `tier::expire`. Of the log, what the
         // last round's pass didn't read: `tier::LogPass`)
         let backlog = pass.waiting(&self.lake, &tables, hwm).await?;
-        let mut busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
-        // (a table's tombstones go with it: its purge needs them tiered, whatever `min_rows`)
-        for t in busy.clone() {
-            let d = crate::sys::deleted(&t);
-            if backlog.get(&d).is_some_and(|rows| *rows > 0) && tables.contains_key(&d) && !busy.contains(&d) {
-                busy.push(d);
-            }
-        }
+        let busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
+        // (a table's tombstones, where the log holds some, are tiered with it, whatever `min_rows`, and before it: `tier_table`)
+        let olds = |t: &str| Some(crate::sys::deleted(t)).filter(|d| backlog.get(d).is_some_and(|rows| *rows > 0));
         // (tables whose changed rows may wait in files: `tier::purge` says whether it's time. Those whose tombstones were
         // tiered since their last purge, or are this round; one whose purges settle (`tier::Brief::settles`), or whose
         // purged tombstones' files are past its retention while it has some (`kept_until`). Not every changed table every
@@ -725,6 +768,7 @@ impl App {
         let due = |t: &str, b: &crate::tier::Brief| {
             let d = tables.get(&crate::sys::deleted(t));
             busy.contains(&crate::sys::deleted(t))
+                || olds(t).is_some() && busy.iter().any(|b| b == t)
                 || d.is_some_and(|d| b.purged < d.tiered)
                 || b.settles.is_some_and(|at| now >= at + self.retain_ms)
                 || b.kept_until.is_some_and(|at| now >= at) && d.is_some_and(|d| d.inline + d.sealed > 0)
@@ -732,9 +776,11 @@ impl App {
         let purges: Vec<String> = tables.iter().filter(|(t, b)| b.changed && due(t, b)).map(|(t, _)| t.clone()).collect();
         // (`leave`: a table being merged is left out where this step would let its merge go: its fold where its folds
         // shadow its older files or its purge is due, and its purge always, unless its fold is this step's)
-        let busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || purges.contains(t)))).collect();
+        let mut busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || purges.contains(t)))).collect();
+        let with: std::collections::HashSet<String> = busy.iter().filter_map(|t| olds(t)).collect();
+        busy.retain(|t| !with.contains(t)); // (tombstones that go with their table)
         let purges: Vec<String> = purges.into_iter().filter(|t| !being.contains(t) || (!leave && (busy.contains(t) || folded.contains(t)))).collect();
-        let (held, outside) = busy.into_iter().partition(|t| purges.contains(t) && tables.get(t).is_some_and(|b| b.published));
+        let (held, outside) = busy.into_iter().map(|t| (olds(&t), t)).partition(|(_, t)| purges.contains(t) && tables.get(t).is_some_and(|b| b.published));
         Ok(Due { outside, held, purges })
     }
 
@@ -906,16 +952,20 @@ impl App {
         if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() }
     }
 
-    /// One table's log up to `hwm`, a chunk at a time, each landed before the next (`lock`: `tier::tier_table`'s).
-    async fn tier_one(&self, table: &str, hwm: u64, nodes: &[String], lock: Option<&crate::lake_lock::LakeLock>) -> anyhow::Result<u64> {
+    /// One table's log up to `hwm`, a chunk at a time, each landed before the next (`lock`: `tier::tier_table`'s), once its
+    /// tombstones' (`olds`, where the log holds some) is.
+    async fn tier_one(&self, olds: Option<&str>, table: &str, hwm: u64, nodes: &[String], lock: Option<&crate::lake_lock::LakeLock>) -> anyhow::Result<u64> {
         let mut rows = 0;
-        loop {
-            let (n, done) = tier_table(&self.lake, table, hwm, nodes, self.members.me(), lock).await?;
-            rows += n;
-            if done || n == 0 {
-                return Ok(rows);
+        for t in olds.into_iter().chain([table]) {
+            loop {
+                let (n, done) = tier_table(&self.lake, t, hwm, nodes, self.members.me(), lock).await?;
+                rows += n;
+                if done || n == 0 {
+                    break;
+                }
             }
         }
+        Ok(rows)
     }
 
     pub async fn run_tasks(&self) -> anyhow::Result<()> {

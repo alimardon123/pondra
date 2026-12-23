@@ -51,6 +51,124 @@ SELECT id FROM read_csv('dk/**/*.csv', hive_partitioning => true) WHERE k = 'a b
 ----
 1
 
+# A name with `#`, `?` or `*` in it, which the store keeps escaped, is found by its name too.
+put mark/a#b.csv
+id
+1
+
+put mark/a?c.csv
+id
+2
+
+query I
+SELECT id FROM 'mark/a#b.csv'
+----
+1
+
+query I
+SELECT id FROM read_csv(['mark/a#b.csv', 'mark/a?c.csv']) ORDER BY id
+----
+1
+2
+
+query I
+SELECT count(*) FROM 'mark/*.csv'
+----
+2
+
+# A name with a mark a glob reads is the file of that very name too, beside what the glob matches: `q[1].csv` by name, and `a[b.csv`
+# (an unclosed bracket is no glob), `x#y/z.csv` in its folder; `a*d.csv` and `a?c.csv` read themselves and `axd.csv`, `abc.csv`.
+put mark/q[1].csv
+id
+3
+
+query I
+SELECT id FROM 'mark/q[1].csv'
+----
+3
+
+put mark/a[b.csv
+id
+4
+
+query I
+SELECT id FROM read_csv('mark/a[b.csv')
+----
+4
+
+# (a `%` in such a name is a letter of it, never an escape)
+put mark/50%25#.csv
+id
+9
+
+query I
+SELECT id FROM read_csv('mark/50%25#.csv')
+----
+9
+
+put x#y/z.csv
+id
+5
+
+query I
+SELECT id FROM read_csv('x#y/z.csv')
+----
+5
+
+# A folder of such a name is read whole or by a glob, and a glob's own text may hold a mark: every file by the name it was put under.
+query I
+SELECT id FROM read_csv('x#y/') UNION ALL SELECT id FROM 'x#y/*.csv' UNION ALL SELECT id FROM 'x#*/z.csv'
+----
+5
+5
+5
+
+statement ok
+CREATE EXTERNAL TABLE marked (id BIGINT) STORED AS CSV LOCATION 'x#y/'
+
+query I
+SELECT id FROM marked
+----
+5
+
+query I
+SELECT id FROM 'mark/a#*.csv'
+----
+1
+
+put x#y/k=1#2/z.csv
+id
+10
+
+query IT
+SELECT id, k FROM read_csv('x#y/k=*/*.csv', hive_partitioning => true)
+----
+10 1#2
+
+put mark/a*d.csv
+id
+6
+
+put mark/axd.csv
+id
+7
+
+query I
+SELECT id FROM 'mark/a*d.csv' ORDER BY id
+----
+6
+7
+
+put mark/abc.csv
+id
+8
+
+query I
+SELECT id FROM 'mark/a?c.csv' ORDER BY id
+----
+2
+8
+
 # A file a FROM reads goes by its own name up to its first dot, and a reader's call by the reader's, as DuckDB names them, so a
 # query can say whose column it means without AS. DuckDB's answers.
 put Orders.v2.csv

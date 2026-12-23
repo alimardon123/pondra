@@ -931,7 +931,7 @@ pub enum Unshared {
 /// Delta fills it (`read_delta::DELTA`), as an extension fills `Publishers`.
 #[cfg(feature = "doors")]
 #[derive(Default)]
-pub struct SharedReader(Option<for<'a> fn(&'a Lake, &'a str, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>>);
+pub struct SharedReader(Option<for<'a> fn(&'a Lake, &'a str, Option<Arc<TableMeta>>, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>>);
 
 #[cfg(feature = "doors")]
 impl crate::registry::Section for SharedReader {
@@ -940,15 +940,16 @@ impl crate::registry::Section for SharedReader {
 
 #[cfg(feature = "doors")]
 impl SharedReader {
-    pub fn set(&mut self, read: for<'a> fn(&'a Lake, &'a str, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>) { self.0 = Some(read) }
+    pub fn set(&mut self, read: for<'a> fn(&'a Lake, &'a str, Option<Arc<TableMeta>>, Option<i64>) -> BoxFuture<'a, Result<Arc<dyn SharedVersion>, Unshared>>) { self.0 = Some(read) }
 }
 
 /// Shared `table` at `version` (its newest if none), as the sharing door hands it out: read by the extension that reads
-/// Delta (`read_delta::shared_version`), from the Delta log the table publishes, or made from its record.
+/// Delta (`read_delta::shared_version`), from the Delta log the table publishes, or made from its record. `meta`: the table's
+/// entry as the door has it (`sharing`'s), None for no such table.
 #[cfg(feature = "doors")]
-pub async fn shared_version(lake: &Lake, table: &str, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Unshared> {
+pub async fn shared_version(lake: &Lake, table: &str, meta: Option<Arc<TableMeta>>, version: Option<i64>) -> Result<Arc<dyn SharedVersion>, Unshared> {
     match crate::registry::get().find::<SharedReader>().and_then(|r| r.0) {
-        Some(read) => read(lake, table, version).await,
+        Some(read) => read(lake, table, meta, version).await,
         None => Err(Unshared::Failed(anyhow::anyhow!("this build reads no Delta tables"))),
     }
 }

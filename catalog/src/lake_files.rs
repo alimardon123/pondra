@@ -135,7 +135,7 @@ mod tests {
         for (name, want) in [("orders.csv", "mem:///files/orders.csv"), ("./d/*.parquet", "mem:///files/d/*.parquet"), ("files/x.csv", "mem:///files/x.csv"), ("d/**/*.parquet", "mem:///files/d/**/*.parquet")] {
             assert_eq!(super::relative(root, name).unwrap().unwrap(), want, "{name}");
         }
-        for name in ["../t", ".%2e/t", "d\\..\\t", "~/x"] {
+        for name in ["../t", ".%2e/t", "d\\..\\t", "~/x", "../x#.csv", "a#/../../x.csv"] {
             let err = super::relative(root, name).unwrap().unwrap_err();
             assert_eq!(crate::codes::of(&err), "0A000", "{name}");
         }
