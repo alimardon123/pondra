@@ -165,9 +165,8 @@ fn hide_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>, named:
 /// (`parsed::shared`, made once), rewritten as `planned` rewrites a text (each ASOF JOIN as its LEFT JOIN; `*` without the
 /// system columns where `hide`, which `App::query_front`'s second try leaves out) and printed once, for what reads its
 /// text (its history, the nodes a spread query is sent to). The tree goes down as a value: its print is kept as no
-/// text's parse, so nothing finds the tree by it. A tree whose print has a fix for the reader (`- -3` as `-(-3)`: it
-/// parses back to another tree) goes down as its text alone, which is parsed, as the nodes it is sent to parse it. With
-/// nothing to rewrite, the statement as it came (a text the parser doesn't take too: the planner says its own words).
+/// text's parse, so nothing finds the tree by it. With nothing to rewrite, the statement as it came (a text the parser
+/// doesn't take too: the planner says its own words).
 pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Result<crate::front::Expanded> {
     // (a front with no tree: its places `Lost`, as `planned`'s text had them; read by nothing below, which has the front's own)
     let sent = if front.tree.is_some() { front.sent } else { crate::codes::Places::Lost };
@@ -178,8 +177,8 @@ pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Resu
         Rewrite::None => crate::front::Expanded { sent, ..front.clone() },
         Rewrite::Same(tree) => crate::front::Expanded { text: front.text.clone(), tree: (!long).then_some(tree), sent }, // (its parse goes down all the same: none is made again)
         Rewrite::Changed(stmts) => {
-            let (text, itself) = crate::text::text_held(&stmts); // (held to its print, as `text_kept` holds a tree it keeps)
-            let tree = (itself && !long).then(|| std::sync::Arc::new(Ok(stmts)));
+            let text = crate::text::text_held(&stmts); // (held to its print, as `text_kept` holds a tree it keeps)
+            let tree = (!long).then(|| std::sync::Arc::new(Ok(stmts)));
             crate::front::Expanded { text, tree, sent: sent.and(crate::codes::Places::Tree) }
         }
     })

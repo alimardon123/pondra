@@ -22,7 +22,7 @@ made wide again to be read. The log's rows had no such form: their bytes were wr
 2. **Only batches of 1,024 rows or more are packed** (`log::logged`, `PACKED_ROWS`): each mark is about 60 bytes in the stream's schema
    message, which isn't compressed, so a smaller batch would grow. Not on a page (`usize::BITS`): a page's program holds no `pack`, and
    reads the packed rows that a node wrote.
-3. **A log is packed only once the lake is at `format::PACKED`** (37, `at_packed`). A node from before would read the distances as the
+3. **A log is packed only once the lake is at `format::PACKED`** (38, `at_packed`). A node from before would read the distances as the
    numbers, so a lake moves to it by itself, as to `ZONES`, once every node knows it, and a new lake starts there. A node cut off while the
    others raised the format could read distances as numbers for up to about a second, until `format::watch` stops it, as for every format.
 4. **`decode_part` unpacks each batch before its row ids run on** (`row_stamps::expand`), and its `only` still reads the asked columns

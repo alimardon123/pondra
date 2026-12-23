@@ -87,7 +87,8 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
   `tools/spark_golden/check.py` and `check_sql.py`, with `PYTHONPATH=python`.
 - Big async functions are boxed at their definition (a `BoxFuture` wrapper and a `_body`), and a rule's walk over a
   tree uses optimize's shared walks, not a closure of its own: every codegen unit gets a copy of an async body
-  (judgment; the release build's time and the page's size).
+  (judgment; the release build's time and the page's size). Work is started through `spawns.rs`, which boxes it, and a
+  nodes' route reads its body as `peers::Wire`, not axum's `Json`: tokio's and serde's code comes once a type (judgment).
 
 ## Tests
 
@@ -104,7 +105,7 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 - `docs/agents/invariants/sql-where-it-comes-in.md` (15): what is rewritten before planning: macros, statements split, DuckDB's and Spark's spellings, the search path, variables, scripts (`routines.rs`, `friendly.rs`, `sparksql/`, `path.rs`, `vars.rs`, `script.rs`)
 - `docs/agents/invariants/sql-and-optimizer.md` (31): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
 - `docs/agents/invariants/views.md` (26): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
-- `docs/agents/invariants/writes-and-ddl.md` (36): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
+- `docs/agents/invariants/writes-and-ddl.md` (38): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
 - `docs/agents/invariants/sessions-and-transactions.md` (10): a session's settings and temporary tables, transactions and row locks (`txn.rs`, `locks.rs`, `set.rs`, `temp.rs`)
 - `docs/agents/invariants/types-and-values.md` (6): enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`)
 - `docs/agents/invariants/other-engines-and-files.md` (28): Iceberg and Delta, files read by name, adopted files, catalogs attached from outside (`iceberg.rs`, `adopt.rs`, `ext.rs`, `catalogs.rs`, `cache.rs`)

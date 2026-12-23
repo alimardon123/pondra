@@ -13609,8 +13609,7 @@ def viewtext():
     line = lambda text, part: next((l for l in text.split("\n") if part in l), None)
     checks, info = {}, {}
     # (sqlparser prints `- -k` as `--k`, a comment to the line's end: the texts the core keeps of a tree, a view's query and
-    # an INSERT's, were cut short, and an UPDATE's leader read none, until each parse put the operand in parentheses,
-    # `parsed::signed`)
+    # an INSERT's, were cut short, and an UPDATE's leader read none; the parser's copy writes the space)
     q("CREATE TABLE neg (id BIGINT, k BIGINT)")
     q("INSERT INTO neg VALUES (1, 3)")
     q("CREATE TABLE negw (a BIGINT, b BIGINT)")
@@ -24567,7 +24566,7 @@ def constraints():
     checks["the loading doors take a table's rows, checked: an append on every node and COPY FROM STDIN add a new id and email (the rows are there); the same email again is refused by name (23505)"] = \
         all(a[0] == 200 for a in appended) and copied is None and copy_dup == "23505" and \
         all(d[1] == "23505" for d in appended_dup) and new_ids == [700, 701, 702]
-    # NOT ENFORCED: facts; a reference must say so, and is counted (its rows kept)
+    # NOT ENFORCED: facts; a reference said so is counted (its rows kept), a plain one is enforced (its test is below)
     q("CREATE TABLE orders (id INT PRIMARY KEY NOT ENFORCED, user_id INT REFERENCES users (id) NOT ENFORCED, code TEXT UNIQUE NOT ENFORCED)")
     q("INSERT INTO orders VALUES (1, 1, 'x'), (1, 99, 'x')")
     facts = rows("orders")
@@ -24580,7 +24579,7 @@ def constraints():
     info["full"] = [mixed, rows("marks")]
     checks["MATCH FULL: a key part NULL refused (23503, Postgres's words); a held key and an all-NULL one taken"] = \
         mixed[1] == "23503" and "MATCH FULL does not allow mixing of null and nonnull key values" in mixed[2] and [r[0] for r in rows("marks")] == [1, 2]
-    no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id))", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
+    no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id) ON DELETE CASCADE NOT ENFORCED)", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
                            "CREATE TABLE bad3 (a INT UNIQUE DEFERRABLE)", "CREATE TABLE bad4 (a INT PRIMARY KEY, b INT, PRIMARY KEY (b) NOT ENFORCED)",
                            "CREATE TABLE bad6 (a INT, UNIQUE (b))", "CREATE TABLE bad7 (a INT PRIMARY KEY, b INT PRIMARY KEY)",
                            "CREATE TABLE bad8 (a INT, PRIMARY KEY (a), PRIMARY KEY (a))")]
@@ -24588,7 +24587,7 @@ def constraints():
     no.append(err("CREATE TABLE bad9 (a INT, ts TIMESTAMP) WITH (order_by = 'ts')", ports[2]))  # (the leader's refusal, through a follower)
     q("CREATE TEMP TABLE fine (a INT UNIQUE NOT ENFORCED)", hh=temp)
     info["facts"] = [facts, no]
-    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a reference, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
+    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a NOT ENFORCED reference with CASCADE, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
         facts == [[1, 1, "x"], [1, 99, "x"]] and all(no[i][:2] == (501, "0A000") for i in (0, 1, 2, 7)) and \
         all(no[i][:2] == (400, "42P16") for i in (3, 5, 6, 8)) and no[4][:2] == (404, "42703")
     # ALTER TABLE … ADD | DROP CONSTRAINT
@@ -31025,6 +31024,25 @@ def references():
     checks["a link added over rows already there: with FAIL it is refused 23503 naming the rows; without FAIL it is added, with a notice that the rows break it"] = \
         "23503" in late_fail and "2 rows already there" in late_fail and late_plain == "" and \
         any("2 rows already there break it" in n for n in notes)
+    # an enforced FOREIGN KEY: each door's orphan is refused and its held row lands; the parent's rows go only when none names them
+    q("CREATE TABLE h (id BIGINT, pid BIGINT, CONSTRAINT h_p FOREIGN KEY (pid) REFERENCES p)")
+    h_refused, h_held = {}, {}
+    for k, (name, go) in enumerate(doors.items()):
+        base = 100 * (k + 1)
+        h_refused[name] = refusal(lambda: go("h", [(base + 3, 1), (base + 4, 9)], 0))
+        h_held[name] = refusal(lambda: go("h", [(base + 5, 1)], 1))
+    q("INSERT INTO p VALUES (4, 'd')")
+    let = {"DELETE": lambda: ca.execute("DELETE FROM p WHERE id = 1"), "DELETE, follower": lambda: cb.execute("DELETE FROM p WHERE id = 1"),
+           "UPDATE": lambda: cb.execute("UPDATE p SET id = 11 WHERE id = 1"), "COMMIT": lambda: txn(cb, ["DELETE FROM p WHERE id = 1"]),
+           "TRUNCATE": lambda: ca.execute("TRUNCATE p"), "a delete marker": lambda: call(port, "POST", "/append/p?producer=gone&seq=1", b'{"id": 4, "_deleted": true}\n')}
+    let = {name: refusal(f) for name, f in let.items()}
+    freed = refusal(lambda: cb.execute("DELETE FROM p WHERE id = 4"))
+    info["h"] = {"refused": h_refused, "held": h_held, "let": let, "freed": freed}
+    checks["an enforced FOREIGN KEY: every door's orphan is refused whole and its held row lands; the parent's named row stays (23503 by DELETE on either node, a key UPDATE and a COMMIT; TRUNCATE and a door's delete marker 0A000), and one no row names goes"] = \
+        all("23503" in h_refused[n] or 'violates foreign key constraint "h_p"' in h_refused[n] or (n.startswith("Kafka") and "INVALID_RECORD" in h_refused[n]) for n in doors) \
+        and all(h_held[n] == "" for n in doors) and all(let[n].startswith("23503") for n in ("DELETE", "DELETE, follower", "UPDATE", "COMMIT")) \
+        and let["TRUNCATE"].startswith("0A000") and "a row marked _deleted takes its key away" in let["a delete marker"] and freed == "" and \
+        q("SELECT count(*) AS n FROM h") == [{"n": doors_n}] and q("SELECT count(*) AS n FROM p WHERE id IN (1, 4)") == [{"n": 1}]
     # restart: kill both nodes, start them on the same lake: the counts are kept
     before_restart = (counts("c"), counts("d"))
     ca.close(); cb.close()
@@ -31055,7 +31073,7 @@ def references():
     checks["the parent: DROP TABLE is refused 2BP01 while a link names it; RENAME TO and RENAME COLUMN carry the links (a new orphan counts, a held row doesn't); DROP ... CASCADE succeeds, keeps c, d and f with their rows, drops the links, and a write of pid 9 into f lands"] = \
         drop_p.startswith("2BP01") and renamed_orphan == base_keep + 1 and renamed_held == renamed_orphan and \
         column_orphan == renamed_held + 1 and column_held == column_orphan and cascade == "" and rows_before == rows_after and \
-        not ({"keep_p", "drop_p", "fail_p"} & links) and write_after == ""
+        not ({"keep_p", "drop_p", "fail_p", "h_p"} & links) and write_after == ""
     # what a link costs: a COPY of 1,000,000 rows, and 300 one-row INSERTs, with and without a link (best of two)
     q("CREATE TABLE p2 (id BIGINT PRIMARY KEY, name TEXT)")
     q("INSERT INTO p2 VALUES (1, 'a'), (2, 'b')")
@@ -36711,6 +36729,22 @@ def fdw():
     return ok
 
 
+def fkeys():
+    """Foreign keys as Postgres 16 holds them: `tools/fk_check.py`, which says what it draws and what may differ, for 40 s from one
+    seed: random tables, keys, actions and deferral, then the same random statements, transactions and savepoints on a node
+    and on the runner's Postgres 16 (as `fdw`), each answer and every row alike."""
+    import fk_check
+    if not os.path.exists(os.path.join(fk_check.PG_BIN, "initdb")):
+        print(f"fkeys: no Postgres 16 at {fk_check.PG_BIN}", flush=True)
+        return False if os.environ.get("GITHUB_ACTIONS") else f"skipped: no Postgres 16 at {fk_check.PG_BIN}"
+    port, pg = A.port + 1, A.port + 2
+    node = Node(new_lake(), port, pg=f"127.0.0.1:{pg}").start()
+    try:
+        return fk_check.main(["--secs", "40", "--seed", "1", "--left", f"host=127.0.0.1 port={pg} user=u dbname=lake"]) == 0
+    finally:
+        node.kill()
+
+
 def prepared():
     """Prepared statements on the Postgres port keep what they found (pg.rs, `Prepared`): their
     parameters' types and their columns, worked out once, as Postgres settles them when a statement is
@@ -42211,7 +42245,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
         "scripts": 5, "tiering": 5, "upserts": 5, "use_path": 5, "across": 4, "changes": 4, "fills_big": 4,
         "finishes": 4, "first": 4, "ids": 4, "jsons": 4, "minmax": 4, "registry": 4, "upsert": 4, "bi": 3, "inets": 3,
         "insert": 3, "own_iceberg": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2,
-        "external": 2, "fdw": 2, "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2,
+        "external": 2, "fdw": 2, "fkeys": 45, "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2,
         "planned": 2, "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2,
         "table_checks": 2, "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1,
         "duckdb_forms": 1, "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1,
@@ -42222,7 +42256,7 @@ SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors":
 
 def all_tests():
     A.runs, A.batches = min(A.runs, 5), min(A.batches, 30)
-    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, outbox, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, fdw, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, rollups, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked, own_iceberg, registered, telemetry)
+    sections = (upsert, deal, outside, catalogs, clouds, kafkas, tiering, tails, pace, compacting, upkeep, memory, fence, insert, serverless, clients, kafka, outbox, behind, alter, windows, sessions, finals, finishes, bykey, refreshed, asof, sums, schemas, changes, guard, files, layouts, clusters, copies, streams, columns, fills, fills_big, dedup, procedures, functions, external, names, answers, answers_big, writes, adopted, kept, ids, rewrites, planned, followers, transactions, upserts, point_upserts, live, temps, across, attached, found, renames, workspace, server, scale, flight, first, users, row_filters, read_only, max_rows, measure_checks, max_memory, agent_branch, secrets, sealed, safety, guarded, served, reached, owned, signed, guesses, sso, sso_flow, sso_pg, versions, stopped, flows, begin, doors, cursors, fdw, fkeys, pooled, prepared, returning, withwrites, objects, registry, connections, find, listings, rejects, table_checks, measures, rollups, facts, sequences, constraints, ddlgaps, sqla, enums, uuids, colnames, bytea, vectors, inets, filecols, bi, remembered, sparksql, variables, use_path, scripts, hot, minmax, history, plans, learn, friendly, duckdb_forms, dialects, patterns, matches, publishing, backpressure, loads, reader, crash, load, unique_doors, waits, pkey, memorylake, jsons, jsonedits, lateral, onerow, jsonfns, recursive, extensions, synced, agents, diffs, otherviews, described, idle_cost, formats, every_table, files_asked, own_iceberg, registered, telemetry)
     k, n = (int(x) for x in A.shard.split("/"))
     if not 1 <= k <= n:
         sys.exit(f"--shard {A.shard}: K/N, with K from 1 to N")
@@ -42442,7 +42476,7 @@ def shard(sections, k, n):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "outbox", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "fdw", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "rollups", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "registered", "telemetry"])
+    ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "outbox", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "fdw", "fkeys", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "rollups", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "registered", "telemetry"])
     ap.add_argument("--s3", action="store_true", help="use s3://$PONDRA_BUCKET/test-… instead of a temp dir")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--runs", type=int, default=20)
@@ -42456,7 +42490,7 @@ if __name__ == "__main__":
     ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:
-        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "outbox": outbox, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "fdw": fdw, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "rollups": rollups, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked, "own_iceberg": own_iceberg, "registered": registered, "telemetry": telemetry}[A.mode]()
+        result = {"crash": crash, "retries": retries, "upsert": upsert, "deal": deal, "outside": outside, "catalogs": catalogs, "clouds": clouds, "kafkas": kafkas, "tiering": tiering, "tails": tails, "pace": pace, "compacting": compacting, "upkeep": upkeep, "memory": memory, "fence": fence, "reader": reader, "insert": insert, "serverless": serverless, "clients": clients, "kafka": kafka, "outbox": outbox, "behind": behind, "alter": alter, "windows": windows, "sessions": sessions, "finals": finals, "finishes": finishes, "bykey": bykey, "refreshed": refreshed, "asof": asof, "sums": sums, "schemas": schemas, "changes": changes, "guard": guard, "files": files, "layouts": layouts, "clusters": clusters, "copies": copies, "streams": streams, "columns": columns, "colorder": colorder, "vieworder": vieworder, "movereaders": movereaders, "viewtext": viewtext, "diffs": diffs, "otherviews": otherviews, "fills": fills, "fills_big": fills_big, "dedup": dedup, "procedures": procedures, "functions": functions, "external": external, "names": names, "answers": answers, "writes": writes, "adopted": adopted, "kept": kept, "ids": ids, "rewrites": rewrites, "planned": planned, "followers": followers, "transactions": transactions, "upserts": upserts, "point_upserts": point_upserts, "live": live, "temps": temps, "across": across, "attached": attached, "found": found, "renames": renames, "workspace": workspace, "server": server, "scale": scale, "flight": flight, "first": first, "users": users, "row_filters": row_filters, "read_only": read_only, "max_rows": max_rows, "measure_checks": measure_checks, "max_memory": max_memory, "agent_branch": agent_branch, "secrets": secrets, "sealed": sealed, "safety": safety, "guarded": guarded, "served": served, "reached": reached, "owned": owned, "signed": signed, "guesses": guesses, "sso": sso, "sso_flow": sso_flow, "sso_pg": sso_pg, "versions": versions, "stopped": stopped, "flows": flows, "begin": begin, "doors": doors, "cursors": cursors, "fdw": fdw, "fkeys": fkeys, "pooled": pooled, "prepared": prepared, "returning": returning, "withwrites": withwrites, "objects": objects, "registry": registry, "connections": connections, "find": find, "listings": listings, "rejects": rejects, "table_checks": table_checks, "whole_rules": whole_rules, "measures": measures, "rollups": rollups, "facts": facts, "sequences": sequences, "constraints": constraints, "references": references, "ddlgaps": ddlgaps, "sqla": sqla, "enums": enums, "uuids": uuids, "colnames": colnames, "bytea": bytea, "vectors": vectors, "inets": inets, "filecols": filecols, "bi": bi, "remembered": remembered, "sparksql": sparksql, "variables": variables, "use": use_path, "scripts": scripts, "tasks": tasks, "hot": hot, "minmax": minmax, "history": history, "plans": plans, "learn": learn, "friendly": friendly, "duckdb_forms": duckdb_forms, "dialects": dialects, "patterns": patterns, "matches": matches, "publishing": publishing, "backpressure": backpressure, "answers_big": answers_big, "load": load, "loads": loads, "all": all_tests, "unique_doors": unique_doors, "autocommit": autocommit, "round7": round7, "waits": waits, "pkey": pkey, "keycloak": keycloak, "memorylake": memorylake, "jsons": jsons, "jsonedits": jsonedits, "lateral": lateral, "onerow": onerow, "jsonfns": jsonfns, "recursive": recursive, "extensions": extensions, "synced": synced, "agents": agents, "described": described, "idle_cost": idle_cost, "formats": formats, "every_table": every_table, "files_asked": files_asked, "own_iceberg": own_iceberg, "registered": registered, "telemetry": telemetry}[A.mode]()
         if result is False:
             sys.exit(1)  # (a section that answers False failed: its checks are printed above)
     except BaseException as e:  # a failure ends the run, though threads may still wait on a node (crash's producers retry for ever)

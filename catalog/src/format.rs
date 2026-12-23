@@ -90,6 +90,9 @@ use std::time::Duration;
 /// `approx_percentile_combine`), which a node from before can't plan, and refuses at each change (`QUANTILES`).
 /// 36: a session's time zone on each slice of its query, and its settings on a change a follower sends its leader (ADR-086):
 /// a node from before plans the slice, and a change that names its author, in UTC without a word (`ZONES`).
+/// 37: a FOREIGN KEY Pondra enforces (`constraints::links_format`): a node from before says of no row it writes when it read the parent, and
+/// takes a parent's row without asking its children (`ENFORCED`).
+/// 38: a logged batch's numbers kept packed, which a node from before would read as the numbers (`PACKED`, ADR-108).
 pub const FORMAT: u32 = PACKED;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
@@ -273,13 +276,19 @@ pub const QUANTILES: u32 = 35;
 /// (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's ZONES and tools/forms_check.py's FIRST.)
 pub const ZONES: u32 = 36;
 
+/// The format whose tables hold FOREIGN KEYs that Pondra enforces (`TableMeta::kept_for`, `Part::parents`, `Flush::lets_go`): a node
+/// from before drops the parent's mark when it writes the entry again, and writes either side with no word to the other. A lake moves
+/// to it only by `require`, at the first such key (`constraints::links_format`). (Main's FORMAT + 1 when it rides: renumbered with
+/// FORMAT and tools/upgrade_check.py if main moved first.)
+pub const ENFORCED: u32 = 37;
+
 /// The format whose logs keep a batch's numbers packed (ADR-108): a batch of 1,024 rows or more is written with each column that holds
 /// in fewer bytes as its distances from its least, and the type it had in the field's metadata (`packed_rows`), which a node from before
 /// would read as the numbers (a 16-byte decimal as a 4-byte distance). So a log is packed only once the lake is here, and a node cut
 /// off while the others raised the format could read the distances as numbers for up to about a second, until `watch` stops it, as for
 /// every format. A lake moves to it by itself, as to `ZONES`, and a new lake starts there.
 /// (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's PACKED and tools/forms_check.py's FIRST.)
-pub const PACKED: u32 = 37;
+pub const PACKED: u32 = 38;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
@@ -353,8 +362,8 @@ pub struct Held {
     /// Did this process make the lake (open it to write with nothing ever committed there)? No release older than this
     /// build has read it.
     made: bool,
-    /// What `raise` saw: 0 when it doesn't run for the lake here, 1 while it takes its first look, then the newest format
-    /// every node knows, plus 2.
+    /// What `raise` saw, or on a follower what its leader said of it (`watch`): 0 when neither runs for the lake here, 1 while
+    /// it takes its first look, then the newest format every node knows, plus 2.
     ready: AtomicU32,
     /// One commit of the format at a time (`set`).
     one: tokio::sync::Mutex<()>,
@@ -434,6 +443,22 @@ pub async fn reached_now(lake: &Lake, n: u32) -> Result<bool> {
     }
 }
 
+/// `require` from whichever member reads what needs format `n` and sends it to the leader. The leader moves the lake as it keeps
+/// it (its own `require`). A follower's catalog is read-only: it only finds out that every node knows `n`, as its leader's
+/// answers say (`watch`), since a leader of an older release would keep what it was sent without the part it can't read.
+pub async fn require_ahead(lake: &Lake, n: u32, what: &str) -> Result<()> {
+    if lake.cat.is_writer() {
+        return require(lake, n, what).await;
+    }
+    match look(lake, n, Duration::from_secs(15)).await? {
+        Look::At => Ok(()),
+        Look::Older(ready) => Err(behind(n, what, ready)),
+        Look::May if lake.format.ready.load(std::sync::atomic::Ordering::Relaxed) != 0 => Ok(()),
+        // (nobody told this node what the others know: a guest, or a follower whose leader is from before it said so)
+        _ => anyhow::bail!("{what} needs the lake at format {n}, and this node can't tell whether every node knows it: make the first one through the lake's leader"),
+    }
+}
+
 async fn ask(lake: &Lake, n: u32, what: &str, wait: Duration) -> Result<()> {
     let ready = match look(lake, n, wait).await? {
         Look::At => return Ok(()),
@@ -441,7 +466,12 @@ async fn ask(lake: &Lake, n: u32, what: &str, wait: Duration) -> Result<()> {
         Look::Older(ready) => ready,
         Look::NotYet => 0, // (refused, never guessed)
     };
-    anyhow::bail!(
+    Err(behind(n, what, ready))
+}
+
+/// The refusal of `what` while a node knows only format `ready`.
+fn behind(n: u32, what: &str, ready: u32) -> anyhow::Error {
+    anyhow::anyhow!(
         "{what} needs the lake at format {n}, and a node of this cluster runs a Pondra that knows only format {ready}: once every node runs Pondra {VERSION} or newer, ask again (the lake stays as it is, so the release before still opens it)"
     )
 }
@@ -507,6 +537,21 @@ pub fn offers_of(headers: &http::HeaderMap) -> Option<std::collections::BTreeMap
     let words: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_slice(headers.get(OFFERS_OF_HEADER)?.as_bytes()).ok()?;
     Some(words.into_iter().map(|(a, w)| (a, w.iter().filter_map(|w| Need::named(w)).collect())).collect())
 }
+
+/// A heartbeat's answer: the newest format every node knows (`Held::ready`), which a follower asks before it sends the leader
+/// what needs one (`require_ahead`). Empty while the leader hasn't looked yet.
+pub const LEAST_HEADER: &str = "x-pondra-least-format";
+
+/// What a leader's answer says of it (`LEAST_HEADER`).
+pub fn least_header(lake: &Lake) -> String {
+    match lake.format.ready.load(std::sync::atomic::Ordering::Relaxed) {
+        0 | 1 => String::new(),
+        r => (r - 2).to_string(),
+    }
+}
+
+/// What a leader's answer said (`least_header`): None where it said nothing (an older leader, or one that hasn't looked yet).
+pub fn least_said(headers: &http::HeaderMap) -> Option<u32> { headers.get(LEAST_HEADER)?.to_str().ok()?.parse().ok() }
 
 /// The newest format a node knows, from what it said (`headers`; a node that says nothing is from
 /// before formats: 0).
@@ -629,11 +674,17 @@ fn moves_alone(url: &str, made: bool) -> bool {
 
 /// A node that isn't the leader: stop if the lake moves past what this build knows. (It can't,
 /// unless this node was cut off while the others agreed, `raise`, or it started on such a lake
-/// before its catalog view held the format: it holds it once caught up, invariant 197.)
-pub fn watch(lake: Arc<Lake>) {
+/// before its catalog view held the format: it holds it once caught up, invariant 197.) A follower also keeps what its
+/// leader says every node knows (`Members::least_known`), which `require_ahead` waits for from the start.
+pub fn watch(lake: Arc<Lake>, members: Arc<dyn Members>) {
+    use std::sync::atomic::Ordering::Relaxed;
     let node = lake.node.clone();
+    lake.format.ready.store(u32::from(!members.reader()), Relaxed); // (a reader is told nothing, and sends nothing)
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         loop {
+            if let Some(n) = members.least_known() {
+                lake.format.ready.store(n + 2, Relaxed);
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
             if let Err(e) = check(&lake.cat, &lake.url, false).await {
                 if e.downcast_ref::<Newer>().is_some() {

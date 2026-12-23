@@ -9,7 +9,7 @@
 //! A gap in the log, or too much of it, sends the reader to open the store as before. Nothing in it is new: it is the
 //! store's own records, as a read of the whole store gives them at that commit.
 
-use super::slate::Log;
+use super::slate::{self, Files, Log};
 use super::{Error, Kv, Written};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -96,12 +96,12 @@ async fn let_go(store: &Store, mut names: Vec<Name>) {
 }
 
 /// The newest snapshot with the store's log after its mark laid over it: its names as they were listed, the newest of
-/// them, the records (`BTreeMap` by key), and the log (`log_after` of the newest's mark; None when it can't be had, or the
-/// snapshot can't be read). None otherwise: the caller opens the store. Three requests, or one more a log file.
-pub(super) async fn read(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)> {
-    let names = listed(store).await.ok()?;
+/// them, the records (`BTreeMap` by key), and the log (`after` of the log's files, listed beside the snapshots, and the newest's mark). None when
+/// one of them can't be had: the caller opens the store. Two round trips, three requests and one a log file since.
+pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)> {
+    let (names, files) = tokio::try_join!(listed(store), files).ok()?;
     let name = names.iter().copied().max()?;
-    let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, log_after(name.mark));
+    let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, after(files, name.mark));
     let mut all = decode(&got.ok()?)?;
     let log = log.ok()??;
     for (k, v) in &log.changes {
@@ -117,8 +117,8 @@ pub(super) async fn read(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture
 
 /// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`); None when
 /// `read` has none, and the caller opens the store.
-pub async fn opened(store: &Store, log_after: impl FnOnce(u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Option<Arc<dyn Kv>> {
-    let (_, _, all, _) = read(store, log_after).await?;
+pub async fn opened(store: &Store) -> Option<Arc<dyn Kv>> {
+    let (_, _, all, _) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark)).await?;
     Some(Arc::new(Snapshot::new(all)))
 }
 

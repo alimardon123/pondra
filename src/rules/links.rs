@@ -1,12 +1,16 @@
-//! A table's FOREIGN KEYs, checked on each write's rows (step 9 T4). A FOREIGN KEY is written NOT ENFORCED in the table's
+//! A table's FOREIGN KEYs, checked on each write's rows (step 9 T4). A FOREIGN KEY is a link: each write's new rows are checked
+//! against its parent, whether it is said NOT ENFORCED (counted or left out, as its clause says) or not (Pondra enforces it: refused, with
+//! the parent's side in `links.rs`). A FOREIGN KEY written NOT ENFORCED in the table's
 //! definition and checked here when a link is set (`TableMeta::to_rules` makes `Table::links` from the constraints that have
 //! `on`): a row whose key no parent row holds is counted, left out or refused, as its clause says; a row with a NULL in any
 //! key column passes (MATCH SIMPLE, Postgres's default); a MATCH FULL link (`Link::full`) breaks on a row whose key is part
 //! NULL, without asking its parent, and passes only an all-NULL one; and each link reads its parent once per write, through `Host::held`. Nothing
-//! here names a lake module: rules are in every build, a page's too.
+//! here names a lake module: rules are in every build, a page's too. A DEFERRABLE key whose transaction says it waits (`Host::waits`)
+//! is not asked here, so the rows it kept are checked at COMMIT (`links::again`), a MATCH FULL's half NULL too.
 //!
 //! A self-reference of a statement's rows is checked over all of them, as Postgres checks it after the statement: a bulk
-//! write that spans batches (`Host::spans`) leaves it to `write::settled`. A door's stream (Kafka, `/append`, DoPut, a COPY
+//! write that spans batches (`Host::spans`) leaves it to `write::settled`, and an enforced key's parent to one look at the
+//! files it wrote (`links::files_met`). A door's stream (Kafka, `/append`, DoPut, a COPY
 //! past 32 MB outside a transaction, which commits chunk by chunk) is one write per batch, so there a parent comes in the same
 //! batch or before it.
 use super::keys;
@@ -47,6 +51,13 @@ pub(crate) fn not_present(name: &str, link: &Link, shown: &str) -> anyhow::Error
     broken(name, link, &format!("Key ({})=({shown}) is not present in table \"{}\"", link.columns.join(", "), crate::text::split(&link.parent).1))
 }
 
+/// Is row `i`'s key part NULL and part not?
+pub(crate) fn half(key: &[ArrayRef], i: usize) -> bool { key.iter().any(|c| c.is_valid(i)) && key.iter().any(|c| c.is_null(i)) }
+
+/// The 23503 for a MATCH FULL key that mixes NULL and non-NULL values, in Postgres's words. Also the COMMIT's proof of its keys
+/// (`links::proved`) says it: no parent can fix such a row, so it is refused the same way.
+pub(crate) fn half_null(name: &str, link: &Link) -> anyhow::Error { broken(name, link, "MATCH FULL does not allow mixing of null and nonnull key values.") }
+
 /// The 23503 a row of the table `name` that breaks `link` gives, in Postgres's words, which name a table with no schema (that is in
 /// a field of its own: `About`): `why`, its DETAIL.
 fn broken(name: &str, link: &Link, why: &str) -> anyhow::Error {
@@ -60,7 +71,30 @@ pub(crate) fn named(names: &[String], columns: Vec<ArrayRef>) -> Result<RecordBa
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
-/// Each of `t`'s FOREIGN KEY links over `rows`, in order, as a write's rows meet them. For each link:
+/// Which of `keys` the link's parent holds (`Host::held`). An enforced link's says as of which commit in `found`, taken before the look, so that a key let go
+/// after it sends the rows back; and a key not held is asked once more where this node was behind its leader.
+pub(crate) async fn look<H: Host>(link: &Link, keys: RecordBatch, found: &mut Expected, host: &H) -> Result<BooleanArray> {
+    if !link.enforced {
+        return host.held(&link.parent, &link.keys, keys).await;
+    }
+    let mut at = host.reads_at();
+    let mut held = host.held(&link.parent, &link.keys, keys.clone()).await?;
+    if held.true_count() < held.len() && host.caught_up(at).await? {
+        at = host.reads_at();
+        held = host.held(&link.parent, &link.keys, keys).await?; // (every key again, so the later commit is true of them all)
+    }
+    super::earliest(&mut found.parents, [(link.parent.clone(), at)]);
+    Ok(held)
+}
+
+/// The links of `t`, the table `name`, in the order a write's rows meet them: as they were made, but those that name the table itself
+/// and are enforced last. Such a link's rows may be held by rows of their own write, which another link may leave out (DROP ROW).
+pub(crate) fn in_order<'a>(t: &'a Table, name: &'a str) -> impl Iterator<Item = &'a Link> {
+    let last = move |l: &&Link| l.enforced && l.parent == name;
+    t.links.iter().filter(move |l| !last(l)).chain(t.links.iter().filter(last))
+}
+
+/// Each of `t`'s FOREIGN KEY links over `rows`, in order (`in_order`), as a write's rows meet them. For each link:
 /// 0. with `full`, a live row whose key is part NULL is bad from the start, asked of no one: Fail refuses at once, in
 ///    Postgres's MATCH FULL words.
 /// a. the candidates are the rows not marked `_deleted` (a NULL marker counts as not deleted) with every link column non-null;
@@ -70,25 +104,28 @@ pub(crate) fn named(names: &[String], columns: Vec<ArrayRef>) -> Result<RecordBa
 /// e. a candidate whose tuple isn't held is bad, and what its clause says follows: Fail refuses the write (23503, as Postgres
 ///    words it), Keep counts the bad rows, Drop counts them and leaves them out of `rows`, for the links after it too.
 ///
-/// A self-reference's row held only by a row of the same batch that this link then leaves out stays (there is no second
-/// pass). A self-reference of a write that spans batches waits for `write::settled`, which checks it over all the write's
+/// A self-reference that isn't enforced keeps a row held only by a row of the same batch that the link then leaves out (there is no
+/// second pass); an enforced one is asked after every link that leaves rows out (`in_order`). A self-reference of a write that spans batches waits for `write::settled`, which checks it over all the write's
 /// rows after the table's other links, so a row that breaks both is counted or left out under the other link (only step 0
-/// is done here). The errors come before a key given twice (`keys::once`), which Postgres raises first, since its FOREIGN KEY checks
+/// is done here). A key that waits for COMMIT (`Host::waits`) is looked at in nothing here, a MATCH FULL's half NULL neither. The errors come before a key given twice (`keys::once`), which Postgres raises first, since its FOREIGN KEY checks
 /// run after the row: accepted.
 pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch, found: &mut Expected, host: &H) -> Result<RecordBatch> {
-    for link in &t.links {
+    for link in in_order(t, name) {
         let n = rows.num_rows();
         let gone = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).cloned();
         let deleted = |i: usize| gone.as_ref().is_some_and(|d| d.is_valid(i) && d.value(i));
         let key_columns = link.columns.iter().map(|c| rows.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<ArrayRef>>>()?;
         let candidate: Vec<bool> = (0..n).map(|i| !deleted(i) && key_columns.iter().all(|c| c.is_valid(i))).collect();
+        // (a key that waits for its transaction's COMMIT, which looks at the rows it kept: `links::again`)
+        let put_off = host.waits(name, link);
         // (MATCH FULL: a live row whose key is part NULL breaks the link, asked of no one; all NULL passes)
-        let mut bad: Vec<bool> = (0..n).map(|i| link.full && !deleted(i) && !candidate[i] && key_columns.iter().any(|c| c.is_valid(i))).collect();
+        let mut bad: Vec<bool> = (0..n).map(|i| link.full && !put_off && !deleted(i) && half(&key_columns, i)).collect();
         if link.rule.on == OnViolation::Fail && bad.contains(&true) {
-            return Err(broken(name, link, "MATCH FULL does not allow mixing of null and nonnull key values."));
+            return Err(half_null(name, link));
         }
-        // (a self-reference of a write that spans batches waits for `write::settled`: its parent may be in another batch)
-        let waits = host.spans() && link.parent == name;
+        // (a write that spans batches: a self-reference waits for `write::settled`, as its parent may be in another batch, and an
+        // enforced key's parent is asked once, of the files: `crate::links::files_met`)
+        let waits = (host.spans() && (link.enforced || link.parent == name)) || put_off;
         let cand_rows: Vec<usize> = (0..n).filter(|&i| candidate[i] && !waits).collect();
         if !cand_rows.is_empty() {
             let asked = key_columns.iter().map(|c| filter(c.as_ref(), &BooleanArray::from(candidate.clone()))).collect::<Result<Vec<_>, _>>()?;
@@ -108,7 +145,7 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
             let probe: Vec<usize> = (0..held.len()).filter(|&t| !held[t]).collect();
             if !probe.is_empty() {
                 let to_probe = take_record_batch(&values, &UInt32Array::from(probe.iter().map(|&t| t as u32).collect::<Vec<_>>()))?;
-                let answer = host.held(&link.parent, &link.keys, to_probe).await?;
+                let answer = look(link, to_probe, found, host).await?;
                 ensure!(answer.len() == probe.len(), "a reference to {} answered {} keys of {}", link.parent, answer.len(), probe.len());
                 for (j, &t) in probe.iter().enumerate() {
                     held[t] = answer.is_valid(j) && answer.value(j);
@@ -132,11 +169,11 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         let rule = link.rule.clone();
         match rule.on {
             // (Fail has refused above)
-            OnViolation::Keep | OnViolation::Fail => found.add(Expected { counts: vec![(rule, broke)], dropped: None, wholes: vec![] })?,
+            OnViolation::Keep | OnViolation::Fail => found.add(Expected { counts: vec![(rule, broke)], dropped: None, wholes: vec![], ..Default::default() })?,
             OnViolation::Drop => {
                 let kept = filter_record_batch(&rows, &BooleanArray::from(bad.iter().map(|b| !b).collect::<Vec<bool>>()))?;
                 let dropped = filter_record_batch(&rows, &BooleanArray::from(bad))?;
-                found.add(Expected { counts: vec![(rule.clone(), broke)], dropped: Some((dropped, vec![rule; broke as usize])), wholes: vec![] })?;
+                found.add(Expected { counts: vec![(rule.clone(), broke)], dropped: Some((dropped, vec![rule; broke as usize])), wholes: vec![], ..Default::default() })?;
                 rows = kept;
             }
         }

@@ -38,4 +38,17 @@ where reading the two bytes takes a tenth of that.
 
 ## What it gives
 
-NUMBERS
+On four cores with 16 GB, against main with ADR-101, both programs in turns:
+
+| | before | after |
+|---|---|---|
+| Q5 kept over TPC-H SF10, a change of 0.1% (60,000 line items, 15,000 orders and their share of the rest) | 0.177 s, 0.40 s of CPU | 0.172 s, 0.37 s |
+| TPC-H SF1 held in memory, the 22 queries' ratios together | 1 | 0.96 with decimals, 0.95 with doubles |
+| q6, a filter over one scan | 14 ms | 10 ms |
+| q10, joins over filtered scans | 35 ms | 27 ms |
+
+Feldera 0.392 on the same machine that hour: 0.304 s and 0.41 s of CPU a change, 3.8 GB of memory at most, against 0.172 s, 0.37 s
+(0.40 s over six changes, one of which paid for a merge of small files) and 1.5 GB after a restart, 3.2 GB with the load.
+
+The filters' share of a small change's CPU fell from 11% to 1%. No query is slower: q1 came out at 1.18 times in one pair of starts,
+and level over eight more (54 and 53 ms).

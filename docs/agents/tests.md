@@ -20,7 +20,6 @@ python3 tools/harness.py sso_pg         # psql 18's sign-in through a provider (
 python3 tools/harness.py keycloak       # single sign-on against a real Keycloak (PONDRA_KEYCLOAK): tokens at every door, realm roles, the console's flow, pondra login, psql 18
 python3 tools/node_check.py             # a node stopped once it serves, or while it starts, gives its term back: the next leads at once
 python3 tools/per_node_check.py         # every static said to outlive a node; no task Node::stop can't end; settings only through env.rs; calls between members only through the node's dial
-python3 tools/prints_check.py           # every direct print of a parsed SQL tree, by file: no new one (`--baseline`; invariant 495, text::print is the one way)
 python3 tools/size_check.py --bin <pondra> --platform linux-x64   # the shipped program within its budget (tools/size-budget.txt): its bytes and its gzip download; more raises the budget there, saying why
 cargo test --release --test node_twice  # two lakes in one process, one after the other: nothing of the first in the second
 cargo test --release --test node_library       # a node in process: takes over in place, a vital loop's panic answered as 57P03, opened again
@@ -167,8 +166,8 @@ python3 tools/serve_bench.py --keys 2000000   # serving: point lookups and dashb
 ```
 
 The Python tools need `pip install -r tools/requirements.txt` (Python 3.11; the versions the
-suite last passed with). `harness.py` exits non-zero when any section answers false, in `all` too. `.github/workflows/build.yml` builds on every push what a release ships:
-the dist profile for all five platforms (Linux with zig, for glibc 2.17), each tried there
+suite last passed with). `harness.py` exits non-zero when any section answers false, in `all` too. `.github/workflows/build.yml` builds what a release ships (which platforms when: below):
+the dist profile (Linux with zig, for glibc 2.17), each tried there
 (`smoke.py`), packaged and its packages tried (`tools/try_packages.sh`; the Linux wheel on CentOS
 7 and Ubuntu 22.04 too); the Linux job then runs `harness.py all`, `frames_check.py` and a
 failover on its own binary, and dry-runs the release's npm publish (`tools/npm_publish.sh
@@ -184,9 +183,9 @@ for all, and moves main to its tip when that is green (merge commits); a red tra
 jobs again, then is halved until the pull request that broke it is sent back with a comment. One
 that changes `.github/workflows/` or the version takes `ci`. A pull request's linux-x64 is built in
 the release profile (packages `pr-linux-x64`), the page's module compiles the crate without
-`server`, and what ships is built on main. Main builds every platform but macOS Intel on its newest commit (a push waits while a run goes,
-and drops one that waited before it; macOS Intel on a version commit, which a release tags, or by
-hand), with deploy.yml when what it tries changes; a platform that
+`server`, and what ships is built on main. Main builds Linux, x64 and arm64, on its newest commit (a push waits while a run goes,
+and drops one that waited before it), macOS arm64 and Windows once a night, and every platform on a version commit, which
+a release tags, or by hand, with deploy.yml when what it tries changes; a platform that
 fails there is commented on the pull request it came from, and that lane fixes it at once. Never
 turn on auto-merge before its run starts. Three pull requests' runs go at once (ci-slots.yml; the
 account's runners are shared with the owner's other work, 2026-10-16; three on GitHub Pro, 2026-10-17;

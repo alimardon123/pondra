@@ -25,7 +25,7 @@ position with a LIMIT, so their first rows are one bag whatever the ties. One qu
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
 it has no ORDER BY. Now and then a boolean or a date is one a bare text gives (`untyped`). One in ten reads a table of its
 own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `min` beside a `max`, or a struct's field over a
-UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL). A disagreement
+UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`). A disagreement
 is kept with its query and both answers.
 """
 import argparse, datetime, decimal, io, json, os, random, re, sys, time
@@ -302,6 +302,35 @@ class Named(Gen):
             f"SELECT {whole}, k AS key FROM {src}{where}"])
 
 
+class Linked(Gen):
+    """One query in twenty over a child and its parent held by an enforced FOREIGN KEY (`links.rs`), once children and then the parents
+    that none names were deleted: joins, semi-joins and anti-joins on the key, in a CTE, a subquery and beside an aggregate."""
+
+    KEY = " REFERENCES lp (id)"  # (DuckDB answers over the same rows, with no key of its own: it holds a key a deleted row had a while)
+
+    def table(self):
+        r = self.r
+        ids = range(1, r.randint(8, 20))
+        rows = ", ".join(f"({i}, {r.choice(['NULL'] + [str(r.choice(ids)) for _ in range(6)])}, {r.randint(0, 5)})" for i in range(r.randint(10, 40)))
+        return ["CREATE TABLE lp (id INT PRIMARY KEY, v INT)", "INSERT INTO lp VALUES " + ", ".join(f"({i}, {r.randint(0, 5)})" for i in ids),
+                f"CREATE TABLE lc (id INT PRIMARY KEY, p INT{self.KEY}, v INT)", f"INSERT INTO lc VALUES {rows}",
+                f"DELETE FROM lc WHERE v = {r.randint(0, 5)}", "DELETE FROM lp WHERE id NOT IN (SELECT p FROM lc WHERE p IS NOT NULL)"]
+
+    def one(self):
+        """A query, or None: another generator's turn."""
+        r = self.r
+        if r.random() >= 1 / 20:
+            return None
+        n, how = r.randint(0, 5), r.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
+        return r.choice([
+            f"SELECT lc.id, lc.p, lp.id AS q, lp.v FROM lc {how} lp ON lp.id = lc.p WHERE lc.v <> {n} OR lc.v IS NULL",
+            "SELECT count(*) AS n FROM lc LEFT JOIN lp ON lp.id = lc.p WHERE lc.p IS NOT NULL AND lp.id IS NULL",  # (0, whatever went)
+            f"SELECT id, p FROM lc WHERE p IN (SELECT id FROM lp WHERE v >= {n})",
+            f"SELECT id FROM lp WHERE NOT EXISTS (SELECT 1 FROM lc WHERE lc.p = lp.id AND lc.v > {n})",
+            f"WITH a AS (SELECT p, count(*) AS n, max(v) AS h FROM lc GROUP BY p), b AS (SELECT * FROM (SELECT * FROM a) x) SELECT lp.id, b.n, b.h FROM lp {how} b ON b.p = lp.id",
+            f"SELECT lp.v, count(lc.id) AS n, sum(lc.v) AS s FROM lp LEFT JOIN lc ON lc.p = lp.id GROUP BY lp.v HAVING count(lc.id) > {r.randint(0, 2)}"])
+
+
 def value(v):
     if isinstance(v, (decimal.Decimal, float, int)) and not isinstance(v, bool):
         return round(float(v), 6)
@@ -323,7 +352,7 @@ def pondra(port, sql, spread=False):
 def main():
     rnd = random.Random(A.seed)
     g = Gen(rnd, random.Random(f"extra {A.seed}"), random.Random(f"wide {A.seed}"))
-    apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
+    apart = {"nested": Nested(random.Random(f"nested {A.seed}"), None), "named": Named(random.Random(f"named {A.seed}"), None), "linked": Linked(random.Random(f"linked {A.seed}"), None)}  # (each its own draws, as `Sets`' below)
     def own():
         """A query of a generator that has tables of its own, and that generator's name; or none, when it's another's turn."""
         return next(((sql, kind) for kind, gen in apart.items() if (sql := gen.one()) is not None), (None, None))
@@ -340,7 +369,7 @@ def main():
     import duckdb
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
     sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
-    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
+    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
         re.compile(k["match"]), datetime.date.fromisoformat(k["expires"])
@@ -360,7 +389,7 @@ def main():
             tables, made = g.tables()
             made += [s for gen in apart.values() for s in gen.table()]
             for s in made:
-                duck.execute(s)
+                duck.execute(s.replace(Linked.KEY, ""))
             made = list(g.by_key(tables, made))
             for s in made:
                 harness.call(A.port, "POST", "/sql", s.encode())

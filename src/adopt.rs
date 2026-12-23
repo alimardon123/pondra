@@ -15,6 +15,7 @@ use datafusion::common::ScalarValue;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Can another engine's files be the table's as they are? Not a table with renamed or dropped
 /// columns: Delta readers match a file's columns by name, and the table's files keep the stored
@@ -372,6 +373,10 @@ pub struct FileCommit {
     /// When the write of `added` began, by the lake's bucket's clock (`Lake::bucket_ms`): one from long ago is looked at first
     /// (`still_there`).
     pub began: Option<i64>,
+    /// As of which commits its rows' parents were read (`Part::parents`): None when no check of ours met its rows (another
+    /// engine's, a view's), so an enforced key's parents are not looked at; Some(empty) for rows checked with no key read.
+    /// Looked at again once, when one let a key go since (`links::files_met`).
+    pub parents: Option<BTreeMap<String, u64>>,
 }
 
 impl FileCommit {
@@ -433,10 +438,12 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
         }
         added.push(with_ids(lake, seq, &c.added).await?);
     }
+    // (as of which commits its rows' parents were read, and whether that was looked at again here)
+    let (mut parents, mut met) = (commits.iter().map(|c| c.parents.clone()).collect::<Vec<_>>(), false);
     loop {
         let (mut filings, mut marks, mut followed, mut followed_by) = (vec![], vec![], std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
         let inline = crate::views::inline(lake).await?;
-        for (c, added) in commits.iter().zip(&added) {
+        for ((c, added), parents) in commits.iter().zip(&added).zip(&parents) {
             let mut meta = match lake.cat.get::<TableMeta>(&table_key(&c.table)).await? {
                 Some(m) => m,
                 None => c.new.clone().with_context(|| format!("no table {}", c.table))?,
@@ -458,8 +465,8 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
                 }
                 meta.add_column(name, dtype, None, None);
             }
-            if !c.added.is_empty() {
-                crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`)
+            if !c.added.is_empty() && (c.parents.is_none() || meta.enforced()) {
+                crate::constraints::door(&meta, &c.table)?; // (an enforced UNIQUE's rows are checked on the leader: `constraints.rs`; our own rows were checked, enforced keys too)
             }
             if !c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty() {
                 crate::views::not_taken_back(lake, &c.table, &meta).await?; // (a keyed table's rows its views take back are looked up on the leader)
@@ -467,6 +474,10 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
             if (!c.removed.is_empty() || !c.deleted.is_empty()) && meta.expect.iter().any(crate::rules::whole::is_whole) {
                 // (the rows its files took out would be read back to take theirs back: not yet)
                 return Err(crate::codes::coded("0A000", format!("{} keeps whole-table rules' running totals, which another engine's delete or rewrite of its files would leave wrong: change its rows through Pondra (DELETE, UPDATE)", c.table)));
+            }
+            if (!c.removed.is_empty() || !c.deleted.is_empty()) && meta.kept_for.is_some() {
+                // (the rows that name the ones its files take out are looked for by the leader's own writes only)
+                return Err(crate::codes::coded("0A000", format!("a FOREIGN KEY that Pondra enforces names {}, and another engine's delete or rewrite of its files looks for no row that names it: change its rows through Pondra (DELETE, UPDATE)", c.table)));
             }
             if meta.looked_up && (!c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty()) {
                 crate::views::can_follow_joined(lake, &c.table).await?; // (as a door's rows into a table views join: `constraints::append`)
@@ -500,7 +511,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
             }
             let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None, by: c.by.clone(), keys: None }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
+            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: parents.clone().and_then(crate::log::Against::read_at), also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
             let (record, lost) = match crate::copy::load_of(&c.job) {
                 Some(load) => crate::copy::entries(lake, &load, &c.job, c.rows.unwrap_or_else(|| c.added.iter().map(|f| f.rows).sum())).await?,
@@ -515,6 +526,17 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
         flush.hold = hold;
         match seq.submit(flush).await? {
             Outcome::Acks(a) if a.iter().any(|a| a.duplicate) => return Ok(None),
+            // (a parent let a key go since its rows read it: none can go now, under this lock, so the keys its files name are looked up
+            // again here, once, not all its rows written again. A key that is gone is refused, 23503)
+            Outcome::Acks(a) if a.iter().any(|a| a.stale) && !met => {
+                met = true;
+                for (c, parents) in commits.iter().zip(&mut parents).filter(|(_, p)| p.as_ref().is_some_and(|p| !p.is_empty())) {
+                    let m = lake.cat.meta(&table_key(&c.table)).await?.with_context(|| format!("no table {}", c.table))?;
+                    *parents = Some(Box::pin(crate::links::files_met(lake, &c.table, &m, &c.added)).await?);
+                }
+            }
+            // (still: sent back, as a statement's rows are; the next arm would write them as they are)
+            Outcome::Acks(a) if a.iter().any(|a| a.stale) => return Err(crate::codes::coded("40001", crate::log::stale(&commits[0].table))),
             Outcome::Acks(a) => {
                 for c in commits {
                     let mut meta: TableMeta = lake.cat.get(&table_key(&c.table)).await?.context("no table")?;
@@ -545,8 +567,8 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
             return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));
         }
         crate::views::not_taken_back(lake, table, &m).await?; // (nor views that take back the rows it replaces: B3)
-        if !m.expect.is_empty() || m.links().next().is_some() {
-            return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach another engine's change to a keyed table yet")));
+        if !m.expect.is_empty() || m.links().next().is_some() || m.kept_for.is_some() {
+            return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks, and those of a FOREIGN KEY that names it, don't reach another engine's change to a keyed table yet")));
         }
     }
     let first = loop {

@@ -47,7 +47,7 @@ pub(crate) struct Log {
 pub(crate) const STORE: super::Backend = super::Backend { name: "log", writer: open_writer, reader: open_reader, view: no_view, fenced: "another writer took the page's catalog" };
 
 /// A page's log is opened whole by every writer: it is one read.
-fn no_view(_: Store) -> BoxFuture<'static, Option<super::View>> { Box::pin(std::future::ready(None)) }
+fn no_view(_: Store, _: Option<super::Listed>) -> BoxFuture<'static, Option<super::View>> { Box::pin(std::future::ready(None)) }
 
 fn open_writer(store: Store, _: String, _: Option<std::path::PathBuf>, _: bool, _: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
     Box::pin(async move { Ok(Arc::new(Log::writer(store).await?) as Arc<dyn Kv>) })

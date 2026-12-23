@@ -47,7 +47,23 @@ pub fn cast_as(b: &RecordBatch, s: &SchemaRef) -> Result<RecordBatch> {
 /// With `ord`, each row gets `_ord` (`log::ord`: its segment, then its position), so later versions sort last.
 pub async fn tail(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool) -> Result<Vec<RecordBatch>> {
     let rows = tail_of(lake, table, after, upto, ord, false, true).await?;
-    match lake.cat.meta(&table_key(table)).await? {
+    logical(lake.cat.meta(&table_key(table)).await?.as_deref(), rows)
+}
+
+/// `tail`'s rows in (after, upto], when all of them are in the log: None where a file commit (a bulk write's) put some there, whose
+/// files aren't read.
+pub(crate) async fn tail_unfiled(lake: &Lake, table: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
+    let listed = listed(lake, table, after, Some(upto), true).await?;
+    if listed.segs.iter().any(|(_, seg)| seg.files.contains_key(table)) {
+        return Ok(None);
+    }
+    let rows = segments_read(lake, table, &listed, false, false, false, false, None).await?.into_iter().flat_map(|(_, rows)| rows).collect();
+    logical(listed.meta.as_deref(), rows).map(Some)
+}
+
+/// `rows` of table `m` under the names SQL knows their columns by.
+fn logical(m: Option<&TableMeta>, rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    match m {
         Some(m) if m.mapped() => rows.iter().map(|b| m.to_logical(b)).collect(),
         _ => Ok(rows),
     }
