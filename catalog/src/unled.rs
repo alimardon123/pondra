@@ -32,6 +32,10 @@ impl Began {
     pub fn now() -> Began { Began { at: Instant::now(), wall_ms: now_ms() } }
 
     fn age(&self) -> Duration { self.at.elapsed().max(Duration::from_millis(now_ms().saturating_sub(self.wall_ms))) }
+
+    /// A look begun `d` ago, on both clocks.
+    #[cfg(test)]
+    pub(crate) fn ago(d: Duration) -> Began { Began { at: Instant::now() - d, wall_ms: now_ms().saturating_sub(d.as_millis() as u64) } }
 }
 
 /// A file goes out with no term while the look is younger than this.
@@ -39,6 +43,79 @@ const FRESH: Duration = Duration::from_secs(40);
 /// What went out with no term is in the log when its answer came before this: the collector leaves each file a minute
 /// (`kv::slate`'s `collector_of`), so its number was never another's.
 const SURE: Duration = Duration::from_secs(50);
+/// The first file of the log that a writer sends once it holds a term (`term`): number `id`, which was nobody's when it looked (`seen`).
+/// One it sends much later may have been a one-off writer's file, which a leader has folded and deleted since. That leader
+/// claimed first, so with this term the newest still nothing was deleted. Its later files need no asking: after its first, only a leader's
+/// fence takes a number of its log, and fences stay.
+pub(crate) struct First {
+    store: Store,
+    node: Arc<NodeState>,
+    term: u64,
+    id: u64,
+    seen: Began,
+}
+
+impl First {
+    /// The number of its first file is its own still, or that file is long in: else the statement, or the node, runs again.
+    async fn holds(&self, id: u64, within: Duration) {
+        if id == self.id && self.seen.age() >= within && !terms::newest_still(&self.store, self.term).await {
+            self.node.life.restart("the lake was led since this writer looked at it", &[]);
+        }
+    }
+}
+
+/// When a file of the log may go out, and its answer be believed, for a writer that goes on from a look at the lake (`kv::View`).
+pub(crate) enum Gate {
+    Led(First),
+    Unled(Arc<Unled>),
+}
+
+impl Gate {
+    /// The gate of a writer that holds term `term` and looked at the lake at `seen`, where the log ended before file `id`.
+    pub(crate) fn led(store: &Store, node: &Arc<NodeState>, term: u64, id: u64, seen: Began) -> Gate { Gate::Led(First { store: store.clone(), node: node.clone(), term, id, seen }) }
+
+    /// Before file `id` goes out: may it? (`Unled::before_a_file`)
+    pub(crate) async fn before_a_file(&self, id: u64) -> Result<bool> {
+        match self {
+            Gate::Led(first) => first.holds(id, FRESH).await,
+            Gate::Unled(unled) => return unled.before_a_file(id).await,
+        }
+        Ok(true)
+    }
+
+    /// What the bucket said of file `id` (`put`). It is there where it took it, or has one already: the store asks whose next, and takes its own for written.
+    pub(crate) async fn after_a_file<T>(&self, id: u64, put: &object_store::Result<T>) {
+        let there = matches!(put, Ok(_) | Err(object_store::Error::AlreadyExists { .. }));
+        match self {
+            Gate::Led(first) if there => first.holds(id, SURE).await,
+            Gate::Led(_) => {}
+            Gate::Unled(unled) => unled.after_a_file(id, put.is_ok(), there).await,
+        }
+    }
+
+    /// The store opens whole over the log, with file `id` as its fence: only for a leader, so a writer that has no term claims it first.
+    pub(crate) async fn opens(&self, id: u64) -> Result<bool> {
+        match self {
+            Gate::Led(first) => first.holds(id, FRESH).await,
+            Gate::Unled(unled) => {
+                if !unled.lead().await? {
+                    return Ok(false);
+                }
+                unled.holds(id, FRESH).await;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The writer that took no term, if this is one's.
+    pub(crate) fn unled(&self) -> Option<&Arc<Unled>> {
+        match self {
+            Gate::Led(_) => None,
+            Gate::Unled(unled) => Some(unled),
+        }
+    }
+}
+
 /// A statement that runs longer than this takes the term after all, so that a short one beside it doesn't cost it all its work.
 const LONG: Duration = Duration::from_secs(5);
 /// Reads that waited for their look only, in all, before a late node is asked to lead (`waited`).
@@ -64,7 +141,7 @@ pub struct Unled {
 
 enum Led {
     Not,
-    Term(Term),
+    Term(Term, First),
     Over, // its end came: it claims none from here
 }
 
@@ -105,7 +182,7 @@ impl Unled {
     /// from here). The claim runs in a task of its own, so whoever asked may go away: a request cut midway would leave a term
     /// that nobody marks or gives back. A term someone else took first restarts this node, as a leader passed is started again.
     pub async fn lead(self: &Arc<Self>) -> Result<bool> {
-        if matches!(*self.led.lock().await, Led::Term(_)) {
+        if matches!(*self.led.lock().await, Led::Term(..)) {
             return Ok(true);
         }
         let me = self.clone();
@@ -122,11 +199,11 @@ impl Unled {
         let mut led = self.led.lock().await;
         loop {
             match *led {
-                Led::Term(_) => return Ok(Claim::Won),
+                Led::Term(..) => return Ok(Claim::Won),
                 Led::Over => return Ok(Claim::Over),
                 Led::Not => {}
             }
-            let landed = self.landed().await;
+            let (landed, seen) = (self.landed().await, Began::now());
             match self.store.head(&crate::kv::wal_path(landed + 1)).await {
                 Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
                 Ok(_) => return Ok(Claim::Lost("another writer was first")),
@@ -140,7 +217,8 @@ impl Unled {
             if !self.lives() {
                 let _ = terms::mark_every(&self.node.tasks, self.store.clone(), term.n);
             }
-            *led = Led::Term(term);
+            let first = First { store: self.store.clone(), node: self.node.clone(), term: term.n, id: landed + 1, seen };
+            *led = Led::Term(term, first);
             self.wanted.notify_one(); // (whoever asked for the lake to be led, and waits for it, may go on)
             return Ok(Claim::Won);
         }
@@ -171,7 +249,7 @@ impl Unled {
     /// The term it claimed after all, to be given back. It claims none from here.
     pub async fn over(&self) -> Option<(Store, u64)> {
         let mut led = self.led.lock().await;
-        if let Led::Term(t) = &*led {
+        if let Led::Term(t, _) = &*led {
             return Some((self.store.clone(), t.n));
         }
         *led = Led::Over;
@@ -181,7 +259,7 @@ impl Unled {
     /// The term this writer claimed, if it did: what a late start leads (`cluster::leads`).
     pub async fn claimed(&self) -> Option<Term> {
         match &*self.led.lock().await {
-            Led::Term(t) => Some(t.clone()),
+            Led::Term(t, _) => Some(t.clone()),
             _ => None,
         }
     }
@@ -189,23 +267,33 @@ impl Unled {
     /// Before a file of the log goes out (`id`): the claim first, when one is due, which is when the look is old, or this writer
     /// lives and the file is not its first. Only then is the file sent: nobody waits for a file that itself waits for the claim.
     /// False: a claim is due and none is made any more, so the file may not go out.
-    pub(crate) async fn before_a_file(self: &Arc<Self>, id: u64) -> Result<bool> {
+    async fn before_a_file(self: &Arc<Self>, id: u64) -> Result<bool> {
         let due = self.began.age() >= FRESH || (self.lives() && !self.ending.load(Relaxed) && id != self.last + 1);
         if due && !self.lead().await? {
             return Ok(false);
         }
+        self.holds(id, FRESH).await;
         self.files.send_modify(|f| f.0 = id);
         Ok(true)
     }
 
-    /// The PUT of the file sent last failed: it may or may not be in the log, and nobody waits for it.
-    pub(crate) fn not_sent(&self) { self.files.send_modify(|f| f.0 = f.1); }
+    /// The first file after its claim is this writer's still, if `id` is that one (`First::holds`). True: it leads.
+    async fn holds(&self, id: u64, within: Duration) -> bool {
+        let led = self.led.lock().await;
+        if let Led::Term(_, first) = &*led {
+            first.holds(id, within).await;
+        }
+        matches!(*led, Led::Term(..))
+    }
 
-    /// The bucket has taken file `id`. An answer too late to be believed sends the statement back to run again: its job says
-    /// whether it is in.
-    pub(crate) async fn after_a_file(&self, id: u64) {
-        self.files.send_modify(|f| f.1 = id);
-        if self.began.age() >= SURE && !matches!(*self.led.lock().await, Led::Term(_)) {
+    /// The bucket took file `id` (`took`), or has one there (`there`), or it isn't known to: it may or may not be in the log, and nobody waits
+    /// for it. An answer too late to be believed sends the statement back to run again: its job says whether it is in.
+    async fn after_a_file(&self, id: u64, took: bool, there: bool) {
+        self.files.send_modify(|f| match took {
+            true => f.1 = id,
+            false => f.0 = f.1,
+        });
+        if there && !self.holds(id, SURE).await && self.began.age() >= SURE {
             self.node.life.restart("the bucket's answer came too late to tell whose file is in the log", &[]);
         }
     }
@@ -228,7 +316,7 @@ impl Unled {
                 Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
                 Ok(_) => return Ok(false),
                 Err(object_store::Error::NotFound { .. }) => {
-                    if self.began.age() < FRESH || matches!(*self.led.lock().await, Led::Term(_)) {
+                    if self.holds(landed + 1, FRESH).await || self.began.age() < FRESH {
                         return Ok(true);
                     }
                     if !self.lead().await? {
@@ -292,4 +380,13 @@ fn stopping_now() -> anyhow::Error { crate::codes::coded("57P03", "this node is 
 
 impl std::fmt::Debug for Unled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a writer that looked at {} after term {}", self.lake, self.after) }
+}
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Gate::Led(first) => write!(f, "a writer that leads term {}", first.term),
+            Gate::Unled(unled) => unled.fmt(f),
+        }
+    }
 }

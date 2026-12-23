@@ -12,7 +12,7 @@ use crate::ledger::Charged;
 use crate::memory_lake::MOVING;
 use crate::node_state::NodeState;
 use crate::store::Store;
-use crate::unled::Unled;
+use crate::unled::{Began, Gate, Unled};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -45,7 +45,9 @@ struct Seen {
     last: u64,
     seed: Bytes,
     names: Vec<Name>,
-    unled: Option<Arc<Unled>>,
+    began: Began,              // before its first request
+    term: u64,                 // whoever opens it leads this term (`led`)
+    unled: Option<Arc<Unled>>, // or none (`unled`)
 }
 
 /// The catalog as a reader of one view sees it: the newest snapshot, with the log after its mark laid over it, and the
@@ -53,6 +55,7 @@ struct Seen {
 /// commit to seed the staged database with) or the lake has a torn move, which is refused where the store is opened.
 /// The caller opens the store whole then. `told` is sent to once the log's files are listed (`kv::view_then`).
 async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
+    let began = Began::now();
     let read = snapshot::read(store, slate::log_files(store, told), |files, mark| {
         let store = store.clone();
         Box::pin(async move {
@@ -65,7 +68,7 @@ async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
     });
     let (read, unmoved) = tokio::join!(read, unmoved(store));
     let (names, _, all, log) = read.filter(|_| unmoved)?;
-    Some(Seen { all, last: log.last, seed: log.seed?, names, unled: None })
+    Some(Seen { all, last: log.last, seed: log.seed?, names, began, term: 0, unled: None })
 }
 
 /// The lake has no torn move's mark (`MOVING`): a move to it that didn't finish leaves one.
@@ -83,6 +86,8 @@ impl kv::Viewed for Seen {
     fn behind(&self) -> u64 { self.last.saturating_sub(newest(&self.names)) }
 
     fn due(&self) -> bool { folds(self.last, self.last + 1) }
+
+    fn led(&mut self, term: u64) { self.term = term }
 
     fn unled(&mut self, by: Arc<Unled>) { self.unled = Some(by) }
 
@@ -110,10 +115,11 @@ async fn open(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, 
 
 /// `open`, as the concrete log writer (the tests look into its state).
 async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<NodeState>) -> Result<Arc<LogWriter>, Error> {
-    let Seen { all, last, seed, names, unled } = view;
+    let Seen { all, last, seed, names, began, term, unled } = view;
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
-    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1, unled });
+    let gate = unled.map_or_else(|| Gate::led(&store, &node, term, last + 1, began), Gate::Unled);
+    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1, gate });
     let snapshotted = newest(&names);
     let db = slate::staged(staged.clone(), lake, &node).await?;
     Ok(Arc::new(LogWriter {
@@ -145,7 +151,7 @@ struct Staged {
     lake: Store,
     put: Put,
     first: u64,
-    unled: Option<Arc<Unled>>, // a writer that took no term: when a log file may go out, and be believed
+    gate: Gate, // when a log file may go out, and be believed
 }
 
 /// The lake's log file a path of the staged database is, with its number there; None for anything that stays in memory.
@@ -166,28 +172,16 @@ impl ObjectStore for Staged {
     async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
         match lake_file(self.first, at) {
             Some((lake_at, id)) => {
-                if let Some(unled) = &self.unled {
-                    // (no claim is made any more, so the number may be another's by now: refused as one that is)
-                    if !unled.before_a_file(id).await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })? {
-                        return Err(object_store::Error::AlreadyExists { path: lake_at.to_string(), source: "this writer looked at the lake too long ago".into() });
-                    }
+                // (no claim is made any more, so the number may be another's by now: refused as one that is)
+                if !self.gate.before_a_file(id).await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })? {
+                    return Err(object_store::Error::AlreadyExists { path: lake_at.to_string(), source: "this writer looked at the lake too long ago".into() });
                 }
                 self.put.trying(id);
-                match self.lake.put_opts(&lake_at, body, opts).await {
-                    Ok(put) => {
-                        if let Some(unled) = &self.unled {
-                            unled.after_a_file(id).await;
-                        }
-                        self.put.landed(id);
-                        Ok(put)
-                    }
-                    Err(e) => {
-                        if let Some(unled) = &self.unled {
-                            unled.not_sent();
-                        }
-                        Err(e)
-                    }
-                }
+                let put = self.lake.put_opts(&lake_at, body, opts).await;
+                self.gate.after_a_file(id, &put).await;
+                let put = put?;
+                self.put.landed(id);
+                Ok(put)
             }
             None => self.memory.put_opts(at, body, opts).await,
         }
@@ -311,14 +305,12 @@ impl LogWriter {
                 // flush has what was written before.)
                 if !self.shut.load(Relaxed) {
                     self.db.flush().await?;
-                    // (a writer that lives claims its term before the store it opens whole writes its manifest: only a leader may)
-                    if let Some(unled) = &self.staged.unled {
-                        match unled.lead().await {
-                            Ok(true) => {}
-                            Ok(false) => return Err(Error::new(false, "this writer claims no term from here: the store can't be opened whole")),
-                            Err(e) => return Err(Error::new(false, e)),
-                        }
-                    }
+                }
+                // (a writer that lives claims its term before the store it opens whole writes its manifest: only a leader may)
+                if !self.staged.gate.opens(self.staged.put.last() + 1).await.map_err(|e| Error::new(false, e))? {
+                    return Err(Error::new(false, "this writer claims no term from here: the store can't be opened whole"));
+                }
+                if !self.shut.load(Relaxed) {
                     self.shut.store(true, Relaxed); // (closed or closing from here: a write that finds no store opens it)
                     self.db.close().await?;
                 }
@@ -378,7 +370,7 @@ impl Kv for LogWriter {
 
     fn is_writer(&self) -> bool { true }
 
-    fn unled(&self) -> Option<Arc<Unled>> { self.staged.unled.clone() }
+    fn unled(&self) -> Option<Arc<Unled>> { self.staged.gate.unled().cloned() }
 
     async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
         let _turn = self.turn.lock().await;
@@ -710,6 +702,26 @@ mod tests {
         assert_eq!(kv.log_end(), Some(end + 1), "its one file is the log's next");
         let again = kv::proven(early, kv.log_end(), &store).await.expect("read again");
         assert_eq!((Some(again.last()), view(&store).await.expect("a view").all), (kv.log_end(), model(&[("a", "1"), ("b", "2")])));
+        Ok(())
+    }
+
+    /// A writer that leads a term and looked at the lake long ago sends its first file only while nobody led since: a leader since may
+    /// have folded and deleted a one-off writer's file of that number, and the store then never looks for one there again.
+    #[tokio::test]
+    async fn a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since() -> anyhow::Result<()> {
+        for led_since in [false, true] {
+            let store: Store = Arc::new(InMemory::new());
+            leader(&store, &[("a", "1")]).await?;
+            let seen = Seen { term: 1, began: Began::ago(Duration::from_secs(90)), ..view(&store).await.expect("a view") };
+            let next = slate::wal_path(seen.last + 1);
+            for term in 1..=1 + led_since as u64 {
+                store.put(&Path::from(format!("cluster/term/{term:020}")), PutPayload::new()).await?;
+            }
+            let kv = open_log(seen, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+            let wrote = async { durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await };
+            let wrote = tokio::time::timeout(Duration::from_secs(20), wrote).await.expect("answered, or refused");
+            assert_eq!((wrote.is_ok(), store.head(&next).await.is_ok()), (!led_since, !led_since), "led since: {led_since}");
+        }
         Ok(())
     }
 
