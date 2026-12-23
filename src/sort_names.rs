@@ -170,7 +170,8 @@ pub(crate) fn hide(q: &mut Query, hidden: Vec<(String, Expr)>) -> Option<Exclude
 }
 
 /// q's ORDER BY said over its columns (each key qualified by the derived table's `alias`, if it has one), and the keys to
-/// select under a name of their own. None: it has none, or one can't be said outside (`wrap_order`'s doc). `list_reads_aliases`:
+/// select under a name of their own. None: it has none, or one can't be said outside (a
+/// key of a DISTINCT or of a set operation that isn't one of its columns, WITH FILL). `list_reads_aliases`:
 /// an item of q's list may still read the alias of one before it (`friendly.rewrite` is yet to come), so a key may too.
 pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -> Option<(OrderByKind, Vec<(String, Expr)>)> {
     let order = q.order_by.as_ref()?;
