@@ -353,3 +353,9 @@ SELECT abs('2'), abs(2)
 ----
 2 2
 
+
+# quote_literal and quote_nullable quote a boolean as true or false (Postgres's words), where format and concat_ws write t and f.
+query TTTTT
+SELECT quote_literal(true), quote_literal(false), quote_nullable(false), quote_nullable(CAST(NULL AS BOOLEAN)) = 'NULL', quote_literal(CAST(NULL AS BOOLEAN)) IS NULL
+----
+'true' 'false' 'false' true true

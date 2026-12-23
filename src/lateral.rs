@@ -135,9 +135,9 @@ fn one_unnest(chain: &[&LogicalPlan]) -> bool {
 }
 
 /// The functions that answer NULL for a NULL first argument when the others are constants: a struct's field, the
-/// JSON marks of a set function's values (`pg_json_make.rs`), and the JSON operators (`->`, `#>`, `#>>` are
-/// `pg_json.rs`'s; `->>` is datafusion-functions-json's).
-const STRICT: [&str; 9] = ["get_field", "pondra_as_json", "pondra_as_jsonb", "json_object_field", "json_as_text", "pondra_json_path", "pondra_json_path_text", "pondra_json_at", "pondra_json_at_text"];
+/// JSON marks of a set function's values (`pg_json_make.rs`), and the JSON operators (`->`, `#>`, `#>>`, and a jsonb's
+/// element and subscript are `pg_json.rs`'s; `->>` on any other type is datafusion-functions-json's).
+const STRICT: [&str; 12] = ["get_field", "pondra_as_json", "pondra_as_jsonb", "json_object_field", "json_as_text", "pondra_json_path", "pondra_json_path_text", "pondra_json_at", "pondra_json_at_text", "jsonb_array_element", "jsonb_array_element_text", "pondra_jsonb_subscript"];
 
 /// Whether `e` is NULL whenever the columns named `padded` are: one of them, a cast of such an expression, or a
 /// `STRICT` call whose first argument is such and whose others are constants.
