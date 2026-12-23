@@ -33,11 +33,6 @@ pub struct Authored {
 impl Authored {
     /// `a`'s text, while the view's query is still `query`.
     pub fn of<'a>(a: &'a Option<Authored>, query: &str) -> Option<&'a str> { a.as_ref().filter(|a| a.of == query).map(|a| a.text.as_str()) }
-
-    /// Does its text join by NATURAL? The view's query names the columns that joined on when it was made (`using.rs`), and
-    /// the text would join on one its tables both get later too: it is that query's until one of them gets a column.
-    #[cfg(feature = "lake")]
-    pub fn joins_by_natural(&self) -> bool { crate::rules::alter::natural(&self.text) }
 }
 
 tokio::task_local! {
@@ -187,7 +182,9 @@ pub(crate) fn reprint(q: &str) -> Option<String> { crate::parsed::query(q).map(|
 
 /// Does `text` read as exactly `query`? As it is (its comments and layout left out), or, for a statement the front reads
 /// in Pondra's words (another database's forms: `friendly.rs`), once read so. A text that calls a routine isn't taken
-/// in that second way: the query keeps the routine's body as it was, and the text would read as the routine is now.
+/// in that second way: the query keeps the routine's body as it was, and the text would read as the routine is now. Nor
+/// is one that joins by NATURAL: the query names the columns that joined on (`using.rs`), and the text would join on one
+/// that its tables both get later too.
 #[cfg(feature = "lake")]
 pub async fn proved(lake: &crate::store::Lake, text: &str, query: &str, materialized: bool, scope: &crate::rights::Scope) -> bool {
     if reprint(text).as_deref() == Some(query) {
@@ -196,7 +193,7 @@ pub async fn proved(lake: &crate::store::Lake, text: &str, query: &str, material
     use crate::front::Host;
     let host = crate::host::Asking::of(lake, scope);
     let Ok(routines) = host.routines().await else { return false };
-    if routines.own.keys().any(|n| crate::text::mentions(text, n)) {
+    if crate::rules::alter::natural(text) || routines.own.keys().any(|n| crate::text::mentions(text, n)) {
         return false;
     }
     let kind = if materialized { "MATERIALIZED VIEW" } else { "VIEW" };

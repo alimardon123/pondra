@@ -13368,6 +13368,8 @@ mod tests {
 
     /// A materialized view that joins by NATURAL goes on joining on the columns it was made with once a table gets one the
     /// other has too, kept from each change or by key, with a `*` or without, and SHOW CREATE's text makes the same view (12-21 hunt, views 7).
+    /// And one that says a column bare goes on reading it once another of its tables gets one of its name, where each write
+    /// to that table was refused from then on ("Ambiguous reference", 12-23).
     #[tokio::test]
     async fn a_natural_joins_view_keeps_the_columns_it_joined_on() {
         async {
@@ -13385,13 +13387,23 @@ mod tests {
                 "CREATE MATERIALIZED VIEW nat AS SELECT o.id AS oid, w FROM o NATURAL JOIN p",
                 "CREATE MATERIALIZED VIEW every AS SELECT * FROM o NATURAL JOIN p",
                 "CREATE MATERIALIZED VIEW distinct_w AS SELECT k, count(DISTINCT w) AS n FROM o NATURAL JOIN p GROUP BY k",
+                "CREATE MATERIALIZED VIEW nat_bare AS SELECT id, w FROM o NATURAL JOIN p",
+                "CREATE MATERIALIZED VIEW bare AS SELECT id, w FROM o JOIN p ON o.k = p.k",
+                "CREATE MATERIALIZED VIEW finished AS SELECT id, count(w) AS n FROM o JOIN p USING (k) GROUP BY id HAVING count(w) > 0",
                 "ALTER TABLE p ADD COLUMN id BIGINT",
                 "INSERT INTO p (k, w) VALUES (2, 'c')",
             ] {
                 run(sql.into()).await;
             }
             run("REFRESH MATERIALIZED VIEW distinct_w".into()).await; // (kept by key: its run comes after the commit)
-            for (view, columns, rows) in [("nat", "oid, w", "1 a\n2 b\n2 c"), ("every", "k, id, w", "1 1 a\n2 2 b\n2 2 c"), ("distinct_w", "k, n", "1 1\n2 2")] {
+            for (view, columns, rows) in [
+                ("nat", "oid, w", "1 a\n2 b\n2 c"),
+                ("every", "k, id, w", "1 1 a\n2 2 b\n2 2 c"),
+                ("distinct_w", "k, n", "1 1\n2 2"),
+                ("nat_bare", "id, w", "1 a\n2 b\n2 c"),
+                ("bare", "id, w", "1 a\n2 b\n2 c"),
+                ("finished", "id, n", "1 1\n2 2"),
+            ] {
                 let read = |v: String| run(format!("SELECT {columns} FROM {v} ORDER BY ALL"));
                 assert_eq!(read(view.into()).await, rows, "{view}");
                 let made = run(format!("SHOW CREATE MATERIALIZED VIEW {view}")).await;

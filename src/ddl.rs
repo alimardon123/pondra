@@ -4612,9 +4612,10 @@ async fn reordered_in_place(lake: &Lake, name: &str, sql: &str, options: &std::c
 /// What reads `name`'s columns by position and keeps what it read, so that moving one would change it, by name: the
 /// materialized views whose query says `*` or `COLUMNS(…)`, or joins by NATURAL (`rules::alter::by_position`: its table's
 /// columns and rows are its query's as it was made), and the tasks that read it so or write into it (their rows fill the columns in SQL's order).
+/// And those whose query no longer reads over the tables as they will be, `over` (`unread`: a column added has a name they say bare).
 /// A plain view that says `*` keeps nothing: it lists the columns in their new order, as it lists a column added, so it
 /// is no reader itself; what reads that view so is one in turn. They keep reading as they did: `keep_readers`.
-async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<String>)> {
+async fn position_readers(lake: &Lake, name: &str, over: &[(String, Vec<(String, String)>)]) -> Result<(Vec<String>, Vec<String>)> {
     let (views, plain, tasks) = (crate::views::VIEWS.all(&lake.cat).await?, QUERIES.all(&lake.cat).await?, crate::tasks::STREAMS.all(&lake.cat).await?);
     let (mut out, mut by, mut asked, mut follow): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = (vec![], vec![], vec![], vec![name.to_string()]);
     while let Some(t) = follow.pop() {
@@ -4622,8 +4623,8 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
             continue;
         }
         for (view, v) in &views {
-            let by = crate::rules::alter::by_position(&v.sql) || v.authored.as_ref().is_some_and(|a| a.joins_by_natural());
-            if by && (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && !out.contains(view) {
+            let asks = (v.source == t || v.from.contains(&t) || reads(lake, &v.sql, &t)) && !out.contains(view);
+            if asks && (crate::rules::alter::by_position(&v.sql) || unread(lake, &v.sql, over).await) {
                 out.push(view.clone());
             }
         }
@@ -4633,7 +4634,7 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
             }
         }
         for (name, task) in &tasks {
-            if (task.target == t || (task.source == t && crate::rules::alter::by_position(&task.sql))) && !by.contains(name) {
+            if !by.contains(name) && (task.target == t || (task.source == t && (crate::rules::alter::by_position(&task.sql) || unread(lake, &task.sql, over).await))) {
                 by.push(name.clone());
             }
         }
@@ -4641,6 +4642,10 @@ async fn position_readers(lake: &Lake, name: &str) -> Result<(Vec<String>, Vec<S
     }
     Ok((out, by))
 }
+
+/// Whether query `sql` reads now, and no longer once the tables `over` names have the columns it gives: a column added has a
+/// name the query says bare, which was one table's alone. (Postgres's views name each column's table when they are made.)
+async fn unread(lake: &Lake, sql: &str, over: &[(String, Vec<(String, String)>)]) -> bool { outputs_over(lake, sql, over).await.is_err() && outputs_over(lake, sql, &[]).await.is_ok() }
 
 /// What reads `name`'s columns by position (`position_readers`), kept reading them as it did while they move from `was`
 /// to `now` (what `SELECT *` lists: SQL's names and types, in SQL's order), so that a move is never refused for it:
@@ -4667,7 +4672,7 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
     let (mut views, mut metas, mut tasks, mut said): (BTreeMap<String, crate::views::View>, BTreeMap<String, TableMeta>, BTreeMap<String, crate::tasks::Task>, Vec<String>) = Default::default();
     let cant = |who: &str, x: &str, why: String| crate::codes::coded("0A000", format!("{column} can't move: {who} reads {x}'s columns by position, and {why}"));
     while let Some((x, was)) = queue.pop() {
-        let (readers, writers) = position_readers(lake, &x).await?;
+        let (readers, writers) = position_readers(lake, &x, &over).await?;
         let listed: Vec<String> = was.iter().map(|(c, _)| c.clone()).collect();
         let is = |n: &str| local(lake, n).as_deref() == Some(x.as_str());
         for r in readers {
@@ -4689,15 +4694,13 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
             let has: Vec<(String, String)> = m.described().into_columns().into_iter().filter(|(c, _)| !m.marker(c)).collect();
             let names: Vec<String> = has.iter().map(|(c, _)| c.clone()).collect();
             let written = v.written.is_some();
-            // (as its author wrote it, a column added would be joined on: SHOW CREATE gives the query it runs, its join's columns named)
-            v.authored.take_if(|a| a.joins_by_natural());
             if let Some(f) = crate::rules::alter::frozen(&v.sql, &is, &listed) {
                 // (proved: read as it was, after the move, its query gives what it gives now, before it, the columns it writes)
                 let ran = outputs_over(lake, &v.sql, &[]).await?;
                 let out = outputs_over(lake, &f, &over).await.map_err(|e| cant(&who, &x, format!("read as it was, its query doesn't plan ({e:#})")))?;
                 ensure!(out == ran, cant(&who, &x, format!("read as it was, its query gives {} where it gives {}", out.join(", "), ran.join(", "))));
-                if crate::rules::alter::natural(v.query()) {
-                    v.written = crate::rules::alter::frozen(v.query(), &is, &listed).or(v.written); // (as written, a column added would be joined on: SHOW CREATE gives the table read as it was)
+                if crate::rules::alter::natural(v.query()) || unread(lake, v.query(), &over).await {
+                    v.written = crate::rules::alter::frozen(v.query(), &is, &listed).or(v.written); // (as written, a column added would be joined on, or be a second of its name: SHOW CREATE gives the table read as it was)
                 } else if !written {
                     v.written = Some(v.sql.clone()); // (what SHOW CREATE gives stays its query as written)
                 }
