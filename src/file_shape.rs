@@ -440,7 +440,7 @@ mod tests {
     use super::*;
     use crate::ext_names::{files_table, outside, read};
     use datafusion::arrow::util::display::array_value_to_string;
-    use datafusion::object_store::{memory::InMemory, ObjectStore, PutPayload};
+    use datafusion::object_store::{chunked::ChunkedStore, memory::InMemory, ObjectStore, PutPayload};
     use datafusion::physical_plan::displayable;
     use datafusion::prelude::{col, DataFrame, SessionConfig, SessionContext};
 
@@ -448,7 +448,7 @@ mod tests {
 
     /// The names and types of `files`, and the read of them with `options`, as a query reads them in the session `ctx`.
     async fn frame_in(ctx: &SessionContext, format: &str, files: &[(&str, Vec<u8>)], options: &[(&str, &str)]) -> anyhow::Result<(String, String, DataFrame)> {
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store: Arc<dyn ObjectStore> = Arc::new(ChunkedStore::new(Arc::new(InMemory::new()), 64 * 1024)); // (a file comes in pieces, as from a bucket)
         for (name, bytes) in files {
             store.put(&Path::from(format!("f/{name}")), PutPayload::from(Bytes::from(bytes.clone()))).await?;
         }

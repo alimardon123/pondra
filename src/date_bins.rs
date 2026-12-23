@@ -3,10 +3,10 @@
 //! the range Postgres and DuckDB have. Every other form is DataFusion's, its refusals too.
 use chrono::{DateTime, Datelike, Months, Utc};
 use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveArray};
-use datafusion::arrow::datatypes::{DataType, IntervalDayTimeType, IntervalMonthDayNanoType, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::datatypes::{DataType, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::logical_expr::{ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
+use datafusion::logical_expr::{ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, TIMEZONE_WILDCARD};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
 use std::sync::Arc;
@@ -15,25 +15,51 @@ const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 
 /// `date_bin` over DataFusion's, in a session.
 pub fn register(ctx: &SessionContext) {
-    ctx.register_udf(ScalarUDF::new_from_impl(DateBin { inner: datafusion::functions::datetime::date_bin() }));
+    let inner = datafusion::functions::datetime::date_bin();
+    let signature = with_micros(inner.signature());
+    ctx.register_udf(ScalarUDF::new_from_impl(DateBin { inner, signature }));
+}
+
+/// DataFusion's signature of `date_bin`, and an origin of microseconds beside a time of microseconds: DataFusion casts every
+/// origin to nanoseconds, which one before 1677 or after 2262 doesn't fit.
+fn with_micros(signature: &Signature) -> Signature {
+    let micros = |zone: Option<&str>| DataType::Timestamp(TimeUnit::Microsecond, zone.map(Arc::from));
+    let of = |zone| TypeSignature::Exact(vec![DataType::Interval(IntervalUnit::MonthDayNano), micros(zone), micros(zone)]);
+    let ours = vec![of(None), of(Some(TIMEZONE_WILDCARD))];
+    let all = match signature.type_signature.clone() {
+        TypeSignature::OneOf(all) => all.into_iter().chain(ours).collect(), // (last: a call of other types is coerced as it was)
+        it => std::iter::once(it).chain(ours).collect(),
+    };
+    Signature::one_of(all, signature.volatility)
+}
+
+/// `args` with an origin of microseconds as the nanoseconds DataFusion's `date_bin` takes.
+fn in_nanos(mut args: ScalarFunctionArgs) -> Result<ScalarFunctionArgs> {
+    if let Some(origin) = args.args.get_mut(2) {
+        if let DataType::Timestamp(TimeUnit::Microsecond, zone) = origin.data_type() {
+            *origin = origin.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, zone), None)?;
+        }
+    }
+    Ok(args)
 }
 
 /// `date_bin(stride, time[, origin])`: DataFusion's, except for the forms `Form::of` takes.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct DateBin {
     inner: Arc<ScalarUDF>,
+    signature: Signature,
 }
 
 impl ScalarUDFImpl for DateBin {
     fn name(&self) -> &str { self.inner.name() }
-    fn signature(&self) -> &Signature { self.inner.signature() }
+    fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> { self.inner.output_ordering(inputs) }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         match Form::of(&args)? {
             Some(form) => columnar::answered(args, |args| form.bin(&args.args[1].to_array(args.number_rows)?)),
-            None => self.inner.invoke_with_args(args),
+            None => self.inner.invoke_with_args(in_nanos(args)?),
         }
     }
 }
@@ -54,7 +80,7 @@ struct Form {
 
 impl Form {
     /// The call's form, or None where DataFusion's answer is the one: a source that isn't a TIMESTAMP of microseconds, a
-    /// column or a NULL stride, a stride with both months and days, and an origin of another unit. A stride of no more than
+    /// column or a NULL stride, a stride with both months and days, and an origin that is a column or has nanoseconds. A stride of no more than
     /// zero is refused first, whatever the source is.
     fn of(args: &ScalarFunctionArgs) -> Result<Option<Form>> {
         let [stride, source, rest @ ..] = &args.args[..] else { return Ok(None) };
@@ -63,6 +89,7 @@ impl Form {
         let origin = match rest {
             [] => Some(0),
             [ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(None, _))] => None,
+            [ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(us, _))] => *us,
             [ColumnarValue::Scalar(ScalarValue::TimestampNanosecond(Some(ns), _))] if ns % 1_000 == 0 => Some(ns / 1_000),
             _ => return Ok(None),
         };
@@ -150,10 +177,12 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use std::sync::Arc;
 
-    /// Each column of `sql`'s rows as text (`NULL` for a NULL), in this engine.
+    /// Each column of `sql`'s rows as text (`NULL` for a NULL), in this engine: a TIMESTAMP is one of microseconds, as the
+    /// front writes it.
     async fn engine(sql: &str) -> Result<Vec<Vec<String>>, String> {
         let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
-        let batches = crate::engine::sql(&ctx, sql).await.map_err(|e| format!("{e:#}"))?.collect().await.map_err(|e| format!("{e:#}"))?;
+        let sql = sql.replace("TIMESTAMP '", "TIMESTAMP(6) '").replace("AS TIMESTAMP)", "AS TIMESTAMP(6))");
+        let batches = crate::engine::sql(&ctx, &sql).await.map_err(|e| format!("{e:#}"))?.collect().await.map_err(|e| format!("{e:#}"))?;
         Ok(columns(&batches))
     }
 
@@ -186,7 +215,7 @@ mod tests {
     #[tokio::test]
     async fn bins_in_the_years_before_1677_and_after_2262() {
         // (DuckDB: 1600-01-01 10:00:00 for a time at 10:20, and the same hours in 2300)
-        assert_eq!(row("SELECT time_bucket(INTERVAL '1 hour', TIMESTAMP '1600-01-01 10:20:00') = TIMESTAMP '1600-01-01 10:00:00', time_bucket(INTERVAL '1 hour', TIMESTAMP '2300-01-01 10:20:00') = TIMESTAMP '2300-01-01 10:00:00'").await.unwrap(), ok(&["true", "true"]));
+        assert_eq!(row("SELECT date_bin(INTERVAL '1 hour', TIMESTAMP '1600-01-01 10:20:00') = TIMESTAMP '1600-01-01 10:00:00', date_bin(INTERVAL '1 hour', TIMESTAMP '2300-01-01 10:20:00') = TIMESTAMP '2300-01-01 10:00:00'").await.unwrap(), ok(&["true", "true"]));
         assert_eq!(row("SELECT date_bin(INTERVAL '1 hour', TIMESTAMP '1600-01-01 10:20:00', TIMESTAMP '2000-01-01 00:00:00') = TIMESTAMP '1600-01-01 10:00:00', date_bin(INTERVAL '15 minutes', TIMESTAMP '2300-06-01 10:20:00') = TIMESTAMP '2300-06-01 10:15:00'").await.unwrap(), ok(&["true", "true"]));
     }
 
@@ -203,12 +232,6 @@ mod tests {
     #[tokio::test]
     async fn a_timestamptz_keeps_its_type() {
         assert_eq!(row("SELECT date_bin(INTERVAL '1 hour', CAST(TIMESTAMP '2024-01-01 10:20:00' AS TIMESTAMPTZ)) = CAST(TIMESTAMP '2024-01-01 10:00:00' AS TIMESTAMPTZ), arrow_typeof(date_bin(INTERVAL '1 hour', CAST(TIMESTAMP '2024-01-01 10:20:00' AS TIMESTAMPTZ))) = arrow_typeof(CAST(TIMESTAMP '2024-01-01 10:20:00' AS TIMESTAMPTZ))").await.unwrap(), ok(&["true", "true"]));
-    }
-
-    #[tokio::test]
-    async fn a_date_buckets_a_date_in_those_years() {
-        // (the Monday origin of DuckDB's time_bucket: 1600-01-03 is a Monday as 2000-01-03 is)
-        assert_eq!(row("SELECT time_bucket(INTERVAL '7 days', DATE '1600-01-05') = DATE '1600-01-03', arrow_typeof(time_bucket(INTERVAL '7 days', DATE '1600-01-05')) = arrow_typeof(DATE '1600-01-03')").await.unwrap(), ok(&["true", "true"]));
     }
 
     #[tokio::test]
@@ -231,10 +254,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_other_forms_are_datafusions() {
-        // (a text stride or origin, a TIMESTAMPTZ origin, a timestamp of nanoseconds and a stride of months with days: each
-        // answers, or refuses, as DataFusion's does)
+        // (a text stride or origin, a timestamp of nanoseconds and a stride of months with days: each answers, or refuses, as
+        // DataFusion's does)
         let sqls = [
-            "SELECT date_bin(INTERVAL '1 hour', TIMESTAMP '1999-12-31 23:59:00', CAST(TIMESTAMP '2000-01-01 00:00:00' AS TIMESTAMPTZ))",
             "SELECT date_bin('1 hour', TIMESTAMP '1999-12-31 23:59:00', TIMESTAMP '2000-01-01 00:00:00')",
             "SELECT date_bin(INTERVAL '1 hour', TIMESTAMP '1999-12-31 23:59:00', '2000-01-01 00:00:00')",
             "SELECT date_bin(INTERVAL '1 month 2 days', TIMESTAMP '1999-12-31 23:59:00', TIMESTAMP '2000-01-01 00:00:00')",

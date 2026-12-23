@@ -100,6 +100,12 @@ SELECT v::int::text, v::int, sum(k) FROM apart GROUP BY v::int::text, v::int
 ----
 2 2 3
 
+query TITI
+SELECT v::int::text, v::int, v::text, count(*) FROM apart GROUP BY v::int::text, v::int, v::text ORDER BY 3
+----
+2 2 1.5 1
+2 2 2.5 1
+
 query IRI
 SELECT apart.v::int, apart.v, count(*) FROM apart GROUP BY v::int, v ORDER BY 2
 ----

@@ -366,10 +366,12 @@ fn said(e: &Expr) -> String {
 static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b[a-z_][a-z0-9_]*\.").expect("a regex"));
 
 /// Each expression of this query's own level (its SELECT's items, GROUP BY, HAVING, QUALIFY and ORDER BY; a subquery's are its
-/// own), after its parts: so `round(sum(c::DOUBLE))` is met after its `sum`, in every walk alike.
-fn level(q: &mut ast::Query, each: impl FnMut(&mut Expr)) {
-    struct Level<F>(usize, F);
-    impl<F: FnMut(&mut Expr)> VisitorMut for Level<F> {
+/// own): `first` before its parts, true where that is all for it and them; `then` after them, so `round(sum(c::DOUBLE))` is
+/// met after its `sum`, in every walk alike.
+fn level(q: &mut ast::Query, first: impl FnMut(&mut Expr) -> bool, then: impl FnMut(&mut Expr)) {
+    /// How deep the walk is in what it leaves alone (a subquery, or what `first` was all for), and the two steps.
+    struct Level<F, T>(usize, F, T);
+    impl<F: FnMut(&mut Expr) -> bool, T: FnMut(&mut Expr)> VisitorMut for Level<F, T> {
         type Break = ();
         fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
             self.0 += 1;
@@ -379,16 +381,23 @@ fn level(q: &mut ast::Query, each: impl FnMut(&mut Expr)) {
             self.0 -= 1;
             ControlFlow::Continue(())
         }
+        fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            if self.0 > 0 || (self.1)(e) {
+                self.0 += 1;
+            }
+            ControlFlow::Continue(())
+        }
         fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-            if self.0 == 0 {
-                (self.1)(e);
+            match self.0 {
+                0 => (self.2)(e),
+                _ => self.0 -= 1,
             }
             ControlFlow::Continue(())
         }
     }
     let ast::Query { body, order_by, .. } = q;
     let ast::SetExpr::Select(s) = body.as_mut() else { return };
-    let mut walk = Level(0, each);
+    let mut walk = Level(0, first, then);
     for item in &mut s.projection {
         if let ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } = item {
             let _ = crate::walk::visit_mut(e, &mut walk);
@@ -432,7 +441,8 @@ fn renamed(q: &mut ast::Query, change: impl FnOnce(&mut ast::Query)) {
 
 /// Keys of a GROUP BY that differ only by a cast (`ts, ts::date`), told apart; true if any was. DataFusion refuses them as two
 /// keys of one name. As `casts_apart` does with a call's arguments, each later key that casts is wrapped in `coalesce(…)`
-/// wherever the query's level says it. A key may be an item, by its place (`GROUP BY 1`) or its alias.
+/// wherever the query's level says it. A key may be an item, by its place (`GROUP BY 1`) or its alias; but a name an item's
+/// own expression reads is the column (`SELECT ts::date AS ts … GROUP BY ts`), as Postgres looks for a column first.
 fn keys_apart(q: &mut ast::Query) -> bool {
     let ast::SetExpr::Select(s) = q.body.as_ref() else { return false };
     let ast::GroupByExpr::Expressions(all, _) = &s.group_by else { return false };
@@ -449,10 +459,10 @@ fn keys_apart(q: &mut ast::Query) -> bool {
     }
     let item = |e: &Expr| s.projection.iter().enumerate().find_map(|(i, item)| match (e, item) {
         (Expr::Value(v), ast::SelectItem::UnnamedExpr(x) | ast::SelectItem::ExprWithAlias { expr: x, .. }) => (v.value.to_string() == (i + 1).to_string()).then_some(x),
-        (Expr::Identifier(n), ast::SelectItem::ExprWithAlias { expr, alias }) => (n.value.eq_ignore_ascii_case(&alias.value)).then_some(expr),
+        (Expr::Identifier(n), ast::SelectItem::ExprWithAlias { expr, alias }) => (n.value.eq_ignore_ascii_case(&alias.value) && !reads(expr, n)).then_some(expr),
         _ => None,
     });
-    let keys: Vec<&Expr> = keys.into_iter().map(|e| item(e).unwrap_or(e)).collect();
+    let keys: Vec<&Expr> = keys.into_iter().map(|e| item(e).unwrap_or(e)).collect(); // (as the SELECT says them)
     if !keys.iter().any(|e| any_part(e, is_cast)) {
         return false;
     }
@@ -468,12 +478,29 @@ fn keys_apart(q: &mut ast::Query) -> bool {
     if times.is_empty() {
         return false;
     }
-    renamed(q, |q| level(q, |e| {
-        if let Some(n) = times.get(&text(e)) {
+    // (the whole key first: `v::int` in the key `v::int::text` is a part of that key, not the key `v::int`)
+    let key = |e: &mut Expr| match times.get(&text(e)) {
+        Some(n) => {
             *e = wrapped(e, *n);
+            true
         }
-    }));
+        None => false,
+    };
+    renamed(q, |q| level(q, key, |_| {}));
     true
+}
+
+/// Whether `e` reads a column named `name`.
+fn reads(e: &Expr, name: &ast::Ident) -> bool {
+    crate::walk::visit_expressions(e, |x| {
+        let last = match x {
+            Expr::Identifier(i) => Some(i),
+            Expr::CompoundIdentifier(ids) => ids.last(),
+            _ => None,
+        };
+        if last.is_some_and(|i| i.value.eq_ignore_ascii_case(&name.value)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })
+    .is_break()
 }
 
 /// How many times each form of one name is wrapped: the forms without a cast name themselves.
@@ -489,8 +516,10 @@ fn later<T: std::hash::Hash + Eq>(forms: HashMap<T, Vec<(T, bool)>>) -> HashMap<
 /// argument, and the planner takes it out again (`coalesce`'s `simplify`), so only the name differs.
 /// Every place that calls a form (`level`) is wrapped alike, so they still name one aggregate.
 fn casts_apart(q: &mut ast::Query) -> bool {
+    // (each call but a `coalesce` of one argument, which `keys_apart` writes and the planner takes out)
     fn calls(q: &mut ast::Query, mut each: impl FnMut(&mut ast::Function)) {
-        level(q, |e| if let Expr::Function(f) = e { each(f) });
+        let alone = |f: &ast::Function| matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 1) && f.name.to_string().eq_ignore_ascii_case("coalesce");
+        level(q, |_| false, |e| if let Expr::Function(f) = e { if !alone(f) { each(f) } });
     }
     // (an argument that casts a column: a cast of a value alone may be one a function needs as written)
     fn casts(a: &FunctionArg) -> bool {

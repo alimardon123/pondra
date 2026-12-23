@@ -2862,6 +2862,10 @@ mod tests {
         assert_eq!(named_apart("SELECT ts::DATE AS d, ts FROM t GROUP BY 1, 2").unwrap(), "SELECT coalesce(ts::DATE) AS d, ts FROM t GROUP BY 1, 2");
         assert_eq!(named_apart("SELECT ts::DATE AS d, ts FROM t GROUP BY d, ts").unwrap(), "SELECT coalesce(ts::DATE) AS d, ts FROM t GROUP BY d, ts");
         assert_eq!(named_apart("SELECT count(*), sum(v) FROM t GROUP BY ts::DATE, k"), None);
+        // (a name its item reads is the column; a key that is part of another key stays as it is there)
+        assert_eq!(named_apart("SELECT v::INT AS v, count(*) FROM t GROUP BY v, v::INT").unwrap(), "SELECT coalesce(v::INT) AS v, count(*) FROM t GROUP BY v, coalesce(v::INT)");
+        assert_eq!(named_apart("SELECT v::INT::TEXT AS a, v::INT AS b FROM t GROUP BY v::INT::TEXT, v::INT").unwrap(),
+                   "SELECT coalesce(v::INT::TEXT) AS a, coalesce(coalesce(v::INT)) AS b FROM t GROUP BY coalesce(v::INT::TEXT), coalesce(coalesce(v::INT))");
     }
 
     #[test]
