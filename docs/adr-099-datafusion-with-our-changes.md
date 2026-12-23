@@ -78,6 +78,8 @@ Speed, the two programs in turns on one machine:
   memory in them is the same within its spread (1.3 to 1.8 GB for both).
 - **Short statements over HTTP** (medians of four rounds, ms): a count 0.43 and 0.39, a small GROUP BY 0.64 and 0.57, a range
   of keys 0.48 and 0.41, an INSERT of one row 2.48 and 2.44 (main, then this).
+- **Small changes to a kept view** (`tools/bench/ivm_batches.py`: TPC-H Q5 at scale 1, 40 batches of 0.1%, four runs each):
+  10.1 s and 9.2 s a run, 20.6 and 18.6 s of processor time; a batch once settled 0.14 s in both.
 
 ## Not taken
 
