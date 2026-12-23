@@ -12,11 +12,11 @@ and your models stay wherever you run them.
 
 ## Search by meaning
 
-A vector is a `FLOAT[]` column. To search, sort by how close each vector is to the one you have.
+A vector is a `REAL[]` column. To search, sort by how close each vector is to the one you have.
 Start with a table of notes:
 
 ```sql
-CREATE TABLE notes (id BIGINT, body VARCHAR, v FLOAT[]);
+CREATE TABLE notes (id BIGINT, body VARCHAR, v REAL[]);
 INSERT INTO notes (id, body) VALUES
   (1, 'green tea with honey'),
   (2, 'chocolate cake recipe'),
@@ -28,7 +28,7 @@ write them like any other column. This page uses a tiny stand-in that counts fou
 example runs without a model. A real `embed` has the same shape and a model in its body.
 
 ```sql
-CREATE OR REPLACE FUNCTION embed(t VARCHAR) RETURNS FLOAT[] LANGUAGE python AS $$
+CREATE OR REPLACE FUNCTION embed(t VARCHAR) RETURNS REAL[] LANGUAGE python AS $$
     words = t.lower().split()
     return [float(words.count(w)) for w in ("tea", "cake", "coffee", "lemon")]
 $$;

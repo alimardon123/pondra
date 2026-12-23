@@ -31,7 +31,6 @@ use crate::pg_trace::placeholder;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Statement, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser, tokenizer::Token};
 use serde::Deserialize;
@@ -358,7 +357,7 @@ pub async fn arrow_of(sql_type: &str) -> Result<DataType> {
     let t = match is_json_type(Some(sql_type)) || (held.is_some() && moment.is_none()) {
         true => DataType::Utf8,
         false => {
-            let df = SessionContext::new().sql(&format!("SELECT CAST(NULL AS {}) AS v", moment.as_deref().unwrap_or(sql_type))).await?;
+            let df = crate::column_sql::reads_types(Default::default()).sql(&format!("SELECT CAST(NULL AS {}) AS v", moment.as_deref().unwrap_or(sql_type))).await?;
             plain(df.schema().field(0).data_type())
         }
     };

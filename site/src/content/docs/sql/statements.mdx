@@ -20,13 +20,15 @@ and a door's answer must equal HTTP's. `pondra.statements` lists each example in
 
 ## Types
 
-Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an embedding.
+Columns take these types. A list is written `type[]`, such as `REAL[]` for an embedding.
 
 | Type | Also written | Holds |
 |---|---|---|
 | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | `INT1`, `SHORT`, `LONG` | 8, 16, 32 and 64-bit integers |
 | `TINYINT UNSIGNED`, …, `BIGINT UNSIGNED` | `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | integers of no sign |
-| `REAL`, `DOUBLE` | `FLOAT`, `FLOAT(24)` and below; `FLOAT(25)` to `FLOAT(53)` | 32 and 64-bit floating point; a text past a type's range (`'1e400'::DOUBLE`) is refused (`22003`), as Postgres refuses it |
+| `REAL` | `FLOAT4`, `FLOAT(1)` to `FLOAT(24)` | 32-bit floating point |
+| `DOUBLE` | `FLOAT8`, `FLOAT(25)` to `FLOAT(53)`, `DOUBLE PRECISION` | 64-bit floating point; a text past a type's range (`'1e400'::DOUBLE`) is refused (`22003`), as Postgres refuses it |
+| `FLOAT` | | a `DOUBLE`, 8 bytes, as in Postgres; `FLOAT(1)` to `FLOAT(24)` is a `REAL`. (DuckDB's `FLOAT` is 4 bytes: its `REAL` is written `REAL` here) |
 | `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
@@ -335,7 +337,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
 | `DESCRIBE t`'s `column_type` | refused (psql's `\d t` says `integer`, `text`) | `INTEGER`, `VARCHAR` | `integer`, `text`: every door names a column's type by one name, Postgres's (`SHOW COLUMNS`, `SHOW ALL TABLES`, `pondra.parts`, `SUMMARIZE`, `SHOW CREATE`, an answer's header, the errors that name a type); `information_schema.columns` says it in Postgres's own words there (`numeric` with its precision and scale in columns of their own, `ARRAY`), at every door |
-| `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did |
+| `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did; a `REAL` is `'REAL'`, since a `FLOAT` here is a `DOUBLE` |
 | A JSONB in a key (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`), `{"a": 1.0}` | reads back `1.0`; `{"a": 1.0}` and `{"a": 1}` are one key | refused (it has no `JSONB`) | kept with its numbers' last zeros cut, as `{"a": 1}`, so equal keys are one key, as in Postgres. A column that is no key keeps its zeros |
 
 ### LATERAL over a function's rows

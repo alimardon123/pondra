@@ -132,7 +132,7 @@ catalog; nothing already written changes. Parquet files and log segments written
 the column as null (log rows are conformed to the current columns by name). Delta gets a new
 `metaData` action; the next Iceberg snapshot carries the new schema (columns mapped by name).
 `RENAME COLUMN`, `DROP COLUMN` and `ALTER COLUMN c TYPE` (a type only widens: a bigger integer,
-FLOAT to DOUBLE, a DECIMAL with more digits) change the catalog alone too: no file is rewritten
+REAL to DOUBLE, a DECIMAL with more digits) change the catalog alone too: no file is rewritten
 (*Columns renamed or dropped*, below).
 
 SQL `TIMESTAMP` columns are stored in microseconds (`Timestamp(µs)`), the unit Iceberg, Delta,

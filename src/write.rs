@@ -1465,7 +1465,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         (None, None) => declared().await?,
     };
     let fields = crate::zones::kept(fields, crate::set::clock().as_deref()); // (its TIMESTAMPTZs in UTC, whatever zone its maker's session is in)
-    let fixed = crate::format::fixed(from).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
+    let fixed = crate::format::fixed(from).await?; // (REAL[3] keeps its size where the lake records it: format 8)
     let mut columns: Vec<(String, String)> = match &registered {
         Some(r) => r.columns.clone(),
         None => fields.iter().map(|f| (f.name().clone(), crate::answer::fixed_name(f.data_type(), fixed))).collect(),
@@ -1929,7 +1929,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
 /// they are held (a uuid, a VARCHAR(n), an INET: `rules::create::sql_type`), or the enum it takes its labels from.
 async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
+    let ctx = crate::column_sql::reads_types(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
     let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
     let enumerated = match &declared {
         Ok(t) => crate::types::of(lake, t).await?,
@@ -1939,7 +1939,7 @@ async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<Stri
         Ok(t) => crate::rules::create::sql_type(t)?,
         Err(_) => None,
     };
-    let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
+    let fixed = crate::format::fixed(lake).await?; // (REAL[3] keeps its size where the lake records it: format 8)
     let plain = held.as_deref().and_then(crate::rules::create::plain_moment).map(|t| t.to_string()); // (a moment's column: its plain type, rounded to its places)
     let sql_type = match &plain {
         Some(t) => t.as_str(),

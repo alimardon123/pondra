@@ -66,8 +66,8 @@ SELECT CAST(a AS VARCHAR), 7 // 2 FROM fl ORDER BY a
 query TTTTT
 SELECT CAST(a AS VARCHAR), arrow_typeof(a), arrow_typeof(b), arrow_typeof(c), arrow_typeof(CAST(1 AS FLOAT(25))) FROM fl ORDER BY a
 ----
-0.1234567890123 Float64 Float32 Float32 Float64
-1e+300 Float64 Float32 Float32 Float64
+0.1234567890123 Float64 Float32 Float64 Float64
+1e+300 Float64 Float32 Float64 Float64
 
 statement error FLOAT\(54\) keeps no number of bits there is
 CREATE TABLE fl54 (a FLOAT(54))

@@ -2635,7 +2635,7 @@ fn spell(t: &mut DataType) -> Result<()> {
     Ok(())
 }
 
-/// pgvector's `VECTOR(n)`: `REAL[n]`, DuckDB's `FLOAT[n]`, one type (a lake at format 8 keeps its size: `answer::fixed_name`),
+/// pgvector's `VECTOR(n)`: `REAL[n]`, DuckDB's `REAL[n]`, one type (a lake at format 8 keeps its size: `answer::fixed_name`),
 /// n from 1 to 16000 as pgvector takes, refused in its words (22023); `VECTOR` alone is `REAL[]`, of any length.
 fn vector(args: &[String]) -> Result<DataType> {
     let real = |n| DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(DataType::Real), n));

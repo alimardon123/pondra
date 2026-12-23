@@ -3906,7 +3906,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             if held.is_some() && held == declared {
                 return Ok(None); // (the type it is held as already: unchanged)
             }
-            let ctx = datafusion::prelude::SessionContext::new();
+            let ctx = crate::column_sql::reads_types(Default::default());
             // (a moment's digits are the column's, not its storage's: its plain type is what is stored)
             let plain = declared.as_deref().and_then(crate::rules::create::plain_moment).map_or_else(|| sql_type.clone(), |t| t.to_string());
             ctx.sql(&format!("CREATE TABLE t (c {plain})")).await?;
@@ -3932,7 +3932,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 if !(old == new || widens(&old, &new)) {
                     // (a type of the types section by its own name, a FILE's not its struct: `column_types`)
                     let shown = held.as_deref().filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| crate::type_names::name(&old), str::to_lowercase);
-                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, FLOAT to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
+                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, REAL to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
                 }
                 if old != new && partition.contains(&stored) {
                     return Err(crate::codes::coded("0A000", format!("{column} is {name}'s partition_by column, and its files are in folders named by its values as they are written now: its type stays (CREATE TABLE … WITH (partition_by = …) AS SELECT … with a CAST makes a table with the other)")));

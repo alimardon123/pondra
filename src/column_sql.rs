@@ -149,6 +149,13 @@ fn as_typed(t: &'static ColumnType, e: &mut Expr) -> Result<bool> {
     }
 }
 
+/// Postgres's FLOAT: 8 bytes, or 4 for FLOAT(1) to FLOAT(24), where DataFusion reads each as a REAL. None: another type.
+fn float(t: &ast::DataType) -> Option<FieldRef> {
+    let ast::DataType::Float(bits) = t else { return None };
+    let real = matches!(bits, ast::ExactNumberInfo::Precision(1..=24));
+    Some(Arc::new(Field::new("", if real { DataType::Float32 } else { DataType::Float64 }, true)))
+}
+
 /// A type's name as a cast writes it, `INET`, `FILE`: its storage, marked as the type, which `Casts` makes a read of the text.
 /// And DuckDB's `MAP(K, V)` (`map`), whose K and V are read with the session's options it holds.
 #[derive(Debug)]
@@ -157,6 +164,10 @@ pub struct Named(pub Arc<ConfigOptions>);
 impl TypePlanner for Named {
     fn plan_type_field(&self, t: &ast::DataType) -> Result<Option<FieldRef>> {
         use ast::ArrayElemTypeDef::{AngleBracket, Parenthesis, SquareBracket};
+        // (FLOAT first: DataFusion would read it as a REAL, and this one is Postgres's, a DOUBLE)
+        if let Some(f) = float(t) {
+            return Ok(Some(f));
+        }
         if let ast::DataType::Map(k, v) = t {
             return map(k, v, &self.0).map(Some);
         }
@@ -172,6 +183,23 @@ impl TypePlanner for Named {
         let Some(t) = named(&name.to_string().to_lowercase()).filter(|t| t.parse.is_some()) else { return Ok(None) };
         Ok(Some(Arc::new(mark(Field::new("", (t.storage)(&[]), true), t))))
     }
+}
+
+/// `float` alone, for what reads a type or a literal outside a node's session.
+#[cfg(feature = "lake")]
+#[derive(Debug)]
+pub struct Floats;
+
+#[cfg(feature = "lake")]
+impl TypePlanner for Floats {
+    fn plan_type_field(&self, t: &ast::DataType) -> Result<Option<FieldRef>> { Ok(float(t)) }
+}
+
+/// DataFusion's plain session of `config`, to read a type's name in, with FLOAT as a node's session reads it.
+#[cfg(feature = "lake")]
+pub fn reads_types(config: datafusion::prelude::SessionConfig) -> SessionContext {
+    let state = datafusion::execution::SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(Arc::new(Floats));
+    SessionContext::new_with_state(state.build())
 }
 
 /// DuckDB's `MAP(K, V)`, a column's or a cast's type: a map from K (a key is never NULL) to V, typed as `MAP {…}` and
@@ -398,4 +426,36 @@ fn cast(expr: Expr, field: FieldRef, trying: bool, schema: &DFSchema) -> Result<
         }
         _ => Transformed::no(undone(expr)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+
+    /// The arrow type each expression has in a node's session: FLOAT is a DOUBLE (Postgres's), FLOAT(1) to FLOAT(24) and REAL
+    /// a Float32; a list, a struct and a map keep the same with DOUBLE inside.
+    #[tokio::test]
+    async fn float_is_a_double_in_a_node_session() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        // (each as its type's name, whatever the list or struct around it is called: the other width must not appear)
+        let cases = [
+            ("1::FLOAT", "Float64"),
+            ("1::FLOAT(24)", "Float32"),
+            ("1::FLOAT(25)", "Float64"),
+            ("[1]::FLOAT[]", "Float64"),
+            ("[1, 2]::FLOAT[2]", "Float64"),
+            ("CAST({'a': 1} AS STRUCT(a FLOAT))", "Float64"),
+            ("CAST(MAP {'a': 1} AS MAP(VARCHAR, FLOAT))", "Float64"),
+            ("1::REAL", "Float32"),
+        ];
+        for (expr, want) in cases {
+            let other = if want == "Float64" { "Float32" } else { "Float64" };
+            let sql = format!("SELECT arrow_typeof({expr}) AS t");
+            let got = array_value_to_string(ctx.sql(&sql).await.unwrap().collect().await.unwrap()[0].column(0), 0).unwrap();
+            assert!(got.contains(want) && !got.contains(other), "{expr}: {got}, not {want}");
+        }
+    }
 }

@@ -28,12 +28,12 @@ fn using_said(said: &str, format: &str) -> String {
     format!("{said} {format}: {when}; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)")
 }
 /// The types kept free for after 1.0 (ADR-051), each a word written before `(`, and what it says: a vector is VECTOR(n)
-/// (`friendly::vector`: FLOAT[n]) and a tensor FLOAT[] until then. 1.1 gives them their meaning without changing what
+/// (`friendly::vector`: REAL[n]) and a tensor REAL[] until then. 1.1 gives them their meaning without changing what
 /// anything meant (designs/ai-data-plan.md).
 static TYPES: &[RefusedName] = &[
     kept_name(Named::Type, "halfvec", "HALFVEC(n): half-precision vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
     kept_name(Named::Type, "sparsevec", "SPARSEVEC(n): sparse vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
-    kept_name(Named::Type, "tensor", "TENSOR(…): tensors come after 1.0 (ADR-051); a tensor is a FLOAT[] list until then"),
+    kept_name(Named::Type, "tensor", "TENSOR(…): tensors come after 1.0 (ADR-051); a tensor is a REAL[] list until then"),
 ];
 /// The function names kept free for 1.1, and what each says. 1.1 gives each its meaning without changing what anything
 /// meant, so none can be called, made (`CREATE FUNCTION`, `CREATE PROCEDURE`) or registered before then. `ai_agent`: a
@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// `CREATE TABLE … USING x` names the format a table is kept in, and `HALFVEC(n)` a column's or a cast's type: both
-    /// refused by name, with the words that say when they come. `VECTOR(n)` is a type now (FLOAT[n]), not refused here.
+    /// refused by name, with the words that say when they come. `VECTOR(n)` is a type now (REAL[n]), not refused here.
     #[test]
     fn names_the_types_kept_free() {
         // (when each format comes: Delta in 1.1, any other with extensions in 1.2; Iceberg and Pondra are taken, layout.rs)
@@ -529,7 +529,7 @@ mod tests {
             assert!(refusal(sql).is_none(), "{sql}: a format a table is made in here");
         }
         for sql in ["CREATE TABLE t (id INT, v VECTOR(3))", "ALTER TABLE t ADD COLUMN v VECTOR(3)", "SELECT CAST(x AS VECTOR(3)) FROM t"] {
-            assert!(refusal(sql).is_none(), "{sql}: VECTOR(n) is a type (FLOAT[n])");
+            assert!(refusal(sql).is_none(), "{sql}: VECTOR(n) is a type (REAL[n])");
         }
         // (the AI types kept free too, designs/ai-data-plan.md)
         assert!(refusal("CREATE TABLE t (v HALFVEC(768))").unwrap().starts_with("HALFVEC(n): half-precision vectors come with vector indexes"));

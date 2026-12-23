@@ -564,7 +564,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     let shape = crate::text::shape(sql);
     let code = shape.as_str();
     // (an array type: a string cast to one reads as a Postgres array literal, `pg_text::array_literals`; one of a size,
-    // `FLOAT[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
+    // `REAL[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
     static SIZED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\[\s*\d+\s*\]|\bvector\s*\(").expect("a regex"));
     if code.contains("[]") || (code.contains('\'') && SIZED.is_match(code)) {
         return true;

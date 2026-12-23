@@ -1,0 +1,115 @@
+# FLOAT is an 8-byte number, as in Postgres: FLOAT, FLOAT(25) to FLOAT(53), DOUBLE and FLOAT8 are a DOUBLE; REAL, FLOAT4 and
+# FLOAT(1) to FLOAT(24) a REAL. Where a column's type is named by Postgres 16 (format_type's and information_schema's words),
+# the answers are Postgres 16's. A list, a struct and a map keep the same rule with DOUBLE inside.
+
+statement ok
+CREATE TABLE fl_types (fl_a FLOAT, fl_b FLOAT(1), fl_c FLOAT(24), fl_d FLOAT(25), fl_e FLOAT(53), fl_f DOUBLE, fl_g FLOAT8, fl_h REAL, fl_i FLOAT4, fl_j FLOAT[], fl_k FLOAT[3], fl_l STRUCT(a FLOAT), fl_m MAP(VARCHAR, FLOAT), fl_n VECTOR(2))
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'fl_types' AND column_name IN ('fl_a', 'fl_b', 'fl_c', 'fl_d', 'fl_e', 'fl_f', 'fl_g', 'fl_h', 'fl_i') ORDER BY ordinal_position
+----
+fl_a double precision
+fl_b real
+fl_c real
+fl_d double precision
+fl_e double precision
+fl_f double precision
+fl_g double precision
+fl_h real
+fl_i real
+
+# A DOUBLE's name is DOUBLE in typeof, a REAL's REAL, and a list's its item's with [] (Pondra's `typeof`, DuckDB's words)
+statement ok
+CREATE TABLE fl_one (a FLOAT, h REAL, j FLOAT[])
+
+statement ok
+INSERT INTO fl_one VALUES (0.1, 0.1, [0.1])
+
+query TTT
+SELECT typeof(a), typeof(h), typeof(j) FROM fl_one
+----
+DOUBLE REAL DOUBLE[]
+
+# 0.1 as a FLOAT is the DOUBLE 0.1, and a sum of two keeps a DOUBLE's digits
+query TT
+SELECT 0.1::FLOAT = 0.1::DOUBLE, 0.1::FLOAT + 0.2::FLOAT
+----
+true 0.30000000000000004
+
+# a literal written as a FLOAT goes into a DOUBLE column with its digits, both ways (VALUES and SELECT)
+statement ok
+CREATE TABLE fl_lit (v DOUBLE)
+
+statement ok
+INSERT INTO fl_lit VALUES (0.1::FLOAT)
+
+statement ok
+INSERT INTO fl_lit SELECT 0.1::FLOAT
+
+query T
+SELECT v = 0.1::DOUBLE FROM fl_lit ORDER BY v
+----
+true
+true
+
+# the planned types of a cast to a list, a struct and a map: a DOUBLE inside, as DataFusion reads them
+query TTT
+SELECT arrow_typeof(CAST([1, 2] AS FLOAT[2])) LIKE '%Float64%', arrow_typeof(CAST({'a': 1.5} AS STRUCT(a FLOAT))) LIKE '%Float64%', arrow_typeof(CAST(MAP {'a': 1.5} AS MAP(VARCHAR, FLOAT))) LIKE '%Float64%'
+----
+true true true
+
+query T
+SELECT arrow_typeof(CAST(1 AS REAL)) LIKE '%Float32%'
+----
+true
+
+# a CREATE TABLE with a comment before it reads its FLOAT column as a DOUBLE
+statement ok
+/* c */ CREATE TABLE fl_c (x FLOAT)
+
+query T
+SELECT typeof(x) FROM fl_c
+----
+
+# a prepared statement's parameter is a FLOAT, a DOUBLE
+statement ok
+PREPARE fl_p(FLOAT) AS SELECT $1
+
+# a SQL function's FLOAT keeps 0.1's digits
+statement ok
+CREATE FUNCTION fl_id(x FLOAT) RETURNS FLOAT LANGUAGE SQL AS $$ SELECT x $$
+
+query T
+SELECT fl_id(0.1::FLOAT) = 0.1::DOUBLE
+----
+true
+
+# ALTER TABLE … ADD COLUMN c FLOAT makes a DOUBLE column
+statement ok
+ALTER TABLE fl_one ADD COLUMN c FLOAT
+
+query T
+SELECT typeof(c) FROM fl_one
+----
+DOUBLE
+
+# a REAL column altered to FLOAT is now a DOUBLE (a widening, as FLOAT is DOUBLE now)
+statement ok
+CREATE TABLE fl_r (r REAL)
+
+statement ok
+INSERT INTO fl_r VALUES (0.1::REAL)
+
+statement ok
+ALTER TABLE fl_r ALTER COLUMN r TYPE FLOAT
+
+query T
+SELECT typeof(r) FROM fl_r
+----
+DOUBLE
+
+# json_transform reads a FLOAT as a DOUBLE: the number keeps its digits
+query T
+SELECT json_transform('{"a":0.1}', '{"a":"FLOAT"}')::text
+----
+{"a":0.1}

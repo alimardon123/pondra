@@ -23,7 +23,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::config::{ConfigOptions, Dialect};
 use datafusion::common::{plan_err, DFSchema, ScalarValue, TableReference};
 use datafusion::functions::datetime::{current_date, current_time, now};
-use datafusion::logical_expr::planner::ContextProvider;
+use datafusion::logical_expr::planner::{ContextProvider, TypePlanner};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{AggregateUDF, Expr, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF};
 use datafusion::prelude::SessionConfig;
@@ -195,8 +195,9 @@ fn columns(rows: Vec<Vec<ScalarValue>>) -> Option<RecordBatch> {
 }
 
 /// What the planner may ask of the session: the statement's three functions of time, and nothing else. A
-/// literal names no table, aggregate, window, variable or type, so each lookup misses, and a value that
-/// needs one fails to plan (None).
+/// literal names no table, aggregate, window or variable, so each lookup misses, and a value that needs one
+/// fails to plan (None). Its one type is FLOAT (`Floats`): a cast to it must be a DOUBLE here too, as a
+/// node's session makes it, or a literal would be stored at REAL's digits.
 struct Literals<'a> {
     options: &'a ConfigOptions,
     functions: Vec<Arc<ScalarUDF>>,
@@ -214,6 +215,7 @@ impl ContextProvider for Literals<'_> {
     fn get_aggregate_meta(&self, _: &str) -> Option<Arc<AggregateUDF>> { None }
     fn get_window_meta(&self, _: &str) -> Option<Arc<WindowUDF>> { None }
     fn get_variable_type(&self, _: &[String]) -> Option<DataType> { None }
+    fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> { Some(Arc::new(crate::column_sql::Floats)) }
     fn options(&self) -> &ConfigOptions { self.options }
     fn udf_names(&self) -> Vec<String> {
         self.functions.iter().flat_map(|f| std::iter::once(f.name().to_string()).chain(f.aliases().iter().cloned())).collect()
@@ -237,6 +239,7 @@ mod tests {
         let state = SessionStateBuilder::new()
             .with_config(crate::optimize::config(SessionConfig::new()))
             .with_default_features()
+            .with_type_planner(Arc::new(crate::column_sql::Floats))
             .with_analyzer_rules(crate::optimize::analyzer_rules())
             .with_optimizer_rules(crate::optimize::rules())
             .build();
@@ -306,6 +309,18 @@ mod tests {
         let got: Vec<ScalarValue> = (0..4).map(|i| ScalarValue::try_from_array(rows.column(0).as_ref(), i).unwrap()).collect();
         assert_eq!(got, [3, -3, 2, 4].map(|n| ScalarValue::Int64(Some(n))));
         agree(&[("v", "Int16")], "VALUES (70000)").await;
+    }
+
+    /// A FLOAT in a literal is a DOUBLE, as a cast to it is planned: 0.1 keeps its digits in a DOUBLE column.
+    #[tokio::test]
+    async fn a_float_cast_is_a_double_in_a_literal() {
+        let float = [("v", "Float64")];
+        for sql in ["VALUES (0.1::FLOAT)", "VALUES (CAST('0.1' AS FLOAT))"] {
+            agree(&float, sql).await;
+        }
+        let (_, rows) = both(&float, "VALUES (0.1::FLOAT)").await.expect("literal");
+        let got = ScalarValue::try_from_array(rows.expect("rows").column(0).as_ref(), 0).unwrap();
+        assert_eq!(got, ScalarValue::Float64(Some(0.1)));
     }
 
     #[tokio::test]

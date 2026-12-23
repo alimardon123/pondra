@@ -3195,7 +3195,7 @@ def clients():
     checks["inbox write"] = '"committed":true' in first.stdout and '"duplicate":true' in again.stdout and reader.lookup("users", 5)["name"] == "eve"
     # vector search: an embedding column, nearest by cosine distance (SQL, and a Postgres array parameter);
     # DELETE on a keyed table created without a `_deleted` column
-    admin.sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, title VARCHAR, emb FLOAT[])")
+    admin.sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, title VARCHAR, emb REAL[])")
     writer.sql("INSERT INTO docs VALUES (1, 'cats', [1.0, 0.0, 0.0]), (2, 'dogs', [0.9, 0.1, 0.0]), (3, 'cars', [0.0, 0.0, 1.0])")
     writer.sql("DELETE FROM docs WHERE id = 1")
     near = "SELECT id FROM docs ORDER BY cosine_distance(emb, {}) LIMIT 2"
@@ -33510,6 +33510,7 @@ def sparksql():
         # Casts to an integer: Spark's cut the fraction toward zero, Pondra's SQL rounds it (invariant 293).
         "spark cast": q("SELECT * FROM spark_sql('SELECT CAST(2.7 AS INT) AS a, CAST(-2.7 AS BIGINT) AS b, CAST(9007199254740993 AS BIGINT) AS c, 7 DIV 2 AS d')"),
         "plain cast": q("SELECT CAST(2.7 AS INT) AS a, CAST(-2.7 AS BIGINT) AS b"),
+        "spark float": q("SELECT arrow_typeof(a) AS t FROM spark_sql('SELECT CAST(0.1 AS FLOAT) AS a')"),
         "frame cast": tried(lambda: [(r["i"], r["b"]) for r in sorted(rows(spark.createDataFrame([{"x": 2.7}, {"x": -2.7}]).select("x", F.col("x").cast("int").alias("i"),
             F.col("x").cast("bigint").alias("b"))), key=lambda r: r["x"])]),
     }
@@ -33624,6 +33625,9 @@ def sparksql():
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
         [(str(r["c"]), r["d"]) for r in got["spark cast"]] == [("9007199254740993", 3)] and [(r["a"], r["b"]) for r in got["spark cast"]] == [(2, -2)] \
         and got["plain cast"] == [{"a": 3, "b": -3}] and got["dialect cast"] == [{"a": 2, "b": -2}] and got["frame cast"] == [(-2, -2), (2, 2)]
+    # Spark's FLOAT is 4 bytes, a REAL (Float32), where Pondra's own FLOAT is 8 (Postgres's): a cast in spark.sql keeps Spark's digits.
+    checks["Spark's FLOAT in spark.sql is a Float32 (4 bytes), and Pondra's FLOAT beside it a Float64"] = got["spark float"] == [{"t": "Float32"}] \
+        and q("SELECT arrow_typeof(CAST(0.1 AS FLOAT)) AS t") == [{"t": "Float64"}]
     # (Spark's types of numbers: `0.5` a DECIMAL, `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column,
     # array, map or if a DOUBLE, as Spark widens the two; DataFusion's widening to the decimal would fail on NaN)
     got["widened"] = tried(lambda: ([r["v"] for r in rows(spark.sql("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL) AS t(v)"))],
@@ -40413,7 +40417,7 @@ def publishing():
         # A list column (an embedding) reads with its values in every reader: its elements carry a field id in the files, the
         # Iceberg schema's element-id (`tier::field_ids`), which DuckDB's iceberg_scan matches them by (NULLs before).
         import open_check
-        q("CREATE TABLE embs (id BIGINT, e FLOAT[])")
+        q("CREATE TABLE embs (id BIGINT, e REAL[])")
         q("INSERT INTO embs VALUES (1, [1.0, 2.0]), (2, [3.0, 4.5, 6.0])")
         q("CHECKPOINT")
         want_embs = [[1, [1.0, 2.0]], [2, [3.0, 4.5, 6.0]]]

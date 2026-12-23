@@ -843,7 +843,7 @@ mod format {
         let old = Lake::open(b, true, false, crate::node_state::NodeState::unhosted()).await?;
         assert!(made(&new) && !made(&old));
         // (a fixed-size list's size: kept in the lake made here before its format is committed, not in the other)
-        assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
+        assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "REAL[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
         assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (ZONES, 5), "the lake made here moves on, the other stays");
