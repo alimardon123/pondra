@@ -6709,7 +6709,7 @@ mod tests {
             txn(vec!["BEGIN".into(), "ALTER TABLE t RENAME COLUMN a TO b".into(), "INSERT INTO t (id, b) VALUES (2, 20)".into(), "COMMIT".into()]).await.unwrap();
             let e = txn(vec!["BEGIN".into(), "ALTER TABLE t RENAME COLUMN b TO c".into(), "INSERT INTO t (id, c) VALUES (3, 10)".into(), "COMMIT".into()]).await.expect_err("a value the table holds");
             assert_eq!(crate::codes::of(&e), "23505", "{e:#}");
-            txn(vec!["BEGIN".into(), "ALTER TABLE t RENAME COLUMN c TO d".into(), "UPDATE t SET d = 10 WHERE id = 1".into(), "COMMIT".into()]).await.unwrap();
+            txn(vec!["BEGIN".into(), "ALTER TABLE t RENAME COLUMN b TO d".into(), "UPDATE t SET d = 10 WHERE id = 1".into(), "COMMIT".into()]).await.unwrap();
             assert_eq!(run("SELECT count(*) FROM t".into()).await, "2");
             assert_eq!(run("SELECT d FROM t WHERE id = 1".into()).await, "10");
 
