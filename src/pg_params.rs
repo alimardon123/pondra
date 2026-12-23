@@ -604,7 +604,7 @@ impl Implied<'_> {
                 self.operand(left, right, schema);
                 return self.operand(right, left, schema);
             }
-            ("coalesce" | "greatest" | "least" | "nullif" | "array_has_all" | "array_has_any" | "array_concat", _) => return self.alike(args.iter(), schema),
+            ("coalesce" | "greatest" | "least" | "nullif" | "pondra_holds" | "array_has_all" | "array_has_any" | "array_concat", _) => return self.alike(args.iter(), schema),
             ("array_has" | "array_append" | "array_remove" | "array_position" | "array_positions", [list, item, ..]) | ("array_prepend", [item, list]) | ("pondra_any" | "pondra_all", [item, list, ..]) => return self.holds(list, item, schema),
             ("array_replace", [list, from, to]) => {
                 self.holds(list, from, schema);
