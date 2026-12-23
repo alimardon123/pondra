@@ -17,8 +17,8 @@ use datafusion::logical_expr::{ColumnarValue, Expr, ScalarFunctionArgs, ScalarUD
 use std::borrow::Cow;
 use std::sync::Arc;
 
-/// Whether a column or a value is a jsonb.
-pub fn is(f: &Field) -> bool { f.metadata().get(MARK).is_some_and(|m| m == "jsonb") }
+/// Whether a column or a value is a jsonb. (`doc::int` keeps the mark of what it casts, and is none: `casts::plain_text`.)
+pub fn is(f: &Field) -> bool { f.data_type().is_string() && f.metadata().get(MARK).is_some_and(|m| m == "jsonb") }
 
 /// A quoted text beside a jsonb, read as one (22P02 where it isn't), or a NULL; None for anything else.
 pub fn quoted(e: &Expr) -> Option<Result<Expr>> {

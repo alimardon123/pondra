@@ -4693,8 +4693,8 @@ struct ReadAs<'a> {
     any: bool,
 }
 
-/// Whether `e` is a higher-order function's call (`HIGHER`).
-fn higher(e: &Expr) -> bool { matches!(e, Expr::Function(f) if HIGHER.contains(&function_name(f).as_str())) }
+/// Whether `e` is a higher-order function's call (`grouping::LAMBDAS`).
+fn higher(e: &Expr) -> bool { matches!(e, Expr::Function(f) if crate::grouping::LAMBDAS.contains(&function_name(f).as_str())) }
 
 impl VisitorMut for ReadAs<'_> {
     type Break = ();
@@ -4871,9 +4871,6 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
 
 // ---------------------------------------------------------------- lambdas
 
-/// The higher-order functions, by every name they go by: their second argument is a lambda.
-const HIGHER: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "list_reduce", "array_reduce", "reduce", "spark_fold", "spark_sort_by", "pondra_try"];
-
 /// A query whose text holds a higher-order function's `x -> …`, as a statement whose lambdas are
 /// lambdas. SQL's text keeps them as `->` everywhere (the generic dialect reads that as JSON's
 /// arrow, which `->` elsewhere still is), so such a query is planned from this tree (`engine::sql`),
@@ -4892,7 +4889,7 @@ pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<dataf
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
         let mut with_index = None;
         if let Expr::Function(f) = e {
-            if HIGHER.contains(&function_name(f).as_str()) {
+            if crate::grouping::LAMBDAS.contains(&function_name(f).as_str()) {
                 if let FunctionArguments::List(l) = &mut f.args {
                     for a in l.args.iter_mut().skip(1) {
                         if let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a {

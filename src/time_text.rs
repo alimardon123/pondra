@@ -35,7 +35,9 @@ fn read(text: &str) -> Result<i64, Fail> {
         Some(h) if h.eq_ignore_ascii_case("pm") => (Some(12), rest[2..].trim()),
         _ => (None, rest),
     };
-    if !rest.is_empty() && !crate::casts::zone(rest) && !crate::stamp_text::is_offset(rest) {
+    // (a region's offset is a day's, so its name after a time alone says none: Postgres refuses it)
+    let zone = |z: &str| !z.contains('/') && crate::casts::zone(z) || crate::stamp_text::is_offset(z);
+    if !rest.is_empty() && !zone(rest) {
         return Err(Fail::Syntax);
     }
     let (whole, fraction) = clock.split_once('.').map_or((clock, None), |(w, f)| (w, Some(f)));

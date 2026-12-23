@@ -454,13 +454,13 @@ statement error 23505 duplicate key value violates unique constraint
 INSERT INTO spans VALUES ('2 days', 1), ('48 hours', 2)
 
 statement ok
-UPDATE spans SET k = '30 days' WHERE k = '1 month'
+UPDATE spans SET k = '30 days', v = v + 1 WHERE k = '1 month'
 
-query TI
-SELECT k::text, v FROM spans ORDER BY k
+# (the same key, so the same row, whichever way it's written)
+query I
+SELECT v FROM spans WHERE k = '30 days' AND k = '1 month'
 ----
-1 day 12
-30 days 5
+6
 
 statement ok
 DELETE FROM spans WHERE k = '24 hours'

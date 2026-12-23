@@ -388,8 +388,9 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     // read with the fallback dialect's hooks, DuckDB's `FROM t WHERE …` among them)
     let mut stmts = match crate::parsed::pondra(sql) {
         Ok(stmts) => stmts,
-        // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives)
-        Err(e) if crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
+        // (the fallback read further than generic did: its error, which DataFusion's parse of the text never gives. Not a CREATE
+        // TABLE's, whose layout clauses neither reads yet: `STRUCT(a INT)` among its columns, then `PARTITION BY a WITH (…)`)
+        Err(e) if !crate::layout::worded(sql) && crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
         Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
