@@ -9420,6 +9420,16 @@ def every_table():
         made = _raises_text(lambda: con.execute("CREATE TABLE rest.default.duck_ctas AS SELECT * FROM range(5) t(i)"))
         checks["DuckDB's CREATE TABLE … AS SELECT through the catalog, on a lake on disk: the table made with its rows"] = \
             made == "" and until(lambda: _try(lambda: q("SELECT count(*) AS n, sum(i) AS s FROM duck_ctas")), [{"n": 5, "s": 10}], 30) == [{"n": 5, "s": 10}]
+        # (it writes the position deletes of a file beside that file: Pondra's own are in the table's folder, not under its data/)
+        q("CREATE TABLE duck_rows (id BIGINT, v BIGINT) WITH (publish = 'iceberg')")
+        q("INSERT INTO duck_rows SELECT value, 0 FROM range(0, 20)")
+        q("CHECKPOINT")
+        at = "rest.default.duck_rows"
+        changed = [_raises_text(lambda: con.execute(s)) for s in (f"DELETE FROM {at} WHERE id < 3", f"UPDATE {at} SET v = 5 WHERE id >= 15", f"DELETE FROM {at} WHERE id = 7", f"INSERT INTO {at} VALUES (30, 1)")]
+        total = [{"n": 17, "ids": 210, "v": 26}]
+        checks["DuckDB's DELETE, UPDATE and INSERT through the catalog on a table whose files Pondra wrote: Pondra and DuckDB read the same rows"] = \
+            changed == [""] * 4 and until(lambda: q("SELECT count(*) AS n, sum(id) AS ids, sum(v) AS v FROM duck_rows"), total, 30) == total \
+            and con.execute(f"SELECT count(*), sum(id), sum(v) FROM {at}").fetchone() == (17, 210, 26)
     if not A.s3:
         names = meta("s")
         listed_at = os.path.basename(ts.metadata.snapshot_by_id(first).manifest_list)

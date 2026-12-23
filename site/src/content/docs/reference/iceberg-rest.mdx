@@ -228,7 +228,7 @@ What a commit may contain:
 | `set-snapshot-ref` | only for `main`, and only as a branch that makes the snapshot `main` |
 | requirements | `assert-table-uuid`, `assert-ref-snapshot-id` (on `main`), `assert-current-schema-id`, `assert-default-spec-id`, `assert-default-sort-order-id`, `assert-last-assigned-field-id`, `assert-last-assigned-partition-id` |
 | data files | Parquet, under the table's `data/` folder: the ones the snapshots add, and the table's files they remove (copy-on-write) |
-| position-delete files | Parquet, under the table's `data/` folder (merge-on-read): each file they name must be the table's; reads skip those rows |
+| position-delete files | Parquet, in the table's folder (merge-on-read): each file they name must be the table's; reads skip those rows |
 | equality-delete files | on a keyed table, by its key's fields: delete markers for those keys |
 | properties | `set-properties` and `remove-properties` alone: a `comment` is the table's comment (`COMMENT ON TABLE`, a removal takes it off), and every other key is kept for other engines in `ALTER TABLE … SET TBLPROPERTIES`, run as the caller (`write.delete.mode` and the like, dotted or not) |
 | a schema change | `add-schema` and `set-current-schema` alone (with the name mapping's `set-properties`): each field added, renamed, widened or dropped is that `ALTER TABLE`, run as the caller |

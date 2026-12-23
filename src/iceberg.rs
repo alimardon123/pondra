@@ -2617,7 +2617,9 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
                     return Err(bad(format!("{}: Pondra takes Parquet data files", d["file_path"])));
                 }
                 let (rows, bytes) = (d["record_count"].as_u64().unwrap_or(0), d["file_size_in_bytes"].as_u64().unwrap_or(0));
-                let file = DataFile { path: under(&d["file_path"], "data")?, rows, bytes, ..Default::default() };
+                // (a position-delete file anywhere in the table's folder: DuckDB puts one beside the data file it deletes from,
+                // and Pondra's own data files aren't in its `data/`)
+                let file = DataFile { path: under(&d["file_path"], if content == 1 { "" } else { "data" })?, rows, bytes, ..Default::default() };
                 match content {
                     0 => incoming.push(file),
                     1 => deletes.push(file),

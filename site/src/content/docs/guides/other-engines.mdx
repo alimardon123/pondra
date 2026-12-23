@@ -201,9 +201,9 @@ Other engines change a table's rows through the catalog too, both ways Iceberg h
 - **Copy-on-write**, Iceberg's default: Spark's `DELETE`, `UPDATE` and `MERGE`, PyIceberg's `delete`
   and `overwrite`. The commit takes the files it rewrote out of the table and adds the new ones,
   which are recorded as written.
-- **Merge-on-read**: Spark with the table's `write.delete.mode`, `write.update.mode` and
-  `write.merge.mode` set to `merge-on-read` (`ALTER TABLE … SET TBLPROPERTIES` from Spark, or in
-  Pondra's SQL). The commit adds position-delete files, which are taken as written: reads skip the
+- **Merge-on-read**: DuckDB's `DELETE` and `UPDATE`, and Spark with the table's `write.delete.mode`,
+  `write.update.mode` and `write.merge.mode` set to `merge-on-read` (`ALTER TABLE … SET
+  TBLPROPERTIES` from Spark, or in Pondra's SQL). The commit adds position-delete files, which are taken as written: reads skip the
   rows they name without decoding them. Nothing is rewritten until a file is a tenth deleted; then
   Pondra's maintenance rewrites it without them.
 
