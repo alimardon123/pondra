@@ -159,7 +159,7 @@ async fn stored_parts(l: &Lake, o: &Object, partial: Option<&HashSet<String>>, c
         return Ok(out);
     }
     if !d.key.is_empty() {
-        out.push(part(o, "key", format!("{}_pkey", o.name), None, None, Some(format!("PRIMARY KEY ({})", list_sql(&d.key)))));
+        out.push(part(o, "key", d.key_called(&o.name), None, None, Some(format!("PRIMARY KEY ({})", list_sql(&d.key)))));
     }
     for c in &d.constraints {
         let link = c.kind == crate::constraints::Kind::ForeignKey;

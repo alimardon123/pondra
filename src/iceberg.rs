@@ -2433,6 +2433,7 @@ pub(crate) async fn prepare(lake: &Lake, name: &str, current: &Value, asked: &Va
 pub(crate) async fn prepare_as(lake: &Lake, name: &str, current: &Value, asked: &Value, as_written: bool, who: &crate::auth::Principal) -> Result<Option<Commit>, Refusal> {
     let meta = lake.cat.get::<TableMeta>(&crate::store::table_key(name)).await.ok().flatten().ok_or_else(|| bad(format!("no table {name}")))?;
     let mut c = parse(lake, name, &current["metadata"], asked).await?;
+    c.filled = meta.filled.clone();
     // (a user's: taking rows out asks DELETE, and a keyed table's rows replace their keys', UPDATE: S11. A replace's
     // staged table, which no user may write, is asked as the table it replaces: `iceberg_rest::replaced`)
     let (replaces, deletes) = (!meta.key.is_empty() && !c.incoming.is_empty(), !c.removed.is_empty() || !c.deletes.is_empty() || !c.equality.is_empty());
@@ -2627,7 +2628,7 @@ async fn parse(lake: &Lake, table: &str, meta: &Value, asked: &Value) -> Result<
         }
     }
     let summary = s["summary"].as_object().cloned().unwrap_or_default();
-    Ok(Commit { table: table.into(), snapshot: id, summary, uuid, parent, incoming, cleanup, written: None, adopt: false, removed, deletes, deleted: vec![], undeleted, equality, rows: None, marked: 0 })
+    Ok(Commit { table: table.into(), snapshot: id, summary, uuid, parent, incoming, cleanup, written: None, adopt: false, removed, deletes, deleted: vec![], undeleted, equality, rows: None, marked: 0, filled: None })
 }
 
 /// The table's files a commit's position-delete files name (each read once: its `file_path`
@@ -2695,10 +2696,13 @@ pub(crate) fn main_of(meta: &Value) -> Option<i64> { meta["refs"]["main"]["snaps
 pub(crate) fn main_alone(name: &str, r: &Value) -> String { format!("{name}: branch or tag {r}: a table of Pondra's has main alone in 1.0") }
 
 /// Does the table still stand as the writer read it (its uuid, and main's snapshot)? One published from its record
-/// (`told`) as a load serves it (`loaded`: it keeps no state), else as its state holds it.
+/// (`told`) as a load serves it (`loaded`: it keeps no state), else as its state holds it. And has no column come since its
+/// files were read that each row has a value for (invariant 535)?
 async fn check(lake: &Lake, c: &Commit) -> Result<()> {
     let ids = |snapshots: &mut dyn Iterator<Item = &Value>| -> Vec<i64> { snapshots.filter_map(|s| s["snapshot-id"].as_i64()).collect() };
-    let (uuid, taken) = match lake.table_meta_if(&c.table).await?.is_some_and(|m| told(&m)) {
+    let entry = lake.table_meta_if(&c.table).await?;
+    anyhow::ensure!(entry.as_ref().is_none_or(|m| m.filled == c.filled), "{CONFLICT}: a column was added with a value for each row");
+    let (uuid, taken) = match entry.is_some_and(|m| told(&m)) {
         true => {
             let out = loaded(lake, &c.table).await?;
             let m = &out["metadata"];

@@ -56,6 +56,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(intersect.clone(), Kind::Shared, "list_intersect", vec![]));
     ctx.register_udf(alone(intersect, "array_intersect"));
     ctx.register_udf(named(datafusion::functions_nested::resize::array_resize_udf(), Kind::Resized, "array_resize", vec!["list_resize".into()]));
+    ctx.register_udf(wrapped(datafusion::functions_nested::cardinality::cardinality_udf().as_ref().clone(), Kind::Int));
     ctx.register_udf(wrapped(datafusion::functions_nested::length::array_length_udf().as_ref().clone(), Kind::Big));
     ctx.register_udf(element());
     ctx.register_udf(slice());
@@ -226,6 +227,8 @@ enum Kind {
     Shared,
     /// The first list resized to the size given, a NULL size as 0.
     Resized,
+    /// `inner`'s answer as an INTEGER (how many items a list has, its lists' too).
+    Int,
     /// `inner`'s answer as a BIGINT (a list's length).
     Big,
     /// A text's n-th character, from 1 (-1 the last), '' at 0 or past its end; a list's item otherwise (`near`).
@@ -284,7 +287,7 @@ impl Lists {
         match self.kind {
             _ if types.is_empty() => false, // (a call of nothing: `inner` says what it takes)
             Kind::Items | Kind::Joined => types.iter().any(listed),
-            Kind::HasAll | Kind::Holds | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Big => true,
+            Kind::HasAll | Kind::Holds | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
             Kind::Element => types.first().is_some_and(texted),
             Kind::Contains => types.first().is_some_and(listed),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
@@ -709,7 +712,7 @@ impl ScalarUDFImpl for Lists {
         }
         match self.kind {
             Kind::Items | Kind::Joined => Ok(types.to_vec()),
-            Kind::Big => self.inner_types(types),
+            Kind::Int | Kind::Big => self.inner_types(types),
             Kind::Cat => {
                 let list = types.iter().find(|t| listed(t)).expect("a list, by `ours`");
                 self.inner_types(&types.iter().map(|t| if t.is_null() { list.clone() } else { t.clone() }).collect::<Vec<_>>())
@@ -760,6 +763,7 @@ impl ScalarUDFImpl for Lists {
         match self.kind {
             Kind::Items if self.ours(types) => Ok(DataType::Int64),
             Kind::Joined if self.ours(types) => Ok(DataType::Utf8),
+            Kind::Int => Ok(DataType::Int32),
             Kind::Big => Ok(DataType::Int64),
             Kind::Element if self.ours(types) => Ok(DataType::Utf8),
             Kind::Hex if self.ours(types) => Ok(DataType::Utf8),
@@ -808,6 +812,7 @@ impl ScalarUDFImpl for Lists {
                 Kind::HasAll | Kind::Holds | Kind::HasAny => self.has(alike(args, false)?)?,
                 Kind::Shared => self.shared(alike(args, true)?)?,
                 Kind::Resized => self.resized(args)?,
+                Kind::Int => self.narrowed(args, DataType::Int32)?,
                 Kind::Big => self.narrowed(args, DataType::Int64)?,
                 Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
                 Kind::Contains if self.ours(&types) => self.contains(alike(args, false)?)?,
@@ -968,11 +973,16 @@ mod tests {
         assert_eq!(array_out(&flags).unwrap(), "{t,f}");
         let reals: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
         assert_eq!(array_out(&reals).unwrap(), "{1.5}");
+        // (psql: a whole float has no point, a bytea its \x, which array_out quotes: {1,-2} and {"\\xfe"})
+        let whole: ArrayRef = Arc::new(Float64Array::from(vec![1.0, -2.0]));
+        assert_eq!(array_out(&whole).unwrap(), "{1,-2}");
+        let bytes: ArrayRef = Arc::new(datafusion::arrow::array::BinaryArray::from(vec![&[0xfe_u8][..]]));
+        assert_eq!(array_out(&bytes).unwrap(), r#"{"\\xfe"}"#);
         let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, -2]));
         assert_eq!(array_out(&ints).unwrap(), "{1,-2}");
         let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
         assert_eq!(array_out(&empty).unwrap(), "{}");
-        // (12-08 audit M7: a leaf as a cast to text writes it, the one writer's, quoted as array_out quotes; psql 16:
+        // (12-08 audit M7: a leaf as Postgres writes it, quoted as array_out quotes; psql 16:
         // {1.5e+20,NaN,Infinity} and {"2024-01-02 03:04:05.5"}, where Arrow's text was 150000000000000000000, inf and a T)
         let floats: ArrayRef = Arc::new(Float64Array::from(vec![1.5e20, f64::NAN, f64::INFINITY]));
         assert_eq!(array_out(&floats).unwrap(), "{1.5e+20,NaN,Infinity}");

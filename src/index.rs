@@ -22,6 +22,14 @@ use std::sync::Arc;
 
 pub fn key(name: &str) -> String { format!("ix/{name}") }
 
+/// Does the index `name` name a column of its table that `scope` may not read (`Index::names_hidden`)?
+pub(crate) async fn unread(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<bool> {
+    let Some(i) = lake.cat.get::<Index>(&key(name)).await? else { return Ok(false) };
+    let Some(these) = scope.columns(&i.table).flatten() else { return Ok(false) };
+    let meta = lake.cat.meta(&table_key(&i.table)).await?;
+    Ok(i.names_hidden(meta.as_deref(), |c| !these.contains(c)))
+}
+
 const NOTICE: &str = "nothing is built for it: every file keeps its columns' ranges, which filters skip files and row groups by, and CLUSTER BY orders a table's rows to keep them narrow";
 
 /// An index as the catalog keeps it: its expressions over stored column names, quoted.
@@ -190,10 +198,19 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         }
         Change::Rename { name, to, if_exists } => {
             let Some((name, index)) = find(lake, &name).await? else {
+                // (a key's or a UNIQUE's is its constraint)
+                let ((schema, short), to) = (crate::text::split(&name), crate::text::split(&to).1);
+                if let Some(t) = crate::constraints::index_of(lake, schema, short).await? {
+                    return crate::constraints::apply(lake, &t, crate::constraints::Change::Rename { name: short.into(), to: to.into() }).await;
+                }
+                // (Rails renames a table, then its `a_pkey` to `b_pkey`: a key given no name went by that one with its table)
+                if short.ends_with("_pkey") && crate::constraints::index_of(lake, schema, to).await?.is_some_and(|t| crate::table_record::pkey("", &t) == to) {
+                    return Ok(j!({"index": name, "renamed": to}));
+                }
                 if !if_exists {
                     return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
                 }
-                return Ok(j!({"index": name, "exists": false}));
+                return Ok(j!({"index": name, "exists": false, "notice": format!("relation \"{short}\" does not exist, skipping")}));
             };
             let to = match to.split('.').collect::<Vec<_>>()[..] {
                 [t] => crate::text::join(crate::text::split(&name).0, t),

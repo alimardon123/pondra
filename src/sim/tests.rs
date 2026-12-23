@@ -2150,6 +2150,42 @@ async fn a_revoke_on_the_leader_ends_a_followers_stream_with_its_commit() {
     }
 }
 
+/// Rows sent to a row door (`/append`, `/insert`) that break a constraint are refused in the words SQL's INSERT is
+/// (`rights::Scope::told`): past the constraint's name only for one who may read what it says, whether the node that took the
+/// rows found it (a CHECK) or its leader did (a UNIQUE), sent to the leader or to a follower.
+#[tokio::test(start_paused = true)]
+async fn a_row_doors_refusal_names_no_column_its_sender_may_not_read() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let signed = |user: &str| vec![("authorization".to_string(), format!("Basic {}", B64.encode(format!("{user}:{user}-password-1"))))];
+    let (boss, ann) = (signed("boss"), signed("ann"));
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (a BIGINT, hush BIGINT, CONSTRAINT capped CHECK (hush < 900), CONSTRAINT once UNIQUE (hush))").await.unwrap();
+        c.sql(0, "CREATE TABLE bulk (a BIGINT, hush BIGINT, CONSTRAINT capped CHECK (hush < 900))").await.unwrap();
+        c.sql(0, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER").await.unwrap(); // (the lake signs its users in from now on)
+        for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT INSERT ON t TO ann", "GRANT INSERT ON bulk TO ann", "INSERT INTO t VALUES (1, 5)", "GRANT SELECT (a) ON t TO ann"] {
+            assert_eq!(c.ask_with(0, "POST", "/sql", &boss, sql.as_bytes().to_vec()).await.unwrap().0, 200, "seed {seed}: {sql}");
+        }
+        c.start(1).await.unwrap();
+        let reads = || async { c.ask_with(1, "POST", "/sql", &ann, b"SELECT a FROM t".to_vec()).await.is_ok_and(|(s, ..)| s == 200) };
+        c.until("the follower signs ann in, with her grants", Duration::from_secs(30), reads).await.unwrap();
+        for m in 0..2 {
+            for (path, body, code, said) in [
+                ("/append/t".to_string(), r#"{"a": 2, "hush": 999}"#, "23514", "\"capped\""),
+                ("/append/t".to_string(), r#"{"a": 2, "hush": 5}"#, "23505", "\"once\""),
+                (format!("/insert/bulk?job=j{m}"), "SELECT 2 AS a, 999 AS hush", "23514", "\"capped\""),
+            ] {
+                for (who, all) in [(&ann, false), (&boss, true)] {
+                    let (_, its_code, words) = c.ask_with(m, "POST", &path, who, body.as_bytes().to_vec()).await.unwrap();
+                    let words = String::from_utf8_lossy(&words).to_string();
+                    assert!(its_code.as_deref() == Some(code) && words.contains(said) && words.contains("hush") == all, "seed {seed}: {path} {body} on {m}, whole: {all}: {its_code:?} {words}");
+                }
+            }
+        }
+    }
+}
+
 /// A rolling upgrade (step 11, plan versions): one member of three says another release. A query worth spreading
 /// spreads over the two that say the same one, never the third, which would plan it apart; it is counted
 /// (`pondra_spread_fewer_total{reason="release"}`), and answers as it does here alone.

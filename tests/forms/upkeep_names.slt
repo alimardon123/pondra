@@ -1,0 +1,52 @@
+# ANALYZE and VACUUM name a table as any statement does: by the session's search_path, its temporary tables first. Each answer is
+# Postgres 16's (the path was not read, and a table it alone finds was refused).
+statement ok
+CREATE SCHEMA un
+
+statement ok
+CREATE TABLE un.un_orders (id BIGINT)
+
+statement ok
+CREATE TABLE public.un_public (id BIGINT)
+
+statement error 42P01
+ANALYZE un_orders
+
+statement ok
+SET search_path = un
+
+statement ok
+ANALYZE un_orders
+
+statement ok
+VACUUM un_orders
+
+statement ok
+VACUUM ANALYZE un_orders (id), public.un_public
+
+statement ok
+CREATE TEMP TABLE un_mine (id BIGINT)
+
+statement ok
+ANALYZE un_mine
+
+statement error 42P01
+ANALYZE un_public
+
+statement error 42P01
+ANALYZE public.un_orders
+
+statement ok
+SET search_path = un, public
+
+statement ok
+ANALYZE un_orders, un_public
+
+statement ok
+RESET search_path
+
+statement ok
+DROP TABLE un.un_orders
+
+statement ok
+DROP TABLE public.un_public

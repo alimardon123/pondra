@@ -619,15 +619,15 @@ fn as_it_was(e: Expr, was: Option<DataType>, schema: &DFSchema) -> Expr {
 
 /// `plan` with the expressions of each step `rule` looks at rewritten by `f`, under the names they had.
 fn rewritten(rule: &dyn Looks, plan: LogicalPlan, config: &ConfigOptions, f: &dyn Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>) -> Result<LogicalPlan> {
-    plan.transform_up_with_subqueries(|plan| {
+    crate::optimize::plans_told(plan, &mut |plan| {
         if !wants(rule, &plan, config) {
             return Ok(Transformed::no(plan));
         }
         let schema = crate::casts::plan_schema(&plan)?;
         let names = NamePreserver::new(&plan);
-        plan.map_expressions(|e| {
+        crate::optimize::exprs_mapped(plan, &mut |e| {
             let name = names.save(&e);
-            let e = e.transform_up(|e| f(e, &schema))?;
+            let e = crate::optimize::expr_up(e, &mut |e| f(e, &schema))?;
             Ok(e.update_data(|e| name.restore(e)))
         })
     })
@@ -840,7 +840,8 @@ impl Here {
         match x {
             Expr::Literal(v, _) if v.is_null() => None,
             Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)), meta) => Some(Expr::Literal(ScalarValue::Utf8(Some(instant_text(s, self.zone)?)), meta.clone())),
-            Expr::ScalarFunction(f) if f.func.name() == SESSION_TEXT => None,
+            // (one already: alone, or as its type's reader takes it, `leaves::spelled`)
+            Expr::ScalarFunction(f) if f.func.name() == SESSION_TEXT || f.args.iter().any(|a| matches!(a, Expr::ScalarFunction(f) if f.func.name() == SESSION_TEXT)) => None,
             _ => Some(self.texts.call(vec![x.clone()])),
         }
     }
@@ -897,7 +898,7 @@ pub fn text_in<'a>(s: &'a str, zone: &str) -> Cow<'a, str> {
 }
 
 /// The DEFAULT `text` of a column of type `sql_type`, a TIMESTAMPTZ, whose text names no zone (`'2024-03-01 00:00'`, or
-/// `TIMESTAMPTZ` before it, or a cast of it to one), as the instant `zone`'s clock reads it at, `'2024-02-29T19:00:00Z'`.
+/// `TIMESTAMPTZ` before it, or a cast of it to one), as the instant `zone`'s clock reads it at, `'2024-02-29 19:00:00Z'`.
 /// Postgres works a literal out once, in the session that gives it, so what the table keeps reads alike in every other.
 /// None for any other: it stays as it is written.
 #[cfg(feature = "lake")]
@@ -1346,12 +1347,12 @@ mod tests {
     #[test]
     fn a_text_with_no_zone_is_read_on_the_sessions_clock() {
         for (text, zone, read) in [
-            ("2024-03-01 00:00", "Asia/Karachi", "2024-02-29T19:00:00Z"),
-            ("2024-03-01", "Asia/Karachi", "2024-02-29T19:00:00Z"),
-            ("2024-03-01T00:00:00.123456", "Asia/Karachi", "2024-02-29T19:00:00.123456Z"),
-            ("2024-03-10 02:30:00", "America/New_York", "2024-03-10T07:30:00Z"),
+            ("2024-03-01 00:00", "Asia/Karachi", "2024-02-29 19:00:00Z"),
+            ("2024-03-01", "Asia/Karachi", "2024-02-29 19:00:00Z"),
+            ("2024-03-01T00:00:00.123456", "Asia/Karachi", "2024-02-29 19:00:00.123456Z"),
+            ("2024-03-10 02:30:00", "America/New_York", "2024-03-10 07:30:00Z"),
             ("2024-11-03 01:30:00", "America/New_York", "2024-11-03T06:30:00Z"),
-            ("2024-03-01 00:00:00", "+05:30", "2024-02-29T18:30:00Z"),
+            ("2024-03-01 00:00:00", "+05:30", "2024-02-29 18:30:00Z"),
             ("2024-03-01 00:00:00Z", "Asia/Karachi", "2024-03-01 00:00:00Z"),
             ("2024-03-01 00:00:00+02", "Asia/Karachi", "2024-03-01 00:00:00+02"),
             ("soon", "Asia/Karachi", "soon"),
@@ -1406,14 +1407,14 @@ mod tests {
     async fn a_kept_texts_times_are_its_makers_instants() {
         let ctx = session_in("Asia/Karachi").await;
         for (sql, kept) in [
-            ("SELECT d FROM t WHERE tz >= '2024-03-01' -- since March", Some("SELECT d FROM t WHERE tz >= '2024-02-29T19:00:00Z' -- since March")),
+            ("SELECT d FROM t WHERE tz >= '2024-03-01' -- since March", Some("SELECT d FROM t WHERE tz >= '2024-02-29 19:00:00Z' -- since March")),
             (
                 "SELECT d FROM t WHERE d = '2024-03-01' AND tz < TIMESTAMPTZ '2024-03-01 10:00' AND s = '2024-03-01' AND ts > '2024-03-01'",
-                Some("SELECT d FROM t WHERE d = '2024-03-01' AND tz < TIMESTAMPTZ '2024-03-01T05:00:00Z' AND s = '2024-03-01' AND ts > '2024-03-01'"),
+                Some("SELECT d FROM t WHERE d = '2024-03-01' AND tz < TIMESTAMPTZ '2024-03-01 05:00:00Z' AND s = '2024-03-01' AND ts > '2024-03-01'"),
             ),
             (
                 "SELECT '2024-03-02'::timestamptz AS at FROM t WHERE d IN (SELECT d FROM t WHERE tz IN ('2024-03-01', '2024-03-02 00:00+05'))",
-                Some("SELECT '2024-03-01T19:00:00Z'::timestamptz AS at FROM t WHERE d IN (SELECT d FROM t WHERE tz IN ('2024-02-29T19:00:00Z', '2024-03-02 00:00+05'))"),
+                Some("SELECT '2024-03-01 19:00:00Z'::timestamptz AS at FROM t WHERE d IN (SELECT d FROM t WHERE tz IN ('2024-02-29 19:00:00Z', '2024-03-02 00:00+05'))"),
             ),
             ("SELECT d FROM t WHERE tz >= DATE '2024-03-01' AND tz < TIMESTAMP '2024-03-02 00:00:00'", None),
             ("SELECT d FROM t WHERE ts >= '2024-03-01'", None),
@@ -1438,7 +1439,7 @@ mod tests {
         let zoned = crate::answer::type_name(&DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())));
         let told = |text: &str| default_in(text, &zoned, "Asia/Karachi");
         for text in ["'2024-03-01 00:00'", "TIMESTAMPTZ '2024-03-01 00:00'", "CAST('2024-03-01 00:00' AS TIMESTAMPTZ)", "('2024-03-01 00:00')"] {
-            assert_eq!(told(text).as_deref(), Some("'2024-02-29T19:00:00Z'"), "{text}");
+            assert_eq!(told(text).as_deref(), Some("'2024-02-29 19:00:00Z'"), "{text}");
         }
         for text in ["'2024-03-01 00:00:00Z'", "now()", "NULL", "'soon'", "date_trunc('day', now())"] {
             assert_eq!(told(text), None, "{text}");

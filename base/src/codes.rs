@@ -275,14 +275,17 @@ pub struct About {
     pub column: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
+    /// Another database's table: that database, as it is attached here (`there`). None: this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
 }
 
 /// The header one node tells another what its refusal is about in, beside `x-pondra-sqlstate`: an `About` as JSON.
 pub const ABOUT: &str = "x-pondra-about";
 
 impl About {
-    pub fn column(table: &str, name: &str) -> About { About { table: table.into(), column: Some(name.into()), constraint: None } }
-    pub fn constraint(table: &str, name: &str) -> About { About { table: table.into(), column: None, constraint: Some(name.into()) } }
+    pub fn column(table: &str, name: &str) -> About { About { table: table.into(), column: Some(name.into()), constraint: None, database: None } }
+    pub fn constraint(table: &str, name: &str) -> About { About { table: table.into(), column: None, constraint: Some(name.into()), database: None } }
 
     /// `error`, about this: found again by `about`, its words and its code as they were.
     pub fn on(self, error: anyhow::Error) -> anyhow::Error { anyhow::Error::new(Named { about: self, error }) }
@@ -295,6 +298,15 @@ pub fn about(e: &anyhow::Error) -> Option<&About> {
         (_, Some(a)) => about(&a.error),
         _ => None,
     })
+}
+
+/// `e`, a write's into a table of the database attached here as `database`: about that database's table, which a user's grants
+/// name by it (`Scope::told`), never this one's of the same name.
+pub fn there(e: anyhow::Error, database: &str) -> anyhow::Error {
+    match about(&e).cloned() {
+        Some(a) => About { database: Some(database.into()), ..a }.on(e),
+        None => e,
+    }
 }
 
 /// `e`, another node's refusal read back, about what that node said in `ABOUT` (None, or a node from before it: `e` as it is).
@@ -660,7 +672,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("come in 1.0") || has("come in 1.1") || has("comes in 1.1") || has("coming in 1.1") => "0A000", // feature_not_supported (a statement 1.1 brings, or a table kept as Iceberg or Delta, refused by name where it is read as text: `kept.rs`)
         _ if has("come with extensions") || has("with vector indexes") => "0A000", // feature_not_supported (a table's format or a vector's type, kept free for 1.2 and after 1.0: `kept.rs`)
         _ if has("not supported") || has("isn't supported") || has("not implemented") || has("not yet supported") => "0A000", // feature_not_supported
-        _ if has("would have no value for it") || has(" column: it stays") || has("takes its type alone") || has("one table at a time") || has("'s last column (drop table") => "0A000", // (a node's ALTER TABLE: a column filled over rows already there, or a key, partition, TTL or order column dropped)
+        _ if has(" column: it stays") || has("one table at a time") || has("'s last column (drop table") => "0A000", // (a node's ALTER TABLE: a key, partition, TTL or order column dropped)
         _ if has("read-only") || has("read only") => "25006",                                   // read_only_sql_transaction
         _ if has("names given") => "42P10", // invalid_column_reference (a derived table's names that don't match its columns, `AS d(x, y, z)`; last, as a name of a column or table is the user's own text)
         _ => "XX000",                                                                          // internal_error
@@ -1002,7 +1014,6 @@ mod tests {
         assert_eq!(of("CREATE TABLE … USING delta: tables kept as Delta come in 1.1; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)"), "0A000");
         assert_eq!(of("HALFVEC(n): half-precision vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"), "0A000");
         assert_eq!(of("a is t's last column (DROP TABLE t)"), "0A000");
-        assert_eq!(of("ALTER TABLE t ADD COLUMN d … NOT NULL, DEFAULT or an identity: the rows already there would have no value for it (add it, then UPDATE t SET d = …)"), "0A000");
         assert_eq!(of("v is a view: write to the tables it reads"), "42809");
         assert_eq!(of("t is a table"), "42809");
         assert_ne!(of("no topic t on this Pondra node: a topic is a table (CREATE TABLE t …)"), "42809"); // (said of a topic, not a name)

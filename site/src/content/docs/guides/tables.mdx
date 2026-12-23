@@ -348,8 +348,8 @@ Some changes aren't possible, and the error says what to do instead:
 - A column's type can only widen: a smaller integer to a bigger one, `FLOAT` to `DOUBLE`, a `DECIMAL`
   to more digits.
 - `partition_by` can't change, because each file holds one partition.
-- `ADD COLUMN … NOT NULL` and `ADD COLUMN … DEFAULT` are refused: the rows already there would need a
-  value, and no file is rewritten. Add the column, then `UPDATE` it.
+- `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused while the table has rows, which would have no value for it. With a
+  `DEFAULT` it is taken, and [the rows are written again with it](/pondra/sql/statements/#a-column-with-a-value-for-the-rows-there).
 
 ## Rename a table
 

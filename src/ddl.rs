@@ -594,6 +594,28 @@ pub enum Change {
     NotNull(bool),           // SET NOT NULL (true), DROP NOT NULL (false): `defaults::alter`
     Place(Place),            // FIRST, AFTER b: where SQL lists it (`TableMeta::set_order`)
     Identity { always: bool, declared: Vec<crate::seq::Opt>, sequence: Option<String> }, // ADD GENERATED … AS IDENTITY (SEQUENCE NAME …): `defaults::alter`
+    Fill(Box<Filled>),       // ADD COLUMN with a value for the rows there, of a table that has none: `defaults::alter`
+}
+
+/// `ADD COLUMN c type` that owes the rows there a value (ADR-090): NOT NULL, a DEFAULT, or both. A file has no value for a
+/// column that came after it, and reads as NULL in it. So a table with no rows takes the column in its entry alone
+/// (`defaults::fill`, `txn::Alter::Fill`), and one with rows is made again with it, each row given its value
+/// (`replace::add_filled`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)] // (`txn::Commit::sent`)
+pub struct Filled {
+    pub column: String,
+    pub sql_type: String,
+    #[serde(default)]
+    pub not_null: bool,
+    #[serde(default)]
+    pub default: Option<String>, // (none where it is NULL)
+    #[serde(default)]
+    pub place: Option<Place>,
+    /// What the table's entry says of it (`TableMeta::filled`), so a write shaped before the column came is sent again: given
+    /// where the ALTER is carried out, once, so a transaction's own rows are held to the id its COMMIT writes.
+    #[serde(default)]
+    pub id: String,
 }
 
 /// Where a column goes among a table's columns as SQL lists them: `ALTER COLUMN c FIRST | AFTER b`, `ADD COLUMN … FIRST |
@@ -1575,6 +1597,7 @@ pub async fn settle(lake: &Lake, d: &Ddl) -> Result<()> {
                 Change::Default(d) => m.stored(column).is_none_or(|s| m.col(s).and_then(|c| c.default.as_ref()) == d.as_ref()),
                 Change::NotNull(on) => m.stored(column).is_none_or(|s| m.col(s).is_some_and(|c| c.not_null) == *on),
                 Change::Identity { .. } => m.stored(column).is_none_or(|s| m.col(s).is_some_and(|c| c.identity.is_some())),
+                Change::Fill(_) => m.stored(column).is_some(),
                 Change::Place(p) => {
                     let order: Vec<String> = m.sql_names();
                     m.stored(column).is_none() || p.put(&order, column).is_ok_and(|o| o == order) // (put again, nothing moves)
@@ -3501,7 +3524,7 @@ pub(crate) async fn seen_edges(lake: &Lake, scope: &crate::rights::Scope) -> Res
                 k
             }
         };
-        if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) {
+        if !depends_seen(lake, scope, e.name.as_deref(), kind, reader, reader_kind) || reader_kind == "index" && !scope.whole() && crate::index::unread(lake, reader, scope).await? {
             continue;
         }
         rows.push(SeenEdge { name: e.name, kind, reader: reader.to_string(), reader_kind, how: e.how });
@@ -3527,7 +3550,7 @@ pub async fn depends_tables(lake: &Lake, text: &str, scope: &crate::rights::Scop
 /// view or materialized view when the scope may read it, `sees` or `sees_named` for another lake's; a function or task for anyone,
 /// as `pondra.objects` lists them to every scope; nothing it can't name a kind for, unless it may read it as a table), and its
 /// reader the same way (a view or materialized view by `sees`; a share for a whole scope only, as `pondra.objects` shows a share's
-/// tables to the lake's admin; an index is its table's, which the name is).
+/// tables to the lake's admin; an index is its table's, which the name is, and `seen_edges` asks of its columns).
 fn depends_seen(lake: &Lake, scope: &crate::rights::Scope, name: Option<&str>, kind: Option<&str>, reader: &str, reader_kind: &str) -> bool {
     use crate::rights::Object;
     let name_seen = name.is_none_or(|n| seen_by(lake, scope, n, kind));
@@ -3602,7 +3625,7 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         return Err(TableMeta::kept_elsewhere(&name, f, "its columns are Iceberg's: ALTER COLUMN would change only Pondra's record"));
     }
     column_alterable(lake, &name, column).await?;
-    if let c @ (Change::Default(_) | Change::NotNull(_) | Change::Identity { .. }) = change {
+    if let c @ (Change::Default(_) | Change::NotNull(_) | Change::Identity { .. } | Change::Fill(_)) = change {
         return crate::defaults::alter(lake, &name, column, c).await; // (no name or type changes: a view that reads the table doesn't stop it)
     }
     if let Change::Place(place) = change {
@@ -3761,7 +3784,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
         }
-        Change::Default(_) | Change::NotNull(_) | Change::Identity { .. } | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
+        Change::Default(_) | Change::NotNull(_) | Change::Identity { .. } | Change::Fill(_) | Change::Place(_) => unreachable!("defaults::alter and place_column take them"),
     };
     Ok(Some((what, puts)))
 }

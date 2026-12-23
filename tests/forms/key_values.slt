@@ -1,0 +1,79 @@
+# What a refusal says of the key it is about, as Postgres says it: each column quoted where SQL would need it, each value as
+# its type is written (a bytea after \x, an array in braces, a boolean t or f, a float's shortest digits).
+statement ok
+CREATE TABLE kv (id INT, "Bin" BYTEA, "my day" DATE, PRIMARY KEY (id, "Bin", "my day"))
+
+statement ok
+INSERT INTO kv VALUES (1, '\xfe00', '2024-01-02')
+
+# by a row the table holds, by two rows of one statement, and in a transaction
+statement error 23505 Key \(id, "Bin", "my day"\)=\(1, \\xfe00, 2024-01-02\) already exists
+INSERT INTO kv VALUES (1, '\xfe00', '2024-01-02')
+
+statement error 23505 Key \(id, "Bin", "my day"\)=\(2, \\x01, 2024-01-02\) already exists
+INSERT INTO kv VALUES (2, '\x01', '2024-01-02'), (2, '\x01', '2024-01-02')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO kv VALUES (3, '\x03', '2024-01-02')
+
+statement error 23505 Key \(id, "Bin", "my day"\)=\(3, \\x03, 2024-01-02\) already exists
+INSERT INTO kv VALUES (3, '\x03', '2024-01-02')
+
+statement ok
+ROLLBACK
+
+# a UNIQUE of each type
+statement ok
+CREATE TABLE ku (a INT[] UNIQUE, b DOUBLE PRECISION UNIQUE, c BOOLEAN UNIQUE, "order" TIMESTAMP UNIQUE, d DOUBLE PRECISION[] UNIQUE, e NUMERIC(10, 2) UNIQUE, f TEXT UNIQUE)
+
+statement error 23505 Key \(a\)=\({1,NULL}\) already exists
+INSERT INTO ku (a) VALUES ('{1,NULL}'), ('{1,NULL}')
+
+statement error 23505 Key \(b\)=\(1\) already exists
+INSERT INTO ku (b) VALUES (1.0), (1.0)
+
+statement error 23505 Key \(b\)=\(1e\+20\) already exists
+INSERT INTO ku (b) VALUES (1e20), (1e20)
+
+statement error 23505 Key \(b\)=\(Infinity\) already exists
+INSERT INTO ku (b) VALUES ('Infinity'), ('Infinity')
+
+statement error 23505 Key \(c\)=\(t\) already exists
+INSERT INTO ku (c) VALUES (true), (true)
+
+statement error 23505 Key \("order"\)=\(2024-01-02 03:04:05.5\) already exists
+INSERT INTO ku ("order") VALUES ('2024-01-02 03:04:05.5'), ('2024-01-02 03:04:05.5')
+
+statement error 23505 Key \(d\)=\({1,2.5}\) already exists
+INSERT INTO ku (d) VALUES ('{1,2.5}'), ('{1,2.5}')
+
+statement error 23505 Key \(e\)=\(1.50\) already exists
+INSERT INTO ku (e) VALUES (1.5), (1.5)
+
+statement error 23505 Key \(f\)=\(a, b\) already exists
+INSERT INTO ku (f) VALUES ('a, b'), ('a, b')
+
+# a key and a UNIQUE added to rows that hold one twice
+statement ok
+CREATE TABLE ka ("Id" BYTEA, n INT)
+
+statement ok
+INSERT INTO ka VALUES ('\x01', 1), ('\x01', 2)
+
+statement error 23505 could not create unique index "ka_pkey".*Key \("Id"\)=\(\\x01\) is duplicated
+ALTER TABLE ka ADD PRIMARY KEY ("Id")
+
+statement error 23505 could not create unique index "one id".*Key \("Id"\)=\(\\x01\) is duplicated
+ALTER TABLE ka ADD CONSTRAINT "one id" UNIQUE ("Id")
+
+statement ok
+DROP TABLE kv
+
+statement ok
+DROP TABLE ku
+
+statement ok
+DROP TABLE ka

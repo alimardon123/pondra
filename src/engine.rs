@@ -458,6 +458,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     ctx.register_udf(JSON_TEXT.as_ref().clone()); // pondra_json_text(x): a union (json_get's answer) as its text
     crate::asof::register(&ctx); // (ASOF JOIN's marker)
     crate::window_exclude::register(&ctx); // (a window frame's EXCLUDE: its marker, pondra_excluding)
+    crate::ranks::register(&ctx); // row_number, rank, dense_rank: bigints; ntile: an integer
     crate::diff_steps::register(&ctx); // pondra_diff_steps_counted(id): a pondra.diff_steps call's counts, counted as its plan runs
     crate::fsum::register(&ctx); // sum(DOUBLE): the same answer in any order
     crate::fvar::register(&ctx); // var, stddev (and avg, below) over DOUBLE: the same answer in any order
@@ -779,7 +780,8 @@ fn bound(plan: LogicalPlan, params: &Params) -> anyhow::Result<LogicalPlan> {
     }
     #[cfg(feature = "lake")] // (a page's doors send none)
     {
-        let mut missing: Vec<String> = plan.get_parameter_names()?.into_iter().filter(|n| !params.iter().any(|(k, _)| n.strip_prefix('$') == Some(k.as_str()))).collect();
+        let given: std::collections::HashSet<&str> = params.iter().map(|(k, _)| k.as_str()).collect(); // (an `IN` of 30,000 names each)
+        let mut missing: Vec<String> = plan.get_parameter_names()?.into_iter().filter(|n| !n.strip_prefix('$').is_some_and(|n| given.contains(n))).collect();
         if !missing.is_empty() {
             missing.sort(); // (a set's: said in one order)
             return Err(crate::routines::unbound(&missing, None));
@@ -874,12 +876,20 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
             Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
             Err(_) => Err(refused), // (it parsed before)
         },
+        // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
+        Err(refused) if crate::friendly::alike(&refused.to_string()) => {
+            let mut stmt = whole(read().0)??;
+            match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
+                Some(true) => Box::pin(state.statement_to_plan(stmt)).await,
+                _ => Err(refused),
+            }
+        }
         planned => planned,
     };
     let plan = planned.map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
-        let e = crate::rights::said_to(&crate::rights::Scope::of_session(state.config()), crate::dialect_fns::hinted(e, names.map(String::as_str)));
+        let e = crate::query::said(state, crate::dialect_fns::hinted(e, names.map(String::as_str)));
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
@@ -1030,6 +1040,9 @@ pub async fn run(ctx: &SessionContext, plan: LogicalPlan) -> anyhow::Result<data
 /// (CREATE VIEW, SET, PREPARE…, which it runs itself); any other plan is a query, its frame on `state` (the copy it was
 /// planned with, not a second one), then `text_unions` as `run` gives it.
 async fn run_planned(ctx: &SessionContext, plan: LogicalPlan, state: datafusion::execution::SessionState) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    if let LogicalPlan::Explain(e) = &plan {
+        crate::query::may_be_told(&state, &e.plan)?; // (every door's, in each of its forms: its steps name what they read, so it is refused as its query's run is)
+    }
     match plan {
         LogicalPlan::Ddl(_) | LogicalPlan::Statement(_) => run(ctx, plan).await,
         plan => Ok(text_unions(datafusion::dataframe::DataFrame::new(state, plan))?),
@@ -1204,6 +1217,12 @@ mod tests {
         assert_eq!(ids, [3]);
         let Err(e) = sql_from(&ctx, sql, None, &params[1..]).await else { panic!("planned with no value for $1") };
         assert_eq!(crate::codes::of(&e), "42P02");
+        // (each value is found by its name, not looked for among them all: an `IN` of 30,000 took seconds here)
+        let plan = ctx.state().create_logical_plan(&format!("SELECT 1 WHERE 7 IN ({})", (1..=30_000).map(|i| format!("${i}")).collect::<Vec<_>>().join(", "))).await.unwrap();
+        let params: Vec<_> = (1..=30_000).map(|i: i64| (i.to_string(), ScalarValue::Int64(Some(i)))).collect();
+        let t = std::time::Instant::now();
+        assert!(bound(plan, &params).unwrap().get_parameter_names().unwrap().is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     /// A query through `sql_from` answers as before, on the copy it was planned with. `SET`, `PREPARE` + `EXECUTE` and

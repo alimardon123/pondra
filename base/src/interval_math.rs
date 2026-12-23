@@ -7,8 +7,7 @@
 //! isn't keeps its nanoseconds. The engine (`src/intervals.rs`) plans `*` and `/` with them, and `span` for comparisons.
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, IntervalMonthDayNanoArray, StringArray};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType};
-use datafusion::arrow::datatypes::{DurationSecondType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{plan_err, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, ScalarUDF, Signature, Volatility};
@@ -207,23 +206,25 @@ pub fn spans_as_text(a: &ArrayRef) -> Result<ArrayRef> {
 /// A DURATION as an interval of whole days and the time left, both of the difference's sign, as Postgres's
 /// `timestamp - timestamp` gives it: `30 days 10:00:00`, `-1 days -02:00:00`.
 pub fn of_duration(a: &ArrayRef) -> Result<ArrayRef> {
-    let out: IntervalMonthDayNanoArray = match a.data_type() {
-        DataType::Duration(TimeUnit::Second) => durations::<DurationSecondType>(a, 1_000_000_000)?,
-        DataType::Duration(TimeUnit::Millisecond) => durations::<DurationMillisecondType>(a, 1_000_000)?,
-        DataType::Duration(TimeUnit::Microsecond) => durations::<DurationMicrosecondType>(a, 1_000)?,
-        DataType::Duration(TimeUnit::Nanosecond) => durations::<DurationNanosecondType>(a, 1)?,
-        t => return plan_err!("a duration is needed, not {t}"),
-    };
+    let DataType::Duration(unit) = a.data_type() else { return plan_err!("a duration is needed, not {}", a.data_type()) };
+    let v = cast(a, &DataType::Int64)?;
+    let out: IntervalMonthDayNanoArray = v.as_primitive::<Int64Type>().iter().map(|v| v.map(|v| apart(v, unit)).transpose()).collect::<Result<_>>()?;
     Ok(Arc::new(out))
+}
+
+/// One duration of `of_duration`, `v` of `unit`.
+pub fn apart(v: i64, unit: &TimeUnit) -> Result<IntervalMonthDayNano> {
+    let per = match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    };
+    split(i128::from(v) * per)
 }
 
 /// `pondra_elapsed(duration)`: `of_duration`, as a function.
 pub fn elapsed() -> ScalarUDF { columnar::function("pondra_elapsed", Signature::any(1, Volatility::Immutable), |_| interval_type(), |a, _| of_duration(&a[0])) }
-
-/// Each duration of `T` (`per` nanoseconds a unit) as an interval (`split`).
-fn durations<T: ArrowPrimitiveType<Native = i64>>(a: &ArrayRef, per: i128) -> Result<IntervalMonthDayNanoArray> {
-    a.as_primitive::<T>().iter().map(|v| v.map(|v| split(v as i128 * per)).transpose()).collect()
-}
 
 /// A count of nanoseconds as an interval of days and the time left, both of its sign.
 fn split(total: i128) -> Result<IntervalMonthDayNano> {

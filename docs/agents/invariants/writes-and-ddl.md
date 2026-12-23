@@ -148,7 +148,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    refuses a value given or set at every SQL door (428C9); loading doors (JSON, Arrow, Kafka,
    Flight, `COPY`) keep a given value, as Postgres's `COPY` does. `harness.py sequences`: with the
    numbers shared, "…RESTART…" hands out the old block; "after the leader is killed…" checks no
-   value comes twice.
+   value comes twice. A transaction's `TRUNCATE … RESTART IDENTITY` numbers its rows by its own copy of
+   the counter, one such transaction at a time (`txn::restarts`), and its COMMIT carries the copy: the
+   leader moves the counter past those rows before the commit (`seq::cleared`: a stop after it leaves a
+   gap), and back to them after it, before the transaction's locks go (`txn::commit_here`).
 235. **An index is an object, never a promise of speed** (`index.rs`, `ix/{schema.name}`): `CREATE
    INDEX` keeps its definition (keys over stored column names, so a rename is followed), says in a
    notice that nothing is built (files' ranges and `CLUSTER BY` are what skip data), and shares the
@@ -311,3 +314,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, once the
    caller's grants here let it move each; one of this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
    `seq::tests::another_databases_sequences`; `harness.py schemas`, "an INSERT into an attached database nobody leads…".
+535. **An `ADD COLUMN` that gives the rows there a value gives it to every row, those on their way too** (`TableMeta::filled`,
+   ADR-090). A file without the column reads as NULL in it, so a row shaped before the column came would have no value for
+   good: the entry's id of its last such column is one of the ids a write's rows are held to (`TableMeta::rule_ids`), and one shaped
+   under another is sent again or refused (40001), another engine's commit too (`adopt::Commit::filled`). The column goes into
+   the entry alone only where the table has no row with its appends held (`defaults::unwritten`), at a transaction's COMMIT too.
+   A table with rows is written again, as for `ADD PRIMARY KEY`, and none of them is lost: a row that came since the copy's
+   commit refuses the replace though the log let its segment go (`replace::written_since`); each run copies under a job of its
+   own, so a statement sent again finds no set of its first run's "written already", in a table that is gone (`replace::run_of`);
+   and the rows read are the lake's, not a session's temporary table's of the name (`temp::aside`).
+   `cargo test --lib an_added_columns_value`, `a_part_checked_against_other_rules_is_stale`, `a_row_written_during_a_long_copy`,
+   `an_alter_sent_again_after_its_copy`, `a_table_made_again_keeps_its_own_rows`, `tests/forms/add_column.slt`

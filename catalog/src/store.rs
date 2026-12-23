@@ -875,6 +875,11 @@ pub struct TableMeta {
     pub object_id: ObjectId,
     #[serde(default)]
     pub key: Vec<String>, // primary key: non-empty = upsert table (latest row per key wins)
+    /// The name the key's statement gave it (`CONSTRAINT pk PRIMARY KEY (…)`, `RENAME CONSTRAINT`), which a renamed table keeps, as in
+    /// Postgres; empty when it gave none: `{table}_pkey` then (`key_called`). (A node from before that writes the entry again
+    /// drops it, and the key goes by that name.)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_name: String,
     #[serde(default)]
     pub merge: BTreeMap<String, String>, // merge table: rows per key combine (column -> sum|min|max)
     pub files: Vec<DataFile>, // the recent files; older ones of append tables are sealed (`manifest.rs`)
@@ -980,6 +985,12 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
+    /// The id of the last ADD COLUMN that gave the rows there a value (NOT NULL, a DEFAULT, an identity: `ddl::Filled`,
+    /// ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column came have no value for
+    /// it, and would read as NULL in it for good, so their write is sent again (invariant 535). (A node from before that writes
+    /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<String>,
     /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
     /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
     /// has no files and no log rows of its own (`kept_by`).
@@ -1551,12 +1562,15 @@ impl TableMeta {
     /// key's rows by design, so it has no such refusal.
     pub fn key_checked(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }
 
+    /// What the key of this table, called `table`, is called (`table_record::pkey`): asked of a table with a key.
+    pub fn key_called(&self, table: &str) -> String { crate::table_record::pkey(&self.key_name, table) }
+
     /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
     /// has. The one place that says which constraints are checked links.
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
-    /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+    /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()) }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
@@ -1583,6 +1597,7 @@ impl TableMeta {
             schema,
             columns,
             key: self.key.iter().map(|c| self.name_of(c).to_string()).collect(),
+            key_name: self.key_name.clone(),
             key_checked: self.key_checked(),
             unique: self
                 .constraints
@@ -1610,6 +1625,7 @@ impl TableMeta {
                     })
                 })
                 .collect(),
+            filled: self.filled.clone(),
         })
     }
 
@@ -6938,8 +6954,8 @@ pub(crate) mod tests {
     fn with_rules() -> TableMeta {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
-        let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into() };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, id: String::new() };
+        let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into(), serial: false };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -6962,7 +6978,7 @@ pub(crate) mod tests {
     #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, id: id.into() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into() };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;

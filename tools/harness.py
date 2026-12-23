@@ -12125,10 +12125,10 @@ def found():
     checks["DEFAULT for a column a write leaves out (INSERT, DEFAULT, append, COPY, Flight, Kafka, bulk INSERT), each row its own"] = \
         seen["defaults"] == [row(1, "ann"), row(2, "bob", n=7), row(3, "cy", "old"), row(4, "dee"), row(5, "eve", None), row(6, "fay"), row(7, "gus"), row(8, "hal")] \
         and q("SELECT count(DISTINCT tag) AS n FROM acct") == [{"n": 8}] and q("SELECT v, count(*) AS n FROM big GROUP BY v ORDER BY v") == [{"v": "d", "n": 2}, {"v": "x", "n": 5}]
-    checks["NOT NULL refused by name on every door (a key's columns too); a bad DEFAULT refused at CREATE; ADD COLUMN … DEFAULT refused"] = \
+    checks["NOT NULL refused by name on every door (a key's columns too); a bad DEFAULT refused at CREATE; ADD COLUMN … NOT NULL with no DEFAULT refused"] = \
         all("is NOT NULL" in v for v in null_refused.values()) and "acct.id is NOT NULL" in null_refused["a NULL key"] and q("SELECT count(*) AS n FROM acct") == [{"n": 8}] \
         and "invalid input syntax for type bigint" in fails("CREATE TABLE bad (a BIGINT DEFAULT 'abc')") and "nope" in fails("CREATE TABLE bad (a BIGINT DEFAULT nope())") \
-        and "rows already there" in fails("ALTER TABLE acct ADD COLUMN z BIGINT DEFAULT 3")
+        and "contains null values" in fails("ALTER TABLE acct ADD COLUMN z BIGINT NOT NULL")
     _short_rows(q, pgport, checks, seen)
     # DEFAULT as the column's default in upserts, MERGE, UPDATE and VALUES (Postgres 16's answers): `_default_words`.
     _default_words(q, pgport, checks, seen)
@@ -14581,6 +14581,22 @@ def users():
     checks["describing SELECT * of a table granted in part is refused as running it is (Flight's GetFlightInfo, Postgres's Describe and its JSON plan), naming no column; ListFlights lists only tables read whole (M6)"] = \
         all(str(described[k]).startswith("ERROR") and "permission denied" in str(described[k]) and "card" not in str(described[k]) for k in ("flight *", "pg *", "pg plan *")) and "item" in described["pg plan cols"] \
         and described["flight cols"] == described["pg cols"] == ["id", "item"] and "sales.orders" not in described["flights"] and "notes" in described["flights"] or described
+    # …and every form of EXPLAIN, a planner's error and a query read at a moment name no column she may not read, at each door; a
+    # table she holds nothing on is none there; the history keeps the columns she may read of a *
+    def pg_said(q):
+        try:
+            with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True) as c:
+                return c.execute(q).fetchall()
+        except Exception as e:
+            return f"ERROR {e}"
+    reads = ["EXPLAIN SELECT * FROM sales.orders", "EXPLAIN VERBOSE SELECT * FROM sales.orders", "EXPLAIN FORMAT PGJSON SELECT * FROM sales.orders", "EXPLAIN FORMAT GRAPHVIZ SELECT * FROM sales.orders",
+             "SELECT * FROM sales.orders GROUP BY id, item, amount", "SELECT (SELECT * FROM sales.orders)", "SELECT to_json(o) FROM sales.orders o"]
+    unsaid = {f"{door} {q}": str(ask(q)) for q in reads for door, ask in (("http", lambda q: as_(A.port, ann, q)), ("pg", pg_said))}
+    moment = [str(ask(f"DESCRIBE SELECT * FROM (SELECT * FROM {t}) AT (TIMESTAMP => now())")).replace(t, "it") for ask in (lambda q: as_(A.port, ann, q), pg_said) for t in ("hr", "hr_nope")]
+    shown_info["unsaid"] = {k: v[:200] for k, v in unsaid.items()} | {"moment": moment}
+    checks["no EXPLAIN, planner's error or refusal names a column she may not read, over HTTP and Postgres; a query read at a moment says of a table she holds nothing on what it says of none"] = \
+        all("ERROR" in v and "permission denied" in v and "card" not in v for v in unsaid.values()) and moment[0] == moment[1] and moment[2] == moment[3] and all("no table it" in m for m in moment) \
+        or shown_info["unsaid"]
     # Revoked and dropped: at once, on the leader and a follower
     ann_pg = psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=ann password=ann-password-1 dbname=lake", connect_timeout=10, autocommit=True)  # (open across the REVOKE and the DROP)
     def ann_said(q):
@@ -14670,6 +14686,26 @@ def users():
     checks["a REVOKE in the middle of a Flight DoPut stops it at its next batch (42P01), a DROP USER ends it (28000), and the batches before stay written"] = \
         put_said["revoked"][0] == 1 and "no table flown" in str(put_said["revoked"][1]) and put_said["dropped"][0] == 1 \
         and "signed out" in str(put_said["dropped"][1]) and put_said["rows"] == [{"n": 2}] or put_said
+    # A row door's refusal of a broken constraint says what SQL's does (`Scope::told`): to one who may not read the column it is
+    # over, its name and no more, whether the node that took the rows found it (a CHECK) or the log did (a UNIQUE)
+    for q in ["CREATE TABLE hushed (a BIGINT, hush BIGINT, CONSTRAINT capped CHECK (hush < 900), CONSTRAINT once UNIQUE (hush))", "INSERT INTO hushed VALUES (1, 5)",
+              "GRANT INSERT ON hushed TO bob", "GRANT SELECT (a) ON hushed TO bob"]:
+        as_(A.port, boss, q)
+    def put_hushed(who, hush):
+        rows = pa.record_batch([pa.array([2], pa.int64()), pa.array([hush], pa.int64())], names=["a", "hush"])
+        w, r = fl.FlightClient(f"grpc://127.0.0.1:{A.port + 30}").do_put(fl.FlightDescriptor.for_path("hushed"), rows.schema, options=fl.FlightCallOptions(headers=[(b"authorization", who.encode())]))
+        said = "taken"
+        for step in (lambda: w.write_batch(rows), w.done_writing, r.read, w.close):
+            try:
+                step()
+            except (fl.FlightError, pa.ArrowException) as e:
+                said = str(e) if said == "taken" else said
+        return said
+    hushed = {f"{door} {name} {who}": str(ask(auth, hush)) for who, auth in (("bob", bob), ("boss", boss)) for name, hush in (("capped", 999), ("once", 5))
+              for door, ask in (("append", lambda auth, hush: as_(A.port, auth, json.dumps({"a": 2, "hush": hush}), path="/append/hushed")), ("flight", put_hushed))}
+    shown_info["hushed"] = hushed
+    checks["a row door (/append, Flight's DoPut) names a broken constraint to one who may not read its column, and not the column; to an admin all of it"] = \
+        all(f'"{k.split()[1]}"' in v and ("hush" in v.replace("hushed", "")) == k.endswith("boss") for k, v in hushed.items()) or hushed
     # (signed in again as at every door, `signin::again`, step 7 piece 5: once its sign-in is stale, a credential that signed
     # in once is no guess. Its refusal is audited once, "sign in again", not also as a wrong sign-in counted and paused)
     flo_log = lambda: as_(A.port, boss, "SELECT statement FROM pondra.audit WHERE \"user\" = 'flo' AND door = 'flight' AND outcome = 'refused' AND statement LIKE 'sign in%' ORDER BY at")  # (not the batch it refused)
@@ -24262,7 +24298,11 @@ def sequences():
     q("CREATE TABLE d (n BIGINT DEFAULT nextval('o2'), v INT)")
     q("INSERT INTO d (v) VALUES (1)")
     no = [err(x) for x in ("DROP SEQUENCE o2", "DROP SEQUENCE orders_id_seq", "CREATE TABLE bad (n BIGINT DEFAULT nextval('missing'))",
-                           "CREATE MATERIALIZED VIEW mv AS SELECT nextval('s') AS n, v FROM d", "CREATE TEMP SEQUENCE t1", "ALTER TABLE d ADD COLUMN m BIGINT GENERATED ALWAYS AS IDENTITY")]
+                           "CREATE MATERIALIZED VIEW mv AS SELECT nextval('s') AS n, v FROM d", "CREATE TEMP SEQUENCE t1")]
+    # (an identity added to a table with rows numbers them, and goes on: ADR-090)
+    q("ALTER TABLE d ADD COLUMN m BIGINT GENERATED ALWAYS AS IDENTITY")
+    q("INSERT INTO d (v) VALUES (2)")
+    numbered = [r["m"] for r in q("SELECT m FROM d ORDER BY v")]
     q("DROP TABLE ser")
     q("UNDROP TABLE ser")
     q("INSERT INTO ser (v) VALUES (3)")
@@ -24273,8 +24313,9 @@ def sequences():
     q("INSERT INTO ser (v) VALUES (1)")
     fresh = q("SELECT a FROM ser")
     listed = sorted(r["name"] for r in q("SELECT name FROM pondra.objects WHERE kind = 'sequence'"))
-    info["owned"] = [no, undropped, gone, fresh, listed]
-    checks["DROP SEQUENCE refused while a DEFAULT or a table uses it; a missing one, a materialized view's nextval, TEMP and an added identity refused"] = all(r[0] >= 400 for r in no)
+    info["owned"] = [no, numbered, undropped, gone, fresh, listed]
+    checks["DROP SEQUENCE refused while a DEFAULT or a table uses it; a missing one, a materialized view's nextval, and TEMP refused; an added identity numbers the rows there and goes on"] = \
+        all(r[0] >= 400 for r in no) and numbered == [1, 2]
     checks["an owned sequence: kept with a dropped table and its UNDROP, gone with PURGE, made again with the table; not listed apart"] = \
         undropped == [1, 2, 3] and gone[1] == "42P01" and fresh == [{"a": 1}] and listed == ["c", "e", "o2", "s"]
     # past a leader's kill, no value is handed out again
@@ -24551,7 +24592,7 @@ def ddlgaps():
             return None
     checks, info = {}, {}
 
-    # ADD COLUMN … DEFAULT NULL on a table with rows: Postgres adds NULLs; a real DEFAULT still refused
+    # ADD COLUMN … DEFAULT NULL on a table with rows: Postgres adds NULLs; a real DEFAULT is in every row there (ADR-090)
     q("CREATE TABLE people (id INT, name TEXT)")
     q("INSERT INTO people VALUES (1, 'Ann'), (2, 'Bo')")
     added = [pg_state("ALTER TABLE people ADD COLUMN full_name varchar(200) DEFAULT NULL"),
@@ -24559,10 +24600,10 @@ def ddlgaps():
              pg_state("ALTER TABLE people ADD COLUMN age INT DEFAULT CAST(NULL AS INT)")]
     real = pg_state("ALTER TABLE people ADD COLUMN city TEXT DEFAULT 'none'")
     pg_state("INSERT INTO people (id, name) VALUES (3, 'Cy')")
-    info["people"] = conn.execute("SELECT id, full_name, nick, age FROM people ORDER BY id").fetchall()
-    checks["ADD COLUMN … DEFAULT NULL on a table with rows: added, NULLs; a real DEFAULT there is still refused"] = \
-        added == [None, None, None] and real is not None and \
-        [list(r) for r in info["people"]] == [[1, None, None, None], [2, None, None, None], [3, None, None, None]]
+    info["people"] = conn.execute("SELECT id, full_name, nick, age, city FROM people ORDER BY id").fetchall()
+    checks["ADD COLUMN … DEFAULT NULL on a table with rows: added, NULLs; a real DEFAULT is in the rows there and the next"] = \
+        added == [None, None, None] and real is None and \
+        [list(r) for r in info["people"]] == [[i, None, None, None, "none"] for i in (1, 2, 3)]
 
     # CREATE MATERIALIZED VIEW IF NOT EXISTS (and OR REPLACE): a fresh view answers with its rows at once
     q("CREATE TABLE facts (id INT, v INT)")
@@ -35982,18 +36023,18 @@ def use_path():
         all(st != 200 and code == "0A000" and "under USE of other: other is an attached lake" in str(body) for st, code, body in info["routine under USE other"]) \
         and info["routines here after"] == [{"m": 2, "f": 3, "t": "b"}]
     # Postgres's catalog under USE other is other's, as Postgres's is the connection's database's: it listed this lake's.
-    # (information_schema lists the other databases a session reads by name too, each under its own name, as the SQL door
-    # does: this lake's tables under its name, never as other's; step 8 D2a)
+    # (information_schema is the connection's database's too, as Postgres's is; the SQL door lists every database by its name)
     with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as c:
         c.execute("USE other")
         info["catalog under USE other"] = c.execute("SELECT table_catalog, table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 2").fetchall()
         info["pg_class under USE other"] = c.execute("SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1").fetchall()
+        info["databases under USE other"] = c.execute("SHOW DATABASES").fetchall()
         c.execute("RESET search_path")
         info["catalog after"] = c.execute("SELECT DISTINCT table_catalog FROM information_schema.tables WHERE table_schema = 'public'").fetchall()
-    checks["over Postgres under USE other, pg_class is other's (ot) and information_schema.tables lists ot as other's, this lake's tables under this lake's name only; with the path reset, this lake's and other's by name"] = \
-        ("other", "ot") in info["catalog under USE other"] and all((c == "other") == (t == "ot") for c, t in info["catalog under USE other"]) \
-        and {c for c, _ in info["catalog under USE other"]} == {"other", db_name} and info["pg_class under USE other"] == [("ot",)] \
-        and sorted(info["catalog after"]) == sorted([(db_name,), ("other",)])
+    info["catalog over HTTP"] = q("SELECT DISTINCT table_catalog AS c FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1")
+    checks["over Postgres under USE other, pg_class and information_schema.tables are other's alone (ot), and with the path reset this lake's alone; SHOW DATABASES there, and information_schema over HTTP, list both by name"] = \
+        info["catalog under USE other"] == [("other", "ot")] and info["pg_class under USE other"] == [("ot",)] and info["catalog after"] == [(db_name,)] \
+        and {d for d, in info["databases under USE other"]} == {db_name, "other"} and {r["c"] for r in info["catalog over HTTP"]} == {db_name, "other"}
     # What makes, drops or undrops a table, view, routine or sequence isn't carried to an attached lake: under USE other each
     # was refused with other words ("no table other.public.ot", a name check), and DROP TABLE IF EXISTS ot did nothing,
     # saying it was done. Each is refused naming the lake (0A000). ADD COLUMN, a table's own change, found no table: it is
@@ -36043,6 +36084,25 @@ def use_path():
     checks["over Postgres: USE crm (3), a key lookup from crm, SET search_path to public (5), current_schema(), only crm's t visible in pg_class"] = \
         info["pg crm"] == [(3,)] and info["pg key"] == [("crm",)] and info["pg key public"] == [] and info["pg public"] == [(5,)] \
         and info["pg schema"] == [("crm",)] and info["pg visible"] == [("t",)] and info["pg lookup"] == [(1,)]
+    # A client that names other as its database stays in it, whatever path it sets, as in Postgres: a dump's file sets it to
+    # nothing first, and its tables were made in this lake from there.
+    in_other = lambda c: c.execute("SELECT current_database()").fetchone()[0]
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=other", autocommit=True, prepare_threshold=None) as c:
+        c.execute("SELECT pg_catalog.set_config('search_path', '', false)")
+        c.execute("CREATE TABLE public.dumped (id INTEGER NOT NULL, v TEXT)")
+        with c.cursor().copy("COPY public.dumped (id, v) FROM stdin") as rows:
+            rows.write(b"1\tone\n2\ttwo\n")
+        info["dump schema"] = _raises(lambda: c.execute("CREATE TABLE crm.dumped (id INTEGER)"))  # (other has no schema crm; this lake has)
+        info["dump in"] = [in_other(c)]
+        for undone in ("SET search_path = public", "RESET search_path", "SET search_path TO DEFAULT", "BEGIN; SET LOCAL search_path = crm; ROLLBACK", "RESET ALL", "DISCARD ALL"):
+            for s in undone.split("; "):
+                c.execute(s)
+            info["dump in"].append(in_other(c))
+        info["dump visible"] = c.execute("SELECT relname FROM pg_class c WHERE pg_table_is_visible(c.oid) AND relname IN ('dumped', 't')").fetchall()
+    info["dumped"] = [q("SELECT id, v FROM other.public.dumped ORDER BY id"), _raises(lambda: q("SELECT * FROM public.dumped")), _raises(lambda: q("SELECT * FROM crm.dumped"))]
+    checks["a dump restored with dbname=other is other's: its path set to nothing, its table and COPY are made there and none here, a schema only this lake has is refused, and SET, RESET, a ROLLBACK and DISCARD ALL stay in other"] = \
+        info["dumped"][0] == [{"id": 1, "v": "one"}, {"id": 2, "v": "two"}] and info["dumped"][1] and info["dumped"][2] and info["dump schema"] \
+        and info["dump in"] == ["other"] * 7 and info["dump visible"] == [("dumped",)]
     # The Python client: USE is its connection's.
     con, others = _client(A.port), _client(A.port)
     con.sql("USE crm")
@@ -41492,6 +41552,21 @@ def pkey():
     checks["ALTER TABLE … ADD PRIMARY KEY from a follower: 23505 (naming the key) and 23502 refuse it; then 3,000 rows are keyed, a held key's INSERT is refused, the identity numbers on, a second key is 42P16"] = \
         add_dup[1] == "23505" and "Key (k)=(7) is duplicated" in add_dup[2] and add_null[1] == "23502" and added[0] == 200 and refused(add_held) \
         and grown == [{"n": 3001, "k": 3001, "ids": 3001, "top": grown[0]["top"]}] and grown[0]["top"] > 3002 and add_again[1] == "42P16"
+
+    # ALTER TABLE … ADD COLUMN with a value for the rows there (ADR-090), sent to a follower: with rows it writes them again,
+    # with none the leader's entry takes it; NOT NULL with no DEFAULT is refused, the table as it was; every node reads the same.
+    fill_none = err("ALTER TABLE grown ADD COLUMN must INT NOT NULL", P + 1)
+    fills = [err("ALTER TABLE grown ADD COLUMN kind TEXT NOT NULL DEFAULT 'old'", P + 1), err("ALTER TABLE grown ADD COLUMN u UUID DEFAULT gen_random_uuid()", P + 1)]
+    q("CREATE TABLE unfilled (id BIGINT)")
+    fills.append(err("ALTER TABLE unfilled ADD COLUMN n INT NOT NULL DEFAULT 4", P + 1))
+    q("INSERT INTO unfilled (id) VALUES (1)")
+    unfilled = q("SELECT id, n FROM unfilled")
+    fills.append(err("INSERT INTO grown (k, v, kind) VALUES (3002, 'last', 'new')", P + 1))  # (the follower reads its own write)
+    filled = [q("SELECT kind, count(*) AS n, count(DISTINCT u) AS u, count(DISTINCT id) AS ids FROM grown GROUP BY kind ORDER BY kind", p) for p in (P, P + 1)]
+    info["add_filled"] = [fill_none, fills, unfilled, filled]
+    checks["ALTER TABLE … ADD COLUMN … DEFAULT from a follower: every row there has the value, gen_random_uuid() its own; a table with no rows takes it too; NOT NULL with no DEFAULT is 23502"] = \
+        fill_none[1] == "23502" and all(f[0] == 200 for f in fills) and unfilled == [{"id": 1, "n": 4}] \
+        and filled == [[{"kind": "new", "n": 1, "u": 1, "ids": 1}, {"kind": "old", "n": 3001, "u": 3001, "ids": 3001}]] * 2
 
     # Upserts whose rows share a key (`change.rs`, `Upsert::merge`): Postgres 16's answers, checked against it one statement at
     # a time in fresh tables. A statement meets k (holding (1, 'a')) or u (empty) as it would alone. DO NOTHING keeps each key's

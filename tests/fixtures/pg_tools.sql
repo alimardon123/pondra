@@ -767,3 +767,338 @@ WHERE p.oid = $1 AND l.oid = p.prolang
 PREPARE getColumnACLs(pg_catalog.oid) AS
 SELECT at.attname, at.attacl, '{}' AS acldefault, pip.privtype, pip.initprivs FROM pg_catalog.pg_attribute at LEFT JOIN pg_catalog.pg_init_privs pip ON (at.attrelid = pip.objoid AND pip.classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND at.attnum = pip.objsubid) WHERE at.attrelid = $1 AND NOT at.attisdropped AND (at.attacl IS NOT NULL OR pip.initprivs IS NOT NULL) ORDER BY at.attnum
 
+-- @ Prisma columns
+SELECT
+    oid.namespace,
+    info.table_name,
+    info.column_name,
+    format_type(att.atttypid, att.atttypmod) as formatted_type,
+    info.numeric_precision,
+    info.numeric_scale,
+    info.numeric_precision_radix,
+    info.datetime_precision,
+    info.data_type,
+    info.udt_schema as type_schema_name,
+    info.udt_name as full_data_type,
+    pg_get_expr(attdef.adbin, attdef.adrelid) AS column_default,
+    info.is_nullable,
+    info.is_identity,
+    info.character_maximum_length,
+    col_description(att.attrelid, ordinal_position) AS description
+FROM information_schema.columns info
+JOIN pg_attribute att ON att.attname = info.column_name
+JOIN (
+     SELECT pg_class.oid, relname, pg_namespace.nspname as namespace
+     FROM pg_class
+     JOIN pg_namespace on pg_namespace.oid = pg_class.relnamespace
+     AND pg_namespace.nspname = ANY ( ARRAY['public'] )
+     WHERE reltype > 0
+    ) as oid on oid.oid = att.attrelid
+      AND relname = info.table_name
+      AND namespace = info.table_schema
+LEFT OUTER JOIN pg_attrdef attdef ON attdef.adrelid = att.attrelid AND attdef.adnum = att.attnum AND table_schema = namespace
+WHERE table_schema = ANY ( ARRAY['public'] )
+ORDER BY namespace, table_name, ordinal_position
+
+-- @ Prisma indexes
+WITH rawindex AS (
+    SELECT
+        indrelid,
+        indexrelid,
+        indisunique,
+        indisprimary,
+        unnest(indkey) AS indkeyid,
+        generate_subscripts(indkey, 1) AS indkeyidx,
+        unnest(indclass) AS indclass,
+        unnest(indoption) AS indoption
+    FROM pg_index -- https://www.postgresql.org/docs/current/catalog-pg-index.html
+    WHERE
+        indpred IS NULL -- filter out partial indexes
+        AND NOT indisexclusion -- filter out exclusion constraints
+)
+SELECT
+    schemainfo.nspname AS namespace,
+    indexinfo.relname AS index_name,
+    tableinfo.relname AS table_name,
+    columninfo.attname AS column_name,
+    rawindex.indisunique AS is_unique,
+    rawindex.indisprimary AS is_primary_key,
+    rawindex.indkeyidx AS column_index,
+    opclass.opcname AS opclass,
+    opclass.opcdefault AS opcdefault,
+    indexaccess.amname AS index_algo,
+    CASE rawindex.indoption & 1
+        WHEN 1 THEN 'DESC'
+        ELSE 'ASC' END
+        AS column_order,
+    CASE rawindex.indoption & 2
+        WHEN 2 THEN true
+        ELSE false END
+        AS nulls_first,
+    pc.condeferrable AS condeferrable,
+    pc.condeferred AS condeferred
+FROM
+    rawindex
+    INNER JOIN pg_class AS tableinfo ON tableinfo.oid = rawindex.indrelid
+    INNER JOIN pg_class AS indexinfo ON indexinfo.oid = rawindex.indexrelid
+    INNER JOIN pg_namespace AS schemainfo ON schemainfo.oid = tableinfo.relnamespace
+    LEFT JOIN pg_attribute AS columninfo
+        ON columninfo.attrelid = tableinfo.oid AND columninfo.attnum = rawindex.indkeyid
+    INNER JOIN pg_am AS indexaccess ON indexaccess.oid = indexinfo.relam
+    LEFT JOIN pg_opclass AS opclass -- left join because crdb has no opclasses
+        ON opclass.oid = rawindex.indclass
+    LEFT JOIN pg_constraint pc ON rawindex.indexrelid = pc.conindid AND pc.contype <> 'f'
+WHERE schemainfo.nspname = ANY ( ARRAY['public'] )
+ORDER BY namespace, table_name, index_name, column_index
+
+-- @ Drizzle indexes
+SELECT  DISTINCT ON (t.relname, ic.relname, k.i) t.relname as table_name, ic.relname AS indexname,
+        k.i AS index_order,
+        i.indisunique as is_unique,
+        am.amname as method,
+        ic.reloptions as with,
+        coalesce(a.attname, pg_get_indexdef(i.indexrelid, k.i, false)) AS column_name,
+          CASE
+        WHEN pg_get_expr(i.indexprs, i.indrelid) IS NOT NULL THEN 1
+        ELSE 0
+    END AS is_expression,
+        i.indoption[k.i-1] & 1 = 1 AS descending,
+        i.indoption[k.i-1] & 2 = 2 AS nulls_first,
+        pg_get_expr(
+                              i.indpred,
+                              i.indrelid
+                          ) as where,
+         opc.opcname
+      FROM pg_class t
+          LEFT JOIN pg_index i ON t.oid = i.indrelid
+          LEFT JOIN pg_class ic ON ic.oid = i.indexrelid
+		  CROSS JOIN LATERAL (SELECT unnest(i.indkey), generate_subscripts(i.indkey, 1) + 1) AS k(attnum, i)
+          LEFT JOIN pg_attribute AS a
+            ON i.indrelid = a.attrelid AND k.attnum = a.attnum
+          JOIN pg_namespace c on c.oid = t.relnamespace
+        LEFT JOIN pg_am AS am ON ic.relam = am.oid
+        JOIN pg_opclass opc ON opc.oid = ANY(i.indclass)
+      WHERE
+      c.nspname = 'public' AND
+      t.relname = 'orders'
+
+-- @ Drizzle indexes and their constraints
+SELECT
+          idx.indexrelname AS index_name,
+          idx.relname AS table_name,
+          schemaname,
+          CASE WHEN con.conname IS NOT NULL THEN 1 ELSE 0 END AS generated_by_constraint
+        FROM
+          pg_stat_user_indexes idx
+        LEFT JOIN
+          pg_constraint con ON con.conindid = idx.indexrelid
+        WHERE idx.relname = 'orders' and schemaname = 'public'
+        group by index_name, table_name,schemaname, generated_by_constraint
+
+-- @ Rails indexes
+SELECT distinct i.relname, d.indisunique, d.indkey, pg_get_indexdef(d.indexrelid),
+                pg_catalog.obj_description(i.oid, 'pg_class') AS comment, d.indisvalid,
+                ARRAY(
+                  SELECT pg_get_indexdef(d.indexrelid, k + 1, true)
+                  FROM generate_subscripts(d.indkey, 1) AS k
+                  ORDER BY k
+                ) AS columns
+FROM pg_class t
+INNER JOIN pg_index d ON t.oid = d.indrelid
+INNER JOIN pg_class i ON d.indexrelid = i.oid
+LEFT JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE i.relkind IN ('i', 'I')
+  AND d.indisprimary = 'f'
+  AND t.relname = 'orders'
+  AND n.nspname = ANY (current_schemas(false))
+ORDER BY i.relname
+
+-- @ Rails unique_constraints
+SELECT c.conname, c.conrelid, c.condeferrable, c.condeferred, pg_get_constraintdef(c.oid) AS constraintdef,
+(
+  SELECT array_agg(a.attname ORDER BY idx)
+  FROM (
+    SELECT idx, c.conkey[idx] AS conkey_elem
+    FROM generate_subscripts(c.conkey, 1) AS idx
+  ) indexed_conkeys
+  JOIN pg_attribute a ON a.attrelid = t.oid
+  AND a.attnum = indexed_conkeys.conkey_elem
+) AS conkey_names
+FROM pg_constraint c
+JOIN pg_class t ON c.conrelid = t.oid
+JOIN pg_namespace n ON n.oid = c.connamespace
+WHERE c.contype = 'u'
+  AND t.relname = 'customers'
+  AND n.nspname = ANY (current_schemas(false))
+
+-- @ Rails foreign_keys
+SELECT t2.oid::regclass::text AS to_table, c.conname AS name, c.confupdtype AS on_update, c.confdeltype AS on_delete, c.convalidated AS valid, c.condeferrable AS deferrable, c.condeferred AS deferred, c.conrelid, c.confrelid,
+  (
+    SELECT array_agg(a.attname ORDER BY idx)
+    FROM (
+      SELECT idx, c.conkey[idx] AS conkey_elem
+      FROM generate_subscripts(c.conkey, 1) AS idx
+    ) indexed_conkeys
+    JOIN pg_attribute a ON a.attrelid = t1.oid
+    AND a.attnum = indexed_conkeys.conkey_elem
+  ) AS conkey_names,
+  (
+    SELECT array_agg(a.attname ORDER BY idx)
+    FROM (
+      SELECT idx, c.confkey[idx] AS confkey_elem
+      FROM generate_subscripts(c.confkey, 1) AS idx
+    ) indexed_confkeys
+    JOIN pg_attribute a ON a.attrelid = t2.oid
+    AND a.attnum = indexed_confkeys.confkey_elem
+  ) AS confkey_names
+FROM pg_constraint c
+JOIN pg_class t1 ON c.conrelid = t1.oid
+JOIN pg_class t2 ON c.confrelid = t2.oid
+JOIN pg_namespace n ON c.connamespace = n.oid
+WHERE c.contype = 'f'
+  AND t1.relname = 'orders'
+  AND n.nspname = ANY (current_schemas(false))
+ORDER BY c.conname
+
+-- @ Npgsql GetSchemaTable
+SELECT
+     typ.oid AS typoid, nspname, relname, attname, attrelid, attnum, attnotnull,
+     attidentity != '' AS isidentity,
+     CASE WHEN typ.typtype = 'd' THEN typ.typtypmod ELSE atttypmod END AS typmod,
+     CASE WHEN atthasdef THEN (SELECT pg_get_expr(adbin, cls.oid) FROM pg_attrdef WHERE adrelid = cls.oid AND adnum = attr.attnum) ELSE NULL END AS default,
+     CASE WHEN ((cls.relkind = ANY (ARRAY['r'::"char", 'p'::"char"]))
+               OR ((cls.relkind = ANY (ARRAY['v'::"char", 'f'::"char"]))
+               AND pg_column_is_updatable((cls.oid)::regclass, attr.attnum, false)))
+  	           AND attr.attidentity NOT IN ('a') THEN 'true'::boolean
+               ELSE 'false'::boolean
+               END AS is_updatable,
+     EXISTS (
+       SELECT * FROM pg_index
+       WHERE pg_index.indrelid = cls.oid AND
+             pg_index.indisprimary AND
+             attnum = ANY (indkey)
+     ) AS isprimarykey,
+     EXISTS (
+       SELECT * FROM pg_index
+       WHERE pg_index.indrelid = cls.oid AND
+             pg_index.indisunique AND
+             pg_index.indnkeyatts = 1 AND
+             attnum = pg_index.indkey[0]
+     ) AS isunique
+FROM pg_attribute AS attr
+JOIN pg_type AS typ ON attr.atttypid = typ.oid
+JOIN pg_class AS cls ON cls.oid = attr.attrelid
+JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+WHERE
+     atttypid <> 0 AND
+     relkind IN ('r', 'v', 'm') AND
+     NOT attisdropped AND
+     nspname NOT IN ('pg_catalog', 'information_schema') AND
+     attnum > 0 AND
+     ((attr.attrelid={customers} AND attr.attnum=1) OR (attr.attrelid={customers} AND attr.attnum=3) OR (attr.attrelid={customers} AND attr.attnum=4) OR (attr.attrelid={big_orders} AND attr.attnum=2))
+ORDER BY attnum
+
+-- @ EF Core columns
+SELECT
+  nspname,
+  cls.relname,
+  typ.typname,
+  basetyp.typname AS basetypname,
+  attname,
+  description,
+  collname,
+  attisdropped,
+  attidentity::text,
+  attgenerated::text,
+  attcompression::text,
+  format_type(typ.oid, atttypmod) AS formatted_typname,
+  format_type(basetyp.oid, typ.typtypmod) AS formatted_basetypname,
+  CASE
+    WHEN pg_proc.proname = 'array_recv' THEN 'a'
+    ELSE typ.typtype
+  END AS typtype,
+  CASE WHEN pg_proc.proname='array_recv' THEN elemtyp.typname END AS elemtypname,
+  NOT (attnotnull OR typ.typnotnull) AS nullable,
+  CASE
+    WHEN atthasdef THEN (SELECT pg_get_expr(adbin, cls.oid) FROM pg_attrdef WHERE adrelid = cls.oid AND adnum = attr.attnum)
+  END AS default,
+  -- Sequence options for identity columns
+  format_type(seqtypid, 0) AS seqtype, seqstart, seqmin, seqmax, seqincrement, seqcycle, seqcache
+FROM pg_class AS cls
+JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+LEFT JOIN pg_attribute AS attr ON attrelid = cls.oid
+LEFT JOIN pg_type AS typ ON attr.atttypid = typ.oid
+LEFT JOIN pg_proc ON pg_proc.oid = typ.typreceive
+LEFT JOIN pg_type AS elemtyp ON (elemtyp.oid = typ.typelem)
+LEFT JOIN pg_type AS basetyp ON (basetyp.oid = typ.typbasetype)
+LEFT JOIN pg_description AS des ON des.objoid = cls.oid AND des.objsubid = attnum
+LEFT JOIN pg_collation as coll ON coll.oid = attr.attcollation
+-- Bring in identity sequences the depend on this column
+LEFT JOIN pg_depend AS dep ON dep.refobjid = cls.oid AND dep.refobjsubid = attr.attnum AND dep.deptype = 'i'
+LEFT JOIN pg_sequence AS seq ON seq.seqrelid = dep.objid
+WHERE
+  cls.relkind IN ('r', 'v', 'm', 'f') AND
+  nspname NOT IN ('pg_catalog', 'information_schema') AND
+  attnum > 0 AND
+  cls.relname <> '__EFMigrationsHistory' AND
+  -- Exclude tables which are members of PG extensions
+  NOT EXISTS (
+    SELECT 1 FROM pg_depend WHERE
+      classid=(
+        SELECT cls.oid
+        FROM pg_class AS cls
+        JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+        WHERE relname='pg_class' AND ns.nspname='pg_catalog'
+      ) AND
+      objid=cls.oid AND
+      deptype IN ('e', 'x')
+  )
+ORDER BY attnum
+
+-- @ EF Core indexes
+SELECT
+  idxcls.oid AS idx_oid,
+  nspname,
+  cls.relname AS cls_relname,
+  idxcls.relname AS idx_relname,
+  indisunique,
+  indnullsnotdistinct,
+  indnkeyatts,
+  pg_indexam_has_property(am.oid, 'can_order') as amcanorder,
+  indkey,
+  amname,
+  indclass,
+  indoption,
+  indcollation,
+  idxcls.reloptions AS idx_reloptions,
+  CASE
+    WHEN indexprs IS NULL THEN NULL
+    ELSE pg_get_expr(indexprs, cls.oid)
+  END AS exprs,
+  CASE
+    WHEN indpred IS NULL THEN NULL
+    ELSE pg_get_expr(indpred, cls.oid)
+  END AS pred
+FROM pg_class AS cls
+JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+JOIN pg_index AS idx ON indrelid = cls.oid
+JOIN pg_class AS idxcls ON idxcls.oid = indexrelid
+JOIN pg_am AS am ON am.oid = idxcls.relam
+WHERE
+  cls.relkind = 'r' AND
+  nspname NOT IN ('pg_catalog', 'information_schema') AND
+  NOT indisprimary AND
+  cls.relname <> '__EFMigrationsHistory' AND
+  -- Exclude tables which are members of PG extensions
+  NOT EXISTS (
+    SELECT 1 FROM pg_depend WHERE
+      classid=(
+        SELECT cls.oid
+        FROM pg_class AS cls
+        JOIN pg_namespace AS ns ON ns.oid = cls.relnamespace
+        WHERE relname='pg_class' AND ns.nspname='pg_catalog'
+      ) AND
+      objid=cls.oid AND
+      deptype IN ('e', 'x')
+  )
+  

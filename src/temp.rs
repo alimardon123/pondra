@@ -40,11 +40,19 @@ tokio::task_local! {
     pub static SESSION: Option<Named>;
     /// While a stored view's query is read (`stored`).
     static STORED: bool;
+    /// While the lake's own tables are read (`aside`).
+    static ASIDE: bool;
 }
 
 /// `f` reading a stored view's query (`routines::expand_stored`): its functions are the lake's alone, whatever the
 /// session made (`routines`).
 pub async fn stored<T>(f: impl std::future::Future<Output = T>) -> T { STORED.scope(true, f).await }
+
+/// `f` reading the lake's tables as they are: no temporary table or view of the session is put over one of its name. A check
+/// of a table's rows, or a rewrite's copy of them, would else read the session's rows for the table's (`constraints::every_row`).
+pub async fn aside<T>(f: impl std::future::Future<Output = T>) -> T { ASIDE.scope(true, f).await }
+
+fn put_aside() -> bool { ASIDE.try_with(|s| *s).unwrap_or(false) }
 
 /// The session a request names (`x-pondra-session`), or that of the caller whose procedure sent it. A name
 /// that isn't 8 to 128 letters, digits, - or _ is refused and says so: it is never ignored, which would leave
@@ -510,6 +518,9 @@ fn has(session: &str, name: &str, table: bool) -> bool {
     all.get(session).is_some_and(|x| if table { x.tables.contains_key(name) } else { x.views.contains_key(name) })
 }
 
+/// Has the current session a temporary table `name`, which stands over the lake's table or view of the name (`register`)?
+pub fn tabled(name: &str) -> bool { !put_aside() && current().is_some_and(|s| has(&s, name, true)) }
+
 /// Is this statement about the session's own tables and views? (Any role may keep those.)
 pub fn own(stmt: &Stmt) -> bool {
     let Some(n) = here() else { return false };
@@ -552,7 +563,7 @@ pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().
 /// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
 /// `SELECT *` shows the table's own columns.
 pub fn register(ctx: &SessionContext, text: &str, sys: bool, deleted: bool) -> Result<()> {
-    let Some(n) = here() else { return Ok(()) };
+    let Some(n) = here().filter(|_| !put_aside()) else { return Ok(()) };
     let mut all = n.at.all.lock().unwrap();
     let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
     x.used = Some(Instant::now());
@@ -584,7 +595,7 @@ pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()
 /// The session's temporary views `sql` names, and those they name. They are copied out of the sessions and looked for after
 /// it is let go, so one session's query never holds every other session's statements up.
 pub fn views(sql: &str) -> Vec<(String, String)> {
-    let Some(views) = current().and_then(|s| peek(&s, |x| (!x.views.is_empty()).then(|| x.views.clone()))) else { return vec![] };
+    let Some(views) = current().filter(|_| !put_aside()).and_then(|s| peek(&s, |x| (!x.views.is_empty()).then(|| x.views.clone()))) else { return vec![] };
     let (mut text, mut out) = (sql.to_string(), Vec::<(String, String)>::new());
     loop {
         let more: Vec<(String, String)> = views.iter().filter(|(n, _)| !out.iter().any(|(m, _)| m == *n) && mentions(&text, n)).map(|(n, v)| (n.clone(), v.clone())).collect();
@@ -737,7 +748,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's DEFAULT nextval(…) isn't taken yet")));
     }
     crate::defaults::definition(&columns, &defaults, &checks).await.map_err(crate::write::definition)?; // (checked as CREATE TABLE checks them: 42P16 when wrong)
-    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.checks = checks; entry.ids = true; entry };
+    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
     let rules = Arc::new(meta.to_rules()?);
     let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
     with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
@@ -777,6 +788,7 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
     let rows = crate::write::rows(&app.lake, &ctx, &rules, name, &query, crate::rules::How::Load, scope).await?; // (Load: its key is checked over all its rows, `check_key`: R6)
     let n = rows.rows().num_rows();
+    crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?; // (before they are kept: an item that fails on a row refuses them whole)
     apply(s, name, HashSet::new(), vec![rows])?;
     Ok(j!({"rows": n}))
 }
@@ -805,6 +817,7 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
     for b in new {
         shaped.push(crate::rules::shape(&rules, name, crate::rules::Rows::Whole(b), crate::rules::How::Change, &host).await?);
     }
+    crate::returning::wrote(&old, &shaped.iter().map(|s| s.rows().clone()).collect::<Vec<_>>()).await?;
     apply(s, name, gone, shaped)?;
     Ok(j!({"rows": replaced + inserted, "updated": added - inserted, "deleted": replaced + inserted - added, "inserted": inserted}))
 }
@@ -883,8 +896,8 @@ fn changed(meta: &TableMeta, rules: &Arc<crate::rules::Table>, name: &str, old: 
 }
 
 /// A temporary table's PRIMARY KEY, checked over every row as a change leaves them: no NULL in a key
-/// column (23502), and no two rows with the same key, within one INSERT too (23505, named `{name}_pkey`
-/// as Postgres names it).
+/// column (23502), and no two rows with the same key, within one INSERT too (23505, by the key's
+/// name: `TableMeta::key_called`).
 fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
     let key = &meta.key;
     if key.is_empty() {
@@ -903,8 +916,9 @@ fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
                 }
                 values.push(datafusion::arrow::util::display::array_value_to_string(c, r)?);
             }
-            if !seen.insert(values.clone()) {
-                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &crate::rules::keys::pkey(name), key, values.join(", ")));
+            if !seen.insert(values) {
+                let columns: Vec<ArrayRef> = at.iter().map(|&i| b.column(i).clone()).collect();
+                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &meta.key_called(name), key, crate::rules::keys::shown(&columns, r)));
             }
         }
     }

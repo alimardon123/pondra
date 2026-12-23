@@ -16,16 +16,18 @@
 //! says no such value is refused as `'x'::date` is. A text of a type (`'a'::text`, a column's, a function's) is given none:
 //! beside a DATE it is refused, as in Postgres.
 use crate::optimize::{self, Looks, PlanStep};
-use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
-use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, DFSchema, DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::expr::{Case, Cast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, Union, Values};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, Union, Values, Volatility};
 use datafusion::optimizer::analyzer::{Analyzer, AnalyzerRule};
+use datafusion::physical_expr::create_physical_expr;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::ast::{self, FunctionArg, FunctionArgExpr, TableFactor, VisitorMut};
 use std::ops::ControlFlow;
@@ -207,8 +209,28 @@ fn read(args: Vec<Expr>, options: &ConfigOptions) -> Result<Vec<Expr>> {
     let row = LogicalPlanBuilder::empty(true).project(asked.collect::<Vec<_>>())?.build()?;
     let row = Analyzer::with_rules(optimize::analyzer_rules()).execute_and_check(row, options, |_, _| {})?;
     let LogicalPlan::Projection(row) = row else { return plan_err!("a FROM's function takes values over no table's columns") };
+    row.expr.iter().try_for_each(refused)?;
     let mut row = row.expr.into_iter();
     args.into_iter().map(|e| if done(&e) { Ok(e) } else { Ok(row.next().unwrap_or(e).unalias()) }).collect()
+}
+
+/// The refusal of `e`, a value of literals and of calls that answer the same each time (`'soon'` for a TIMESTAMP): DataFusion leaves
+/// one it can't work out as it is, and the FROM's function would refuse the expression, not the value.
+fn refused(e: &Expr) -> Result<()> {
+    let mut steady = true;
+    e.apply(|e| {
+        steady &= match e {
+            Expr::Literal(..) | Expr::Alias(_) | Expr::Cast(_) | Expr::TryCast(_) | Expr::BinaryExpr(_) | Expr::Negative(_) => true,
+            Expr::ScalarFunction(f) => f.func.signature().volatility == Volatility::Immutable,
+            _ => false,
+        };
+        Ok(if steady { TreeNodeRecursion::Continue } else { TreeNodeRecursion::Stop })
+    })?;
+    if !steady {
+        return Ok(());
+    }
+    let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(1)))?;
+    create_physical_expr(e, &DFSchema::empty(), &Default::default(), &Default::default())?.evaluate(&row).map(|_| ())
 }
 
 // ---- VALUES ----
@@ -244,7 +266,7 @@ pub async fn values(state: &SessionState, mut stmt: Statement, refused: DataFusi
 }
 
 /// The SQL statement of `s`, under any EXPLAIN.
-fn tree(s: &mut Statement) -> Option<&mut ast::Statement> {
+pub(crate) fn tree(s: &mut Statement) -> Option<&mut ast::Statement> {
     match s {
         Statement::Statement(s) => Some(s.as_mut()),
         Statement::Explain(e) => tree(&mut e.statement),
@@ -790,7 +812,7 @@ mod tests {
         agree(&ctx, &[
             (case("WHEN 1 THEN 1 WHEN 2 THEN '02' ELSE 'x'"), &["1", "02", "x"]),
             (case("WHEN 1 THEN CASE WHEN n > 1 THEN 1 ELSE 'x' END ELSE '02'"), &["x", "02", "02"]),
-            (union("SELECT 1, 1 UNION ALL SELECT 2, '2' UNION ALL SELECT 3, 'x'"), &["1", "2", "x"]),
+            (union("SELECT 1 AS k, 1 AS v UNION ALL SELECT 2, '2' UNION ALL SELECT 3, 'x'"), &["1", "2", "x"]),
         ]).await;
     }
 

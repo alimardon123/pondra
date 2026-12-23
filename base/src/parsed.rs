@@ -6,6 +6,7 @@
 use datafusion::sql::sqlparser::ast::{self, Expr, Query, Statement};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
+use datafusion::sql::sqlparser::tokenizer::Tokenizer;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -46,9 +47,17 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
 pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sql, Parser::parse_sql(&GenericDialect {}, sql)?) }
 
 /// One expression, and one query, read from a text as `once` reads statements.
-pub fn expression(sql: &str) -> Result<Expr, ParserError> { next_expression(&mut Parser::new(&GenericDialect {}).try_with_sql(sql)?) }
+pub fn expression(sql: &str) -> Result<Expr, ParserError> { next_expression(&mut part(sql)?) }
 
-pub fn query(sql: &str) -> Result<Box<Query>, ParserError> { next_query(&mut Parser::new(&GenericDialect {}).try_with_sql(sql)?) }
+pub fn query(sql: &str) -> Result<Box<Query>, ParserError> { next_query(&mut part(sql)?) }
+
+/// A parser at the start of a function's body or another part of a statement kept as its text: the front's hooks never see it,
+/// so Postgres's `ONLY t` is taken off here.
+pub fn part(sql: &str) -> Result<Parser<'static>, ParserError> {
+    let mut toks = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location()?;
+    crate::dialect::without_only(&mut toks);
+    Ok(Parser::new(&GenericDialect {}).with_tokens_with_locations(toks))
+}
 
 /// The expression, or the query, a statement of Pondra's own has next, as `settled` holds one.
 pub fn next_expression(p: &mut Parser) -> Result<Expr, ParserError> {
@@ -98,9 +107,11 @@ fn kept_generic(sql: &str) -> Parsed {
 /// `sql` parsed by GenericDialect from its tokens (`text::tokens`: one tokenize of a text serves its parse and every look
 /// at its words, the statement's fingerprint among them, `history::prints`), `signed`: as `dialect::Generic`, which reads a
 /// literal without first trying it as a type, to GenericDialect's own tree; a text the tokenizer refuses is
-/// parsed for the refusal `parse_sql` gives. Under the one-parse check (`checked`) each query is held to its print.
+/// parsed for the refusal `parse_sql` gives. A text with Postgres's `ONLY t` is refused, for the fallback dialect's hook to read:
+/// GenericDialect reads a table named `only` in it. Under the one-parse check (`checked`) each query is held to its print.
 fn made(sql: &str) -> Parsed {
     let parsed = match crate::text::tokens(sql) {
+        Some(t) if t.only && crate::dialect::names_only(&t.solid_refs()) => Err(ParserError::ParserError("ONLY before a table".into())),
         Some(t) => Parser::new(&crate::dialect::Generic).with_tokens_with_locations(Arc::try_unwrap(t).map_or_else(|t| t.spanned(), crate::text::Tokens::into_spanned)).parse_statements(),
         None => Parser::parse_sql(&GenericDialect {}, sql),
     }

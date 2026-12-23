@@ -889,7 +889,7 @@ pub enum Described {
 /// (`routines::unbound`). None: a statement sent alone. Anything but a query or a write is `Runs`, its columns not worked
 /// out.
 pub async fn describe(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {
-    crate::context::scope(describe_in(app, sql, given, scope)).await
+    crate::context::scope(crate::authored::door(sql, describe_in(app, sql, given, scope))).await // (as sent: a refusal names a column it names itself)
 }
 
 async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_json::Value>>, scope: &crate::rights::Scope) -> Result<Described> {

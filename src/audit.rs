@@ -287,16 +287,19 @@ pub(crate) fn guarded<S: Stream>(flag: Arc<AtomicBool>, s: S) -> impl Stream<Ite
 
 /// An error a door says: an error of its own kind (`code`: Postgres's SQLSTATE). Flight's statements fail as `anyhow::Error`s,
 /// whose code `flight::Worded::status` turns into the gRPC code and `x-pondra-sqlstate`.
-pub trait Refusal {
+pub trait Refusal: Sized {
     fn refusal(code: &'static str, message: String) -> Self;
     /// The SQLSTATE of an error a statement failed with, for its span (`telemetry::statement_ended`); None where it has none.
     fn sqlstate(&self) -> Option<String>;
+    /// This, as `scope`, its asker's, is told it (`Scope::told`).
+    fn told(self, scope: &crate::rights::Scope) -> Self;
 }
 
 impl Refusal for anyhow::Error {
     // (coded, so HTTP, MCP and Flight answer the code too: a timeout is 57014 at every door, as Postgres's says, not XX000)
     fn refusal(code: &'static str, message: String) -> Self { crate::codes::coded(code, message) }
     fn sqlstate(&self) -> Option<String> { Some(crate::codes::of(self).to_string()) }
+    fn told(self, scope: &crate::rights::Scope) -> Self { scope.told(self) }
 }
 
 #[cfg(feature = "doors")]
@@ -308,6 +311,7 @@ impl Refusal for pgwire::error::PgWireError {
             _ => None,
         }
     }
+    fn told(self, _: &crate::rights::Scope) -> Self { self } // (told as its door worded it: `pg::Backend::err`)
 }
 
 /// A statement dropped before it ended, its client gone (a Stop, a closed tab, a timeout): a row of
@@ -330,6 +334,14 @@ impl Drop for Stopped<'_> {
 /// failure of the statement.
 fn refusal(m: &str) -> bool { ["permission denied", "needs a", "needs more rights", "sign in", "quota:"].iter().any(|r| m.contains(r)) }
 
+/// `e`, as `by`, whose statement it ended, is told it (none: the node, told all).
+fn told<E: Refusal>(by: Option<&Principal>, e: E) -> E {
+    match by {
+        Some(by) => e.told(&by.scope),
+        None => e,
+    }
+}
+
 /// Run one statement a door was sent, within its user's quota (`users::Quota`), writing what
 /// came of it when its class is written (and a refusal always), as `by` did it (its door's sign-in; none: the node). The lake it was
 /// sent to is in scope while it runs (`ext::rooted`): every door's statement passes here, so each stores a
@@ -338,7 +350,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
     crate::landing::goes_on().await; // (a script's next one, a CALL's: a stop that waited for a commit of the one before it stops it here)
     if round() {
         let _reading = crate::readings::running(&app.lake); // (its own, while it runs: `Call`)
-        return f.await;
+        return f.await.map_err(|e| told(by, e)); // (as the call's own is: a script's handler may answer it)
     }
     if app.members.cut_off() {
         return Err(E::refusal("57P03", crate::members::CUT_OFF_SAYS.into())); // (cannot_connect_now: every door's clients retry elsewhere)
@@ -356,6 +368,7 @@ pub async fn statement<T, E: std::fmt::Display + Refusal>(app: &App, by: Option<
         }
     }))))))
     .await;
+    let out = out.map_err(|e| told(by, e));
     if out.is_ok() {
         crate::landing::ended();
     }

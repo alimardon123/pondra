@@ -363,7 +363,12 @@ pub(crate) async fn view(lake: &Lake, name: &str, scope: &crate::rights::Scope, 
         return Ok(None); // (`table` says there is none)
     }
     let (shown, sql, query) = match &spec.query {
-        Some(sql) => (spec.table.clone(), sql.clone(), true), // (as every pass of the front left it)
+        Some(sql) => {
+            if !inside && !scope.whole() {
+                known(lake, sql, scope).await?;
+            }
+            (spec.table.clone(), sql.clone(), true) // (as every pass of the front left it)
+        }
         None => {
             let (other, local) = crate::ddl::resolve(lake, &spec.table).await?;
             // (one the caller holds nothing on: `table` says there is none, before anything is said of it)
@@ -383,6 +388,38 @@ pub(crate) async fn view(lake: &Lake, name: &str, scope: &crate::rights::Scope, 
     inside.sort();
     inside.dedup();
     Ok(Some(ViewAt { name: shown, sql, inside, query }))
+}
+
+/// Every table and view that `sql` names, a query its asker wrote to be read at a moment, is one they know is there; else there is
+/// no such table, as a plain read of it says, before anything is said of it. A query in it with a moment of its own is
+/// theirs too.
+fn known<'a>(lake: &'a Lake, sql: &'a str, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<()>> {
+    Box::pin(async move {
+        let names = crate::redirect::read_names(&crate::expander::parse_query(sql)?);
+        for name in names {
+            let name = match name.starts_with("at:").then(|| Spec::of(&name)).transpose()? {
+                Some(Spec { query: Some(sql), .. }) => {
+                    known(lake, &sql, scope).await?;
+                    continue;
+                }
+                Some(own) => own.table,
+                None => name,
+            };
+            if name.starts_with("ext:") || crate::redirect::temporary(&name) {
+                continue;
+            }
+            let known = match crate::ddl::resolve(lake, &name).await {
+                Ok((Some(_), local)) => scope.knows_named(&format!("{}.{local}", name.split('.').next().unwrap_or_default())), // (as `table` names it)
+                Ok((None, local)) => scope.knows(&local),
+                Err(_) => continue, // (a schema that isn't there: `read_at` says so)
+            };
+            if !known {
+                crate::rights::told_unseen(); // (a refusal in the audit log, as a plain read's is)
+                bail!("no table {name}");
+            }
+        }
+        Ok(())
+    })
 }
 
 /// A view's query `sql` read at a moment (`view`; `at` => `expr`, `within` the view read), expanded: each name it reads

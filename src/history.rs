@@ -215,10 +215,10 @@ pub fn planned(logical: &datafusion::logical_expr::LogicalPlan, plan: &Arc<dyn E
 
 /// The columns a query names (`columns`), each with the table or view it is of: read off its plan as SQL made it, before
 /// any rule moved a filter or a column, where a column still has the name its query gave its relation (the relation's own,
-/// or its alias). `SELECT *` names every column; `count(*)` none. A statement's queries add theirs up: a read's (planned here,
-/// or as its share of a read spread over the nodes is planned here), and a write's source query's (an INSERT's rows, a MERGE's
-/// source, a CREATE TABLE … AS's query, a staged INSERT's), each planned by the node the statement asked, through the one
-/// call that plans a statement's own query (`engine::sql_from`, 12-11 audit L9).
+/// or its alias). `SELECT *` names every column its asker may read (`query::told_of`); `count(*)` none. A statement's
+/// queries add theirs up: a read's (planned here, or as its share of a read spread over the nodes is planned here), and a
+/// write's source query's (an INSERT's rows, a MERGE's source, a CREATE TABLE … AS's query, a staged INSERT's), each planned
+/// by the node the statement asked, through the one call that plans a statement's own query (`engine::sql_from`, 12-11 audit L9).
 /// Worked out only within a statement's note, and outside its lock (12-10 audit L7).
 pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
     if NOTE.try_with(|_| ()).is_err() {
@@ -232,8 +232,10 @@ fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collectio
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::logical_expr::{Expr, LogicalPlan};
     use std::collections::HashMap;
+    /// A table or view, its columns, and itself where its asker reads it in part (`query::in_part`).
+    type Read = (String, datafusion::arrow::datatypes::SchemaRef, Option<Arc<dyn datafusion::catalog::TableProvider>>);
     // (a relation's name in the query: each table or view it may be, as an alias may be used twice in a query's parts)
-    let mut relations: HashMap<datafusion::common::TableReference, Vec<(String, datafusion::arrow::datatypes::SchemaRef)>> = HashMap::new();
+    let mut relations: HashMap<datafusion::common::TableReference, Vec<Read>> = HashMap::new();
     let mut named = vec![];
     let _ = logical.apply_with_subqueries(|n| {
         let scan = match n {
@@ -245,7 +247,7 @@ fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collectio
             _ => None,
         };
         if let Some((by, s)) = scan {
-            relations.entry(by.clone()).or_default().push((crate::learned::name(&s.table_name), s.source.schema()));
+            relations.entry(by.clone()).or_default().push((crate::learned::name(&s.table_name), s.source.schema(), crate::query::in_part(s)));
         }
         n.apply_expressions(|e| {
             e.apply(|e| {
@@ -258,11 +260,13 @@ fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collectio
     });
     // (each reference once, and each relation's names looked up in a set: a wide table's `SELECT *` names every column)
     let named: std::collections::HashSet<datafusion::common::Column> = named.into_iter().collect();
-    let has: HashMap<&datafusion::common::TableReference, Vec<(&String, std::collections::HashSet<&str>)>> = relations.iter()
-        .map(|(by, of)| (by, of.iter().map(|(table, schema)| (table, schema.fields().iter().map(|f| f.name().as_str()).collect())).collect()))
+    let has: HashMap<&datafusion::common::TableReference, Vec<(&Read, std::collections::HashSet<&str>)>> = relations.iter()
+        .map(|(by, of)| (by, of.iter().map(|read| (read, read.1.fields().iter().map(|f| f.name().as_str()).collect())).collect()))
         .collect();
     named.into_iter().filter_map(|c| Some((has.get(c.relation.as_ref()?)?, c.name))).flat_map(|(of, column)| {
-        of.iter().filter(|(_, names)| names.contains(column.as_str())).map(|(table, _)| ((*table).clone(), column.clone())).collect::<Vec<_>>()
+        // (what its asker may not read is looked for in their text only here, of the columns a plan names)
+        let told = |read: &Read| read.2.as_ref().is_none_or(|table| crate::query::told_of(table, &column));
+        of.iter().filter(|(read, names)| names.contains(column.as_str()) && told(read)).map(|(read, _)| (read.0.clone(), column.clone())).collect::<Vec<_>>()
     }).collect()
 }
 

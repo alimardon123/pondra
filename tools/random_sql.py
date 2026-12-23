@@ -43,24 +43,26 @@ KNOWN = [
 
 TYPES = {"i": "INT", "b": "BIGINT", "d": "DECIMAL(10,2)", "f": "DOUBLE", "s": "VARCHAR", "t": "BOOLEAN", "dt": "DATE"}
 WORDS = ["a", "b", "ab", "ba", "", "abc", "Z", "zz"]
-DIV, NULLS = "⁄DIV⁄", "⁄NULLS⁄"  # (markers the generator writes: a whole-number `/`, and a sort key's NULLS placement)
+DIV, NULLS, ONLY = "⁄DIV⁄", "⁄NULLS⁄", "⁄ONLY⁄"  # (markers the generator writes: a whole-number `/`, a sort key's NULLS placement, an `ONLY` before a table)
 
 
 def render(sql, engine):
-    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults) or DuckDB's (`//`, NULLS written out)."""
+    """A query's text for an engine: Pondra's (`/` between whole numbers, its NULLS defaults) or DuckDB's (`//`, NULLS written out, no ONLY)."""
     if engine == "duckdb":
-        sql = sql.replace(f" {DIV} ", " // ")
+        sql = sql.replace(f" {DIV} ", " // ").replace(f"{ONLY} ", "")
         return re.sub(rf"(ASC|DESC) {NULLS}", lambda m: f"{m[1]} NULLS {'LAST' if m[1] == 'ASC' else 'FIRST'}", sql)
-    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "")
+    return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "").replace(ONLY, "ONLY")
 
 
 class Gen:
-    def __init__(self, rnd, extra):
+    def __init__(self, rnd, extra, wide=None):
         self.r = rnd
         self.x = extra  # (its own draws, for the division and ORDER BY choices: the main stream's draws stay as they were)
+        self.o = random.Random(repr(extra.getstate()))  # (likewise, for ONLY)
+        self.w = wide  # (its own draws too, for grouping sets, RIGHT and FULL joins, and tables cut by a key)
 
-    def literal(self, kind):
-        r = self.r
+    def literal(self, kind, r=None):
+        r = r or self.r
         if r.random() < 0.15:
             return "NULL"
         return {"i": lambda: str(r.randint(-5, 5)), "b": lambda: str(r.choice([r.randint(-5, 5), r.randint(-10**12, 10**12)])),
@@ -69,16 +71,26 @@ class Gen:
                 "dt": lambda: f"DATE '2026-0{r.randint(1, 9)}-{r.randint(10, 28)}'"}[kind]()
 
     def tables(self):
-        """Two or three tables: their columns, and the SQL that makes them."""
+        """Two or three tables: their columns, and the SQL that makes them. One in three gets its last column by an ALTER with a
+        DEFAULT, which the rows there take (ADR-090)."""
         out, sql = {}, []
         for n in range(self.r.randint(2, 3)):
             cols = [(f"c{i}", self.r.choice(list(TYPES))) for i in range(self.r.randint(3, 6))]
             name = f"t{n}"
             out[name] = cols
-            sql.append(f"CREATE TABLE {name} ({', '.join(f'{c} {TYPES[k]}' for c, k in cols)})")
-            rows = [f"({', '.join(self.literal(k) for _, k in cols)})" for _ in range(self.r.randint(0, 60))]
-            for i in range(0, len(rows), 30):
-                sql.append(f"INSERT INTO {name} VALUES {', '.join(rows[i:i + 30])}")
+            rows = [[self.literal(k) for _, k in cols] for _ in range(self.r.randint(0, 60))]
+            x = random.Random(repr(rows))  # (its own draws: a seed's queries stay as they were)
+            before = x.randint(0, len(rows)) if x.random() < 1 / 3 else None  # (the rows there when the ALTER comes)
+            first = cols if before is None else cols[:-1]
+            sql.append(f"CREATE TABLE {name} ({', '.join(f'{c} {TYPES[k]}' for c, k in first)})")
+            def insert(rows):
+                for i in range(0, len(rows), 30):
+                    sql.append(f"INSERT INTO {name} VALUES {', '.join('(' + ', '.join(row) + ')' for row in rows[i:i + 30])}")
+            insert([row[:len(first)] for row in rows[:before]])
+            if before is not None:
+                c, k = cols[-1]
+                sql.append(f"ALTER TABLE {name} ADD COLUMN {c} {TYPES[k]} DEFAULT {self.literal(k, x)}")
+                insert(rows[before:])
         return out, sql
 
     def expr(self, cols, kind, depth=0):
@@ -120,6 +132,27 @@ class Gen:
                          f"({self.pred(cols, depth + 1)} AND {self.pred(cols, depth + 1)})", f"({self.pred(cols, depth + 1)} OR {self.pred(cols, depth + 1)})",
                          f"(NOT {self.pred(cols, depth + 1)})", f"({a} IN ({b}, {self.literal(kind)}))", f"({a} IS DISTINCT FROM {b})"])
 
+    def sets(self, keys):
+        """GROUP BY's `keys`, or for a query in three the sets over them that ROLLUP, CUBE or GROUPING SETS make."""
+        both = ", ".join(keys)
+        if self.w.random() > 1 / 3:
+            return both
+        return self.w.choice([f"ROLLUP ({both})", f"CUBE ({both})", f"GROUPING SETS (({both}), ())", "GROUPING SETS (" + ", ".join(f"({k})" for k in keys) + ")"])
+
+    def by_key(self, tables, made):
+        """The tables' SQL for Pondra, each table (one set in two) cut into partitions by its first column, whose values repeat:
+        a query shared out then goes by ranges of that key (`ranges.rs`), which one small file never does. VALUES wait in the
+        log, so they go by way of a table `raw`; INSERT … SELECT writes a file a partition at once."""
+        cut = {t for t, cols in tables.items() if cols[0][1] in ("i", "b", "s", "dt")} if self.w.random() < 0.5 else set()
+        for s in made:
+            t = s.split()[2]
+            if t not in cut:
+                yield s
+            elif s.startswith("CREATE"):
+                yield f"{s} PARTITIONED BY (c0)"
+            else:
+                yield from (f"CREATE TABLE raw AS SELECT * FROM {t} LIMIT 0", s.replace(f"INTO {t}", "INTO raw", 1), f"INSERT INTO {t} SELECT * FROM raw", "DROP TABLE raw")
+
     def order(self, n):
         """ORDER BY every one of `n` output columns by position, each ASC or DESC, then LIMIT 1..5 (the first rows one bag)."""
         keys = [f"{i} {self.x.choice(['ASC', 'DESC'])} {NULLS}" for i in range(1, n + 1)]
@@ -130,16 +163,18 @@ class Gen:
         r = self.r
         names = r.sample(list(tables), r.randint(1, min(2, len(tables))))
         cols = [(f"{n}.{c}", k) for n in names for c, k in tables[n]]
-        src = names[0]
+        only = lambda name: f"{ONLY} {name}" if self.o.random() < 0.1 else name  # (Postgres's: the table itself)
+        src = only(names[0])
         if len(names) == 2:
             a, b = names
             ka = {k for _, k in tables[a]} & {k for _, k in tables[b]}
             if ka:
                 k = r.choice(sorted(ka))
                 ca, cb = r.choice([c for c, x in tables[a] if x == k]), r.choice([c for c, x in tables[b] if x == k])
-                src = f"{a} {r.choice(['JOIN', 'LEFT JOIN'])} {b} ON {a}.{ca} = {b}.{cb}"
+                how = r.choice(["JOIN", "LEFT JOIN"])
+                src = f"{src} {self.w.choice([how, how, 'RIGHT JOIN', 'FULL JOIN'])} {only(b)} ON {a}.{ca} = {b}.{cb}"
             else:
-                src = f"{a} CROSS JOIN {b}"
+                src = f"{src} CROSS JOIN {only(b)}"
         if r.random() < 0.4:
             # grouped
             keys = r.sample(cols, r.randint(1, min(2, len(cols))))
@@ -150,7 +185,7 @@ class Gen:
                 aggs.append(f"{fn}({c}) AS a{i}")
             aggs.append("count(*) AS n")
             sel = ", ".join([f"{c} AS k{i}" for i, (c, _) in enumerate(keys)] + aggs)
-            group = " GROUP BY " + ", ".join(c for c, _ in keys)
+            group = " GROUP BY " + self.sets([c for c, _ in keys])
             having = f" HAVING count(*) > {r.randint(0, 2)}" if r.random() < 0.3 else ""
             tail = group + having
             if ordered and self.x.random() < 0.25:  # (a quarter of the ungrouped and grouped: ordered by all their columns)
@@ -235,7 +270,7 @@ def pondra(port, sql, spread=False):
 
 def main():
     rnd = random.Random(A.seed)
-    g = Gen(rnd, random.Random(f"extra {A.seed}"))
+    g = Gen(rnd, random.Random(f"extra {A.seed}"), random.Random(f"wide {A.seed}"))
     nested = Nested(random.Random(f"nested {A.seed}"), None)  # (its own draws, as `Sets`' below)
     if A.texts:  # (the queries' texts alone, a JSON string a line: `parsed::tests::random_queries_print_as_they_mean`)
         made = 0
@@ -270,8 +305,10 @@ def main():
             tables, made = g.tables()
             made += nested.table()
             for s in made:
-                harness.call(A.port, "POST", "/sql", s.encode())
                 duck.execute(s)
+            made = list(g.by_key(tables, made))
+            for s in made:
+                harness.call(A.port, "POST", "/sql", s.encode())
             for _ in range(min(A.every, A.queries - stats["queries"])):
                 if over():
                     break

@@ -79,6 +79,9 @@ mod dialect {
         let mut read = 0;
         for sql in &corpus {
             let Ok(want) = generic(sql) else { continue };
+            if names_a_column(sql) || crate::parsed::refuses(sql) {
+                continue; // (which generic reads as an index; `FROM ONLY t`, which the front's parse leaves to the hook `friendly.only`)
+            }
             let (theirs, used) = parse(sql);
             assert_eq!(theirs.as_ref(), Ok(&want), "the fallback reads otherwise: {sql}");
             assert!(used.is_empty(), "a hook read a text generic reads: {used:?} in {sql}");
@@ -87,12 +90,21 @@ mod dialect {
         assert!(read > 4000, "the corpus's texts generic reads: {read}");
     }
 
+    /// Whether a CREATE TABLE or an ALTER TABLE of `sql` has a column named as MySQL's INDEX or KEY, or renames a constraint,
+    /// which the front's parse and the fallback read as Postgres does (`dialect::columns_named`): its own test holds what they read.
+    fn names_a_column(sql: &str) -> bool {
+        let one = regex::Regex::new(r#"(?i)[(,]\s*"(?:index|key|fulltext|spatial)"|\b(?:add|drop)\s+"(?:index|key|fulltext|spatial)""#).expect("a regex");
+        let renames = |s: &Statement| matches!(s, Statement::AlterTable(a) if a.operations.iter().any(|o| matches!(o, datafusion::sql::sqlparser::ast::AlterTableOperation::RenameConstraint { .. })));
+        let ddl = |s: &Statement| matches!(s, Statement::CreateTable(_) | Statement::AlterTable(_)) && (renames(s) || one.is_match(&crate::text::print(s)));
+        Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
+    }
+
     /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
     /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
     #[test]
     fn the_fronts_generic_reads_every_text_as_generic_does() {
         let corpus = crate::passes::tests::corpus();
-        for sql in &corpus {
+        for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             assert_eq!(Parser::parse_sql(&Generic, sql), generic(sql), "Generic reads otherwise: {sql}");
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());
@@ -691,6 +703,7 @@ mod passes {
                 (Phase::Parse, "pattern.hoist"),
                 (Phase::Parse, "friendly.spelled"),
                 (Phase::Parse, "pattern.spelled"),
+                (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),
@@ -1003,7 +1016,7 @@ mod log {
     /// A table with a FOREIGN KEY checked on writes (`on` set), as an ALTER TABLE … ADD CONSTRAINT leaves it, whose rule is `id`.
     fn linked(id: &str) -> TableMeta {
         let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
+        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, index: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
         m
     }
 
@@ -1210,6 +1223,12 @@ mod log {
         f.checked = true;
         assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a leader's checked flush is not checked again here");
         assert_eq!(mark(&lake, "leader").await, Some(1));
+        // (a column that gives each row a value came while the rows were on their way: they would read NULL in it for good, 535)
+        let mut filled = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        filled.filled = Some("c1".into());
+        lake.cat.commit(vec![(table_key("f"), json(&filled))], &[]).await?;
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the column came");
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "with", Some(vec!["c1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
         let mut derived = one_row("t", "derived", Some(vec![]));
         derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
         // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so

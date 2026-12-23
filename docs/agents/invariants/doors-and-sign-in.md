@@ -229,6 +229,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A session's own temporary view asks for no grant, since its user wrote it: it is planned as their own statement is, with
    no table there that they may not know of (`query::register_views`), and DESCRIBE shows the columns a query of it may read
    (`query::shown`; `a_users_own_view_tells_them_what_their_own_query_would`).
+   What is said on the way out keeps the rule too: a refusal names a column only where its asker's statement, as they sent it,
+   names it (`query::Guarded::denied`, `script::asked`); a planner's error over a column they may not read is that table's
+   refusal (`query::said`); every form of EXPLAIN is refused as its query's run is (`query::may_be_told`, in `engine::run_planned`);
+   a broken constraint's words end at its name for one who may not read what the rest names, at the row doors too
+   (`rights::Scope::told`, `a_row_doors_refusal_names_no_column_its_sender_may_not_read`); and a query read at a moment has no
+   table they don't know of (`past::known`; `a_user_is_told_no_name_they_may_not_read`).
 399. **The Postgres port names an answer's columns as Postgres 16 does, and never names one wrongly**
    (`pg_names.rs`, `pg_types::columns`, `pg_names::shown`). The names come from the statement as
    written: its SELECT list (the leftmost of a set operation) or RETURNING, by Postgres's

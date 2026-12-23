@@ -245,6 +245,27 @@ pub fn said_to(scope: &Scope, e: datafusion::error::DataFusionError) -> datafusi
     }
 }
 
+/// Does SQL text `text` name any of `columns` (by its words, as a CHECK's `conkey` is read; one that is no word, `"card number"`,
+/// as it is quoted)?
+pub fn names_any(text: &str, columns: &[String]) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    columns.iter().any(|c| match c.chars().all(word) {
+        true => text.split(|ch: char| !word(ch)).any(|w| c.eq_ignore_ascii_case(w)),
+        false => text.contains(&crate::text::quoted(c)),
+    })
+}
+
+/// Does an error's `text` name the column `name` as DataFusion writes one: with its table (`s.t.pay`), or past a `.` or a
+/// quote (`p.pay`, `'pay'`), or as a `field name pay`? A bare word of it may be a word like any other.
+pub fn says_column(text: &str, table: Option<&str>, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let found = table.map_or_else(|| name.to_string(), |t| format!("{t}.{name}"));
+    text.match_indices(&found).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + found.len()..]);
+        !after.starts_with(part) && (table.is_some() && !before.ends_with(part) || before.ends_with(['.', '"', '\'', '`']) || before.ends_with("field name "))
+    })
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.text) }
 }
@@ -681,6 +702,39 @@ impl Scope {
         }
     }
 
+    /// `e`, as it is told it at every door. Where a write broke a constraint, what stands after the constraint's name is for one
+    /// who may read what it names, as Postgres gives its DETAIL: a key's columns and the row's values of them, and every
+    /// column, for a CHECK's condition. A FOREIGN KEY's parent is named to one who knows it is there. A temporary table is its
+    /// session's own. Told twice, it is as told once.
+    pub fn told(&self, e: anyhow::Error) -> anyhow::Error {
+        if self.whole() {
+            return e;
+        }
+        let Some(about) = crate::codes::about(&e).filter(|a| !a.table.starts_with("pg_temp.")).cloned() else { return e };
+        let Some(name) = about.constraint.as_ref().map(|c| format!("\"{c}\"")) else { return e };
+        let said = crate::codes::words(&e);
+        let Some((before, why)) = said.split_once(&format!("{name}: ")) else { return e };
+        // (another database's table is read by the grants naming it here, `l.t`, as its reads are)
+        let there = |t: &str| about.database.as_ref().map(|db| format!("{db}.{t}"));
+        let (columns, rows) = match there(&about.table) {
+            Some(t) => (self.columns_named(&t), self.rows_named(&Privilege::Select, &t)),
+            None => (self.columns(&about.table), self.rows(&Privilege::Select, &about.table)),
+        };
+        let reads = |c: &str| columns.as_ref().is_some_and(|these| these.as_ref().is_none_or(|these| these.contains(c)));
+        let told = match why.strip_prefix("Key (").and_then(|key| key.split_once(")=(")) {
+            Some((key, _)) if rows.is_none() && key.split(", ").all(reads) => {
+                let parent = why.rsplit_once("is not present in table \"").and_then(|(row, t)| Some((row, t.strip_suffix('"')?)));
+                match parent {
+                    Some((row, t)) if !there(t).map_or_else(|| self.knows(t), |t| self.knows_named(&t)) => format!(": {row}is not present in the table it references"),
+                    _ => return e,
+                }
+            }
+            None if columns == Some(None) || why.starts_with("MATCH FULL") => return e,
+            _ => String::new(),
+        };
+        about.on(crate::codes::coded(crate::codes::of(&e), format!("{before}{name}{told}")))
+    }
+
     /// The columns of `table` (as the catalog names it) it reads: None, none; Some(None), every column; Some(these).
     pub fn columns(&self, table: &str) -> Option<Option<std::collections::HashSet<String>>> { self.access.as_ref().map_or(Some(None), |a| a.columns(&Privilege::Select, table)) }
 
@@ -754,7 +808,7 @@ pub fn asks(stmt: &Stmt) -> (String, Vec<Action>) {
         // (a `$` table is Pondra's: a superuser's CREATE or definition of one is refused as a row write to it is. A replace's
         // staged table is defined by the leader's own steps, which no door checks: `write::create_as`)
         Stmt::Create(c) => (catalog_name(&crate::text::object(&c.name)), vec![Action::Define]),
-        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, _) => (catalog_name(t), vec![Action::Define]),
+        Stmt::Define(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) => (catalog_name(t), vec![Action::Define]),
         // (an extension's statement: the right its entry names, `statements::role`, an admin's for each today)
         // (UNDROP of a kind one of them drops: that DROP's right)
         Stmt::Ddl(ds) if ds.iter().any(|d| matches!(d, crate::ddl::Ddl::Entry { .. }) || crate::statements::undrops_entry(d)) => (String::new(), Action::of_role(crate::statements::role(ds)).into_iter().collect()),
@@ -855,6 +909,59 @@ mod tests {
     }
 
     fn said(r: Result<(), Refusal>) -> String { r.err().map(|r| r.text).unwrap_or_else(|| "ok".into()) }
+
+    /// An error names a column where DataFusion wrote one (`says_column`): by its table's name, an alias's or in quotes, never
+    /// by a word that is spelled as it.
+    #[test]
+    fn a_column_is_told_from_a_word() {
+        for (text, table, named) in [
+            ("column \"crm.t.pay\" must appear in the GROUP BY clause", Some("crm.t"), true),
+            ("Too many columns! The subquery should only return one column: t.id, t.pay", Some("t"), true),
+            ("column \"s.pay\" must appear in the GROUP BY clause", None, true),
+            ("Incompatible inputs for Union on column 'pay'", None, true),
+            ("Schema error: Ambiguous reference to unqualified field name pay", None, true),
+            ("one of the rows to pay is short", None, false),
+            ("t.payroll is short, last.pay is not", Some("t"), false),
+            ("t.payroll is short", None, false),
+        ] {
+            assert_eq!(says_column(text, table, "pay"), named, "{text}");
+        }
+    }
+
+    /// What stands after a broken constraint's name is told to whom may read what it names (`Scope::told`): another database's
+    /// table by the grants that name it here, never this one's of its name, and a session's own temporary table whole.
+    #[test]
+    fn a_broken_constraint_is_told_by_what_its_writer_may_read() {
+        use crate::codes::{about, coded, of, there, words, About};
+        const KEY: &str = ": Key (id, note)=(1, x) already exists";
+        const CHECK: &str = ": CHECK (id < 5)";
+        const LINK: &str = ": Key (id)=(7) is not present in table \"p\"";
+        let broken = |table: &str, why: &str| About::constraint(table, "k").on(coded("23505", format!("it breaks \"k\"{why}")));
+        let on = |t: &str| On::Table(t.into());
+        let filtered = Grant { privilege: Privilege::Select, on: on("t"), columns: vec![], rows: Some("id > 1".into()) };
+        let filtered = Principal { scope: Scope::granted(Arc::new(Access::granted(vec![filtered]))), ..Principal::of(Role::Read) };
+        for (who, e, told) in [
+            (user(&[("insert", on("t"), &[])]), broken("t", KEY), ""),
+            (user(&[("select", on("t"), &["id"])]), broken("t", KEY), ""),
+            (user(&[("select", on("t"), &["id", "note"])]), broken("t", KEY), KEY),
+            (user(&[("select", on("t"), &["id"])]), broken("t", CHECK), ""),
+            (user(&[("select", on("t"), &[])]), broken("t", CHECK), CHECK),
+            (filtered.clone(), broken("t", KEY), ""), // (a row its filter hides may hold the key)
+            (filtered, broken("t", CHECK), CHECK),
+            // (the row's own key is its writer's to read, though not the name of a table they know nothing of)
+            (user(&[("select", on("t"), &[])]), broken("t", LINK), ": Key (id)=(7) is not present in the table it references"),
+            (user(&[("select", on("t"), &[]), ("insert", on("p"), &[])]), broken("t", LINK), LINK),
+            (user(&[("insert", on("t"), &[])]), broken("pg_temp.t", KEY), KEY),
+            (user(&[("select", on("t"), &[])]), there(broken("t", KEY), "shop"), ""),
+            (user(&[("select", on("shop.t"), &[])]), there(broken("t", KEY), "shop"), KEY),
+            (user(&[("select", on("shop.t"), &[])]), broken("t", KEY), ""),
+            (Principal::node(), broken("t", LINK), LINK),
+        ] {
+            let of_it = about(&e).cloned();
+            let e = who.scope.told(who.scope.told(e)); // (a statement's end and its door both ask)
+            assert_eq!((of(&e), words(&e), about(&e).cloned()), ("23505", format!("it breaks \"k\"{told}"), of_it), "{:?}", who.scope.key());
+        }
+    }
 
     /// A privilege is kept as the word a grant always kept (users' files read as before), shown in upper case, and a word
     /// no core privilege names is an extension kind's own.

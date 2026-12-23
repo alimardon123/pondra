@@ -405,9 +405,8 @@ pub fn nested_text(a: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// The text Postgres's array_out writes for an array whose items are `items` (a list row's values, `concat`'s): `{a,"b c",NULL}`.
-/// Its leaves are written as a cast writes them (`leaf`), but a float's infinities and NaN as Postgres writes them and a
-/// boolean `t` or `f`; an item is quoted as array_out quotes one (`array_quoted`). A nested list's text is its own,
-/// unquoted; a struct's or a map's is a cast's, quoted.
+/// Its leaves are written as Postgres writes each (`postgres_leaf`), quoted as array_out quotes one (`array_quoted`). A nested
+/// list's text is its own, unquoted; a struct's or a map's is a cast's, quoted.
 pub(crate) fn array_out(items: &ArrayRef) -> Result<String> {
     let writer = Writer::of(items.as_ref(), Style::Postgres)?;
     let mut s = String::from("{");
@@ -418,6 +417,22 @@ pub(crate) fn array_out(items: &ArrayRef) -> Result<String> {
         writer.write(i, &mut s)?;
     }
     s.push('}');
+    Ok(s)
+}
+
+/// Row `i` of `a` as Postgres's output functions write the value alone (a key's, in an error's DETAIL: `rules::keys::shown`):
+/// a list as its array text, any other as `postgres_leaf`, unquoted. A struct or a map, which Postgres has not, is as a cast
+/// writes it, and a NULL is `null`, as a DETAIL says one.
+pub(crate) fn postgres_text(a: &ArrayRef, i: usize) -> Result<String> {
+    if a.is_null(i) {
+        return Ok("null".into());
+    }
+    let writer = Writer::of(a.as_ref(), Style::Postgres)?;
+    if let Kind::Leaf(f) = &writer.kind {
+        return postgres_leaf(a.as_ref(), f, i);
+    }
+    let mut s = String::new();
+    writer.body(i, &mut s)?;
     Ok(s)
 }
 
@@ -471,8 +486,7 @@ impl<'a> Writer<'a> {
         let a = self.array;
         if self.style == Style::Postgres {
             match &self.kind {
-                Kind::Leaf(_) if a.data_type() == &DataType::Boolean => s.push(if a.as_boolean().value(i) { 't' } else { 'f' }),
-                Kind::Leaf(f) => array_quoted(&postgres_float(a, leaf(a, f, i)?), s),
+                Kind::Leaf(f) => array_quoted(&postgres_leaf(a, f, i)?, s),
                 Kind::Struct(_) | Kind::Map(..) => {
                     let mut text = String::new();
                     self.body(i, &mut text)?;
@@ -620,22 +634,40 @@ fn short_offset(mut text: String) -> String {
 }
 
 /// Row `i` of a leaf array (`f`, its formatter) as its text: `leaf_text`'s, or an interval's as Postgres writes it
-/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), or an INET's address.
+/// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), the time between two instants too,
+/// or an INET's address.
 fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
-    use datafusion::arrow::datatypes::{IntervalDayTimeType, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType};
-    let interval = match a.data_type() {
-        DataType::Interval(IntervalUnit::MonthDayNano) => a.as_primitive::<IntervalMonthDayNanoType>().value(i),
-        DataType::Interval(IntervalUnit::YearMonth) => IntervalMonthDayNano::new(a.as_primitive::<IntervalYearMonthType>().value(i), 0, 0),
-        DataType::Interval(IntervalUnit::DayTime) => {
-            let v = a.as_primitive::<IntervalDayTimeType>().value(i);
-            IntervalMonthDayNano::new(0, v.days, i64::from(v.milliseconds) * 1_000_000)
-        }
-        // (the difference of two timestamps: the interval Postgres and DuckDB make of it)
-        DataType::Duration(_) => crate::interval_math::of_duration(&a.slice(i, 1))?.as_primitive::<IntervalMonthDayNanoType>().value(0),
-        DataType::FixedSizeBinary(INET_BYTES) => return Ok(crate::column_types::inet::text(a.as_fixed_size_binary().value(i))),
-        _ => return Ok(leaf_text(a, f.value(i).try_to_string()?)),
-    };
-    Ok(crate::interval_text::write(interval))
+    if let DataType::FixedSizeBinary(INET_BYTES) = a.data_type() {
+        return Ok(crate::column_types::inet::text(a.as_fixed_size_binary().value(i)));
+    }
+    match crate::interval_text::at(a, i)? {
+        Some(interval) => Ok(crate::interval_text::write(interval)),
+        None => Ok(leaf_text(a, f.value(i).try_to_string()?)),
+    }
+}
+
+/// Row `i` of a leaf array, not NULL, as Postgres's output function for its type writes it: a boolean `t` or `f`, a bytea's hex
+/// after `\x`, a float's shortest digits in Postgres's notation (`1`, `1e+20`, `Infinity`; a cast's text here has DuckDB's
+/// `1.0`), any other as `leaf` writes it.
+fn postgres_leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
+    Ok(match a.data_type() {
+        DataType::Boolean => String::from(if a.as_boolean().value(i) { "t" } else { "f" }),
+        DataType::Float32 => float_out(a.as_primitive::<Float32Type>().value(i), 6),
+        DataType::Float64 => float_out(a.as_primitive::<Float64Type>().value(i), 15),
+        t if crate::engine::bytes(t) => format!("\\x{}", f.value(i).try_to_string()?),
+        _ => leaf(a, f, i)?,
+    })
+}
+
+/// A float as Postgres's float4out (`whole` 6) or float8out (15) writes it (`pg_json_make::float_text`).
+fn float_out<T: std::fmt::LowerExp + Copy + Into<f64>>(v: T, whole: i32) -> String {
+    let x: f64 = v.into();
+    match x {
+        f64::INFINITY => "Infinity".into(),
+        f64::NEG_INFINITY => "-Infinity".into(),
+        _ if x.is_nan() => "NaN".into(),
+        _ => crate::pg_json_make::float_text(&format!("{v:e}"), whole),
+    }
 }
 
 /// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
@@ -929,8 +961,11 @@ impl AnalyzerRule for TextCasts {
 
 /// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval, a Duration or an INET), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
-    matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Interval(_) | DataType::Duration(_))
+    interval(t) || matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
+
+/// Whether `t` is an interval, or the time between two instants (`ts - ts`), which Postgres calls one.
+fn interval(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_)) }
 
 /// Whether a value of type `t` has a text of its own (`texts`), not Arrow's: a leaf `leaf_written` says, a list, a struct or a map.
 pub(crate) fn own_text(t: &DataType) -> bool { leaf_written(t) || nested(t) }
@@ -1105,16 +1140,19 @@ fn to_text(e: &Expr) -> bool {
 
 /// A list, a struct or a map cast to text (a `VECTOR(3)`'s `v::text` too) as a cast of its `pondra_nested_text`: Arrow
 /// writes a list's NULL as nothing, refuses a struct, a map and a fixed-size list (one of size 1 it casts as its one value).
+/// An interval's, which coercion casts (`i || ' ago'`), as a cast of its `pondra_leaf_text`: Arrow writes `5.000000000 secs`.
 fn listed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let value = match &e {
         Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
         Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
-    if !value.get_type(schema).is_ok_and(|t| nested(&t)) {
-        return Ok(Transformed::no(e));
-    }
-    Ok(Transformed::yes(recast(e, |v| WHOLE[2].call(vec![v]))))
+    let text = match value.get_type(schema) {
+        Ok(t) if nested(&t) => &WHOLE[2],
+        Ok(t) if interval(&t) => &WHOLE[3],
+        _ => return Ok(Transformed::no(e)),
+    };
+    Ok(Transformed::yes(recast(e, |v| text.call(vec![v]))))
 }
 
 /// Is `e` a call of one of these functions: a value already cut, as `spark_sql('…')`'s casts arrive. Its

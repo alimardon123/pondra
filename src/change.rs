@@ -37,13 +37,14 @@ pub struct Merge {
     upsert: Option<Upsert>, // INSERT … ON CONFLICT: its clauses once the table's columns are known
 }
 
-/// `INSERT INTO t [(columns)] query ON CONFLICT [(on)] DO NOTHING | DO UPDATE SET … [WHERE …]`.
+/// `INSERT INTO t [(columns)] query ON CONFLICT [(on) | ON CONSTRAINT constraint] DO NOTHING | DO UPDATE SET … [WHERE …]`.
 pub struct Upsert {
     pub columns: Vec<String>,                               // none: the table's, in order
     pub query: String,                                      // the rows
     pub parsed: Box<ast::Query>,                            // `query` as parsed (`write::parse`'s tree): every look takes it, none parses `query` again
     pub row: Option<usize>, // its one row's width, when `query` is one row of VALUES that reads nothing but itself (`rules::rows::constant_width`)
-    pub on: Vec<String>,                                    // none: the table's key
+    pub on: Vec<String>,                                    // none: the constraint's, else the table's key (`Upsert::on`)
+    pub constraint: Option<String>,                         // the constraint a conflict is on, by its name
     pub update: Option<(Vec<(String, String)>, Option<String>)>, // DO UPDATE's column = expression, WHERE (None: DO NOTHING)
 }
 
@@ -94,16 +95,28 @@ impl Merge {
         }).collect()
     }
 
-    /// The columns an INSERT … ON CONFLICT is on, when it is one (`Upsert::on`): its conflict target, whose values the rows it
-    /// writes lock on an append table (`txn::conflict_keys`).
-    pub fn on_columns(&self) -> Option<&[String]> {
-        self.upsert.as_ref().map(|u| u.on.as_slice()).filter(|on| !on.is_empty())
+    /// The columns an INSERT … ON CONFLICT into the table `meta` is on, when it is one (`Upsert::on`): its conflict target, whose
+    /// values the rows it writes lock on an append table (`txn::conflict_keys`).
+    pub fn on_columns<'a>(&'a self, meta: &'a TableMeta) -> Option<&'a [String]> {
+        self.upsert.as_ref().and_then(|u| u.on(&self.target, meta).ok()).filter(|on| !on.is_empty())
     }
 
     /// Does it set one of `columns`: a WHEN MATCHED … UPDATE SET's, or an upsert's DO UPDATE SET's (`txn::sets_key`)?
     pub fn sets(&self, columns: &[String]) -> bool {
         let set = |s: &[(String, String)]| s.iter().any(|(c, _)| columns.contains(c));
         self.clauses.iter().any(|c| matches!(&c.action, Action::Update(s) if set(s))) || self.upsert.as_ref().and_then(|u| u.update.as_ref()).is_some_and(|(s, _)| set(s))
+    }
+
+    /// May a row it inserts into the table `meta` give `columns` (a UNIQUE's) a value that a row holds? Not an upsert whose conflict
+    /// they are, nor a DO NOTHING on any conflict: those looked for who holds it (`txn::gives`).
+    pub fn may_meet(&self, meta: &TableMeta, columns: &[String]) -> bool {
+        match &self.upsert {
+            Some(u) => match u.on(&self.target, meta).unwrap_or_default() {
+                [] => u.update.is_some(),
+                on => on.len() != columns.len() || !columns.iter().all(|c| on.contains(c)),
+            },
+            None => self.clauses.iter().any(|c| matches!(c.action, Action::Insert(..))),
+        }
     }
 
     /// Does it put values by the table's columns' order: an `INSERT … ON CONFLICT` (or `INSERT OR …`) without a column list, or
@@ -400,7 +413,7 @@ impl Merge {
     /// key they write. Anything else is false, and its rows are checked by lookups.
     pub fn on_key(&self, meta: &TableMeta) -> bool {
         if let Some(u) = &self.upsert {
-            return u.on.is_empty() || (u.on.len() == meta.key.len() && meta.key.iter().all(|k| u.on.contains(k)));
+            return u.on(&self.target, meta).is_ok_and(|on| on.is_empty() || (on.len() == meta.key.len() && meta.key.iter().all(|k| on.contains(k))));
         }
         let Some(sources) = self.key_sources(meta) else { return false };
         // (an INSERT without a column list fills the table's columns in order, as `merge` reads it)
@@ -439,7 +452,7 @@ impl Merge {
     /// its row gives (`given`) and its SET (`update`). `name` is the table as its lake names it (`ddl::resolve`), `stored` its
     /// stored meta; the statement's database being this one is the caller's to say. None: the planned MERGE answers it, as
     /// it always has. Its conditions: a table `txn::point_table` takes, no ttl (a table with a TTL takes no key fast path: SQL
-    /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, and no sign-in with limited access (a
+    /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, no bytea in its key, and no sign-in with limited access (a
     /// point read gives up for those too); a conflict target that is the key; one row of values that read no table
     /// (`Upsert::row`, from `rules::rows::constant_width`: the row is worked out before the key's lock); a row the table's columns and no system
     /// name, with the key in it, as wide as the statement's columns; and a SET of columns the table has, but not the key,
@@ -456,7 +469,9 @@ impl Merge {
             return None;
         }
         let width = u.row?;
-        if !self.on_key(stored) {
+        // (a bytea key's row is looked up by a text a lookup reads as the text's own bytes: SQL finds it)
+        let bytes = |k: &String| stored.columns().any(|(n, t)| n == k && crate::answer::dtype(t).is_ok_and(|t| crate::engine::bytes(&t)));
+        if !self.on_key(stored) || stored.key.iter().any(bytes) {
             return None;
         }
         let given: Vec<String> = match u.columns.is_empty() {
@@ -568,16 +583,32 @@ fn same_key_type(key: &DataType, source: &DataType) -> bool {
 }
 
 impl Upsert {
-    /// The sets of columns a conflict is on: the statement's own; else the table's key for an update, and for DO NOTHING all
+    /// The columns a conflict is on, in the table `meta`, `target` to the statement: those it names, or its constraint's, which is
+    /// the table's key or a UNIQUE. None: it names neither. Another constraint is refused as Postgres refuses it, and a unique index
+    /// is no constraint there.
+    fn on<'a>(&'a self, target: &str, meta: &'a TableMeta) -> Result<&'a [String]> {
+        let Some(name) = &self.constraint else { return Ok(&self.on) };
+        if !meta.key.is_empty() && meta.key_called(target) == *name {
+            return Ok(&meta.key);
+        }
+        match meta.constraints.iter().find(|c| c.name == *name && c.kind != crate::table_record::Kind::ForeignKey) {
+            Some(c) if !c.index => Ok(&c.columns),
+            None if crate::constraints::taken(target, meta, name) => Err(crate::codes::coded("42809", "constraint in ON CONFLICT clause has no associated index")),
+            _ => Err(crate::codes::coded("42704", format!("constraint \"{name}\" for table \"{}\" does not exist", target.rsplit('.').next().unwrap_or(target)))),
+        }
+    }
+
+    /// The sets of columns a conflict is on: the statement's own (`on`); else the table's key for an update, and for DO NOTHING all
     /// the table keeps unique, its key and each UNIQUE's columns, as Postgres looks at every unique index then (none at all: no
     /// row conflicts).
     fn conflicts(&self, meta: &TableMeta, target: &str) -> Result<Vec<Vec<String>>> {
-        if let Some(c) = self.on.iter().find(|c| !meta.columns().any(|(n, _)| n == c.as_str())) {
+        let on = self.on(target, meta)?;
+        if let Some(c) = on.iter().find(|c| !meta.columns().any(|(n, _)| n == c.as_str())) {
             return Err(crate::codes::coded("42703", format!("column \"{c}\" does not exist")));
         }
-        let own = if self.on.is_empty() { &meta.key } else { &self.on };
-        let mut sets: Vec<Vec<String>> = Some(own.clone()).filter(|c| !c.is_empty()).into_iter().collect();
-        if self.on.is_empty() && self.update.is_none() {
+        let own: &[String] = if on.is_empty() { &meta.key } else { on };
+        let mut sets: Vec<Vec<String>> = Some(own.to_vec()).filter(|c| !c.is_empty()).into_iter().collect();
+        if on.is_empty() && self.update.is_none() {
             sets.extend(meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::table_record::Kind::Unique).map(|c| c.columns.clone()));
         }
         ensure!(!sets.is_empty() || self.update.is_none(), "INSERT … ON CONFLICT: name the columns a conflict is on (ON CONFLICT (id) …), or give {target} a PRIMARY KEY");
@@ -1008,9 +1039,15 @@ fn from(table: &str) -> String { format!("{} AS {}", crate::write::sql_name(tabl
 
 fn filter(cond: &Option<String>) -> String { cond.as_ref().map(|w| format!("WHERE {w}")).unwrap_or_default() }
 
-async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && c != "_deleted"), "UPDATE sets the table's own columns");
+/// Refuses a SET of a column that `columns`, `table`'s, haven't (42703), and one of its delete marker or a system column.
+pub(crate) fn set_there(table: &str, columns: &[String], set: &[(String, String)], scope: &crate::rights::Scope) -> Result<()> {
     ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "system columns can't be set");
+    ensure!(set.iter().all(|(c, _)| c != "_deleted"), "UPDATE sets the table's own columns");
+    set.iter().try_for_each(|(c, _)| crate::rules::rows::named(table, columns, std::slice::from_ref(c), scope))
+}
+
+async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    set_there(table, &crate::rules::rows::row_columns(meta.columns().map(|(n, _)| n.to_string()), &[]), set, scope)?;
     select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope).await
 }
 
@@ -1325,7 +1362,10 @@ fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>>
         (Action::Insert(..), Kind::Matched | Kind::NotMatchedBySource) => bail!("MERGE: INSERT goes with WHEN NOT MATCHED"),
         (Action::Update(_) | Action::Delete, Kind::NotMatched) => bail!("MERGE: WHEN NOT MATCHED takes an INSERT"),
         (Action::Update(set), _) => {
-            ensure!(set.iter().all(|(c, _)| meta.columns().any(|(n, _)| n == c) && !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
+            if let Some((c, _)) = set.iter().find(|(c, _)| !meta.columns().any(|(n, _)| n == c)) {
+                return Err(crate::codes::coded("42703", format!("{what}: column \"{c}\" of its table does not exist")));
+            }
+            ensure!(set.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), "{}: UPDATE sets the table's own columns", what);
             Ok(Writes::Set(set))
         }
         (Action::Delete, _) => Ok(Writes::Delete),
@@ -2109,13 +2149,15 @@ mod tests {
                 Action::Delete => "delete".into(),
                 Action::Insert(cols, vals) => format!("insert {cols:?} {vals:?}"),
             })).collect();
-            let upsert = m.upsert.as_ref().map(|u| format!("{:?} | {} | {:?} | {:?} | {:?} | {}", u.columns, u.query, u.row, u.on, u.update, u.parsed));
+            let upsert = m.upsert.as_ref().map(|u| format!("{:?} | {} | {:?} | {:?} | {:?} | {:?} | {}", u.columns, u.query, u.row, u.on, u.constraint, u.update, u.parsed));
             format!("{} | {} | {} | {} | {} | {} | {clauses:?} | {upsert:?}", m.sql, m.target, m.alias, m.source, m.on, m.semi)
         };
         for sql in [
             "INSERT INTO t (id, v) VALUES (1, 'a'), (2, -3) ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE t.v <> excluded.v",
             "insert  into T (ID, v) values (1,'a'),(2,'b') on conflict (ID) do update set v=EXCLUDED.v",
             "INSERT INTO t VALUES (1, 'a') ON CONFLICT DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT ON CONSTRAINT T_pkey DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT ON CONSTRAINT \"My PK\" DO UPDATE SET v = excluded.v",
             "INSERT OR REPLACE INTO t VALUES (1, DATE '2020-01-01', - -2)",
             "INSERT OR IGNORE INTO t (id, v) SELECT id, v FROM s WHERE v LIKE 'a%'",
             "UPDATE t SET v = s.v, w = DEFAULT FROM s WHERE t.id = s.id",
@@ -2155,7 +2197,7 @@ mod tests {
         let key = crate::store::table_key("s");
         let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
         let references = Some(("s".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into() }];
+        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into() }];
         lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await.unwrap();
         let meta = Arc::new(lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap());
         let rules = meta.rules().unwrap();
@@ -2293,10 +2335,40 @@ mod tests {
     #[test]
     fn an_upsert_is_on_the_key_when_it_conflicts_on_the_key() {
         let k = table(&["id"], &["id", "v"]);
-        let upsert = |on: &[&str]| Upsert { columns: vec![], query: "SELECT 1 AS id, 'a' AS v".into(), parsed: crate::rules::rows::query("SELECT 1 AS id, 'a' AS v").unwrap(), row: None, on: on.iter().map(|c| c.to_string()).collect(), update: None };
+        let upsert = |on: &[&str]| Upsert { columns: vec![], query: "SELECT 1 AS id, 'a' AS v".into(), parsed: crate::rules::rows::query("SELECT 1 AS id, 'a' AS v").unwrap(), row: None, on: on.iter().map(|c| c.to_string()).collect(), constraint: None, update: None };
         assert!(upsert_of("k".into(), upsert(&[]), String::new()).on_key(&k), "no conflict target: the key");
         assert!(upsert_of("k".into(), upsert(&["id"]), String::new()).on_key(&k));
         assert!(!upsert_of("k".into(), upsert(&["v"]), String::new()).on_key(&k), "another column");
+    }
+
+    /// `ON CONFLICT ON CONSTRAINT n` is on the columns of the key or the UNIQUE called so, and any other name is refused as
+    /// Postgres refuses it: never read as a conflict on anything.
+    #[test]
+    fn a_conflicts_constraint_is_the_columns_it_is_on() {
+        use crate::table_record::{Constraint, Kind};
+        let mut k = table(&["id"], &["id", "v", "w"]);
+        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new() };
+        k.constraints = vec![named("One V", Kind::Unique, false), named("v_idx", Kind::Unique, true), named("up", Kind::ForeignKey, false)];
+        k.checks = vec![("small".into(), "w < 9".into())];
+        let on = |k: &TableMeta, name: &str| {
+            let Some(crate::write::Stmt::Merge(m)) = crate::write::parse(&format!("INSERT INTO s.k VALUES (1, 2, 3) ON CONFLICT ON CONSTRAINT {name} DO NOTHING")) else { panic!("an upsert") };
+            let on = m.upsert().expect("an upsert").conflicts(k, &m.target).map(|sets| sets.concat().join(", ")).map_err(|e| format!("{} {e}", crate::codes::of(&e)));
+            (on, m.on_key(k), m.may_meet(k, &["v".to_string()]))
+        };
+        let no = |why: &str| Err(why.to_string());
+        for (name, columns, key, meets) in [
+            ("K_pkey", Ok("id".to_string()), true, true),
+            ("\"One V\"", Ok("v".to_string()), false, false),
+            ("nope", no("42704 constraint \"nope\" for table \"k\" does not exist"), false, false),
+            ("v_idx", no("42704 constraint \"v_idx\" for table \"k\" does not exist"), false, false),
+            ("up", no("42809 constraint in ON CONFLICT clause has no associated index"), false, false),
+            ("small", no("42809 constraint in ON CONFLICT clause has no associated index"), false, false),
+        ] {
+            assert_eq!(on(&k, name), (columns, key, meets), "{name}");
+        }
+        k.key_name = "My PK".into();
+        assert_eq!(on(&k, "\"My PK\"").0, Ok("id".to_string()), "the name the key's statement gave it");
+        assert!(on(&k, "k_pkey").0.is_err());
     }
 
     #[test]

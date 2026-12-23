@@ -336,6 +336,18 @@ statement ok
 ALTER TABLE z ALTER COLUMN tz SET DEFAULT '2024-03-06 00:00'
 
 statement ok
+CREATE TABLE z_added (k INT)
+
+statement ok
+ALTER TABLE z_added ADD COLUMN empty TIMESTAMPTZ DEFAULT '2024-03-06 00:00'
+
+statement ok
+INSERT INTO z_added (k) VALUES (1)
+
+statement ok
+ALTER TABLE z_added ADD COLUMN filled TIMESTAMPTZ NOT NULL DEFAULT '2024-03-06 00:00'
+
+statement ok
 INSERT INTO z (k) VALUES (9)
 
 statement ok
@@ -343,6 +355,15 @@ SET TIME ZONE 'UTC'
 
 statement ok
 INSERT INTO z (k) VALUES (10)
+
+statement ok
+INSERT INTO z_added (k) VALUES (2)
+
+query ITT
+SELECT k, CAST(empty AS VARCHAR), CAST(filled AS VARCHAR) FROM z_added ORDER BY k
+----
+1 2024-03-05 19:00:00+00 2024-03-05 19:00:00+00
+2 2024-03-05 19:00:00+00 2024-03-05 19:00:00+00
 
 statement ok
 INSERT INTO z (k, tz) VALUES (9, '2024-01-01 00:00') ON CONFLICT (k) DO UPDATE SET tz = DEFAULT
@@ -530,30 +551,30 @@ SET TIME ZONE 'UTC'
 
 # a time in a view's query is its maker's: the same rows whatever zone it is read in (Postgres 16.15 keeps the instant)
 statement ok
-CREATE TABLE zk (k INT, at TIMESTAMPTZ, d DATE)
+CREATE TABLE zp (k INT, at TIMESTAMPTZ, d DATE)
 
 statement ok
 SET TIME ZONE 'Asia/Karachi'
 
 statement ok
-INSERT INTO zk VALUES (1, '2024-03-01 02:00', '2024-03-01'), (2, '2024-02-29 22:00', '2024-02-29')
+INSERT INTO zp VALUES (1, '2024-03-01 02:00', '2024-03-01'), (2, '2024-02-29 22:00', '2024-02-29')
 
 statement ok
-CREATE VIEW zkv AS SELECT k FROM zk WHERE at >= '2024-03-01' AND d = '2024-03-01'
+CREATE VIEW zpv AS SELECT k FROM zp WHERE at >= '2024-03-01' AND d = '2024-03-01'
 
 statement ok
-CREATE TEMP VIEW zkt AS SELECT k FROM zk WHERE at >= '2024-03-01'
+CREATE TEMP VIEW zpt AS SELECT k FROM zp WHERE at >= '2024-03-01'
 
 statement ok
 SET TIME ZONE 'America/New_York'
 
 query I
-SELECT k FROM zkv
+SELECT k FROM zpv
 ----
 1
 
 query I
-SELECT k FROM zkt
+SELECT k FROM zpt
 ----
 1
 
@@ -561,12 +582,12 @@ statement ok
 SET TIME ZONE 'UTC'
 
 query I
-SELECT k FROM zkv
+SELECT k FROM zpv
 ----
 1
 
 query I
-SELECT k FROM zkt
+SELECT k FROM zpt
 ----
 1
 

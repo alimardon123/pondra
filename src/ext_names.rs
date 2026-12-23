@@ -32,7 +32,7 @@ pub fn version(spec: &Spec) -> Result<Option<i64>> {
 /// Might `sql` name files? (A cheap test, before anything is parsed.)
 pub fn mentions(sql: &str) -> bool {
     static FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)'(s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(from|join|using)\s+'|\b(read_parquet|parquet_scan|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_arrow|read_delta|read_iceberg|delta_scan|iceberg_scan)\s*\(").expect("a regex")
+        crate::text::look(r"(?i)'(s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(from|join|using)\s+'|\b(read_parquet|parquet_scan|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_arrow|read_delta|read_iceberg|delta_scan|iceberg_scan)\s*\(")
     });
     FILES.is_match(sql)
 }
@@ -1017,7 +1017,9 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
                 (false, true) => lit(datafusion::common::ScalarValue::Null),
                 (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
             };
-            Ok(cast(value, f.data_type().clone()).alias(f.name()))
+            let value = cast(value, f.data_type().clone());
+            let value = if written(f) { crate::leaves::spelled(value, df.schema())?.data } else { value };
+            Ok(value.alias(f.name()))
         }).collect::<Result<Vec<_>>>()?;
         let df = df.select(typed)?;
         out = Some(match out {
@@ -1606,7 +1608,7 @@ mod tests {
         assert_eq!(types("m").await.field(0).data_type(), &DataType::Utf8, "one file's times name a zone, the other's don't");
         assert_eq!(types("f").await.field(0).data_type(), &zoned(TimeUnit::Millisecond));
 
-        let rows = read_files(&ctx, &[("mem:///z/a.csv", "", &[])], &schema, &of("z")).await.unwrap().collect().await.unwrap();
+        let rows = read_files(&ctx, &[("mem:///z/a.csv", "", &[][..])], &schema, &of("z")).await.unwrap().collect().await.unwrap();
         let at = rows[0].column(0).as_primitive::<TimestampSecondType>();
         assert_eq!(at.iter().collect::<Vec<_>>(), [Some(1_709_251_200), None, Some(1_709_244_000)]);
     }
@@ -1626,7 +1628,7 @@ mod tests {
         for option in ["columns", "types"] {
             let options = BTreeMap::from([(option.to_string(), "\"at\" TIMESTAMP, \"day\" DATE".to_string())]);
             let spec = Spec { urls: vec!["mem:///w/a.csv".to_string()], format: "csv".to_string(), options };
-            let rows = read_files(&ctx, &[("mem:///w/a.csv", "", &[])], &schema, &spec).await.unwrap().collect().await.unwrap();
+            let rows = read_files(&ctx, &[("mem:///w/a.csv", "", &[][..])], &schema, &spec).await.unwrap().collect().await.unwrap();
             let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
             let (at, day) = (rows.column(0).as_primitive::<TimestampMicrosecondType>(), rows.column(1).as_primitive::<Date32Type>());
             const MIDNIGHT: i64 = 1_709_251_200_000_000; // (2024-03-01 00:00:00)
