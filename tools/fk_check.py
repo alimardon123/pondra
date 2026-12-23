@@ -37,6 +37,9 @@ Allowed, each named in the report and counted; anything else is a difference:
                    round ends there, as above.
   ddl-after-writes the left refuses a change of a table's definition with 0A000, as its transaction has written rows
                    of the table that wait for COMMIT; the right takes it. Not a matter of keys. The round ends there.
+  at-once          the left ran a change of a table's definition in a transaction at once (its notice says so), and the
+                   transaction then ended without a COMMIT, or went back to a savepoint: the left keeps the change. The
+                   round ends there.
   memory, 40001    none: an out-of-memory (53200) or a serialization failure (40001) on either side is a difference,
                    a 40001 with one session being a bug.
 
@@ -74,6 +77,7 @@ ACTIONS = ["NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT", None] 
 DEFERS = [None, "DEFERRABLE INITIALLY DEFERRED", "DEFERRABLE"]
 CLASS23 = {"23502", "23503", "23505"}
 NEVER = {"40001", "53200"}
+NOTES = []  # the left side's notices since the last statement (`main`)
 LATE = {"CASCADE", "SET NULL", "SET DEFAULT"}
 COLS = ("id", "u", "a", "b")
 SELECT = "SELECT id, u, a, b FROM {} ORDER BY id"
@@ -252,7 +256,7 @@ def execute(conn, sql):
     try:
         cur = conn.execute(sql)
         rows = cur.fetchall() if cur.description else None
-        return {"ok": True, "count": cur.rowcount, "rows": rows}
+        return {"ok": True, "count": cur.rowcount, "rows": rows, "tag": cur.statusmessage}
     except psycopg.Error as e:
         if conn.closed:
             raise
@@ -301,7 +305,7 @@ class Round:
         self.conns, self.names, self.rnd, self.auto = conns, names, rnd, auto
         self.m, self.script = Model(), []
         self.counts, self.refused, self.rules = collections.Counter(), collections.Counter(), collections.Counter()
-        self.tx_n, self.last_refused = 0, False
+        self.tx_n, self.last_refused, self.at_once = 0, False, False
 
     def do(self, it):
         """Runs `it` on both servers, judges the answers and applies the agreed effect. Returns None, "ends" (the round
@@ -309,7 +313,9 @@ class Round:
         self.script.append(it)
         self.counts[it.op] += 1
         sql, was_tx = it.sql(), self.m.in_tx
+        NOTES.clear()
         L, R = [execute(c, sql) for c in self.conns]
+        self.at_once = was_tx and (self.at_once or any("ran at once" in n for n in NOTES))
         verdict = judge(it, L, R)
         if verdict in ("late?", "pending?"):
             if self.allowed(it, verdict, was_tx):
@@ -321,6 +327,9 @@ class Round:
             return "ends"
         if verdict not in ("ok", "refused", "codes"):
             return diff(verdict, sql, L, R)
+        if self.at_once and (it.op in ("rollback", "rollback_to") or it.op == "commit" and L.get("tag") != "COMMIT"):
+            self.rules["at-once"] += 1
+            return "ends"
         self.last_refused = verdict != "ok"
         if verdict == "codes":
             self.rules["codes"] += 1
@@ -803,6 +812,7 @@ def main(argv=None):
         left = A.left or stack.enter_context(pondra_node(A.program))
         right = A.right or stack.enter_context(postgres16(free_port()))
         conns = [psycopg.connect(d, autocommit=True) for d in (left, right)]
+        conns[0].add_notice_handler(lambda n: NOTES.append(n.message_primary or ""))
         try:
             bad = run_rounds(A, conns, tot, t0)
         finally:
