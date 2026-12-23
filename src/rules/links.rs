@@ -83,7 +83,14 @@ pub(crate) async fn look<H: Host>(link: &Link, keys: RecordBatch, found: &mut Ex
     Ok(held)
 }
 
-/// Each of `t`'s FOREIGN KEY links over `rows`, in order, as a write's rows meet them. For each link:
+/// The links of `t`, the table `name`, in the order a write's rows meet them: as they were made, but those that name the table itself
+/// and are enforced last. Such a link's rows may be held by rows of their own write, which another link may leave out (DROP ROW).
+pub(crate) fn in_order<'a>(t: &'a Table, name: &'a str) -> impl Iterator<Item = &'a Link> {
+    let last = move |l: &&Link| l.enforced && l.parent == name;
+    t.links.iter().filter(move |l| !last(l)).chain(t.links.iter().filter(last))
+}
+
+/// Each of `t`'s FOREIGN KEY links over `rows`, in order (`in_order`), as a write's rows meet them. For each link:
 /// 0. with `full`, a live row whose key is part NULL is bad from the start, asked of no one: Fail refuses at once, in
 ///    Postgres's MATCH FULL words.
 /// a. the candidates are the rows not marked `_deleted` (a NULL marker counts as not deleted) with every link column non-null;
@@ -93,13 +100,13 @@ pub(crate) async fn look<H: Host>(link: &Link, keys: RecordBatch, found: &mut Ex
 /// e. a candidate whose tuple isn't held is bad, and what its clause says follows: Fail refuses the write (23503, as Postgres
 ///    words it), Keep counts the bad rows, Drop counts them and leaves them out of `rows`, for the links after it too.
 ///
-/// A self-reference's row held only by a row of the same batch that this link then leaves out stays (there is no second
-/// pass). A self-reference of a write that spans batches waits for `write::settled`, which checks it over all the write's
+/// A self-reference that isn't enforced keeps a row held only by a row of the same batch that the link then leaves out (there is no
+/// second pass); an enforced one is asked after every link that leaves rows out (`in_order`). A self-reference of a write that spans batches waits for `write::settled`, which checks it over all the write's
 /// rows after the table's other links, so a row that breaks both is counted or left out under the other link (only step 0
 /// is done here). A key that waits for COMMIT (`Host::waits`) asks nothing here either, but a MATCH FULL half NULL still breaks it. The errors come before a key given twice (`keys::once`), which Postgres raises first, since its FOREIGN KEY checks
 /// run after the row: accepted.
 pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch, found: &mut Expected, host: &H) -> Result<RecordBatch> {
-    for link in &t.links {
+    for link in in_order(t, name) {
         let n = rows.num_rows();
         let gone = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).cloned();
         let deleted = |i: usize| gone.as_ref().is_some_and(|d| d.is_valid(i) && d.value(i));

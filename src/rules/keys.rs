@@ -3,6 +3,7 @@
 use super::Table;
 use anyhow::{bail, ensure, Result};
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::DataType;
 
 pub use crate::table_record::pkey;
 
@@ -112,33 +113,31 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
 /// change keep the key's new row. `among`'s key columns and `of`'s are compared by the wider of their types, as `=` compares
 /// them: a child's INT naming a DOUBLE key holds 5, and 5.7 is not 5.
 pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
-    use datafusion::arrow::array::ArrayRef;
-    use datafusion::arrow::datatypes::DataType;
-    use datafusion::arrow::row::{RowConverter, SortField};
-    let (mine, theirs) = (spelled(of, key)?, spelled(among, key)?);
     // (by the wider of the two types: cast to the narrower one, 5.7 would be 5)
-    let wide: Vec<DataType> = mine.iter().zip(&theirs).map(|(m, t)| if crate::casts::widens(m.data_type(), t.data_type()) { t.data_type().clone() } else { m.data_type().clone() }).collect();
-    let widened = |columns: Vec<ArrayRef>| columns.iter().zip(&wide).map(|(c, t)| Ok(datafusion::arrow::compute::cast(c, t)?)).collect::<Result<Vec<_>>>();
-    let (mine, theirs) = (widened(mine)?, widened(theirs)?);
-    let converter = RowConverter::new(wide.iter().cloned().map(SortField::new).collect())?;
-    let held: std::collections::HashSet<Box<[u8]>> = converter.convert_columns(&theirs)?.iter().map(|r| r.as_ref().into()).collect();
-    Ok(converter.convert_columns(&mine)?.iter().map(|r| Some(!held.contains(r.as_ref()))).collect())
+    let wider = |(m, t): (DataType, DataType)| if crate::casts::widens(&m, &t) { t } else { m };
+    let types = types_of(of, key)?.into_iter().zip(types_of(among, key)?).map(wider).collect();
+    Held::typed(std::slice::from_ref(among), key, types)?.absent(of)
 }
+
+/// The types `b`'s columns `key` are compared in (`spelled`), of none of its rows.
+fn types_of(b: &RecordBatch, key: &[String]) -> Result<Vec<DataType>> { Ok(spelled(&b.slice(0, 0), key)?.iter().map(|c| c.data_type().clone()).collect()) }
 
 /// The keys (the columns `key`) some rows hold, each value as `=` has it (`spelled`, as in `twice`), to ask of other rows whether
 /// theirs is among them. Made once, however many batches ask: a million rows ask in tens of milliseconds.
 pub struct Held<'a> {
     key: &'a [String],
-    types: Vec<datafusion::arrow::datatypes::DataType>,
+    types: Vec<DataType>,
     converter: datafusion::arrow::row::RowConverter,
     keys: std::collections::HashSet<Box<[u8]>, datafusion::common::hash_utils::RandomState>,
 }
 
 impl<'a> Held<'a> {
     /// The keys `among`'s rows hold, cast to the types `like`'s rows give theirs in.
-    pub fn of(among: &[RecordBatch], key: &'a [String], like: &RecordBatch) -> Result<Held<'a>> {
+    pub fn of(among: &[RecordBatch], key: &'a [String], like: &RecordBatch) -> Result<Held<'a>> { Held::typed(among, key, types_of(like, key)?) }
+
+    /// The keys `among`'s rows hold, cast to `types`, as those they are asked of are (`rows`).
+    fn typed(among: &[RecordBatch], key: &'a [String], types: Vec<DataType>) -> Result<Held<'a>> {
         use datafusion::arrow::row::{RowConverter, SortField};
-        let types: Vec<_> = spelled(like, key)?.iter().map(|a| a.data_type().clone()).collect();
         let converter = RowConverter::new(types.iter().cloned().map(SortField::new).collect())?;
         // (a seed of its own: keys chosen to meet in one slot can't make a lookup under the table's hold slow)
         let seed = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0);

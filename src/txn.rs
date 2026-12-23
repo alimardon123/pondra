@@ -2219,7 +2219,7 @@ async fn own_links(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String
     let all: Vec<Constraint> = serde_json::from_value(spec["constraints"].clone())?;
     // (an enforced key of its own is kept whole, whatever its parents are: left in the hidden entry it would mark its parent for
     // everyone, before COMMIT, as `links::marked` does)
-    let mut own = all.iter().any(|c| c.kind == crate::table_record::Kind::ForeignKey && c.enforced);
+    let mut own = all.iter().any(|c| c.is_held_link());
     for (written, _) in all.iter().filter(|c| c.on.is_some()).filter_map(|c| c.references.as_ref()) {
         let (other, parent) = crate::ddl::resolve(lake, written).await?;
         own |= other.is_none() && parent != name && own_in(lake, &parent).is_some();
@@ -2461,6 +2461,10 @@ async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Opti
     let Some((base, _)) = read_kept(lake, &name).await? else { return Ok(None) };
     let Some(link) = base.links().find(|c| c.name == constraint).cloned() else { return Ok(None) };
     let parent = link.references.map(|(p, _)| p).unwrap_or_default();
+    // (a NOT ENFORCED one, in a lake that a node of an older version may lead yet: it runs at once, as there)
+    if !link.enforced && crate::format::of(&lake.cat).await?.format < crate::format::ENFORCED {
+        return Ok(None);
+    }
     let kept = key_kept(lake, &name, Alter::Unlink { name: link.name, parent }).await?;
     Ok(kept.map(|()| j!({"table": name, "constraint": constraint, "dropped": true})))
 }
@@ -5725,7 +5729,7 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
     // (a keyed COPY's rows replace others the leader alone looks up: it looks for all of it then)
     let looked = match t.tables.values().any(|c| !c.loads.is_empty()) {
         true => BTreeMap::new(),
-        false => Box::pin(crate::links::looked(&app.lake, t.tables.iter().map(|(n, c)| (n.clone(), c.old.clone(), c.new.clone())).collect())).await.unwrap_or_default(),
+        false => Box::pin(crate::links::looked(&app.lake, t.tables.iter().map(|(n, c)| (n.as_str(), c.old.as_slice(), c.new.as_slice())).collect())).await.unwrap_or_default(),
     };
     let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), looked, shown: BTreeMap::new() };
     let sent = sent_to_leader(app, c).await;
@@ -6439,10 +6443,15 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             also.extend(crate::views::table_checked(&stored, c.shown.get(name).unwrap_or(name), &producer, &found)?);
             crate::rules::earliest(&mut parents, found.parents); // (the parents its statements read, the earliest: the rows' `Part::parents`)
         }
-        // (a key made here is proved whole below: the rows of a table made here say nothing of it, its entry hasn't the key yet)
-        parents.retain(|p, _| stored.links().any(|l| l.enforced && !keys.iter().any(|k| k.link.id == l.id) && l.references.as_ref().is_some_and(|(r, _)| r == p)));
+        // (a key made here is proved whole below, and this commit itself marks its parent: the rows say nothing of a parent no other key
+        // names. Every other one they read stays, one renamed since too: its old name is marked, which sends the rows back to look again)
+        let made_here = |l: &Constraint| keys.iter().any(|k| k.link.id == l.id);
+        let named_by = |p: &str, here: bool| stored.links().any(|l| l.enforced && made_here(l) == here && l.references.as_ref().is_some_and(|(r, _)| r == p));
+        parents.retain(|p, _| !named_by(p, true) || named_by(p, false));
         crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
-        if rules.links.iter().any(|l| l.enforced && l.held.defer != crate::table_record::Defer::Never) {
+        // (and a COPY's into a table that names itself: a row was held by any row of its batch, one that a later row of its key replaces too)
+        let again = |l: &crate::rules::Link| l.held.defer != crate::table_record::Defer::Never || (loading && l.parent == *name);
+        if rules.links.iter().any(|l| l.enforced && again(l)) {
             asked.insert(name.clone(), parents.clone());
         }
         crate::change::read_at(&mut p, name, parents);
@@ -6478,7 +6487,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // (a DEFERRABLE key's rows may never have been looked up, `Host::waits`: every such key's, whatever the transaction said of it,
     // as nothing it kept says which did, invariant 564. The rows of this commit's own parents count, those it takes away don't: above)
     if !asked.is_empty() {
-        for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| l.held.defer != crate::table_record::Defer::Never && !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
+        for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| (l.held.defer != crate::table_record::Defer::Never || l.parent == t) && !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
             let Some(mut all) = asked.remove(&child) else { continue };
             crate::rules::earliest(&mut all, parents);
             crate::change::read_at(&mut pending, &child, all);

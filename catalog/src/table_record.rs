@@ -213,6 +213,9 @@ impl Constraint {
     /// Is this an index in Postgres, as a table's key is, whose name is a relation's: an enforced UNIQUE. These are the
     /// constraints a write is checked against on the leader (`TableMeta::enforced`).
     pub fn is_checked_unique(&self) -> bool { self.enforced && self.kind == Kind::Unique }
+
+    /// Is this a FOREIGN KEY held on both its sides, as Postgres holds one (ADR-100): one that doesn't say NOT ENFORCED.
+    pub fn is_held_link(&self) -> bool { self.enforced && self.kind == Kind::ForeignKey }
 }
 
 /// How a FOREIGN KEY that Pondra enforces is held: what a change of its parent's row does to the rows that name it, when it is

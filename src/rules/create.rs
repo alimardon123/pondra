@@ -227,7 +227,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         // (a page's table: its writes don't yet carry what such checks find, so nothing would count or keep their rows)
         return Err(crate::codes::coded("0A000", format!("{}: EXPECT and ON VIOLATION DROP ROW checks are a node's table's for now", c.name)));
     }
-    if let Some(k) = d.constraints.iter().find(|k| k.kind == Kind::ForeignKey && k.enforced) {
+    if let Some(k) = d.constraints.iter().find(|k| k.is_held_link()) {
         // (its writes look in no other table)
         return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY Pondra enforces is a node's table's for now: write it on a node, or write NOT ENFORCED, which keeps {} as a fact", c.name, k.name)));
     }

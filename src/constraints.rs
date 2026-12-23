@@ -336,7 +336,12 @@ pub enum Change {
     AddRule(crate::rules::Expect),
     Rename { name: String, to: String }, // any of the table's, its key too
     /// `VALIDATE CONSTRAINT k`: a NOT VALID FOREIGN KEY's rows proved, so each write from then on needs no look (`apply`).
-    Validate { name: String },
+    /// `met`: the id of the key whose rows were proved before the lake's lock (`proved_first`); a sender's is never read.
+    Validate {
+        name: String,
+        #[serde(skip)]
+        met: Option<String>,
+    },
     /// `ALTER CONSTRAINT k [NOT] DEFERRABLE … | [NOT] ENFORCED` of a FOREIGN KEY: how it is checked (`apply`). None: as it is.
     Alter { name: String, defer: Option<crate::table_record::Defer>, enforced: Option<bool> },
 }
@@ -360,7 +365,7 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
             Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take PRIMARY KEY, UNIQUE, CHECK and FOREIGN KEY")),
             Err(e) => Err(e),
         },
-        ast::AlterTableOperation::ValidateConstraint { name } => Ok(Change::Validate { name: crate::text::ident(name) }),
+        ast::AlterTableOperation::ValidateConstraint { name } => Ok(Change::Validate { name: crate::text::ident(name), met: None }),
         ast::AlterTableOperation::RenameConstraint { old_name, new_name } => Ok(Change::Rename { name: crate::text::ident(old_name), to: crate::text::ident(new_name) }),
         ast::AlterTableOperation::DropConstraint { if_exists, name, .. } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists }),
         _ => return None,
@@ -450,7 +455,7 @@ pub(crate) async fn links_format(lake: &Lake, enforced: bool) -> Result<()> {
 /// (`txn::own_in`): one it made, altered or renamed is found, and one it dropped is not.
 pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut Constraint) -> Result<()> {
     use crate::codes::coded;
-    let enforced = c.kind == Kind::ForeignKey && c.enforced;
+    let enforced = c.is_held_link();
     if enforced {
         c.on = Some(OnViolation::Fail); // (as `foreign` reads it: a spec posted as JSON says what it likes; NOT VALID is `change`'s, kept as it is)
     }
@@ -653,9 +658,48 @@ pub(crate) async fn may_reference_in(lake: &Lake, stmt: &crate::write::Stmt, sco
 /// the new entry checks it, and a count at `lake.visible()` sees every row flushed before.
 async fn kept_then_settled(lake: &Lake, puts: Vec<(String, Vec<u8>)>) -> Result<()> {
     lake.cat.commit(puts, &[]).await?;
-    if let Some(to) = lake.to.get() {
-        to.block().await?; // (a flush through the sequencer: those before it are in)
+    settled(lake).await
+}
+
+/// The flushes sequenced before now are in: those that were on their way when a rule was kept, which didn't meet it.
+async fn settled(lake: &Lake) -> Result<()> {
+    match lake.to.get() {
+        Some(to) => to.block().await.map(|_| ()), // (a flush through the sequencer)
+        None => Ok(()),
     }
+}
+
+/// Refused (23503) if a row of `table` (its entry `m`) breaks its NOT VALID key `c`.
+async fn proves(lake: &Lake, table: &str, m: &TableMeta, c: &Constraint) -> Result<()> {
+    settled(lake).await?;
+    let named = c.named(&|s: &String| m.name_of(s).to_string());
+    match violations(lake, table, &named, lake.visible()).await?.unwrap_or_default() {
+        0 => Ok(()),
+        n => Err(broken_already(table, &c.name, c.references.as_ref().map_or("", |(p, _)| p.as_str()), n, true)),
+    }
+}
+
+/// VALIDATE CONSTRAINT's long part, on the leader before the lake's lock: a NOT VALID key's rows are looked at while every other
+/// statement, COMMIT and move goes on. Each row written since the key was kept has met it, so what holds now holds from here on:
+/// `apply` takes it for that key (`met`, its id). Whatever else is wrong with `d` is `apply`'s to say.
+pub(crate) async fn proved_first(lake: &Lake, mut d: crate::ddl::Ddl) -> Result<crate::ddl::Ddl> {
+    if let crate::ddl::Ddl::Constraint { table, change: Change::Validate { name, met } } = &mut d {
+        let Ok((None, at)) = crate::ddl::resolve(lake, table).await else { return Ok(d) };
+        let Some(m) = lake.cat.meta(&crate::store::table_key(&at)).await? else { return Ok(d) };
+        if let Some(c) = m.constraints.iter().find(|c| c.name == *name && c.is_held_link() && c.held.unproven) {
+            proves(lake, &at, &m, c).await?;
+            *met = Some(c.id.clone());
+        }
+    }
+    Ok(d)
+}
+
+/// Under the lake's lock: `table`'s FOREIGN KEY `name`, whose rows were all looked at, says so (`Held::unproven`).
+async fn proven(lake: &Lake, table: &str, name: &str) -> Result<()> {
+    let key = crate::store::table_key(table);
+    let mut m = lake.cat.get::<TableMeta>(&key).await?.ok_or_else(|| anyhow::anyhow!("no table {table}"))?;
+    m.constraints.iter_mut().filter(|c| c.name == name).for_each(|c| c.held.unproven = false);
+    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
     Ok(())
 }
 
@@ -787,6 +831,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             // (the link an ALTER made enforced, as it was: what a refusal or a cancelled ALTER puts back, `unnamed_or`)
             let back = before.constraints.iter().find(|k| k.name == name).cloned();
             m.constraints.push(Constraint { columns: stored, ..c.clone() });
+            if let (true, Some(k)) = (c.is_held_link(), m.constraints.last_mut()) {
+                k.held.unproven = true; // (until its rows are looked at, below: a leader that dies meanwhile leaves a NOT VALID key, never one that says what it isn't)
+            }
             if c.on.is_some() {
                 links_format(lake, c.enforced).await?; // (an older node would write past it)
                 let found: Vec<crate::rules::Expect> = m.to_rules()?.links.into_iter().filter(|l| l.rule.name == name).map(|l| l.rule).collect();
@@ -824,6 +871,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 }
                 let n = found?;
                 if n == 0 {
+                    if c.enforced {
+                        proven(lake, table, &name).await?;
+                    }
                     return Ok(serde_json::json!({"table": table, "constraint": name}));
                 }
                 let parent = c.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
@@ -872,7 +922,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             }
             serde_json::json!({"table": table, "constraint": name, "renamed": to})
         }
-        Change::Validate { name } => {
+        Change::Validate { name, met } => {
             let short = table.rsplit('.').next().unwrap_or(table);
             if !taken(table, &m, &name) {
                 return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{short}\" does not exist")));
@@ -881,18 +931,14 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             let found = m.constraints.iter().find(|c| c.name == name).cloned();
             match found {
                 // (a NOT VALID key's rows are proved now: every row written since met it, from the commit that kept it, so none is looked at again)
-                Some(c) if c.kind == Kind::ForeignKey && c.enforced && c.held.unproven => {
-                    let named = c.named(&|s: &String| m.name_of(s).to_string());
-                    let n = violations(lake, table, &named, lake.visible()).await?.unwrap_or_default();
-                    if n > 0 {
-                        return Err(broken_already(table, &name, c.references.as_ref().map_or("", |(p, _)| p.as_str()), n, true));
+                Some(c) if c.is_held_link() && c.held.unproven => {
+                    if met != Some(c.id.clone()) {
+                        proves(lake, table, &m, &c).await?;
                     }
-                    if let Some(k) = m.constraints.iter_mut().find(|k| k.name == name) {
-                        k.held.unproven = false;
-                    }
-                    serde_json::json!({"table": table, "constraint": name})
+                    proven(lake, table, &name).await?;
+                    return Ok(serde_json::json!({"table": table, "constraint": name}));
                 }
-                Some(c) if c.kind == Kind::ForeignKey && c.enforced => serde_json::json!({"table": table, "constraint": name}),
+                Some(c) if c.is_held_link() => serde_json::json!({"table": table, "constraint": name}),
                 Some(c) if c.kind == Kind::ForeignKey => return Err(crate::codes::coded("42809", "cannot validate NOT ENFORCED constraint")),
                 Some(_) => return Err(not_fk()),
                 None if is_key(table, &m, &name) => return Err(not_fk()),
@@ -1031,7 +1077,7 @@ pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
     if let crate::ddl::Ddl::Constraint { change: Change::Add(k, _), .. } = &*d {
         crate::links::permanent(k)?;
         if k.on.is_some() {
-            links_format(lake, k.kind == Kind::ForeignKey && k.enforced).await?;
+            links_format(lake, k.is_held_link()).await?;
         }
     }
     // (an ALTER that makes a link enforced asks the format an enforced key needs, as an ADD does)
@@ -1343,6 +1389,8 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
         let replaced = crate::txn::replaced_since(lake, table, &meta.logical_ref(), &batch, found).await?;
         if keeps {
             own.insert(table.to_string(), crate::links::as_kept(&meta, &replaced, std::slice::from_ref(&batch))?);
+            // (a table that names itself: its node held a row by any row of the batch, one that a later row of its key replaces too)
+            crate::links::again(lake, &own, &|t, l| l.parent == t).await?;
         }
         if meta.taken_back {
             old = replaced;

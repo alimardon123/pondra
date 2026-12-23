@@ -319,7 +319,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 }
             }
             if constraints.iter().any(|c| c.on.is_some()) {
-                crate::constraints::links_format(lake, constraints.iter().any(|c| c.kind == crate::table_record::Kind::ForeignKey && c.enforced)).await?; // (an older node would write past them)
+                crate::constraints::links_format(lake, constraints.iter().any(|c| c.is_held_link())).await?; // (an older node would write past them)
             }
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
@@ -1506,7 +1506,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         crate::links::permanent(k)?;
     }
     if !c.temporary && d.constraints.iter().any(|k| k.on.is_some()) {
-        crate::constraints::links_format(from, d.constraints.iter().any(|c| c.kind == crate::table_record::Kind::ForeignKey && c.enforced)).await?; // (asked here too: a leader from before would keep them unchecked)
+        crate::constraints::links_format(from, d.constraints.iter().any(|c| c.is_held_link())).await?; // (asked here too: a leader from before would keep them unchecked)
     }
     if let Some(f) = table_format {
         spec["table_format"] = f.into();
@@ -2705,7 +2705,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
     let live: Vec<(&str, &str, &str)> = meta.live().collect(); // (stored name, SQL name, type)
     let stored = |n: &str| -> Result<String> { Ok(rules.column(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?.stored.clone()) };
     let mut seen = crate::rules::Expected::default(); // (what the parents were read as of, over every link: `Checked::add`)
-    for l in rules.links.iter().filter(|l| l.parent == table) {
+    for l in crate::rules::links::in_order(rules, table).filter(|l| l.parent == table) {
         // (the files hold stored names, one column once even when a link names it on both sides)
         let mut read: Vec<(String, DataType)> = vec![];
         for n in l.columns.iter().chain(&l.keys) {
@@ -5607,6 +5607,7 @@ pub(crate) async fn apply_once(lake: &Lake, lock: &crate::lake_lock::LakeLock, d
     if let crate::ddl::Ddl::GiveOut { name, format } = &d {
         return crate::ddl::give_out(lake, lock, name, format, &by.user()).await; // (it takes the lock for its purge and its commit: `ddl::give_out`)
     }
+    let d = crate::constraints::proved_first(lake, d).await?;
     let _guard = lock.lock().await;
     let mark = once_mark(job, &d);
     if let Some(p) = &mark {
