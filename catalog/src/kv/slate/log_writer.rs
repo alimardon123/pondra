@@ -353,6 +353,15 @@ impl Kv for LogWriter {
         }
     }
 
+    /// (Before the store is open the log's file goes out at once anyway, and there is nothing to fold it into.)
+    fn hurry(&self) {
+        if let Some(whole) = self.whole.get() {
+            whole.hurry();
+        }
+    }
+
+    fn unfolded(&self) -> u64 { self.whole.get().map_or(0, |whole| whole.unfolded()) }
+
     fn crowded(&self) -> bool {
         match self.whole.get() {
             Some(whole) => whole.crowded(),

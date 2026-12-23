@@ -1819,7 +1819,7 @@ async fn a_task_graph_through_a_leader_stop_writes_each_row_once() {
         assert!(started.is_ok(), "seed {seed}: EXECUTE TASK froot on member 2 was refused: {started:?}\n{}", c.met());
         c.faults(0).stop_at("after_commit", 0.5); // (each commit member 1 makes while the graph runs may stop it there)
         let found = std::cell::Cell::new(None);
-        c.until("a member that is up leads and has freport ok", Duration::from_secs(120), || async {
+        let ended = c.until("a member that is up leads and has freport ok", Duration::from_secs(120), || async {
             for m in 0..3 {
                 if !c.up(m) || c.role(m).await.as_deref() != Some("leader") {
                     continue;
@@ -1832,8 +1832,14 @@ async fn a_task_graph_through_a_leader_stop_writes_each_row_once() {
             }
             false
         })
-        .await
-        .unwrap();
+        .await;
+        if let Err(e) = ended {
+            for m in (0..3).filter(|m| c.up(*m)) {
+                let (runs, flog) = (c.sql(m, "SELECT * FROM pondra.runs").await, c.sql(m, "SELECT * FROM flog").await);
+                eprintln!("member {}, {:?}: runs {runs:?}; flog {flog:?}", m + 1, c.role(m).await);
+            }
+            panic!("seed {seed}: {e}\n{}", c.met());
+        }
         let lead = found.get().unwrap_or_else(|| panic!("seed {seed}: no leader found\n{}", c.met()));
         let flog = c.sql(lead, "SELECT task, v FROM flog ORDER BY task").await.unwrap();
         let ran = || async { c.sql(lead, "SELECT id, status FROM pondra.runs WHERE routine IN ('froot', 'fload', 'freport') ORDER BY id").await.map(|r| rows(&r).iter().map(|r| format!("{} {}", r["id"], r["status"])).collect::<Vec<_>>()) };
@@ -2281,6 +2287,85 @@ async fn a_takeover_under_a_steady_load_replays_little_of_the_catalogs_log() {
         assert!(flushes as f64 >= (secs / 3.5).floor(), "seed {seed}: the leader flushed its catalog {flushes} times in {secs:.1} s of {n} commits: a flush a few seconds at most under a load\n{}", met());
         assert!(most <= 2, "seed {seed}: a WAL file the new leader read {most} times: once in looking for the log's end, once in its replay, at most\n{}", met());
         println!("seed {seed}: {n} commits in {secs:.1} s, {flushes} catalog flushes; killed, the follower led {:.1} s on, reading {} WAL files in {} calls", led.unwrap().as_secs_f64(), reads.len(), reads.values().sum::<usize>());
+    }
+}
+
+/// A steady load of small writes costs the bucket few writes besides its log's: the catalog is flushed by its log's files, which the
+/// commits made during one PUT share, not by its commits (`Catalog::checkpoint_due`: each second before, from 32 commits a second),
+/// and a round's few rows are folded into one file, not one a node (`tier::FOLD_EACH`).
+#[tokio::test(start_paused = true)]
+async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.set_setting("PONDRA_ACK", "auto"); // (`pondra serve`'s own: from three nodes on, copies acknowledge)
+        c.set_setting("PONDRA_REPLICAS", "2");
+        c.set_start(|s| s.tier_secs = 10.0);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE events (writer BIGINT, seq BIGINT)").await.unwrap();
+        for m in 1..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader knows the three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap();
+        (0..3).for_each(|m| c.faults(m).far(Duration::from_millis(200))); // (from now on each call is listed: `Faults::trips`)
+        tokio::time::sleep(Duration::from_secs(5)).await; // (the followers counted by then: their copies acknowledge, `Catalog::set_members`)
+        let (began, load) = (crate::clock::now(), Duration::from_secs(40));
+        let writer = |w: usize| {
+            let c = &c;
+            async move {
+                let mut n = 0;
+                while began.elapsed() < load {
+                    c.sql(w % 3, &format!("INSERT INTO events VALUES ({w}, {n})")).await.unwrap();
+                    n += 1;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                n
+            }
+        };
+        let commits: usize = futures::future::join_all((0..6).map(writer)).await.iter().sum();
+        let trips: Vec<String> = (0..3).flat_map(|m| c.faults(m).trips(began)).collect();
+        let puts = |what: &str| trips.iter().filter(|t| ["Put", "Create"].iter().any(|call| t.contains(&format!("{call} lake/{what}")))).count();
+        let (log, flushes, files) = (puts("catalog/wal/"), puts("catalog/compacted/"), puts("data/events/"));
+        println!("seed {seed}: {commits} commits in {load:?}: {log} log files, {flushes} catalog files, {files} of the table's");
+        assert!(commits as u64 > 32 * load.as_secs(), "seed {seed}: {commits} commits: fewer than would have flushed the catalog each second");
+        assert!((20..=60).contains(&log), "seed {seed}: {log} files of the catalog's log in {load:?}: about one a second\n{}", trips.join("\n"));
+        assert!((1..=14).contains(&flushes), "seed {seed}: {flushes} catalog files in {load:?}: one in five seconds, and their merges\n{}", trips.join("\n"));
+        assert!((1..=5).contains(&files), "seed {seed}: {files} files of the table in {load:?}: one a round\n{}", trips.join("\n"));
+    }
+}
+
+/// What waits for the bucket has its log written at once, not at the log's next second (`Kv::hurry`): a write whose followers
+/// died a moment ago, still counted, and one whose session asked for durable acks. Each a PUT away or two, 200 ms each: the one
+/// under way, and its own.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_waits_for_the_bucket_has_its_log_written_at_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.set_setting("PONDRA_ACK", "auto");
+        c.set_setting("PONDRA_REPLICAS", "2");
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        for m in 1..3 {
+            c.start(m).await.unwrap();
+        }
+        c.until("the leader knows the three", Duration::from_secs(30), || async { c.known(0).await == 3 }).await.unwrap();
+        c.faults(0).far(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_secs(5)).await; // (the followers counted by then, `Catalog::set_members`)
+        let took = |sql: &'static str| {
+            let c = &c;
+            async move {
+                let asked = crate::clock::now();
+                c.sql(0, sql).await.unwrap();
+                asked.elapsed()
+            }
+        };
+        let held = took("INSERT INTO t VALUES (1)").await;
+        assert!(held < Duration::from_millis(100), "seed {seed}: {held:?}: acknowledged by its followers' copies, before the bucket could");
+        (1..3).for_each(|m| c.kill(m));
+        for sql in ["INSERT INTO t VALUES (2)", "INSERT INTO t VALUES (3)", "INSERT INTO t VALUES (4)"] {
+            let alone = took(sql).await;
+            assert!((Duration::from_millis(200)..Duration::from_millis(600)).contains(&alone), "seed {seed}: {sql}: {alone:?} with no follower left to hold it");
+        }
+        assert_eq!(count(&c, 0, "t").await, Some(4), "seed {seed}");
     }
 }
 
@@ -3072,6 +3157,7 @@ async fn a_spread_statement_has_one_now() {
         c.sql(0, "CREATE TABLE made (k BIGINT, at TIMESTAMPTZ)").await.unwrap();
         c.sql(0, "ALTER TABLE made ALTER COLUMN at SET DEFAULT now()").await.unwrap();
         for (i, q) in ["SELECT k, now() FROM t", "SELECT k % 500, now() FROM t GROUP BY 1", "(k) SELECT k FROM t", "(k) SELECT k % 500 FROM t GROUP BY 1"].into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(1)).await; // (a statement takes no time here: each a `now()` of its own)
             answered(&c, "/sql?spread=1", &format!("INSERT INTO made {q}")).await;
             let times = c.sql(0, "SELECT count(DISTINCT at) AS n FROM made").await.unwrap();
             assert_eq!(rows(&times)[0]["n"], i + 1, "seed {seed}: {q}");

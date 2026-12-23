@@ -64,6 +64,11 @@ impl LogPass {
 /// Rows a fold takes of a table's log at most: its memory is bounded, and its caller repeats.
 const FOLD_ROWS: u64 = 4_000_000;
 
+/// The log's bytes (Arrow IPC, compressed) worth a file of their own: a fold of fewer is one node's, one file. Shared out over
+/// the nodes whatever its size, a few thousand rows a round were a tiny file a node, each a write to the bucket and one more
+/// to merge. (Rows that compress to almost nothing are one node's too, `FOLD_ROWS` of them at most: about a second's work.)
+const FOLD_EACH: u64 = 8 << 20;
+
 /// Tier one table's log up to segment `hwm`, at most `FOLD_ROWS` at a time (the caller repeats). The leader only decides
 /// and commits: the data work (reading the log and files, writing Parquet) is dealt out to the live `nodes` as jobs, SPMD
 /// style. Returns the rows tiered and whether it's done.
@@ -152,12 +157,12 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     if hwm <= meta.tiered {
         return Ok(None);
     }
-    let (mut segs, mut n, mut first_ms) = (vec![], 0, None); // (segment, this table's rows in it), up to FOLD_ROWS
+    let (mut segs, mut n, mut bytes, mut first_ms) = (vec![], 0, 0, None); // (segment, this table's rows in it), up to FOLD_ROWS
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
         first_ms.get_or_insert(seg.ts_ms);
-        let rows = seg.parts.get(table).map_or(0, |p| p.iter().map(|p| p.2).sum());
+        let (len, rows) = seg.parts.get(table).map_or((0, 0), |p| p.iter().fold((0, 0), |(len, rows), p| (len + p.1, rows + p.2)));
         segs.push((key[2..].parse::<u64>()?, rows));
-        n += rows;
+        (n, bytes) = (n + rows, bytes + len);
         if n >= FOLD_ROWS {
             break;
         }
@@ -165,7 +170,7 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     if n == 0 {
         return Ok(None); // nothing new for this table (`expire` moves its mark along)
     }
-    // The log's rows as new files, one range of segments per node. Keyed tables keep one row per
+    // The log's rows as new files, one range of segments per node (or fewer, `FOLD_EACH`). Keyed tables keep one row per
     // key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
     let mut meta = meta.clone(); // (as it will be once this landed)
@@ -189,10 +194,11 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
             }),
         };
     }
+    let share = (nodes.len() as u64).min(bytes.div_ceil(FOLD_EACH));
     let (mut jobs, mut from, mut acc, mut done) = (vec![], meta.tiered, 0, 0);
     for &(seg, r) in &segs {
         acc += r;
-        if acc * nodes.len() as u64 >= n * (jobs.len() as u64 + 1) || seg == upto {
+        if acc * share >= n * (jobs.len() as u64 + 1) || seg == upto {
             jobs.push(Job::new(table, &meta, Kind::Fold { after: from, upto: seg, rows: acc - done }));
             (from, done) = (seg, acc);
         }
