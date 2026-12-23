@@ -10,6 +10,7 @@ answer base
 moment base
 nested base
 united base
+sorts base
 any_of base
 order_keys base
 extremes base

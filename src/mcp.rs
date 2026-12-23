@@ -6,6 +6,7 @@
 //! A session: `initialize` gives the client an `Mcp-Session-Id`, and the tool calls that send it
 //! back share one session, so a `write` of `BEGIN` is a transaction the next calls are in, until
 //! `COMMIT`, `ROLLBACK`, or `DELETE /mcp` with the id (`txn.rs`, `temp.rs`).
+use pondra_base::sorts::Sorts;
 use crate::statement::{App, Session};
 use anyhow::Result;
 use axum::body::Bytes;
@@ -370,7 +371,7 @@ async fn procedures(app: &App, scope: &crate::auth::Scope) -> Vec<Value> {
                    None => format!("A job this lake's owner wrote: the stored procedure {name}, LANGUAGE {}: CALL {name}(…)", r.language),
                }})
     }).collect();
-    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    out.order_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     out
 }
 

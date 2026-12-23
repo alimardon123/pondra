@@ -2,6 +2,7 @@
 //! FROM first, files by name, …), generic over what it asks of where it runs (`Host`). A node is a host
 //! (`host.rs`), and so is a browser page (`page.rs`). Each pass runs once a statement or once a name.
 
+use pondra_base::sorts::Sorts;
 use crate::codes::Places;
 use crate::ext_names::Attached;
 use crate::expander::{Kind, Routine};
@@ -285,7 +286,7 @@ impl Trees {
             panic!("tree passes {} and {} both take order {}", other.name, pass.name, pass.order);
         }
         self.all.push(pass);
-        self.all.sort_by_key(|p| p.order);
+        self.all.order_by_key(|p| p.order);
     }
 
     /// The passes, in the order the front runs them.

@@ -5,6 +5,7 @@
 //! position deletes and deletion vectors by position (`scan.rs`), equality deletes against files
 //! older than them. Columns are matched by field id (renamed columns read right), or by the
 //! table's name mapping. A feature not handled here is refused by name.
+use pondra_base::sorts::Sorts;
 use crate::scan::{Delete, Outside};
 use crate::store::{DataFile, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
@@ -414,7 +415,7 @@ pub async fn resolve_metadata(lake: &Lake, url: &str, at: &str, meta: &Value, op
         d.outside = (lineage || !deletes.is_empty() || !equality.is_empty() || !constants.is_empty()).then(|| Box::new(Outside { values: vec![], deletes, rows: Some(d.rows), seq: Some(*seq), first_row: *first, guessed: false, columns: vec![], constants }));
         files.push(d);
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.order_by(|a, b| a.path.cmp(&b.path));
     out.files = files;
     Ok(out)
 }

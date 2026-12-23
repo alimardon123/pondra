@@ -17,12 +17,12 @@
 //!   taken in the order the rows came in, and for the rows a LIMIT then dropped too. A sort by the numbers themselves stays.
 //!   `numbers_in_order.rs` keeps the rows in that order till they're numbered.
 
-use crate::optimize::{any_in, any_step, expr_up, exprs_mapped, plans_told, wants, Looks};
+use crate::optimize::{any_in, any_step, expr_children, expr_up, exprs_mapped, plans_told, wants, Looks};
 use datafusion::arrow::array::{Array, AsArray, Int64Array, ListArray, UInt64Array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{internal_err, Column, DFSchema, Result, TableReference};
 use datafusion::functions_nested::{extract::array_element_udf, make_array::make_array};
 use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
@@ -195,7 +195,7 @@ fn numbered(e: Expr, taken: &mut Taken, all: Option<(&Taken, usize)>) -> Result<
         Expr::ScalarFunction(f) if matches!(f.func.name(), "coalesce" | "nvl" | "ifnull") => return first_there(f, taken, all),
         _ => {}
     }
-    let e = e.map_children(|c| numbered(c, taken, all).map(Transformed::yes)).data()?;
+    let e = expr_children(e, &mut |c| numbered(c, taken, all).map(Transformed::yes)).data()?;
     let (name, at) = if let Some((f, name)) = call(&e, "nextval") {
         (name, taken.take(name, &f.func, Count { sure: 1, maybe: vec![] }))
     } else if let Some((_, name)) = call(&e, "currval") {
@@ -345,7 +345,7 @@ fn rows_in_turn(mut v: Values, step: usize) -> Result<LogicalPlan> {
         }
         all.0.push(Of { count, ..o.clone() });
     }
-    let calls: Vec<bool> = (0..v.schema.fields().len()).map(|c| v.values.iter().any(|row| row[c].exists(|e| Ok(call(e, "nextval").is_some() || call(e, "currval").is_some())).unwrap_or(true))).collect();
+    let calls: Vec<bool> = (0..v.schema.fields().len()).map(|c| v.values.iter().any(|row| any_in(&row[c], &mut |e| call(e, "nextval").is_some() || call(e, "currval").is_some()))).collect();
     let mut taken = Taken::default();
     for (at, row) in v.values.iter_mut().enumerate() {
         for e in row.iter_mut() {
@@ -387,7 +387,7 @@ fn sorted_first(s: &Sort) -> Result<Option<LogicalPlan>> {
     let later: Vec<bool> = p.expr.iter().map(takes).collect();
     let numbers = p.schema.columns().into_iter().zip(&later).filter(|(_, later)| **later).map(|(c, _)| c).collect::<Vec<_>>();
     let reads = |e: &Expr| e.column_refs().into_iter().any(|c| numbers.contains(c));
-    let outer = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)))).unwrap_or(true);
+    let outer = |e: &Expr| any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)));
     if numbers.is_empty() || s.expr.iter().any(|k| reads(&k.expr)) || p.expr.iter().zip(&later).any(|(e, later)| *later && outer(e)) {
         return Ok(None);
     }

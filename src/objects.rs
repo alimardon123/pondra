@@ -3,6 +3,7 @@
 //! (`Op`). Comments are kept apart (`cm/{family}/{name}`, and follow a rename or go with a drop, from `ddl::apply`). The kinds
 //! themselves, their prefixes and the registry's `kinds` section are in `kinds.rs`, which this module re-exports.
 //! A new kind is an entry in the registry's kinds section and, for a new family, its lister in `Listers`, registered by the extension that owns the kind.
+use pondra_base::sorts::Sorts;
 use crate::branch::{Bases, BASES};
 /// The catalog's one listing (step 13-1): every table and view of a lake and those attached to it, as a scope may see them,
 /// with the lake each is in and what each holds. A door serves it from here (step 13-10's gate, `tools/layers.py`).
@@ -160,7 +161,7 @@ pub(crate) async fn listing(lake: &Lake, scope: &Scope, form: Form) -> Result<Ve
             families.push(k.family);
         }
     }
-    listers.sort_by_key(|l| families.iter().position(|f| *f == l.family).unwrap_or(usize::MAX));
+    listers.order_by_key(|l| families.iter().position(|f| *f == l.family).unwrap_or(usize::MAX));
     // (`Made` reads only the families a project declares a kind of: no database's, share's or provider's record is read for it)
     listers.retain(|l| form != Form::Made || declared(l.family));
     let mut all = vec![];
@@ -748,7 +749,7 @@ pub enum Op {
 /// The kind words a statement names (`materialized view`, `column`, …), longest first.
 static KIND_WORDS: LazyLock<String> = LazyLock::new(|| {
     let mut words: Vec<&str> = all_kinds().map(|k| k.name).chain(["column"]).collect();
-    words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    words.order_by_key(|w| std::cmp::Reverse(w.len()));
     words.iter().map(|w| w.replace(' ', r"\s+")).collect::<Vec<_>>().join("|")
 });
 

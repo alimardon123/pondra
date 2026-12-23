@@ -10,6 +10,7 @@
 //! A table that needs nothing of a Delta reader is answered in the protocol's Parquet form (every
 //! client reads it); one with deletion vectors or renamed columns only to a client that reads
 //! Delta's (`responseformat=delta`): never handed out as files that would show deleted rows.
+use pondra_base::sorts::Sorts;
 use crate::byte_range;
 use crate::objects::SharedVersion;
 use crate::statement::App;
@@ -337,7 +338,7 @@ async fn files(app: &App, c: &Caller, t: &Shared, log: &dyn SharedVersion, delta
     let parts = if t.partitions.is_empty() { None } else { Some(crate::shares::file_partitions(&app.lake, &t.table).await.map_err(internal)?) };
     let named = physical_names(log.metadata());
     let mut adds: Vec<&Value> = log.live();
-    adds.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str())); // (one order, every time)
+    adds.order_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str())); // (one order, every time)
     let (mut keys, mut kept, mut rows) = (vec![], vec![], 0u64);
     for add in adds {
         let key = log.key(add);

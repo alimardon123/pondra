@@ -8,12 +8,13 @@
 use std::collections::BTreeSet;
 
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Column, DFSchema, DataFusionError, Dependency, JoinType, Result};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::logical_plan::{Aggregate, Distinct, FetchType, SkipType, Window};
 use datafusion::logical_expr::{Expr, LogicalPlan, SortExpr, WindowFrameUnits, WindowFunctionDefinition};
 
+use crate::optimize::expr_seen;
 use crate::outer_rows::exactly;
 use crate::pushed::{open, subquery};
 use crate::sql_order::UNORDERED;
@@ -115,7 +116,7 @@ fn reads<'e>(exprs: impl IntoIterator<Item = &'e Expr>) -> Result<Option<Columns
     let (mut out, mut same) = (Columns::new(), true);
     for e in exprs {
         same &= !e.is_volatile();
-        e.apply(|e| {
+        expr_seen(e, &mut |e| {
             if let Expr::Column(c) = e {
                 out.insert(c.clone());
             } else if let Some(s) = subquery(e) {

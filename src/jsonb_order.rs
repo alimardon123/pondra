@@ -21,7 +21,7 @@ use crate::pg_json_make::{as_text, is_json_field, jsonb_text, parse, text_at, wr
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, ListArray, StringBuilder};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use pondra_base::columnar::{function, with_field};
@@ -80,7 +80,7 @@ fn integer(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !to_integer(&e).is_some_and(|x| x.to_field(schema).is_ok_and(|(_, f)| f.data_type().is_string() && is_json_field(&f))) {
         return Ok(Transformed::no(e));
     }
-    e.map_children(|x| Ok(Transformed::yes(INTEGER.call(vec![x]))))
+    crate::optimize::expr_children(e, &mut |x| Ok(Transformed::yes(INTEGER.call(vec![x]))))
 }
 
 fn whole(text: &str) -> Cow<'_, str> {

@@ -1,4 +1,5 @@
 //! Planning rules Pondra adds to DataFusion's, and the engine settings it starts from.
+use pondra_base::sorts::Sorts;
 use datafusion::arrow::datatypes::{i256, DataType, Field};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, NullEquality, Result, ScalarValue};
@@ -742,6 +743,11 @@ pub(crate) fn expr_down(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> 
     e.transform_down(f)
 }
 
+/// Each expression right under `e` given to `f`.
+pub(crate) fn expr_children(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
+    e.map_children(f)
+}
+
 /// Each of `plan`'s inputs given to `f`.
 pub(crate) fn inputs_mapped(plan: LogicalPlan, f: &mut PlanStep) -> Result<Transformed<LogicalPlan>> {
     plan.map_children(f)
@@ -752,19 +758,49 @@ pub(crate) fn subqueries_mapped(plan: LogicalPlan, f: &mut PlanStep) -> Result<T
     plan.map_subqueries(f)
 }
 
+/// `e` and each expression inside it given to `f`, the outer first, until it says to stop.
+pub(crate) fn expr_seen(e: &Expr, f: &mut dyn FnMut(&Expr) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+    e.apply(f)
+}
+
+/// Each of `plan`'s own expressions (not its inputs') given to `f`, until it says to stop.
+pub(crate) fn exprs_seen(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+    plan.apply_expressions(f)
+}
+
 /// Whether `f` holds for `e` or any expression inside it.
 pub(crate) fn any_in(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
-    e.exists(|e| Ok(f(e))).unwrap_or(false)
+    any_told(e, &mut |e| Ok(f(e))).unwrap_or(false)
+}
+
+/// `any_in` of an `f` that may fail.
+pub(crate) fn any_told(e: &Expr, f: &mut dyn FnMut(&Expr) -> Result<bool>) -> Result<bool> {
+    let mut any = false;
+    expr_seen(e, &mut |e| {
+        any = f(e)?;
+        Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(any)
 }
 
 /// Whether `f` holds for any of `plan`'s own expressions (not its inputs') or any expression inside one.
 pub(crate) fn any_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
     let mut any = false;
-    let _ = plan.apply_expressions(|e| {
+    let _ = exprs_seen(plan, &mut |e| {
         any = any_in(e, f);
         Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     any
+}
+
+/// Each expression of each step of `plan`, its subqueries' too, given to `f`, those inside another too.
+pub(crate) fn every_expr(plan: &LogicalPlan, f: &mut dyn FnMut(&Expr)) {
+    any_step(plan, &mut |p| {
+        any_expr(p, &mut |e| {
+            f(e);
+            false
+        })
+    });
 }
 
 /// Whether `f` holds for a step of `plan`, its subqueries' steps too: the one read-only step walk the looks share.
@@ -827,6 +863,11 @@ pub(crate) fn execs_down(plan: Arc<dyn ExecutionPlan>, f: &mut ExecStep) -> Resu
 /// A physical expression rewritten bottom-up by `f`.
 pub(crate) fn values_up(e: Arc<dyn PhysicalExpr>, f: &mut (dyn FnMut(Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> + '_)) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     e.transform_up(f)
+}
+
+/// Whether `f` holds for the physical expression `e` or any inside it.
+pub(crate) fn any_value(e: &Arc<dyn PhysicalExpr>, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> bool) -> bool {
+    e.exists(|e| Ok(f(e))).unwrap_or(true)
 }
 
 /// Whether `f` holds for the physical plan `plan` or any plan under it: the one read-only walk the physical looks share.
@@ -1622,7 +1663,7 @@ fn cheap_first(e: &Expr, schema: &DFSchema) -> Expr {
     match e {
         Expr::BinaryExpr(b) if b.op == Operator::And => {
             let mut parts: Vec<_> = split_conjunction(e).into_iter().map(|p| cheap_first(p, schema)).collect();
-            parts.sort_by_key(|p| cost(p, schema)); // stable: equal costs keep their order
+            parts.order_by_key(|p| cost(p, schema)); // stable: equal costs keep their order
             conjunction(parts).expect("at least two conditions")
         }
         Expr::BinaryExpr(b) if b.op == Operator::Or => any_of(split_binary(e, Operator::Or).into_iter().map(|p| cheap_first(p, schema)).collect()),

@@ -1,6 +1,7 @@
 //! The session every query starts from, in every build: DataFusion's, with Pondra's rules, planners and the
 //! functions that need no lake (Spark's, JSON's, `sum` over DOUBLE, …). A node adds its own (`Lake::made`); a page
 //! uses it as it is, so both plan a query alike (designs/l2-b4-front-and-web.md).
+use pondra_base::sorts::Sorts;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, StringArray, StringBuilder, UnionArray};
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -450,7 +451,7 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
     // (and the names refused where they are called, with what each says: none is a function, a test checks)
     let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.names()).filter(|n| n.kind == crate::refusals::Named::Function);
     rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code, "about": null, "example": null})));
-    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    rows.order_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     rows
 }
 
@@ -893,24 +894,16 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
 /// (`statement_timestamp()` is planned as `now()`; 12-20 audit M2). By name: a user's Python function is planned as
 /// Volatile whatever it says, and its own word is its routine's (`App::remembered`).
 pub(crate) fn moving_in(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::functions::datetime::{current_date::CurrentDateFunc, current_time::CurrentTimeFunc};
     let moving = |f: &ScalarUDF| {
         let inner = f.inner();
         f.signature().volatility == Volatility::Volatile || pondra_base::moment::is_now(f) || inner.is::<CurrentDateFunc>() || inner.is::<CurrentTimeFunc>()
     };
     let mut names = std::collections::BTreeSet::new();
-    let _ = plan.apply_with_subqueries(|node| {
-        node.apply_expressions(|e| {
-            e.apply(|e| {
-                if let Expr::ScalarFunction(f) = e {
-                    if moving(&f.func) {
-                        names.insert(f.func.name().to_string());
-                    }
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-        })
+    crate::optimize::every_expr(plan, &mut |e| if let Expr::ScalarFunction(f) = e {
+        if moving(&f.func) {
+            names.insert(f.func.name().to_string());
+        }
     });
     names
 }
