@@ -244,6 +244,7 @@ async fn answer(app: &App, items: &[SelectItem], rows: RecordBatch, scope: &crat
         return Ok(RecordBatch::try_new(Arc::new(schema), picks.iter().map(|(i, _)| rows.column(*i).clone()).collect())?);
     }
     let sql = format!("SELECT {} FROM {ROWS}", items.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")); // (as written: `text::print`)
+    let sql = crate::expander::named_apart(&sql).unwrap_or(sql); // (`id::text` is named `id`, and stands beside `id`, as in a SELECT)
     let schema = rows.schema();
     let mut sent = crate::query::SENT.try_with(|t| t.as_ref().clone()).unwrap_or_default();
     sent.push((ROWS.to_string(), vec![rows]));

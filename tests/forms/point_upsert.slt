@@ -109,6 +109,17 @@ query IT
 INSERT INTO pu (k, v) VALUES (30, 'again') ON CONFLICT (k) DO NOTHING RETURNING k, v
 ----
 
+# A cast in a RETURNING stands beside its column, as in a SELECT
+query ITI
+INSERT INTO pu (k, v) VALUES (77, 'cast') RETURNING k, k::text, k + 1
+----
+77 77 78
+
+query T
+WITH d AS (DELETE FROM pu WHERE k = 77 RETURNING v::text) SELECT v FROM d
+----
+cast
+
 # In a transaction: rolled back, and kept on COMMIT.
 statement ok
 BEGIN
