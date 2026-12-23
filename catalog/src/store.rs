@@ -1194,19 +1194,29 @@ impl TableMeta {
     /// `schema` as a scan reads it, text as Utf8View (`query::read_schema`), a column of a column type's (`Col::held`: uuid,
     /// json, jsonb) marked as one (`column_types::mark`), so what plans over it knows its type as the column's own
     /// (`x['k']`, `->` on JSON), not traced from the text.
-    pub fn read_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> {
-        use datafusion::arrow::datatypes::{Field, Schema};
-        let schema = crate::answer::read_schema_of(self.columns())?;
-        fn typed(c: &Col) -> Option<&'static crate::column_types::ColumnType> { c.held.as_deref().and_then(crate::column_types::named) }
-        if !self.list().columns.iter().any(|c| typed(c).is_some()) {
-            return Ok(schema);
+    pub fn read_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { Ok(Self::typed(crate::answer::read_schema_of(self.columns())?, &self.list().columns)) }
+
+    /// `schema`, its columns marked as `read_schema`'s are: what a rule or a SET is planned over, whose rows come in the
+    /// table's stored shape.
+    pub fn typed_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { Ok(Self::typed(self.schema()?, &self.list().columns)) }
+
+    /// `sql_columns`' Arrow schema, marked the same: what a view's query is planned over where its source's rows come from
+    /// outside its scan (a flush's, a change's), so it compares them as the view's filling did.
+    pub fn sql_schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { Ok(Self::typed(crate::answer::schema(&self.sql_columns())?, self.in_order())) }
+
+    /// `schema`, of `columns` in this order, each of a column type's (`Col::held`: uuid, json, jsonb, inet) marked as one.
+    fn typed<'a>(schema: datafusion::arrow::datatypes::SchemaRef, columns: impl IntoIterator<Item = &'a Col>) -> datafusion::arrow::datatypes::SchemaRef {
+        use datafusion::arrow::datatypes::Schema;
+        let held: Vec<_> = columns.into_iter().map(|c| c.held.as_deref().and_then(crate::column_types::named)).collect();
+        if held.iter().all(Option::is_none) {
+            return schema;
         }
-        let fields: Vec<Field> = schema.fields().iter().zip(&self.list().columns).map(|(f, c)| match typed(c) {
-            Some(t) => crate::column_types::mark(f.as_ref().clone(), t),
-            None => f.as_ref().clone(),
-        }).collect();
-        Ok(std::sync::Arc::new(Schema::new(fields)))
+        std::sync::Arc::new(Schema::new(schema.fields().iter().zip(held).map(|(f, t)| match t {
+            Some(t) => std::sync::Arc::new(crate::column_types::mark(f.as_ref().clone(), t)),
+            None => f.clone(),
+        }).collect::<Vec<_>>()))
     }
+
     /// The type the column stored as `stored` is held as (`Col::held`: uuid, inet), if any: what `column_types::parsing`
     /// marks a schema of stored names by.
     pub fn held_of(&self, stored: &str) -> Option<&str> { self.list().columns.iter().find(|c| c.stored_name() == stored).and_then(|c| c.held.as_deref()) }
