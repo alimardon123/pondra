@@ -6537,8 +6537,8 @@ mod tests {
         .await
     }
 
-    /// A materialized view is made, and kept, over the lake's tables: never the temporary table of a session that makes it, or
-    /// that writes a table it follows, though it has the name of one the view reads (`set::of_node`).
+    /// A materialized view is kept over the lake's tables: never the temporary table of a session that writes a table it follows,
+    /// though it has the name of one the view reads (`set::of_node`). One made over a temporary table is refused, as in Postgres.
     #[test]
     fn a_kept_view_reads_no_sessions_temporary_table() {
         on_a_deep_stack(kept_over_the_lakes_steps)
@@ -6556,11 +6556,12 @@ mod tests {
                 "CREATE MATERIALIZED VIEW named AS SELECT o.id, c.name, o.n FROM orders o JOIN customers c ON c.id = o.who"] {
                 run(sql).await;
             }
-            for sql in ["CREATE TEMP TABLE customers (id BIGINT, name TEXT)", "INSERT INTO customers VALUES (1, 'nobody')", "UPDATE orders SET n = 2 WHERE id = 1", "INSERT INTO orders VALUES (2, 1, 5)", "CREATE MATERIALIZED VIEW those AS SELECT id, name FROM customers"] {
+            for sql in ["CREATE TEMP TABLE customers (id BIGINT, name TEXT)", "INSERT INTO customers VALUES (1, 'nobody')", "UPDATE orders SET n = 2 WHERE id = 1", "INSERT INTO orders VALUES (2, 1, 5)"] {
                 in_session(&app, "temps-2", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             assert_eq!(run("SELECT name, n FROM named ORDER BY id").await, "Ann 2\nAnn 5");
-            assert_eq!(run("SELECT id, name FROM those").await, "1 Ann");
+            let e = in_session(&app, "temps-2", "CREATE MATERIALIZED VIEW those AS SELECT id, name FROM customers").await.expect_err("a temporary table's");
+            assert!(format!("{e:#}").contains("reads a temporary table"), "{e:#}");
             marks.abort();
         }
         .await
