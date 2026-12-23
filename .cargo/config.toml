@@ -7,7 +7,12 @@
 # as on GitHub's runners), the kernel joined each 2 MB range that jemalloc had given back all but a page of into
 # one huge page again. Over five hours a node held 120–250 MB more than jemalloc counted
 # (`reviews/soak-heap-33e136c.md`); with `thp:never`, 2–12 MB (`reviews/soak-heap-d9c739f.md`).
-JEMALLOC_SYS_WITH_MALLOC_CONF = "thp:never"
+#
+# `narenas_ratio:1`: a pool of memory (an arena) a core, where jemalloc takes four. A thread frees into its own arena,
+# which keeps the pages for ten seconds, and a load's buffers moved from arena to arena: at a load's peak a node of four
+# cores held 1.0-1.9 GB of pages free in sixteen of them, of 3.5 GB in all. With four the peak is a tenth lower, and no
+# query or small write is slower (12-23: TPC-H, TPC-DS, pgbench).
+JEMALLOC_SYS_WITH_MALLOC_CONF = "thp:never,narenas_ratio:1"
 
 # A test's thread gets the stack each thread of a node's has (8 MiB: `spawns.rs`, `cli.rs`, `library.rs`), not the test
 # harness's 2 MiB. The sim runs a whole cluster on one test's thread (`tokio::test`), and a COPY INTO there needed more

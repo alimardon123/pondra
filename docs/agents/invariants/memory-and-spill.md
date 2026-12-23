@@ -20,9 +20,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    in a host's process could read: `inprocess_check.py`'s "what it defines"): where the system makes every page
    huge (THP `always`, GitHub's runners), the kernel joined each 2 MB range jemalloc had given back all but a page
    of into a huge page again, and a node held 120–250 MB more than jemalloc counted over five hours
-   (`reviews/soak-heap-33e136c.md`). An allocator
+   (`reviews/soak-heap-33e136c.md`). And it keeps an arena a core (`narenas_ratio:1`), not four: the free pages of a
+   load's buffers were kept once in each. An allocator
    change shows TPC-H, TPC-DS and `harness.py memory` before and after. `harness.py memory`: "its own memory
-   levels off…" fails on mimalloc, and "jemalloc keeps its pages off huge pages" without `thp:never`.
+   levels off…" fails on mimalloc, "jemalloc keeps its pages off huge pages" without `thp:never`, and "an arena a core" without
+   `narenas_ratio:1`.
 414. **A window counts what it holds** (`held.rs`): every `WindowAggExec` and `BoundedWindowAggExec` is planned
    between a `HeldInExec`, which counts each batch going in against the query memory (its rows' own slices, the
    strings their views point to, and the window's own columns), and a `HeldOutExec`, which lets go of each batch as
