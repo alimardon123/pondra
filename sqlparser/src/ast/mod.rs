@@ -1721,12 +1721,12 @@ impl fmt::Display for CastFormat {
     }
 }
 
-/// Writes `of`, with `lead` before it when its text starts with `first`, and says whether it did. (Pondra's: the two texts it is
+/// Writes `of`, with `lead` before it when its text starts with one of `first`, and says whether it did. (Pondra's: the two texts it is
 /// used for would read as something else without. `of` is printed once.)
-fn write_led(f: &mut fmt::Formatter<'_>, of: &Expr, first: char, lead: &str) -> Result<bool, fmt::Error> {
+fn write_led(f: &mut fmt::Formatter<'_>, of: &Expr, first: &[char], lead: &str) -> Result<bool, fmt::Error> {
     struct Led<'a, 'b> {
         f: &'a mut fmt::Formatter<'b>,
-        first: char,
+        first: &'a [char],
         lead: &'a str,
         led: Option<bool>,
     }
@@ -1964,12 +1964,10 @@ impl fmt::Display for Expr {
                         | UnaryOperator::QuestionPipe
                 ) {
                     write!(f, "{op} {expr}")
-                } else if op == &UnaryOperator::Minus {
-                    // (Pondra: `- -3`, as `--` opens a comment)
-                    f.write_str("-")?;
-                    write_led(f, expr, '-', " ").map(|_| ())
                 } else {
-                    write!(f, "{op}{expr}")
+                    // (Pondra: an operator before an operator is set apart: `--` opens a comment, `~~` is LIKE, `!~` a pattern's)
+                    write!(f, "{op}")?;
+                    write_led(f, expr, &['+', '-', '~', '!', '@', '#', '|', '?'], " ").map(|_| ())
                 }
             }
             Expr::Convert {
@@ -2113,7 +2111,7 @@ impl fmt::Display for Expr {
                     sep = ", ";
                     if set.len() == 1 {
                         // (Pondra: `ROLLUP ((a) || 'x')` is read as the set `(a)` and more)
-                        if write_led(f, &set[0], '(', "(")? {
+                        if write_led(f, &set[0], &['('], "(")? {
                             f.write_str(")")?;
                         }
                     } else {
@@ -2130,7 +2128,7 @@ impl fmt::Display for Expr {
                     sep = ", ";
                     if set.len() == 1 {
                         // (Pondra: `ROLLUP ((a) || 'x')` is read as the set `(a)` and more)
-                        if write_led(f, &set[0], '(', "(")? {
+                        if write_led(f, &set[0], &['('], "(")? {
                             f.write_str(")")?;
                         }
                     } else {
