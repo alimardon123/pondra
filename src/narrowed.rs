@@ -56,6 +56,10 @@ pub(crate) fn misses(from: &DataType, to: &DataType) -> bool {
     if from.is_floating() {
         return to.is_decimal();
     }
+    // (a whole number or a text into a decimal of negative scale: Arrow cuts it where the digits are to round, half away from zero)
+    if (from.is_integer() || from.is_string()) && matches!(to, DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s) | DataType::Decimal256(_, s) if *s < 0) {
+        return true;
+    }
     let (DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s)) = from else { return false };
     match to {
         DataType::Float64 => *p > 15 || !(0..=22).contains(s),
@@ -64,7 +68,8 @@ pub(crate) fn misses(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-/// A column of a type Arrow's cast to `to` `misses`, as `to`: a float's text at the decimal's scale (`decimals`), or the float
+/// A column of a type Arrow's cast to `to` `misses`, as `to`: a float's text at the decimal's scale, a whole number's or a text's
+/// rounded to a negative scale (`decimals`), or the float
 /// nearest to a decimal (`nearest`).
 pub(crate) fn told(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> { if to.is_decimal() { decimals(c, to) } else { nearest(c, to) } }
 
@@ -159,7 +164,8 @@ fn at_scale<F: Float>(v: F, s: i8) -> Option<i128> {
 }
 
 /// A Float32 or Float64 column (a Float16 goes through a Float32) as the decimal type `to`: each value the decimal its text shows
-/// at the scale, half away from zero (`at_scale`, else the text). NULL where a value isn't a number or doesn't fit.
+/// at the scale, half away from zero (`at_scale`, else the text). NULL where a value isn't a number or doesn't fit. A whole number's
+/// or a text's column into a decimal of negative scale is the decimal of its digits, rounded to `to` (half away from zero).
 fn decimals(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     Ok(match (c.data_type(), to) {
         (DataType::Float16, _) => return decimals(&cast(c, &DataType::Float32)?, to),
@@ -171,6 +177,11 @@ fn decimals(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
         (DataType::Float64, DataType::Decimal64(p, s)) => column::<Float64Type, Decimal64Type>(c, *p, *s)?,
         (DataType::Float64, DataType::Decimal128(p, s)) => column::<Float64Type, Decimal128Type>(c, *p, *s)?,
         (DataType::Float64, DataType::Decimal256(p, s)) => column::<Float64Type, Decimal256Type>(c, *p, *s)?,
+        // (a whole number or a text is first the decimal of its digits, a text's with 38 places, and that is rounded to `to`)
+        (from, to) if to.is_decimal() && (from.is_integer() || from.is_string()) => {
+            let digits = if from.is_string() { DataType::Decimal256(76, 38) } else { DataType::Decimal128(38, 0) };
+            return Ok(cast(&cast(c, &digits)?, to)?);
+        }
         (from, to) => return Err(DataFusionError::Internal(format!("{from} as {to}: not a float to a decimal"))),
     })
 }
@@ -277,7 +288,7 @@ fn daily(from: &DataType, to: &DataType) -> bool { matches!((from, to), (DataTyp
 pub(crate) fn may_round(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, expr, .. }) | Expr::TryCast(TryCast { field, expr, .. })
         if matches!(field.data_type(), DataType::Float32 | DataType::Float64 | DataType::Time32(_) | DataType::Time64(_))
-            || field.data_type().is_decimal() && !matches!(expr.as_ref(), Expr::Literal(v, _) if !v.data_type().is_floating()))
+            || field.data_type().is_decimal() && !matches!(expr.as_ref(), Expr::Literal(v, _) if !misses(&v.data_type(), field.data_type())))
 }
 
 /// A cast of a decimal to one of fewer decimals, or to a float Arrow may miss, or of a float to a decimal, or of a timestamp to a

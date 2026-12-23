@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval",
+    "make_interval", "regr_avgx", "regr_avgy",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -4003,6 +4003,16 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("count_if" | "countif", 1) if f.name.0.len() == 1 => {
                     let case = expr(&format!("CASE WHEN {} THEN 1 END", crate::text::print(a[0])))?;
                     f.name = ObjectName::from(vec![Ident::new("count")]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
+                    }
+                }
+                // (`regr_avgx(y, x)` is the mean of x over the rows where y is not NULL, and `regr_avgy` of y where x is: an `avg` of a CASE,
+                // so an infinity or a NaN is the average it is, as DOUBLE; DISTINCT stays DataFusion's, as the pairs are not values)
+                ("regr_avgx" | "regr_avgy", 2) if f.name.0.len() == 1 && matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none()) => {
+                    let (value, cond) = if n == "regr_avgx" { (a[1], a[0]) } else { (a[0], a[1]) };
+                    let case = expr(&format!("CASE WHEN ({}) IS NOT NULL THEN CAST(({}) AS DOUBLE) END", crate::text::print(cond), crate::text::print(value)))?;
+                    f.name = ObjectName::from(vec![Ident::new("avg")]);
                     if let FunctionArguments::List(l) = &mut f.args {
                         l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
                     }
