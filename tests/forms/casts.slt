@@ -246,3 +246,80 @@ query T
 SELECT typeof(x) FROM deep_v
 ----
 VARCHAR[][]
+
+# A float cast to a decimal is the number its text shows, at the scale asked, half away from zero (Postgres's answers; Arrow
+# multiplied the float by the scale in DOUBLEs, which gave 1000000000000000.09 and 1.00 for 1.005).
+query BBB
+SELECT CAST(1e15::float8 AS NUMERIC) = 1000000000000000, round(CAST(1e15::float8 AS NUMERIC), 1) = 1000000000000000, CAST(1.1::real AS NUMERIC) = 1.1
+----
+true true true
+
+query BB
+SELECT CAST(1.005::float8 AS NUMERIC(10, 2)) = 1.01, CAST(8.325::float8 AS NUMERIC(10, 2)) = 8.33
+----
+true true
+
+query T
+SELECT CAST(1.005::float8 AS NUMERIC(10, 2))
+----
+1.01
+
+statement ok
+CREATE TABLE dbl(x DOUBLE PRECISION)
+
+statement ok
+INSERT INTO dbl VALUES (1.005), (8.325), (-1.005), (2.675)
+
+query T
+SELECT CAST(x AS NUMERIC(10, 2)) FROM dbl ORDER BY x
+----
+-1.01
+1.01
+2.68
+8.33
+
+query T
+SELECT sum(CAST(x AS NUMERIC(10, 2))) FROM dbl WHERE x > 0
+----
+12.02
+
+query T
+SELECT x FROM dbl WHERE CAST(x AS NUMERIC(10, 2)) = 1.01
+----
+1.005
+
+statement ok
+CREATE TABLE dec2(x NUMERIC(10, 2))
+
+statement ok
+INSERT INTO dec2 SELECT x FROM dbl WHERE x <> 2.675
+
+statement ok
+INSERT INTO dec2 VALUES (CAST(-1.005 AS DOUBLE PRECISION))
+
+query T rowsort
+SELECT x FROM dec2
+----
+-1.01
+-1.01
+1.01
+8.33
+
+query T
+SELECT CAST([1.005::float8, 8.325::float8] AS NUMERIC(10, 2)[])
+----
+[1.01, 8.33]
+
+query T
+SELECT CAST(TRY_CAST(1e40::float8 AS NUMERIC(10, 2)) AS VARCHAR)
+----
+NULL
+
+statement error 22003
+SELECT CAST(1e40::float8 AS NUMERIC(10, 2))
+
+statement error 0A000
+SELECT CAST('NaN'::float8 AS NUMERIC(10, 2))
+
+statement error 22003
+INSERT INTO dec2 VALUES (CAST(1e40 AS DOUBLE PRECISION))
