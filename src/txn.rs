@@ -4276,7 +4276,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         }
     }
     let marked = |table: &str, producer: String, none: RecordBatch| {
-        let src = crate::log::Src { producer, seq: 1, prev: None, door: false, for_table: None, by: None };
+        let src = crate::log::Src { producer, seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
         crate::log::Append { table: table.into(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
     };
     // The own tables it wrote (I9t), first, before anything else is worked out: each still at the metadata its first INSERT read
