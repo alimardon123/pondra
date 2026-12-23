@@ -353,6 +353,7 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
     let before: Vec<Arc<dyn Looks>> = vec![
         Arc::new(WholeLiterals), // (first: WiderWins and type coercion see whole decimals)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
+        Arc::new(crate::unnest_rows::UnnestRows), // (beside Lateral: a volatile item beside an unnest is drawn for each row the unnest makes)
         Arc::new(crate::untyped::Beside), // (before WiderWins, which sees the number a bare text is by then, and type coercion, which refuses one beside a CASE's or a UNION's booleans, intervals, byteas or lists)
         Arc::new(WiderWins),
         Arc::new(crate::quantified::Quantified), // (before the rules that read a subquery: `= ANY` and `<> ALL` over one are IN and NOT IN)
