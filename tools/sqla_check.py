@@ -82,7 +82,7 @@ class Parent(Base):
     __tablename__ = "sa_parent"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(40))
-    # No ForeignKey: Pondra refuses a plain REFERENCES ("a reference isn't checked yet"), so the join is named.
+    # No ForeignKey here: the join is named, as models over tables with no declared key write it.
     children: Mapped[list["Child"]] = relationship(primaryjoin="Parent.id == foreign(Child.parent_id)",
                                                    back_populates="parent")
 
@@ -574,7 +574,7 @@ def live_errors(url):
     cases = {"23505": f"INSERT INTO {DBAPI_TABLE} (id, v) VALUES (60, 'again')",
              "42P01": "SELECT * FROM no_such_table_sqla",
              "22P02": "SELECT CAST('x' AS INTEGER)",
-             "0A000": f"CREATE TABLE sqla_ref (a INTEGER REFERENCES {DBAPI_TABLE} (id))"}
+             "0A000": "CREATE TABLE sqla_ref (a INTEGER UNIQUE DEFERRABLE)"}
     got = {}
     for code, sql in cases.items():
         try:

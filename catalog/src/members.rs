@@ -35,7 +35,8 @@ pub trait Members: Send + Sync + 'static {
     fn is_leader(&self) -> bool { !self.reader() && self.leader().addr == self.me() }
     /// A leader cut off from its store while another member could lead: requests are refused 57P03.
     fn cut_off(&self) -> bool { false }
-    /// Leader: the newest format every live follower knows (None: no followers).
+    /// Leader: the newest format every live follower knows (None: no followers). Follower: the newest every node knows, as its
+    /// leader's last answer said (None: it said nothing).
     fn least_known(&self) -> Option<u32> { None }
     /// The concrete member, for a door that needs a node's own (`cluster::of`).
     fn as_any(&self) -> &dyn std::any::Any;

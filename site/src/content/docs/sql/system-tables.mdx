@@ -732,7 +732,7 @@ Databricks' `SHOW TABLES DROPPED`, `SHOW VOLUMES …` and `UNDROP … WITH ID`, 
 `pondra.checks` is the scoreboard of every rule, a `CHECK`'s and an `EXPECT`'s alike: one row per rule of each table
 and view, with how many rows broke it. `pondra.rejects` (below) keeps the rows themselves that a `DROP ROW` took out.
 Its columns: `object` (the view or table), `rule` (the check's name),
-`condition`, `on_violation` (`keep` for an `EXPECT`, `drop` or `fail` for a `CHECK`; a table's `FOREIGN KEY` is a row too,
+`condition`, `on_violation` (`keep` for an `EXPECT`, `drop` or `fail` for a `CHECK`; a table's `FOREIGN KEY` is a row too, `fail` for an enforced one,
 its condition its clause, `keep`, `drop` or `fail` as its `ON VIOLATION` says, and `unchecked` for one an earlier release
 made, which counts nothing), `failed_rows`, the
 rows that broke it, counted in the commits that wrote the rows, and `holds`: whether a whole-table rule

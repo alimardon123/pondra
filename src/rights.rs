@@ -714,6 +714,10 @@ impl Scope {
             return e;
         }
         let Some(about) = crate::codes::about(&e).filter(|a| !a.table.starts_with("pg_temp.")).cloned() else { return e };
+        // (a parent's row that another table's key names is told by the child's rights, not the parent's: `told_of_child`)
+        if let Some(parent) = about.parent.clone() {
+            return self.told_of_child(e, &about, &parent);
+        }
         let Some(name) = about.constraint.as_ref().map(|c| format!("\"{c}\"")) else { return e };
         let said = crate::codes::words(&e);
         let Some((before, why)) = said.split_once(&format!("{name}: ")) else { return e };
@@ -736,6 +740,28 @@ impl Scope {
             _ => String::new(),
         };
         about.on(crate::codes::coded(crate::codes::of(&e), format!("{before}{name}{told}")))
+    }
+
+    /// `told`, of a change to `parent`'s rows that rows of another table, `about`'s, refused: that table is named to one who knows it
+    /// is there, and the key to one who reads it of every row of the parent, in Postgres's words either way.
+    fn told_of_child(&self, e: anyhow::Error, about: &crate::codes::About, parent: &str) -> anyhow::Error {
+        let there = |t: &str| about.database.as_ref().map(|db| format!("{db}.{t}"));
+        let (code, short) = (crate::codes::of(&e), |t: &str| crate::text::split(t).1.to_string());
+        if !there(&about.table).map_or_else(|| self.knows(&about.table), |t| self.knows_named(&t)) {
+            let alone = crate::codes::About { table: parent.into(), constraint: None, parent: None, ..about.clone() };
+            return alone.on(crate::codes::coded(code, format!("update or delete on table \"{}\" violates a foreign key constraint of another table", short(parent))));
+        }
+        let said = crate::codes::words(&e);
+        let Some((before, key)) = said.split_once(": Key (").and_then(|(b, row)| Some((b, row.split_once(")=(")?.0))) else { return e };
+        let (columns, rows) = match there(parent) {
+            Some(t) => (self.columns_named(&t), self.rows_named(&Privilege::Select, &t)),
+            None => (self.columns(parent), self.rows(&Privilege::Select, parent)),
+        };
+        let reads = |c: &str| columns.as_ref().is_some_and(|these| these.as_ref().is_none_or(|these| these.contains(c)));
+        match rows.is_none() && key.split(", ").all(reads) {
+            true => e,
+            false => about.clone().on(crate::codes::coded(code, format!("{before}: Key is still referenced from table \"{}\"", short(&about.table)))),
+        }
     }
 
     /// The columns of `table` (as the catalog names it) it reads: None, none; Some(None), every column; Some(these).
@@ -963,6 +989,21 @@ mod tests {
             let of_it = about(&e).cloned();
             let e = who.scope.told(who.scope.told(e)); // (a statement's end and its door both ask)
             assert_eq!((of(&e), words(&e), about(&e).cloned()), ("23505", format!("it breaks \"k\"{told}"), of_it), "{:?}", who.scope.key());
+        }
+        // (a FOREIGN KEY's child is named to one who knows it, and its key is told only to one who reads the parent's rows; one who
+        // knows neither child nor key gets the parent's name alone, so the child's name never leaks to a DELETE on the parent)
+        let child_key = |words: &str| About { parent: Some("p".into()), ..About::constraint("c", "k") }.on(coded("23503", words));
+        let names = "update or delete on table \"p\" violates foreign key constraint \"k\" on table \"c\"";
+        let full = format!("{names}: Key (id)=(1) is still referenced from table \"c\"");
+        let masked = format!("{names}: Key is still referenced from table \"c\"");
+        let alone = "update or delete on table \"p\" violates a foreign key constraint of another table";
+        for (who, told, table) in [
+            (user(&[("select", on("p"), &[]), ("select", on("c"), &[])]), full.clone(), "c"),
+            (user(&[("delete", on("p"), &[]), ("select", on("c"), &[])]), masked, "c"),
+            (user(&[("delete", on("p"), &[])]), alone.to_string(), "p"),
+        ] {
+            let e = who.scope.told(who.scope.told(child_key(&full)));
+            assert_eq!((of(&e), words(&e), about(&e).map(|a| a.table.to_string())), ("23503", told, Some(table.to_string())), "{:?}", who.scope.key());
         }
     }
 

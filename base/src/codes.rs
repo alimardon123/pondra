@@ -278,14 +278,17 @@ pub struct About {
     /// Another database's table: that database, as it is attached here (`there`). None: this one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// The table whose row this one's rows still name (`links`): what is told of it goes by what its writer may read of that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// The header one node tells another what its refusal is about in, beside `x-pondra-sqlstate`: an `About` as JSON.
 pub const ABOUT: &str = "x-pondra-about";
 
 impl About {
-    pub fn column(table: &str, name: &str) -> About { About { table: table.into(), column: Some(name.into()), constraint: None, database: None } }
-    pub fn constraint(table: &str, name: &str) -> About { About { table: table.into(), column: None, constraint: Some(name.into()), database: None } }
+    pub fn column(table: &str, name: &str) -> About { About { table: table.into(), column: Some(name.into()), constraint: None, database: None, parent: None } }
+    pub fn constraint(table: &str, name: &str) -> About { About { table: table.into(), column: None, constraint: Some(name.into()), database: None, parent: None } }
 
     /// `error`, about this: found again by `about`, its words and its code as they were.
     pub fn on(self, error: anyhow::Error) -> anyhow::Error { anyhow::Error::new(Named { about: self, error }) }

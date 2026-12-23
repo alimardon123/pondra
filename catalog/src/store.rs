@@ -996,6 +996,11 @@ pub struct TableMeta {
     /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,
+    /// The id of the last enforced FOREIGN KEY made that names this table: a write that takes a row or a key of it away looks
+    /// for the rows that name it (`links`). The one thing asked of a table no key names. One of the ids a write's rows are held
+    /// to (`rule_ids`), so a write worked out before the key came is sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_for: Option<String>,
     /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
     /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
     /// has no files and no log rows of its own (`kept_by`).
@@ -1622,8 +1627,9 @@ impl TableMeta {
     /// The table of `of`'s replaced rows (`sys::deleted`) takes its columns: the same list, `_old_version` after it.
     pub fn follow_columns(&mut self, of: &TableMeta) { self.set_list(Stored::replaced(of.list()), self.record.listed) }
 
-    /// Does a write to this table have to be checked on the leader (an enforced UNIQUE)?
-    pub fn enforced(&self) -> bool { self.constraints.iter().any(|c| c.enforced) }
+    /// Does a write to this table have to be checked on the leader (a UNIQUE that is checked)? A FOREIGN KEY does not count:
+    /// every child table would otherwise be written through the leader.
+    pub fn enforced(&self) -> bool { self.constraints.iter().any(|c| c.is_checked_unique()) }
 
     /// Does a plain INSERT into this table have its key checked on the leader (`constraints.rs`)? A keyed table's key is
     /// its PRIMARY KEY: a plain INSERT of a key the table holds is refused. A GROUP BY view's table (`merge`) combines a
@@ -1638,7 +1644,7 @@ impl TableMeta {
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
     /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()) }
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()).chain(self.kept_for.as_deref()) }
 
     /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
     /// have no ids of their own (`rule_ids`). 0 with none.
@@ -1652,7 +1658,7 @@ impl TableMeta {
     }
 
     /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
-    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to() } }
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default() } }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
@@ -1688,7 +1694,7 @@ impl TableMeta {
             unique: self
                 .constraints
                 .iter()
-                .filter(|c| c.enforced && c.kind == crate::table_record::Kind::Unique)
+                .filter(|c| c.is_checked_unique())
                 .map(|c| (c.name.clone(), c.columns.iter().map(|s| self.name_of(s).to_string()).collect()))
                 .collect(),
             checks: self.checks.clone(),
@@ -1708,10 +1714,13 @@ impl TableMeta {
                         parent,
                         keys,
                         full: c.full,
+                        enforced: c.enforced,
+                        held: c.held,
                     })
                 })
                 .collect(),
             filled: self.filled.clone(),
+            kept_for: self.kept_for.clone(),
         })
     }
 
@@ -3000,6 +3009,29 @@ impl Lake {
         futures::join!(futures::future::OptionFuture::from(write), let_go);
     }
 
+    /// The catalog as it was opened, written as a snapshot beside whatever comes next (`term`: the lake's newest). It is taken before
+    /// this returns, so nothing that this writer commits is in it, and it is true whatever becomes of that. An error is
+    /// printed. For a writer that finds many files after the last one (`kv::Viewed::behind`, ADR-098 point 8).
+    pub async fn snapshot_beside(self: &Arc<Self>, term: u64) -> tokio::task::JoinHandle<()> {
+        let (told, taken) = tokio::sync::oneshot::channel::<()>();
+        let me = self.clone();
+        let written = crate::spawns::untracked(async move {
+            let written = match me.cat.snapshot_taken(term, false).await {
+                Ok(Some(write)) => {
+                    let _ = told.send(());
+                    write.await
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                eprintln!("the catalog's snapshot beside a write: {e:#}");
+            }
+        });
+        let _ = taken.await;
+        written
+    }
+
     /// `writer`: the leader. `streamed`: a follower, which also gets every commit streamed from
     /// the leader, so its own catalog view only needs the leader's checkpoints (no log replay).
     /// What opening a folder with no catalog says (a follower of a leader still making one waits).
@@ -3130,6 +3162,10 @@ impl Lake {
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             while let Some((handle, id)) = in_bucket.recv().await {
                 if let Err(e) = handle.durable().await {
+                    if e.closed() && lake.upgrade().is_some_and(|l| l.cat.staged.load(Relaxed)) {
+                        // (another writer's file came before the one a program of one statement wrote, so nothing of it is in: it runs again)
+                        lives.restart("another writer was first", &[]);
+                    }
                     return unsure("a catalog commit", &e.into(), &*lives);
                 }
                 let Some(lake) = lake.upgrade() else { return };
@@ -3152,13 +3188,16 @@ impl Lake {
             // for it, so what a failover has to recover — and could lose — stays bounded.)
             let ahead = d.id.saturating_sub(*cat.durable.borrow());
             let close = ahead <= AHEAD;
+            // (a program of one statement (`answer_staged`): nothing here waits for the bucket or asks it. What it wrote goes out
+            // as one file once a wait asks (`wait_durable`, which its end does before anything prints))
+            let staged = cat.staged.load(Relaxed);
             let mut hurried = need == 0 || ahead > HURRY;
-            if hurried {
+            if hurried && !staged {
                 cat.kv.hurry();
             }
             let mut late = std::pin::pin!(tokio::time::sleep(LATE));
             let mut by = "its followers";
-            loop {
+            while !staged {
                 if need > 0 && close && cat.holders(d.id) >= need {
                     break;
                 }
@@ -3997,6 +4036,7 @@ pub struct Catalog {
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
+    staged: AtomicBool,           // a program of one statement: its commits are answered as the store takes them (`answer_staged`)
     life: Life,                   // what a fence restarts: its lake's (`fatal`)
     metrics: Arc<crate::metrics::Metrics>, // its node's, which count its records read and written
     tasks: crate::spawns::Tasks,  // its node's: a write whose asker goes away is gone on with there (`ordered`)
@@ -4628,7 +4668,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -4726,6 +4766,21 @@ impl Catalog {
     fn holders(&self, id: u64) -> usize {
         let a = self.acks.lock().unwrap();
         a.1.iter().filter(|m| a.0.get(*m).is_some_and(|&(first, upto)| (first..=upto).contains(&id))).count()
+    }
+
+    /// A program of one statement (`on`): its commits are answered as the store takes them, and are in the bucket once somebody waits
+    /// for that (`wait_durable`), which its end does before anything prints (`Node::finish`, ADR-098). So all it wrote goes in
+    /// one file of the log. Off again before it answers anybody else.
+    pub fn answer_staged(&self, on: bool) { self.staged.store(on, Relaxed); }
+
+    /// A leader that lives, as it starts: a file of its own is in the log before it answers anybody (ADR-098, point 5). A writer that takes no term may have looked at the lake just before this leader's claim: its file would have the same number, so one of the
+    /// two is refused, and none lands unknown to a leader that answers. A store opened whole has put its fence there.
+    pub async fn begin(&self) -> Result<()> {
+        if self.kv.snapshot_apart() {
+            self.commit(vec![], &[]).await?;
+            self.wait_durable(self.committed()).await;
+        }
+        Ok(())
     }
 
     /// Leader: wait until write `id` is in the bucket.
@@ -5198,12 +5253,30 @@ impl Catalog {
     pub async fn from_view(&self, key: &str) -> Result<Option<Bytes>> {
         match self.kv.is_writer() {
             true => self.get_raw(key).await,
-            // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
-            false => Ok(match self.kv.get(key, false).await? {
-                None => self.kv.logged(key).await?,
-                found => found,
-            }),
+            false => match self.kv.get(key, false).await? {
+                // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
+                None => {
+                    self.kv.ahead().await?;
+                    Ok(self.kv.get(key, false).await?)
+                }
+                found => Ok(found),
+            },
         }
+    }
+
+    /// Non-leader: our own view moves to what the bucket holds now, the catalog's log too (`Kv::ahead`). A leader on the log has commits
+    /// from before its start there, which its stream doesn't bring: where the whole catalog is in memory here they are a gap like
+    /// any other, and the view passes it at once.
+    pub async fn ahead(&self) -> Result<()> {
+        self.kv.ahead().await?;
+        let view = self.view_now().await?;
+        {
+            let _o = self.overlay.lock().unwrap(); // (under the lock: see `apply`)
+            if self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 && self.streamed.load(Relaxed) < view {
+                self.gap.store(view, Relaxed);
+            }
+        }
+        self.look().await
     }
 
     pub async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
@@ -5525,7 +5598,7 @@ impl Catalog {
     /// `snapshot`, its object still to be written: by what this returns, None when there is nothing to write. `last`: this leader's
     /// loops have ended, so what one of them had on its way as it ended stops nothing where the store copies its state with the log
     /// written out (`Kv::snapshot_apart`): it is in both, or in neither.
-    async fn snapshot_taken(&self, term: u64, last: bool) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
+    pub async fn snapshot_taken(&self, term: u64, last: bool) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
         if !self.kv.is_writer() {
             return Ok(None);
         }
@@ -7317,7 +7390,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into(), serial: false };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new() };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -7338,9 +7411,30 @@ pub(crate) mod tests {
     /// A FOREIGN KEY checked on writes (`on`) round-trips through the catalog's JSON with its id; one that isn't checked
     /// writes neither key, and `to_rules` makes a link only from the checked one, its columns in SQL's names.
     #[test]
+    fn an_enforced_key_round_trips_its_held_parts_and_a_default_is_not_written() -> Result<()> {
+        use crate::table_record::{Action, Constraint, Defer, Held, Kind, OnViolation};
+        let fk = |held: Held| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: true, on: Some(OnViolation::Fail), full: true, index: false, id: String::new(), held };
+        let all = fk(Held { on_delete: Action::SetNull, on_update: Action::Cascade, defer: Defer::Deferred, unproven: true });
+        assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&all)?)?, all);
+        let plain = fk(Held::default());
+        let json = serde_json::to_value(&plain)?;
+        assert!(json.get("held").is_none(), "{json}");
+        // (an entry written before the field existed reads to the default)
+        let before: Constraint = serde_json::from_str(r#"{"name":"c_fkey","kind":"foreign_key","columns":["c"],"enforced":true,"on":"fail"}"#)?;
+        assert_eq!(before.held, Held::default());
+
+        let mut m = with_rules();
+        m.constraints = vec![fk(Held::default())];
+        assert!(!m.enforced(), "an enforced FOREIGN KEY is not a UNIQUE the leader checks");
+        m.constraints = vec![Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["c_code".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Held::default() }];
+        assert!(m.enforced(), "an enforced UNIQUE is");
+        Ok(())
+    }
+
+    #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into(), held: Default::default() };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;
@@ -7400,6 +7494,12 @@ pub(crate) mod tests {
         assert_eq!(t.unique, [("orders_code_key".to_string(), vec!["code".to_string()])]);
         assert_eq!(t.checks, [("orders_total_check".to_string(), "total >= 0".to_string())]);
         assert!(t.column("gone").is_none() && t.marker("_deleted") && !t.marker("total"));
+        // (the key an enforced FOREIGN KEY makes is the table's, and a table no key names has none)
+        let mut kept = with_rules();
+        kept.kept_for = Some("fk1".into());
+        assert_eq!(kept.to_rules()?.kept_for.as_deref(), Some("fk1"));
+        assert_eq!(t.kept_for, None);
+        assert!(!serde_json::to_string(&m)?.contains("kept_for"), "an entry without one writes none");
         for c in &t.columns {
             assert_eq!(l.fields().not_null.contains(&c.name), c.not_null, "{}", c.name);
             assert_eq!(l.fields().defaults.get(&c.name).cloned(), c.default, "{}", c.name);

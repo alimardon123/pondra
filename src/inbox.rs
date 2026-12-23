@@ -137,6 +137,11 @@ fn read(answer: &Value) -> Result<Value> {
     })
 }
 
+/// Is nothing in the inbox but its bell? Answers nobody came for count too: whoever leads next clears them (`drain`).
+pub(crate) async fn empty(store: &crate::store::Store) -> bool {
+    store.list(Some(&Path::from("inbox"))).try_all(|o| std::future::ready(o.location == Path::from(crate::terms::BELL))).await.unwrap_or(false)
+}
+
 /// Leader: record every request waiting in the inbox, and leave each its answer. `first_runs`: true only for the `pondra lead`
 /// a statement started for a new place (`write::led`): a backup's first run or a restore is taken only there (`backup::sent`).
 pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, first_runs: bool) -> Result<()> {
