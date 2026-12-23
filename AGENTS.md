@@ -56,6 +56,7 @@ install.sh, install.ps1   the one-line installers each release carries (ADR-024)
 ```bash
 cargo build --release                     # the program: target/release/pondra
 cargo test --release --lib [filter]       # the unit tests (the library's); the whole suite before a PR
+python3 tools/quick.py [name…]            # the same tests in the loop of a change: a rebuild in 1-2 min, not 9-18
 python3 tools/layers.py --baseline        # no new use across the floors (judge by its exit code, its new: lines)
 python3 tools/scope_check.py --baseline   # no task-local of who asks, no new node work or whole scope by name
 python3 tools/per_node_check.py           # nothing of a node outlives it in its process (a new `static` is classed there)
