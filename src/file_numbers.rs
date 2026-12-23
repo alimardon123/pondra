@@ -82,7 +82,7 @@ fn decimals<T: DecimalType>(text: &StringArray, precision: u8, scale: i8) -> Res
 
 /// A number's text in units of its scale, rounded half away from zero. A text that is no number, or one too big for its precision, is
 /// refused in Arrow's reader's words, which `casts::parse_refusal` knows.
-fn units<T: DecimalType>(text: &str, precision: u8, scale: i8) -> Result<T::Native, ArrowError> {
+pub(crate) fn units<T: DecimalType>(text: &str, precision: u8, scale: i8) -> Result<T::Native, ArrowError> {
     let none = || ArrowError::ParseError(format!("can't parse the string value {text} to decimal"));
     let big = || ArrowError::ParseError(format!("parse decimal overflow ({text})"));
     let (negative, unsigned) = match text.trim() {

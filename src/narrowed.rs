@@ -8,25 +8,30 @@
 //! - A decimal is the float nearest to it (`nearest`), as Postgres, DuckDB and the float's own text have it. Arrow divides the
 //!   digits by their scale, which rounds twice past 15 digits: `0.12345678901234567`, a DOUBLE's shortest text, was stored as
 //!   the DOUBLE beside it, and a row was not found by its own digits, one time in ten.
+//! - A float is the decimal its text shows (`decimals`), as Postgres has it: Arrow multiplies it by ten to the scale in DOUBLEs,
+//!   so `1.005` went to `1.00`, where its text is `1.01`. Postgres keeps 15 digits of a DOUBLE (6 of a REAL); here every digit the text shows is kept.
 //! - A timestamp's time of day starts again each day. DataFusion reads any cast of one time to another as keeping the order,
 //!   so a file whose timestamps went from 22:00 to 01:00 of the next day was skipped for `ts::time > '23:00'`, and rows in
 //!   the order of a timestamp were taken for sorted by its time.
 use pondra_base::columnar::answered;
+use crate::file_numbers::units;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type, Float32Type, Float64Type};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::preimage::PreimageResult;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
+use std::cell::RefCell;
+use std::fmt::Write;
 use std::sync::{Arc, LazyLock};
 
 /// `pondra_narrowed(x, NULL::t)`: x cast to t, a decimal, a float or a TIME, refused where it doesn't fit; `pondra_try_narrowed`
-/// (`lenient`, under a TRY_CAST) gives NULL for it instead.
+/// (`lenient`, under a TRY_CAST) gives NULL for it instead. (A float's cast to a decimal is its text's, `decimals`, in `cast_as`.)
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Narrowed {
     lenient: bool,
@@ -44,9 +49,13 @@ pub fn register(ctx: &SessionContext) {
 /// The powers of ten a DOUBLE holds exactly.
 const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
 
-/// Whether Arrow's cast of a `from` to a `to` may miss the float nearest to a decimal: it is right where both the digits and
-/// the power of ten they are divided by are exact (and, for a REAL, their quotient's second rounding has no tie to miss).
+/// Whether Arrow's cast of a `from` to a `to` gives another value than the text does: a decimal to a float it may miss the float
+/// nearest to (it is right where both the digits and the power of ten they are divided by are exact, and, for a REAL, their
+/// quotient's second rounding has no tie to miss), and a float to a decimal always (Arrow multiplies it in DOUBLEs).
 pub(crate) fn misses(from: &DataType, to: &DataType) -> bool {
+    if matches!(from, DataType::Float16 | DataType::Float32 | DataType::Float64) {
+        return to.is_decimal();
+    }
     let (DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s)) = from else { return false };
     match to {
         DataType::Float64 => *p > 15 || !(0..=22).contains(s),
@@ -85,6 +94,105 @@ fn scale(t: &DataType) -> Option<i8> {
         DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s) => Some(*s),
         _ => None,
     }
+}
+
+/// A DOUBLE or a REAL, the floats a decimal is read from: what each holds, and how its quotients round.
+trait Float: Copy + PartialEq + std::fmt::LowerExp + std::str::FromStr<Err = std::num::ParseFloatError> {
+    /// The float as a DOUBLE (exact for a REAL).
+    fn wide(self) -> f64;
+    /// `d` over ten to the `k`, rounded as this float is: the float the decimal of `d` at `k` places is.
+    fn over(d: f64, k: usize) -> Self;
+    /// Whether this is a number (not NaN, not an infinity).
+    fn finite(self) -> bool;
+    /// How close the quick way may come to a tie, as a share of the value.
+    const EPS: f64;
+    /// Past this many digits the second way stops: a DOUBLE or a REAL holds no more of them exactly.
+    const LIMIT: f64;
+}
+
+impl Float for f64 {
+    fn wide(self) -> f64 { self }
+    fn over(d: f64, k: usize) -> f64 { d / TENS[k] }
+    fn finite(self) -> bool { self.is_finite() }
+    const EPS: f64 = 5e-16;
+    const LIMIT: f64 = 1e15;
+}
+
+impl Float for f32 {
+    fn wide(self) -> f64 { f64::from(self) }
+    fn over(d: f64, k: usize) -> f32 { (d / TENS[k]) as f32 }
+    fn finite(self) -> bool { self.is_finite() }
+    const EPS: f64 = 1.3e-7;
+    const LIMIT: f64 = 16_777_216.0;
+}
+
+/// The decimal of `v` at scale `s`, half away from zero, by one of two quick ways to the float's own text. None where neither
+/// tells: then the text does (`decimals`).
+fn at_scale<F: Float>(v: F, s: i8) -> Option<i128> {
+    let s = usize::try_from(s).ok().filter(|s| *s <= 22)?;
+    let x = v.wide();
+    // (the first way: the product is near enough to the text's value that its rounding is the text's, unless it is near a tie)
+    let y = x * TENS[s];
+    if y.abs() < 1e15 && (y.abs().fract() - 0.5).abs() > y.abs() * F::EPS {
+        return Some(y.round() as i128);
+    }
+    // (the second: the first number of places k whose digits, divided back, are the float; those digits are the text's)
+    for k in 0..=s {
+        let d = (x * TENS[k]).round();
+        if d.abs() >= F::LIMIT {
+            break;
+        }
+        if F::over(d, k) == v {
+            return Some(d as i128 * 10i128.pow((s - k) as u32));
+        }
+    }
+    None
+}
+
+/// A Float32 or Float64 column (a Float16 goes through a Float32) as the decimal type `to`: each value the decimal its text shows
+/// at the scale, half away from zero (`at_scale`, else the text). NULL where a value isn't a number or doesn't fit.
+pub(crate) fn decimals(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
+    Ok(match (c.data_type(), to) {
+        (DataType::Float16, _) => return decimals(&cast(c, &DataType::Float32)?, to),
+        (DataType::Float32, DataType::Decimal32(p, s)) => column::<Float32Type, Decimal32Type>(c, *p, *s)?,
+        (DataType::Float32, DataType::Decimal64(p, s)) => column::<Float32Type, Decimal64Type>(c, *p, *s)?,
+        (DataType::Float32, DataType::Decimal128(p, s)) => column::<Float32Type, Decimal128Type>(c, *p, *s)?,
+        (DataType::Float32, DataType::Decimal256(p, s)) => column::<Float32Type, Decimal256Type>(c, *p, *s)?,
+        (DataType::Float64, DataType::Decimal32(p, s)) => column::<Float64Type, Decimal32Type>(c, *p, *s)?,
+        (DataType::Float64, DataType::Decimal64(p, s)) => column::<Float64Type, Decimal64Type>(c, *p, *s)?,
+        (DataType::Float64, DataType::Decimal128(p, s)) => column::<Float64Type, Decimal128Type>(c, *p, *s)?,
+        (DataType::Float64, DataType::Decimal256(p, s)) => column::<Float64Type, Decimal256Type>(c, *p, *s)?,
+        (from, to) => return Err(DataFusionError::Internal(format!("{from} as {to}: not a float to a decimal"))),
+    })
+}
+
+/// A float column as the decimals of `T`, `p` digits at scale `s` (`decimals`).
+fn column<A, T>(c: &ArrayRef, p: u8, s: i8) -> Result<ArrayRef>
+where
+    A: ArrowPrimitiveType,
+    A::Native: Float,
+    T: DecimalType,
+    T::Native: TryFrom<i128>,
+{
+    // (past 38 digits every i128 is under the precision, so the bound is none)
+    let bound = 10i128.checked_pow(u32::from(p)).unwrap_or(i128::MAX);
+    // (one buffer for the whole column: a text is written only where neither quick way tells)
+    let text = RefCell::new(String::new());
+    let values = c.as_primitive::<A>().unary_opt::<_, T>(|v| {
+        if !v.finite() {
+            return None;
+        }
+        match at_scale(v, s).filter(|n| n.abs() < bound) {
+            Some(n) => T::Native::try_from(n).ok(),
+            None => {
+                let mut buf = text.borrow_mut();
+                buf.clear();
+                write!(buf, "{v:e}").ok()?;
+                units::<T>(&buf, p, s).ok()
+            }
+        }
+    });
+    Ok(Arc::new(values.with_precision_and_scale(p, s)?))
 }
 
 impl ScalarUDFImpl for Narrowed {
@@ -155,14 +263,16 @@ fn rounding_to(answer: &ScalarValue, from: &DataType) -> Option<(ScalarValue, Sc
 /// Whether a cast of a `from` to a `to` starts again each day: a timestamp's time.
 fn daily(from: &DataType, to: &DataType) -> bool { matches!((from, to), (DataType::Timestamp(..), DataType::Time32(_) | DataType::Time64(_))) }
 
-/// Whether `e` casts something to a decimal (a constant is as Arrow rounds it), to a float or to a TIME: what `rounded` may change.
+/// Whether `e` casts something to a decimal (a constant is as Arrow rounds it, unless it is a float: its text is read), to a float
+/// or to a TIME: what `rounded` may change.
 pub(crate) fn may_round(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, expr, .. }) | Expr::TryCast(TryCast { field, expr, .. })
-        if matches!(field.data_type(), DataType::Float32 | DataType::Float64 | DataType::Time32(_) | DataType::Time64(_)) || scale(field.data_type()).is_some() && !matches!(expr.as_ref(), Expr::Literal(..)))
+        if matches!(field.data_type(), DataType::Float32 | DataType::Float64 | DataType::Time32(_) | DataType::Time64(_))
+            || field.data_type().is_decimal() && (!matches!(expr.as_ref(), Expr::Literal(..)) || matches!(expr.as_ref(), Expr::Literal(v, _) if matches!(v.data_type(), DataType::Float32 | DataType::Float64))))
 }
 
-/// A cast of a decimal to one of fewer decimals, or to a float Arrow may miss, or of a timestamp to a TIME, as its
-/// `pondra_narrowed` (in `casts::Rounds`); a constant's as the float or the TIME it is, for what reads a literal.
+/// A cast of a decimal to one of fewer decimals, or to a float Arrow may miss, or of a float to a decimal, or of a timestamp to a
+/// TIME, as its `pondra_narrowed` (in `casts::Rounds`); a constant's as the float, the decimal or the TIME it is, for what reads a literal.
 pub(crate) fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let (value, to, lenient) = match &e {
         Expr::Cast(c) if may_round(&e) => (&c.expr, c.field.data_type(), false),
@@ -254,5 +364,88 @@ mod tests {
         assert_eq!(rounding_to(&last, &DataType::Decimal128(38, 2)), None);
         assert_eq!(rounding_to(&ScalarValue::Decimal128(Some(1), 9, 2), &DataType::Decimal128(9, 2)), None, "nothing is dropped");
         assert_eq!(rounding_to(&ScalarValue::Decimal128(None, 9, 0), &DataType::Decimal128(9, 2)), None);
+    }
+
+    /// A float at a scale is the decimal its text shows, one value a case, through the column function.
+    #[test]
+    fn a_float_at_a_scale_is_the_decimal_its_text_shows() {
+        let at = |v: f64, s: i8| {
+            let c: ArrayRef = Arc::new(datafusion::arrow::array::Float64Array::from(vec![v]));
+            let out = decimals(&c, &DataType::Decimal128(38, s)).unwrap();
+            (!out.is_null(0)).then(|| out.as_primitive::<Decimal128Type>().value(0))
+        };
+        for (v, s, want) in [
+            (1.005, 2, Some(101)),
+            (8.325, 2, Some(833)),
+            (2.675, 2, Some(268)),
+            (-1.005, 2, Some(-101)),
+            (1e15, 10, Some(10i128.pow(25))),
+            (0.1, 20, Some(10i128.pow(19))),
+            (0.30000000000000004, 20, Some(30000000000000004000)),
+            (123456789.123, 8, Some(12345678912300000)),
+            (1e-7, 2, Some(0)),
+            (5e-3, 2, Some(1)),
+            (4.9e-324, 10, Some(0)),
+            (1e300, 0, None),
+            (f64::NAN, 2, None),
+            (f64::INFINITY, 2, None),
+            (f64::NEG_INFINITY, 2, None),
+        ] {
+            assert_eq!(at(v, s), want, "{v} at {s}");
+        }
+    }
+
+    /// A REAL at a scale is the decimal of its own text (a REAL's 1.1 is 1.1, not 1.1000000238).
+    #[test]
+    fn a_real_at_a_scale_is_the_decimal_of_its_own_text() {
+        let at = |v: f32, s: i8| {
+            let c: ArrayRef = Arc::new(datafusion::arrow::array::Float32Array::from(vec![v]));
+            let out = decimals(&c, &DataType::Decimal128(38, s)).unwrap();
+            (!out.is_null(0)).then(|| out.as_primitive::<Decimal128Type>().value(0))
+        };
+        for (v, s, want) in [(1.1, 10, Some(11000000000)), (1234.567, 3, Some(1234567)), (16777216.0, 2, Some(1677721600)), (1.005, 2, Some(101))] {
+            assert_eq!(at(v, s), want, "{v} at {s}");
+        }
+    }
+
+    /// Where the quick ways tell, they are the text's digits: 20,000 values from a seeded generator (a multiplier, no crate), each
+    /// at a scale of 0 to 10, as a DOUBLE and as a REAL.
+    #[test]
+    fn the_quick_ways_are_the_text_over_many_values() {
+        let mut seed = 99u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as i64
+        };
+        let mut told = 0;
+        for n in 0..20_000 {
+            let i = next() % 2_000_001 - 1_000_000;
+            let v = match n % 3 {
+                0 => i as f64 * 0.001,
+                1 => i as f64 / 7.0,
+                _ => (2 * i + 1) as f64 * 0.005, // (halves: the ties)
+            };
+            let s = (next() % 11) as i8;
+            if let Some(got) = at_scale(v, s) {
+                told += 1;
+                let text = format!("{v:e}");
+                assert_eq!(units::<Decimal128Type>(&text, 38, s).ok(), Some(got), "{text} at {s}");
+            }
+            let w = v as f32;
+            if let Some(got) = at_scale(w, s) {
+                told += 1;
+                let text = format!("{w:e}");
+                assert_eq!(units::<Decimal128Type>(&text, 38, s).ok(), Some(got), "{text} at {s}");
+            }
+        }
+        assert!(told > 1000, "{told} answers from the quick ways");
+    }
+
+    #[test]
+    fn a_float_to_a_decimal_is_misread_by_arrow() {
+        for from in [DataType::Float16, DataType::Float32, DataType::Float64] {
+            assert!(misses(&from, &DataType::Decimal32(9, 2)) && misses(&from, &DataType::Decimal256(76, 10)));
+        }
+        assert!(!misses(&DataType::Float64, &DataType::Int64) && !misses(&DataType::Int64, &DataType::Decimal128(10, 2)));
     }
 }
