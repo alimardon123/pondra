@@ -193,10 +193,11 @@ pub trait Host: Sync {
     fn spans(&self) -> bool { false }
 }
 
-/// `batches` as one batch, each conformed to the first one's schema (a bare concat fails when nullability differs). None: no
+/// `batches` as one batch, each conformed to the first one's schema (or, where some have `_row_id`, the first of those: a new row's is
+/// NULL, and a schema without it would read the updated rows as deleted). A bare concat fails when nullability differs. None: no
 /// batches. A self-referencing table's rows are decided as one batch, so a parent in another batch of them is held.
 pub(crate) fn concat_conformed(batches: &[RecordBatch]) -> Result<Option<RecordBatch>> {
-    let Some(first) = batches.first().map(|b| b.schema()) else { return Ok(None) };
+    let Some(first) = batches.iter().find(|b| b.column_by_name(crate::text::ROW_ID).is_some()).or(batches.first()).map(|b| b.schema()) else { return Ok(None) };
     // (a column is nullable in the one schema when any batch's is: the batches' nullability can differ, as a bare concat fails on)
     let fields = first.fields().iter().map(|f| {
         let nullable = batches.iter().any(|b| b.schema().field_with_name(f.name()).map_or(true, |x| x.is_nullable()));
@@ -815,7 +816,7 @@ mod tests {
     /// `t (id, c)`, not keyed, with one FOREIGN KEY on `c` to `p (id)`, checked as `on` says.
     fn linked(on: OnViolation) -> Table {
         let mut t = table(&[], vec![(plain("id"), DataType::Int64), (plain("c"), DataType::Int64)], &[]);
-        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES p(id)", on), columns: vec!["c".into()], parent: "p".into(), keys: vec!["id".into()], full: false, enforced: false }];
+        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES p(id)", on), columns: vec!["c".into()], parent: "p".into(), keys: vec!["id".into()], full: false, enforced: false, held: Default::default() }];
         t
     }
 
@@ -875,7 +876,7 @@ mod tests {
     #[tokio::test]
     async fn a_self_link_takes_its_own_batch() {
         let mut t = table(&["id"], vec![(plain("id"), DataType::Int64), (plain("c"), DataType::Int64)], &[]);
-        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES s.t(id)", OnViolation::Keep), columns: vec!["c".into()], parent: "s.t".into(), keys: vec!["id".into()], full: false, enforced: false }];
+        t.links = vec![Link { rule: rule("c_fk", "FOREIGN KEY (c) REFERENCES s.t(id)", OnViolation::Keep), columns: vec!["c".into()], parent: "s.t".into(), keys: vec!["id".into()], full: false, enforced: false, held: Default::default() }];
         let rows = batch(vec![("id", ints(&[Some(1), Some(2), Some(3)])), ("c", ints(&[None, Some(1), Some(4)])), ("_deleted", bools(&[false, false, false]))]);
         let host = parents(vec![]);
         let (kept, found) = decided(&t, "s.t", rows, &host).await.unwrap();
@@ -1033,7 +1034,7 @@ mod tests {
     fn linked_pair(on: OnViolation, full: bool) -> Table {
         let mut t = table(&[], vec![(plain("id"), DataType::Int64), (plain("a"), DataType::Int64), (plain("b"), DataType::Int64)], &[]);
         let clause = format!("FOREIGN KEY (a, b) REFERENCES p(x, y){}", if full { " MATCH FULL" } else { "" });
-        t.links = vec![Link { rule: rule("ab_fk", &clause, on), columns: vec!["a".into(), "b".into()], parent: "p".into(), keys: vec!["x".into(), "y".into()], full, enforced: false }];
+        t.links = vec![Link { rule: rule("ab_fk", &clause, on), columns: vec!["a".into(), "b".into()], parent: "p".into(), keys: vec!["x".into(), "y".into()], full, enforced: false, held: Default::default() }];
         t
     }
 

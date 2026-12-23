@@ -98,3 +98,262 @@ DROP TABLE fk_c
 
 statement ok
 DROP TABLE fk_p
+
+# ON DELETE CASCADE: a parent's DELETE takes the rows that name it, and the rows that name those, in the statement's one commit
+statement ok
+CREATE TABLE fa_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fa_c (id INT PRIMARY KEY, p INT REFERENCES fa_p (id) ON DELETE CASCADE)
+
+statement ok
+CREATE TABLE fa_g (id INT PRIMARY KEY, c INT REFERENCES fa_c (id) ON DELETE CASCADE)
+
+statement ok
+INSERT INTO fa_p VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO fa_c VALUES (10, 1), (11, 1), (20, 2)
+
+statement ok
+INSERT INTO fa_g VALUES (100, 10), (101, 11), (200, 20)
+
+statement ok
+DELETE FROM fa_p WHERE id = 1
+
+query I
+SELECT count(*) FROM fa_p
+----
+2
+
+query I
+SELECT count(*) FROM fa_c
+----
+1
+
+query I
+SELECT count(*) FROM fa_g
+----
+1
+
+# the same DELETE in a transaction: its cascade is the transaction's own, and a ROLLBACK puts it back
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM fa_p WHERE id = 2
+
+query I
+SELECT count(*) FROM fa_g
+----
+0
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM fa_g
+----
+1
+
+# the key's own action: the confirmed catalog letters (confdeltype 'c' for CASCADE, confupdtype 'a' for NO ACTION)
+query TT
+SELECT confupdtype, confdeltype FROM pg_constraint WHERE conname = 'fa_c_p_fkey'
+----
+a c
+
+# TRUNCATE of a parent whose child names it is refused as before: TRUNCATE runs no action, and empties both together
+statement error 0A000
+TRUNCATE fa_p
+
+# RESTRICT is looked at before the cascade: a row that RESTRICT names is refused whole, and nothing cascades
+statement ok
+CREATE TABLE fa_r (id INT PRIMARY KEY, p INT REFERENCES fa_p (id) ON DELETE RESTRICT)
+
+statement ok
+INSERT INTO fa_r VALUES (5, 3)
+
+statement error 23503
+DELETE FROM fa_p WHERE id = 3
+
+query I
+SELECT count(*) FROM fa_p
+----
+2
+
+query I
+SELECT count(*) FROM fa_c
+----
+1
+
+statement ok
+DROP TABLE fa_r
+
+statement ok
+DROP TABLE fa_g
+
+statement ok
+DROP TABLE fa_c
+
+statement ok
+DROP TABLE fa_p
+
+# ON DELETE SET NULL, SET DEFAULT and a NOT NULL column: the child's row stays, its key set to NULL or to its default
+statement ok
+CREATE TABLE fb_q (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO fb_q VALUES (0), (1), (2), (4)
+
+statement ok
+CREATE TABLE fb_c (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON DELETE SET NULL, v TEXT)
+
+statement ok
+CREATE TABLE fb_d (id INT PRIMARY KEY, p INT DEFAULT 0 REFERENCES fb_q (id) ON DELETE SET DEFAULT)
+
+statement ok
+CREATE TABLE fb_n (id INT PRIMARY KEY, p INT NOT NULL REFERENCES fb_q (id) ON DELETE SET NULL)
+
+statement ok
+INSERT INTO fb_c VALUES (1, 1, 'a'), (2, 2, 'b')
+
+statement ok
+INSERT INTO fb_d VALUES (1, 1), (2, 2)
+
+statement ok
+INSERT INTO fb_n VALUES (1, 4)
+
+statement ok
+DELETE FROM fb_q WHERE id = 1
+
+query ITT
+SELECT id, p, v FROM fb_c ORDER BY id
+----
+1 NULL a
+2 2 b
+
+query II
+SELECT id, p FROM fb_d ORDER BY id
+----
+1 0
+2 2
+
+# a NOT NULL column can't take the NULL that SET NULL gives: refused (23502), and nothing is changed
+statement error 23502
+DELETE FROM fb_q WHERE id = 4
+
+query I
+SELECT count(*) FROM fb_q
+----
+3
+
+query TT
+SELECT confupdtype, confdeltype FROM pg_constraint WHERE conname = 'fb_c_p_fkey'
+----
+a n
+
+# a column list after SET NULL or SET DEFAULT isn't taken yet: refused by name (0A000), each with its words
+statement error 0A000
+CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON DELETE SET NULL (p))
+
+statement error 0A000
+CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON UPDATE SET NULL (p))
+
+# DEFERRABLE on a FOREIGN KEY stays refused
+statement error 0A000
+CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) DEFERRABLE)
+
+statement ok
+DROP TABLE fb_n
+
+statement ok
+DROP TABLE fb_d
+
+statement ok
+DROP TABLE fb_c
+
+statement ok
+DROP TABLE fb_q
+
+# ON UPDATE CASCADE and SET NULL: a changed key moves its children, or sets them to NULL
+statement ok
+CREATE TABLE fu_q (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO fu_q VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE fu_k (id INT PRIMARY KEY, p INT REFERENCES fu_q (id) ON UPDATE CASCADE)
+
+statement ok
+CREATE TABLE fu_n (id INT PRIMARY KEY, p INT REFERENCES fu_q (id) ON UPDATE SET NULL)
+
+statement ok
+INSERT INTO fu_k VALUES (5, 2)
+
+statement ok
+INSERT INTO fu_n VALUES (6, 3)
+
+statement ok
+UPDATE fu_q SET id = 7 WHERE id = 2
+
+statement ok
+UPDATE fu_q SET id = 8 WHERE id = 3
+
+query I
+SELECT p FROM fu_k
+----
+7
+
+query I
+SELECT p FROM fu_n
+----
+NULL
+
+statement ok
+DROP TABLE fu_n
+
+statement ok
+DROP TABLE fu_k
+
+statement ok
+DROP TABLE fu_q
+
+# ADD CONSTRAINT takes its actions as CREATE TABLE does: ON DELETE SET NULL and ON UPDATE CASCADE on the key it adds
+statement ok
+CREATE TABLE fx_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fx_c (id INT PRIMARY KEY, p INT)
+
+statement ok
+INSERT INTO fx_p VALUES (1), (2)
+
+statement ok
+INSERT INTO fx_c VALUES (1, 1), (2, 2)
+
+statement ok
+ALTER TABLE fx_c ADD CONSTRAINT fx_c_p_act FOREIGN KEY (p) REFERENCES fx_p (id) ON DELETE SET NULL ON UPDATE CASCADE
+
+statement ok
+DELETE FROM fx_p WHERE id = 2
+
+statement ok
+UPDATE fx_p SET id = 5 WHERE id = 1
+
+query II
+SELECT id, p FROM fx_c ORDER BY id
+----
+1 5
+2 NULL
+
+query TT
+SELECT confupdtype, confdeltype FROM pg_constraint WHERE conname = 'fx_c_p_act'
+----
+c n
+
+statement ok
+DROP TABLE fx_c
+
+statement ok
+DROP TABLE fx_p

@@ -107,6 +107,8 @@ pub struct Link {
     pub full: bool,
     /// a row that breaks it is never in: its rows say when their parent was read
     pub enforced: bool,
+    /// what a change of its parent's row does to the rows that name it (`Held`, as the constraint's)
+    pub held: Held,
 }
 
 /// `Table::planned`: the session the plans were made in (`SessionContext::session_id`), and each CHECK's plan in the order
@@ -427,7 +429,7 @@ impl Held {
 
     /// What a FOREIGN KEY's clause says after its parent's columns and its MATCH, in Postgres's order; its defaults (NO ACTION, NOT
     /// DEFERRABLE, INITIALLY IMMEDIATE) aren't said.
-    fn words(&self) -> String {
+    pub fn words(&self) -> String {
         let action = |on: &str, a: Action| if a == Action::NoAction { String::new() } else { format!(" ON {on} {}", a.word()) };
         let wait = match self.defer {
             Defer::Never => "",
@@ -449,6 +451,9 @@ impl Action {
             Action::SetDefault => "SET DEFAULT",
         }
     }
+
+    /// Does it change the rows that name the parent's? (NO ACTION and RESTRICT refuse the parent's change.)
+    pub fn acts(self) -> bool { !matches!(self, Action::NoAction | Action::Restrict) }
 
     /// The action's letter in `pg_constraint`'s `confupdtype` and `confdeltype`.
     pub fn letter(self) -> &'static str {

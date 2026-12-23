@@ -24575,7 +24575,7 @@ def constraints():
     info["full"] = [mixed, rows("marks")]
     checks["MATCH FULL: a key part NULL refused (23503, Postgres's words); a held key and an all-NULL one taken"] = \
         mixed[1] == "23503" and "MATCH FULL does not allow mixing of null and nonnull key values" in mixed[2] and [r[0] for r in rows("marks")] == [1, 2]
-    no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id) ON DELETE CASCADE)", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
+    no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id) ON DELETE CASCADE NOT ENFORCED)", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
                            "CREATE TABLE bad3 (a INT UNIQUE DEFERRABLE)", "CREATE TABLE bad4 (a INT PRIMARY KEY, b INT, PRIMARY KEY (b) NOT ENFORCED)",
                            "CREATE TABLE bad6 (a INT, UNIQUE (b))", "CREATE TABLE bad7 (a INT PRIMARY KEY, b INT PRIMARY KEY)",
                            "CREATE TABLE bad8 (a INT, PRIMARY KEY (a), PRIMARY KEY (a))")]
@@ -24583,7 +24583,7 @@ def constraints():
     no.append(err("CREATE TABLE bad9 (a INT, ts TIMESTAMP) WITH (order_by = 'ts')", ports[2]))  # (the leader's refusal, through a follower)
     q("CREATE TEMP TABLE fine (a INT UNIQUE NOT ENFORCED)", hh=temp)
     info["facts"] = [facts, no]
-    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a reference with CASCADE, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
+    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a NOT ENFORCED reference with CASCADE, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
         facts == [[1, 1, "x"], [1, 99, "x"]] and all(no[i][:2] == (501, "0A000") for i in (0, 1, 2, 7)) and \
         all(no[i][:2] == (400, "42P16") for i in (3, 5, 6, 8)) and no[4][:2] == (404, "42703")
     # ALTER TABLE … ADD | DROP CONSTRAINT

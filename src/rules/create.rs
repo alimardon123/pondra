@@ -177,17 +177,13 @@ fn defer_of(c: &Option<ast::ConstraintCharacteristics>) -> Result<Defer> {
 /// `k`, unless `not_yet` refuses it.
 fn taken(k: Constraint) -> Result<Constraint> { not_yet(&k).map(|()| k) }
 
-/// Refuses what isn't built yet of a FOREIGN KEY that Pondra enforces: an action other than NO ACTION and RESTRICT, and
-/// DEFERRABLE. Asked where a statement is read (`taken`) and where a table is made or changed (`constraints::link_to`), so no lake
-/// holds one. The one place that the pieces that build them take parts out of.
+/// Refuses what isn't built yet of a FOREIGN KEY that Pondra enforces: DEFERRABLE, which is checked at each statement. Every action
+/// is taken: a statement's actions run in its own transaction (`links::follow`, invariant 538), whatever the action. Asked where a
+/// statement is read (`taken`) and where a table is made or changed (`constraints::link_to`), so no lake holds one. The one place
+/// that the pieces that build them take parts out of.
 pub(crate) fn not_yet(k: &Constraint) -> Result<()> {
     if k.kind != Kind::ForeignKey || !k.enforced {
         return Ok(());
-    }
-    for (when, a) in [("DELETE", k.held.on_delete), ("UPDATE", k.held.on_update)] {
-        if !matches!(a, Action::NoAction | Action::Restrict) {
-            return Err(crate::codes::coded("0A000", format!("ON {when} {} isn't taken yet: write ON {when} NO ACTION, or leave it out, and change the rows that name a parent's row before it goes", a.word())));
-        }
     }
     if k.held.deferrable() {
         return Err(crate::codes::coded("0A000", "DEFERRABLE isn't taken yet on a FOREIGN KEY: it is checked at each statement; leave it out"));
@@ -1072,6 +1068,27 @@ fn added_alone(w: &Words, table: &str, mut k: usize) -> Result<Option<Listed>> {
     Ok(None)
 }
 
+/// A FOREIGN KEY's column list after SET NULL or SET DEFAULT (`ON DELETE SET NULL (a)`), which sqlparser doesn't read (42601): refused
+/// by name, as Pondra has no list on a key's action yet. Postgres takes one after ON DELETE only; the rest is left out, and every
+/// column of the key is set.
+fn refused_column_lists(sql: &str) -> Result<()> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let Some(w) = Words::of(sql) else { return Ok(()) };
+    for k in 0..w.len() {
+        let action = w.word(k + 3);
+        if w.word(k) != "ON" || w.word(k + 2) != "SET" || !matches!(action.as_str(), "NULL" | "DEFAULT") || !w.is(k + 4, Token::LParen) {
+            continue;
+        }
+        let set = format!("SET {action}");
+        match w.word(k + 1).as_str() {
+            "DELETE" => return Err(crate::codes::coded("0A000", format!("ON DELETE {set} (…): a list of columns isn't taken yet: leave it out, and every column of the key is set"))),
+            "UPDATE" => return Err(crate::codes::coded("0A000", format!("a column list with {set} is only supported for ON DELETE actions"))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A CREATE TABLE's or an ALTER TABLE … ADD's checks that keep (`EXPECT (…)`) or leave out (`CHECK (…) ON VIOLATION DROP
 /// ROW`) a row, which sqlparser doesn't read: taken out of the text, from the table's list or a column's definition, and
 /// given back (`Listed`). None for every other statement, at the cost of a look at its head and one case-blind scan of its
@@ -1080,7 +1097,12 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
     use crate::rules::{Expect, OnViolation};
     use datafusion::sql::sqlparser::tokenizer::Token;
     let head = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
-    if !(head.eq_ignore_ascii_case("create") || head.eq_ignore_ascii_case("alter")) || !(crate::text::contains_ci(sql, "expect") || crate::text::contains_ci(sql, "violation")) {
+    let creates = head.eq_ignore_ascii_case("create") || head.eq_ignore_ascii_case("alter");
+    // (a column list after a FOREIGN KEY's SET NULL or SET DEFAULT is read as words here, before the early return: sqlparser doesn't read it)
+    if creates && crate::text::contains_ci(sql, "references") {
+        refused_column_lists(sql)?;
+    }
+    if !creates || !(crate::text::contains_ci(sql, "expect") || crate::text::contains_ci(sql, "violation")) {
         return Ok(None);
     }
     let Some(w) = Words::of(sql) else { return Ok(None) };
@@ -1372,8 +1394,7 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 34] = [
-        ("CREATE TABLE t (a INT REFERENCES s (x) ON DELETE CASCADE)", "0A000", "ON DELETE CASCADE isn't taken yet"),
+    const REFUSED: [(&str, &str, &str); 33] = [
         ("CREATE TABLE t (a INT REFERENCES s (x) DEFERRABLE INITIALLY DEFERRED)", "0A000", "DEFERRABLE isn't taken yet"),
         ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
@@ -1691,7 +1712,7 @@ mod tests {
     }
 
     /// `ALTER TABLE t ADD … FOREIGN KEY … NOT ENFORCED ON VIOLATION …` is the change itself, its ON VIOLATION on the one
-    /// constraint it adds; without one it is a link that keeps its rows; ON DELETE CASCADE is refused (0A000).
+    /// constraint it adds; without one it is a link that keeps its rows; ON DELETE CASCADE is refused (0A000) only as NOT ENFORCED.
     #[test]
     fn an_alter_adds_a_link_as_its_words_say() {
         use crate::constraints::Change;
@@ -1704,7 +1725,7 @@ mod tests {
         let (_, c) = change("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED");
         assert!(matches!(c, Change::Add(k, false) if k.name == "t_c_fkey" && k.on == Some(Keep)));
         let Some(Stmt::Refused(code, _)) = crate::write::parse("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) ON DELETE CASCADE NOT ENFORCED") else { panic!("refused") };
-        assert_eq!(code, "0A000");
+        assert_eq!(code, "0A000"); // (NOT ENFORCED: nothing cascades, whatever the action)
         let e = listed("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL, ADD COLUMN b INT").unwrap_err();
         assert!(format!("{e:#}").contains("one change"), "{e:#}");
     }
@@ -1763,6 +1784,33 @@ mod tests {
         assert_eq!(crate::codes::of(&both.err().expect("INITIALLY DEFERRED and NOT DEFERRABLE is refused")), "42601");
     }
 
+    /// `not_yet` takes every action of an enforced FOREIGN KEY (its run is `links::follow`'s, in the statement's transaction) and
+    /// refuses only DEFERRABLE, which is checked at each statement.
+    #[test]
+    fn not_yet_takes_every_action_and_refuses_only_deferrable() {
+        for tail in ["ON DELETE CASCADE", "ON DELETE SET NULL", "ON DELETE SET DEFAULT", "ON UPDATE CASCADE", "ON UPDATE SET NULL", "ON UPDATE SET DEFAULT", "ON DELETE RESTRICT ON UPDATE CASCADE"] {
+            let k = enforced_key(&format!("CREATE TABLE t (a INT, b INT, FOREIGN KEY (a, b) REFERENCES s (x, y) {tail})")).unwrap();
+            assert!(not_yet(&k).is_ok(), "{tail}");
+        }
+        let k = enforced_key("CREATE TABLE t (a INT, b INT, FOREIGN KEY (a, b) REFERENCES s (x, y) DEFERRABLE)").unwrap();
+        assert_eq!(crate::codes::of(&not_yet(&k).unwrap_err()), "0A000");
+    }
+
+    /// A FOREIGN KEY's column list after SET NULL or SET DEFAULT, which sqlparser doesn't read, is refused by name (0A000) before the
+    /// text is read for its checks: after ON DELETE with Postgres's words for a list, after ON UPDATE with Postgres's for SET NULL.
+    #[test]
+    fn a_column_list_after_an_action_is_refused_by_name() {
+        for (sql, words) in [
+            ("CREATE TABLE t (c INT REFERENCES p (id) ON DELETE SET NULL (c))", "ON DELETE SET NULL (…): a list of columns isn't taken yet"),
+            ("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) ON DELETE SET DEFAULT (c)", "ON DELETE SET DEFAULT (…): a list of columns isn't taken yet"),
+            ("CREATE TABLE t (c INT REFERENCES p (id) ON UPDATE SET NULL (c))", "a column list with SET NULL is only supported for ON DELETE actions"),
+        ] {
+            let e = listed(sql).unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+            assert!(crate::codes::words(&e).contains(words), "{sql}: {}", crate::codes::words(&e));
+        }
+    }
+
     /// The enforced FOREIGN KEY a one-key `CREATE TABLE` says, as `foreign` reads it (no parent is looked for here).
     fn enforced_key(sql: &str) -> Result<Constraint> {
         let c = create(sql);
@@ -1782,11 +1830,11 @@ mod tests {
         let mut enforced: serde_json::Value = serde_json::from_str(&spec)?;
         let mut key: Constraint = serde_json::from_value(enforced["constraints"][0].clone())?;
         key.enforced = true;
-        key.held.on_delete = crate::table_record::Action::Cascade;
+        key.held.defer = crate::table_record::Defer::Immediate;
         enforced["constraints"][0] = serde_json::to_value(&key)?;
         let refused = crate::write::create_table(&lake, "t", &enforced.to_string()).await.unwrap_err();
         assert_eq!(crate::codes::of(&refused), "0A000", "{refused:#}");
-        assert!(crate::codes::words(&refused).contains("ON DELETE CASCADE isn't taken yet"), "{refused:#}");
+        assert!(crate::codes::words(&refused).contains("DEFERRABLE isn't taken yet"), "{refused:#}");
         assert!(lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await?.is_none(), "nothing is made");
         key.held = Default::default();
         enforced["constraints"][0] = serde_json::to_value(&key)?;
