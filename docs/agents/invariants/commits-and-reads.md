@@ -350,7 +350,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `a_node_that_started_light_and_was_killed_loses_nothing`, `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`,
    `a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back` (src/node.rs), `a_leaders_own_block_of_row_ids_goes_in_with_the_next_write`.
 565. **A program of one statement that writes rows takes no term where the lake was left whole: all it commits is one file of the log** (`cluster::alone`, `unled.rs`,
-   `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). Whether the next term is still nobody's is asked after the log's files are listed, so a leader whose file it saw is seen. It claims all the same
+   `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). Whether the next term is still nobody's is asked after the snapshots and the log's files are listed (`kv::view_then`), so a leader whose file or snapshot it saw is seen. It claims all the same
    where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 32, the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
    statement runs again with its job. So a leader that lives answers nobody before a file of its own is in the log (`Catalog::begin`). A statement that runs for 5 s, and a file that goes out 40 s after the look, claim the next term first
    (`Unled::lead`), and an answer 50 s after the look is not believed: the collector leaves a bucket's log files a minute (`slate::collector_of`), whatever `PONDRA_GC_SECS` says.
@@ -359,7 +359,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_leader_that_starts_beside_a_one_off_write_answers_with_its_row`, `a_one_off_writer_that_slept_alone_writes_its_row_once`,
    `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `one_off_writers_whose_clocks_are_apart_write_beside_each_other`, `one_off_writes_leave_a_snapshot_now_and_then`,
    `eight_one_off_writers_at_once_each_land_once`, `a_program_of_one_statement_puts_all_it_wrote_in_one_file_of_the_log`, `two_commits_over_a_taken_number_leave_nothing`, `a_bucket_keeps_a_wal_file_a_minute_at_least`,
-   `a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since`, `a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number`.
+   `what_is_asked_after_the_look_is_asked_after_both_listings`, `a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since`, `a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number`.
 568. **A node that finds its lake left whole and led by nobody answers before it leads** (`cluster::join` with `late`, `node/late.rs`, `Unled`, ADR-105). It claims its term when something needs a leader, at the second file it writes, once its reads have waited 0.2 s
    for their look alone, or after 5 s; at once where it has a door for others. Until it rules the lake (`Unled::rule`) it has no term: `Cluster::leader()` is the term that was left, it marks nothing alive, runs no loop of a leader's and answers nothing
    under `/cluster/`. A read is current only if the log's next file isn't there (`Unled::current`) and the look is young: otherwise the node starts again in place, and claims as it starts (`Options::late` is for a node's first start alone).

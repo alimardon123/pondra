@@ -416,7 +416,7 @@ impl Node {
             }
         }
         // (a guest that writes can't lead a lake read through another server: refused by name, as `write::deliver` refuses it)
-        if guest == Some(Guest::Writes) && here.reaches.of(&dir).is_some_and(|r| r.read_only) {
+        if guest.is_some_and(|g| g != Guest::Reads) && here.reaches.of(&dir).is_some_and(|r| r.read_only) {
             return Err(crate::write::read_only_refused(&dir));
         }
         // (a guest that reads begins its lake's open here, beside the term look: the look and the open are each requests to
