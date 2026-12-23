@@ -51,6 +51,8 @@ The full guide, with each step: [Upgrading to 0.80](https://alimardon123.github.
 - A string compared with a `jsonb` column is compared as JSON.
 - A `DOUBLE` that meets a `DECIMAL` is a `DOUBLE`, and `avg` over a `DECIMAL` rounds its last place where 0.33.0 cut it off.
 - Over the Postgres port, columns have Postgres's names (`count(*)` is `count`, `1` is `?column?`, a cast takes its type's name), and a string column is `text` in the Postgres catalog. HTTP, Flight and MCP keep the names they had.
+- A `jsonb` is compared, sorted, grouped and kept as a key by its value (`10` is over `9`, `2.0` is `2`), and an `INTERVAL` by its length (`36 hours` is over `1 day`, `24 hours` is `1 day`), as in Postgres.
+- `$1` in `regexp_replace`'s replacement is plain text, as in Postgres and DuckDB; a group is `\1`. Look for `$1` in the views, checks and tasks you made before.
 - `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) read as MySQL reads them; 0.33.0 answered both wrongly.
 
 **Transactions, errors and grants**

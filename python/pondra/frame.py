@@ -612,20 +612,87 @@ def _cast_sql(x, sql_t):
 
 # ---------------------------------------------------------------- frames
 
+_INET = b"pondra.inet"
+
+
+def _marked(field):
+    return (field.metadata or {}).get(b"ARROW:extension:name") == _INET
+
+
+def _inet_text(v):
+    """An address as its text: 17 bytes, the family (4 or 6), then 16 (an IPv4 one in the last 4)."""
+    if v[0] == 4:
+        return socket.inet_ntop(socket.AF_INET, v[13:])
+    ip = ipaddress.IPv6Address(v[1:])
+    return f"::ffff:{ip.ipv4_mapped}" if ip.ipv4_mapped else str(ip)  # (Python before 3.13 writes a mapped one in hex)
+
+
+def shown_type(field):
+    """The type `field` has once its addresses are text, at any depth (inside a list, a struct or a map too); None when
+    no address is marked in it, so a table's schema alone says whether it needs any work."""
+    import pyarrow as pa
+    if _marked(field):
+        return pa.string()
+    t = field.type
+    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+        inner = shown_type(t.value_field)
+        if inner is None:
+            return None
+        vf = pa.field(t.value_field.name, inner, t.value_field.nullable)
+        if pa.types.is_fixed_size_list(t):
+            return pa.list_(vf, t.list_size)
+        return pa.large_list(vf) if pa.types.is_large_list(t) else pa.list_(vf)
+    if pa.types.is_struct(t):
+        kids = [t.field(i) for i in range(t.num_fields)]
+        shown = [shown_type(k) for k in kids]
+        if builtins.all(s is None for s in shown):
+            return None
+        return pa.struct([k if s is None else pa.field(k.name, s, k.nullable) for k, s in zip(kids, shown)])
+    if pa.types.is_map(t):
+        k, i = t.key_field, t.item_field
+        ks, its = shown_type(k), shown_type(i)
+        if ks is None and its is None:
+            return None
+        kf = k if ks is None else pa.field(k.name, ks, k.nullable)
+        itf = i if its is None else pa.field(i.name, its, i.nullable)
+        return pa.map_(kf, itf, keys_sorted=t.keys_sorted)
+    return None
+
+
+def _shown_value(v, field):
+    """One value of `field` (as Python reads it) with the addresses in it as text."""
+    import pyarrow as pa
+    if v is None:
+        return None
+    if _marked(field):
+        return _inet_text(v)
+    t = field.type
+    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+        return [_shown_value(x, t.value_field) for x in v]
+    if pa.types.is_struct(t):
+        return {t.field(i).name: _shown_value(v[t.field(i).name], t.field(i)) for i in range(t.num_fields)}
+    if pa.types.is_map(t):
+        return [(_shown_value(a, t.key_field), _shown_value(b, t.item_field)) for a, b in v]
+    return v
+
+
 def _shown(table):
-    """A table as its values are read (`rows()`, `to_pandas()`, a cursor's rows): an address (INET), which Arrow carries in
-    17 bytes (its family, 4 or 6, then 16, an IPv4 one mapped), is its text, as every other answer gives it. A table asked for
-    as Arrow keeps its type, so it goes back into the lake as it was."""
-    def text(v):
-        if v is None or v[0] == 4:
-            return v and socket.inet_ntop(socket.AF_INET, v[13:])
-        ip = ipaddress.IPv6Address(v[1:])
-        return f"::ffff:{ip.ipv4_mapped}" if ip.ipv4_mapped else str(ip)  # (Python before 3.13 writes a mapped one in hex)
-    for i, field in enumerate(table.schema):
-        if (field.metadata or {}).get(b"ARROW:extension:name") == b"pondra.inet":
-            import pyarrow as pa
-            table = table.set_column(i, field.name, pa.array(map(text, table.column(i).to_pylist()), pa.string()))
-    return table
+    """A table as its values are read (`rows()`, `to_pandas()`, a cursor's rows): an address (INET), at any depth (in a
+    list, a struct or a map too), is its text, as every other answer gives it. A table asked for as Arrow keeps its type,
+    so it goes back into the lake as it was. A table with no address in its schema comes back as it is, untouched."""
+    import pyarrow as pa
+    types = [shown_type(f) for f in table.schema]
+    if builtins.all(t is None for t in types):
+        return table
+    fields, columns = [], []
+    for f, t, col in zip(table.schema, types, table.columns):
+        if t is None:
+            fields.append(f)
+            columns.append(col)
+        else:
+            fields.append(pa.field(f.name, t, f.nullable))
+            columns.append(pa.array([_shown_value(v, f) for v in col.to_pylist()], t))
+    return pa.Table.from_arrays(columns, schema=pa.schema(fields, metadata=table.schema.metadata))
 
 
 class Frame:

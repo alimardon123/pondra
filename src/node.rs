@@ -20801,6 +20801,31 @@ mod tests {
         .unwrap();
     }
 
+    /// An apply that prunes takes a filtered grant away once: one an earlier try took already, before it failed at a later step,
+    /// is said to be gone, with the grant of another filter that stands; the apply goes on and ends as done.
+    #[tokio::test]
+    async fn an_apply_goes_on_past_a_filtered_grant_already_taken_away() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let apply = |grants: &str| {
+                let files = [("pondra.toml", "[project]\nname = \"sales\"\n".to_string()), ("objects/a.sql", format!("CREATE TABLE t (id INT, region TEXT);\n{grants}"))];
+                let ask = crate::apply::Ask { files: files.into_iter().map(|(p, t)| (p.to_string(), t)).collect(), prune: true, ..Default::default() };
+                crate::apply::ask(&app, crate::apply::Verb::Apply, ask, crate::routines::Who::signed(node.clone(), node.role, false))
+            };
+            run_sql(&app, &node, "CREATE ROLE analyst").await.unwrap();
+            let (eu, us) = ("GRANT SELECT ON TABLE t TO analyst WHERE region = 'eu';", "GRANT SELECT ON TABLE t TO analyst WHERE region = 'us';");
+            apply(&format!("{eu}\n{us}")).await.unwrap();
+            run_sql(&app, &node, "REVOKE SELECT ON TABLE t FROM analyst WHERE region = 'eu'").await.unwrap(); // (as the failed try did)
+            let done = apply(us).await.unwrap().to_string();
+            assert!(done.contains("gone already") && done.contains("region = 'us'"), "{done}");
+            let kept = run_sql(&app, &node, "SELECT * FROM pondra.grants").await.unwrap();
+            assert!(kept.contains("us") && !kept.contains("'eu'"), "{kept}");
+            assert!(!apply(us).await.unwrap().to_string().contains("gone already"), "nothing is left to take away");
+        }
+        .await
+    }
+
     /// `pondra apply` changes views that others follow all together or not at all (`Ddl::Remade`): each keeps its comments, a changed
     /// view's follower may read what is new in it, and one that can't be made, or fails on the rows there, leaves every view and its
     /// rows as they were (they were dropped one by one before, and stayed gone).
