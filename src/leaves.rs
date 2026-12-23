@@ -16,7 +16,7 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, ListBuilde
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::common::{plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF, Signature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -164,7 +164,8 @@ impl Spelling {
         match c.data_type() {
             DataType::Utf8 => self.read(c, c.as_string::<i32>().iter(), lenient),
             DataType::LargeUtf8 => self.read(c, c.as_string::<i64>().iter(), lenient),
-            _ => self.read(c, c.as_string_view().iter(), lenient),
+            DataType::Utf8View => self.read(c, c.as_string_view().iter(), lenient),
+            t => plan_err!("{} reads a text, and is given a {t}", self.names[usize::from(lenient)]),
         }
     }
 

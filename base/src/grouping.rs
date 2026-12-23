@@ -92,26 +92,55 @@ fn regrouped(mut stmts: Vec<ast::Statement>) -> Option<String> { regroup(&mut st
 /// client's frame as it is inlined (`expander.rs`).
 /// Whether any was. (The walk visits an expression after its operands, so an inner one is regrouped first.)
 pub fn regroup<V: ast::VisitMut>(stmts: &mut V) -> bool {
-    let (mut moved, mut ended, mut reflowed) = (false, false, false);
-    let _ = crate::walk::visit_expressions_mut(stmts, |e| {
-        if is_json_op(e) {
-            moved |= regroup_at(e);
-        } else {
-            distinct_at(e, &mut ended);
-            reflowed |= reflow(e, &POSTGRES);
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    if ended {
+    let mut r = Regrouped::default();
+    let _ = crate::walk::visit_mut(stmts, &mut r);
+    if r.ended {
         nest_distincts(stmts);
     }
-    if reflowed {
+    if r.reflowed {
         nest(stmts, &[&GENERIC, &POSTGRES]);
     }
-    if moved || ended {
+    if r.moved || r.ended {
         crate::balanced::rechain(stmts);
     }
-    moved || ended || reflowed
+    r.moved || r.ended || r.reflowed
+}
+
+/// `regroup`'s walk: what it moved, and the arrows that are lambdas, by where they stand (`lambda`).
+#[derive(Default)]
+struct Regrouped {
+    moved: bool,
+    ended: bool,
+    reflowed: bool,
+    lambdas: Vec<*const ast::Expr>,
+}
+
+impl VisitorMut for Regrouped {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        let ast::Expr::Function(f) = e else { return ControlFlow::Continue(()) };
+        let ast::FunctionArguments::List(l) = &mut f.args else { return ControlFlow::Continue(()) };
+        let name = f.name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_ascii_lowercase()).unwrap_or_default();
+        for (k, a) in l.args.iter_mut().enumerate() {
+            let (ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(x)) | ast::FunctionArg::Named { arg: ast::FunctionArgExpr::Expr(x), .. }) = a else { continue };
+            let by_name = k > 0 && LAMBDAS.contains(&name.as_str());
+            if by_name || OTHER_LAMBDAS.contains(&name.as_str()) {
+                self.lambdas.extend(lambda(x, by_name, &mut self.moved));
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+        if !is_json_op(e) {
+            distinct_at(e, &mut self.ended);
+            self.reflowed |= reflow(e, &POSTGRES);
+        } else if !self.lambdas.contains(&std::ptr::from_ref(e)) {
+            self.moved |= regroup_at(e);
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// What Postgres's dialect read (a grant's filter, a driver's catalog query), nested so the generic dialect reads its print
@@ -212,10 +241,6 @@ fn regroup_at(e: &mut ast::Expr) -> bool {
 /// `left op right` for a JSON operator, grouped as Postgres groups it. `moved` is set when the grouping changed. A JSON
 /// operator built here is nested (`json`), so the generic dialect reads it as one operand.
 fn group(op: &BinaryOperator, left: ast::Expr, right: ast::Expr, moved: &mut bool) -> ast::Expr {
-    // Only `->` has a lambda form (`x -> …`), so only it is checked for one; the other JSON operators take any key.
-    if matches!(op, BinaryOperator::Arrow) && lambda_like(&left, &right) {
-        return json(op, left, right); // (a lambda whose body uses its name: left as it was)
-    }
     // A left operand that binds looser than `op` gives it its own right-most operand: `x = doc -> 'a' || 'b'` is
     // `x = ((doc -> 'a') || 'b')`. Checked first, since the operator's key runs on through the right side.
     if rank(&left).is_some_and(|r| r < OP) && last(&left).is_some() {
@@ -243,29 +268,84 @@ fn unnest(e: ast::Expr) -> ast::Expr {
     }
 }
 
-/// `x -> …` is a lambda when the left side is a bare name the body uses (`x`, `x.a`); `(x) -> …` and `(x, i) -> …` too,
-/// when the body uses one of the names in parentheses. Such an arrow is never JSON's.
-fn lambda_like(left: &ast::Expr, right: &ast::Expr) -> bool {
+/// The functions that take lambdas, by every name the engine has for them: any argument after the first may be one.
+pub const LAMBDAS: &[&str] = &["array_transform", "list_transform", "array_filter", "list_filter", "array_any_match", "any_match", "list_any_match", "array_first", "list_first", "list_reduce", "array_reduce", "reduce", "spark_fold", "spark_sort_by", "pondra_try"];
+
+/// Names a statement may also call them by, before the front respells them (`friendly.rs`), and `COLUMNS(c -> …)`: a user's
+/// own function may have one of these, so an arrow there is a lambda only when its body reads its name.
+const OTHER_LAMBDAS: &[&str] = &["apply", "list_apply", "array_apply", "transform", "filter", "columns"];
+
+/// Where `x`, an argument of a function that takes lambdas, is one written with an arrow (`e -> …`, `(e) -> …`, `(e, i) -> …`),
+/// its arrow, which is not JSON's. No other place has a lambda, so `doc -> 'a' = doc -> 'b'` is JSON's twice, though the
+/// second reads the name the first arrow stands after.
+///
+/// Generic groups arrows from the left, a lambda's own among them: `d -> d ->> 'n' = '1'` came as `(d -> d) ->> ('n' = '1')`.
+/// Its body is all that follows its arrow, so it is made `d -> (d ->> ('n' = '1'))`, and the walk regroups that body next. What
+/// follows an AND or an OR (`x -> a AND b`, read as `(x -> a) AND b`) stays there, where a lambda's reader takes it from.
+fn lambda(x: &mut ast::Expr, by_name: bool, moved: &mut bool) -> Option<*const ast::Expr> {
+    use BinaryOperator::{And, Arrow, Or, Xor};
+    let (mut at, mut over) = (&*x, 0); // (over: the JSON operators generic put over the lambda's arrow)
+    let names = loop {
+        let ast::Expr::BinaryOp { left, op, .. } = at else { return None };
+        match (op, lambda_names(left)) {
+            (Arrow, Some(names)) => break names,
+            (And | Or | Xor, _) if over == 0 => {}
+            _ if is_json_op(at) => over += 1,
+            _ => return None,
+        }
+        at = &**left;
+    };
+    if !by_name && reads(x, &names) == names.len() {
+        return None; // (named beside the arrow alone)
+    }
+    let mut at = x;
+    while matches!(at, ast::Expr::BinaryOp { op: And | Or | Xor, .. }) {
+        at = left_of(at);
+    }
+    if over > 0 {
+        let mut body = take(at);
+        let arrow = (0..over).fold(&mut body, |e, _| left_of(e));
+        let ast::Expr::BinaryOp { left, op, right } = take(arrow) else { return None };
+        *arrow = *right;
+        *at = ast::Expr::BinaryOp { left, op, right: Box::new(ast::Expr::Nested(Box::new(body))) };
+        *moved = true;
+    }
+    Some(std::ptr::from_ref(at))
+}
+
+/// The names a lambda's parameters may be written as before its arrow: `e`, `(e)`, `(e, i)`.
+fn lambda_names(left: &ast::Expr) -> Option<Vec<String>> {
     use ast::Expr as X;
     let one = |e: &X| match e {
         X::Identifier(n) => Some(n.value.clone()),
         _ => None,
     };
-    let names = match left {
-        X::Nested(n) => one(n).into_iter().collect(),
-        X::Tuple(t) => t.iter().map(one).collect::<Option<Vec<_>>>().unwrap_or_default(),
-        e => one(e).into_iter().collect(),
-    };
-    let mut used = false;
-    let _ = crate::walk::visit_expressions(right, |e| {
-        used |= match e {
-            X::Identifier(n) => names.contains(&n.value),
-            X::CompoundIdentifier(ids) => ids.first().is_some_and(|n| names.contains(&n.value)),
+    match left {
+        X::Nested(n) => Some(vec![one(n)?]),
+        X::Tuple(t) => t.iter().map(one).collect(),
+        e => Some(vec![one(e)?]),
+    }
+}
+
+/// How often `e` reads one of `names`, as itself or for a field (`x`, `x.a`).
+fn reads(e: &ast::Expr, names: &[String]) -> usize {
+    let mut n = 0;
+    let _ = crate::walk::visit_expressions(e, |e| {
+        n += usize::from(match e {
+            ast::Expr::Identifier(i) => names.contains(&i.value),
+            ast::Expr::CompoundIdentifier(ids) => ids.first().is_some_and(|i| names.contains(&i.value)),
             _ => false,
-        };
+        });
         ControlFlow::<()>::Continue(())
     });
-    used
+    n
+}
+
+fn left_of(e: &mut ast::Expr) -> &mut ast::Expr {
+    match e {
+        ast::Expr::BinaryOp { left, .. } => left,
+        other => other,
+    }
 }
 
 /// Postgres's rank of an operator or predicate (`gram.y`, as sqlparser's PostgreSQL dialect numbers it); None for an
@@ -738,6 +818,16 @@ mod tests {
             assert!(matches!(text(sql), Cow::Borrowed(_)), "{sql}");
         }
         assert_eq!(grouped("SELECT * FROM t WHERE (doc) -> 'a' = 'x'"), "SELECT * FROM t WHERE ((doc) -> 'a') = 'x'", "a name in parentheses the key doesn't use: JSON's");
+        // (only a function that takes lambdas has one, so a second read of the name is JSON's anywhere else)
+        assert_eq!(grouped("SELECT * FROM t WHERE doc -> 'a' = doc -> 'b'"), "SELECT * FROM t WHERE (doc -> 'a') = (doc -> 'b')");
+        assert_eq!(grouped("SELECT coalesce(doc -> 'a' < doc -> 'b', true) FROM t"), "SELECT coalesce((doc -> 'a') < (doc -> 'b'), true) FROM t");
+        assert_eq!(grouped("SELECT * FROM t WHERE doc -> 'a' IN (SELECT doc -> 'a' FROM t)"), "SELECT * FROM t WHERE (doc -> 'a') IN (SELECT doc -> 'a' FROM t)");
+        assert_eq!(grouped("SELECT filter(doc, doc -> 'a' = 'x') FROM t"), "SELECT filter(doc, (doc -> 'a') = 'x') FROM t", "a name a user's function may have");
+        // (a lambda's body is all that follows its arrow, JSON's operators in it grouped as elsewhere)
+        assert_eq!(grouped("SELECT list_filter(l, d -> d ->> 'n' = '1') FROM t"), "SELECT list_filter(l, d -> ((d ->> 'n') = '1')) FROM t");
+        assert_eq!(grouped("SELECT list_filter(l, d -> d ->> 'n' = d ->> 'm' AND d ->> 'k' <> '') FROM t"), "SELECT list_filter(l, d -> ((d ->> 'n') = (d ->> 'm')) AND (d ->> 'k') <> '') FROM t");
+        assert_eq!(grouped("SELECT list_transform(l, d -> d -> 'a' ->> 'b') FROM t"), "SELECT list_transform(l, d -> (d -> 'a' ->> 'b')) FROM t");
+        assert!(matches!(text("SELECT list_transform(l, x -> 1 || 'a') FROM t"), Cow::Borrowed(_)), "a lambda that doesn't read its name");
     }
 
     #[test]

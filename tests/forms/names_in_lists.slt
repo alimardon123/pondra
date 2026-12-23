@@ -34,3 +34,32 @@ query I
 SELECT count(*) FROM nl_versions
 ----
 3
+
+# (a struct's type in DuckDB's parentheses beside each clause, as in angle brackets: it refused what came after the first)
+statement ok
+CREATE TABLE nl_struct (s STRUCT(x INT, y TEXT), t TIMESTAMP, a INT, b INT) PARTITION BY a, b CLUSTER BY (t) WITH (publish = 'iceberg')
+
+statement ok
+INSERT INTO nl_struct VALUES ({'x': 1, 'y': 'one'}, '2024-01-01 10:00', 1, 2)
+
+query ITI
+SELECT s.x, s.y, b FROM nl_struct WHERE a = 1
+----
+1 one 2
+
+statement ok
+CREATE TABLE nl_latest (id INT PRIMARY KEY, s STRUCT(x INT), t TIMESTAMP) SEQUENCE BY t
+
+statement ok
+INSERT INTO nl_latest VALUES (1, {'x': 2}, '2024-01-02')
+
+statement ok
+INSERT INTO nl_latest VALUES (1, {'x': 1}, '2024-01-01')
+
+query II
+SELECT id, s.x FROM nl_latest
+----
+1 2
+
+statement ok
+CREATE TABLE nl_most (id INT PRIMARY KEY, s STRUCT(x INT) MERGE max, v INT MERGE sum)
