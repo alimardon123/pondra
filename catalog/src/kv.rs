@@ -18,6 +18,12 @@ pub mod snapshot;
 
 pub mod remote;
 
+/// A node's catalog's log: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
+pub(crate) const WAL: &str = "catalog/wal";
+
+/// The path of the log's file `id`: `catalog/wal/{id:020}.sst`.
+pub(crate) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
+
 /// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
 /// in `DEFAULT`'s. Another store is a file of `kv/` that implements `Kv`, and a line here: nothing else in the catalog
 /// names a store (l1-wip/catalog-plan.md, piece 1b).

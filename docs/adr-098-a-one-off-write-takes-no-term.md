@@ -1,6 +1,6 @@
 # ADR-098: A one-off write takes no term
 
-**Date:** 2026-12-23 · **Status:** accepted; written, not yet measured ·
+**Date:** 2026-12-23 · **Status:** accepted, written and measured ·
 **Builds on:** ADR-094 (a one-off writer adds its file to the log), ADR-096 (every leader starts on the log), invariant 17 (terms and marks), invariant 562.
 
 ## Context
@@ -28,6 +28,19 @@ The log's own create condition already decides who writes next: a log file is cr
 - *Looking at the terms after the write, instead of point 5*: 0.1 s on every one-off write, to spare a leader's start one write beside others.
 - *A snapshot marked with the writer's own file*: a lost race would leave a snapshot that hides the other writer's row.
 - *A stamp written to read the bucket's clock*: one write and one read more on every INSERT. The date is in every answer already.
+
+## Measured
+
+On the simulated bucket (197 ms a write, 100 ms a read), medians of three, main with ADR-096 against this change:
+
+| | before | after |
+|---|---|---|
+| `pondra sql`, a one-row INSERT | 1.28 s, 18 requests (6 writes) | 0.48 s, 10 to 13 requests (1 write) |
+| `pondra sql`, count(*) of 1,000,000 rows | 0.28 s, 7 | 0.27 s, 5 |
+| `pondra sql`, a read after a few one-row INSERTs | 0.39 s, 8 | 0.39 s, 9 to 11 (one a log file since the snapshot, at once) |
+| a server's first answer | 0.90 s, 20 | 0.88 to 0.98 s, 19 to 22 |
+| a second server started with a lake's first one | 5.35 s | 1.32 s |
+| `pondra sql`, a read beside a server that started a moment ago | 5.11 s | 1.73 s |
 
 ## Consequences
 
