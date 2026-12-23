@@ -1059,6 +1059,7 @@ mod log {
         let mut waiting = vec![];
         for (tables, producer) in [(vec!["t"], "1"), (vec!["t", "u"], "2"), (vec!["u"], "3")] {
             waiting.push(Box::pin(seq.enqueue(flush(&tables, producer).await?).await?.outcome()));
+            seq.submit(Flush::default()).await?; // (it was seen, and waits, before the next one comes)
         }
         let mine = acked(&seq.submit(Flush { checked: true, ..flush(&["t"], "4").await? }).await?);
         let other = acked(&seq.submit(flush(&["x"], "5").await?).await?);
