@@ -53,7 +53,7 @@ struct Seen {
 /// The catalog as a reader of one view sees it: the newest snapshot, with the log after its mark laid over it, and the
 /// bytes of the log's last commit. None when that can't be had (no snapshot, a gap in the log or too much of it, no
 /// commit to seed the staged database with) or the lake has a torn move, which is refused where the store is opened.
-/// The caller opens the store whole then. `told` is sent to once the log's files are listed (`kv::view_then`).
+/// The caller opens the store whole then. `told` is sent to once both are listed (`kv::view_then`).
 async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
     let began = Began::now();
     let read = snapshot::read(store, slate::log_files(store, told), |files, mark| {
@@ -714,6 +714,51 @@ mod tests {
             let wrote = tokio::time::timeout(Duration::from_secs(20), wrote).await.expect("answered, or refused");
             assert_eq!((wrote.is_ok(), store.head(&next).await.is_ok()), (!led_since, !led_since), "led since: {led_since}");
         }
+        Ok(())
+    }
+
+    /// A store whose listing of the snapshots takes a while longer, and says when it has answered.
+    #[derive(Debug)]
+    struct SlowNames(InMemory, Arc<AtomicBool>);
+
+    impl std::fmt::Display for SlowNames {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a store slow to list the snapshots") }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for SlowNames {
+        async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> { self.0.put_opts(at, body, opts).await }
+        async fn put_multipart_opts(&self, at: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> { self.0.put_multipart_opts(at, opts).await }
+        async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> { self.0.get_opts(at, opts).await }
+        fn delete_stream(&self, at: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> { self.0.delete_stream(at) }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let (found, said) = (self.0.list(prefix), self.1.clone());
+            match prefix.is_some_and(|p| p.as_ref().starts_with("catalog/snapshot")) {
+                true => futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    said.store(true, Relaxed);
+                    found
+                })
+                .flatten()
+                .boxed(),
+                false => found,
+            }
+        }
+        fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<ObjectMeta>> { self.0.list_with_offset(prefix, offset) }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> { self.0.list_with_delimiter(prefix).await }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> object_store::Result<()> { self.0.copy_opts(from, to, opts).await }
+    }
+
+    /// What is asked once a view's files are listed (is the next term still free?) is asked once the snapshots are listed too: one
+    /// listed later than the log may hold what a leader wrote since, and the view would then end in that leader's log.
+    #[tokio::test]
+    async fn what_is_asked_after_the_look_is_asked_after_both_listings() -> anyhow::Result<()> {
+        let listed = Arc::new(AtomicBool::new(false));
+        let store: Store = Arc::new(SlowNames(InMemory::new(), listed.clone()));
+        leader(&store, &[("a", "1")]).await?;
+        listed.store(false, Relaxed);
+        let (view, then) = kv::view_then(&store, async { listed.load(Relaxed) }).await;
+        assert_eq!((view.is_some(), then), (true, Some(true)));
         Ok(())
     }
 
