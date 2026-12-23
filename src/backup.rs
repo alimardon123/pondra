@@ -88,9 +88,10 @@ fn own(k: &str) -> bool {
 pub use crate::frozen::{frozen, refused};
 
 /// What a backup's leader still takes: a run, pins (a clone of it, a backup of it), and a backup of
-/// it somewhere else.
+/// it somewhere else, and a door's ask for a table whole (`tier::whole` refuses it by name when the table has changed rows
+/// its files still hold, since a backup's tables never change).
 pub fn allowed(req: &Request) -> bool {
-    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }, _))
+    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }, _) | Request::Whole(_))
 }
 
 /// A statement a backup's nodes take: one that only reads it (COPY … TO files outside it, a backup
