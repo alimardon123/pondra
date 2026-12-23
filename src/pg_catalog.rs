@@ -1765,7 +1765,7 @@ impl VisitorMut for Rewriter<'_> {
         let field = match access_chain.as_slice() {
             [ast::AccessExpr::Dot(ast::Expr::Identifier(f))] => f.value.to_lowercase(),
             [ast::AccessExpr::Subscript(ast::Subscript::Index { index: ast::Expr::Value(v) })] => match &v.value {
-                ast::Value::SingleQuotedString(f) => f.to_lowercase(),
+                ast::Value::SingleQuotedString(f) | ast::Value::EscapedStringLiteral(f) => f.to_lowercase(),
                 _ => return ControlFlow::Continue(()),
             },
             _ => return ControlFlow::Continue(()),
@@ -1837,7 +1837,7 @@ impl VisitorMut for Rewriter<'_> {
             ast::Expr::BinaryOp { left, op: ast::BinaryOperator::Eq | ast::BinaryOperator::NotEq, right } if boolean(left) || boolean(right) => {
                 for side in [left, right] {
                     if let ast::Expr::Value(v) = side.as_mut() {
-                        if let ast::Value::SingleQuotedString(t) = &v.value {
+                        if let ast::Value::SingleQuotedString(t) | ast::Value::EscapedStringLiteral(t) = &v.value {
                             let b = matches!(t.to_lowercase().as_str(), "t" | "true" | "y" | "yes" | "on" | "1");
                             v.value = ast::Value::Boolean(b);
                         }
@@ -1848,7 +1848,7 @@ impl VisitorMut for Rewriter<'_> {
             // `LIKE … ESCAPE '/'` (SQLAlchemy's): the pattern's escapes as backslashes, DataFusion's.
             ast::Expr::Like { pattern, escape_char, .. } | ast::Expr::ILike { pattern, escape_char, .. } => {
                 if let Some(c) = escape_char.as_ref().and_then(|v| match &v.value {
-                    ast::Value::SingleQuotedString(c) if c.chars().count() == 1 && c != "\\" => c.chars().next(),
+                    ast::Value::SingleQuotedString(c) | ast::Value::EscapedStringLiteral(c) if c.chars().count() == 1 && c != "\\" => c.chars().next(),
                     _ => None,
                 }) {
                     let _ = crate::walk::visit_expressions_mut(pattern.as_mut(), |x| {

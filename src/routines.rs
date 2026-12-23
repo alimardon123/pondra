@@ -529,7 +529,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
             Expr::Function(f) if getvariable && object(&f.name) == "getvariable" => {
                 if let FunctionArguments::List(l) = &f.args {
                     if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] = &l.args[..] {
-                        if let ast::Value::SingleQuotedString(name) = &v.value {
+                        if let ast::Value::SingleQuotedString(name) | ast::Value::EscapedStringLiteral(name) = &v.value {
                             let null = || Expr::Value(ast::Value::Null.into());
                             *e = Expr::Nested(Box::new(values.get(name.as_str()).cloned().unwrap_or_else(null)));
                         }
@@ -1097,7 +1097,7 @@ pub fn start_of(sql: &str) -> Option<(String, Vec<FunctionArg>, String)> {
     }
     match first {
         Expr::Value(v) => match &v.value {
-            ast::Value::SingleQuotedString(name) => Some((name.clone(), rest.to_vec(), column)),
+            ast::Value::SingleQuotedString(name) | ast::Value::EscapedStringLiteral(name) => Some((name.clone(), rest.to_vec(), column)),
             _ => None,
         },
         _ => None,

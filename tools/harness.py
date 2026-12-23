@@ -6524,6 +6524,10 @@ $$""")
             for door, ask in {"params": lambda: q(json.dumps({"sql": sql, "params": {"v": v}}).encode(), headers={"content-type": "application/json"}), "quotes": lambda: q(sql.replace("$v", quoted(v)))}.items():
                 if got := ask():
                     wrong[(door, sql, v)] = got[:3]
+    # (a string that holds SQL holds doubled quotes: its readers take it as they take any other)
+    for spark, s in [("SELECT '' AS s", ""), ("SELECT 'it\\'s' AS s", "it's"), ("SELECT '\\\\\\' OR' AS s", "\\' OR")]:
+        if (got := q(f"SELECT s FROM spark_sql({quoted(spark)})")) != [{"s": s}]:
+            wrong[("spark_sql", spark)] = got
     checks["a value holding a quote after a backslash is itself at every door, what follows it text"] = not wrong
     if wrong:
         print("   ", wrong)

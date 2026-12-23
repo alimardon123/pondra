@@ -449,7 +449,7 @@ pub(crate) fn definition(e: anyhow::Error) -> anyhow::Error {
 /// else as written.
 pub(crate) fn option_text(v: &ast::Expr) -> String {
     match v {
-        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(s) | ast::Value::DoubleQuotedString(s), .. }) => s.clone(),
+        ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) | ast::Value::DoubleQuotedString(s), .. }) => s.clone(),
         // (a list: `publish = (delta, iceberg)`, `cluster_by = (a, b)`, as a string's commas)
         ast::Expr::Tuple(t) => t.iter().map(option_text).collect::<Vec<_>>().join(", "),
         ast::Expr::Nested(e) => option_text(e),

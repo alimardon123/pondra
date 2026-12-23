@@ -82,7 +82,7 @@ fn spark_text(t: &TableFactor) -> Option<Result<String>> {
     }
     Some(match &args.args[..] {
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))] => match &v.value {
-            ast::Value::SingleQuotedString(s) | ast::Value::DollarQuotedString(ast::DollarQuotedString { value: s, .. }) => Ok(s.clone()),
+            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) | ast::Value::DollarQuotedString(ast::DollarQuotedString { value: s, .. }) => Ok(s.clone()),
             _ => Err(anyhow::anyhow!("spark_sql takes the query as a string: spark_sql('SELECT …')")),
         },
         _ => Err(anyhow::anyhow!("spark_sql takes the query as a string: spark_sql('SELECT …')")),

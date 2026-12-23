@@ -1095,7 +1095,7 @@ fn plain_decimal(s: &str) -> Result<Option<String>> {
 /// pattern can't be rewritten, so it is refused. ESCAPE '\' is already LIKE's; ESCAPE '' turns escapes off.
 fn like_escape(pattern: &mut Box<Expr>, escape: &mut Option<ValueWithSpan>) -> Result<()> {
     let esc = match escape.as_ref().map(|e| &e.value) {
-        Some(Value::SingleQuotedString(c)) if c.as_str() != "\\" => c.clone(),
+        Some(Value::SingleQuotedString(c) | Value::EscapedStringLiteral(c)) if c.as_str() != "\\" => c.clone(),
         _ => return Ok(()),
     };
     let esc_char = match (esc.chars().next(), esc.chars().nth(1)) {
@@ -1295,7 +1295,7 @@ fn array_agg_limit(f: &mut Function) -> Option<String> {
 /// A string literal's text.
 fn string_of(e: &Expr) -> Option<&str> {
     match e {
-        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s),
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s), .. }) => Some(s),
         _ => None,
     }
 }
@@ -1556,7 +1556,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("transform", 2) if matches!(a[1], Expr::BinaryOp { op: BinaryOperator::Arrow, .. }) => f.name = ObjectName::from(vec![Ident::new("array_transform")]), // (Spark's `transform(arr, x -> …)`)
                 // (Spark's get_json_object and BigQuery's json_extract_scalar give a string, as json_as_text does)
                 ("json_extract" | "json_extract_string" | "json_extract_path_text" | "json_value" | "get_json_object" | "json_extract_scalar", 2) => {
-                    let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(path), .. }) = a[1] else { bail!("{n}(json, path): the path is a literal, such as '$.a.b'; json_get(json, key, …) takes expressions") };
+                    let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(path) | Value::EscapedStringLiteral(path), .. }) = a[1] else { bail!("{n}(json, path): the path is a literal, such as '$.a.b'; json_get(json, key, …) takes expressions") };
                     let keys = json_path(path)?.join(", ");
                     let call = if n == "json_extract" { "json_get_json" } else { "json_as_text" };
                     *e = grouped(expr(&match keys.is_empty() {
@@ -1568,7 +1568,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                 // arity: `sha256('\x01')` hashes the byte 0x01, and `encode('\x01', 'hex')` is `01`, as Postgres does;
                 // a column or any other expression is left as it is)
                 (fname, _) if crate::pg_bytea::TAKES_BYTEA.contains(&fname) => {
-                    if let Some(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) = a.first() {
+                    if let Some(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s), .. })) = a.first() {
                         let bytes = crate::pg_bytea::parse(s).map_err(|e| crate::codes::coded(e.code, e.message))?;
                         let lit = expr(&crate::pg_bytea::sql(&bytes))?;
                         if let FunctionArguments::List(l) = &mut f.args {
@@ -1649,7 +1649,7 @@ fn json_path(path: &str) -> Result<Vec<String>> {
 /// `->> 'a'`, or a key such as MongoDB's `'$oid'` or `'$ref'`: `$` then neither `.` nor `[`) is None, as it is.
 fn json_arrow(e: &Expr) -> Result<Option<String>> {
     let Expr::BinaryOp { left, op: op @ (BinaryOperator::Arrow | BinaryOperator::LongArrow), right } = e else { return Ok(None) };
-    let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(path), .. }) = &**right else { return Ok(None) };
+    let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(path) | Value::EscapedStringLiteral(path), .. }) = &**right else { return Ok(None) };
     if !(path == "$" || path.starts_with("$.") || path.starts_with("$[")) {
         return Ok(None);
     }
@@ -1705,7 +1705,7 @@ fn sample(s: &mut Select) -> Result<()> {
     fn marker(e: &Expr) -> Option<String> {
         match e {
             Expr::Function(f) if function_name(f) == "pondra_sample" => match args(f).as_slice() {
-                [Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })] => Some(s.clone()),
+                [Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s), .. })] => Some(s.clone()),
                 _ => None,
             },
             _ => None,
@@ -1767,7 +1767,7 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
         (PivotValueSource::List(l), _) => l.iter().map(|v| {
             let label = match (&v.alias, &v.expr) {
                 (Some(a), _) => a.value.clone(),
-                (None, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) => s.clone(),
+                (None, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s), .. })) => s.clone(),
                 (None, e) => e.to_string(),
             };
             (v.expr.to_string(), label)
@@ -1860,9 +1860,9 @@ fn columns_call(e: &Expr) -> Option<Pattern> {
     let FunctionArguments::List(l) = &f.args else { return None };
     match l.args.as_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Some(Pattern::All),
-        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(re), .. })))] => Regex::new(re).ok().map(Pattern::Like),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(re) | Value::EscapedStringLiteral(re), .. })))] => Regex::new(re).ok().map(Pattern::Like),
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Array(Array { elem, .. })))] => Some(Pattern::Names(elem.iter().map(|e| match e {
-            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => s.clone(),
+            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s), .. }) => s.clone(),
             e => e.to_string(),
         }).collect())),
         _ => None,

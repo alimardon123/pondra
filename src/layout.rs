@@ -161,7 +161,7 @@ fn ttl(e: &ast::Expr) -> Result<String> {
     let ast::Expr::Interval(i) = right.as_ref() else { bail!("TTL {e}: how long is an INTERVAL, as TTL seen + INTERVAL '1 hour'") };
     let amount = match i.value.as_ref() {
         ast::Expr::Value(v) => match &v.value {
-            ast::Value::SingleQuotedString(s) => s.clone(),
+            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) => s.clone(),
             other => other.to_string(),
         },
         other => other.to_string(),

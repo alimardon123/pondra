@@ -705,7 +705,7 @@ impl<'a> Walk<'a> {
     fn sequence_arg(&mut self, f: &mut ast::Function) {
         let FunctionArguments::List(l) = &mut f.args else { return };
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = l.args.first_mut() else { return };
-        let Value::SingleQuotedString(s) = &mut v.value else { return };
+        let (Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s)) = &mut v.value else { return };
         let parts: Vec<String> = s.split('.').map(str::to_string).collect();
         if self.free(&parts, Fam::Relation) {
             return;

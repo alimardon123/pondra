@@ -688,7 +688,7 @@ impl<'a> Trace<'a> {
     fn operand(&self, e: &Expr, rels: &[Rel]) -> Side {
         match e {
             Expr::Value(v) => match &v.value {
-                Value::Null | Value::SingleQuotedString(_) => Side::Untyped,
+                Value::Null | Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) => Side::Untyped,
                 Value::Boolean(_) => Side::Other("boolean"),
                 Value::Number(n, _) => Side::Other(number_type(n)),
                 _ => Side::Unknown,
@@ -1114,7 +1114,7 @@ pub(crate) fn param(e: &Expr) -> Option<usize> {
 fn string(e: &Expr) -> Option<&str> {
     match e {
         Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) => Some(s),
+            Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) => Some(s),
             _ => None,
         },
         _ => None,

@@ -121,7 +121,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
     let mut args: Vec<String> = vec![];
     for (k, v) in &c.options {
         let v = match v {
-            V::SingleQuotedString(s) | V::DoubleQuotedString(s) => s.clone(),
+            V::SingleQuotedString(s) | V::EscapedStringLiteral(s) | V::DoubleQuotedString(s) => s.clone(),
             V::Number(n, _) => n.to_string(),
             V::Boolean(b) => b.to_string(),
             v => v.to_string(),
@@ -1176,7 +1176,7 @@ fn copy_statement(p: &mut datafusion::sql::sqlparser::parser::Parser) -> Option<
             }
             while !p.consume_token(&Token::RParen) {
                 let (Ok(k), Ok(v)) = (p.parse_literal_string(), p.parse_value()) else { return invalid("OPTIONS ('key' 'value', …)".into()) };
-                let v = match v.value { Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s, v => v.to_string() };
+                let v = match v.value { Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::DoubleQuotedString(s) => s, v => v.to_string() };
                 let k = k.to_lowercase();
                 let k = match k.strip_prefix("format.").unwrap_or(&k) {
                     "has_header" => "header",
