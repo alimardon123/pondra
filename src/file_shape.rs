@@ -1,9 +1,11 @@
-//! A CSV file's delimiter, comment mark and header line, found as DuckDB finds them, for the options a statement doesn't give.
-//! The first file with bytes is sampled once, and what the sample shows is written into the spec's options: everything after that
-//! (`file_format`, the header names, a cluster's slices) reads explicit options, and nothing finds them again.
+//! What a file shows of how it is written, for the options a statement doesn't give: a CSV's delimiter, comment mark and header line, and
+//! whether a JSON file holds one object a line, a list of them or objects over several lines, all as DuckDB finds them. A file's first
+//! bytes are looked at once, and what they show is written into the spec's options: everything after that (`file_format`, the header names,
+//! a cluster's slices) reads explicit options, and nothing finds them again.
 
 use crate::ext_names::{compression, file_format, Found, Spec, CSV_OPTIONS};
 use anyhow::Result;
+use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::csv::CsvFormat;
@@ -16,37 +18,60 @@ use std::sync::Arc;
 
 /// The delimiters DuckDB looks for, in the order a tie goes by.
 const DELIMS: [u8; 4] = [b',', b'|', b';', b'\t'];
-/// What is read of a file to find its shape: 64 KB, or up to a MB while no line's end has its quotes even.
+/// What is read of a CSV file to find its shape: 64 KB, or up to a MB while no line's end has its quotes even.
 const SAMPLE: usize = 64 * 1024;
 const LIMIT: usize = 1024 * 1024;
 /// The records a trial reads at most.
 const RECORDS: usize = 1000;
+/// What is read of a JSON file to see its form (its first line, nearly always), and of how many files: those its columns are inferred from.
+const HEAD: usize = 4096;
+const FILES: usize = 16;
 
-/// `spec` with the options it doesn't give found from `found`'s first file with bytes: the delimiter, a comment mark, and whether the
-/// first line is a header. Any format but CSV's is `spec` as it is.
+/// `spec` with what `found`'s files show, for the options it doesn't give: a CSV's delimiter, comment mark and header line from the first
+/// file with bytes, a JSON's form from each of the first ones (`json_lines::Rows` tells each file's form itself, so one that isn't an
+/// object a line is enough). Any other format's is `spec` as it is.
 pub async fn settled(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<Spec> {
-    let given_delim = ["delim", "sep", "delimiter"].iter().any(|k| spec.options.contains_key(*k));
-    if spec.format != "csv" || (given_delim && spec.options.contains_key("header")) {
-        return Ok(spec.clone());
+    let mut out = spec.clone();
+    let mut files = found.iter().filter(|f| f.object.size > 0);
+    match spec.format.as_str() {
+        "csv" if !(delim_of(spec).is_some() && spec.options.contains_key("header")) => {
+            if let Some(file) = files.next() {
+                out.options.extend(shape(state, spec, file).await?);
+            }
+        }
+        "json" if spec.options.get("format").is_none_or(|f| f == "auto") => {
+            let each = files.take(FILES).map(|f| shape(state, spec, f)).collect::<Vec<_>>();
+            let each: Vec<Vec<(String, String)>> = stream::iter(each).buffered(FILES).try_collect().await?;
+            out.options.extend(each.into_iter().flatten().take(1));
+        }
+        _ => {}
     }
-    let Some(file) = found.iter().find(|f| f.object.size > 0) else { return Ok(spec.clone()) };
+    Ok(out)
+}
+
+/// The delimiter a spec gives, under any of its names, in the order `file_format` takes them.
+fn delim_of(spec: &Spec) -> Option<&String> { ["delim", "sep", "delimiter"].iter().find_map(|k| spec.options.get(*k)) }
+
+/// The options one file shows, none of which `spec` gives, looked at once until the file changes.
+async fn shape(state: &SessionState, spec: &Spec, file: &Found) -> Result<Vec<(String, String)>> {
     let how: Vec<(String, String)> = CSV_OPTIONS.iter().chain(&["compression", "columns"]).filter_map(|o| Some((o.to_string(), spec.options.get(*o)?.clone()))).collect();
     let kept = state.runtime_env().cache_manager.get_file_metadata_cache();
     let key = Path::from(format!("{}#shape", file.object.location)); // (beside the file's `Header`, under a key of its own)
-    let hit = kept
-        .get(&key)
-        .filter(|c| c.is_valid_for(&file.object) && c.meta.e_tag == file.object.e_tag)
-        .and_then(|c| c.file_metadata.as_any().downcast_ref::<Shape>().filter(|s| s.how == how && s.of == file.full()).map(|s| s.found.clone()));
-    let found_now = match hit {
-        Some(f) => f,
-        None => {
-            let Some(sample) = sample(spec, file).await? else { return Ok(spec.clone()) };
-            let f = find(state, spec, &sample).await;
-            kept.put(&key, CachedFileMetadataEntry::new(file.object.clone(), Arc::new(Shape { of: file.full(), how, found: f.clone() })));
-            f
+    let known = kept.get(&key).filter(|c| c.is_valid_for(&file.object) && c.meta.e_tag == file.object.e_tag);
+    if let Some(s) = known.as_ref().and_then(|c| c.file_metadata.as_any().downcast_ref::<Shape>()).filter(|s| s.how == how && s.of == file.full()) {
+        return Ok(s.found.clone());
+    }
+    let found = if spec.format == "json" {
+        let (head, whole) = head(spec, file, |got| got.len() >= HEAD).await?;
+        crate::json_lines::form(&head, whole).map(|f| ("format".to_string(), f.to_string())).into_iter().collect()
+    } else {
+        match sample(spec, file).await? {
+            Some(sample) => csv_shape(state, spec, &sample).await,
+            None => vec![],
         }
     };
-    Ok(with(spec, found_now))
+    kept.put(&key, CachedFileMetadataEntry::new(file.object.clone(), Arc::new(Shape { of: file.full(), how, found: found.clone() })));
+    Ok(found)
 }
 
 /// What `settled` found for a file, kept in the session's cache of footers as `Header` is: the file's URL, the options it was given, and
@@ -63,62 +88,54 @@ impl FileMetadata for Shape {
     fn extra_info(&self) -> datafusion::common::HashMap<String, String> { Default::default() }
 }
 
-/// `spec` with the found options, for those it doesn't give.
-fn with(spec: &Spec, found: Vec<(String, String)>) -> Spec {
-    let mut out = spec.clone();
-    for (k, v) in found {
-        out.options.entry(k).or_insert(v);
-    }
-    out
-}
-
-/// The first bytes of a file, as its compression reads them, cut back to the end of a line whose quotes are even (a quoted cell with a
-/// line's end in it is not a line's end). A file that ends before the cut is whole. None when no such line ends within a MB.
-async fn sample(spec: &Spec, file: &Found) -> Result<Option<Vec<u8>>> {
-    let quote = spec.options.get("quote").and_then(|q| q.bytes().next()).unwrap_or(b'"');
+/// The first bytes of a file as its compression reads them, until `enough` says so of what is read, and whether they are the whole file.
+async fn head(spec: &Spec, file: &Found, mut enough: impl FnMut(&[u8]) -> bool) -> Result<(Vec<u8>, bool)> {
     let read = file.store.get(&file.object.location).await?.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed();
     let mut bytes = compression(spec)?.convert_stream(read)?;
-    let (mut got, mut seen, mut quotes, mut whole) = (Vec::new(), 0, 0usize, None::<usize>);
-    let mut eof = false;
-    loop {
-        let Some(chunk) = bytes.try_next().await? else {
-            eof = true;
-            break;
-        };
+    let mut got = vec![];
+    while let Some(chunk) = bytes.try_next().await? {
         got.extend_from_slice(&chunk);
-        for i in seen..got.len() {
-            if got[i] == quote {
-                quotes += 1;
-            } else if got[i] == b'\n' && quotes % 2 == 0 {
-                whole = Some(i + 1);
+        if enough(&got) {
+            return Ok((got, false));
+        }
+    }
+    Ok((got, true))
+}
+
+/// A CSV's first records: its first bytes, cut back to the end of a line whose quotes are even (a line's end in a quoted cell ends no
+/// record), or the whole file. None when no such line ends within a MB.
+async fn sample(spec: &Spec, file: &Found) -> Result<Option<Bytes>> {
+    let quote = spec.options.get("quote").and_then(|q| q.bytes().next()).unwrap_or(b'"');
+    let (mut seen, mut quotes, mut end) = (0, 0usize, None);
+    let (mut got, whole) = head(spec, file, |got| {
+        for (i, b) in got.iter().enumerate().skip(seen) {
+            quotes += usize::from(*b == quote);
+            if *b == b'\n' && quotes % 2 == 0 {
+                end = Some(i + 1);
             }
         }
         seen = got.len();
-        if got.len() >= LIMIT || (got.len() >= SAMPLE && whole.is_some()) {
-            break;
-        }
-    }
-    if eof {
-        return Ok(Some(got));
-    }
-    Ok(whole.map(|end| {
+        got.len() >= LIMIT || (got.len() >= SAMPLE && end.is_some())
+    }).await?;
+    if !whole {
+        let Some(end) = end else { return Ok(None) };
         got.truncate(end);
-        got
-    }))
+    }
+    Ok(Some(got.into()))
 }
 
 /// What the sample shows, as the options to write: the delimiter, when none is given and a trial reads two columns or more, else a
 /// comment mark `#` (with a delimiter, when none is given, for a sample whose lines start with one), and whether the first line is a
 /// header (when none is given). Nothing is written for a delimiter that isn't one character: the reader refuses it.
-async fn find(state: &SessionState, spec: &Spec, sample: &[u8]) -> Vec<(String, String)> {
+async fn csv_shape(state: &SessionState, spec: &Spec, sample: &Bytes) -> Vec<(String, String)> {
     let mut found = vec![];
-    let given = spec.options.get("delim").or(spec.options.get("sep")).or(spec.options.get("delimiter"));
+    let given = delim_of(spec);
     let plain: Vec<u8> = match given {
         Some(d) if d.len() == 1 => d.bytes().collect(),
         Some(_) => return found,
         None => DELIMS.iter().copied().filter(|d| sample.contains(d)).collect(),
     };
-    match pick(state, spec, sample, &[], &plain, None).await {
+    match pick(state, spec, sample, &plain, None).await {
         Some(d) => {
             if given.is_none() {
                 found.push(("delim".to_string(), char_of(d)));
@@ -126,7 +143,7 @@ async fn find(state: &SessionState, spec: &Spec, sample: &[u8]) -> Vec<(String, 
         }
         None if !spec.options.contains_key("comment") && sample.split(|b| *b == b'\n').any(|l| l.starts_with(b"#")) => {
             let candidates = if given.is_some() { plain.clone() } else { DELIMS.to_vec() };
-            if let Some(d) = pick(state, spec, sample, &[], &candidates, Some(b'#')).await {
+            if let Some(d) = pick(state, spec, sample, &candidates, Some(b'#')).await {
                 found.push(("comment".to_string(), "#".to_string()));
                 if given.is_none() {
                     found.push(("delim".to_string(), char_of(d)));
@@ -148,14 +165,10 @@ fn char_of(b: u8) -> String { (b as char).to_string() }
 /// The delimiter among `delims` (with `comment` as the comment mark, when one is given) whose trial reads the most columns, two or more. A
 /// tie goes to the one whose first line read as a header has more columns that are neither text nor untyped (`Last,First;Age` over
 /// `Doe,John;5` is `;`), then to the earlier one.
-async fn pick(state: &SessionState, spec: &Spec, sample: &[u8], extra: &[(String, String)], delims: &[u8], comment: Option<u8>) -> Option<u8> {
+async fn pick(state: &SessionState, spec: &Spec, sample: &Bytes, delims: &[u8], comment: Option<u8>) -> Option<u8> {
     let mut best: Option<((usize, usize), u8)> = None;
     for &d in delims {
-        let mut opts = extra.to_vec();
-        opts.push(("delim".to_string(), char_of(d)));
-        if let Some(c) = comment {
-            opts.push(("comment".to_string(), char_of(c)));
-        }
+        let opts: Vec<(String, String)> = [("delim", Some(d)), ("comment", comment)].into_iter().filter_map(|(k, b)| Some((k.to_string(), char_of(b?)))).collect();
         let Some(all) = trial(state, spec, sample, &opts, false).await else { continue };
         let columns = all.fields().len();
         if columns < 2 {
@@ -172,7 +185,7 @@ async fn pick(state: &SessionState, spec: &Spec, sample: &[u8], extra: &[(String
 /// The columns a CSV reader infers from `sample`, read with `extra` over `spec`'s options, the first line a header or not. The types are
 /// the reader's own, so `all_varchar`, `types` and `columns` are left out. None when the reader refuses the sample, say for records of
 /// different lengths.
-async fn trial(state: &SessionState, spec: &Spec, sample: &[u8], extra: &[(String, String)], header: bool) -> Option<Schema> {
+async fn trial(state: &SessionState, spec: &Spec, sample: &Bytes, extra: &[(String, String)], header: bool) -> Option<Schema> {
     let mut copy = spec.clone();
     for k in ["all_varchar", "types", "columns"] {
         copy.options.remove(k);
@@ -181,15 +194,14 @@ async fn trial(state: &SessionState, spec: &Spec, sample: &[u8], extra: &[(Strin
     copy.options.extend(extra.iter().cloned());
     let format = file_format(&copy, state).ok()?;
     let csv = format.downcast_ref::<CsvFormat>()?;
-    let lines: [datafusion::error::Result<bytes::Bytes>; 1] = [Ok(bytes::Bytes::copy_from_slice(sample))];
-    csv.infer_schema_from_stream(state, RECORDS, stream::iter(lines)).await.ok().map(|(schema, _)| schema)
+    csv.infer_schema_from_stream(state, RECORDS, stream::iter([Ok(sample.clone())])).await.ok().map(|(schema, _)| schema)
 }
 
 /// Whether the sample's first line is a header, by the trials with and without one, in this order: the declared `columns` are its
 /// names; a column is text without it and not with it; the first cell is blank, the others text, and the first Int64 with it (pandas'
 /// and R's index column); a column is neither text nor untyped without it (no header); else a header unless a cell is blank. None
 /// when a trial fails: no header is written then.
-async fn header(state: &SessionState, spec: &Spec, sample: &[u8], found: &[(String, String)]) -> Option<bool> {
+async fn header(state: &SessionState, spec: &Spec, sample: &Bytes, found: &[(String, String)]) -> Option<bool> {
     let all = trial(state, spec, sample, found, false).await?;
     let rest = trial(state, spec, sample, found, true).await?;
     let names: Vec<String> = rest.fields().iter().map(|f| f.name().clone()).collect();
@@ -223,23 +235,29 @@ mod tests {
     use datafusion::object_store::{memory::InMemory, ObjectStore, PutPayload};
     use datafusion::prelude::SessionContext;
 
-    /// The names, types and rows (NULL as `NULL`) of the one file of `text` read with `options`, as a query reads it.
-    async fn read_as(text: &str, options: &[(&str, &str)]) -> (Vec<String>, Vec<String>, Vec<Vec<String>>) {
+    /// The names, types and rows (NULL as `NULL`) of `files`, read with `options` as a query reads them.
+    async fn read_as(format: &str, files: &[(&str, Vec<u8>)], options: &[(&str, &str)]) -> (String, String, String) {
         let ctx = SessionContext::new();
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        store.put(&Path::from("f/x.csv"), PutPayload::from(bytes::Bytes::from(text.to_string()))).await.unwrap();
-        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
-        let spec = Spec { urls: vec!["mem:///f/x.csv".to_string()], format: "csv".to_string(), options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
-        let (columns, files, settled) = files_table(&ctx.state(), &spec, None, &[], None, &outside, |_| None).await.unwrap();
-        let schema = crate::answer::schema(&columns).unwrap();
-        let batches = read(&ctx, &files.iter().collect::<Vec<_>>(), &schema, &settled).await.unwrap().collect().await.unwrap();
-        let mut rows = vec![];
-        for b in &batches {
-            for r in 0..b.num_rows() {
-                rows.push(b.columns().iter().map(|c| if c.is_null(r) { "NULL".to_string() } else { array_value_to_string(c, r).unwrap() }).collect());
-            }
+        for (name, bytes) in files {
+            store.put(&Path::from(format!("f/{name}")), PutPayload::from(Bytes::from(bytes.clone()))).await.unwrap();
         }
-        (columns.iter().map(|c| c.0.clone()).collect(), columns.iter().map(|c| c.1.clone()).collect(), rows)
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let options: std::collections::BTreeMap<String, String> = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let declared = match options.get("columns") {
+            Some(c) => Some(crate::write::declared(c).await.unwrap()),
+            None => None,
+        };
+        let spec = Spec { urls: files.iter().map(|(name, _)| format!("mem:///f/{name}")).collect(), format: format.to_string(), options };
+        let (columns, files, settled) = files_table(&ctx.state(), &spec, declared, &[], None, &outside, |_| None).await.unwrap();
+        let schema = crate::answer::schema(&columns).unwrap();
+        let mut rows = vec![];
+        for b in read(&ctx, &files.iter().collect::<Vec<_>>(), &schema, &settled).await.unwrap().collect().await.unwrap() {
+            let cell = |c: &datafusion::arrow::array::ArrayRef, r| if c.is_null(r) { "NULL".to_string() } else { array_value_to_string(c, r).unwrap() };
+            rows.extend((0..b.num_rows()).map(|r| b.columns().iter().map(|c| cell(c, r)).collect::<Vec<_>>().join(",")));
+        }
+        let (names, types): (Vec<String>, Vec<String>) = columns.into_iter().unzip();
+        (names.join(" "), types.join(" "), rows.join(" "))
     }
 
     /// A file of `text` with `options` reads as DuckDB reads it: its names, types and rows.
@@ -264,13 +282,43 @@ mod tests {
             ("1,2\n", vec![("header", "true")], "1 2", "Utf8 Utf8", ""),
             ("1;2\n", vec![("delim", ",")], "1;2", "Utf8", ""),
             ("a,b\n1,2\n", vec![("all_varchar", "true")], "a b", "Utf8 Utf8", "1,2"),
+            ("1,x\n2,y\n", vec![("all_varchar", "true")], "column0 column1", "Utf8 Utf8", "1,x 2,y"),
+            ("1,x\n2,y\n", vec![("columns", "id BIGINT, v VARCHAR")], "id v", "Int64 Utf8", "1,x 2,y"),
+            ("id,v\n1,x\n", vec![("columns", "id BIGINT, v VARCHAR")], "id v", "Int64 Utf8", "1,x"),
+            ("country,2019,2020\nUS,1,2\n", vec![("columns", "country VARCHAR, \"2019\" BIGINT, \"2020\" BIGINT")], "country 2019 2020", "Utf8 Int64 Int64", "US,1,2"),
+            ("n,t\n5,0001-01-01 00:00:00\n", vec![], "n t", "Int64 Timestamp(µs)", "5,0001-01-01T00:00:00"),
+            ("n,s\n007,5\" pipe\n8,x\n", vec![], "n s", "Utf8 Utf8", "007,5\" pipe 8,x"),
+            ("a\r1\r2\r", vec![], "a", "Int64", "1 2"),
+            ("a|b\n1|2\n# end\n3|4\n", vec![], "a b", "Int64 Int64", "1,2 3,4"),
         ];
         for (text, options, names, types, rows) in cases {
-            let (n, t, r) = read_as(text, &options).await;
-            let shown: Vec<String> = r.iter().map(|row| row.join(",")).collect();
-            assert_eq!(n.join(" "), names, "names of {text:?} {options:?}");
-            assert_eq!(t.join(" "), types, "types of {text:?} {options:?}");
-            assert_eq!(shown.join(" "), rows, "rows of {text:?} {options:?}");
+            let (n, t, r) = read_as("csv", &[("x.csv", text.as_bytes().to_vec())], &options).await;
+            assert_eq!((n.as_str(), t.as_str(), r.as_str()), (names, types, rows), "{text:?} {options:?}");
         }
+    }
+
+    /// The first file with bytes says how the others are written, whatever their compression.
+    #[tokio::test]
+    async fn a_folder_s_first_file_with_bytes_shows_its_shape() {
+        let packed = |text: &str| {
+            use std::io::Write;
+            let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+            gz.write_all(text.as_bytes()).unwrap();
+            gz.finish().unwrap()
+        };
+        let rows = read_as("csv", &[("a.csv", vec![]), ("b.csv", b"1;x\n2;y\n".to_vec()), ("c.csv", b"3;z\n".to_vec())], &[]).await;
+        assert_eq!(rows, ("column0 column1".into(), "Int64 Utf8".into(), "1,x 2,y 3,z".into()));
+        let rows = read_as("csv", &[("a.csv.gz", packed("1|x\n2|y\n"))], &[("compression", "gzip")]).await;
+        assert_eq!(rows, ("column0 column1".into(), "Int64 Utf8".into(), "1,x 2,y".into()));
+        let rows = read_as("json", &[("a.json", b"{\"a\": 1}\n".to_vec()), ("b.json", b"[{\"a\": 2}, {\"a\": 3}]".to_vec())], &[]).await;
+        assert_eq!(rows, ("a".into(), "Int64".into(), "1 2 3".into()), "one list among them is enough");
+    }
+
+    /// A file whose first MB has no record's end shows nothing: it is read as it was, with a comma and a header.
+    #[tokio::test]
+    async fn a_file_that_shows_nothing_is_read_as_it_was() {
+        let long = format!("a,b\n\"{}\",2\n", "x\n".repeat(LIMIT));
+        let (names, types, _) = read_as("csv", &[("x.csv", long.into_bytes())], &[]).await;
+        assert_eq!((names.as_str(), types.as_str()), ("a b", "Utf8 Int64"));
     }
 }

@@ -301,7 +301,7 @@ A parameter goes with the request, in JSON. The Python and JavaScript clients do
 ### Where Postgres and DuckDB differ
 
 Some texts mean one thing in Postgres and another in DuckDB. Pondra gives one answer for each, whichever door the query
-comes through: Postgres's where both answer (but for the last two rows, DuckDB's), and the one that answers where the
+comes through: Postgres's where both answer (a row that takes DuckDB's says so), and the one that answers where the
 other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` and `0.0` tie in a sort, a window's
 `PARTITION BY` and `GROUP BY`, as `=` makes them one in all three.
 
@@ -336,6 +336,8 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `DESCRIBE t`'s `column_type` | refused (psql's `\d t` says `integer`, `text`) | `INTEGER`, `VARCHAR` | `integer`, `text`: every door names a column's type by one name, Postgres's (`SHOW COLUMNS`, `SHOW ALL TABLES`, `pondra.parts`, `SUMMARIZE`, `SHOW CREATE`, an answer's header, the errors that name a type); `information_schema.columns` says it in Postgres's own words there (`numeric` with its precision and scale in columns of their own, `ARRAY`), at every door |
 | `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did |
 | A JSONB in a key (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`), `{"a": 1.0}` | reads back `1.0`; `{"a": 1.0}` and `{"a": 1}` are one key | refused (it has no `JSONB`) | kept with its numbers' last zeros cut, as `{"a": 1}`, so equal keys are one key, as in Postgres. A column that is no key keeps its zeros |
+| A CSV file's first line `,name,city` over `0,Bob,Paris`, as pandas and R write their row numbers | reads no file by its name | a row; the columns are `column0`, `column1`, … | a header: `column0`, `name`, `city` |
+| A CSV file's first line `1.5,x` over whole numbers | reads no file by its name | a header | a row: `1.5` is a number too |
 
 ### LATERAL over a function's rows
 
@@ -1635,7 +1637,7 @@ follow this table, as the node lists them.
 | `CREATE TABLE … WITH (…)` with an option name Pondra doesn't know | refused, with the name; see [table options](/pondra/sql/table-options/) |
 | `CREATE TEMPORARY EXTERNAL TABLE` | refused; use `CREATE TEMP VIEW v AS SELECT * FROM read_parquet('…')` |
 | `INSTALL x`, `LOAD x` of a DuckDB extension Pondra doesn't have built in, such as `INSTALL spatial` | refused, SQLSTATE `0A000`, naming it; the built-in names are listed in [SQL in Pondra](/pondra/sql/) |
-| `CREATE EXTERNAL TABLE … STORED AS AVRO` | refused: `Pondra reads Parquet, CSV, JSON (a value a line) and Arrow` |
+| `CREATE EXTERNAL TABLE … STORED AS AVRO` | refused: `Pondra reads Parquet, CSV, JSON (objects a line, a list of them, or objects over lines) and Arrow` |
 | `CREATE TABLE t` when `t` is there | refused (`42P07`); say `IF NOT EXISTS` or `OR REPLACE` |
 | `SET datafusion.runtime.…` | refused: the node's memory and caches are set as it starts, with `--memory-gb` |
 | `MERGE` with no `WHEN` clause, a column set or inserted twice, a `SET` of the source's column, or a source named as the target | refused, saying which |

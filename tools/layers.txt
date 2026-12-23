@@ -177,6 +177,7 @@ ext engine
 ext_names engine
 file_shape engine
 file_numbers engine
+json_lines engine
 extension engine
 table_formats engine
 outside engine

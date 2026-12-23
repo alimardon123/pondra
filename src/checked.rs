@@ -1323,7 +1323,8 @@ mod tests {
         // (the plans: the division once, under a CASE over the filter; `*` not at all)
         let shared = crate::engine::sql(&ctx, &format!("SELECT sum(100 / x) FILTER (WHERE x <> 0), avg(100 / x) FILTER (WHERE x <> 0) FROM {zero}")).await.unwrap();
         let shared = shared.into_optimized_plan().unwrap().display_indent().to_string();
-        assert_eq!(shared.matches(" / ").count(), 1, "{shared}");
+        let worked_out: usize = shared.lines().filter(|l| l.trim_start().starts_with("Projection")).map(|l| l.matches(" / ").count()).sum(); // (an aggregate's name holds one too)
+        assert_eq!(worked_out, 1, "{shared}");
         assert!(shared.contains("CASE WHEN"), "{shared}");
         let product = crate::engine::sql(&ctx, &format!("SELECT sum(x * 2) FILTER (WHERE x > 0), max(x * 2) FILTER (WHERE x > 1) FROM {zero}")).await.unwrap();
         let product = product.into_optimized_plan().unwrap().display_indent().to_string();
