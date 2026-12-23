@@ -281,8 +281,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
    stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
    it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
-   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots, reads the
-   newest, and reads the WAL files after its mark (`kv::slate::log_after`) side by side, then lays their changes over it.
+   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
+   log at once (`kv::slate::log_files`), then reads the newest and the WAL files after its mark (`log_after`) side by side, and lays their changes over it.
    The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered
    one after another, so a one-off writer, an older release or a crashed leader's last commits are in the log whoever
    wrote them. A gap after the mark, more than 64 files, or a merge in the log opens SlateDB as before, as does any
@@ -333,7 +333,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `a_node_that_started_light_and_was_killed_loses_nothing`, `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`,
    `a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back` (src/node.rs), `a_leaders_own_block_of_row_ids_goes_in_with_the_next_write`.
 564. **A program of one statement that writes rows takes no term where the lake was left whole: all it commits is one file of the log** (`cluster::alone`, `unled.rs`,
-   `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). The terms are listed again after the log's files are, so a leader whose file it saw is seen. It claims all the same
+   `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). Whether the next term is still nobody's is asked after the log's files are listed, so a leader whose file it saw is seen. It claims all the same
    where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 32, the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
    statement runs again with its job. So a leader that lives answers nobody before a file of its own is in the log (`Catalog::begin`). A statement that runs for 5 s, and a file that goes out 40 s after the look, claim the next term first
    (`Unled::lead`), and an answer 50 s after the look is not believed: the collector leaves a bucket's log files a minute (`slate::collector_of`), whatever `PONDRA_GC_SECS` says.
