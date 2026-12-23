@@ -50,3 +50,39 @@ DROP TABLE un.un_orders
 
 statement ok
 DROP TABLE public.un_public
+
+# A session's temporary table stands over a stored view of its name, until it is dropped
+statement ok
+CREATE TABLE un_base (x INT)
+
+statement ok
+INSERT INTO un_base VALUES (1)
+
+statement ok
+CREATE VIEW un_over AS SELECT x FROM un_base
+
+statement ok
+CREATE TEMP TABLE un_over (x INT)
+
+statement ok
+INSERT INTO un_over VALUES (7), (8)
+
+query I
+SELECT x FROM un_over ORDER BY x
+----
+7
+8
+
+statement ok
+DROP TABLE un_over
+
+query I
+SELECT x FROM un_over
+----
+1
+
+statement ok
+DROP VIEW un_over
+
+statement ok
+DROP TABLE un_base
