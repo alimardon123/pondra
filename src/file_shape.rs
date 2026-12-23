@@ -440,6 +440,7 @@ mod tests {
     use super::*;
     use crate::ext_names::{files_table, outside, read};
     use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::object_store::{memory::InMemory, ObjectStore, PutPayload};
     use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -467,6 +468,11 @@ mod tests {
         }
         let (names, types): (Vec<String>, Vec<String>) = columns.into_iter().unzip();
         Ok((names.join(" "), types.join(" "), rows.join(" ")))
+    }
+
+    /// A session of the engine's that reads a file of over a MB in four ranges.
+    fn in_ranges() -> SessionContext {
+        crate::engine::session(SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(MB), Arc::new(RuntimeEnv::default()))
     }
 
     /// `read_in` in a session of its own, which the read must succeed in.
@@ -639,10 +645,11 @@ mod tests {
     }
 
     /// A file of 12 MB whose values hold line ends only past its first 5 MB is read in ranges, one of which would cut such a value: it is
-    /// refused (22P04), unless the statement says `newlines_in_values`, and then it is read right.
+    /// refused, unless the statement says `newlines_in_values`, and then it is read right. (The range that ends inside a value and the
+    /// one that begins there are read at once: either may refuse, and both name the option.)
     #[tokio::test]
     async fn a_value_past_the_sample_is_refused_unless_the_option_is_given() {
-        let session = || SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(MB));
+        let session = in_ranges;
         let mut text = String::from("id,text\n");
         let mut rows = 0;
         while text.len() < 5 * MB {
@@ -654,8 +661,8 @@ mod tests {
             rows += 1;
         }
         let file = [("big.csv", text.into_bytes())];
-        let refused = read_in(session(), "csv", &file, &[]).await.unwrap_err();
-        assert_eq!(crate::codes::of(&refused), "22P04");
+        let refused = format!("{:#}", read_in(session(), "csv", &file, &[]).await.unwrap_err());
+        assert!(refused.contains("newlines_in_values => true"), "{refused}");
         let (_, _, read) = read_in(session(), "csv", &file, &[("newlines_in_values", "true")]).await.unwrap();
         assert_eq!(read.split(' ').count(), rows);
         assert!(read.contains("a\nl\n"));
@@ -664,7 +671,7 @@ mod tests {
     /// A file of 12 MB with one `5" pipe` value is read in ranges, and right: a quote in an unquoted value ends no range's record.
     #[tokio::test]
     async fn a_quote_in_an_unquoted_value_is_read_right_in_ranges() {
-        let session = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(MB));
+        let session = in_ranges();
         let mut text = String::from("id,text\n");
         let mut rows = 0;
         while text.len() < 12 * MB {

@@ -972,7 +972,7 @@ mod numbers_and_intervals {
         assert_eq!(row("SELECT width_bucket(0, -1e100, 1, 10), width_bucket(CAST('inf' AS DOUBLE), 0, 10, 5), width_bucket(CAST('-inf' AS DOUBLE), 0, 10, 5), width_bucket(CAST('inf' AS DOUBLE), 10, 0, 5)").await.unwrap(), ["10", "6", "0", "0"]);
         assert_eq!(row("SELECT width_bucket(NULL, 0, 10, 5), width_bucket(1, 0, 10, NULL)").await.unwrap(), ["NULL", "NULL"]);
         // (to the digit where a DECIMAL is among the three and no DOUBLE: 0.29's DOUBLE is under 0.29, and 29 of 100 in DOUBLEs too)
-        let sql = "SELECT width_bucket(CAST(0.29 AS DECIMAL(9, 2)), 0, 1, 100), width_bucket(CAST(0.29 AS DOUBLE), 0, 1, 100), width_bucket(29, 0, 100, 100), width_bucket(CAST(29 AS DECIMAL(9, 1)), 0, 100, 100), width_bucket(CAST(0.35 AS DECIMAL(9, 2)), 1, 0, 100)";
+        let sql = "SELECT width_bucket(CAST(0.29 AS DECIMAL(9, 2)), 0, 1, 100), width_bucket(CAST(0.29 AS DOUBLE), 0, 1, 100) AS d, width_bucket(29, 0, 100, 100), width_bucket(CAST(29 AS DECIMAL(9, 1)), 0, 100, 100), width_bucket(CAST(0.35 AS DECIMAL(9, 2)), 1, 0, 100)";
         assert_eq!(row(sql).await.unwrap(), ["30", "29", "29", "30", "66"]);
     }
 

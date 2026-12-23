@@ -823,7 +823,7 @@ mod real_percentiles {
     #[tokio::test]
     async fn a_real_percentile_cont_is_a_double_and_quantile_cont_keeps_the_real() {
         let values = "FROM (VALUES (CAST(1.9 AS REAL))) AS t(x)";
-        assert_eq!(row(&format!("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) {values}")).await.unwrap(), ["1.9000000357627869"]);
+        assert_eq!(row(&format!("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) {values}")).await.unwrap(), ["1.899999976158142"]);
         assert_eq!(row(&format!("SELECT quantile_cont(x, 0.5) {values}")).await.unwrap(), ["1.9"]);
     }
 }

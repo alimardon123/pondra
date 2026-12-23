@@ -250,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_integer_keeps_its_type_with_a_whole_default() {
-        let sql = "SELECT arrow_typeof(lag(i, 1, 0) OVER (ORDER BY i)) FROM (VALUES (CAST(1 AS INTEGER)), (2)) AS t(i)";
+        let sql = "SELECT arrow_typeof(lag(i, 1, 0) OVER (ORDER BY i)) FROM (VALUES (CAST(1 AS INTEGER)), (CAST(2 AS INTEGER))) AS t(i)";
         assert_eq!(rows(sql).await.unwrap(), ["Int32", "Int32"]);
     }
 }

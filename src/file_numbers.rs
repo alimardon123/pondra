@@ -37,7 +37,7 @@ use crate::codes::Coded;
 use crate::file_shape::{syntax_of, Cut, Syntax};
 use crate::json_lines::lines;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -338,6 +338,23 @@ impl FileSource for CsvText {
 /// Whether a file is read by a range of its bytes that ends before the file does.
 fn cut(file: &PartitionedFile) -> bool { file.range.as_ref().is_some_and(|r| (r.end as u64) < file.object_meta.size) }
 
+/// What a reader is told of a file whose quoted values hold line ends.
+const LINES_IN_VALUES: &str = "read it with newlines_in_values => true";
+
+/// `open`'s rows of a range of `file`, a row that doesn't parse told with what may be behind it: a range begins at a line's end, and one
+/// inside a quoted value begins with half of a row. (The range before it, which ends there, is refused; the two are read at once.)
+fn begun(open: FileOpenFuture, file: &str) -> FileOpenFuture {
+    let hint = format!("(if a quoted value of {file} holds line ends, {LINES_IN_VALUES})");
+    let told = move |e| match e {
+        DataFusionError::ArrowError(e, trace) => match *e {
+            ArrowError::CsvError(words) => DataFusionError::ArrowError(Box::new(ArrowError::CsvError(format!("{words} {hint}"))), trace),
+            e => DataFusionError::ArrowError(Box::new(e), trace),
+        },
+        e => e,
+    };
+    open.map_ok(|rows| rows.map_err(told).boxed()).boxed()
+}
+
 /// Opens a CSV scan's files as DataFusion does (`whole`), and one that is `cut` through a store of its own, `Checked`.
 struct CsvRanges {
     source: CsvText,
@@ -349,9 +366,18 @@ struct CsvRanges {
 
 impl FileOpener for CsvRanges {
     fn open(&self, file: PartitionedFile) -> Result<FileOpenFuture> {
-        let Some(r) = file.range.as_ref().filter(|r| cut(&file) && r.start < r.end) else { return self.whole.open(file) };
-        let range = Arc::new(Mutex::new(Cut::new(&self.source.syntax, r.start as u64, r.end as u64)));
-        self.source.inner.create_file_opener(Arc::new(Checked { inner: self.store.clone(), range }), &self.conf, self.partition)?.open(file)
+        let name = file.range.as_ref().filter(|r| r.start > 0).map(|_| file.object_meta.location.filename().unwrap_or_default().to_string());
+        let open = match file.range.as_ref().filter(|r| cut(&file) && r.start < r.end) {
+            Some(r) => {
+                let range = Arc::new(Mutex::new(Cut::new(&self.source.syntax, r.start as u64, r.end as u64)));
+                self.source.inner.create_file_opener(Arc::new(Checked { inner: self.store.clone(), range }), &self.conf, self.partition)?.open(file)?
+            }
+            None => self.whole.open(file)?,
+        };
+        Ok(match name {
+            Some(name) => begun(open, &name),
+            None => open,
+        })
     }
 }
 
@@ -379,7 +405,7 @@ impl ObjectStore for Checked {
         let (range, name) = (self.range.clone(), at.filename().unwrap_or_default().to_string());
         let read = got.into_stream().and_then(move |chunk| {
             let passes = range.lock().unwrap_or_else(PoisonError::into_inner).passes(&chunk);
-            let words = || format!("a quoted value of {name} holds line ends: read it with newlines_in_values => true");
+            let words = || format!("a quoted value of {name} holds line ends: {LINES_IN_VALUES}");
             futures::future::ready(if passes { Ok(chunk) } else { Err(datafusion::object_store::Error::Generic { store: "csv", source: Box::new(Coded("22P04", words())) }) })
         });
         Ok(GetResult { payload: GetResultPayload::Stream(read.boxed()), meta, range: bytes, attributes })

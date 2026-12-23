@@ -59,7 +59,7 @@ fn series(f: &Function) -> bool {
     let FunctionArguments::List(list) = &f.args else { return false };
     let plain = f.over.is_none() && f.filter.is_none() && f.null_treatment.is_none() && f.within_group.is_empty();
     let args_plain = list.duplicate_treatment.is_none() && list.clauses.is_empty();
-    crate::text::object(&f.name) == "generate_series"
+    matches!(crate::text::object(&f.name).as_str(), "generate_series" | "pg_catalog.generate_series")
         && plain
         && args_plain
         && matches!(list.args.len(), 2 | 3)
