@@ -293,3 +293,66 @@ NULL
 
 statement ok
 DROP TABLE dd
+
+# (through a UNION ALL, an unnest and a DISTINCT ON; and an unnest beside the ORDER BY of its own query)
+statement ok
+CREATE TABLE lists (id INT PRIMARY KEY, l INT[], g INT)
+
+statement ok
+INSERT INTO lists VALUES (3, ARRAY[3, 1, 2], 1), (1, ARRAY[5], 1), (2, ARRAY[9, 8], 2), (4, NULL, 2), (5, ARRAY[]::INT[], 3)
+
+query T
+SELECT array_agg(x) FROM (SELECT unnest(l) AS x FROM (SELECT * FROM lists ORDER BY id) q) z
+----
+[5, 9, 8, 3, 1, 2]
+
+query T
+SELECT array_agg(x) FROM (SELECT unnest(l) AS x, id FROM lists ORDER BY id DESC) z
+----
+[3, 1, 2, 9, 8, 5]
+
+query II
+SELECT id, unnest(l) AS x FROM lists ORDER BY id
+----
+1 5
+2 9
+2 8
+3 3
+3 1
+3 2
+
+query I
+SELECT unnest(l) AS x FROM lists ORDER BY id DESC
+----
+3
+1
+2
+9
+8
+5
+
+query II
+SELECT unnest(l) AS x, id FROM lists ORDER BY g, id DESC LIMIT 4
+----
+3 3
+1 3
+2 3
+5 1
+
+query T
+SELECT array_agg(x) FROM (SELECT x FROM (SELECT id AS x FROM lists ORDER BY id DESC) a UNION ALL SELECT x FROM (SELECT id * 10 AS x FROM lists ORDER BY g DESC, id) b) q
+----
+[5, 4, 3, 2, 1, 50, 20, 40, 10, 30]
+
+query T
+SELECT array_agg(id) FROM (SELECT DISTINCT ON (g) g, id FROM lists ORDER BY g DESC, id DESC) q
+----
+[5, 4, 3]
+
+query B
+SELECT n = 0 AS kept FROM (SELECT count(*) FILTER (WHERE a <> b) AS n FROM (SELECT unnest(array_agg(x)) AS a, unnest(array_agg(y)) AS b FROM (SELECT x, row_number() OVER (ORDER BY x) AS y FROM generate_series(1, 30000) AS s(x)) q) z) w
+----
+true
+
+statement ok
+DROP TABLE lists

@@ -7,6 +7,8 @@
 //! - `pondra_jsonb_same(x)`: a text that two values share where jsonb's `=` takes them for one. It is the value's own, but
 //!   for a number's last zeros after the point: only a text with a point in it is read.
 //!
+//! Of a list of jsonb each gives a list of its items' keys (`doc->'n' = ANY(ARRAY[…])`).
+//!
 //! A CASE, COALESCE or NULLIF of jsonb is one too, which DataFusion gives no mark: `CHOSEN` puts `pondra_is_jsonb(x)` around it,
 //! which answers `x` marked, and makes GREATEST and LEAST `pondra_jsonb_greatest` and `pondra_jsonb_least`, by the first key.
 //! And a JSON number cast to a whole one is read as a number, not as an integer's text: `INTEGERS`.
@@ -16,7 +18,7 @@ use crate::column_types::{mark, named};
 use crate::order_keys::best_by;
 use crate::pg_functions::MARK;
 use crate::pg_json_make::{as_text, is_json_field, jsonb_text, parse, text_at, write, Node};
-use datafusion::arrow::array::{Array, ArrayRef, BinaryBuilder, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, ListArray, StringBuilder};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -146,12 +148,23 @@ impl ScalarUDFImpl for OfJsonb {
 
     fn signature(&self) -> &Signature { &self.signature }
 
-    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(if self.orders { DataType::Binary } else { DataType::Utf8 }) }
+    fn return_type(&self, of: &[DataType]) -> Result<DataType> {
+        let one = if self.orders { DataType::Binary } else { DataType::Utf8 };
+        Ok(if matches!(of[0], DataType::List(_)) { DataType::new_list(one, true) } else { one })
+    }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let once = matches!(args.args[0], ColumnarValue::Scalar(_));
-        let texts = as_text(&args.args[0].to_array(1)?)?;
-        let made = if self.orders { keys(&texts)? } else { sames(&texts)? };
+        let of = |texts: &ArrayRef| if self.orders { keys(&as_text(texts)?) } else { sames(&as_text(texts)?) };
+        let x = args.args[0].to_array(1)?;
+        let made = match x.as_list_opt::<i32>() {
+            // (a list of them, whose items have no mark)
+            Some(l) => {
+                let items = of(l.values())?;
+                Arc::new(ListArray::new(Arc::new(Field::new_list_field(items.data_type().clone(), true)), l.offsets().clone(), items, l.nulls().cloned()))
+            }
+            None => of(&x)?,
+        };
         Ok(if once { ColumnarValue::Scalar(ScalarValue::try_from_array(&made, 0)?) } else { ColumnarValue::Array(made) })
     }
 }

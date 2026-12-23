@@ -386,10 +386,13 @@ alone (`WHERE p.customer = c.id`), it groups its own rows by that column, and co
 does. Read by `<`, each of those values meets each of its rows, as in a join on `<`: a window function is the cheaper way to
 write a running total.
 
+A function that gives another value each time (`random()`, `nextval`) runs for each outer row, two alike too.
+
 Three things aren't taken (`0A000`). One is a recursive query (`WITH RECURSIVE`) that reads the outer row. Another is a
 subquery in the `ON` of an outer join that reads the rows of both sides. The last is a subquery that reads the outer row by
-other than `=` where those rows may come otherwise a second time: from a `LIMIT` or a `row_number()` whose `ORDER BY` leaves
-ties, or a `sum` of `DOUBLE`s. A key at the end of that `ORDER BY` settles it.
+other than `=` where nothing tells those rows apart when they are read again: they come from a `LIMIT` or a `row_number()`
+whose `ORDER BY` leaves ties, or hold a `sum` of `DOUBLE`s with no key beside it. A key at the end of that `ORDER BY`, or a
+`GROUP BY` column in the list, settles it.
 
 ### A table's past
 

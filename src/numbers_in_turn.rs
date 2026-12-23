@@ -454,3 +454,33 @@ impl AnalyzerRule for NumbersInTurn {
         .data()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optimize::any_expr;
+    use datafusion::common::ScalarValue;
+    use datafusion::prelude::SessionContext;
+
+    /// Rows that may each take a number or none, a thousand in one statement: each says what the ones before it took in a
+    /// few words, not in all of theirs.
+    #[tokio::test]
+    async fn a_long_values_list_grows_by_a_few_words_a_row() {
+        let ctx = SessionContext::new();
+        let nextval = datafusion::logical_expr::create_udf("nextval", vec![DataType::Utf8], DataType::Int64, datafusion::logical_expr::Volatility::Volatile, Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))));
+        ctx.register_udf(nextval);
+        let mut words = vec![];
+        for rows in [100, 1_000] {
+            let row = |n: usize| format!("({n}, CASE WHEN random() < 0.5 THEN nextval('s') ELSE 0 END)");
+            let sql = format!("SELECT * FROM (VALUES {}) v", (0..rows).map(row).collect::<Vec<_>>().join(", "));
+            let plan = NumbersInTurn.analyze(ctx.state().create_logical_plan(&sql).await.unwrap(), &ConfigOptions::default()).unwrap();
+            let mut count = 0;
+            any_step(&plan, &mut |p| any_expr(p, &mut |_| {
+                count += 1;
+                false
+            }));
+            words.push(count);
+        }
+        assert!(words[1] < 11 * words[0] && words[1] < 100_000, "{words:?}");
+    }
+}

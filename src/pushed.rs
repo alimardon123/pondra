@@ -10,6 +10,8 @@
 //! - an aggregate with no GROUP BY answers a row for no rows too (`count(*)` is 0), and no row holds the keys there. It
 //!   says what that row would be (`Pushed::empty`), and the step that needs it adds it (`whole`), the outer rows' join last.
 //!
+//! `outer_rows` says what tells one outer row from another where the values read don't.
+//!
 //! What it can't write (a recursive query, a step it doesn't know) is None, and the subquery stays as it was.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,14 +20,16 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, JoinConstraint, JoinType, NullEquality, Result, ScalarValue};
+use datafusion::common::{Column, ExprSchema, JoinConstraint, JoinType, NullEquality, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::expr::GroupingSet;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::logical_plan::{Aggregate, Distinct, DistinctOn, FetchType, Join, Limit, Projection, SkipType, SubqueryAlias, Unnest, Window};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
-use datafusion::logical_expr::{lit, when, BinaryExpr, Expr, ExprFunctionExt, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, Union};
+use datafusion::logical_expr::{lit, when, BinaryExpr, Expr, ExprFunctionExt, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, Subquery, Union};
+
+use crate::outer_rows::{loose, used, volatile, Outer};
 
 /// What each hidden column of a statement's plan is numbered by.
 pub(crate) type Names = Cell<usize>;
@@ -38,12 +42,16 @@ pub(crate) fn name(names: &Names, of: &str) -> String {
 
 /// The outer rows a subquery runs for.
 pub(crate) struct Rows<'a> {
-    /// The plan that gives them.
-    pub base: &'a LogicalPlan,
-    /// The columns of theirs the subquery reads.
+    /// What gives them.
+    pub outer: &'a Outer,
+    /// The columns of theirs the subquery reads, and those that tell them apart.
     pub cols: Vec<(Column, FieldRef)>,
+    /// Which of `cols` are those that tell them (`Outer::tells`).
+    tells: BTreeSet<usize>,
+    /// Which of `cols` the subquery needs as they are, and not by an equal value.
+    exact: BTreeSet<usize>,
     pub names: &'a Names,
-    /// Whether `base` is read again under the subquery.
+    /// Whether they are read again under the subquery.
     pub again: Cell<bool>,
 }
 
@@ -90,6 +98,43 @@ pub(crate) fn lateral(right: &LogicalPlan) -> Option<&LogicalPlan> {
     }
 }
 
+/// `plan`, a LATERAL item of a FROM, marked as one (`lateral`). The planner marks one whose own steps read the rows beside
+/// it, and none that a subquery inside it reads them in alone.
+pub(crate) fn marked(plan: LogicalPlan) -> Result<LogicalPlan> {
+    if !plan.all_out_ref_exprs().is_empty() || open(&plan)?.is_empty() {
+        return Ok(plan);
+    }
+    let mark = |p: Arc<LogicalPlan>| LogicalPlan::Subquery(Subquery { subquery: p, outer_ref_columns: vec![], spans: Default::default() });
+    Ok(match plan {
+        LogicalPlan::SubqueryAlias(a) => LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(Arc::new(mark(a.input)), a.alias)?),
+        plan => mark(Arc::new(plan)),
+    })
+}
+
+/// `plan`, an item of a FROM under its alias, with each column that is one of the rows outside it under that one's name:
+/// `(SELECT t.n, u.y FROM u) x` has `x.n`. The planner calls it `outer_ref(t.n)`.
+pub(crate) fn outer_named(plan: LogicalPlan) -> Result<LogicalPlan> {
+    /// The outer column that the `i`th column of `p` is.
+    fn outer(p: &LogicalPlan, i: usize) -> Option<&Column> {
+        match p {
+            LogicalPlan::Projection(p) => match p.expr.get(i)? {
+                Expr::OuterReferenceColumn(_, c) => Some(c),
+                _ => None,
+            },
+            LogicalPlan::Union(u) => outer(u.inputs.first()?, i),
+            LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Distinct(Distinct::All(_)) => outer(p.inputs().first()?, i),
+            _ => None,
+        }
+    }
+    let LogicalPlan::SubqueryAlias(a) = &plan else { return Ok(plan) };
+    let read: Vec<_> = (0..a.schema.fields().len()).map(|i| outer(&a.input, i)).collect();
+    if read.iter().all(Option::is_none) {
+        return Ok(plan);
+    }
+    let names = read.into_iter().zip(a.schema.fields()).map(|(c, f)| c.map_or_else(|| f.name().clone(), |c| c.name.clone())).collect();
+    crate::short_lists::named(plan, names)
+}
+
 /// Whether a sort orders `plan`'s rows, through steps that keep them so.
 fn sorted(plan: &LogicalPlan) -> bool {
     match plan {
@@ -115,8 +160,10 @@ pub(crate) fn open(plan: &LogicalPlan) -> Result<Vec<(Column, FieldRef)>> {
             })
         })?;
         if let LogicalPlan::Join(j) = plan {
-            walk(&j.left, inside, out)?;
-            return inner(&j.right, plan, inside, out); // (a LATERAL, or a subquery inside it, may read the left side)
+            if let Some(s) = lateral(&j.right) {
+                walk(&j.left, inside, out)?;
+                return inner(s, plan, inside, out); // (it may read the left side)
+            }
         }
         plan.inputs().into_iter().try_for_each(|i| walk(i, inside, out))
     }
@@ -166,11 +213,6 @@ pub(crate) fn matched(l: Expr, r: Expr, strict: bool) -> Expr {
     Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)))
 }
 
-/// That two plans' keys are the same, of those both have.
-fn same(l: &BTreeMap<usize, Key>, r: &BTreeMap<usize, Key>) -> Vec<Expr> {
-    l.iter().filter_map(|(i, l)| r.get(i).map(|r| matched(Expr::Column(l.column.clone()), Expr::Column(r.column.clone()), l.strict || r.strict))).collect()
-}
-
 /// One row of no columns: what a SELECT with no FROM reads.
 fn one_row(plan: &LogicalPlan) -> bool { matches!(plan, LogicalPlan::EmptyRelation(e) if e.produce_one_row && e.schema.fields().is_empty()) }
 
@@ -206,11 +248,48 @@ impl Pushed {
     pub fn key_columns(&self) -> Vec<Expr> { self.keys.values().map(|k| Expr::Column(k.column.clone())).collect() }
 }
 
-impl Rows<'_> {
-    /// The outer columns `e` reads, by number; None where a subquery inside it reads one, which stays as it was.
+impl<'a> Rows<'a> {
+    /// The rows of `outer`, for the subquery `s`.
+    pub fn of(s: &LogicalPlan, outer: &'a Outer, names: &'a Names) -> Result<Rows<'a>> {
+        let schema = outer.plan.schema();
+        let mut cols: Vec<_> = open(s)?.into_iter().filter(|(c, _)| schema.has_column(c)).collect();
+        let used = used(s)?;
+        let exact = cols.iter().enumerate().filter(|(_, (c, f))| used.contains(c) && loose(f)).map(|(i, _)| i).collect();
+        let mut tells = BTreeSet::new();
+        for c in outer.tells.iter().flatten() {
+            tells.insert(match cols.iter().position(|(o, _)| o == c) {
+                Some(i) => i,
+                None => {
+                    cols.push((c.clone(), schema.field_from_column(c)?.clone()));
+                    cols.len() - 1
+                }
+            });
+        }
+        Ok(Rows { outer, cols, tells, exact, names, again: Cell::new(false) })
+    }
+
+    /// Those of a plan's keys that it matches another's rows by: where it holds what tells the outer rows, those, and a key
+    /// that came of an `=` since. (A value beside them is the outer row's, and may be another when that row is read again.)
+    pub fn matches<'k>(&self, keys: &'k BTreeMap<usize, Key>) -> BTreeMap<usize, &'k Key> {
+        let told = !self.tells.is_empty() && self.tells.iter().all(|i| keys.contains_key(i));
+        keys.iter().filter(|(i, k)| k.strict || !told || self.tells.contains(i)).map(|(i, k)| (*i, k)).collect()
+    }
+
+    /// That two plans' keys are the same, of those both have.
+    fn same(&self, l: &BTreeMap<usize, Key>, r: &BTreeMap<usize, Key>) -> Vec<Expr> {
+        let (by_l, by_r) = (self.matches(l), self.matches(r));
+        let both = l.iter().filter_map(|(i, l)| Some((l, r.get(i).filter(|_| by_l.contains_key(i) || by_r.contains_key(i))?)));
+        both.map(|(l, r)| matched(Expr::Column(l.column.clone()), Expr::Column(r.column.clone()), l.strict || r.strict)).collect()
+    }
+
+    /// The outer columns `e` reads, by number, and what tells each row where `e` gives another value each time; None where
+    /// a subquery inside it reads one, which stays as it was.
     fn reads<'e>(&self, exprs: impl IntoIterator<Item = &'e Expr>) -> Result<Option<BTreeSet<usize>>> {
         let (mut out, mut nested) = (BTreeSet::new(), false);
         for e in exprs {
+            if self.outer.each && e.is_volatile() {
+                out.extend(&self.tells);
+            }
             e.apply(|e| {
                 if let Expr::OuterReferenceColumn(_, c) = e {
                     out.extend(self.number(c));
@@ -225,8 +304,8 @@ impl Rows<'_> {
 
     fn number(&self, c: &Column) -> Option<usize> { self.cols.iter().position(|(o, _)| o == c) }
 
-    /// Whether `plan` reads one of the outer columns.
-    fn reads_any(&self, plan: &LogicalPlan) -> Result<bool> { Ok(open(plan)?.iter().any(|(c, _)| self.number(c).is_some())) }
+    /// Whether `plan` reads one of the outer columns, or runs for each outer row though it reads none.
+    fn reads_any(&self, plan: &LogicalPlan) -> Result<bool> { Ok(open(plan)?.iter().any(|(c, _)| self.number(c).is_some()) || self.outer.each && volatile(plan)) }
 
     /// `e` with each outer column read from its key, and named as it was.
     fn bound(&self, e: Expr, keys: &BTreeMap<usize, Key>) -> Result<Expr> {
@@ -246,17 +325,18 @@ impl Rows<'_> {
         exprs.iter().map(|e| Ok(names.save(e).restore(self.bound(e.clone(), keys)?))).collect()
     }
 
-    /// The different values the outer rows hold of `cols`, a row each.
-    fn values(&self, cols: impl IntoIterator<Item = usize>) -> Result<(LogicalPlan, BTreeMap<usize, Key>)> {
+    /// The different values the outer rows hold of `cols`, a row each, and what tells them.
+    fn values(&self, mut cols: BTreeSet<usize>) -> Result<(LogicalPlan, BTreeMap<usize, Key>)> {
         self.again.set(true);
+        cols.extend(&self.tells);
         let mut keys = BTreeMap::new();
         let exprs = cols.into_iter().map(|i| {
             let named = name(self.names, "outer");
             keys.insert(i, Key { column: Column::new_unqualified(&named), strict: false });
             Expr::Column(self.cols[i].0.clone()).alias(named)
         });
-        let plan = project(self.base.clone(), exprs.collect())?;
-        Ok((LogicalPlan::Distinct(Distinct::All(Arc::new(plan))), keys))
+        let plan = project(self.outer.plan.clone(), exprs.collect())?;
+        Ok((if self.outer.each { plan } else { LogicalPlan::Distinct(Distinct::All(Arc::new(plan))) }, keys))
     }
 
     /// `p` with the keys `need` among its own: a row for each of the outer rows' values of those it lacks, that go with
@@ -268,10 +348,10 @@ impl Rows<'_> {
         if p.empty.is_some() {
             return self.whole_with(p, need);
         }
-        let (rows, keys) = self.values(p.keys.keys().chain(need).copied().collect::<BTreeSet<_>>())?;
+        let (rows, keys) = self.values(p.keys.keys().chain(need).copied().collect())?;
         let plan = match one_row(&p.plan) {
             true => rows,
-            false => join(p.plan, rows, JoinType::Inner, same(&p.keys, &keys))?,
+            false => join(p.plan, rows, JoinType::Inner, self.same(&p.keys, &keys))?,
         };
         Ok(Pushed { plan, keys, ..p })
     }
@@ -285,7 +365,7 @@ impl Rows<'_> {
         need.extend(self.reads(empty.iter().map(|(_, e)| e))?.unwrap_or_default());
         let (rows, keys) = self.values(need)?;
         let there = name(self.names, "there");
-        let on = same(&p.keys, &keys);
+        let on = self.same(&p.keys, &keys);
         let held = project(p.plan.clone(), all(&p.plan).into_iter().chain([lit(true).alias(&there)]).collect())?;
         let plan = join(rows, held, JoinType::Left, on)?;
         let mut exprs = empty.into_iter().map(|(c, e)| Ok(or_empty(&there, &c, self.bound(e, &keys)?)?.alias_qualified(c.relation.clone(), &c.name))).collect::<Result<Vec<_>>>()?;
@@ -522,7 +602,7 @@ impl Rows<'_> {
             (Expr::OuterReferenceColumn(_, c), e) | (e, Expr::OuterReferenceColumn(_, c)) => (c, e),
             _ => return Ok(None),
         };
-        let Some(i) = self.number(outer).filter(|i| !p.keys.contains_key(i)) else { return Ok(None) };
+        let Some(i) = self.number(outer).filter(|i| !p.keys.contains_key(i) && !self.exact.contains(i)) else { return Ok(None) };
         let plain = e.any_column_refs() && !e.is_volatile() && !e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || subquery(e).is_some()))?;
         if !plain {
             return Ok(None);
@@ -680,7 +760,7 @@ impl Rows<'_> {
         let with = |need: BTreeSet<usize>, of: &Pushed| need.into_iter().chain(of.keys.keys().copied()).collect::<BTreeSet<usize>>();
         Ok(Some(match j.join_type {
             JoinType::Inner => {
-                let both = same(&l.keys, &r.keys);
+                let both = self.same(&l.keys, &r.keys);
                 let mut keys = r.keys;
                 keys.extend(l.keys);
                 let p = Pushed { plan: make(l.plan, r.plan, both)?, keys, order: vec![], empty: None };
@@ -692,19 +772,19 @@ impl Rows<'_> {
             // (a row of the kept side is one row for each value of the keys that the other side's rows, or the ON, hang on)
             JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
                 let l = self.with(l, &with(need, &r))?;
-                let by = on(&l.keys, same(&l.keys, &r.keys))?;
+                let by = on(&l.keys, self.same(&l.keys, &r.keys))?;
                 Pushed { plan: make(l.plan, r.plan, by)?, keys: l.keys, order: vec![], empty: None }
             }
             JoinType::Right | JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
                 let r = self.with(r, &with(need, &l))?;
-                let by = on(&r.keys, same(&l.keys, &r.keys))?;
+                let by = on(&r.keys, self.same(&l.keys, &r.keys))?;
                 Pushed { plan: make(l.plan, r.plan, by)?, keys: r.keys, order: vec![], empty: None }
             }
             JoinType::Full => {
                 let need = with(with(need, &r), &l);
                 let keys: BTreeMap<usize, Key> = need.iter().map(|i| (*i, Key { column: Column::new_unqualified(name(self.names, "outer")), strict: false })).collect();
                 let (l, r) = (self.strictly(self.with(l, &need)?, &keys)?, self.strictly(self.with(r, &need)?, &keys)?);
-                let by = on(&l.keys, same(&l.keys, &r.keys))?;
+                let by = on(&l.keys, self.same(&l.keys, &r.keys))?;
                 let plan = make(l.plan, r.plan, by)?;
                 let either = keys.iter().map(|(i, k)| coalesce(vec![Expr::Column(l.keys[i].column.clone()), Expr::Column(r.keys[i].column.clone())]).alias(&k.column.name));
                 let exprs = j.schema.columns().into_iter().map(Expr::Column).chain(either).collect();

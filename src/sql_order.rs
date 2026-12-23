@@ -66,7 +66,7 @@ fn keyed(f: &Field) -> bool { jsonb_order::is(f) || order_keys::keyed(f.data_typ
 
 /// Whether two values may be one in SQL and not to DataFusion's `=`: a jsonb, an interval, or a nested type that holds a float
 /// or an interval.
-fn split(f: &Field) -> bool {
+pub(crate) fn split(f: &Field) -> bool {
     let parts = |t: &DataType| float(t) || matches!(t, DataType::Float16 | DataType::Interval(IntervalUnit::MonthDayNano));
     jsonb_order::is(f) || order_keys::keyed(f.data_type()) && holds(f.data_type(), &parts)
 }
@@ -106,10 +106,11 @@ impl By {
     }
 
     fn key(self, e: Expr) -> Result<Expr> {
+        let read = |e: Expr| if matches!(e, Expr::Literal(ScalarValue::List(_), _)) { Ok(e) } else { jsonb_order::quoted(&e).unwrap_or(Ok(e)) };
         let (by, e) = match self {
             By::Type => (&*KEY, e),
-            By::JsonbOrder => (&JSONB[0], jsonb_order::quoted(&e).unwrap_or(Ok(e))?),
-            By::JsonbSame => (&JSONB[1], jsonb_order::quoted(&e).unwrap_or(Ok(e))?),
+            By::JsonbOrder => (&JSONB[0], read(e)?),
+            By::JsonbSame => (&JSONB[1], read(e)?),
         };
         Ok(Expr::ScalarFunction(ScalarFunction::new_udf(by.clone(), vec![e])))
     }
@@ -168,6 +169,19 @@ fn asks(op: &Operator) -> Option<Asked> {
     }
 }
 
+/// The keys a jsonb and the list after its ANY or ALL go by. (An interval's or a list's are `any_of`'s own.)
+fn beside_any(f: &ScalarFunction, schema: &DFSchema) -> Option<By> {
+    let ("pondra_any" | "pondra_all", [x, list, Expr::Literal(op, _)]) = (f.func.name(), &f.args[..]) else { return None };
+    let orders = match op.try_as_str().flatten()? {
+        "=" | "<>" => false,
+        "<" | "<=" | ">" | ">=" => true,
+        _ => return None,
+    };
+    let x = field(x, schema)?;
+    let texts = matches!(field(list, schema)?.data_type(), DataType::List(item) if item.data_type().is_string());
+    (jsonb_order::is(&x) && texts).then(|| By::of(&x, orders))
+}
+
 /// Whether a window's frame counts its rows by an offset of its key (`RANGE BETWEEN INTERVAL '1 day' PRECEDING …`), which a key
 /// of another type can't take.
 fn offset(f: &WindowFrame) -> bool {
@@ -187,7 +201,7 @@ fn may(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr(b) => asks(&b.op).is_some(),
         Expr::Between(_) | Expr::InList(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::Case(Case { expr: Some(_), .. }) => true,
-        Expr::ScalarFunction(f) => matches!((f.func.name(), f.args.len()), ("nullif", 2) | ("greatest" | "least", 2..)),
+        Expr::ScalarFunction(f) => matches!((f.func.name(), f.args.len()), ("nullif", 2) | ("greatest" | "least", 2..) | ("pondra_any" | "pondra_all", 3)),
         Expr::AggregateFunction(f) => !f.params.order_by.is_empty() || f.params.distinct || matches!(f.func.name(), "max" | "min"),
         Expr::WindowFunction(f) => !f.params.partition_by.is_empty() || !f.params.order_by.is_empty() || matches!(f.fun.name(), "max" | "min"),
         _ => false,
@@ -207,6 +221,7 @@ fn wanted(e: &Expr, schema: &DFSchema) -> bool {
         Expr::Case(Case { expr: Some(x), when_then_expr, .. }) => !x.is_volatile() && when_then_expr.iter().all(|(w, _)| both(x, w, schema, SAME).is_some()),
         Expr::ScalarFunction(f) => match (f.func.name(), &f.args[..]) {
             ("nullif", [x, y]) => !x.is_volatile() && both(x, y, schema, SAME).is_some(),
+            ("pondra_any" | "pondra_all", _) => beside_any(f, schema).is_some(),
             ("greatest" | "least", [x, rest @ ..]) => !rest.is_empty() && rest.iter().all(|y| matches!(both(x, y, schema, ORDER), Some(By::Type))),
             _ => false,
         },
@@ -298,6 +313,13 @@ fn keyed_in(e: Expr, schema: &DFSchema) -> Result<Expr> {
             let by = by(&x, &y, SAME);
             let same = by.key(x.clone())?.eq(by.key(y)?);
             Expr::Case(Case::new(None, vec![(Box::new(same), Box::new(null))], Some(Box::new(x))))
+        }
+        Expr::ScalarFunction(mut f) if matches!(f.func.name(), "pondra_any" | "pondra_all") => {
+            let by = beside_any(&f, schema).unwrap_or(By::Type);
+            for x in &mut f.args[..2] {
+                *x = by.key(std::mem::take(x))?;
+            }
+            Expr::ScalarFunction(f)
         }
         Expr::ScalarFunction(mut f) => {
             f.func = if f.func.name() == "greatest" { GREATEST.clone() } else { LEAST.clone() };

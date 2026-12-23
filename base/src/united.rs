@@ -23,6 +23,18 @@ pub fn won(types: &[DataType]) -> Option<DataType> {
     Some(widest(&theirs, &types.iter().collect::<Vec<_>>())).filter(|ours| *ours != theirs)
 }
 
+/// The type `types`, a column's values', unite as where they aren't one already: the planner says the first one's of it. None
+/// where a text is among others, which type coercion reads as it does.
+pub fn mixed(types: &[DataType]) -> Option<DataType> {
+    let known = || types.iter().filter(|t| !t.is_null());
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let first = types.first()?;
+    if types.iter().all(|t| t == first) || known().any(text) && !known().all(text) {
+        return None;
+    }
+    united(types)
+}
+
 /// What a value of each type is cast to where it is compared with values of the others among `types`, or added to one: a
 /// DECIMAL beside a float to a DOUBLE, a DATE beside a TIMESTAMP to that (`moment`), and a list, a struct or a map to the
 /// type they are one in (`won`). None: as it is.
@@ -117,6 +129,23 @@ mod tests {
         assert_eq!(beside(&[Date32, DataType::Int64])(&Date32), None);
         assert_eq!(beside(&[DataType::Float32, DataType::Decimal128(5, 2)])(&DataType::Decimal128(5, 2)), Some(DataType::Float64));
         assert_eq!(beside(&[list(&Date32), list(&micros), DataType::Null])(&list(&Date32)), Some(list(&micros)));
+    }
+
+    #[test]
+    fn a_column_of_several_types_takes_the_one_they_fit() {
+        use DataType::{Boolean, Decimal128, Float64, Int32, Int64, Null, Utf8};
+        for (types, want) in [
+            (&[Int32, Int64][..], Some(Int64)),
+            (&[Int64, Decimal128(2, 1)], Some(Decimal128(21, 1))),
+            (&[Int32, Decimal128(2, 1), Float64], Some(Float64)),
+            (&[Null, Int32], Some(Int32)),
+            (&[Int64, Int64], None),
+            (&[Null, Null], None),
+            (&[Utf8, Int64], None),
+            (&[Boolean, Int64], None),
+        ] {
+            assert_eq!(mixed(types), want, "{types:?}");
+        }
     }
 
     #[test]

@@ -7,16 +7,18 @@
 
 use std::collections::BTreeSet;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, DFSchema, Result};
+use datafusion::common::{Column, DFSchema, DataFusionError, Dependency, JoinType, Result};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::logical_plan::{Aggregate, Distinct, FetchType, SkipType, Window};
 use datafusion::logical_expr::{Expr, LogicalPlan, SortExpr, WindowFrameUnits, WindowFunctionDefinition};
 
+use crate::outer_rows::exactly;
 use crate::pushed::{open, subquery};
 use crate::sql_order::UNORDERED;
 
-type Columns = BTreeSet<Column>;
+pub(crate) type Columns = BTreeSet<Column>;
 
 /// The window functions that give tied rows one value.
 const RANKS: &[&str] = &["rank", "dense_rank", "percent_rank", "cume_dist"];
@@ -89,7 +91,7 @@ pub(crate) fn steady(plan: &LogicalPlan, cols: &Columns) -> Result<bool> {
     })
 }
 
-fn all(schema: &DFSchema) -> Columns { schema.columns().into_iter().collect() }
+pub(crate) fn all(schema: &DFSchema) -> Columns { schema.columns().into_iter().collect() }
 
 /// `cols` of one schema by their places in another.
 fn placed(cols: &Columns, from: &DFSchema, to: &DFSchema) -> Columns {
@@ -132,11 +134,59 @@ fn keys<'e>(order: impl IntoIterator<Item = &'e SortExpr>) -> Columns { columns(
 /// Those of `exprs` that are columns.
 fn columns<'e>(exprs: impl IntoIterator<Item = &'e Expr>) -> Columns { exprs.into_iter().filter_map(|e| e.try_as_col().cloned()).collect() }
 
-/// Whether rows of `plan` alike in `keys` are alike in `cols` too: they are among them, or `keys` hold a key of the table's.
+/// The columns of `plan` that tell its rows apart, no two alike in all of them; none of them where it has one row. None
+/// where the plan doesn't say. (A NULL a GROUP BY groups by is one group's, which a dependency of DataFusion's doesn't tell.)
+pub(crate) fn keyed(plan: &LogicalPlan) -> Option<Columns> {
+    Some(match plan {
+        LogicalPlan::EmptyRelation(_) => Columns::new(),
+        LogicalPlan::Values(v) if v.values.len() < 2 => Columns::new(),
+        LogicalPlan::TableScan(_) => {
+            let named = plan.schema().columns();
+            let key = plan.schema().functional_dependencies().iter().find(|d| d.mode == Dependency::Single && !d.nullable)?;
+            key.source_indices.iter().map(|i| named.get(*i).cloned()).collect::<Option<_>>()?
+        }
+        LogicalPlan::Aggregate(a) if a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_))) => return None,
+        LogicalPlan::Aggregate(a) => a.schema.columns().into_iter().take(a.group_expr.len()).collect(),
+        LogicalPlan::Distinct(Distinct::All(input)) => keyed(input).unwrap_or_else(|| all(input.schema())),
+        LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Window(_) | LogicalPlan::Subquery(_) => keyed(plan.inputs().first()?)?,
+        LogicalPlan::SubqueryAlias(a) => placed(&keyed(&a.input)?, a.input.schema(), &a.schema),
+        LogicalPlan::Projection(p) => {
+            let named = p.schema.columns();
+            let given = |k: &Column| p.expr.iter().position(|e| bare(e) == Some(k)).map(|i| named[i].clone());
+            keyed(&p.input)?.iter().map(given).collect::<Option<_>>()?
+        }
+        LogicalPlan::Join(j) => match j.join_type {
+            JoinType::Inner | JoinType::Left | JoinType::Right => keyed(&j.left)?.union(&keyed(&j.right)?).cloned().collect(),
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => keyed(&j.left)?,
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => keyed(&j.right)?,
+            JoinType::Full => return None, // (a NULL key on either side may stand for no row there)
+        },
+        _ => return None,
+    })
+}
+
+/// The column `e` is, under whatever name.
+fn bare(e: &Expr) -> Option<&Column> {
+    match e {
+        Expr::Alias(a) => bare(&a.expr),
+        e => e.try_as_col(),
+    }
+}
+
+/// Whether rows of `plan` alike in `keys` are alike in `cols` too: they are among them, or `keys` hold what tells the rows
+/// apart, or a key of one of its tables, or are the exact form of them all (`outer_rows`).
 fn pins(plan: &LogicalPlan, keys: &Columns, cols: &Columns) -> bool {
     let named = plan.schema().columns();
     let of_keys = |i: &usize| named.get(*i).is_some_and(|c| keys.contains(c));
+    let exact = || match plan {
+        LogicalPlan::Projection(p) => given(keys, &p.schema, &p.expr).into_iter().filter_map(exactly).any(|read| {
+            named.iter().zip(&p.expr).filter(|(c, _)| cols.contains(c) && !keys.contains(c)).all(|(_, e)| bare(e).is_some_and(|c| read.contains(c)))
+        }),
+        _ => false,
+    };
     cols.is_subset(keys)
+        || keyed(plan).is_some_and(|k| k.is_subset(keys))
+        || exact()
         || plan.schema().functional_dependencies().iter().any(|d| !d.nullable && d.source_indices.iter().all(of_keys) && cols.iter().all(|c| keys.contains(c) || d.target_indices.iter().any(|i| named.get(*i) == Some(c))))
 }
 
@@ -154,10 +204,12 @@ fn settled(plan: &LogicalPlan, cols: &Columns) -> Result<bool> {
     })
 }
 
-/// Whether `f` gives the same rows one answer in whatever order they come.
+/// Whether `f` gives the same rows one answer in whatever order they come. (An average of whole numbers of four bytes adds
+/// them as doubles, exactly up to four million rows of the greatest.)
 fn unordered(f: &AggregateFunction, schema: &DFSchema) -> Result<bool> {
     use datafusion::logical_expr::ExprSchemable;
-    let adds = matches!(f.func.name(), "sum" | "avg");
+    let whole = |e: &Expr| Ok::<_, DataFusionError>(matches!(e.get_type(schema)?, DataType::Int8 | DataType::Int16 | DataType::Int32));
+    let adds = matches!(f.func.name(), "sum" | "avg") && !f.params.args.iter().map(whole).collect::<Result<Vec<_>>>()?.contains(&true);
     Ok(UNORDERED.contains(&f.func.name()) && !(adds && Expr::AggregateFunction(f.clone()).get_type(schema)?.is_floating()))
 }
 

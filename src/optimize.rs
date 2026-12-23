@@ -351,8 +351,8 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
         Arc::new(crate::sql_order::Peers), // (before type coercion, which refuses a window's RANGE frame over an interval or a struct)
         Arc::new(crate::ordered_aggs::DistinctSorted), // (a DISTINCT list that says no order, from its least to its greatest)
         Arc::new(crate::divide::Quotients), // (just before: what reads a quotient is typed from its type)
+        Arc::new(crate::mixed::Mixed), // (after Quotients, whose types a CASE's or a UNION's values may have, and before what goes by an outer row's types)
         Arc::new(crate::correlated::Correlated), // (after OneRow, and after the rules that read a step's marks: a subquery that reads the outer row, one DataFusion makes no join of)
-        Arc::new(crate::correlated::OuterTypes), // (last: type coercion reads the types it says of the outer row's columns, of a quotient too)
         Arc::new(SetMembers), // (last: type coercion then finds a grouping set's members typed)
     ];
     let added: Vec<Arc<dyn Looks>> = crate::registry::get().find::<Analyzers>().map_or(vec![], |a| a.0.clone()); // (none in a build without Spark SQL, the one that adds them)
@@ -816,6 +816,8 @@ pub(crate) fn settled(plan: LogicalPlan) -> Result<LogicalPlan> {
             let schema = DFSchema::from_unqualified_fields(fields.into(), old.schema.metadata().clone())?;
             Ok(LogicalPlan::Values(Values { schema: Arc::new(schema), values: typed.values }))
         }
+        // (one it keeps as it was too)
+        LogicalPlan::Union(u) => Ok(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(u.inputs)?)),
         plan => plan.recompute_schema(),
     }
 }
@@ -1065,20 +1067,7 @@ impl Looks for WiderWins {
             if !wants(self, &plan.data, config) {
                 return Ok(plan); // (most steps of most queries: no float or timestamp can meet anything there)
             }
-            let plan = plan.transform_data(|plan| match plan {
-                LogicalPlan::Union(u) => union_widest(u),
-                LogicalPlan::Join(j) => join_widest(j),
-                LogicalPlan::Values(v) => values_widest(v),
-                plan => Ok(Transformed::no(plan)),
-            })?;
-            let plan = plan.transform_data(|plan| {
-                let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
-                if let LogicalPlan::TableScan(ts) = &plan {
-                    schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
-                }
-                let t = named_exprs(plan, &mut |e| expr_up(e, &mut |e| expr_widest(e, &schema)))?;
-                if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
-            })?;
+            let plan = plan.transform_data(|plan| step_widest(plan, won))?;
             retyped |= plan.transformed;
             Ok(plan)
         })
@@ -1094,6 +1083,30 @@ impl AnalyzerRule for WiderWins {
         self.analyze_told(plan, config).data()
     }
 }
+
+/// How the values of one column unite, by their types: `united::won`, or `united::mixed` for all that mix.
+type Unites = fn(&[DataType]) -> Option<DataType>;
+
+/// A step with what meets in it of one type, and its UNION's columns and its CASEs' values as `one` unites them.
+fn step_widest(plan: LogicalPlan, one: Unites) -> Result<Transformed<LogicalPlan>> {
+    let plan = match plan {
+        LogicalPlan::Union(u) => union_widest(u, one),
+        LogicalPlan::Join(j) => join_widest(j),
+        LogicalPlan::Values(v) => values_widest(v),
+        plan => Ok(Transformed::no(plan)),
+    }?;
+    plan.transform_data(|plan| {
+        let mut schema = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
+        if let LogicalPlan::TableScan(ts) = &plan {
+            schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?);
+        }
+        let t = named_exprs(plan, &mut |e| expr_up(e, &mut |e| expr_widest(e, &schema, one)))?;
+        if t.transformed { t.map_data(settled) } else { Ok(t) } // (a node above reads the types its columns have now)
+    })
+}
+
+/// `step_widest`, where a column's values may be of any types (`mixed::Mixed`).
+pub(crate) fn unmixed(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> { step_widest(plan, pondra_base::united::mixed) }
 
 /// Whether a float or a timestamp may be among a step's expressions or its UNION's columns: a column of its inputs
 /// (or of the table a scan's filters read) is one or holds one (`wins`), or an expression is a literal of one,
@@ -1126,7 +1139,7 @@ fn may_win_at(e: &Expr) -> bool {
 fn answered(s: &Subquery) -> Option<&DataType> { s.subquery.schema().fields().first().map(|f| f.data_type()) }
 
 /// `e` with its operands of one type where a float meets a decimal among them, or a timestamp a date.
-fn expr_widest(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+fn expr_widest(mut e: Expr, schema: &DFSchema, one: Unites) -> Result<Transformed<Expr>> {
     use Operator::*;
     let changed = match &mut e {
         Expr::BinaryExpr(b) if b.op.is_numerical_operators() || matches!(b.op, Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom) => {
@@ -1136,14 +1149,14 @@ fn expr_widest(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::InList(i) => as_beside(std::iter::once(&mut *i.expr).chain(i.list.iter_mut()).collect(), schema),
         Expr::Case(c) => {
             let results = c.when_then_expr.iter_mut().map(|(_, t)| &mut **t).chain(c.else_expr.as_deref_mut());
-            let mut changed = as_one(results.collect(), schema);
+            let mut changed = as_one(results.collect(), schema, one);
             if let Some(base) = c.expr.as_deref_mut() {
                 changed |= as_beside(std::iter::once(base).chain(c.when_then_expr.iter_mut().map(|(w, _)| &mut **w)).collect(), schema);
             }
             changed
         }
         Expr::ScalarFunction(f) if matches!(f.name(), "greatest" | "least") => as_beside(f.args.iter_mut().collect(), schema),
-        Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nullif" | "nvl" | "ifnull" | "make_array" | "array_concat") => as_one(f.args.iter_mut().collect(), schema),
+        Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nullif" | "nvl" | "ifnull" | "make_array" | "array_concat") => as_one(f.args.iter_mut().collect(), schema, won),
         Expr::InSubquery(InSubquery { expr, subquery, .. }) | Expr::SetComparison(SetComparison { expr, subquery, .. }) => {
             let types = [expr.get_type(schema)?, answered(subquery).cloned().unwrap_or(DataType::Null)];
             let [mine, theirs] = types.each_ref().map(beside(&types));
@@ -1168,12 +1181,12 @@ fn as_beside(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
     cast_each(es, &types, beside(&known), schema)
 }
 
-/// Values that become one column or one list: each cast to the type they unite as, where a float or a TIMESTAMP won there
-/// (`united::won`), at any depth of a list, a struct or a map: `[CAST(0.1 AS DOUBLE), 1.5]` is a list of DOUBLEs and
+/// Values that become one column or one list: each cast to the type they unite as, where `one` has one (a float or a
+/// TIMESTAMP won there: `united::won`), at any depth of a list, a struct or a map: `[CAST(0.1 AS DOUBLE), 1.5]` is a list of DOUBLEs and
 /// `coalesce(CAST(0.1 AS REAL), 1.5)` a REAL, as in Postgres and DuckDB. Whether any changed.
-fn as_one(es: Vec<&mut Expr>, schema: &DFSchema) -> bool {
+fn as_one(es: Vec<&mut Expr>, schema: &DFSchema, one: Unites) -> bool {
     let types: Vec<Option<DataType>> = es.iter().map(|e| (**e).get_type(schema).ok()).collect();
-    let Some(one) = types.iter().cloned().collect::<Option<Vec<_>>>().and_then(|types| won(&types)) else { return false };
+    let Some(one) = types.iter().cloned().collect::<Option<Vec<_>>>().and_then(|types| one(&types)) else { return false };
     cast_each(es, &types, |t| (*t != one && !t.is_null()).then(|| one.clone()), schema)
 }
 
@@ -1260,15 +1273,15 @@ fn join_widest(mut j: Join) -> Result<Transformed<LogicalPlan>> {
 
 /// A UNION's columns of the type that wins where one input has a float and another a decimal there (a REAL stays a REAL,
 /// as in both), or a timestamp and a date: the inputs whose column is another type read it as that one.
-fn union_widest(u: datafusion::logical_expr::Union) -> Result<Transformed<LogicalPlan>> {
+fn union_widest(u: datafusion::logical_expr::Union, one: Unites) -> Result<Transformed<LogicalPlan>> {
     let wanted: Vec<Option<DataType>> = (0..u.schema.fields().len())
-        .map(|i| won(&u.inputs.iter().map(|p| p.schema().field(i).data_type().clone()).collect::<Vec<_>>()))
+        .map(|i| one(&u.inputs.iter().map(|p| p.schema().field(i).data_type().clone()).collect::<Vec<_>>()))
         .collect();
     if wanted.iter().all(Option::is_none) {
         return Ok(Transformed::no(LogicalPlan::Union(u)));
     }
     let inputs = u.inputs.into_iter().map(|p| {
-        let to = |i: usize, t: &DataType| wanted[i].as_ref().filter(|w| *w != t && !t.is_null());
+        let to = |i: usize, t: &DataType| wanted[i].as_ref().filter(|w| *w != t);
         if !p.schema().fields().iter().enumerate().any(|(i, f)| to(i, f.data_type()).is_some()) {
             return Ok(p);
         }
@@ -4886,7 +4899,7 @@ mod tests {
             "SELECT CAST(7 AS DECIMAL(10, 2)) / CAST(2 AS DECIMAL(10, 2)) AS q",                                   // Quotients
             "SELECT p.id, (SELECT max(c.price) FROM c WHERE c.id < p.id) AS v FROM p",                             // Correlated
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
-            "SELECT v FROM (SELECT CASE WHEN id > 1 THEN price ELSE 0.5 END AS v FROM p) q WHERE EXISTS (SELECT 1 FROM c WHERE c.price > q.v)", // OuterTypes
+            "SELECT v FROM (SELECT CASE WHEN id > 1 THEN price ELSE 0.5 END AS v FROM p) q WHERE EXISTS (SELECT 1 FROM c WHERE c.price > q.v)", // Mixed
             "SELECT CAST('2024-01-02' AS DATE) + x AS d FROM a GROUP BY ROLLUP (CAST('2024-01-02' AS DATE) + x)",  // SetMembers
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
             "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort

@@ -113,6 +113,8 @@ app engine
 asof engine
 correlated engine
 pushed engine
+outer_rows engine
+mixed engine
 steady engine
 audit engine
 auth engine

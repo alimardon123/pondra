@@ -228,7 +228,7 @@ impl PhysicalExpr for Undecided {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{Field, TimeUnit};
     use datafusion::physical_expr::expressions::{cast, col, lit};
 
@@ -269,27 +269,47 @@ mod tests {
             (op(zero(), Operator::Or, op(none(), Operator::And, big())), vec![yes, yes, no, yes, None]),
         ] {
             assert!(said(&e, &rows).is_err(), "{e} is refused as DataFusion works it out");
-            let ours = in_turn(Arc::clone(&e), &schema).unwrap();
+            let ours = in_turn(Arc::clone(&e), &schema, false).unwrap();
             assert!(ours.transformed, "{e}");
             for time in ["first", "second"] {
                 assert_eq!(said(&ours.data, &rows).unwrap(), wanted, "{e}, a {time} batch");
             }
             assert_eq!(said(&ours.data, &rows.slice(0, 0)).unwrap(), vec![], "{e}, no rows");
         }
-        let alone = in_turn(op(op(d(), Operator::GtEq, lit(0_i64)), Operator::And, over()), &schema).unwrap().data;
+        let alone = in_turn(op(op(d(), Operator::GtEq, lit(0_i64)), Operator::And, over()), &schema, false).unwrap().data;
         assert!(said(&alone, &rows).unwrap_err().to_string().contains("ivide by zero"));
     }
 
-    /// A chain of hundreds of parts answers too.
+    /// A NULL leaves the other part's failure to be told, but where only the rows count that the condition is true on: a filter's,
+    /// and a CASE's in any expression.
+    #[test]
+    fn a_null_settles_what_only_true_keeps() {
+        let ints = |v: [Option<i64>; 3]| Arc::new(Int64Array::from(v.to_vec())) as ArrayRef;
+        let rows = RecordBatch::try_from_iter_with_nullable([("d", ints([Some(0), Some(2), Some(0)]), true), ("n", ints([None, Some(1), Some(7)]), true)]).unwrap();
+        let schema = rows.schema();
+        let c = |n: &str| col(n, &schema).unwrap();
+        let both = op(op(c("n"), Operator::Eq, lit(1_i64)), Operator::And, op(op(lit(10_i64), Operator::Divide, c("d")), Operator::Gt, lit(4_i64)));
+        assert!(said(&in_turn(Arc::clone(&both), &schema, false).unwrap().data, &rows).is_err());
+        let kept = said(&in_turn(Arc::clone(&both), &schema, true).unwrap().data, &rows).unwrap();
+        assert_eq!(kept.into_iter().map(|b| b == Some(true)).collect::<Vec<_>>(), [false, true, false]);
+        let case: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(None, vec![(both, lit(true))], Some(lit(false))).unwrap());
+        assert_eq!(said(&in_turn(case, &schema, false).unwrap().data, &rows).unwrap(), [Some(false), Some(true), Some(false)]);
+    }
+
+    /// A chain of hundreds of parts answers too, and one of ten thousand, as a program writes.
     #[test]
     fn a_long_chain_answers() {
         let rows = rows();
         let schema = rows.schema();
         let d = || col("d", &schema).unwrap();
-        let parts = (0..300_i64).map(|i| op(op(lit(i), Operator::Divide, d()), Operator::GtEq, lit(0_i64)));
-        let e = all(std::iter::once(op(d(), Operator::NotEq, lit(0_i64))).chain(parts), Operator::And);
-        let ours = in_turn(e, &schema).unwrap().data;
-        assert_eq!(said(&ours, &rows).unwrap(), vec![Some(true), Some(false), Some(true), Some(false), None]);
+        let over = |i: i64| op(op(lit(i), Operator::Divide, d()), Operator::GtEq, lit(0_i64));
+        for n in [300, 10_000] {
+            let e = all(std::iter::once(op(d(), Operator::NotEq, lit(0_i64))).chain((0..n).map(over)).collect(), Operator::And);
+            let ours = in_turn(e, &schema, false).unwrap().data;
+            assert_eq!(said(&ours, &rows).unwrap(), vec![Some(true), Some(false), Some(true), Some(false), None]);
+        }
+        let any = all(std::iter::once(op(d(), Operator::Eq, lit(0_i64))).chain((0..10_000).map(|i| op(over(i), Operator::Eq, lit(false)))).collect(), Operator::Or);
+        assert_eq!(said(&in_turn(any, &schema, false).unwrap().data, &rows).unwrap(), vec![Some(false), Some(true), Some(false), Some(true), None]);
     }
 
     /// What answers on every row is left as the optimizer wrote it: a scan skips files by it.
@@ -301,8 +321,8 @@ mod tests {
         let day = op(cast(c("ts"), &schema, DataType::Date32).unwrap(), Operator::Eq, lit(datafusion::common::ScalarValue::Date32(Some(19_723))));
         let text = op(cast(c("d"), &schema, DataType::Utf8).unwrap(), Operator::NotEq, lit("7"));
         let float = op(cast(c("d"), &schema, DataType::Float64).unwrap(), Operator::Gt, lit(1.5_f64));
-        let e = all([day, text, float, op(c("d"), Operator::Lt, lit(5_i64))], Operator::And);
-        assert!(!in_turn(e, &schema).unwrap().transformed);
+        let e = all(vec![day, text, float, op(c("d"), Operator::Lt, lit(5_i64))], Operator::And);
+        assert!(!in_turn(e, &schema, false).unwrap().transformed);
         for (from, to) in [(DataType::Int64, DataType::Int32), (DataType::Utf8, DataType::Date32), (DataType::Binary, DataType::Utf8), (DataType::Timestamp(TimeUnit::Second, None), DataType::Timestamp(TimeUnit::Nanosecond, None))] {
             assert!(!answers(&from, &to), "{from} to {to}");
         }
