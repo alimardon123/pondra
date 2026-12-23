@@ -440,14 +440,14 @@ mod tests {
     use super::*;
     use crate::ext_names::{files_table, outside, read};
     use datafusion::arrow::util::display::array_value_to_string;
-    use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::object_store::{memory::InMemory, ObjectStore, PutPayload};
-    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion::physical_plan::displayable;
+    use datafusion::prelude::{col, DataFrame, SessionConfig, SessionContext};
 
     const MB: usize = 1024 * 1024;
 
-    /// The names, types and rows (NULL as `NULL`) of `files`, read with `options` as a query reads them, in the session `ctx`.
-    async fn read_in(ctx: SessionContext, format: &str, files: &[(&str, Vec<u8>)], options: &[(&str, &str)]) -> anyhow::Result<(String, String, String)> {
+    /// The names and types of `files`, and the read of them with `options`, as a query reads them in the session `ctx`.
+    async fn frame_in(ctx: &SessionContext, format: &str, files: &[(&str, Vec<u8>)], options: &[(&str, &str)]) -> anyhow::Result<(String, String, DataFrame)> {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         for (name, bytes) in files {
             store.put(&Path::from(format!("f/{name}")), PutPayload::from(Bytes::from(bytes.clone()))).await?;
@@ -461,22 +461,36 @@ mod tests {
         let spec = Spec { urls: files.iter().map(|(name, _)| format!("mem:///f/{name}")).collect(), format: format.to_string(), options };
         let (columns, files, settled) = files_table(&ctx.state(), &spec, declared, &[], None, &outside, |_| None).await?;
         let schema = crate::answer::schema(&columns)?;
+        let read = read(ctx, &files.iter().collect::<Vec<_>>(), &schema, &settled).await?;
+        let (names, types): (Vec<String>, Vec<String>) = columns.into_iter().unzip();
+        Ok((names.join(" "), types.join(" "), read))
+    }
+
+    /// The rows of `read`, a NULL as `NULL`.
+    async fn rows(read: DataFrame) -> anyhow::Result<String> {
         let mut rows = vec![];
-        for b in read(&ctx, &files.iter().collect::<Vec<_>>(), &schema, &settled).await?.collect().await? {
+        for b in read.collect().await? {
             let cell = |c: &datafusion::arrow::array::ArrayRef, r| if c.is_null(r) { "NULL".to_string() } else { array_value_to_string(c, r).unwrap() };
             rows.extend((0..b.num_rows()).map(|r| b.columns().iter().map(|c| cell(c, r)).collect::<Vec<_>>().join(",")));
         }
-        let (names, types): (Vec<String>, Vec<String>) = columns.into_iter().unzip();
-        Ok((names.join(" "), types.join(" "), rows.join(" ")))
+        Ok(rows.join(" "))
     }
 
-    /// A session of the engine's that reads a file of over a MB in four ranges.
-    fn in_ranges() -> SessionContext {
-        crate::engine::session(SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(MB), Arc::new(RuntimeEnv::default()))
+    /// The names, types and rows of `files`.
+    async fn read_as(format: &str, files: &[(&str, Vec<u8>)], options: &[(&str, &str)]) -> (String, String, String) {
+        let (names, types, read) = frame_in(&SessionContext::new(), format, files, options).await.unwrap();
+        (names, types, rows(read).await.unwrap())
     }
 
-    /// `read_in` in a session of its own, which the read must succeed in.
-    async fn read_as(format: &str, files: &[(&str, Vec<u8>)], options: &[(&str, &str)]) -> (String, String, String) { read_in(SessionContext::new(), format, files, options).await.unwrap() }
+    /// The rows of one CSV file `text` of columns `id` and `text`, read in `ranges` ranges (a filter's input is cut in ranges, a bare read's isn't).
+    async fn read_in(ranges: usize, text: &str, options: &[(&str, &str)]) -> anyhow::Result<String> {
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(MB));
+        let (_, _, read) = frame_in(&ctx, "csv", &[("big.csv", text.as_bytes().to_vec())], options).await?;
+        let read = read.filter(col("id").is_not_null())?;
+        let plan = displayable(read.clone().create_physical_plan().await?.as_ref()).indent(false).to_string();
+        assert!(plan.contains(&format!("file_groups={{{ranges} group")), "{plan}");
+        rows(read).await
+    }
 
     /// A file of `text` with `options` reads as DuckDB reads it: its names, types and rows.
     #[tokio::test]
@@ -649,7 +663,6 @@ mod tests {
     /// one that begins there are read at once: either may refuse, and both name the option.)
     #[tokio::test]
     async fn a_value_past_the_sample_is_refused_unless_the_option_is_given() {
-        let session = in_ranges;
         let mut text = String::from("id,text\n");
         let mut rows = 0;
         while text.len() < 5 * MB {
@@ -660,10 +673,9 @@ mod tests {
             text += &format!("{rows},\"a\n{}b\"\n", "l\n".repeat(40)); // (nearly every line ends inside a value, so every range does)
             rows += 1;
         }
-        let file = [("big.csv", text.into_bytes())];
-        let refused = format!("{:#}", read_in(session(), "csv", &file, &[]).await.unwrap_err());
+        let refused = format!("{:#}", read_in(4, &text, &[]).await.unwrap_err());
         assert!(refused.contains("newlines_in_values => true"), "{refused}");
-        let (_, _, read) = read_in(session(), "csv", &file, &[("newlines_in_values", "true")]).await.unwrap();
+        let read = read_in(1, &text, &[("newlines_in_values", "true")]).await.unwrap();
         assert_eq!(read.split(' ').count(), rows);
         assert!(read.contains("a\nl\n"));
     }
@@ -671,7 +683,6 @@ mod tests {
     /// A file of 12 MB with one `5" pipe` value is read in ranges, and right: a quote in an unquoted value ends no range's record.
     #[tokio::test]
     async fn a_quote_in_an_unquoted_value_is_read_right_in_ranges() {
-        let session = in_ranges();
         let mut text = String::from("id,text\n");
         let mut rows = 0;
         while text.len() < 12 * MB {
@@ -679,7 +690,7 @@ mod tests {
             text += &format!("{rows},{cell}\n");
             rows += 1;
         }
-        let (_, _, read) = read_in(session, "csv", &[("big.csv", text.into_bytes())], &[]).await.unwrap();
+        let read = read_in(4, &text, &[]).await.unwrap();
         assert_eq!(read.split(' ').count(), rows + 1); // (`5" pipe` has a space in it)
         assert!(read.contains("5\" pipe"));
     }

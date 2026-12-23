@@ -3842,6 +3842,8 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let many = a.len() == 3 || matches!(n.as_str(), "max" | "min");
                     let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
                     ensure!(f.over.is_none(), "{n}(…) OVER (…): {window}");
+                    let once = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
+                    ensure!(!once || a.len() == 2, "{n}(DISTINCT …, n): take the distinct rows in a subquery");
                     let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
                     let (x, by) = (crate::text::print(a[0]), crate::text::print(if matches!(n.as_str(), "max" | "min") { a[0] } else { a[1] }));
                     let mut only: Vec<String> = f.filter.iter().map(|w| format!("({})", Printed(w))).collect();
@@ -3854,7 +3856,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
                     let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
                     *e = grouped(expr(&match many {
-                        true => format!("array_slice(array_agg({x} ORDER BY {order}){only}, 1, {})", Printed(a[a.len() - 1])),
+                        true => format!("array_slice(array_agg({}{x} ORDER BY {order}){only}, 1, {})", if once { "DISTINCT " } else { "" }, Printed(a[a.len() - 1])),
                         false => format!("first_value({x} ORDER BY {order}){only}"),
                     })?);
                 }

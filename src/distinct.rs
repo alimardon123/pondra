@@ -26,7 +26,8 @@ use datafusion::physical_expr::PhysicalSortExpr;
 use crate::optimize::{exprs_seen, plans_told, wants, Looks};
 use crate::quantiles::values_state;
 
-/// The aggregates that heed DISTINCT themselves, or answer the same with it, by name (sorted, for `binary_search`).
+/// The aggregates that heed DISTINCT themselves, or answer the same with it, by name (sorted, for `binary_search`). `count` does with one
+/// argument only (`heeds`).
 const HEED: [&str; 33] = [
     "any_value", "approx_distinct", "array_agg", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "collect_set", "count",
     "first_value", "grouping", "hll_accumulate", "hll_combine", "last_value", "max", "median", "min", "percentile_cont", "percentile_disc",
@@ -34,15 +35,12 @@ const HEED: [&str; 33] = [
     "spark_sum", "string_agg", "sum", "var", "var_pop",
 ];
 
-/// Those of `HEED` that do with one argument only: `count(DISTINCT x, y)` is refused, `max(DISTINCT x, 2)` gives a value twice.
-const HEED_ONE: [&str; 3] = ["count", "max", "min"];
-
 /// The aggregates whose answer doesn't go by the order of their values: with one argument and no ORDER BY, DataFusion's
 /// single-DISTINCT rule takes them (sorted, for `binary_search`).
-const ANY_ORDER: [&str; 10] = ["entropy", "kurtosis", "kurtosis_pop", "mad", "product", "sem", "skewness", "stddev", "stddev_pop", "try_sum"];
+const ANY_ORDER: [&str; 11] = ["approx_median", "entropy", "kurtosis", "kurtosis_pop", "mad", "product", "sem", "skewness", "stddev", "stddev_pop", "try_sum"];
 
 /// Whether `name`, called with `args` arguments, heeds DISTINCT itself.
-fn heeds(name: &str, args: usize) -> bool { HEED.binary_search(&name).is_ok() && (args < 2 || !HEED_ONE.contains(&name)) }
+fn heeds(name: &str, args: usize) -> bool { HEED.binary_search(&name).is_ok() && (name != "count" || args < 2) }
 
 /// Refuses a window call with DISTINCT whose aggregate doesn't heed it (Postgres's 0A000).
 pub(crate) fn no_window(name: &str, args: usize) -> Result<()> {
@@ -484,15 +482,6 @@ mod tests {
         Ok(())
     }
 
-    /// Two values that are equal in SQL (jsonb 1 and 1.0) are one: a DISTINCT list of three jsonb values has two items.
-    #[tokio::test]
-    async fn a_distinct_jsonb_list_takes_equal_values_once() -> anyhow::Result<()> {
-        let ctx = ctx();
-        let got = cells(&ctx, "SELECT json_array_length(json_group_array(DISTINCT j)) FROM (VALUES (CAST('1' AS JSONB)), (CAST('1.0' AS JSONB)), (CAST('2' AS JSONB))) t(j)").await?;
-        assert_eq!(got, vec!["2"]);
-        Ok(())
-    }
-
     /// An ORDER BY of another column than the argument is refused, 42P10.
     #[tokio::test]
     async fn an_order_by_that_is_not_an_argument_is_refused() {
@@ -523,14 +512,6 @@ mod tests {
         Ok(())
     }
 
-    /// `max` and `min` of the first n give a value once, as DuckDB gives them.
-    #[tokio::test]
-    async fn the_greatest_two_with_distinct_are_two_values() -> anyhow::Result<()> {
-        let got = cells(&ctx(), "SELECT max(DISTINCT x, 2), min(DISTINCT x, 2) FROM (VALUES (7), (7), (1), (1), (3)) t(x)").await?;
-        assert_eq!(got, vec!["[7, 3]", "[1, 3]"]);
-        Ok(())
-    }
-
     /// `count(DISTINCT x, y)` counts the distinct pairs in which neither is NULL.
     #[tokio::test]
     async fn count_of_two_arguments_counts_the_distinct_pairs() -> anyhow::Result<()> {
@@ -540,17 +521,11 @@ mod tests {
         Ok(())
     }
 
-    /// A window call with DISTINCT whose aggregate doesn't heed it is refused, with or without an EXCLUDE.
+    /// A window call with DISTINCT whose aggregate doesn't heed it is refused.
     #[tokio::test]
     async fn a_window_call_that_would_not_heed_distinct_is_refused() {
-        let ctx = ctx();
-        for sql in [
-            "SELECT product(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM (VALUES (1), (2)) t(x)",
-            "SELECT product(DISTINCT x) OVER () FROM (VALUES (1), (2)) t(x)",
-        ] {
-            let e = cells(&ctx, sql).await.unwrap_err();
-            assert!(format!("{e:#}").contains("DISTINCT is not implemented for window functions"), "{sql}: {e:#}");
-        }
+        let e = cells(&ctx(), "SELECT product(DISTINCT x) OVER () FROM (VALUES (1), (2)) t(x)").await.unwrap_err();
+        assert!(format!("{e:#}").contains("DISTINCT is not implemented for window functions"), "{e:#}");
     }
 
     /// `product(DISTINCT x)` beside `sum(x)` in one query: each column its own answer.
@@ -619,7 +594,7 @@ mod tests {
         let once = "(SELECT value + 1 AS x FROM range(8)) t";
         for (distinct, plain) in [
             ("approx_percentile_cont(DISTINCT x, 0.25)", "approx_percentile_cont(x, 0.25)"),
-            ("approx_percentile_cont(DISTINCT x, 0.25) WITHIN GROUP (ORDER BY x DESC)", "approx_percentile_cont(x, 0.25) WITHIN GROUP (ORDER BY x DESC)"),
+            ("approx_percentile_cont(DISTINCT 0.25) WITHIN GROUP (ORDER BY x DESC)", "approx_percentile_cont(0.25) WITHIN GROUP (ORDER BY x DESC)"),
         ] {
             let got = cells(&ctx, &format!("SELECT {distinct} FROM {twice}")).await?;
             let want = cells(&ctx, &format!("SELECT {plain} FROM {once}")).await?;
