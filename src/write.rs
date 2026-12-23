@@ -2686,7 +2686,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
     let ctx = lake.session();
     let live: Vec<(&str, &str, &str)> = meta.live().collect(); // (stored name, SQL name, type)
     let stored = |n: &str| -> Result<String> { Ok(rules.column(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?.stored.clone()) };
-    let mut read = crate::rules::Expected::default(); // (what the parents were read as of, over every link: `Checked::add`)
+    let mut seen = crate::rules::Expected::default(); // (what the parents were read as of, over every link: `Checked::add`)
     for l in rules.links.iter().filter(|l| l.parent == table) {
         // (the files hold stored names, one column once even when a link names it on both sides)
         let mut read: Vec<(String, DataType)> = vec![];
@@ -2713,7 +2713,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
             let n = b.num_rows();
             let arrays: Vec<datafusion::arrow::array::ArrayRef> = b.columns().to_vec();
             let (distinct, back) = crate::rules::links::distinct(arrays.clone(), n)?;
-            let answer = crate::rules::links::look(l, crate::rules::links::named(&l.keys, distinct)?, &mut read, &node).await?;
+            let answer = crate::rules::links::look(l, crate::rules::links::named(&l.keys, distinct)?, &mut seen, &node).await?;
             let missing: Vec<bool> = (0..n).map(|j| {
                 let t = back.as_ref().map_or(j, |(_, which)| which.value(j) as usize);
                 !(answer.is_valid(t) && answer.value(t))

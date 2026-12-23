@@ -1445,10 +1445,10 @@ mod log {
         assert!(matches!(s.commit(pack(&lake, &[child("c1", 1, &[("p", n)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "read after it: in");
         assert_eq!(mark(&lake, "c1").await, Some(1));
         let before = s.next - 1;
-        let answers = s.commit_all(vec![child("c2", 1, &[("p", before)]), lets_go(&lake, "x2").await?]).await;
+        let answers = s.commit_all(vec![pack(&lake, &[child("c2", 1, &[("p", before)])]).await?, lets_go(&lake, "x2").await?]).await;
         assert!(matches!(&answers[0], Outcome::Acks(a) if !a[0].stale), "before the flush that lets go, in one commit: in");
         let before = s.next - 1;
-        let answers = s.commit_all(vec![lets_go(&lake, "x3").await?, child("c3", 1, &[("p", before)])]).await;
+        let answers = s.commit_all(vec![lets_go(&lake, "x3").await?, pack(&lake, &[child("c3", 1, &[("p", before)])]).await?]).await;
         assert!(matches!(&answers[1], Outcome::Acks(a) if a[0].stale), "after the flush that lets go, in one commit: stale");
         let two = pack(&lake, &[child("c4", 1, &[("p", n - 1)]), child("c5", 1, &[])]).await?;
         assert!(matches!(s.commit(two).await, Outcome::Acks(a) if a[0].stale && !a[1].stale), "two parts, one lost: that one alone is stale");
