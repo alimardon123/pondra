@@ -3816,6 +3816,13 @@ fn learned_share(_: &datafusion::common::TableReference, _: &Expr) -> Option<f64
     None
 }
 
+/// The rows of a table held in memory, which `MemTable` says to a physical plan alone: a change's rows, joined to a view's
+/// other tables (`rerun`), or a temporary table's.
+fn in_memory(table: &dyn datafusion::catalog::TableProvider) -> Option<u64> {
+    let held = table.downcast_ref::<datafusion::datasource::MemTable>()?;
+    held.batches.iter().map(|p| Some(p.try_read().ok()?.iter().map(|b| b.num_rows() as u64).sum::<u64>())).sum()
+}
+
 /// How big a join input is, as well as anything here can say: a table's own count from the
 /// catalog, scaled by the filters above it (`kept`), and the column bounds that came with it.
 /// `None` where nothing knows — then the joins are left in the order the query wrote them.
@@ -3824,7 +3831,8 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
     let rows = |n: u64| Size { rows: n, ..Default::default() };
     Some(match plan {
         LogicalPlan::TableScan(s) => {
-            let stats = datafusion::datasource::source_as_provider(&s.source).ok()?.statistics()?;
+            let table = datafusion::datasource::source_as_provider(&s.source).ok()?;
+            let Some(stats) = table.statistics() else { return in_memory(table.as_ref()).map(rows) };
             // `column_statistics` covers the table's own schema, not the columns this scan reads.
             let columns = || s.source.schema().fields().iter().zip(&stats.column_statistics).map(|(f, c)| (f.name().clone(), c)).collect::<Vec<_>>();
             let distinct = columns().into_iter().filter_map(|(f, c)| Some((f, *c.distinct_count.get_value()? as u64))).collect();

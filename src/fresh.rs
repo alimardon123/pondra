@@ -6,7 +6,7 @@ use crate::store::Lake;
 use anyhow::Result;
 use datafusion::arrow::{array::ArrayRef, datatypes::{Fields, Schema, SchemaRef}, record_batch::{RecordBatch, RecordBatchOptions}};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{stats::Precision, tree_node::{Transformed, TreeNode, TreeNodeRecursion}, Statistics};
 use datafusion::datasource::{memory::MemorySourceConfig, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
@@ -85,6 +85,9 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
     let physical = ctx.state().create_physical_plan(&plan).await?;
     let task = ctx.task_ctx();
     let out = datafusion::physical_plan::collect(physical.clone(), task.clone()).await?;
+    if crate::env::is_set("PONDRA_TRACE_RERUN") {
+        eprintln!("fresh: {source}\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).indent(true));
+    }
     if alone && steady(&plan) {
         // (kept only now that its run succeeded: the copy kept shares the windows' state with `physical`, which ran)
         let (plan, task) = (renew(&physical, &[])?, kept_task(&task)); // (holding none of these rows, nor its lake)
@@ -206,6 +209,12 @@ struct New {
 impl TableProvider for New {
     fn schema(&self) -> SchemaRef { self.schema.clone() }
     fn table_type(&self) -> TableType { TableType::Base }
+    /// Its rows' count, which the joins are ordered by (`optimize::JoinOrder`): without it a change's joins ran in the order the
+    /// view was written in, and each flush of TPC-H's lines hashed every customer to meet a few thousand orders.
+    fn statistics(&self) -> Option<Statistics> {
+        let rows = self.rows.iter().map(|b| b.num_rows()).sum();
+        Some(Statistics { num_rows: Precision::Exact(rows), ..Statistics::new_unknown(&self.schema) })
+    }
     async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let cols = projection.unwrap_or(&all);

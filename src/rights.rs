@@ -550,6 +550,9 @@ impl Scope {
     /// Is whom it is for a writer (its role is Write or Admin)? False without an asker.
     pub fn writer(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.role >= Role::Write) }
 
+    /// Is it the node's own work's (`Principal::node`: a view kept current, a merge, a task's look), which nobody waits for?
+    pub fn nodes_own(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.door == "node" && !a.operator) }
+
     /// Did whom it is for come in by Postgres's door? False without an asker.
     pub fn on_postgres(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.door == "postgres") }
 

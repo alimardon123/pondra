@@ -241,6 +241,9 @@ pub struct Slice {
     /// (`engine::Began`).
     #[serde(default)]
     pub began: i64,
+    /// The node's own work (a view kept current): what its scans hold in memory is within that work's share (`hot::Seen`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
     /// The statement's parse, for the parts its coordinator plans itself (`shared`). Never sent: a member parses the
     /// text it is sent. None for a slice of another text (an INSERT's, a COPY's, an EXPLAIN ANALYZE's query).
     #[serde(skip)]
@@ -515,7 +518,7 @@ async fn shares(lake: &Lake, nodes: &[String], sql: &str, tree: Option<&crate::c
     let learned = crate::learned::of(&m.tables); // (the facts this plan uses, sent to every node: `learned.rs`)
     let (whole, upto) = (whole(lake, &m.tables, &[&m.main], scope).await?, lake.visible());
     let now = now_us();
-    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: m.ext.clone(), learned: learned.clone(), analyze, began: now, tree: tree.cloned() };
+    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: m.ext.clone(), learned: learned.clone(), analyze, began: now, own: scope.nodes_own(), tree: tree.cloned() };
     Ok(parts.into_iter().map(|p| slice(vec![p])).collect())
 }
 
@@ -703,7 +706,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     let learned = crate::learned::of(&tables); // (the facts this plan uses, sent to every node: `learned.rs`)
     let (whole, upto) = (whole(lake, &tables, &[&main], scope).await?, as_of.unwrap_or_else(|| lake.visible()));
     let now = now_us();
-    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze: false, began: now, tree: None };
+    let slice = |parts| Slice { sql: sql.into(), parts, shuffle: None, id: id.clone(), whole: whole.clone(), upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze: false, began: now, own: scope.nodes_own(), tree: None };
     let mut shares: Vec<(&str, Slice)> = nodes.iter().map(String::as_str).zip(deal(lake, &meta, &main, nodes.len()).await?.into_iter().map(|p| slice(vec![p]))).collect();
     let (_, plan) = plan(lake, &shares[mine].1, scope).await?;
     let mut exchanges = vec![];
@@ -985,7 +988,7 @@ pub(crate) async fn dealt(lake: &Lake, table: &str, n: usize, scope: &crate::rig
 pub(crate) async fn part_rows(lake: &Lake, sql: &str, part: Part, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
     let tables = vec![part.table.clone()];
     let ext = crate::ext::of(lake, &tables, scope).await?;
-    let s = Slice { sql: sql.into(), parts: vec![part], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: lake.visible(), partitions: 2, ext, learned: crate::learned::of(&tables), analyze: false, began: 0, tree: None };
+    let s = Slice { sql: sql.into(), parts: vec![part], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: lake.visible(), partitions: 2, ext, learned: crate::learned::of(&tables), analyze: false, began: 0, own: false, tree: None };
     let (ctx, plan) = plan(lake, &s, scope).await?;
     Ok(datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?)
 }
@@ -1322,6 +1325,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
     // (the query is read once: from the parse handed down, or the text's own parse, made once here)
     let parse = s.tree.clone().map(std::sync::OnceLock::from).unwrap_or_default();
     let ctx = session_parsed(lake, &s.sql, &parse, node).await?;
+    crate::hot::Seen::onto(&ctx, !s.own); // (the session is the node's own, whoever's query this is a part of)
     // The whole tables, log tails and changed rows (`{t}$deleted`) as the coordinator saw them:
     // this node must have seen the log that far.
     let mut hwm = lake.hwm.subscribe();
@@ -1595,7 +1599,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
         let id = uuid::Uuid::new_v4().to_string();
         let shuffle = |me: usize| Some(Shuffle { id: id.clone(), nodes: nodes.to_vec(), me, step: 0, how, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: lake.node.pieces_in_store, streamed: false, hosts: Hosts::default(), share: None, write: writes[me].clone(), placed: None });
         let now = now_us();
-        let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze, began: now, tree: tree.cloned() }).collect();
+        let mut slices: Vec<Slice> = (0..nodes.len()).map(|me| Slice { sql: sql.into(), parts: vec![], shuffle: shuffle(me), id: id.clone(), whole: vec![], upto, partitions: lake.partitions(), ext: ext.clone(), learned: learned.clone(), analyze, began: now, own: scope.nodes_own(), tree: tree.cloned() }).collect();
         for (t, meta) in &big {
             let parts = match scheme.as_ref().filter(|s| s.columns.contains_key(t)) {
                 Some(s) => crate::ranges::parts(lake, meta, t, s, nodes.len(), (meta.tiered, upto)).await?, // (every node reads the log tail through its range)
@@ -4681,7 +4685,7 @@ mod tests {
         let mut all = vec![];
         for p in parts {
             let p: Part = serde_json::from_str(&serde_json::to_string(&p)?)?; // (as a member gets it)
-            let s = Slice { sql: sql.clone(), parts: vec![p], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: 0, partitions: 2, ext: ext.clone(), learned: crate::learned::of(&tables), analyze: false, began: 0, tree: None };
+            let s = Slice { sql: sql.clone(), parts: vec![p], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: 0, partitions: 2, ext: ext.clone(), learned: crate::learned::of(&tables), analyze: false, began: 0, own: false, tree: None };
             let (ctx, plan) = plan(&lake, &s, &scope).await?;
             let ids: Vec<i64> = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().expect("ids").values().to_vec()).collect();
             assert!(!ids.is_empty() && ids.len() < 10_000, "a part reads some of the file, not all: {}", ids.len());
@@ -4759,7 +4763,7 @@ mod tests {
         let scope = crate::rights::Scope::everything();
         let id = uuid::Uuid::new_v4().to_string();
         let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: Hosts::default(), share: None, write: None, placed: None };
-        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, tree: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, own: false, tree: None };
         let job = Job::open(&lake, &slice(&sh), &scope).await?.context("a job")?;
         let n = job.exchanges.len();
         assert!(n >= 1, "a grouping shuffles once at least");
@@ -4791,7 +4795,7 @@ mod tests {
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
         let sql = "SELECT count(*) AS n FROM t";
-        let slice = |tree: Option<crate::context::Parsed>| Slice { sql: sql.into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, tree };
+        let slice = |tree: Option<crate::context::Parsed>| Slice { sql: sql.into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, own: false, tree };
         // (the count a slice's plan gives, planned here)
         async fn count(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Result<i64> {
             let (ctx, plan) = plan(lake, s, scope).await?;
@@ -4874,7 +4878,7 @@ mod tests {
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let scope = crate::rights::Scope::everything();
         let shuffle = |id: String| Shuffle { id, nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: false, hosts: Hosts::default(), share: None, write: None, placed: None };
-        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, tree: None };
+        let slice = |sh: &Shuffle| Slice { sql: "SELECT k % 7 AS g, count(*) AS n FROM t GROUP BY k % 7".into(), parts: vec![Part { table: "t".into(), files: vec![file.clone()], ..Default::default() }], shuffle: Some(sh.clone()), id: sh.id.clone(), whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, own: false, tree: None };
         let sh = shuffle(uuid::Uuid::new_v4().to_string());
         open_early(&lake, &slice(&sh), &scope).await?;
         let early = held(&lake, |h| h.jobs.get(&sh.key()).cloned())?.context("its job opened early")?;
@@ -5567,7 +5571,7 @@ mod tests {
         let file = DataFile { path: path.into(), rows: 1000, bytes: std::fs::metadata(dir.join(path))?.len(), ..Default::default() };
         let id = uuid::Uuid::new_v4().to_string();
         let sh = Shuffle { id: id.clone(), nodes: vec!["a:1".into(), "b:1".into()], me: 1, step: 0, how: How::Partitioned, splits: vec![], broadcasts: vec![], filters: vec![], again: false, in_store: false, streamed: true, hosts: Hosts::default(), share: None, write: None, placed: None };
-        let s = Slice { sql: sql.into(), parts: vec![Part { table: "t".into(), files: vec![file], ..Default::default() }], shuffle: Some(sh), id, whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, tree: None };
+        let s = Slice { sql: sql.into(), parts: vec![Part { table: "t".into(), files: vec![file], ..Default::default() }], shuffle: Some(sh), id, whole: vec![], upto: lake.visible(), partitions: 2, ext: vec![], learned: crate::learned::of(&["t".to_string()]), analyze: false, began: 0, own: false, tree: None };
         let job = Job::open(&lake, &s, &crate::rights::Scope::everything()).await?.context("a job")?;
         Ok((lake, dir, job))
     }

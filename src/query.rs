@@ -2639,7 +2639,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let session = crate::users::capped_session(lake, scope).unwrap_or_else(|| lake.session());
     let ctx = crate::set::apply(session).await?; // (the session's `SET datafusion.…`)
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
-    crate::hot::Seen::onto(&ctx); // (its scans of a file read it alike, from memory or not)
+    crate::hot::Seen::onto(&ctx, !scope.nodes_own()); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
     let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
