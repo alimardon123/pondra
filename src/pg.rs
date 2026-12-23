@@ -4055,6 +4055,7 @@ fn trace() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use pondra_base::sorts::Sorts;
     use super::*;
     use datafusion::arrow::datatypes::Field;
 
