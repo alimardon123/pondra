@@ -109,10 +109,10 @@ impl AggregateUDFImpl for Capped {
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let inner = match of_bytes(args.expr_fields) {
-            true => bytes_accumulator(args)?,
-            false => self.0.accumulator(args)?,
-        };
+        let inner = crate::ordered_aggs::upright(args, |args| match of_bytes(args.expr_fields) {
+            true => bytes_accumulator(args),
+            false => self.0.accumulator(args),
+        })?;
         Ok(Box::new(One { inner, cap: self.1 }))
     }
 
@@ -128,7 +128,11 @@ impl AggregateUDFImpl for Capped {
 
     // (DataFusion's reversed `string_agg` is its own, uncapped: this one, reversed, is this one)
     fn reverse_expr(&self) -> ReversedUDAF { ReversedUDAF::Reversed(Arc::new(AggregateUDF::from(Capped::new(self.1)))) }
-    fn order_sensitivity(&self) -> AggregateOrderSensitivity { self.0.order_sensitivity() }
+    // (its ORDER BY is best met by rows that come so, and isn't owed: `ArrayAgg` sorts a group's own values, so two aggregates
+    // of one GROUP BY may each ask for another order, which DataFusion refused beside its `string_agg`)
+    fn order_sensitivity(&self) -> AggregateOrderSensitivity { AggregateOrderSensitivity::SoftRequirement }
+    // (rows that come so or not, the same function: `ArrayAgg` sorts either way)
+    fn with_beneficial_ordering(self: Arc<Self>, _: bool) -> Result<Option<Arc<dyn AggregateUDFImpl>>> { Ok(Some(self)) }
     fn documentation(&self) -> Option<&Documentation> { self.0.documentation() }
 }
 
