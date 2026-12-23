@@ -22889,7 +22889,7 @@ mod tests {
         }
         // (an owner is Pondra's notice, not the missing relation's: Pondra keeps no owners, so the statement changes nothing)
         let owner = "N 00000 Pondra keeps no owners: ALTER TABLE IF EXISTS nope OWNER TO ann changes nothing (what a role may do is what GRANT gave it)";
-        assert_eq!(client.ask("ALTER TABLE IF EXISTS nope OWNER TO ann").await, [owner, "C ALTER TABLE".to_string(), "Z I".into()]);
+        assert_eq!(client.ask("ALTER TABLE IF EXISTS nope OWNER TO ann").await, [owner.to_string(), "C ALTER TABLE".to_string(), "Z I".into()]);
         assert!(client.ask("ALTER TABLE IF EXISTS nope FROBNICATE").await[0].starts_with("E 42601 "));
         assert!(client.ask("ALTER TABLE nope ADD COLUMN c INT").await[0].starts_with("E 42P01 "));
         for sql in ["CREATE TABLE there (a INT)", "ALTER TABLE IF EXISTS there ADD COLUMN b INT", "BEGIN"] {
