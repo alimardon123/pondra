@@ -50,6 +50,7 @@ pub mod table_record;
 #[cfg(feature = "lake")] pub mod pins;
 #[cfg(feature = "lake")] pub mod row_stamps;
 #[cfg(feature = "lake")] pub mod terms;
+#[cfg(feature = "lake")] pub mod unled;
 #[cfg(feature = "lake")] pub mod connections;
 
 /// The catalog's own unit tests link no program: their extensions are base's settings and dial, the catalog's kinds,
