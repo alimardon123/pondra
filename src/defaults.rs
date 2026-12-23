@@ -204,7 +204,8 @@ async fn set_not_null(lake: &Lake, table: &str, column: &str, stored: &str, mut 
     m.set_not_null(stored, true);
     // (every row, as the node's own reads them: a NOT NULL holds for the rows its asker may not read too)
     let nulls = format!("SELECT count(*) AS n FROM {} WHERE \"{}\" IS NULL", crate::write::sql_name(table), column.replace('"', "\"\""));
-    match crate::constraints::held_from_now(lake, table, &before, &m, &nulls).await? {
+    let was = stored.to_string();
+    match crate::constraints::held_from_now(lake, table, (&before, &m), move |m| m.set_not_null(&was, false), &nulls).await? {
         0 => Ok(json!({"table": table, "column": column, "not_null": true})),
         n => Err(crate::codes::coded("23502", format!("column \"{column}\" of relation \"{table}\" contains null values ({n} rows): UPDATE {table} SET {column} = … WHERE {column} IS NULL first"))),
     }

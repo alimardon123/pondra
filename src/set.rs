@@ -708,11 +708,20 @@ pub type Settings = std::collections::BTreeMap<String, String>;
 tokio::task_local! {
     /// The settings of the session a change came from (`planning`), as its table's leader carries it out (`planned_as`).
     static ASKER: Settings;
+    /// Set while the node's own work runs in a writer's task (`of_node`).
+    static OF_NODE: ();
 }
 
+/// `work` planned as the node's own, by none of the session's settings: a view's rows, whoever's write brings them.
+pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), work) }
+
 /// The settings the running statement is read and planned by: the current session's, or, on the leader a change was sent to,
-/// those of the session it was sent from (`planned_as`). None: neither, or `f` finds none in them.
+/// those of the session it was sent from (`planned_as`). None: neither, or `f` finds none in them, or the node's own work
+/// (`of_node`).
 fn given<T>(f: impl FnOnce(&Settings) -> Option<T>) -> Option<T> {
+    if OF_NODE.try_with(|_| ()).is_ok() {
+        return None;
+    }
     match crate::temp::current() {
         Some(s) => crate::temp::peek(&s, |x| f(&x.settings)),
         None => ASKER.try_with(f).ok().flatten(),

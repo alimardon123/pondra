@@ -3106,8 +3106,8 @@ impl Job<'_> {
 ///
 /// Its rows are made for the table it read: into another that took the name since (a SWAP, a RENAME, a DROP and CREATE) the log
 /// takes none of them (`Src::for_table`, invariant 552), nor by columns, checks or views the table no longer has. Refused so, nothing
-/// was written, and it runs again on the table as it is now, `TRIES` times at most: an INSERT only while the table's columns
-/// stand as it placed its values.
+/// was written, and it runs again on the table as it is now, `TRIES` times at most: an INSERT, whose values were put in their
+/// columns before it came here, only while the table would fill them alike (`TableMeta::fills_as`).
 pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &crate::auth::Principal) -> Result<Value> {
     const TRIES: usize = 3;
     let mut tries = 1;
@@ -3118,12 +3118,12 @@ pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &c
         let out = autocommit_as(app, stmt, job, &owner, &taken, &mut hold, by).await;
         // (after its append's answer, or its refusal: its locks go only if it took any, and a dropped statement's went on the drop)
         hold.finish(taken.load(Ordering::SeqCst));
-        let (why, placed) = match out? {
+        let (why, was) = match out? {
             Tried::Done(answer) => return Ok(answer),
-            Tried::Refused(why, placed) => (why, placed),
+            Tried::Refused(why, was) => (why, was),
         };
         crate::write::seen_here(app).await; // (a node that hadn't seen its leader's DDL yet has it now)
-        let stands = !matches!(stmt, Stmt::Insert(..)) || app.lake.cat.meta(&table_key(&stmt.table())).await?.is_some_and(|m| m.order_placed() == placed);
+        let stands = !matches!(stmt, Stmt::Insert(..)) || app.lake.cat.meta(&table_key(&stmt.table())).await?.is_some_and(|m| m.fills_as(&was));
         if tries == TRIES || !stands {
             return Err(why);
         }
@@ -3135,13 +3135,12 @@ pub async fn autocommit(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, by: &c
 enum Tried {
     /// Written, in already, or nothing to write: its answer.
     Done(Value),
-    /// The log took none of its rows: the table they were made for isn't as it was (40001). Why, and how its columns stood then
-    /// (`TableMeta::order_placed`).
-    Refused(anyhow::Error, u64),
+    /// The log took none of its rows: the table they were made for isn't as it was (40001). Why, and the table as it was.
+    Refused(anyhow::Error, Arc<TableMeta>),
 }
 
 /// Appends an autocommitted write's rows, made for `stored`, once: its answer `out`, unless its job was in already.
-async fn land(writer: &crate::writer::Writer, stored: &TableMeta, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value) -> Result<Tried> {
+async fn land(writer: &crate::writer::Writer, stored: &Arc<TableMeta>, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value) -> Result<Tried> {
     pause_for_tests().await;
     let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: stored.marks.clone(), by: None };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
@@ -3152,7 +3151,7 @@ async fn land(writer: &crate::writer::Writer, stored: &TableMeta, rows: crate::r
             hold.lost(); // (no answer came: the append may still land, so its locks wait for their lease)
             Err(e)
         }
-        Err(e) if crate::codes::of(&e) == "40001" => Ok(Tried::Refused(e, stored.order_placed())),
+        Err(e) if crate::codes::of(&e) == "40001" => Ok(Tried::Refused(e, stored.clone())),
         Err(e) => Err(e),
     }
 }
@@ -3184,7 +3183,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     }
     let l = Locks { app, name: &name, meta: &meta, owner: owner.to_string(), txn: false, locking: true, committed: true, wait: lock_wait(), taken, scope };
     let writer = statement_writer(app, by, &name, &stored, stmt, false)?;
-    // (where views kept from each change follow the table (`TableMeta::taken_back`), its change went to the leader (`write::changes_in`);
+    // (where views kept from each change follow the table (`TableMeta::taken_back`), its change goes to the leader (`write::changes_in`);
     // one this node worked out before it saw them is routed there as it is queued (`log::routed`), or refused as stale, so the views
     // are handed the rows it replaces either way)
     let ((old, new, _, _), found) = change(&l, &writer, &stored, stmt, lake.visible(), scope).await?;
@@ -4530,12 +4529,13 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         None => crate::change::submit_with(lake, seq, &pending, &with).await?,
     };
     // A loading door, which waits for no lock and no gate, wrote into a table as this commit was checked, and nothing of it went
-    // in (`log::Ack::behind`, invariant 558). The doors' rows for its tables are held, those before it are in, and it is
+    // in (`log::Ack::behind`, invariant 558). The doors' next rows for its tables wait, those before it are in, and it is
     // checked against them: 40001 where one is a row of its own, and in next where none is. Still in flight, so the turns
     // after it that write a row of its own wait for it.
     if crate::change::overtaken(&outcome) {
-        let tables: Vec<String> = std::mem::take(&mut with.read).into_keys().collect();
-        let _held = seq.hold(&tables).await?;
+        let _paused = seq.pause(&with.read.keys().cloned().collect::<Vec<_>>()).await?;
+        let now = lake.visible();
+        with.read.values_mut().for_each(|at| *at = now); // (it reads them again now, and says so: the pause goes with its asker)
         for (name, stored) in &read_as {
             conflicts(lake, name, &stored.logical_ref(), &c.reads.get(name).cloned().unwrap_or_default(), &flown[name]).await?;
         }
@@ -4632,6 +4632,21 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
         }
     }
     Ok(())
+}
+
+/// Did a commit after `at` write a row of keyed `table` (`meta`, in SQL's names) whose key one of `rows` has (a change's, as they
+/// are appended)? Asked under the lake's lock, which tiering takes: the log still holds them.
+pub(crate) async fn written_since(lake: &Lake, table: &str, meta: &TableMeta, at: u64, rows: impl Iterator<Item = &RecordBatch>) -> Result<bool> {
+    let mut since: HashSet<Vec<String>> = HashSet::new();
+    for b in crate::query::tail(lake, table, at, None, true).await? {
+        since.extend(keys_of(&b, &meta.key)?);
+    }
+    for b in rows {
+        if keys_of(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), &meta.key)?.iter().any(|k| since.contains(k)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The conflict targets' columns `mine`'s ON keys (`on_key`) name.

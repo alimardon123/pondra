@@ -3007,7 +3007,7 @@ fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, 
         if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
             return Ok(vec![]);
         }
-        Box::pin(derive(lake, new, by, views)).await
+        crate::set::of_node(Box::pin(derive(lake, new, by, views))).await
     })
 }
 

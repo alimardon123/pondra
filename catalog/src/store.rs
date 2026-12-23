@@ -1295,6 +1295,13 @@ impl TableMeta {
     /// renamed or retyped. A transaction's ALTER notes it of the table it read (`txn::Read`).
     pub fn order_placed(&self) -> u64 { self.placings().last().unwrap_or(PLACED_NONE) }
 
+    /// Would this entry fill an INSERT's rows as `other` did: the values in the same order (`order_placed`), and each column
+    /// left out with the same DEFAULT or the same identity's numbers?
+    pub fn fills_as(&self, other: &TableMeta) -> bool {
+        fn filled(m: &TableMeta) -> impl Iterator<Item = (&str, &Option<String>, &Option<crate::table_record::Identity>)> { m.in_order().map(|c| (c.stored_name(), &c.default, &c.identity)) }
+        filled(self).eq(filled(other))
+    }
+
     /// `placed` of the order's first column, of its first two, and on to all of them (FNV-1a over the stored names, each
     /// ended by a 0).
     fn placings(&self) -> impl Iterator<Item = u64> + '_ {
@@ -1499,10 +1506,12 @@ impl TableMeta {
     /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
     /// have no ids of their own (`rule_ids`). 0 with none.
     pub fn held_to(&self) -> u64 {
-        let checks = self.checks.iter().map(|(_, cond)| cond.as_str());
         let given = self.list().columns.iter().filter(|c| c.not_null && !c.dropped).map(|c| c.stored_name());
-        let said = checks.chain(given).flat_map(|s| [s, "\0"]).collect::<String>();
-        if said.is_empty() { 0 } else { crate::text::fnv(said.as_bytes()) }
+        let mut said = self.checks.iter().map(|(_, cond)| cond.as_str()).chain(given).peekable();
+        match said.peek() {
+            None => 0,
+            Some(_) => crate::text::fnv_of(said.flat_map(|s| s.bytes().chain([0]))),
+        }
     }
 
     /// The rules a write's rows were checked against, when this entry is the one they were shaped for.

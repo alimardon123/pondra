@@ -108,6 +108,9 @@ impl LakeLock {
 
     fn on(lake: Weak<Lake>) -> LakeLock { LakeLock { lake, whole: Default::default(), checks: Default::default(), flying: Default::default(), landed: Default::default() } }
 
+    /// The lake it is of, while it is open.
+    pub fn lake(&self) -> Option<Arc<Lake>> { self.lake.upgrade() }
+
     /// The whole lock: once the commits in flight have landed.
     pub async fn lock(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         let whole = self.whole.write().await;
@@ -118,7 +121,7 @@ impl LakeLock {
     /// The writes left on their way by whoever held this lock before are in, or made nothing: the sequencer's flushes, then
     /// the catalog's writes. At once when there are none, as there nearly always are.
     async fn settled(&self) {
-        let Some(lake) = self.lake.upgrade() else { return }; // (its lake is closed: nothing is written)
+        let Some(lake) = self.lake() else { return }; // (its lake is closed: nothing is written)
         if let Some(crate::log::To::Local(seq)) = lake.to.get() {
             seq.settled().await;
         }

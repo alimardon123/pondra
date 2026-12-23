@@ -3808,7 +3808,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     // its own form, so `RETURNING` answers what is held) and held by its writer's INSERT filter, then the log, which doesn't
     // check them again while the table is the one they were shaped for.
     let stored = stored.expect("a table");
-    let rules = stored.rules()?;
+    let (rules, marks) = (stored.rules()?, stored.marks.clone());
     let how = if matches!(stmt, Stmt::Insert(..)) { crate::rules::How::Insert } else { crate::rules::How::Change };
     let ask = crate::writer::Ask::Sql(crate::rights::asks(&stmt).1);
     let writer = crate::writer::Writer::with(app, by.clone(), &table, stored, rules, how, ask)?;
@@ -3816,7 +3816,7 @@ async fn run_listed(app: &crate::app::App, stmt: Stmt, job: Option<String>, file
     let rows = writer.shape(positional(writer.rules(), raw)).await?;
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
     let n = rows.rows().num_rows();
-    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None }).await?.ack.await?;
+    let ack = writer.queue(rows, Src { producer: format!("sql:{job}"), seq: 1, prev: None, door: false, for_table: marks, by: None }).await?.ack.await?;
     Ok(if ack.duplicate { j!({"duplicate": true}) } else { j!({"rows": n}) })
 }
 
@@ -4110,10 +4110,10 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     let meta = lake.cat.meta(&table_key(table)).await?;
     // (a write to a table a GROUP BY view joins is carried out as a change, under the lake's lock, so the view works out the
     // groups it touches again in its commit: a keyed table's UPDATE, DELETE and one-key MERGE too, M18b)
-    let joined = meta.as_ref().is_some_and(|m| m.looked_up);
-    // (a keyed table that views kept from each change follow (`TableMeta::taken_back`) is not one: its node works its INSERT,
-    // UPDATE, DELETE and one-key MERGE out under its key locks (`txn::autocommit`), and their rows go through the leader's lock
-    // (`log::routed`), which looks up the rows they replace and hands them to the views, as for a loader's: keyed views B3)
+    // (one to a keyed table that views kept from each change follow (`TableMeta::taken_back`) too: its rows go through that lock
+    // either way, where the rows they replace are handed to the views (`log::routed`). Worked out under its key locks first, it
+    // was waited for as an append on its way (`locks::close`) by the very change that held the lock: 5 s, and a 40001)
+    let joined = meta.as_ref().is_some_and(|m| m.looked_up || m.taken_back);
     if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined) {
         if m.point_upsert(table, stored, scope).is_some() {
             return Ok(None);

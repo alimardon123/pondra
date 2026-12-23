@@ -1014,6 +1014,67 @@ mod log {
         Ok(())
     }
 
+    /// Flushes of one table in one batch are numbered in the order they came, a small one before a big one too (its segment an
+    /// object of its own): a key's newest row is the one with the highest number. The small ones shared a segment numbered after
+    /// every big one, so the older row stayed. Those of other tables still share one.
+    #[tokio::test]
+    async fn a_batchs_flushes_of_a_table_are_numbered_as_they_came() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        for t in ["t", "u"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let mut s = Seq::start(&lake, 0).await?;
+        let small = async |table: &str, producer: &str| pack(&lake, &[one_row(table, producer, None)]).await;
+        let big = async |table: &str, producer: &str| {
+            let mut f = small(table, producer).await?;
+            f.path = format!("log/{producer}.seg");
+            lake.put(&f.path, std::mem::take(&mut f.data)).await?;
+            anyhow::Ok(f)
+        };
+        let batch = vec![small("t", "1").await?, small("u", "2").await?, big("t", "3").await?, small("t", "4").await?, small("u", "5").await?, big("u", "6").await?];
+        let n: Vec<u64> = s.commit_all(batch).await.iter().map(acked).collect();
+        assert!(n[0] < n[2] && n[2] < n[3], "t's: {n:?}");
+        assert!(n[1] < n[4] && n[4] < n[5], "u's: {n:?}");
+        assert_eq!((n[0], n[3]), (n[1], n[4]), "small ones with no big one of theirs between share a segment");
+        for (at, tables) in [(n[0], vec!["t", "u"]), (n[2], vec!["t"]), (n[3], vec!["t", "u"]), (n[5], vec!["u"])] {
+            assert_eq!(segment(&lake, at).await?.parts.into_keys().collect::<Vec<_>>(), tables);
+        }
+        done(lake, dir).await
+    }
+
+    /// While a table's appends are paused (`Sequencer::pause`), a flush with rows for it waits in its place, and so does a later one
+    /// for a table it writes: they go in as they came once the pause ends. One made under the lake's lock goes in at once, and so
+    /// does one of other tables. (A hold sent them back, and each came again when its own wait was over: a later one first.)
+    #[tokio::test]
+    async fn paused_flushes_go_in_as_they_came() -> Result<()> {
+        let lake = crate::store::Lake::open(&format!("memory://pause-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for t in ["t", "u", "x"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let flush = async |tables: &[&str], producer: &str| pack(&lake, &tables.iter().map(|t| one_row(t, producer, None)).collect::<Vec<_>>()).await;
+        let paused = (seq.pause(&["t".to_string()]).await?, seq.pause(&["t".to_string()]).await?);
+        let mut waiting = vec![];
+        for (tables, producer) in [(vec!["t"], "1"), (vec!["t", "u"], "2"), (vec!["u"], "3")] {
+            waiting.push(Box::pin(seq.enqueue(flush(&tables, producer).await?).await?.outcome()));
+        }
+        let mine = acked(&seq.submit(Flush { checked: true, ..flush(&["t"], "4").await? }).await?);
+        let other = acked(&seq.submit(flush(&["x"], "5").await?).await?);
+        drop(paused.0);
+        seq.submit(Flush::default()).await?;
+        for w in &mut waiting {
+            assert!(futures::poll!(w.as_mut()).is_pending(), "one pause is left");
+        }
+        drop(paused.1);
+        let mut n = vec![mine, other];
+        for w in waiting {
+            n.push(acked(&w.await?));
+        }
+        assert!(n.is_sorted(), "{n:?}");
+        assert!(other < n[2], "nothing of another table's waits: {n:?}");
+        Ok(())
+    }
+
     /// A door's producer's sequence is the table's, as it was made (`mark_name`): another table, or one dropped and made
     /// again under the name, starts it over, where its batches were taken for the old table's retries and lost (12-01 GCP
     /// benchmark). A table made before keeps the lake's marks, by name alone (a batch sent again across an upgrade is the

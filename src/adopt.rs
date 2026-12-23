@@ -492,6 +492,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
         let hold = crate::views::holding(lake, seq, &marks).await?; // (before it is packed: `change::queue_with`)
         let mut flush = crate::log::pack_with(lake, &marks, followed, followed_by).await?;
         flush.filed = filings;
+        flush.checked = true; // (under the lake's lock: no hold sends it back, its own over the rows its views derived least of all)
         flush.hold = hold;
         match seq.submit(flush).await? {
             Outcome::Acks(a) if a.iter().any(|a| a.duplicate) => return Ok(None),

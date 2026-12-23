@@ -733,21 +733,27 @@ fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Opti
 
 /// `run_locked`'s body, as its box polls it: the change, worked out once more where a door's rows came into its table meanwhile.
 async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
-    let overtaken = match run_once(lake, seq, sql, parsed, job, scope, by).await {
-        Err(e) => e.downcast::<Overtaken>()?,
+    let tables = match run_once(lake, seq, sql, parsed, job, scope, by).await {
+        Err(e) => [e.downcast::<Overtaken>()?.0],
         done => return done,
     };
-    let _held = seq.hold(&[overtaken.0]).await?; // (the doors' next rows for it wait: once more is enough)
-    run_once(lake, seq, sql, None, job, scope, by).await
+    // (once more is enough: the doors' next rows for it wait. Its other writers are let through first, `locks::close`: one that
+    // appends to it as this waits for them would wait for this)
+    let _gate = crate::locks::close(lake, &tables).await?;
+    let _paused = seq.pause(&tables).await?;
+    run_once(lake, seq, sql, None, job, scope, by).await.map_err(|e| match e.downcast::<Overtaken>() {
+        Ok(again) => crate::codes::coded("40001", again.to_string()),
+        Err(e) => e,
+    })
 }
 
-/// A loading door's rows went into this keyed table while a change of it was worked out: nothing of the change was written, as
-/// its new versions would go over rows it never read (`log::Flush::read`, invariant 558).
+/// A loading door wrote a row of this table that a change of it writes too, or read past, as the change was worked out: nothing
+/// of the change was written, as its new versions would go over rows it never read (`log::Flush::read`, invariant 558).
 #[derive(Debug)]
 struct Overtaken(String);
 
 impl std::fmt::Display for Overtaken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "rows were loaded into {} as its change was worked out", self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "could not serialize the change of {}: rows it changes were loaded as it was worked out. Run it again", self.0) }
 }
 
 impl std::error::Error for Overtaken {}
@@ -860,7 +866,9 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
             crate::constraints::distinct_keys(&stored, &table, &new)?;
         }
     }
-    commit(lake, seq, &table, &stored, upto, (old, new), job, plain, insert, (found, made_for), by).await
+    // (an append table's rows are nobody's to load over, but an upsert's target may be loaded as it is looked for)
+    let read = (!append || matches!(&stmt, crate::write::Stmt::Merge(m) if m.upsert.is_some())).then_some(upto);
+    commit(lake, seq, &table, &stored, read, (old, new), job, plain, insert, (found, made_for), by).await
 }
 
 /// A plain INSERT's rows into `table` (one with an enforced UNIQUE: `constraints.rs`), as of `upto`, shaped once
@@ -1503,17 +1511,25 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 /// the rules its new rows were checked for (`appends`' `made_for`). `at`: the commit it was worked out as of; a keyed table
 /// whose rows a loading door changed since isn't written (`Overtaken`).
 #[allow(clippy::too_many_arguments)]
-async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, at: u64, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
+async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, read: Option<u64>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, shaped: bool, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
     let producer = format!("sql:{job}");
     let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, shaped, made_for, by).await?;
     carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
-    let read = (!meta.key.is_empty()).then(|| (table.to_string(), at)).into_iter().collect();
-    let outcome = submit_with(lake, seq, &pending, &With { read, ..Default::default() }).await?;
-    if overtaken(&outcome) {
-        return Err(Overtaken(table.to_string()).into());
+    let as_of = |at: Option<u64>| With { read: at.map(|at| (table.to_string(), at)).into_iter().collect(), ..Default::default() };
+    let mut outcome = submit_with(lake, seq, &pending, &as_of(read)).await?;
+    if let (true, Some(at)) = (overtaken(&outcome), read) {
+        // (the rows that came are of other keys nearly always, and the change stands as if made before them: written with the
+        // doors' next ones waiting, no longer than this look and its commit)
+        let _paused = seq.pause(&[table.to_string()]).await?;
+        let now = lake.visible();
+        let mine = pending.iter().filter(|a| a.table == table).map(|a| &a.batch);
+        if meta.key.is_empty() || crate::txn::written_since(lake, table, &meta.logical_ref(), at, mine).await? {
+            return Err(Overtaken(table.to_string()).into());
+        }
+        outcome = submit_with(lake, seq, &pending, &as_of(Some(now))).await?;
     }
     Ok(match landed(outcome, || format!("could not serialize the change of {table}: the table changed as it was written. Run it again"))? {
         false => j!({"rows": replaced + inserted, "updated": added - inserted, "deleted": replaced + inserted - added, "inserted": inserted}),
