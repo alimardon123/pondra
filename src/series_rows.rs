@@ -31,6 +31,9 @@ impl VisitorMut for Rows {
     // (each SELECT's items only: a subquery in an item is a SELECT of its own, and the walk comes to it)
     fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
         for item in select.projection.iter_mut() {
+            if matches!(item, SelectItem::ExprWithAlias { alias, .. } if alias.value.starts_with(crate::lateral::LIST)) {
+                continue;
+            }
             let bare = matches!(item, SelectItem::UnnamedExpr(e) if is_series(e));
             let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
             if !rows(e) {
@@ -158,6 +161,7 @@ mod tests {
             "SELECT range(1, 4)",
             "SELECT generate_series(1)",
             "SELECT unnest(generate_series(1, 3))",
+            "SELECT unnest(__list1) AS x FROM (SELECT generate_series(1, 3) || generate_series(5, 6) AS __list1) AS __l",
         ] {
             assert_eq!(written(sql), None, "{sql}");
         }

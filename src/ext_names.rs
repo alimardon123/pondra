@@ -777,7 +777,7 @@ async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, s
     for f in files {
         let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
         let read = store.get(&f.location).await.map_err(|e| named(DataFusionError::ObjectStore(Box::new(e))))?;
-        let bytes = crate::file_shape::record_pieces(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), &crate::file_shape::syntax_of(csv));
+        let bytes = crate::file_shape::pieces_of(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), csv).map_err(named)?;
         let mut lines = vec![]; // (what was read of the file, kept to be looked at again: no second request)
         let (schema, records) = csv.infer_schema_from_stream(state, left, bytes.inspect_ok(|b| lines.push(b.clone()))).await.map_err(named)?;
         each.push(renamed(schema, header));
@@ -941,9 +941,8 @@ async fn headers(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<V
     let each: Vec<_> = left.iter().zip(&parsed).filter(|(i, p)| i == p).map(|(&i, _)| {
         let (format, state, store, object) = (format.clone(), state.clone(), found[i].store.clone(), found[i].object.clone());
         async move {
-            let s = format.infer_schema(&state, &store, std::slice::from_ref(&object)).await?;
-            let header = crate::file_numbers::csv_format(format.as_ref()).is_none_or(|c| c.options().has_header.unwrap_or(true));
-            anyhow::Ok((i, csv_names(s.fields().iter().map(|f| f.name().clone()).collect(), header)))
+            let s = noted(format.as_ref(), &state, &store, std::slice::from_ref(&object)).await?; // (its names are `csv_names`')
+            anyhow::Ok((i, s.fields().iter().map(|f| f.name().clone()).collect()))
         }
     }).collect();
     let own: HashMap<usize, Vec<String>> = futures::stream::iter(each).buffered(32).try_collect().await?;

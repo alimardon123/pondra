@@ -401,6 +401,10 @@ fn call_of(f: &ast::TableFactor) -> Option<Call> {
     Some(Call { name, args, alias: alias.clone(), ordinality })
 }
 
+/// What the lists of a FROM's functions are named by in the SELECT that computes them (`__list1`): such an item is a list whatever
+/// makes it, so `series_rows` makes no rows of its `generate_series`.
+pub(crate) const LIST: &str = "__list";
+
 /// Each element's position in its list, from 1 (`WITH ORDINALITY`): a second unnest zipped beside the list's own, over `generate_series` since `range` types the count DECIMAL.
 pub fn positions(list: &str) -> String { numbered(&format!("array_length({list})")) }
 
@@ -445,7 +449,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     } else {
         // The lists are computed once, in the FROM of the body, so the elements and their positions come from the same
         // lists; DataFusion zips the unnests of one SELECT as Postgres zips unnest's lists.
-        let l = |i: usize| if n == 1 { "l".to_string() } else { format!("l{}", i + 1) };
+        let l = |i: usize| format!("{LIST}{}", i + 1);
         let mut items: Vec<String> = (0..n).map(|i| format!("unnest({}) AS {}", l(i), col(i))).collect();
         if call.ordinality {
             let ord = named(n).unwrap_or_else(|| ast::Ident::new("ordinality"));

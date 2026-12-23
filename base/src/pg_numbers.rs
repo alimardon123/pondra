@@ -5,10 +5,10 @@
 //! is formatted by printf's rules, as Postgres formats it. `to_number` reads what the text has, at the template's
 //! places (`Reading`); the digits after the point that the template has no room for are cut. And whether a float's text is past
 //! its type's range (`past_range`).
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float32Array, Float64Array, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, Decimal256Array, Float32Array, Float64Array, Int32Array, StringBuilder};
 use datafusion::arrow::array::Decimal128Builder;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Decimal256Type, Field, FieldRef, Float32Type, Float64Type, Int32Type, Int64Type};
+use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, Decimal256Type, Field, FieldRef, Float32Type, Float64Type, Int32Type, Int64Type};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::fmt::Write as _;
@@ -1093,50 +1093,74 @@ fn to_number_rows(text: &ArrayRef, template: &ArrayRef, scale: usize) -> Res<Arr
     Ok(Arc::new(out.finish()))
 }
 
-/// Postgres's `width_bucket(operand, low, high, count)` over DOUBLEs (the count an INTEGER): the bucket of `[low, high)`, cut into
-/// `count` equal ones, that `operand` falls in, counted from 1. Below the range it is 0 and past it `count + 1`; where `low` is
-/// the greater the buckets count down. A NULL argument is a NULL.
+/// Postgres's `width_bucket(operand, low, high, count)`: the bucket of `[low, high)`, cut into `count` equal ones, that
+/// `operand` falls in, counted from 1. Below the range it is 0 and past it `count + 1`; where `low` is the greater the buckets
+/// count down. A NULL argument is a NULL. As Postgres works it out: in DOUBLEs, and to the digit where a DECIMAL is among the
+/// three and no DOUBLE or REAL (`width_bucket(0.29, 0, 1, 100)` is 30, which 0.29's DOUBLE falls short of).
 pub fn width_bucket(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
-    let (x, low, high, count) = (a[0].as_primitive::<Float64Type>(), a[1].as_primitive::<Float64Type>(), a[2].as_primitive::<Float64Type>(), a[3].as_primitive::<Int32Type>());
-    let out = (0..n)
-        .map(|i| {
-            if a.iter().any(|c| c.is_null(i)) {
-                return Ok(None);
+    let types: Vec<&DataType> = a.iter().map(|c| c.data_type()).collect();
+    if !types.iter().all(|t| t.is_numeric() || t.is_null()) || !(types[3].is_integer() || types[3].is_null()) {
+        let types = types.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        return Err(refused("42883", format!("function width_bucket({types}) does not exist: it takes three numbers and a whole number of buckets")));
+    }
+    let count = cast(&a[3], &DataType::Int64)?;
+    let count = count.as_primitive::<Int64Type>();
+    let exact = types[..3].iter().any(|t| t.is_decimal()) && !types[..3].iter().any(|t| t.is_floating());
+    let of = if exact { DataType::Decimal256(76, types[..3].iter().map(|t| places(t)).max().unwrap_or(0)) } else { DataType::Float64 };
+    let of: Vec<ArrayRef> = a[..3].iter().map(|c| cast(c, &of)).collect::<std::result::Result<_, _>>()?;
+    let row = |i: usize| -> Result<Option<i32>> {
+        if of.iter().any(|c| c.is_null(i)) || count.is_null(i) {
+            return Ok(None);
+        }
+        let count = i32::try_from(count.value(i)).map_err(|_| refused("22003", "integer out of range"))?;
+        Ok(Some(match exact {
+            true => {
+                let [x, low, high] = [0, 1, 2].map(|c| of[c].as_primitive::<Decimal256Type>().value(i));
+                // (`div` cuts what is left, which is a floor: no share is under 0)
+                bucket(x, low, high, count, |over, width| over.checked_mul(i256::from(count))?.checked_div(width)?.to_i128())?
             }
-            bucket(x.value(i), low.value(i), high.value(i), count.value(i)).map(Some)
-        })
-        .collect::<Result<datafusion::arrow::array::Int32Array>>()?;
-    Ok(Arc::new(out))
+            false => {
+                let [x, low, high] = [0, 1, 2].map(|c| of[c].as_primitive::<Float64Type>().value(i));
+                if x.is_nan() || low.is_nan() || high.is_nan() {
+                    return Err(refused("2201G", "operand, lower bound, and upper bound cannot be NaN"));
+                }
+                if low.is_infinite() || high.is_infinite() {
+                    return Err(refused("2201G", "lower and upper bounds must be finite"));
+                }
+                bucket(x, low, high, count, |over, width| Some((f64::from(count) * (over / width)).floor() as i128))?
+            }
+        }))
+    };
+    Ok(Arc::new((0..n).map(row).collect::<Result<Int32Array>>()?))
+}
+
+/// How many digits a DECIMAL has after its point; no other type has any.
+fn places(t: &DataType) -> i8 {
+    match t {
+        DataType::Decimal32(_, s) | DataType::Decimal64(_, s) | DataType::Decimal128(_, s) | DataType::Decimal256(_, s) => (*s).max(0),
+        _ => 0,
+    }
 }
 
 /// `width_bucket` of one row, after the checks Postgres makes of its bounds and count (2201G, and 22003 past the last bucket).
-fn bucket(operand: f64, low: f64, high: f64, count: i32) -> Result<i32> {
+/// `share` is how many whole buckets a stretch over the start of a range that wide fills.
+fn bucket<T: PartialOrd + Copy + std::ops::Sub<Output = T>>(x: T, low: T, high: T, count: i32, share: impl Fn(T, T) -> Option<i128>) -> Result<i32> {
     if count <= 0 {
         return Err(refused("2201G", "count must be greater than zero"));
-    }
-    if operand.is_nan() || low.is_nan() || high.is_nan() {
-        return Err(refused("2201G", "operand, lower bound, and upper bound cannot be NaN"));
-    }
-    if low.is_infinite() || high.is_infinite() {
-        return Err(refused("2201G", "lower and upper bounds must be finite"));
     }
     if low == high {
         return Err(refused("2201G", "lower bound cannot equal upper bound"));
     }
-    let rising = low < high;
-    if operand.is_infinite() {
-        return if (operand > 0.0) == rising { past(count) } else { Ok(0) };
-    }
-    let (below, above) = if rising { (operand < low, operand >= high) } else { (operand > low, operand <= high) };
+    let (below, above, over, width) = if low < high { (x < low, x >= high, x - low, high - low) } else { (x > low, x <= high, low - x, low - high) };
     if below {
         return Ok(0);
     }
     if above {
         return past(count);
     }
-    let share = if rising { (operand - low) / (high - low) } else { (low - operand) / (low - high) };
+    let whole = share(over, width).ok_or_else(|| refused("22003", "value out of range: overflow"))?;
     // (a value under the top is in one of the buckets; rounding can put it at `count + 1`, which is the last one)
-    Ok(((count as f64 * share).floor() as i64).saturating_add(1).min(count as i64) as i32)
+    Ok((whole + 1).min(i128::from(count)) as i32)
 }
 
 /// The bucket past the last one: `count + 1`, which an INTEGER may not hold.
@@ -1145,7 +1169,7 @@ fn past(count: i32) -> Result<i32> { count.checked_add(1).ok_or_else(|| refused(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray};
+    use datafusion::arrow::array::{Decimal128Array, Float32Array, Float64Array, Int64Array, StringArray};
 
     /// A one-row column of the case's type, its numeric text as the type reads it (`numeric` keeps the text's scale).
     fn column_of(kind: &str, value: &str) -> Option<ArrayRef> {

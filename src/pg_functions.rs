@@ -94,7 +94,7 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(function("array_lower", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_lower")));
     ctx.register_udf(function("array_upper", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_upper")));
     ctx.register_udf(format_udf());
-    ctx.register_udf(function("width_bucket", Signature::exact(vec![DataType::Float64, DataType::Float64, DataType::Float64, DataType::Int32], Volatility::Immutable), |_| DataType::Int32, pondra_base::pg_numbers::width_bucket));
+    ctx.register_udf(function("width_bucket", pure(4), |_| DataType::Int32, pondra_base::pg_numbers::width_bucket));
     ctx.register_udf(function("quote_ident", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_ident(s)))));
     ctx.register_udf(function("quote_literal", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_literal(s)))));
     ctx.register_udf(function("quote_nullable", pure(1), |_| DataType::Utf8, |a, _| {
@@ -971,6 +971,9 @@ mod numbers_and_intervals {
         assert_eq!(row("SELECT width_bucket(5.35, 0.024, 10.06, 5), width_bucket(-1, 0, 10, 5), width_bucket(11, 0, 10, 5), width_bucket(2, 10, 0, 5)").await.unwrap(), ["3", "0", "6", "5"]);
         assert_eq!(row("SELECT width_bucket(0, -1e100, 1, 10), width_bucket(CAST('inf' AS DOUBLE), 0, 10, 5), width_bucket(CAST('-inf' AS DOUBLE), 0, 10, 5), width_bucket(CAST('inf' AS DOUBLE), 10, 0, 5)").await.unwrap(), ["10", "6", "0", "0"]);
         assert_eq!(row("SELECT width_bucket(NULL, 0, 10, 5), width_bucket(1, 0, 10, NULL)").await.unwrap(), ["NULL", "NULL"]);
+        // (to the digit where a DECIMAL is among the three and no DOUBLE: 0.29's DOUBLE is under 0.29, and 29 of 100 in DOUBLEs too)
+        let sql = "SELECT width_bucket(CAST(0.29 AS DECIMAL(9, 2)), 0, 1, 100), width_bucket(CAST(0.29 AS DOUBLE), 0, 1, 100), width_bucket(29, 0, 100, 100), width_bucket(CAST(29 AS DECIMAL(9, 1)), 0, 100, 100), width_bucket(CAST(0.35 AS DECIMAL(9, 2)), 1, 0, 100)";
+        assert_eq!(row(sql).await.unwrap(), ["30", "29", "29", "30", "66"]);
     }
 
     #[tokio::test]
@@ -980,6 +983,10 @@ mod numbers_and_intervals {
         assert!(row("SELECT width_bucket(CAST('NaN' AS DOUBLE), 0, 10, 5)").await.unwrap_err().contains("cannot be NaN"));
         assert!(row("SELECT width_bucket(1, CAST('-inf' AS DOUBLE), 10, 5)").await.unwrap_err().contains("must be finite"));
         assert!(row("SELECT width_bucket(11, 0, 10, 2147483647)").await.unwrap_err().contains("integer out of range"));
+        assert!(row("SELECT width_bucket(1, 0, 10, 3000000000)").await.unwrap_err().contains("integer out of range"));
+        for args in ["1, 0, 10, 2.5", "true, 0, 10, 5", "DATE '2024-01-01', 0, 10, 5"] {
+            assert!(row(&format!("SELECT width_bucket({args})")).await.unwrap_err().contains("does not exist"), "{args}");
+        }
     }
 
     #[tokio::test]

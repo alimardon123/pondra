@@ -9,6 +9,7 @@ use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::csv::CsvFormat;
+use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadata};
 use datafusion::error::Result as DfResult;
 use datafusion::execution::SessionState;
@@ -298,9 +299,14 @@ impl Cut {
     }
 }
 
+/// A CSV file's bytes as they are stored, read as its compression reads them, in `record_pieces`.
+pub fn pieces_of(stored: BoxStream<'static, DfResult<Bytes>>, csv: &CsvFormat) -> DfResult<BoxStream<'static, DfResult<Bytes>>> {
+    Ok(record_pieces(FileCompressionType::from(csv.options().compression).convert_stream(stored)?, &syntax_of(csv)))
+}
+
 /// `input`'s bytes in pieces that each end a record: a piece is the bytes up to a record's end, and what is left when the input ends
 /// comes last. A value over several lines is one record, so it is never cut in two.
-pub fn record_pieces(input: BoxStream<'static, DfResult<Bytes>>, syntax: &Syntax) -> BoxStream<'static, DfResult<Bytes>> {
+fn record_pieces(input: BoxStream<'static, DfResult<Bytes>>, syntax: &Syntax) -> BoxStream<'static, DfResult<Bytes>> {
     let state = (input.fuse(), Records::new(syntax, true), Vec::<u8>::new());
     stream::try_unfold(state, |(mut input, mut records, mut rest)| async move {
         loop {
@@ -623,6 +629,15 @@ mod tests {
         }
     }
 
+    /// A quote in an unquoted value opens none where the names of files read by name are looked for either (a header with a quote in it is
+    /// read with the rows after it).
+    #[tokio::test]
+    async fn a_quote_in_an_unquoted_value_is_read_right_in_files_read_by_name() {
+        let files = [("a.csv", b"\"x\",y\n5\" pipe,2\n".to_vec()), ("b.csv", b"y,x\n3,z\n".to_vec())];
+        let (names, _, read) = read_as("csv", &files, &[("union_by_name", "true")]).await;
+        assert_eq!((names.as_str(), read.as_str()), ("x y", "5\" pipe,2 z,3"));
+    }
+
     /// A file of 12 MB whose values hold line ends only past its first 5 MB is read in ranges, one of which would cut such a value: it is
     /// refused (22P04), unless the statement says `newlines_in_values`, and then it is read right.
     #[tokio::test]
@@ -635,7 +650,7 @@ mod tests {
             rows += 1;
         }
         while text.len() < 12 * MB {
-            text += &format!("{rows},\"a\nb\"\n");
+            text += &format!("{rows},\"a\n{}b\"\n", "l\n".repeat(40)); // (nearly every line ends inside a value, so every range does)
             rows += 1;
         }
         let file = [("big.csv", text.into_bytes())];
@@ -643,7 +658,7 @@ mod tests {
         assert_eq!(crate::codes::of(&refused), "22P04");
         let (_, _, read) = read_in(session(), "csv", &file, &[("newlines_in_values", "true")]).await.unwrap();
         assert_eq!(read.split(' ').count(), rows);
-        assert!(read.contains("a\nb"));
+        assert!(read.contains("a\nl\n"));
     }
 
     /// A file of 12 MB with one `5" pipe` value is read in ranges, and right: a quote in an unquoted value ends no range's record.
@@ -658,7 +673,7 @@ mod tests {
             rows += 1;
         }
         let (_, _, read) = read_in(session, "csv", &[("big.csv", text.into_bytes())], &[]).await.unwrap();
-        assert_eq!(read.split(' ').count(), rows);
+        assert_eq!(read.split(' ').count(), rows + 1); // (`5" pipe` has a space in it)
         assert!(read.contains("5\" pipe"));
     }
 }

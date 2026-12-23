@@ -189,6 +189,12 @@ SELECT width_bucket(CAST('inf' AS DOUBLE), 0, 10, 5)
 ----
 6
 
+# (to the digit where a DECIMAL is among the three and no DOUBLE: 0.29's DOUBLE is under 0.29)
+query IIII
+SELECT width_bucket(0.29, 0, 1, 100), width_bucket(CAST(0.29 AS DOUBLE), 0, 1, 100), width_bucket(29, 0, 100, 100), width_bucket(29.0, 0, 100, 100)
+----
+30 29 29 30
+
 statement error 2201G
 SELECT width_bucket(1, 0, 10, 0)
 

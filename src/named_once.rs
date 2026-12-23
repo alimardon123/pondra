@@ -366,7 +366,7 @@ mod tests {
 
     /// The one number a query answers (a count).
     async fn count(ctx: &SessionContext, sql: &str) -> Result<i64> {
-        let batches = ctx.sql(sql).await?.collect().await?;
+        let batches = crate::engine::sql(ctx, sql).await?.collect().await?; // (with the engine's passes, which hold the query)
         let column = batches[0].column(0);
         Ok(column.as_any().downcast_ref::<Int64Array>().expect("a count").value(0))
     }
