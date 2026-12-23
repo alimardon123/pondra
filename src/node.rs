@@ -16020,7 +16020,8 @@ mod tests {
     }
 
     /// An ALTER that keeps a rule and then looks whether the rows there hold it, stopped as it looks, leaves no rule behind: it was
-    /// never answered, and nothing had found that they do.
+    /// never answered, and nothing had found that they do. (The rows do hold it, so the look reads every one: a rule the first row
+    /// broke was looked at, found broken and refused within one wait of a busy machine.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_check_whose_alter_is_stopped_comes_off() {
         async {
@@ -16030,7 +16031,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t SELECT i FROM generate_series(1, 300000) g(i)").await.unwrap();
             let checks = async || app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap().checks.len();
             {
-                let mut alter = std::pin::pin!(run_sql(&app, &node, "ALTER TABLE t ADD CONSTRAINT slow CHECK (length(md5(repeat(a::TEXT, 200))) > 0 AND a < 0)"));
+                let mut alter = std::pin::pin!(run_sql(&app, &node, "ALTER TABLE t ADD CONSTRAINT slow CHECK (length(md5(repeat(a::TEXT, 1000))) > 0 AND a > 0)"));
                 while checks().await == 0 {
                     assert!(tokio::time::timeout(std::time::Duration::from_millis(1), alter.as_mut()).await.is_err(), "stopped as it looks at the rows");
                 }
