@@ -1077,6 +1077,19 @@ pub struct Rounds {
     asked: std::sync::Mutex<std::collections::HashMap<String, u64>>, // (`whole`: the time (ms) another engine's door last asked for each table whole)
 }
 
+/// How long after a node's start its first orphan sweep comes (`collect_orphans`). It lists the lake's folders, which a program that
+/// opens a lake for a few statements would pay at each open, beside its first statements; what it lets go is a day old anyway.
+const FIRST_SWEEP: u64 = 30_000;
+
+/// A node's start: its orphan sweep waits for `FIRST_SWEEP`, and comes hourly from there.
+pub(crate) fn sweep_later(lake: &Lake) -> Result<()> {
+    lake.state::<Rounds>()?.swept.lock().unwrap().0 = (crate::log::now_ms() + FIRST_SWEEP).saturating_sub(SWEEP_EVERY);
+    Ok(())
+}
+
+/// How often the orphan sweep takes a turn.
+const SWEEP_EVERY: u64 = 3_600_000;
+
 /// How long after a door asks for a table whole (`whole`) its purges run every round (`purge_body`), as a published table's do.
 const ASKED_MS: u64 = 10 * 60_000;
 
@@ -2132,12 +2145,11 @@ fn collect_orphans<'a>(lake: &'a Lake) -> futures::future::BoxFuture<'a, Result<
 /// `collect_orphans`'s body, as its box polls it.
 async fn collect_orphans_body(lake: &Lake) -> Result<()> {
     use futures::TryStreamExt;
-    const HOUR: u64 = 3_600_000;
-    const DAY: u64 = 24 * HOUR;
+    const DAY: u64 = 24 * SWEEP_EVERY;
     let rounds = lake.state::<Rounds>()?;
     let now = crate::log::now_ms();
     let bucket_now = lake.bucket_ms(); // (objects' times are the bucket's: a machine whose clock is ahead must not judge them old)
-    if now - rounds.swept.lock().unwrap().0 < HOUR {
+    if now.saturating_sub(rounds.swept.lock().unwrap().0) < SWEEP_EVERY {
         return Ok(());
     }
     rounds.swept.lock().unwrap().0 = now;
@@ -2156,7 +2168,7 @@ async fn collect_orphans_body(lake: &Lake) -> Result<()> {
         *newest = (*newest).max(o.last_modified.timestamp_millis());
         files.push(o.location);
     }
-    for f in jobs.into_values().filter(|(newest, _)| bucket_now - newest > HOUR as i64).flat_map(|(_, files)| files) {
+    for f in jobs.into_values().filter(|(newest, _)| bucket_now - newest > SWEEP_EVERY as i64).flat_map(|(_, files)| files) {
         let _ = object_store::ObjectStoreExt::delete(&lake.store, &f).await;
     }
     let key = |raw: &str| Path::from(raw).to_string(); // (a path as the store lists it: a few characters escaped)

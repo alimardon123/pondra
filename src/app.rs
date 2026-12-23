@@ -749,7 +749,7 @@ impl App {
     async fn retain(&self) -> anyhow::Result<()> {
         let retention = self.lake.state::<Retention>()?;
         let now = crate::log::now_ms();
-        if now - retention.last.load(std::sync::atomic::Ordering::Relaxed) < 10_000 {
+        if now.saturating_sub(retention.last.load(std::sync::atomic::Ordering::Relaxed)) < 10_000 { // (another round may have taken a later time meanwhile)
             return Ok(());
         }
         retention.last.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -977,7 +977,11 @@ impl App {
         }
         match one_off {
             true => self.lake.cat.tidy(8, Duration::from_secs(60), true).await?, // (and its old WAL and manifests cleared)
-            false => self.lake.cat.checkpoint().await?,
+            false => {
+                // (a node's catalog folds too: a log writer that leads on the log opens its store whole here, `tidy` waits for no compaction)
+                self.lake.cat.tidy(usize::MAX, Duration::from_secs(60), false).await?;
+                self.lake.cat.checkpoint().await?
+            }
         }
         let mut out = j!({"checkpoint": true, "rows_tiered": rows, "rewritten": purged});
         if !skipped.is_empty() {
@@ -986,20 +990,13 @@ impl App {
         Ok(out)
     }
 
-    /// A one-off writer's last steps (`Node::finish`: a guest that led the lake for its statement), what a node's loops
-    /// would do, done here once each is due, since no node may ever run this lake. Under both bounds a write costs what
-    /// it did. The catalog's level 0: each one-off writer's stop leaves a file there, and once its store says it is
-    /// crowded (`Kv::crowded`), this one compacts them before it lets go (the stop's flush waits on a full level 0, 10 s a
-    /// write). The log: past what
-    /// is tiered it grows a segment a write, and every later reader replays it; once it holds `LONG_SEGMENTS` segments
-    /// or `LONG_ROWS` rows, this one tiers it, as a node's round does (no Parquet file a write under that).
+    /// A one-off writer tiers the log (`Node::finish`: a guest that led the lake for its statement), as a node's loops would,
+    /// once that is due, since no node may ever run this lake: past what is tiered the log grows a segment a write, and every
+    /// later reader replays it. Once it holds `LONG_SEGMENTS` segments or `LONG_ROWS` rows, this one tiers it, as a node's
+    /// round does (no Parquet file a write under that). The catalog's own log and level 0 come after, as it stops (`Catalog::checkpoint_last`).
     pub async fn tidy_one_off(&self) -> anyhow::Result<u64> {
         const LONG_SEGMENTS: u64 = 64;
         const LONG_ROWS: u64 = 100_000;
-        if self.lake.cat.crowded() {
-            // (and the write-ahead-log objects the writers before it left, once a minute old, are cleared with it)
-            self.lake.cat.tidy(8, Duration::from_secs(60), true).await?;
-        }
         let hwm = *self.lake.hwm.borrow();
         let tables = crate::store::TABLES.all(&self.lake.cat).await?;
         let marks: std::collections::BTreeMap<&str, u64> = tables.iter().map(|(t, m)| (t.as_str(), m.tiered)).collect();

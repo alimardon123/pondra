@@ -568,7 +568,8 @@ pub fn keep(app: &crate::app::App, s: &Start) {
             match users::make_keys(&l).await {
                 Err(e) => say(format!("the lake's keys (sessions', the nodes'): {e:#}")), // (sessions' signing key, and the nodes' own: `users.rs`)
                 // (into every node's view at once: a node restarted before the next checkpoint
-                // couldn't check the nodes' key, and held its new leader's calls 10 s)
+                // couldn't check the nodes' key, and held its new leader's calls 10 s. While this leader is on the
+                // catalog's log alone, a node reads them from that log: `Catalog::from_view`)
                 Ok(()) if made => l.cat.checkpoint().await.unwrap_or_else(|e| say(format!("checkpoint: {e:#}"))),
                 Ok(()) => {}
             }
@@ -680,6 +681,9 @@ pub fn keep(app: &crate::app::App, s: &Start) {
                 }
             }
         });
+        if let Err(e) = crate::tier::sweep_later(&lake) { // (its first look for orphans: not beside the first statements)
+            eprintln!("the orphan sweep: {e:#}");
+        }
         // (the tiering rounds are the job kinds `tiering`, `tiering backlog` and `compaction` (`app::KINDS`: `jobs::Wakes::Round`, the paces
         // in `jobs::start`'s `Paces`))
         // Persist the catalog's memtable when it is due (`Catalog::checkpoint_due`: every five seconds when something
@@ -690,6 +694,7 @@ pub fn keep(app: &crate::app::App, s: &Start) {
         every(&app.lake.node, Duration::from_secs(1), move || {
             let l = l.clone();
             async move {
+                l.cat.tend().await?; // (a log writer that leads on the log opens the store once the log is long, or a node follows it)
                 l.cat.checkpoint_due().await?;
                 l.cat.snapshot_due(term).await
             }
@@ -1025,11 +1030,12 @@ mod tests {
         crate::terms::step_down(&store, first.n, &before.claims, None).await;
         drop(before); // (the process that led it ended)
         let start = reads();
-        let again = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
+        let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
         assert_eq!(again.leader.n, 2, "the next term, claimed");
-        assert_eq!(reads() - start, 2, "the term's record and its mark: not `left`");
+        // (then, beside its claim, where the log of the term before ended: `kv::claimed`, no round trip more)
+        assert!(reads() - start > 2, "the term's record and its mark, and `left` beside the claim: {}", reads() - start);
         let start = reads();
-        let back = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
         assert_eq!(back.leader.n, 2, "its own term, taken back");
         assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
     }
