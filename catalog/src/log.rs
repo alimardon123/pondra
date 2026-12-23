@@ -1197,8 +1197,9 @@ impl Sequencer {
         }
     }
 
-    /// The flushes whose asker went away before they were committed are committed, or made nothing (`lake_lock::Left`). At
-    /// once when there are none, as there nearly always are.
+    /// The flushes whose asker went away before they were committed are committed, or made nothing (`lake_lock::Left`), but for
+    /// a loading door's that waits for a pause, which goes in as that ends (`pause`). At once when there are none, as there
+    /// nearly always are.
     pub async fn settled(&self) {
         let landed = async {
             let _awaited = Counted::on(&self.awaited);

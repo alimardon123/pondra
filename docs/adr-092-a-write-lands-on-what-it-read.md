@@ -80,4 +80,5 @@ say nothing of them and are taken as they were.
 - `UPDATE … RETURNING` of over 10,000 rows is worked out as in a transaction, with no locks: beside a steady writer of the same rows
   it is refused (40001) after three tries.
 - A leader that dies between keeping a new CHECK and counting the rows leaves the check in place, though its ALTER was never answered.
-  An ALTER whose asker goes away, or that is stopped, takes it off again.
+  An ALTER whose asker goes away, or that is stopped, takes it off again, a moment later: sent again within it, it is told that
+  the name is taken.
