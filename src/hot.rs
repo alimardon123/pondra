@@ -1728,7 +1728,7 @@ pub(crate) mod tests {
         fn table_type(&self) -> TableType { TableType::Base }
         async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
             let projected_schema = project_schema(&self.0.schema, projection)?;
-            Ok(DataSourceExec::from_data_source(HotSource { projection: projection.cloned(), projected_schema, stats: stats_for(self.0.parts.len()), ..self.0.clone() }))
+            Ok(DataSourceExec::from_data_source(HotSource { projection: projection.cloned(), projected_schema, stats: stats_for(self.0.parts.len()), ran: Default::default(), ..self.0.clone() }))
         }
     }
 
