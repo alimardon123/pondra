@@ -2271,8 +2271,9 @@ async fn rule_dropped(lake: &Lake, name: &str, base: &TableMeta, constraint: &st
     .flatten();
     if forgotten.is_none() {
         if unique.is_some() {
-            // (the keys of the catalog's that rest on it: they stand in its way, unless this transaction dropped each, or its table)
-            let rests = crate::links::rest_on(lake, name, base, constraint).await?;
+            // (the keys of the catalog's that rest on it: they stand in its way, unless this transaction dropped each, or its table.
+            // Out of the session, which reads none of those: COMMIT would find them there still)
+            let rests = crate::temp::SESSION.scope(None, crate::links::rest_on(lake, name, base, constraint)).await?;
             let off = unlinked(name);
             let dropped = |t: &Txn, key: &str| crate::ddl::link_of(key).is_some_and(|(_, child)| t.kept.dropped.iter().any(|d| d.name == child));
             let stay: Vec<String> = with_txn(|t| rests.iter().filter(|key| !off.contains(*key) && !dropped(t, key)).cloned().collect()).unwrap_or_default();
