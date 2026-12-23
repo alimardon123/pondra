@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
@@ -21,7 +21,9 @@ pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -
         Ok(i) => strict_from(b.column(i), b.schema().field(i), f),
         Err(_) => Ok(made(f.name()).unwrap_or_else(|| datafusion::arrow::array::new_null_array(f.data_type(), b.num_rows()))),
     });
-    Ok(RecordBatch::try_new(s.clone(), columns.collect::<Result<Vec<_>>>()?)?)
+    // (onto no columns, the count of the rows is kept: `count(*)` reads it)
+    let options = RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+    Ok(RecordBatch::try_new_with_options(s.clone(), columns.collect::<Result<Vec<_>>>()?, &options)?)
 }
 
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a

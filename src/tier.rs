@@ -1497,7 +1497,7 @@ fn dead_until(rows: &[RecordBatch]) -> Result<u64> {
 /// A job's rows as files, one a partition.
 async fn write_parts(lake: &Lake, table: &str, meta: &TableMeta, batches: Vec<RecordBatch>, keys: &[String], ord: u64, whole: bool) -> Result<Vec<DataFile>> {
     let parts = match &meta.partition {
-        Some(spec) => crate::partition::split(spec, held(Some(meta), batches)?).await?,
+        Some(spec) => crate::partition::split(spec, held(Some(meta), batches)?)?,
         None => vec![(String::new(), batches)],
     };
     let mut files = vec![];
@@ -2596,7 +2596,7 @@ async fn write_parts_of(lake: &Lake, table: &str, mut stream: SendableRecordBatc
             pending.push(b);
         }
         if n >= chunk || (end && n > 0) {
-            for (part, batches) in crate::partition::split(spec, held(meta.as_ref(), std::mem::take(&mut pending))?).await? {
+            for (part, batches) in crate::partition::split(spec, held(meta.as_ref(), std::mem::take(&mut pending))?)? {
                 files.add(write_file(lake, table, &batches, keys).await?.map(|f| DataFile { part, ..f }));
             }
             n = 0;
