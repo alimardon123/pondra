@@ -259,8 +259,8 @@ optimizing; performance first):
    rows of `hits`, 43 queries, best of 3, this 4-core, 15 GB machine; `logs/round32/`): Pondra
    from memory 8.22 s, from files 12.25 s; DuckDB 1.5.5 over the Parquet file 11.11 s, in its own
    tables 7.18 s; DuckDB 2.0's preview 10.89 s and 6.22 s. The 7 answers that differ from DuckDB's
-   are ties a `LIMIT` cuts through (`tools/bench/clickbench_ties.py`: the same row count, every row
-   a real group, the sort key's values the same). Pondra is ahead on the regular expression (q29:
+   are ties a `LIMIT` cuts through (`tools/answers.py`: every row is one of the whole answer's, given
+   once, with DuckDB's sort key at its place). Pondra is ahead on the regular expression (q29:
    1.49 s against 3.12 s) and the `LIKE` counts (q21, q22); DuckDB's own tables are far ahead where
    a filter keeps few rows of many columns: q24 (`SELECT *` of a top-N, 1.27 s against 0.11 s:
    DuckDB fetches the other columns only for the rows it keeps), q23, and the pages of one counter
