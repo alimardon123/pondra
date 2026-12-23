@@ -5,7 +5,7 @@ use crate::pg_json::json_of;
 use crate::pg_trace::{makes_json, JSON_MAKERS};
 use crate::text::{function, is_uuid, tokens, Tokens};
 use anyhow::Result;
-use datafusion::arrow::array::{Array, AsArray};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::sql::sqlparser::ast::{self, Statement, VisitorMut};
 use datafusion::sql::sqlparser::tokenizer::Token;
@@ -62,13 +62,16 @@ impl VisitorMut for Casts {
         }
         let collecting = self.collecting;
         if let ast::Expr::Cast { data_type, expr, kind, .. } = e {
-            if let Some(to) = held_cast(data_type) {
+            // (a list's items each as its type's cast reads one: `x::uuid[]` is `pondra_uuids(x)`)
+            let listed = matches!(data_type, ast::DataType::Array(_));
+            if let Some(to) = held_cast(data_type).or_else(|| held_items(data_type)) {
                 if collecting {
                     self.typed = true;
                     return ControlFlow::Continue(());
                 }
                 let trying = matches!(kind, ast::CastKind::TryCast | ast::CastKind::SafeCast);
-                let written = match crate::untyped::quoted(expr).map(|text| one_way(to, text)) {
+                let literal = if listed { None } else { crate::untyped::quoted(expr) };
+                let written = match literal.map(|text| one_way(to, text)) {
                     // (a json literal stays a call of its type's function: a projection names `'{}'::json` and
                     // `'{}'::jsonb` apart, as Postgres does, where two equal literals would clash)
                     Some(Ok(v)) if to == "uuid" => ast::Expr::value(ast::Value::SingleQuotedString(v)),
@@ -83,25 +86,10 @@ impl VisitorMut for Casts {
                         if trying {
                             args.push(ast::Expr::value(ast::Value::Boolean(true)));
                         }
-                        function(&format!("pondra_{to}"), args)
+                        function(&format!("pondra_{to}{}", if listed { "s" } else { "" }), args)
                     }
                 };
                 *e = written;
-                return ControlFlow::Continue(());
-            }
-            // (a list's items each as its type's cast reads one: `x::uuid[]` is `pondra_uuids(x::TEXT[])`)
-            if let Some(to) = held_items(data_type) {
-                if collecting {
-                    self.typed = true;
-                    return ControlFlow::Continue(());
-                }
-                let trying = matches!(kind, ast::CastKind::TryCast | ast::CastKind::SafeCast);
-                *data_type = list_type(ast::DataType::Text);
-                let mut args = vec![std::mem::replace(e, ast::Expr::value(ast::Value::Null))];
-                if trying {
-                    args.push(ast::Expr::value(ast::Value::Boolean(true)));
-                }
-                *e = function(&format!("pondra_{to}s"), args);
                 return ControlFlow::Continue(());
             }
         }
@@ -321,7 +309,7 @@ fn one_way(to: &str, text: &str) -> Result<String> {
 /// The functions every session has for these types: `gen_random_uuid()` and `uuidv4()` (DataFusion's
 /// `uuid()` by Postgres's names), `uuidv7()`, `pondra_uuid(text [, try])`, `pondra_json(text [, try])` and
 /// `pondra_jsonb(text [, try])` (a cast to uuid, json or jsonb: `rewrite`), `pondra_uuids`, `pondra_jsons` and `pondra_jsonbs`
-/// of a list of texts (a cast to a list of them) and `pg_typeof(x)`.
+/// of a list, or of a text that writes one (a cast to a list of them) and `pg_typeof(x)`.
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::logical_expr::{Signature, TypeSignature, Volatility};
     let uuid = datafusion::functions::string::uuid();
@@ -340,7 +328,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     let lists: [(&'static str, Reads); 3] = [("pondra_uuids", uuid_text), ("pondra_jsons", json_text), ("pondra_jsonbs", crate::pg_json_make::jsonb_text)];
     for (name, of) in lists {
         let each = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
-        ctx.register_udf(crate::pg_functions::function(name, each, |t| t[0].clone(), move |a, _| cast_items(a, of)));
+        ctx.register_udf(crate::pg_functions::function(name, each, |_| texts(), move |a, _| cast_items(a, of)));
     }
     ctx.register_udf(made("pg_typeof", Signature::any(1, Volatility::Immutable), |a, n| {
         let name = crate::type_names::type_of(a[0].data_type());
@@ -401,7 +389,7 @@ fn made_marked(name: &'static str, signature: datafusion::logical_expr::Signatur
 
 /// The second argument of `pondra_uuid(x, true)` and `pondra_json(x, true)`: a TRY_CAST, which answers
 /// NULL for a value it refuses instead of failing.
-fn is_trying(a: &[datafusion::arrow::array::ArrayRef]) -> bool { a.get(1).is_some_and(|t| t.as_boolean_opt().is_some_and(|t| t.is_valid(0) && t.value(0))) }
+fn is_trying(a: &[datafusion::arrow::array::ArrayRef]) -> bool { a.get(1).is_some_and(|t| t.as_boolean_opt().is_some_and(|t| !t.is_empty() && t.is_valid(0) && t.value(0))) }
 
 /// `s` as the uuid it spells (`uuid_of`), its refusal a query error with its SQLSTATE (22P02).
 fn uuid_text(s: &str) -> datafusion::error::Result<String> {
@@ -429,12 +417,23 @@ fn cast_each(a: &[datafusion::arrow::array::ArrayRef], of: Reads) -> datafusion:
     Ok(std::sync::Arc::new(out))
 }
 
-/// `cast_each` of a list's items, in a list of the type they came in.
-fn cast_items(a: &[datafusion::arrow::array::ArrayRef], of: Reads) -> datafusion::error::Result<datafusion::arrow::array::ArrayRef> {
-    let (list, trying) = (&a[0], &a[1..]);
-    pondra_base::nested::rebuilt(list, list.data_type(), &|items, to| {
-        let args: Vec<_> = std::iter::once(items).chain(trying).cloned().collect();
-        Ok(datafusion::arrow::compute::cast(&cast_each(&args, of)?, to)?)
+/// A list of texts: what the lake holds a list of uuids, jsons or jsonbs as.
+fn texts() -> DataType { DataType::new_list(DataType::Utf8, true) }
+
+/// `cast_each` of the items of a list, or of the list a text writes (`{a,b}`), each read as a write reads it into a list of
+/// texts (`rules::fit::strict`). Under a TRY_CAST a text that writes none is NULL.
+fn cast_items(a: &[ArrayRef], of: Reads) -> datafusion::error::Result<ArrayRef> {
+    let read = |c: &ArrayRef| crate::rules::fit::strict(c, &texts()).map_err(crate::codes::for_datafusion);
+    let list = match read(&a[0]) {
+        Err(_) if is_trying(a) => {
+            let rows = (0..a[0].len()).map(|i| read(&a[0].slice(i, 1)).unwrap_or_else(|_| new_null_array(&texts(), 1))).collect::<Vec<_>>();
+            datafusion::arrow::compute::concat(&rows.iter().map(|r| r.as_ref()).collect::<Vec<_>>())?
+        }
+        list => list?,
+    };
+    pondra_base::nested::rebuilt(&list, &texts(), &|items, _| {
+        let args: Vec<_> = std::iter::once(items).chain(&a[1..]).cloned().collect();
+        cast_each(&args, of)
     })
 }
 
@@ -714,7 +713,7 @@ mod tests {
                 "SELECT 1 FROM t WHERE m BETWEEN 'ok' AND 'sad' AND CASE m WHEN 'ok' THEN 'a'::VARCHAR ELSE 'b' END = n AND m IS DISTINCT FROM 'sad'"),
             ("SELECT 1 FROM t WHERE m = ANY(make_array('ok'::VARCHAR, 'sad'::VARCHAR)) AND k = ANY(make_array(1, 2))", "SELECT 1 FROM t WHERE m IN ('ok', 'sad') AND k = ANY(ARRAY[1, 2])"),
             ("SELECT CAST(a AS DOUBLE)", "SELECT CAST(a AS DOUBLE PRECISION)"),
-            ("SELECT pondra_uuids(CAST(make_array('x') AS TEXT[]))", "SELECT CAST(CAST(ARRAY['x'] AS TEXT[]) AS UUID[])"),
+            ("SELECT pondra_uuids(make_array('x')), pondra_jsonbs(a)", "SELECT CAST(ARRAY['x'] AS UUID[]), CAST(a AS JSONB[])"),
             ("SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t", "SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t"),
         ] {
             let mut stmts = crate::parsed::once(sql).unwrap();
@@ -769,15 +768,22 @@ mod tests {
             (r#"pondra_jsonbs(make_array('{"b":1,"a":2}', '1'))"#, r#"{"a": 2, "b": 1}|1"#),
             (r#"pondra_jsons(make_array('{"b":1,"a":2}'))"#, r#"{"b":1,"a":2}"#),
             ("pondra_uuids(make_array('nope', 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'), true)", "NULL|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
-            ("pondra_uuids(CAST(make_array() AS TEXT[]))", ""),
-            ("pondra_uuids(CAST(NULL AS TEXT[]))", "none"),
+            ("pondra_uuids(make_array())", ""),
+            ("pondra_uuids(NULL)", "none"),
+            (r#"pondra_jsonbs('{"{\"b\":1,\"a\":2}",NULL}')"#, r#"{"a": 2, "b": 1}|NULL"#),
+            ("pondra_jsonbs('{}')", ""),
+            ("pondra_uuids('A0EEBC999C0B4EF8BB6D6BB9BD380A11', true)", "none"),
         ] {
             assert_eq!(one(&format!("SELECT arrow_cast(coalesce(array_to_string({call}, '|', 'NULL'), 'none'), 'Utf8')")).await, said, "{call}");
         }
         let ctx = datafusion::prelude::SessionContext::new();
         register(&ctx);
-        let e = ctx.sql("SELECT pondra_uuids(make_array('nope'))").await.unwrap().collect().await.unwrap_err();
-        assert!(e.to_string().contains(r#"invalid input syntax for type uuid: "nope""#), "{e}");
+        for (call, said) in [("pondra_uuids(make_array('nope'))", r#"invalid input syntax for type uuid: "nope""#), ("pondra_uuids('nope')", r#"malformed array literal: "nope""#)] {
+            let e = ctx.sql(&format!("SELECT {call}")).await.unwrap().collect().await.unwrap_err();
+            assert!(e.to_string().contains(said), "{e}");
+        }
+        let none = std::sync::Arc::new(datafusion::arrow::array::BooleanArray::from(Vec::<bool>::new())) as ArrayRef;
+        assert!(!is_trying(&[none.clone(), none]), "a batch of no rows, whose list may have items no row holds");
     }
 
     /// The look that makes no error answers as `uuid_of` does: the uuid written the one way, or None where it refuses.

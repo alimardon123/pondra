@@ -4305,6 +4305,7 @@ mod tests {
             ("SELECT array_replace(make_array(id), $1, $2) FROM notes", "int4,int4"),
             ("SELECT now() - make_interval(days => $1, secs => $2)", "int4,float8"),
             ("SELECT ARRAY(SELECT title FROM notes WHERE id = $1)", "int4"),
+            ("SELECT id FROM notes WHERE title = ANY ($1::uuid[])", "_text"),
         ] {
             let probes = crate::pg_params::probes(sql, crate::pg_types::one(sql).as_ref());
             let mut types = std::collections::BTreeMap::new();

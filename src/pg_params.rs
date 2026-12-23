@@ -613,6 +613,7 @@ impl Implied<'_> {
             ("pondra_json_path" | "pondra_json_path_text" | "jsonb_exists_any" | "jsonb_exists_all" | "jsonb_delete_path", [_, path]) => {
                 return self.is(path, DataType::new_list(DataType::Utf8, true));
             }
+            ("pondra_uuids" | "pondra_jsons" | "pondra_jsonbs", [list, ..]) => return self.is(list, DataType::new_list(DataType::Utf8, true)), // (`$1::uuid[]`)
             ("make_interval", _) => {
                 args.get(6).into_iter().for_each(|secs| self.is(secs, DataType::Float64));
                 &[0, 1, 2, 3, 4, 5]

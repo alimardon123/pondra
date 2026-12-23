@@ -42,6 +42,27 @@ SELECT (ARRAY['{"b":1, "a":2}']::json[])[1]::text, cardinality('{}'::uuid[])
 ----
 {"b":1, "a":2} 0
 
+# a text column's value is the list it writes, as a literal is
+query IT
+SELECT cardinality(s::jsonb[]), array_to_string(s::jsonb[], ';', 'NULL') FROM (VALUES ('{}'), ('{1e2,NULL,"{\"b\":1,\"a\":2}"}'), (NULL)) t(s) ORDER BY 1 NULLS LAST
+----
+0 (empty)
+3 100;NULL;{"a": 2, "b": 1}
+NULL NULL
+
+query T
+SELECT array_to_string(s::uuid[], ',') FROM (VALUES ('{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11,b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}')) t(s)
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+query IT
+SELECT cardinality(NULL::uuid[]), array_to_string(s::json[], ' ') FROM (VALUES ('{"[1, 2]"}')) t(s)
+----
+NULL [1, 2]
+
+statement error 22P02
+SELECT s::uuid[] FROM (VALUES ('nope')) t(s)
+
 statement error 22P02
 SELECT ARRAY['nope']::uuid[]
 
