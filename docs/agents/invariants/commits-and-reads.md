@@ -332,7 +332,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `a_node_starts_on_the_log_of_a_lake_left_cleanly`, `a_node_that_is_followed_opens_the_store_and_its_followers_read_every_commit`,
    `a_node_that_started_light_and_was_killed_loses_nothing`, `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`,
    `a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back` (src/node.rs), `a_leaders_own_block_of_row_ids_goes_in_with_the_next_write`.
-564. **A program of one statement that writes rows takes no term where the lake was left whole: all it commits is one file of the log** (`cluster::alone`, `unled.rs`,
+565. **A program of one statement that writes rows takes no term where the lake was left whole: all it commits is one file of the log** (`cluster::alone`, `unled.rs`,
    `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). Whether the next term is still nobody's is asked after the log's files are listed, so a leader whose file it saw is seen. It claims all the same
    where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 32, the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
    statement runs again with its job. So a leader that lives answers nobody before a file of its own is in the log (`Catalog::begin`). A statement that runs for 5 s, and a file that goes out 40 s after the look, claim the next term first
