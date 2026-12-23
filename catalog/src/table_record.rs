@@ -9,15 +9,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// What a table's primary key is called: `given`, the name its statement gave it (`CONSTRAINT pk PRIMARY KEY (…)`), or if it gave
+/// none the one Postgres makes, `{t}_pkey`, `t` the table's name without its schema.
+pub fn pkey(given: &str, table: &str) -> String {
+    match given {
+        "" => format!("{}_pkey", table.rsplit('.').next().unwrap_or(table)),
+        given => given.to_string(),
+    }
+}
+
 /// A table as a write's rules see it, made once a version of it is parsed (`TableMeta::to_rules`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
     /// The columns as SQL names them, `_deleted` among them: the schema a write's rows are fitted to.
     pub schema: SchemaRef,
+    /// `schema` with each column of a column type's marked as one (`column_types::typed`): what the checks are planned over.
+    pub typed: SchemaRef,
     /// Each column SQL sees, in order: the dropped ones left out.
     pub columns: Vec<Column>,
     /// The primary key's columns, in SQL's names (empty when the table has no key).
     pub key: Vec<String>,
+    /// The name the key's statement gave it, empty when it gave none (`pkey`).
+    pub key_name: String,
     /// Does a plain INSERT check its key (a key, and no merge: `TableMeta::key_checked`).
     pub key_checked: bool,
     /// The enforced UNIQUE constraints: (name, columns in SQL's names).
@@ -38,6 +51,8 @@ pub struct Table {
     pub planned_expect: PlannedRules,
     /// The FOREIGN KEYs checked on writes (`rules::links`).
     pub links: Vec<Link>,
+    /// The last ADD COLUMN that gave the rows there a value (`TableMeta::filled`): rows shaped before it lack that column.
+    pub filled: Option<String>,
 }
 
 impl Table {
@@ -67,9 +82,10 @@ impl Table {
     /// together, or, for a bulk write, at its end (`write::settled`).
     pub fn self_linked(&self, name: &str) -> bool { self.links.iter().any(|l| l.parent == name) }
 
-    /// The ids of the rules that keep, leave out or count a row, as a write's rows went through them: EXPECT's, then each
-    /// link's (`TableMeta::rule_ids` says the same over the catalog's record).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())) }
+    /// The ids a write's rows are held to, as they went through the table's rules: those that keep, leave out or count a row
+    /// (EXPECT's, then each link's), then its last filled column's (`filled`). `TableMeta::rule_ids` says the same over the
+    /// catalog's record.
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links.iter().map(|l| l.rule.id.as_str())).chain(self.filled.as_deref()) }
 
     /// Do rows `shape` made for `a` meet `b`'s rules as they are? The same `Arc` does, and so does an equal `Table` built
     /// apart. `Table` is `PartialEq`, not `Eq`, so the pointer test is explicit.
@@ -166,6 +182,10 @@ pub struct Constraint {
     pub full: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforced: bool,
+    /// A UNIQUE said `CREATE UNIQUE INDEX`, and checked as any other: Postgres lists it as an index and as no constraint
+    /// (`pg_catalog`), and a migration tool drops the constraint its model doesn't have.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub index: bool,
     /// A FOREIGN KEY checked on writes: Keep counts a row whose key no parent row holds, Drop leaves it out, Fail refuses
     /// its write. Set where its words are read (`rules::create::constraints_of`: Keep unless ON VIOLATION says otherwise);
     /// its parent found by the leader (`constraints::link_to`). None: a fact (a view's, or one made before links), never
@@ -273,7 +293,15 @@ pub struct Identity {
     pub declared: Vec<Opt>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sequence: String,
+    /// Said `serial`, and numbered as any other: Postgres's catalog has no identity there but a DEFAULT, its sequence's next
+    /// number (`pg_catalog`), which a migration tool compares its model with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serial: bool,
 }
+
+/// The DEFAULT of an identity column that counts in `sequence`: `nextval('…')`, the name as SQL reads it back (a capital's part
+/// in double quotes, as Postgres writes it), its quotes doubled.
+pub fn identity_default(sequence: &str) -> String { format!("nextval('{}')", crate::text::name_text(sequence).replace('\'', "''")) }
 
 /// One option as written (`INCREMENT BY 2`, `NO MAXVALUE`, `AS integer`); a later one of a kind wins.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

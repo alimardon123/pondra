@@ -112,7 +112,7 @@ python3 tools/harness.py guard                 # a query spreads only when it pa
 python3 tools/harness.py files                 # one-row INSERTs: one Parquet file, one object write each; the catalog's WAL cleared; pondra sql INSERTs not rewritten
 python3 tools/harness.py layouts               # PRIMARY KEY + partition_by + cluster_by: rows moving between days vs a model; delta-rs
 python3 tools/harness.py clusters              # cluster_by over two columns: row groups narrow in both (Hilbert order)
-python3 tools/harness.py copies                # COPY FROM STDIN (text, CSV), TO STDOUT (text, CSV, binary); the ADBC Postgres driver
+python3 tools/harness.py copies                # COPY FROM STDIN (text, CSV, binary), TO STDOUT (text, CSV, binary); the ADBC Postgres driver
 python3 tools/harness.py streams               # a stream join over two nodes and a restart vs a model; sliding windows vs a model
 python3 tools/harness.py columns               # RENAME/DROP COLUMN, a name added again, widened types under streaming vs a model; 4 outside readers
 python3 tools/harness.py fills                 # views filled from existing rows while rows stream in, made again, through a leader restart

@@ -71,12 +71,6 @@ pub async fn latest(store: &Store) -> Result<Option<Term>> {
     Ok(Some(record(store, &newest).await?))
 }
 
-/// The newest term's number, from the listing alone (one request): what a reader of the catalog's snapshot checks its
-/// term against (`kv::snapshot`).
-pub async fn newest(store: &Store) -> Result<Option<u64>> {
-    Ok(newest_listed(store).await?.and_then(|at| at.filename()?.parse().ok()))
-}
-
 /// The newest term's record in the listing, which names it by its number (`cluster/term/{n:020}`).
 async fn newest_listed(store: &Store) -> Result<Option<Path>> {
     let metas: Vec<_> = store.list(Some(&Path::from("cluster/term"))).try_collect().await?;
@@ -90,6 +84,12 @@ fn mark_of(n: u64) -> Path { Path::from(format!("cluster/alive/{n:020}")) }
 /// Try to become leader of term `n`: put-if-absent, so at most one node succeeds. (`addr` is
 /// empty for a `pondra sql` INSERT recording its files: nothing to follow, just wait for it.)
 pub async fn claim(store: &Store, n: u64, addr: &str, node: At<'_>) -> Result<Option<Term>> {
+    Ok(claim_beside(store, n, addr, node, std::future::ready(())).await?.map(|(term, ())| term))
+}
+
+/// `claim`, with `beside` run beside the listing of the terms and our mark, so once our record is in: what it reads of the
+/// term before is read by the leader of this one. Its answer comes with the term.
+pub async fn claim_beside<T>(store: &Store, n: u64, addr: &str, node: At<'_>, beside: impl std::future::Future<Output = T>) -> Result<Option<(Term, T)>> {
     let claims = &node.claims;
     // (its id goes into the record: a process here can tell when we're gone; none reaches a lake in our memory)
     let lock = if crate::memory_lake::held_in_memory(store) { None } else { new_lock() };
@@ -102,7 +102,7 @@ pub async fn claim(store: &Store, n: u64, addr: &str, node: At<'_>) -> Result<Op
             // (the term listing and our alive mark go at once, together: one round trip, not two. A newer term in the
             // listing means this claim was made from an older view, or it raced the next number and lost: a newer leader
             // holds the lake, so our mark goes, the lock with it, and we step aside. Our record stays: a later prune removes it.)
-            let (listed, marked) = futures::join!(stamped(store, "cluster/term"), mark_alive(store, n));
+            let (listed, marked, beside) = futures::join!(stamped(store, "cluster/term"), mark_alive(store, n), beside);
             let read = node.wall_us(); // (as the listing came back: what our record's stamp in it is set against, `read_clock`)
             let listed = match (listed, marked) {
                 (Ok(listed), Ok(())) => listed,
@@ -125,7 +125,7 @@ pub async fn claim(store: &Store, n: u64, addr: &str, node: At<'_>) -> Result<Op
             }
             // (capped: a bucket that stalls can't hold the claim; the next claim prunes what this one didn't)
             let _ = tokio::time::timeout(Duration::from_secs(10), prune(store, n, &listed)).await;
-            Ok(Some(term))
+            Ok(Some((term, beside)))
         }
         Err(object_store::Error::AlreadyExists { .. }) => {
             discard(lock); // someone else won the term
@@ -623,17 +623,28 @@ pub async fn holder(store: &Store, node: Option<At<'_>>) -> Result<Holder> {
 }
 
 /// The leader of term `n` stops, drained (`drain.rs`): it says so (`cluster/left/{n}`), so its
-/// followers take over at once instead of waiting out the lease, then releases its term.
-pub async fn step_down(store: &Store, n: u64, claims: &Claims) {
-    let _ = store.put_opts(&Path::from(format!("cluster/left/{n:020}")), Vec::<u8>::new().into(), PutOptions { mode: PutMode::Create, ..Default::default() }).await;
-    release(store, n, claims).await;
+/// followers take over at once instead of waiting out the lease, and releases its term. `log_end`: the number of the
+/// catalog log's last file, when its catalog closed whole, so no write of this term can come after it (`Kv::log_end`);
+/// a one-off writer that finds the log ending there goes on from it without opening the store (`log_left_at`, ADR-094).
+/// None: the file is empty, as every release before wrote it, and says only that the leader is gone.
+pub async fn step_down(store: &Store, n: u64, claims: &Claims, log_end: Option<u64>) {
+    let says = log_end.map_or(String::new(), |end| end.to_string());
+    let (path, create) = (left_by(n), PutOptions { mode: PutMode::Create, ..Default::default() });
+    let _ = futures::join!(store.put_opts(&path, says.into(), create), release(store, n, claims));
 }
+
+/// Where the leader of term `n` says it left (`step_down`).
+fn left_by(n: u64) -> Path { Path::from(format!("cluster/left/{n:020}")) }
 
 /// Is term `n` claimed? (One request, where `latest` lists and reads.)
 pub async fn claimed(store: &Store, n: u64) -> bool { store.head(&Path::from(format!("cluster/term/{n:020}"))).await.is_ok() }
 
 /// Has the leader of term `n` stepped down?
-pub async fn stepped_down(store: &Store, n: u64) -> bool { store.head(&Path::from(format!("cluster/left/{n:020}"))).await.is_ok() }
+pub async fn stepped_down(store: &Store, n: u64) -> bool { store.head(&left_by(n)).await.is_ok() }
+
+/// The number of the log's last file as the leader of term `n` left it, if it said so (`step_down`): nothing of that term
+/// or of one before comes after it, now or later. None: it is still there, was killed, or didn't close whole.
+pub async fn log_left_at(store: &Store, n: u64) -> Option<u64> { std::str::from_utf8(&store.get(&left_by(n)).await.ok()?.bytes().await.ok()?).ok()?.parse().ok() }
 
 #[cfg(test)]
 mod tests {

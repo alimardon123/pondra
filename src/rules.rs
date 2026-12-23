@@ -14,9 +14,10 @@ pub mod typed;
 pub mod types;
 pub mod whole;
 
+use pondra_base::sorts::Sorts;
 #[cfg(feature = "lake")]
 use crate::store::TableMeta;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -45,7 +46,7 @@ fn planned_of(p: &Planned, base: &SessionContext, schema: &SchemaRef, checks: &[
 /// kept, and what the checks found. `shape` decides with it, and so does a change whose new rows were shaped as an
 /// upsert's proposal (`How::Proposed`).
 pub fn decide(t: &Table, name: &str, rows: RecordBatch, base: &SessionContext) -> Result<(RecordBatch, Expected)> {
-    expected(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.schema)))
+    expected(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.typed)))
 }
 
 /// What a change's old rows (`old`, under SQL's names) take back from the totals of the table's whole-table rules
@@ -54,9 +55,9 @@ pub fn taken(t: &Table, old: &[RecordBatch], base: &SessionContext, found: &mut 
     if !t.expect.iter().any(|e| e.on == OnViolation::Keep) || old.iter().all(|b| b.num_rows() == 0) {
         return Ok(());
     }
-    let plans = whole::planned(&t.expect, base, &t.schema, &t.planned_expect.whole)?;
+    let plans = whole::planned(&t.expect, base, &t.typed, &t.planned_expect.whole)?;
     for b in old.iter().filter(|b| b.num_rows() > 0) {
-        whole::add(found, &t.expect, &plans, &fit::conform(b, &t.schema)?, true)?;
+        whole::add(found, &t.expect, &plans, &fit::conform(b, &t.schema)?.with_schema(t.typed.clone())?, true)?;
     }
     Ok(())
 }
@@ -200,11 +201,11 @@ pub async fn decided<H: Host>(t: &Table, name: &str, rows: RecordBatch, host: &H
     let base = host.base();
     let wholes = match t.expect.is_empty() {
         true => Arc::new(vec![]),
-        false => whole::planned(&t.expect, base, &t.schema, &t.planned_expect.whole)?,
+        false => whole::planned(&t.expect, base, &t.typed, &t.planned_expect.whole)?,
     };
-    let (rows, mut found) = row_rules(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.schema)), &wholes)?;
+    let (rows, mut found) = row_rules(&t.expect, name, rows, false, base, Some((&t.planned_expect, &t.typed)), &wholes)?;
     let rows = Box::pin(links::check(t, name, rows, &mut found, host)).await?;
-    add_wholes(&mut found, &t.expect, &wholes, &rows, Some((&t.planned_expect, &t.schema)))?;
+    add_wholes(&mut found, &t.expect, &wholes, &rows, Some((&t.planned_expect, &t.typed)))?;
     Ok((rows, found))
 }
 
@@ -258,12 +259,13 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
     for c in t.columns.iter().filter(|c| c.not_null) {
         let Some(col) = rows.column_by_name(if sql_names { &c.name } else { &c.stored }).filter(|col| col.null_count() > 0) else { continue };
         if (0..col.len()).any(|i| col.is_null(i) && !marker(i)) {
-            bail!("{name}.{} is NOT NULL, and a row gives it no value", c.name);
+            let e = crate::codes::coded("23502", format!("{name}.{} is NOT NULL, and a row gives it no value", c.name));
+            return Err(crate::codes::About::column(name, &c.name).on(e));
         }
     }
     if !t.checks.is_empty() {
         let mut ordered: Vec<&(String, String)> = t.checks.iter().collect(); // (by name: Postgres's order, `strcmp` on the names)
-        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        ordered.order_by(|a, b| a.0.cmp(&b.0));
         // (under SQL's names, every column there: one a write leaves out is NULL, which passes)
         let named = match sql_names || !t.mapped {
             true => rows.clone(),
@@ -280,8 +282,8 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
                 RecordBatch::try_new(Arc::new(datafusion::arrow::datatypes::Schema::new(fields)), rows.columns().to_vec())?
             }
         };
-        let all = fit::conform(&named, &t.schema)?;
-        let plans = planned_of(&t.planned, base, &t.schema, &ordered.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>());
+        let all = fit::conform(&named, &t.schema)?.with_schema(t.typed.clone())?; // (marked as the column types are: a jsonb compares as one)
+        let plans = planned_of(&t.planned, base, &t.typed, &ordered.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>());
         for ((check, condition), planned) in ordered.into_iter().zip(plans) {
             let bad = match planned {
                 Some(p) => fit::refused(&p, &all, condition)?,
@@ -291,11 +293,17 @@ pub fn checks(t: &Table, name: &str, rows: &RecordBatch, sql_names: bool, base: 
                 },
             };
             if (0..bad.len()).any(|i| bad.value(i) && !marker(i)) {
-                return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{check}\": CHECK ({condition})"), "23514")));
+                return Err(refused(name, check, &format!("CHECK ({condition})")));
             }
         }
     }
     Ok(())
+}
+
+/// The 23514 a row of the table `name` that breaks `check` gives, in Postgres's words (the table with no schema), and why.
+fn refused(name: &str, check: &str, why: &str) -> anyhow::Error {
+    let e = crate::codes::Violation(format!("new row for relation \"{}\" violates check constraint \"{check}\": {why}", crate::text::split(name).1), "23514");
+    crate::codes::About::constraint(name, check).on(e.into())
 }
 
 tokio::task_local! {
@@ -543,7 +551,7 @@ fn row_rules(rules: &[Expect], name: &str, rows: RecordBatch, filling: bool, bas
             continue;
         }
         if e.on == OnViolation::Fail && !filling {
-            return Err(anyhow::Error::new(crate::codes::Violation(format!("new row for relation \"{name}\" violates check constraint \"{}\": {}", e.name, reason(e)), "23514")));
+            return Err(refused(name, &e.name, &reason(e)));
         }
         if e.on != OnViolation::Keep {
             for i in bad.values().set_indices() {
@@ -627,7 +635,7 @@ async fn shape_body<H: Host>(t: &Arc<Table>, name: &str, rows: Rows, how: How, h
         _ => decided(t, name, rows, host).await?,
     };
     if matches!(how, How::Insert) && t.key_checked {
-        keys::once(name, &t.key, &rows)?;
+        keys::once(name, &t.key_name, &t.key, &rows)?;
     }
     Ok(Shaped { rows, table: t.clone(), expected, derived: vec![] })
 }
@@ -670,11 +678,16 @@ mod tests {
             fields.push(Field::new("_deleted", DataType::Boolean, true));
             cols.push(plain("_deleted"));
         }
+        let schema = Arc::new(Schema::new(fields));
+        let held = |n: &str| cols.iter().find(|c| c.name == n).and_then(|c| c.held.as_deref());
+        let typed = crate::column_types::typed(schema.clone(), held);
         Table {
-            schema: Arc::new(Schema::new(fields)),
+            schema,
+            typed,
             order: cols.iter().map(|c| c.name.clone()).collect(),
             columns: cols,
             key: key.iter().map(|k| k.to_string()).collect(),
+            key_name: String::new(),
             key_checked: !key.is_empty(),
             unique: vec![],
             checks: checks.iter().map(|(n, c)| (n.to_string(), c.to_string())).collect(),
@@ -683,6 +696,7 @@ mod tests {
             planned: Default::default(),
             planned_expect: Default::default(),
             links: vec![],
+            filled: None,
         }
     }
 
@@ -753,7 +767,7 @@ mod tests {
     impl Host for Parents {
         fn base(&self) -> &SessionContext { &self.base }
 
-        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { bail!("no DEFAULTs in this test") }
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULTs in this test") }
 
         async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
             let asked: Vec<Option<i64>> = values.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64").iter().collect();
@@ -917,7 +931,7 @@ mod tests {
     impl Host for Pairs {
         fn base(&self) -> &SessionContext { &self.base }
 
-        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { bail!("no DEFAULTs in this test") }
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULTs in this test") }
 
         async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
             let x = values.column(0).as_any().downcast_ref::<Int64Array>().expect("Int64");
@@ -954,7 +968,7 @@ mod tests {
         assert_eq!(crate::codes::of(&err), "23503");
         assert_eq!(
             crate::codes::words(&err),
-            "insert or update on table \"s.t\" violates foreign key constraint \"ab_fk\": MATCH FULL does not allow mixing of null and nonnull key values."
+            "insert or update on table \"t\" violates foreign key constraint \"ab_fk\": MATCH FULL does not allow mixing of null and nonnull key values."
         );
         assert!(host.asked.lock().unwrap().is_empty(), "refused before any probe");
 
@@ -1153,7 +1167,7 @@ mod tests {
         };
         let err = shape(&t, "s.t", Rows::Whole(rows(Some(-1), Some(5), false)), How::Change, &host()).await.err().expect("a CHECK");
         assert_eq!(crate::codes::of(&err), "23514");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
         let err = shape(&t, "s.t", Rows::Whole(rows(Some(1), None, false)), How::Change, &host()).await.err().expect("NOT NULL");
         assert_eq!(crate::codes::of(&err), "23502");
         assert_eq!(crate::codes::words(&err), "s.t.m is NOT NULL, and a row gives it no value");
@@ -1175,7 +1189,7 @@ mod tests {
         let rows = batch(vec![("a", ints(&[Some(-1)])), ("b", ints(&[Some(-1)]))]);
         let err = checks(&t, "s.t", &rows, true, &SessionContext::new()).err().expect("two CHECKs");
         assert_eq!(crate::codes::of(&err), "23514");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"aa\": CHECK (b > 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"aa\": CHECK (b > 0)");
     }
 
     #[test]
@@ -1188,7 +1202,7 @@ mod tests {
         assert!(made[0].is_some(), "a > 0 holds for every later row");
         assert!(made[1].is_none(), "random() changes: planned at each write");
         let err = checks(&t, "s.t", &row(-1, 1), true, &base).err().expect("the kept plan refuses");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"a_pos\": CHECK (a > 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"a_pos\": CHECK (a > 0)");
         let err = checks(&t, "s.t", &row(1, i64::MAX), true, &SessionContext::new()).err().expect("another session plans its own");
         assert!(crate::codes::words(&err).contains("\"b_small\""), "{}", crate::codes::words(&err));
         assert!(t.clone().planned.0.get().is_none(), "a clone plans its own: its checks may change");
@@ -1236,13 +1250,24 @@ mod tests {
     }
 
     #[test]
+    fn a_jsonb_check_compares_by_value_as_the_table_does() {
+        let doc = Column { held: Some("jsonb".into()), ..plain("doc") };
+        let t = table(&[], vec![(doc, DataType::Utf8)], &[("doc_big", "(doc -> 'n') > '9'")]); // (as CREATE TABLE stores it)
+        let base = crate::defaults::base(); // (a node's own, which knows `->` and a jsonb's order)
+        let row = |v: &str| batch(vec![("doc", Arc::new(StringArray::from(vec![Some(v)])) as ArrayRef)]);
+        checks(&t, "s.t", &row(r#"{"n": 10}"#), true, base).unwrap();
+        let err = checks(&t, "s.t", &row(r#"{"n": 8}"#), true, base).err().expect("8 is not over 9");
+        assert_eq!(crate::codes::of(&err), "23514");
+    }
+
+    #[test]
     fn checks_over_stored_names_name_a_renamed_column_by_its_sql_name() {
         let renamed = Column { stored: "c1".into(), not_null: true, ..plain("n") };
         let t = Table { mapped: true, ..table(&[], vec![(renamed, DataType::Int64)], &[("n_nonneg", "n >= 0")]) };
         let base = SessionContext::new();
         let stored = |v: Vec<Option<i64>>| batch(vec![("c1", ints(&v))]);
         let err = checks(&t, "s.t", &stored(vec![Some(-1)]), false, &base).err().expect("the CHECK");
-        assert_eq!(crate::codes::words(&err), "new row for relation \"s.t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
+        assert_eq!(crate::codes::words(&err), "new row for relation \"t\" violates check constraint \"n_nonneg\": CHECK (n >= 0)");
         let err = checks(&t, "s.t", &stored(vec![None]), false, &base).err().expect("NOT NULL");
         assert_eq!(crate::codes::of(&err), "23502");
         assert_eq!(crate::codes::words(&err), "s.t.n is NOT NULL, and a row gives it no value");

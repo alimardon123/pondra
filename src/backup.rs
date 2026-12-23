@@ -7,6 +7,7 @@
 //! but its next run (`frozen`); `RESTORE DATABASE` (or `pondra restore`) copies a run into a lake
 //! of its own.
 
+use pondra_base::sorts::Sorts;
 use crate::ddl::Ddl;
 use crate::store::{json, DataFile, Lake, Segment, Store, TableMeta};
 use crate::write::Request;
@@ -91,7 +92,7 @@ pub use crate::frozen::{frozen, refused};
 /// it somewhere else, and a door's ask for a table whole (`tier::whole` refuses it by name when the table has changed rows
 /// its files still hold, since a backup's tables never change).
 pub fn allowed(req: &Request) -> bool {
-    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }, _) | Request::Whole(_))
+    matches!(req, Request::Ddl(Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::BackupDatabase { .. }, ..) | Request::Whole(_))
 }
 
 /// A statement a backup's nodes take: one that only reads it (COPY … TO files outside it, a backup
@@ -156,7 +157,7 @@ pub async fn statement(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, d
                     crate::ddl::apply(lake, attach, &crate::auth::Principal::node()).await?; // (the node's own: it attaches what it restored)
                 }
                 None => {
-                    Box::pin(crate::write::send(&lake.url, Request::Ddl(attach, None), &lake.node)).await?; // (the leader attaches it, under its lock; boxed: `send` leads back here)
+                    Box::pin(crate::write::send(&lake.url, Request::Ddl(attach, None, None), &lake.node)).await?; // (the leader attaches it, under its lock; boxed: `send` leads back here)
                 }
             }
             out["attached"] = name.into();
@@ -217,7 +218,7 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
                 let _guard = lock.lock().await;
                 crate::ddl::apply(lake, d, &crate::auth::Principal::node()).await // (a pin: the node's own, as a leader takes it)
             }
-            None => Box::pin(crate::write::send(&source.url, Request::Ddl(d, None), &lake.node)).await,
+            None => Box::pin(crate::write::send(&source.url, Request::Ddl(d, None, None), &lake.node)).await,
         }
     };
     let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None, renewed: false }).await.with_context(|| format!("pinning {}", source.url))?;
@@ -233,7 +234,7 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
     };
     let out = tokio::select! {
         // (a lake held in this process's memory is taken here: no `pondra lead` of its own can reach it)
-        out = async { if crate::memory_lake::in_memory(&source.url) { take_here(&to, take, &lake.node).await } else { Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), &lake.node)).await } } => out, // (boxed: `send` leads back here through `deliver`)
+        out = async { if crate::memory_lake::in_memory(&source.url) { take_here(&to, take, &lake.node).await } else { Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None, None), &lake.node)).await } } => out, // (boxed: `send` leads back here through `deliver`)
         _ = renew => unreachable!(),
     };
     if let Err(e) = ask(Ddl::Unpin { lake: pin.clone() }).await {
@@ -301,7 +302,7 @@ pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Ar
     ensure!(!crate::ddl::has_catalog(&to, reaches).await?, "a lake is at {to} already: restore into a new place");
     ensure!(empty(&to, reaches).await?, "{to} holds other things: restore into a new place (or an empty folder)");
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
-    let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None), node)).await;
+    let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None, None), node)).await;
     match out {
         Err(e) => Err(crate::ddl::never_was(&to, reaches, e).await.0),
         made => made,
@@ -400,7 +401,7 @@ pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
     target.put(&running, Bytes::new().into()).await?;
     // The log's objects first: tiering lets them go once their rows are in files, which a pin
     // doesn't hold back, so they are copied while they are surely there; files the pin keeps.
-    copying.sort_by_key(|(_, _, w)| !w.log);
+    copying.order_by_key(|(_, _, w)| !w.log);
     let (copied, copied_bytes) = copy_all(&source, &target, copying, resuming).await?;
     let (files_copied, files_bytes) = workspace(&source, &target).await?;
     // Each run's catalog, as an object: a restore of an earlier run reads it.
@@ -473,7 +474,7 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     let wanted = paths(&backup, &cat).await?;
     let target = lake.store.clone();
     let mut copying: Vec<(String, String, Wanted)> = wanted.into_iter().map(|(p, w)| (p.clone(), p, w)).collect();
-    copying.sort_by_key(|(_, _, w)| !w.log);
+    copying.order_by_key(|(_, _, w)| !w.log);
     let (copied, copied_bytes) = copy_all(&backup, &target, copying, false).await.with_context(|| format!("restoring {} (a run past the backup's retention lets its files go)", when(run.ms)))?;
     let (files, files_bytes) = workspace(&backup, &target).await?;
     let mut puts = carried(&cat);

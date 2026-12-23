@@ -564,8 +564,9 @@ pub struct Entry {
 /// each later run lists it again with 0 rows, FORCE changes nothing, and `pondra.loads` doesn't show it. A CSV's columns
 /// and a JSON file's keys are read as the table's types (`read_as`, `json_as`), as Postgres's COPY reads each value: `007`
 /// stays `007`, `2.5` into an integer is refused, where the file's own inferred type would round it, and a DECIMAL keeps
-/// its digits. A value that won't go into its column is refused with Postgres's words and SQLSTATE (`casts::into`,
-/// `casts::parse_refusal`).
+/// its digits. A CSV's times are read a value at a time where the file's own type would move one: a time that names no zone is
+/// the session's in a TIMESTAMPTZ, and one that names its zone is the time it writes in a TIMESTAMP. A value that won't go into
+/// its column is refused with Postgres's words and SQLSTATE (`casts::into`, `casts::parse_refusal`).
 ///
 /// Invariant 337: a file is loaded into a table once a version (`copy::copy_into`, `adopt::file`):
 /// its load is a bulk INSERT whose job names the table's folder, the file and its version, so a
@@ -607,7 +608,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         // A CSV's columns and a JSON file's keys are read as the table's types, so the file is read again with them (none
         // for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is named too.
         let types = match &p.reader {
-            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => typed_columns(&given, &names, &table_types),
+            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => typed_columns(&given, &names, &table_types, crate::set::clock().is_some()),
             Some((format, _)) if format == "json" => json_columns(&given, &mut names, &cols, &meta, &table_types),
             _ => vec![],
         };
@@ -622,6 +623,12 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
             Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?,
             _ => p.query,
         };
+        // (the columns whose texts INSERT's cast reads, each with its table column's type)
+        let texts: Vec<(usize, DataType)> = given.iter().zip(&names).enumerate().filter_map(|(i, ((c, inferred), name))| {
+            let text = types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+            let to = crate::answer::dtype(table_types.get(name)?).ok()?;
+            (text && !to.is_string()).then_some((i, to))
+        }).collect();
         let load = Load { folder: folder.clone(), file: p.url.clone(), version: p.version.clone(), run: run.clone() };
         // (a headerless CSV's columns fill the table's by this node's order, which the leader checks: a node that hadn't seen a
         // move yet would fill the old one, as an INSERT without a column list would, `log::placed_for`: 11-07 audit M1)
@@ -629,7 +636,13 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(job_of(&load)), owner(), by);
         let out = match crate::log::placed_as(placed, insert).await {
             Ok(out) => out,
-            Err(e) => return Err(refused_at(lake, &query, &p.url, p.dialect, &decimals, e, &by.scope).await),
+            Err(e) => return Err(match refused_text(&e, &texts) {
+                Some(cell) => {
+                    let place = place_of(lake, &p.url, p.dialect, Some(cell), &by.scope).await;
+                    crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
+                }
+                None => refused_at(lake, &query, &p.url, p.dialect, &decimals, e, &by.scope).await,
+            }),
         };
         if let Some(rows) = out["rows"].as_u64() {
             loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": rows}));
@@ -724,15 +737,21 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
 
 /// The type a CSV column is read as, when it isn't the one its file's sample gave: the table's, so that each value is read as
 /// Postgres's COPY reads it (`007` stays `007`; `2.5` into an integer is refused). None: as the sample has it, which INSERT casts.
-fn read_as(table_type: &str, inferred: &DataType) -> Option<String> {
+/// A file's times are read as text, each on its own as the write reads it (`zones::given_in`), into a TIMESTAMPTZ in a session
+/// that isn't in UTC (`elsewhere`: past the records its type came from, a file's times may name a zone or none), and into a
+/// TIMESTAMP where they name their zone, which it drops.
+fn read_as(table_type: &str, inferred: &DataType, elsewhere: bool) -> Option<String> {
     use DataType as D;
+    let text = || "VARCHAR".to_string(); // (Arrow's CSV reader can't parse LargeUtf8)
     let t = crate::answer::dtype(table_type).ok()?;
-    match &t {
-        D::Utf8 | D::LargeUtf8 | D::Utf8View => (*inferred != D::Utf8).then(|| "VARCHAR".to_string()), // (Arrow's CSV reader can't parse LargeUtf8)
-        D::Date32 => Some("DATE".into()), // (asked for by name even when it is the sample's: a value with a time is then cut to its day, as Postgres cuts it, not refused)
-        t if t.is_numeric() => (inferred != t).then(|| crate::answer::cast_named(table_type)),
-        D::Timestamp(..) if matches!(inferred, D::Timestamp(..)) => None,
-        t => (inferred != t && *inferred != D::Utf8).then(|| "VARCHAR".to_string()), // (a boolean, bytes, a time…: INSERT's cast reads the text)
+    match (&t, inferred) {
+        // (a day too: INSERT's cast reads each way Postgres writes one; Arrow's reader refuses `1/5/2024`, and takes `2024-01-05 23:00:00-08` at UTC, a day late)
+        (D::Utf8 | D::LargeUtf8 | D::Utf8View | D::Date32, _) => (*inferred != D::Utf8).then(text),
+        (D::Timestamp(_, Some(_)), D::Timestamp(..)) => elsewhere.then(text),
+        (D::Timestamp(_, None), D::Timestamp(_, Some(_))) => Some(text()),
+        (D::Timestamp(..), D::Timestamp(..)) => None,
+        (t, _) if t.is_numeric() => (inferred != t).then(|| crate::answer::cast_named(table_type)),
+        (t, _) => (inferred != t && *inferred != D::Utf8).then(text), // (a boolean, bytes, a time…: INSERT's cast reads the text)
     }
 }
 
@@ -770,8 +789,8 @@ fn shown_file(lake: &Lake, url: &str) -> String { lake.inside(url).filter(|p| p.
 
 /// The columns a CSV file is read again with (`reader_query`'s `types`), by the file's own names: each whose table column
 /// `read_as` says to read as another type.
-fn typed_columns(given: &[(String, DataType)], names: &[String], table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    given.iter().zip(names).filter_map(|((file, inferred), table)| Some((file.clone(), read_as(table_types.get(table)?, inferred)?))).collect()
+fn typed_columns(given: &[(String, DataType)], names: &[String], table_types: &BTreeMap<String, String>, elsewhere: bool) -> Vec<(String, String)> {
+    given.iter().zip(names).filter_map(|((file, inferred), table)| Some((file.clone(), read_as(table_types.get(table)?, inferred, elsewhere)?))).collect()
 }
 
 /// A CSV value the reader refused (`22P02`, `22003`) with the file and the line its cell starts on (`casts::parse_refusal_in`).
@@ -828,17 +847,37 @@ async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialec
     };
     let Err(r) = read.await else { return e };
     let text = format!("{r:#}");
-    let line = match (dialect, crate::casts::refused_cell(&text, decimals)) {
-        (Some(dialect), Some((columns, value))) => line_of(lake, file, dialect, columns, &value, scope).await,
-        _ => None,
-    };
-    let place = match line {
-        Some(line) => format!("{}, line {line}", shown_file(lake, file)),
-        None => shown_file(lake, file), // (a refusal with no cell still names its file)
-    };
+    let place = place_of(lake, file, dialect, crate::casts::refused_cell(&text, decimals), scope).await;
     match crate::casts::parse_refusal_in(&text, &place) {
         Some(refusal) => anyhow::Error::from(refusal),
         None => e,
+    }
+}
+
+/// The value that INSERT's cast refused with `e`, as `casts::refused_cell` gives a reader's: its text, and the columns of `texts` whose types
+/// refuse that text with those words (the first such cell is a refused one, whichever of them it is in). No column where the words don't quote
+/// the text; None for any other error.
+fn refused_text(e: &anyhow::Error, texts: &[(usize, DataType)]) -> Option<(Vec<usize>, String)> {
+    let words = crate::codes::words(e);
+    if !texts.is_empty() && words.starts_with("time zone \"") {
+        return Some((vec![], String::new())); // (it quotes the zone, not the text it is in: the file, without a line)
+    }
+    let value = words.split_once('"')?.1.rsplit_once('"')?.0;
+    let one: datafusion::arrow::array::ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(vec![value]));
+    let refuses = |t: &DataType| crate::leaves::cast_as(&one, t, false).is_err_and(|e| crate::codes::words(&e.into()) == words);
+    let columns: Vec<usize> = texts.iter().filter(|(_, t)| refuses(t)).map(|(i, _)| *i).collect();
+    (!columns.is_empty()).then(|| (columns, value.to_string()))
+}
+
+/// Where a refused value is, as a person finds it: its file, and the line of `cell` when the file's bytes show it (`line_of`).
+async fn place_of(lake: &Lake, file: &str, dialect: Option<Dialect>, cell: Option<(Vec<usize>, String)>, scope: &crate::rights::Scope) -> String {
+    let line = match (dialect, cell) {
+        (Some(dialect), Some((columns, value))) => line_of(lake, file, dialect, columns, &value, scope).await,
+        _ => None,
+    };
+    match line {
+        Some(line) => format!("{}, line {line}", shown_file(lake, file)),
+        None => shown_file(lake, file), // (a refusal with no cell still names its file)
     }
 }
 
@@ -1223,25 +1262,51 @@ mod tests {
     use super::*;
 
     /// A CSV column is read as the table's type when the file's inferred type differs: VARCHAR for text, the integer's SQL
-    /// type for an integer, one digit more than a DECIMAL keeps, DATE, DOUBLE. A timestamp the file's text can't fit is text.
+    /// type for an integer, one digit more than a DECIMAL keeps, DOUBLE. A day, and a timestamp the file's text can't fit, are text.
     #[test]
     fn a_csv_column_is_read_as_its_table_type() {
-        assert_eq!(read_as("Utf8", &DataType::Int64), Some("VARCHAR".to_string()));
-        assert_eq!(read_as("Utf8", &DataType::Utf8), None);
-        assert_eq!(read_as("Int32", &DataType::Int64), Some("INT".to_string()));
-        assert_eq!(read_as("Int64", &DataType::Int64), None, "the same type: the same query");
-        assert_eq!(read_as("UInt8", &DataType::Float64), Some("TINYINT UNSIGNED".to_string()));
+        assert_eq!(read_as("Utf8", &DataType::Int64, false), Some("VARCHAR".to_string()));
+        assert_eq!(read_as("Utf8", &DataType::Utf8, false), None);
+        assert_eq!(read_as("Int32", &DataType::Int64, false), Some("INT".to_string()));
+        assert_eq!(read_as("Int64", &DataType::Int64, false), None, "the same type: the same query");
+        assert_eq!(read_as("UInt8", &DataType::Float64, false), Some("TINYINT UNSIGNED".to_string()));
         for inferred in [DataType::Float64, DataType::Int64, DataType::Utf8] {
-            assert_eq!(read_as("Decimal128(15, 2)", &inferred), Some("DECIMAL(15, 2)".to_string()), "every digit, rounded once");
+            assert_eq!(read_as("Decimal128(15, 2)", &inferred, false), Some("DECIMAL(15, 2)".to_string()), "every digit, rounded once");
         }
-        assert_eq!(read_as("Date32", &DataType::Date32), Some("DATE".to_string()), "asked for by name");
-        assert_eq!(read_as("Date32", &DataType::Utf8), Some("DATE".to_string()));
-        assert_eq!(read_as("Float64", &DataType::Int64), Some("DOUBLE".to_string()));
-        assert_eq!(read_as("Boolean", &DataType::Boolean), None);
-        assert_eq!(read_as("Boolean", &DataType::Int64), Some("VARCHAR".to_string()));
+        assert_eq!(read_as("Date32", &DataType::Date32, false), Some("VARCHAR".to_string()), "a later row may be 1/5/2024, or have a zone");
+        assert_eq!(read_as("Date32", &DataType::Utf8, false), None, "INSERT's cast reads it");
+        assert_eq!(read_as("Float64", &DataType::Int64, false), Some("DOUBLE".to_string()));
+        assert_eq!(read_as("Boolean", &DataType::Boolean, false), None);
+        assert_eq!(read_as("Boolean", &DataType::Int64, false), Some("VARCHAR".to_string()));
         let stamp = crate::answer::type_name(&DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None));
-        assert_eq!(read_as(&stamp, &DataType::Date32), Some("VARCHAR".to_string()));
-        assert_eq!(read_as(&stamp, &DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)), None);
+        assert_eq!(read_as(&stamp, &DataType::Date32, false), Some("VARCHAR".to_string()));
+        assert_eq!(read_as(&stamp, &DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None), false), None);
+        // (times: each its own text, where the file's type would move one)
+        let times = |zone: Option<&str>| DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Second, zone.map(Into::into));
+        let (zoned, plain) = (crate::answer::type_name(&times(Some("+00:00"))), crate::answer::type_name(&times(None)));
+        for (table, inferred, elsewhere, read) in [
+            (&zoned, times(None), true, true),
+            (&zoned, times(Some("+00:00")), true, true),
+            (&zoned, times(None), false, false),
+            (&plain, times(Some("+00:00")), false, true),
+            (&plain, times(None), true, false),
+            (&"Date32".to_string(), times(Some("+00:00")), false, true),
+        ] {
+            assert_eq!(read_as(table, &inferred, elsewhere), read.then(|| "VARCHAR".to_string()), "{table} from {inferred}, elsewhere {elsewhere}");
+        }
+    }
+
+    /// A text that INSERT's cast refused is looked for in the columns of the types that refuse it so: not in a text's or a
+    /// BOOLEAN's beside them, nor for an error that quotes no such text.
+    #[test]
+    fn a_refused_text_is_found_in_the_columns_that_refuse_it() {
+        let texts = [(1, DataType::Date32), (2, DataType::Boolean), (4, DataType::Date32)];
+        let said = |code, words: &str| refused_text(&crate::codes::coded(code, words), &texts);
+        assert_eq!(said("22008", "date/time field value out of range: \"2024-13-45\""), Some((vec![1, 4], "2024-13-45".to_string())));
+        assert_eq!(said("22P02", "invalid input syntax for type boolean: \"maybe\""), Some((vec![2], "maybe".to_string())));
+        assert_eq!(said("23514", "new row for relation \"t\" violates check constraint \"c\""), None);
+        assert_eq!(said("22003", "numeric field overflow"), None);
+        assert_eq!(said("22023", "time zone \"mars/base\" not recognized"), Some((vec![], String::new())), "its file alone");
     }
 
     /// A JSON key is read as its table's type where it holds numbers or the sample didn't show it; other keys are left as inferred.

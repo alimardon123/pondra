@@ -265,6 +265,11 @@
   "ordered": "2726171f29115c5f50997daee0f297daecd93f6583103c12c22d5c4aef0aed8a",
   "sorted": "278ac9f2db2682642853c4a4d5b69a95576ab635963d6c47374659bcd1a75156"
  },
+ "SELECT t.id, u.x FROM t LEFT JOIN LATERAL unnest(t.xs) AS u(x) ON u.x > 1": {
+  "count": 24004,
+  "ordered": "5e6ebbc4d86be999adf88112d9cc6ac07048e424c7f4ab8282d9140ebc6a86cb",
+  "sorted": "22847f965d93079b74fa8123517555451b3a6a3e25c40294af1ec57bbde31e35"
+ },
  "SELECT t.id, u.x FROM t, unnest(t.xs) AS u(x)": {
   "count": 60003,
   "ordered": "29d6accb559581ec8bd4e114b10e6b817f772671c3e3543fdba4c4e90d6e55a7",

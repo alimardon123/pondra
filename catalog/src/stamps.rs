@@ -74,6 +74,9 @@ pub const MOMENTS: usize = 100;
 /// there), and whether its files changed. How each version changed the table and whose it is (`moved`, `took`, `named`,
 /// `logged`) only where the lake is `format::TOLD` (`told_all`): a node from before drops them (12-07 audit M3).
 pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: u64, told_all: bool) -> bool {
+    if new.name_since.is_some() && !old.is_some_and(|o| (o.made, &o.marks, o.name_since) == (new.made, &new.marks, new.name_since)) {
+        new.held = c; // (it takes its name in this commit: another table had it or none, or a branch's REFRESH brings its base's rows)
+    }
     let old = old.filter(|o| o.made == new.made); // (a table made again under the name: none of the old one's past)
     if !new.changed || !new.key.is_empty() {
         new.torn = None; // (a branch without data, or a give-out: nothing of it is torn)
@@ -275,6 +278,40 @@ mod tests {
         let mut v: Vec<String> = files_at(m, c).expect("told").map(|f| f.path.clone()).collect();
         v.sort();
         v
+    }
+
+    /// Whose a name's rows are (`TableMeta::whose`): the table's as long as it has the name, whatever is written to it, and another's
+    /// once another took the name, or its rows (a branch's REFRESH), though the first gets it back at the same place in the log.
+    #[test]
+    fn a_name_taken_again_is_told_from_the_same_name_kept() {
+        let table = |marks: &str| {
+            let mut m = TableMeta::default();
+            (m.marks, m.made) = (Some(marks.into()), Some((1, 1)));
+            m
+        };
+        let (mut a, mut b) = (table("a"), table("b"));
+        stamp(None, &mut a, 2, 2, 0, true);
+        assert_eq!(a.whose().as_deref(), Some("a"), "made with its name");
+        let taken = |c: u64, new: &TableMeta, old: Option<&TableMeta>| {
+            let mut m = new.clone();
+            m.takes_name(7);
+            stamp(old, &mut m, c, 7, 0, true);
+            m
+        };
+        let first = a.clone();
+        (a, b) = (taken(8, &a, Some(&b)), taken(8, &b, Some(&a)));
+        (a, b) = (taken(9, &a, Some(&b)), taken(9, &b, Some(&a)));
+        assert!(a.marks == first.marks && a.whose().as_deref() == Some("a@9") && b.whose().as_deref() == Some("b@9"), "{:?} {:?}", a.whose(), b.whose());
+        let mut written = a.clone();
+        written.tiered = 12;
+        stamp(Some(&a), &mut written, 13, 12, 0, true);
+        assert_eq!(written.whose(), a.whose(), "a fold leaves it its name");
+        let mut again = written.clone();
+        again.takes_name(14);
+        stamp(Some(&written), &mut again, 15, 14, 0, true);
+        assert_eq!(again.whose().as_deref(), Some("a@15"), "a REFRESH");
+        again.marks = None;
+        assert_eq!(again.whose(), None, "made before 12-01");
     }
 
     /// A table whose changes are torn (`TableMeta::torn`) until a purge: the whole version W stays told, the torn versions

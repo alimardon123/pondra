@@ -1,0 +1,446 @@
+# A subquery's ORDER BY holds for what reads its rows in turn: a list, a text joined, a row's number, the first and the last
+statement ok
+CREATE TABLE scores (id INT PRIMARY KEY, team TEXT, name TEXT, points INT, at TIMESTAMP)
+
+statement ok
+INSERT INTO scores SELECT i, 'team ' || (i % 3), 'p' || ((i * 7919) % 1009), (i * 31) % 97, TIMESTAMP '2024-01-01' + i * INTERVAL '1 hour' FROM generate_series(1, 600) AS s(i)
+
+query T
+SELECT array_agg(points) FROM (SELECT DISTINCT points FROM scores WHERE points < 8 ORDER BY points DESC) q
+----
+[7, 6, 5, 4, 3, 2, 1, 0]
+
+query T
+SELECT string_agg(name, ', ') AS s FROM (SELECT name FROM scores WHERE id <= 9 ORDER BY points DESC, id) q
+----
+p550, p91, p641, p703, p244, p794, p856, p397, p947
+
+query TTII
+SELECT team, array_agg(name) AS names, count(*) AS n, sum(points) AS s FROM (SELECT * FROM scores WHERE id <= 12 ORDER BY points DESC) q GROUP BY team ORDER BY team
+----
+team 0 [p550, p91, p641, p182] 4 348
+team 1 [p856, p397, p947, p488] 4 100
+team 2 [p703, p244, p794, p335] 4 224
+
+query T
+WITH best AS (SELECT team, max(points) AS top, count(*) AS n FROM scores WHERE id < 80 GROUP BY team ORDER BY max(points), team DESC) SELECT string_agg(team || '=' || top, ';') FROM best
+----
+team 0=94;team 2=95;team 1=96
+
+query T
+SELECT string_agg(up, ',') FROM (SELECT upper(name) AS up, id FROM scores WHERE id BETWEEN 20 AND 26 ORDER BY lower(name) DESC) q WHERE id <> 22
+----
+P976,P823,P58,P517,P364,P211
+
+query T
+SELECT array_agg(x) FROM (SELECT x + 1 AS x FROM (SELECT points AS x FROM scores WHERE id < 8 ORDER BY id DESC) a) b
+----
+[24, 90, 59, 28, 94, 63, 32]
+
+# (Postgres 16 hands every aggregate the rows in the order the first asked for; DuckDB, and Postgres before 16, each its own)
+query TT
+SELECT array_agg(points ORDER BY id) AS own, array_agg(points) AS given FROM (SELECT id, points FROM scores WHERE id < 8 ORDER BY points) q
+----
+[31, 62, 93, 27, 58, 89, 23] [23, 27, 31, 58, 62, 89, 93]
+
+query TT
+SELECT array_agg(DISTINCT team) AS d, string_agg(team, '' ORDER BY team, id) AS o FROM (SELECT * FROM scores WHERE id < 7 ORDER BY id DESC) q
+----
+[team 0, team 1, team 2] team 0team 0team 1team 1team 2team 2
+
+query T
+SELECT jsonb_agg(q) FROM (SELECT id, points FROM scores WHERE id < 5 ORDER BY points DESC) q
+----
+[{"id": 3, "points": 93}, {"id": 2, "points": 62}, {"id": 1, "points": 31}, {"id": 4, "points": 27}]
+
+query T
+SELECT json_object_agg(name, points)::text FROM (SELECT name, points FROM scores WHERE id < 5 ORDER BY points DESC) q
+----
+{ "p550" : 93, "p703" : 62, "p856" : 31, "p397" : 27 }
+
+query TI
+SELECT array_agg(id) FILTER (WHERE id % 2 = 0) AS even, count(*) FROM (SELECT id FROM scores ORDER BY points, id LIMIT 12) q
+----
+[194, 388, 582, 72, 266, 460] 12
+
+query T
+SELECT array_agg(p) FROM (SELECT points AS p FROM scores ORDER BY points DESC NULLS LAST, id LIMIT 5 OFFSET 3) q
+----
+[96, 96, 96, 95, 95]
+
+query TT
+SELECT s.team, (SELECT string_agg(name, ' ') FROM (SELECT name FROM scores x WHERE x.id <= 9 ORDER BY name DESC) q) AS l FROM scores s WHERE id = 1
+----
+team 1 p947 p91 p856 p794 p703 p641 p550 p397 p244
+
+query T
+SELECT ARRAY(SELECT points FROM (SELECT DISTINCT points FROM scores WHERE points < 6 ORDER BY points DESC) q) AS a
+----
+[5, 4, 3, 2, 1, 0]
+
+# (the statement's own answer, through a filter, an expression, a LIMIT and a view)
+query I
+SELECT points FROM (SELECT DISTINCT points FROM scores WHERE points < 12 ORDER BY points DESC) q
+----
+11
+10
+9
+8
+7
+6
+5
+4
+3
+2
+1
+0
+
+query T
+SELECT n || '!' AS n FROM (SELECT name AS n, points FROM scores WHERE id < 200 ORDER BY points DESC, id) q WHERE points > 91
+----
+p211!
+p505!
+p422!
+p716!
+p633!
+p927!
+p550!
+p844!
+p129!
+p761!
+p46!
+
+query T
+SELECT name FROM (SELECT name FROM scores ORDER BY points DESC, id) q LIMIT 4
+----
+p211
+p505
+p799
+p84
+
+query II
+SELECT * FROM (SELECT * FROM (SELECT id, points FROM scores WHERE id < 6 ORDER BY points) a) b
+----
+4 27
+1 31
+5 58
+2 62
+3 93
+
+statement ok
+CREATE VIEW ranked AS SELECT id, name FROM scores WHERE id < 9 ORDER BY points DESC
+
+query T
+SELECT name FROM ranked
+----
+p550
+p91
+p703
+p244
+p794
+p856
+p397
+p947
+
+query T
+SELECT string_agg(name, ' ') FROM ranked
+----
+p550 p91 p703 p244 p794 p856 p397 p947
+
+query T
+SELECT array_agg(r.name) FROM ranked AS r(i, name) WHERE i <> 3
+----
+[p91, p703, p244, p794, p856, p397, p947]
+
+# (window functions with no order of their own; a ranking has none to tell)
+query II
+SELECT row_number() OVER () AS n, points FROM (SELECT DISTINCT points FROM scores WHERE points < 7 ORDER BY points DESC) q
+----
+1 6
+2 5
+3 4
+4 3
+5 2
+6 1
+7 0
+
+query IIIII
+SELECT lag(points) OVER () AS before, points, sum(points) OVER (ROWS UNBOUNDED PRECEDING) AS upto, count(*) OVER () AS n, rank() OVER () AS r FROM (SELECT DISTINCT points FROM scores WHERE points < 6 ORDER BY points) q
+----
+NULL 0 0 6 1
+0 1 1 6 1
+1 2 3 6 1
+2 3 6 6 1
+3 4 10 6 1
+4 5 15 6 1
+
+# (inside a partition too, where Postgres's own sort by the partition may mix rows that stand alike)
+query TII
+SELECT team, points, row_number() OVER (PARTITION BY team) AS n FROM (SELECT team, points FROM scores WHERE id < 10 ORDER BY points DESC) q ORDER BY team, n
+----
+team 0 93 1
+team 0 89 2
+team 0 85 3
+team 1 31 1
+team 1 27 2
+team 1 23 3
+team 2 62 1
+team 2 58 2
+team 2 54 3
+
+query TTI
+SELECT first_value(name) OVER () AS f, last_value(name) OVER () AS l, id FROM (SELECT name, id FROM scores WHERE id < 5 ORDER BY points DESC) q ORDER BY id
+----
+p550 p397 1
+p550 p397 2
+p550 p397 3
+p550 p397 4
+
+query T
+SELECT array_agg(n || ':' || p) FROM (SELECT row_number() OVER () AS n, p FROM (SELECT DISTINCT points AS p FROM scores WHERE points < 4 ORDER BY points DESC) a) b
+----
+[1:3, 2:2, 3:1, 4:0]
+
+# (nothing reads the order: the same sums, and a sort of its own)
+query IIT
+SELECT count(*), sum(points), max(name) FROM (SELECT * FROM scores ORDER BY at DESC) q
+----
+600 28872 p999
+
+query IT
+SELECT a.id, b.name FROM (SELECT * FROM scores WHERE id < 4 ORDER BY id DESC) a JOIN (SELECT * FROM scores ORDER BY name) b ON a.id = b.id ORDER BY a.id
+----
+1 p856
+2 p703
+3 p550
+
+query I
+SELECT id FROM scores WHERE id IN (SELECT id FROM (SELECT id FROM scores ORDER BY points DESC) q WHERE id < 4) ORDER BY id DESC
+----
+3
+2
+1
+
+query TT
+SELECT DISTINCT ON (team) team, name FROM (SELECT * FROM scores WHERE id < 30 ORDER BY team, points DESC, id) q ORDER BY team
+----
+team 0 p550
+team 1 p211
+team 2 p703
+
+statement ok
+DROP VIEW ranked
+
+statement ok
+DROP TABLE scores
+
+# (a DISTINCT list that says no order gives its values from the least to the greatest)
+statement ok
+CREATE TABLE dd (g INT, t TEXT, n INT, d DATE)
+
+statement ok
+INSERT INTO dd SELECT i % 3, 'v' || (i * 7 % 13), CASE WHEN i % 11 = 0 THEN NULL ELSE i * 5 % 17 END, DATE '2024-01-01' + (i * 3 % 7) FROM generate_series(1, 300) AS s(i)
+
+query T
+SELECT array_agg(DISTINCT n) FROM dd
+----
+[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, NULL]
+
+query ITIT
+SELECT g, string_agg(DISTINCT t, ',') AS ts, count(DISTINCT n) AS c, array_agg(DISTINCT d) FILTER (WHERE n < 4) AS ds FROM dd GROUP BY g ORDER BY g
+----
+0 v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 17 [2024-01-01, 2024-01-02, 2024-01-03, 2024-01-04, 2024-01-05, 2024-01-06, 2024-01-07]
+1 v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 17 [2024-01-01, 2024-01-02, 2024-01-03, 2024-01-04, 2024-01-05, 2024-01-06, 2024-01-07]
+2 v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 17 [2024-01-01, 2024-01-02, 2024-01-03, 2024-01-04, 2024-01-05, 2024-01-06, 2024-01-07]
+
+query TT
+SELECT string_agg(DISTINCT t, ',') AS some, string_agg(DISTINCT t, ',' ORDER BY t DESC) AS own FROM dd WHERE n < 5
+----
+v0,v1,v10,v11,v12,v2,v3,v4,v5,v6,v7,v8,v9 v9,v8,v7,v6,v5,v4,v3,v2,v12,v11,v10,v1,v0
+
+query T
+SELECT string_agg(DISTINCT t, ',') AS none FROM dd WHERE n > 90
+----
+NULL
+
+query T
+SELECT string_agg(DISTINCT NULLIF(t, t), ',') AS none FROM dd
+----
+NULL
+
+query I
+SELECT (array_agg(DISTINCT n))[2] AS second FROM dd HAVING count(*) > 5
+----
+1
+
+# (an item of an aggregated list: a DISTINCT one's own, and a place worked out from the group)
+query III
+SELECT (array_agg(DISTINCT n ORDER BY n))[4] AS a, (array_agg(DISTINCT n ORDER BY n DESC NULLS LAST) FILTER (WHERE n < 9))[3] AS b, (array_agg(n ORDER BY n, d))[2] AS c FROM dd
+----
+3 6 0
+
+query III
+SELECT g, (array_agg(DISTINCT n ORDER BY n))[g + 2] AS a, (array_agg(DISTINCT t ORDER BY t))[count(*) / 50] AS b FROM dd GROUP BY g ORDER BY g
+----
+0 1 v1
+1 2 v1
+2 3 v1
+
+query I
+SELECT (array_agg(n ORDER BY n))[0] AS none FROM dd
+----
+NULL
+
+statement ok
+DROP TABLE dd
+
+# (through a UNION ALL, an unnest and a DISTINCT ON; and an unnest beside the ORDER BY of its own query)
+statement ok
+CREATE TABLE lists (id INT PRIMARY KEY, l INT[], g INT)
+
+statement ok
+INSERT INTO lists VALUES (3, ARRAY[3, 1, 2], 1), (1, ARRAY[5], 1), (2, ARRAY[9, 8], 2), (4, NULL, 2), (5, ARRAY[]::INT[], 3)
+
+query T
+SELECT array_agg(x) FROM (SELECT unnest(l) AS x FROM (SELECT * FROM lists ORDER BY id) q) z
+----
+[5, 9, 8, 3, 1, 2]
+
+query T
+SELECT array_agg(x) FROM (SELECT unnest(l) AS x, id FROM lists ORDER BY id DESC) z
+----
+[3, 1, 2, 9, 8, 5]
+
+query II
+SELECT id, unnest(l) AS x FROM lists ORDER BY id
+----
+1 5
+2 9
+2 8
+3 3
+3 1
+3 2
+
+query I
+SELECT unnest(l) AS x FROM lists ORDER BY id DESC
+----
+3
+1
+2
+9
+8
+5
+
+query II
+SELECT unnest(l) AS x, id FROM lists ORDER BY g, id DESC LIMIT 4
+----
+3 3
+1 3
+2 3
+5 1
+
+query T
+SELECT array_agg(x) FROM (SELECT x FROM (SELECT id AS x FROM lists ORDER BY id DESC) a UNION ALL SELECT x FROM (SELECT id * 10 AS x FROM lists ORDER BY g DESC, id) b) q
+----
+[5, 4, 3, 2, 1, 50, 20, 40, 10, 30]
+
+query T
+SELECT array_agg(id) FROM (SELECT DISTINCT ON (g) g, id FROM lists ORDER BY g DESC, id DESC) q
+----
+[5, 4, 3]
+
+query B
+SELECT n = 0 AS kept FROM (SELECT count(*) FILTER (WHERE a <> b) AS n FROM (SELECT unnest(array_agg(x)) AS a, unnest(array_agg(y)) AS b FROM (SELECT x, row_number() OVER (ORDER BY x) AS y FROM generate_series(1, 30000) AS s(x)) q) z) w
+----
+true
+
+statement ok
+DROP TABLE lists
+
+# (a DISTINCT ON's own ORDER BY is its rows' order, over more groups than come out in turn by luck)
+statement ok
+CREATE TABLE ko (id INT, g INT)
+
+statement ok
+INSERT INTO ko SELECT i, (i * 7919) % 211 FROM generate_series(1, 2000) AS s(i)
+
+query T
+SELECT md5(string_agg(id::text, ',')) FROM (SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC) q
+----
+403e18d37f877315620b9ad801a50fa5
+
+query T
+SELECT md5(string_agg(g::text, ',')) FROM (SELECT DISTINCT ON (g) g, id FROM ko ORDER BY g, id) q
+----
+012acb65e1436a52f15ee1b49fa220c7
+
+query II
+SELECT id, g FROM (SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC) q LIMIT 3
+----
+1980 210
+1850 209
+1931 208
+
+query III
+SELECT id, g, row_number() OVER () AS n FROM (SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC) q LIMIT 3
+----
+1980 210 1
+1850 209 2
+1931 208 3
+
+query II
+SELECT DISTINCT ON (g) id, g FROM ko ORDER BY g DESC, id DESC LIMIT 3
+----
+1980 210
+1850 209
+1931 208
+
+# (an unnest over ordered rows, its answer the statement's own)
+statement ok
+CREATE TABLE kl (id INT, l INT[])
+
+statement ok
+INSERT INTO kl VALUES (1, ARRAY[1, 2]), (2, ARRAY[3]), (3, ARRAY[]::INT[]), (4, ARRAY[9, 7, 8]), (5, NULL), (6, ARRAY[4, 4])
+
+query I
+SELECT unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q
+----
+4
+4
+9
+7
+8
+3
+1
+2
+
+query II
+SELECT id, unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q WHERE id <> 2
+----
+6 4
+6 4
+4 9
+4 7
+4 8
+1 1
+1 2
+
+query I
+SELECT unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q LIMIT 4
+----
+4
+4
+9
+7
+
+query I
+SELECT x + 1 AS y FROM (SELECT unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id DESC) q) z
+----
+5
+5
+10
+8
+9
+4
+2
+3

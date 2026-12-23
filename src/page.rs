@@ -319,7 +319,7 @@ fn refused_by_constraint(answer: &Answer) -> bool {
 
 /// The sequence a DEFAULT `nextval('s')` counts in, as `rules::create::identity_default` writes it; None for any other DEFAULT.
 fn sequence_of(default: &str) -> Option<String> {
-    Some(default.strip_prefix("nextval('")?.strip_suffix("')")?.replace("''", "'"))
+    Some(crate::text::object_of(&default.strip_prefix("nextval('")?.strip_suffix("')")?.replace("''", "'")))
 }
 
 /// An entity tag as HTTP sends it: quoted.
@@ -1082,7 +1082,7 @@ async fn joined_part(lake: &crate::store::Lake, sql: &str, format_query: String,
         }
         match crate::set::statement(lake, sql, &crate::rights::Scope::nothing()).await? { // (an EXECUTE: it plans nothing here)
             crate::set::Done::Run(run) => run,
-            crate::set::Done::Said(_) => return Ok(Routed::Lake),
+            crate::set::Done::Said(_) | crate::set::Done::Lock { .. } | crate::set::Done::Constraints { .. } => return Ok(Routed::Lake),
         }
     } else if crate::vars::change(sql).is_some() {
         return Ok(Routed::Lake); // (a variable's: the lake's)

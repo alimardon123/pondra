@@ -585,7 +585,7 @@ async fn append(app: &App, producer: &str, seq: u64, lines: &[Line], made: &mut 
         int(&|l| l.peak_memory),
     ];
     let batch = RecordBatch::try_new(schema, columns)?;
-    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false, for_table: None, by: None }, batch).await?;
+    app.log()?.append(TABLE.into(), crate::log::Src { producer: producer.into(), seq, prev: None, door: false, for_table: None, by: None, keys: None }, batch).await?;
     Ok(())
 }
 
@@ -1067,20 +1067,20 @@ async fn values(app: &App, task: &Task, given: HashMap<String, serde_json::Value
     out
 }
 
-/// The parameters a graph's values may give: those the task `name` and the tasks after it, through any number of steps, declare
-/// or use (in their SQL or their `WHEN`). A run's values go to the whole graph (`tools/harness.py`'s `tasks()`).
+/// The task `name` and the tasks after it, through any number of steps: what a run of it runs.
+fn graph<'a>(all: &'a [(String, Task)], name: &str) -> Vec<&'a Task> {
+    let mut names = vec![name.to_string()];
+    while let Some((n, _)) = all.iter().find(|(n, t)| !names.contains(n) && t.after.iter().any(|a| names.contains(a))) {
+        names.push(n.clone());
+    }
+    all.iter().filter(|(n, _)| names.contains(n)).map(|(_, t)| t).collect()
+}
+
+/// The parameters a graph's values may give: those its tasks (`graph`) declare or use (in their SQL or their `WHEN`). A run's
+/// values go to the whole graph (`tools/harness.py`'s `tasks()`).
 fn graph_params(all: &[(String, Task)], name: &str) -> Vec<String> {
-    let mut graph = vec![name.to_string()];
-    while let Some((n, _)) = all.iter().find(|(n, t)| !graph.contains(n) && t.after.iter().any(|a| graph.contains(a))) {
-        graph.push(n.clone());
-    }
-    let mut out = vec![];
-    for (_, t) in all.iter().filter(|(n, _)| graph.contains(n)) {
-        for text in std::iter::once(t.sql.as_str()).chain(t.when.as_deref()) {
-            out.extend(crate::vars::parameters(text).into_iter().map(|p| p.name));
-        }
-    }
-    out
+    let texts = graph(all, name).into_iter().flat_map(|t| std::iter::once(t.sql.as_str()).chain(t.when.as_deref()));
+    texts.flat_map(crate::vars::parameters).map(|p| p.name).collect()
 }
 
 /// `EXECUTE TASK name (…)`: its values worked out once, here, as the caller, then the leader
@@ -1124,7 +1124,10 @@ pub async fn execute_task(lake: &Lake, name: &str, params: HashMap<String, serde
     if let Some(t) = last.as_ref().filter(|t| !t.done) {
         return Err(crate::codes::coded("55006", format!("task {name} is running (run task-{name}-{}): EXECUTE TASK once it ends", t.at)));
     }
-    let at = now_ms().max(last.map_or(0, |t| t.at + 1));
+    // (past the making of each task of its graph, which count their runs from it (`due`): one made in this same millisecond, or by
+    // a leader whose clock was ahead, waited for ever for the run that asked for it)
+    let made = graph(&tasks(lake).await?, &name).into_iter().map(counts_from).max().unwrap_or(0);
+    let at = now_ms().max(made + 1).max(last.map_or(0, |t| t.at + 1));
     // (the leader's own context, as `create_task`'s: a forwarded EXECUTE is none of the owner's)
     let mut tick = Tick { at, params, asked: true, ..Default::default() };
     tick.owner = crate::ext::owner().then(|| signed(lake, &tick.what(&name))).flatten();
@@ -1363,7 +1366,7 @@ async fn run_tick(app: &App, name: &str, task: &Task, tick: Tick, parent: Option
                 let go = CALLER.scope(caller.clone(), crate::statement::run_rows(app, req, crate::statement::How { job: Some(&job), ..crate::statement::How::NONE }, who.clone()));
                 let (out, said) = crate::routines::with_notices(async {
                     match task.with.timeout {
-                        Some(s) => tokio::time::timeout(Duration::from_secs(s), go).await.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {s} s"))),
+                        Some(s) => crate::landing::unless(crate::landing::Landing::inside(), Box::pin(go), tokio::time::sleep(Duration::from_secs(s))).await.unwrap_or_else(|| Err(anyhow::anyhow!("timed out after {s} s"))),
                         None => go.await,
                     }
                 })
@@ -1727,7 +1730,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         (_, "macro") => "macro",
         _ => "function",
     };
-    let arguments = |r: &Routine| r.params.iter().map(|p| [Some(p.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())), p.ty.as_deref(), p.default.as_ref().map(|_| "DEFAULT"), p.default.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
+    let arguments = |r: &Routine| r.params.iter().map(|p| [p.named(), p.ty.as_deref(), p.default.as_ref().map(|_| "DEFAULT"), p.default.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ");
     let routines = RecordBatch::try_from_iter(vec![
         ("name", r(&|n, _| Some(n.to_string()))),
         ("kind", r(&|_, r| Some(kind(r).to_string()))),

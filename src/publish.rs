@@ -10,6 +10,7 @@
 //! as `pondra.parts` does (`find::parts`), so a column it may not read, or a key or link written in code it may not see,
 //! is not drawn either. Keys and links are read from their definitions as `pondra.parts` writes them.
 
+use pondra_base::sorts::Sorts;
 use crate::find::PartRow;
 use crate::objects::{Object, Publisher};
 use crate::rights::Scope;
@@ -149,7 +150,7 @@ pub async fn model(lake: &Lake, o: &Object, scope: &Scope, full: bool) -> Result
 /// The model of a schema's relations and their parts: what `model` reads, kept apart so it is tested alone.
 pub fn model_of(lake: &str, schema: &str, relations: &[Object], parts: &[PartRow]) -> Model {
     let mut entities: Vec<Entity> = relations.iter().map(|r| Entity { name: r.name.clone(), kind: r.kind.to_string(), comment: r.comment.clone(), about: r.about.clone(), ..Entity::default() }).collect();
-    entities.sort_by(|a, b| a.name.cmp(&b.name));
+    entities.order_by(|a, b| a.name.cmp(&b.name));
     let mut questions = vec![];
     let names: BTreeSet<String> = entities.iter().map(|e| e.name.clone()).collect();
     for p in parts {

@@ -52,6 +52,15 @@ pub struct Parts {
     pub tables: Arc<tokio::sync::Mutex<crate::tier::Tables>>, // what this node knows of each table: for the leader's tiering rounds and /metrics (`tier::refresh`)
     pub log_pass: Arc<tokio::sync::Mutex<crate::tier::LogPass>>, // the log as far as the leader's last round read it (`tier::LogPass`)
     pub merging: Arc<tokio::sync::Mutex<()>>, // held by a compaction step's merges, run outside the lake's lock: one step's at a time (`App::compact_step`)
+    pub turns: &'static Turns,       // what its queries wait for (`turns`)
+    pub folding: Arc<tokio::sync::Mutex<()>>, // held by a tier step, whose folds run outside the lake's lock: one step at a time (`App::tier_step`)
+}
+
+/// What a tier step has to do (`App::due`): the tables it folds, each after its tombstones where the log holds some (their
+/// table, first), and those it purges.
+struct Due {
+    folds: Vec<(Option<String>, String)>,
+    purges: Vec<String>,
 }
 
 /// Recent query results. By default a result is reused only while what it was made from is as it was (`KeptBy`: the
@@ -148,8 +157,8 @@ impl App {
 }
 
 tokio::task_local! {
-    /// Set while this task holds one of the node's query turns (`App::query_listed`).
-    static TURN: ();
+    /// The query turn of the statement this task runs (`App::query_listed`).
+    static TURN: Turn;
     /// Set around the query whose answer a door sends back (`answering`).
     static ANSWERING: ();
 }
@@ -174,26 +183,84 @@ pub fn cut(batches: Vec<RecordBatch>, cap: Option<u64>) -> anyhow::Result<(Vec<R
 /// they asked, and a query that waits `PONDRA_QUEUE_SECS` (60) for one is refused (53300). Without
 /// them a burst of clients ran at once, and the memory they used was DataFusion's to count only in
 /// part (see `query::collect`), so the node could run out of it.
-struct Turns {
+pub struct Turns {
     turns: tokio::sync::Semaphore,
     most: usize,
     wait: Duration,
 }
 
-static TURNS: std::sync::LazyLock<Turns> = std::sync::LazyLock::new(|| {
-    let most = crate::env::value::<usize>("PONDRA_QUERIES").max(1);
-    Turns { turns: tokio::sync::Semaphore::new(most), most, wait: crate::env::secs("PONDRA_QUEUE_SECS") }
-});
+static TURNS: std::sync::LazyLock<Turns> = std::sync::LazyLock::new(|| Turns::new(crate::env::value("PONDRA_QUERIES")));
 
-/// A turn for one query, once it is its turn (in line, counted as waiting), or 53300.
-async fn turn() -> anyhow::Result<(tokio::sync::SemaphorePermit<'static>, crate::metrics::Now)> {
-    let waiting = crate::metrics::Now::new(&crate::metrics::WAITING);
-    let got = tokio::time::timeout(TURNS.wait, TURNS.turns.acquire()).await;
-    drop(waiting);
-    match got {
-        Ok(Ok(permit)) => Ok((permit, crate::metrics::Now::new(&crate::metrics::RUNNING))),
-        _ => Err(crate::codes::coded("53300", format!("this node is running {} queries, its most at once (PONDRA_QUERIES): try again, or ask another node", TURNS.most))),
+/// The turns `node`'s queries take: its process's, whose nodes share the memory they use.
+#[cfg_attr(not(test), allow(unused_variables))]
+pub fn turns(node: &crate::node_state::NodeState) -> &'static Turns {
+    #[cfg(test)] // (a test's node told how many has its own: a test that takes them all would hold up the others in its process)
+    if let Some(most) = node.settings.parse("PONDRA_QUERIES") {
+        return Box::leak(Box::new(Turns::new(most)));
     }
+    &TURNS
+}
+
+/// A turn taken: its place among those that run, and in the gauge that counts them.
+type Taken = (tokio::sync::SemaphorePermit<'static>, crate::metrics::Now);
+
+impl Turns {
+    fn new(most: usize) -> Turns {
+        let most = most.max(1);
+        Turns { turns: tokio::sync::Semaphore::new(most), most, wait: crate::env::secs("PONDRA_QUEUE_SECS") }
+    }
+
+    /// A turn for one query, once it is its turn (in line, counted as waiting), or 53300 past `most`. The line is in the order
+    /// they came, so one that waits for as long as it takes (None) isn't kept out by those that come after it.
+    async fn turn(&'static self, most: Option<Duration>) -> anyhow::Result<Taken> {
+        let waiting = crate::metrics::Now::new(&crate::metrics::WAITING);
+        let got = match most {
+            Some(most) => tokio::time::timeout(most, self.turns.acquire()).await,
+            None => Ok(self.turns.acquire().await),
+        };
+        drop(waiting);
+        match got {
+            Ok(Ok(permit)) => Ok((permit, crate::metrics::Now::new(&crate::metrics::RUNNING))),
+            _ => Err(crate::codes::coded("53300", format!("this node is running {} queries, its most at once (PONDRA_QUERIES): try again, or ask another node", self.most))),
+        }
+    }
+}
+
+/// One query's turn, from its start until its answer is handed over whole. It is let go of while nobody takes that answer
+/// (`rests`: a portal read in part, a client that stopped reading), for the query runs nothing then: sixteen such portals
+/// kept every other client of a node waiting.
+struct Turn {
+    of: &'static Turns,
+    taken: std::sync::Mutex<Option<Taken>>, // (None: it rests)
+}
+
+impl Turn {
+    fn taken(&self) -> std::sync::MutexGuard<'_, Option<Taken>> { self.taken.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+/// How long a door may take none of an answer before its query's turn goes to the next in line: longer than a client that
+/// reads is between two pieces, so its query stands in line once.
+const RESTS_AFTER: Duration = Duration::from_secs(1);
+
+/// `wait`, for its door to take more of the answer of the query this task runs: past `RESTS_AFTER` with its turn let go of.
+pub async fn rests<T>(wait: impl std::future::Future<Output = T>) -> T {
+    let mut wait = std::pin::pin!(wait);
+    if let Ok(taken) = tokio::time::timeout(RESTS_AFTER, wait.as_mut()).await {
+        return taken;
+    }
+    let _ = TURN.try_with(|t| t.taken().take());
+    wait.await
+}
+
+/// Takes a turn again for the query this task runs, where it let go of its own (`rests`): in line as any other, before more
+/// of its plan runs, but never refused one: its client has rows of it, and its own timeout, a cancel or its client's going
+/// ends the wait.
+pub async fn goes_on() -> anyhow::Result<()> {
+    if let Ok(Some(turns)) = TURN.try_with(|t| t.taken().is_none().then_some(t.of)) {
+        let taken = turns.turn(None).await?;
+        TURN.with(|t| *t.taken() = Some(taken));
+    }
+    Ok(())
 }
 
 /// Each table's job, four at a time: the answers of those that worked, and a line for `failed`
@@ -239,7 +306,7 @@ fn catalog_reads(query: &str) -> (bool, bool) { crate::pg_catalog::reads(query) 
 
 /// The words that make an answer move, as `moves` finds them: the clock, by its names in other databases too, random values, the session's user, sequences, the
 /// catalog's views that change without a commit. A word that is one of a longer name's end (`mynow()`) isn't one.
-const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "get_current_time(", "localtime", "getdate(", "sysdatetime(", "curdate(", "unix_timestamp()", "ago(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "get_current_time(", "localtime", "getdate(", "sysdatetime(", "curdate(", "unix_timestamp()", "ago(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "lastval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
 
 /// Does `text` name a word that makes its answer move (`MOVING`), an `AT (OFFSET => …)` (a moment that moves: n seconds before
 /// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
@@ -324,7 +391,7 @@ impl App {
         if crate::query::sent() {
             return Some(Why::Sent);
         }
-        if crate::lists::now(query) {
+        if crate::lists::of_a_node(query) {
             return Some(Why::ListNow);
         }
         if crate::temp::mentioned(query) {
@@ -348,7 +415,7 @@ impl App {
         if crate::txn::open() {
             return Some(Why::Txn);
         }
-        if crate::set::any() {
+        if crate::spmd::keeps_session(&self.lake).await {
             return Some(Why::Settings);
         }
         if crate::vars::mentioned(query) {
@@ -409,15 +476,15 @@ impl App {
         said.unwrap_or_else(|e| crate::guard::Choice::here(crate::guard::Why::Failed(format!("{e:#}"))))
     }
 
-    /// A query on one of the node's turns (`TURNS`): a query run inside another one this task runs
+    /// A query on one of the node's turns (`Turns`): a query run inside another one this task runs
     /// (a procedure's, a view's) is served by the turn its caller holds, never waiting for one.
     /// `tree`: `query`'s parse, when the caller has it (`query_front`); `params`: its placeholders' values (`engine::bound`).
     async fn query_listed(&self, query: &str, tree: Option<&crate::context::Parsed>, params: &crate::engine::Params, spread: Option<&str>, files: bool, scope: &crate::rights::Scope) -> anyhow::Result<Vec<RecordBatch>> {
         if TURN.try_with(|_| ()).is_ok() {
             return self.run_query(query, tree, params, spread, files, false, scope).await; // (a query inside another one: never the door's answer)
         }
-        let _turn = turn().await?; // (held until the answer is made)
-        TURN.scope((), self.run_query(query, tree, params, spread, files, true, scope)).await
+        let taken = std::sync::Mutex::new(Some(self.turns.turn(Some(self.turns.wait)).await?));
+        TURN.scope(Turn { of: self.turns, taken }, self.run_query(query, tree, params, spread, files, true, scope)).await
     }
 
     /// `top`: the query a door sent (it took a turn), whose answer may go to the door in pieces (`query::collect_or_send`).
@@ -492,7 +559,7 @@ impl App {
                 crate::query::mark("parsed to logical plan");
                 let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
                 let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
-                let logical = state.optimize(&logical)?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
+                let logical = state.optimize(&logical).map_err(|e| crate::query::said(&state, e))?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
                 crate::query::mark("optimized plan");
                 let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
                 crate::query::mark("physical plan");
@@ -600,12 +667,19 @@ impl App {
     }
 
     /// Table `table`'s entry once none of its changed rows waits in its files (`tier::whole`), as a door that hands its files to
-    /// other engines asks for it: on the leader, under the lake's lock, else asked of the leader (`/cluster/whole`). `null`: no
-    /// such table.
+    /// other engines asks for it: on the leader, under the lake's lock, else asked of the leader (`/cluster/whole`). While a tier
+    /// step folds, a table whose files are whole yet is given as it is, only older, and is purged each step from then on
+    /// (`tier::ask`): an ask that folded it too, under the lock, would throw the step's fold away. `null`: no such table.
     #[cfg(feature = "doors")]
     pub async fn made_whole(&self, table: String) -> anyhow::Result<Value> {
         if self.seq.is_none() {
             return crate::write::post(&self.lake.node, &self.members.leader().addr, &crate::write::Request::Whole(table)).await;
+        }
+        if self.folding.try_lock().is_err() {
+            if let Some(meta) = self.lake.cat.get::<TableMeta>(&crate::store::table_key(&table)).await?.filter(|m| m.torn.is_none()) {
+                crate::tier::ask(&self.lake, &table)?;
+                return Ok(serde_json::to_value(meta)?);
+            }
         }
         let _upkeep = self.upkeep().await;
         let nodes = self.workers();
@@ -680,8 +754,9 @@ impl App {
         }
         retention.last.store(now, std::sync::atomic::Ordering::Relaxed);
         crate::tier::refresh(&self.lake, &self.tables).await?; // (the round's briefs, as of now: what it tiered and merged)
+        let mut pass = self.log_pass.lock().await;
         let briefs = self.tables.lock().await.clone();
-        crate::tier::expire_with(&self.lake, self.retain_ms, &briefs, Some(&mut *self.log_pass.lock().await)).await
+        crate::tier::expire_with(&self.lake, self.retain_ms, &briefs, Some(&mut *pass)).await
     }
 
     /// What changed published for other engines (`outside::publish_all`), under the lake's lock its caller holds
@@ -696,70 +771,82 @@ impl App {
 
     /// The tier step (`tier_all`'s first; the job kinds `tiering` and `tiering backlog`): the tables with at least `min_rows`
     /// rows in the log (0: all of them) tiered, the changed rows of those whose purge is due out of their files, and what
-    /// changed published for other engines, under one hold of the lake's lock: other engines see a row about 30 ms after
-    /// its ack (freshness.py). `leave`: a table being merged (`tier::being_merged`) is left to the next step where this one
-    /// would let its merge go: not purged, and not folded where its folds shadow its older files or its purge is due (the
-    /// paced `tiering` kind's). Without it (`tier_all`, the backlog kind) none is left out, and a merge it lets go goes
-    /// again. A backup tends its clones' pins instead (`backup::tend`). Returns the rows tiered, and how long the tiering
-    /// and purges took and then the publish, for the slow lines.
+    /// changed published for other engines (which see a row about 30 ms after its ack: freshness.py). The folds run outside
+    /// the lake's lock, taken only to land each (`tier::tier_table`), so no write waits for one, but past `--backlog`, when
+    /// every write is to (`log::Pace`); then the purges and the publish under one hold of it (a table between its fold and its
+    /// purge is torn, and no other engine is told of it: `TableMeta::torn`). One step at a time (`folding`). `leave`: a table
+    /// being merged (`tier::being_merged`) is left to the next step where this one would let its merge go: not purged, and not
+    /// folded where its folds shadow its older files or its purge is due (the paced `tiering` kind's). Without it (`tier_all`,
+    /// the backlog kind) none is left out, and a merge it lets go goes again. A backup tends its clones' pins instead
+    /// (`backup::tend`). Returns the rows tiered, and how long the tiering and purges took and then the publish, for the slow
+    /// lines.
     async fn tier_step(&self, min_rows: u64, leave: bool, failed: &mut Vec<String>) -> anyhow::Result<(u64, Duration, Duration)> {
         if crate::backup::frozen(&self.lake) {
             return crate::backup::tend(&self.lake).await.map(|_| (0, Duration::ZERO, Duration::ZERO)); // (its tables never change: only its clones' pins are kept)
         }
-        crate::tier::refresh(&self.lake, &self.tables).await?; // (what changed since the last round, before the lock: `tier::refresh`)
-        let _upkeep = self.upkeep().await;
+        let _folding = self.folding.lock().await;
         let start = crate::clock::Instant::now();
-        let hwm = *self.lake.hwm.borrow();
-        let backlog = {
-            // (each table's rows after its own mark: an idle table keeps an old one, `tier::expire`. Of the log, what the
-            // last round's pass didn't read: `tier::LogPass`)
-            let tables = self.tables.lock().await;
-            self.log_pass.lock().await.waiting(&self.lake, &tables, hwm).await?
-        };
-        let nodes = &self.workers();
-        let being = crate::tier::being_merged(&self.lake)?; // (read under the lock: a merge that swapped or was let go is out of it)
-        // (a table's tombstones, where the log holds some, are tiered with it, whatever `min_rows`, and before it: `tier_table`)
-        let olds = |t: &str| Some(crate::sys::deleted(t)).filter(|d| backlog.get(d).is_some_and(|rows| *rows > 0));
-        let (busy, changed) = {
-            let tables = self.tables.lock().await;
-            // Up to 4 tables at once: on object storage each round is a few storage round trips, so
-            // tables side by side finish in the time of one (memory stays bounded: ≤4M rows a job).
-            let busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
-            // (tables whose changed rows may wait in files: `tier::purge` says whether it's time. Those whose tombstones were
-            // tiered since their last purge, or are this round; one whose purges settle (`tier::Brief::settles`), or whose
-            // purged tombstones' files are past its retention while it has some (`kept_until`). Not every changed table every
-            // round: an idle one's mark stays, `tier::expire`)
-            let now = crate::log::now_ms();
-            let due = |t: &str, b: &crate::tier::Brief| {
-                let d = tables.get(&crate::sys::deleted(t));
-                busy.contains(&crate::sys::deleted(t))
-                    || olds(t).is_some() && busy.iter().any(|b| b == t)
-                    || d.is_some_and(|d| b.purged < d.tiered)
-                    || b.settles.is_some_and(|at| now >= at + self.retain_ms)
-                    || b.kept_until.is_some_and(|at| now >= at) && d.is_some_and(|d| d.inline + d.sealed > 0)
-            };
-            let due_now: Vec<String> = tables.iter().filter(|(t, b)| b.changed && due(t, b)).map(|(t, _)| t.clone()).collect();
-            // (`leave`: a table being merged is left out where this step would let its merge go: its fold where its folds
-            // shadow its older files or its purge is due, and its purge always, here, unless its fold is this step's)
-            let mut busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || due_now.contains(t)))).collect();
-            let with: std::collections::HashSet<String> = busy.iter().filter_map(|t| olds(t)).collect();
-            busy.retain(|t| !with.contains(t)); // (tombstones that go with their table)
-            let changed: Vec<String> = due_now.into_iter().filter(|t| !being.contains(t) || (!leave && busy.contains(t))).collect();
-            (busy, changed)
-        };
-        if busy.is_empty() && changed.is_empty() {
-            return Ok((0, Duration::ZERO, Duration::ZERO)); // (the pressure check, most of the time: don't hold the lock for nothing)
+        let (hwm, nodes) = (*self.lake.hwm.borrow(), &self.workers());
+        let mut first = self.due(min_rows, leave, hwm, &[]).await?;
+        if first.folds.is_empty() && first.purges.is_empty() {
+            return Ok((0, Duration::ZERO, Duration::ZERO)); // (the pressure check, most of the time: the lock isn't taken for nothing)
         }
-        // Each table's work is its own: one that fails (rows its files can't hold, say) is named
-        // once the step is done, and stops no other table's.
-        let per_table: Vec<_> = busy.iter().map(|t| async move { (t, self.tier_one(olds(t), t, hwm, nodes).await) }).collect();
-        let rows: u64 = each(per_table, failed).await.iter().sum();
+        if self.seq.as_ref().is_some_and(|s| s.behind(&self.lake)) {
+            first.folds.clear(); // (tiering is behind its writers: they wait for its folds, under the lock: `log::Pace`)
+        }
+        // Up to 4 tables at once: on object storage each round is a few storage round trips, so tables side by side finish in
+        // the time of one (memory stays bounded: `tier::FOLD_ROWS` a job). Each table's work is its own: one that fails (rows
+        // its files can't hold, say) is named once the step is done, and stops no other table's.
+        let folds: Vec<_> = first.folds.iter().map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, Some(&self.lock)).await) }).collect();
+        let mut rows: u64 = each(folds, failed).await.iter().sum();
+        let _upkeep = self.upkeep().await;
+        let folded: Vec<String> = first.folds.into_iter().map(|(_, t)| t).collect();
+        let due = self.due(min_rows, leave, hwm, &folded).await?; // (as of those folds, and of the merges that swapped or were let go: read under the lock)
+        // (those not folded above: tiering is behind)
+        let held: Vec<_> = due.folds.iter().filter(|(_, t)| !folded.contains(t)).map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, None).await) }).collect();
+        rows += each(held, failed).await.iter().sum::<u64>();
         // Changed rows out of the files (published tables: before they are published).
-        let purge: Vec<_> = changed.iter().map(|t| async move { (t, crate::tier::purge(&self.lake, t, nodes, self.members.me(), self.retain_ms, false).await) }).collect();
+        let purge: Vec<_> = due.purges.iter().map(|t| async move { (t, crate::tier::purge(&self.lake, t, nodes, self.members.me(), self.retain_ms, false).await) }).collect();
         each(purge, failed).await;
         let tiered = start.elapsed();
         self.publish(failed).await; // what other engines read, as soon as it's tiered
         Ok((rows, tiered, start.elapsed() - tiered))
+    }
+
+    /// What a tier step has to do (`tier_step`, which says what `min_rows` and `leave` are), its briefs brought up to date
+    /// first (`tier::refresh`): the log's rows are counted up to segment `hwm`. `folded`: the tables it folded already.
+    async fn due(&self, min_rows: u64, leave: bool, hwm: u64, folded: &[String]) -> anyhow::Result<Due> {
+        crate::tier::refresh(&self.lake, &self.tables).await?;
+        let being = crate::tier::being_merged(&self.lake)?;
+        let mut pass = self.log_pass.lock().await; // (before the briefs, which `/metrics` reads too: `retain` keeps it while it deletes)
+        let tables = self.tables.lock().await;
+        // (each table's rows after its own mark: an idle table keeps an old one, `tier::expire`. Of the log, what the
+        // last round's pass didn't read: `tier::LogPass`)
+        let backlog = pass.waiting(&self.lake, &tables, hwm).await?;
+        let busy: Vec<String> = backlog.iter().filter(|(t, rows)| **rows >= min_rows && tables.contains_key(*t)).map(|(t, _)| t.clone()).collect();
+        // (a table's tombstones, where the log holds some, are tiered with it, whatever `min_rows`, and before it: `tier_table`)
+        let olds = |t: &str| Some(crate::sys::deleted(t)).filter(|d| backlog.get(d).is_some_and(|rows| *rows > 0));
+        // (tables whose changed rows may wait in files: `tier::purge` says whether it's time. Those whose tombstones were
+        // tiered since their last purge, or are this round; one whose purges settle (`tier::Brief::settles`), or whose
+        // purged tombstones' files are past its retention while it has some (`kept_until`). Not every changed table every
+        // round: an idle one's mark stays, `tier::expire`)
+        let now = crate::log::now_ms();
+        let due = |t: &str, b: &crate::tier::Brief| {
+            let d = tables.get(&crate::sys::deleted(t));
+            busy.contains(&crate::sys::deleted(t))
+                || olds(t).is_some() && busy.iter().any(|b| b == t)
+                || d.is_some_and(|d| b.purged < d.tiered)
+                || b.settles.is_some_and(|at| now >= at + self.retain_ms)
+                || b.kept_until.is_some_and(|at| now >= at) && d.is_some_and(|d| d.inline + d.sealed > 0)
+        };
+        let purges: Vec<String> = tables.iter().filter(|(t, b)| b.changed && due(t, b)).map(|(t, _)| t.clone()).collect();
+        // (`leave`: a table being merged is left out where this step would let its merge go: its fold where its folds
+        // shadow its older files or its purge is due, and its purge always, unless its fold is this step's)
+        let mut busy: Vec<String> = busy.into_iter().filter(|t| !(leave && being.contains(t) && (tables.get(t).is_some_and(|b| b.shadows) || purges.contains(t)))).collect();
+        let with: std::collections::HashSet<String> = busy.iter().filter_map(|t| olds(t)).collect();
+        busy.retain(|t| !with.contains(t)); // (tombstones that go with their table)
+        let purges: Vec<String> = purges.into_iter().filter(|t| !being.contains(t) || (!leave && (busy.contains(t) || folded.contains(t)))).collect();
+        Ok(Due { folds: busy.into_iter().map(|t| (olds(&t), t)).collect(), purges })
     }
 
     /// The compaction step (`tier_all`'s second): the tables whose briefs, brought up to date (`tier::refresh`: a tier
@@ -930,12 +1017,13 @@ impl App {
         if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() }
     }
 
-    /// One table's log up to `hwm`, a chunk at a time, once its tombstones' (`olds`, where the log holds some) is.
-    async fn tier_one(&self, olds: Option<String>, table: &str, hwm: u64, nodes: &[String]) -> anyhow::Result<u64> {
+    /// One table's log up to `hwm`, a chunk at a time, each landed before the next (`lock`: `tier::tier_table`'s), once its
+    /// tombstones' (`olds`, where the log holds some) is.
+    async fn tier_one(&self, olds: Option<&str>, table: &str, hwm: u64, nodes: &[String], lock: Option<&crate::lake_lock::LakeLock>) -> anyhow::Result<u64> {
         let mut rows = 0;
-        for t in olds.as_deref().into_iter().chain([table]) {
+        for t in olds.into_iter().chain([table]) {
             loop {
-                let (n, done) = tier_table(&self.lake, t, hwm, nodes, self.members.me()).await?;
+                let (n, done) = tier_table(&self.lake, t, hwm, nodes, self.members.me(), lock).await?;
                 rows += n;
                 if done || n == 0 {
                     break;
@@ -1079,10 +1167,10 @@ impl App {
     pub(crate) async fn remembers(&self, query: &str, scope: &crate::rights::Scope) -> Option<u64> {
         let asks = |text: &str| moves(text) || (crate::past_names::mentioned(text) && moves(&crate::past_names::spelled(text)));
         let volatile = asks(query) // (a catalog's answer is kept under its speaker too, or not at all: `version_for`)
-            || crate::lists::now(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes)
+            || crate::lists::of_a_node(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes; `pondra.settings` too: `set::on_node`)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
-            || crate::set::any() // (and its settings may change the answer)
-            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1)) // (and so may a view it reads: `now()`, files, `pondra.parts`)
+            || crate::set::any() // (and its settings may change the answer; its time zone is in the key: `remembered`)
+            || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1 || crate::lists::of_a_node(&t))) // (and so may a view it reads: `now()`, files, `pondra.parts`)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)
             || (crate::path::current(&self.lake, scope).is_some() && crate::path::reads_current(&self.lake, query).await) // (a view's current_schema() is its reader's: not one answer for every session)
             || scope.limits().and_then(|l| l.measure_checks()) == Some(crate::users::Checks::Off); // (a role that says MEASURE_CHECKS OFF is told nothing: an answer made for it isn't one for a reader the checks tell, or refuse)
@@ -1107,11 +1195,17 @@ impl App {
     /// and the bytes to keep and share, when it has them; one that leaves none (an error, or a big
     /// answer) leaves each caller it covered to run on its own. Its own caller takes its answer as it
     /// is: a door that takes rows never decodes the bytes its own run just encoded (`Takes::KeptRows`).
+    /// A session in a time zone of its own asks and keeps under that zone (`set::zone`), so its answers are those of the
+    /// sessions in it alone; every other's are under `key` as it is.
     pub(crate) async fn remembered<T, F, Fut>(&self, key: String, query: &str, version: u64, stale: Option<Duration>, scope: &crate::rights::Scope, run: F) -> anyhow::Result<Kept<T>>
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(Option<bytes::Bytes>, T)>>,
     {
+        let key = match crate::set::zone() {
+            Some(zone) => format!("{zone}\n{key}"),
+            None => key,
+        };
         if let Some(body) = self.results.get(&key, version, stale, &self.lake.cat) {
             crate::chosen::note(|| "remembered".into());
             return Ok(Kept::Bytes(body));
@@ -1177,7 +1271,29 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::moves;
+    use super::{moves, Turns};
+    use std::time::Duration;
+
+    /// A query that has begun waits for its turn again for as long as it takes, and gets it before those that came after it; one
+    /// that hasn't is refused past its wait (a slow client's read, begun, was refused after some of its rows).
+    #[tokio::test(start_paused = true)]
+    async fn a_query_that_has_begun_is_never_refused_its_turn() {
+        let turns: &'static Turns = Box::leak(Box::new(Turns::new(1)));
+        let short = Some(Duration::from_secs(1));
+        let held = turns.turn(short).await.unwrap();
+        let again = tokio::spawn(turns.turn(None));
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        assert!(!again.is_finished());
+        assert_eq!(crate::codes::of(&turns.turn(short).await.err().expect("refused")), "53300");
+        let later = tokio::spawn(turns.turn(None));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(held);
+        let begun = again.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!later.is_finished(), "in the order they came");
+        drop(begun);
+        drop(later.await.unwrap().unwrap());
+    }
 
     /// Each word is found where a word starts, and only there: `now()` in `now()` and `NOW()`, `pondra.history` in a
     /// table's name, `uuid(` after a space but not in `pondra_uuid(`.

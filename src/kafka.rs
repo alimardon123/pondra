@@ -686,7 +686,7 @@ fn ready(o: Outcome) -> BoxFuture<'static, Outcome> { async move { o }.boxed() }
 async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<TableMeta>, rules: &Arc<crate::rules::Table>, records: &[u8], timeout: Duration) -> BoxFuture<'static, Outcome> {
     let invalid = |e: anyhow::Error| {
         eprintln!("kafka: a record for {table} refused: {e:#}"); // (librdkafka shows only the code; this says why)
-        ready((INVALID_RECORD, -1, Some(crate::ext::said(&e))))
+        ready((INVALID_RECORD, -1, Some(crate::ext::said(&who.scope.told(e)))))
     };
     let Some(log) = app.log.clone() else {
         return ready((POLICY_VIOLATION, -1, Some("read-only node".into())));
@@ -723,19 +723,19 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
                 // its first batches would be taken for the old epoch's and acknowledged unwritten.
                 let (base, count) = (b.base_seq as u64, b.recs.len() as u64);
                 let id = if b.epoch == 0 { b.producer_id.to_string() } else { format!("{}/{}", b.producer_id, b.epoch) };
-                Src { producer: format!("kafka:{id}:{table}"), seq: base + count, prev: Some(base), door: false, for_table: None, by: None }
+                Src { producer: format!("kafka:{id}:{table}"), seq: base + count, prev: Some(base), door: false, for_table: None, by: None, keys: None }
             }
-            false => Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None, by: None }, // at-least-once, as in Kafka
+            false => Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None, by: None, keys: None }, // at-least-once, as in Kafka
         };
         // (NOT NULL, a CHECK, a held form: said as a bad record, which a producer doesn't retry; a UNIQUE's duplicate is the leader's to find, and `failed` says it the same way)
         match writer.put(crate::rules::Rows::Named(batch, left_out), src).await {
             Ok(q) => acks.push((q.ack, q.src, q.rows)),
             Err(crate::writer::Refused::Rows(e)) => return invalid(e),
             Err(crate::writer::Refused::Rights(e)) => return denied(e),
-            Err(e) => return ready(failed(&e.into())),
+            Err(e) => return ready(failed(&who.scope.told(e.into()))),
         }
     }
-    let table = table.to_string();
+    let (table, scope) = (table.to_string(), who.scope.clone());
     // (half the producer's wait, counted from here: an answer sent at the end of it can still reach the producer before it
     // gives up and bumps its epoch, after which a batch sent again could go in twice; 11-10 audit L15)
     let until = Instant::now() + timeout / 2;
@@ -756,7 +756,7 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
                 Ok(Ack { conflict: true, .. }) => return (OUT_OF_ORDER_SEQUENCE, -1, None),
                 Ok(Ack { duplicate: true, .. }) => {} // a retry of a committed batch: success
                 Ok(a) => first = first.or(Some(crate::log::ord(a.seg, a.row) as i64)),
-                Err(e) => return failed(&e),
+                Err(e) => return failed(&scope.told(e)),
             }
         }
         (0, first.unwrap_or(-1), None)
@@ -2000,7 +2000,7 @@ async fn offset_commit(app: &App, ver: i16, r: &mut Rd) -> Result<Vec<u8>> {
                 (_, e) if e != 0 => e,
                 (Some(meta), _) if no_topic(app, &name, meta).await? => INVALID_TOPIC, // (no topic: `metadata`)
                 (Some(meta), _) if index == 0 && offset >= 0 => {
-                    let src = Src { producer: offsets_key(&group, &name), seq: offset as u64 + 1, prev: None, door: false, for_table: None, by: None };
+                    let src = Src { producer: offsets_key(&group, &name), seq: offset as u64 + 1, prev: None, door: false, for_table: None, by: None, keys: None };
                     match app.log()?.append(name.clone(), src, RecordBatch::new_empty(schema(&meta.logical_columns())?)).await {
                         Ok(_) => 0,
                         Err(e) => {
@@ -2154,9 +2154,10 @@ mod tests {
                           // (a struct's field and an array's items: walked beside their text too)
                           Field::new("line", DataType::Struct(vec![Field::new("amount", DataType::Decimal128(38, 18), true)].into()), true),
                           Field::new("amounts", DataType::List(Arc::new(Field::new("item", DataType::Decimal128(38, 18), true))), true)];
+        let schema = Arc::new(Schema::new(fields));
         let t = crate::rules::Table {
-            schema: Arc::new(Schema::new(fields)), columns: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(column).to_vec(), key: vec!["id".into()], key_checked: true,
-            unique: vec![], checks: vec![], expect: vec![], mapped: false, order: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(String::from).to_vec(), planned: Default::default(), planned_expect: Default::default(), links: vec![],
+            schema: schema.clone(), typed: schema, columns: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(column).to_vec(), key: vec!["id".into()], key_name: String::new(), key_checked: true,
+            unique: vec![], checks: vec![], expect: vec![], mapped: false, order: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(String::from).to_vec(), planned: Default::default(), planned_expect: Default::default(), links: vec![], filled: None,
         };
         let rec = |key: Option<&str>, value: Option<&str>| Rec { key: key.map(|k| Bytes::from(k.to_string())), value: value.map(|v| Bytes::from(v.to_string())), ts: 0 };
         let decimal = r#"{"type": "bytes", "name": "org.apache.kafka.connect.data.Decimal", "parameters": {"scale": "18"}, "field": "amount"}"#;

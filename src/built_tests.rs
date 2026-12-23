@@ -79,6 +79,9 @@ mod dialect {
         let mut read = 0;
         for sql in &corpus {
             let Ok(want) = generic(sql) else { continue };
+            if names_a_column(sql) || crate::parsed::refuses(sql) {
+                continue; // (which generic reads as an index; `FROM ONLY t`, which the front's parse leaves to the hook `friendly.only`)
+            }
             let (theirs, used) = parse(sql);
             assert_eq!(theirs.as_ref(), Ok(&want), "the fallback reads otherwise: {sql}");
             assert!(used.is_empty(), "a hook read a text generic reads: {used:?} in {sql}");
@@ -87,12 +90,21 @@ mod dialect {
         assert!(read > 4000, "the corpus's texts generic reads: {read}");
     }
 
+    /// Whether a CREATE TABLE or an ALTER TABLE of `sql` has a column named as MySQL's INDEX or KEY, or renames a constraint,
+    /// which the front's parse and the fallback read as Postgres does (`dialect::columns_named`): its own test holds what they read.
+    fn names_a_column(sql: &str) -> bool {
+        let one = regex::Regex::new(r#"(?i)[(,]\s*"(?:index|key|fulltext|spatial)"|\b(?:add|drop)\s+"(?:index|key|fulltext|spatial)""#).expect("a regex");
+        let renames = |s: &Statement| matches!(s, Statement::AlterTable(a) if a.operations.iter().any(|o| matches!(o, datafusion::sql::sqlparser::ast::AlterTableOperation::RenameConstraint { .. })));
+        let ddl = |s: &Statement| matches!(s, Statement::CreateTable(_) | Statement::AlterTable(_)) && (renames(s) || one.is_match(&crate::text::print(s)));
+        Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
+    }
+
     /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
     /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
     #[test]
     fn the_fronts_generic_reads_every_text_as_generic_does() {
         let corpus = crate::passes::tests::corpus();
-        for sql in &corpus {
+        for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             assert_eq!(Parser::parse_sql(&Generic, sql), generic(sql), "Generic reads otherwise: {sql}");
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());
@@ -271,6 +283,14 @@ mod dialect {
             ("SELECT * SIMILAR TO '(id|k)' FROM t", "SELECT COLUMNS('(?:(id|k))') FROM t"),
             ("SELECT x, * NOT SIMILAR TO 'id' FROM t", "SELECT x, COLUMNS(pondra_unlike('(?:id)')) FROM t"),
             ("SELECT * SIMILAR TO '(' FROM t", "SELECT COLUMNS('(?:()') FROM t"),
+            // (Postgres's INSERT … AS x: its conflict's and RETURNING's `x.` the table's name; the rows' own names as they are)
+            ("INSERT INTO s.t AS x (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = x.x + excluded.x WHERE X.x > 1 RETURNING x.*, id", "INSERT INTO s.t (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = t.x + excluded.x WHERE t.x > 1 RETURNING t.*, id"),
+            ("INSERT INTO \"T t\" AS x VALUES (1) RETURNING x.id", "INSERT INTO \"T t\" VALUES (1) RETURNING \"T t\".id"),
+            ("INSERT INTO t AS x VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = x.id)", "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = t.id)"),
+            // (its USING on a change of type, where it is TYPE's own cast: Knex writes one each time)
+            ("ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint USING (\"c\"::bigint)", "ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint"),
+            ("ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2) USING CAST((c) AS numeric(10, 2))", "ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2)"),
+            ("ALTER TABLE t ALTER COLUMN type TYPE INT USING ((type))", "ALTER TABLE t ALTER COLUMN type TYPE INT"),
             // (two forms in one, and SQL Server's TOP beside a name)
             ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
             ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
@@ -297,6 +317,13 @@ mod dialect {
             assert_eq!(parse(sql), (generic(sql), Vec::new()), "{sql}");
         }
         assert!(parse("ALTER TABLE t SET TBLPROPERTIES (a. b = 1)").0.is_err(), "a key with a space in it is no dotted key");
+        // (an alias a subquery of the conflict's could mean otherwise, `excluded`, and none after AS, are left for generic to refuse)
+        for sql in [
+            "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(x.n) FROM u AS x)", "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(t.n) FROM t WHERE t.id = x.id)",
+            "INSERT INTO t AS excluded VALUES (1) ON CONFLICT (id) DO UPDATE SET n = excluded.n", "INSERT INTO t AS SELECT 1", "INSERT INTO t x VALUES (1)", "ALTER TABLE t ALTER COLUMN c TYPE INT USING length(c)",
+        ] {
+            assert!(parse(sql).0.is_err(), "{sql}");
+        }
         assert!(parse("SELECT * LIKE 'a!%' ESCAPE '!' FROM t").0.is_err(), "a star's pattern with an ESCAPE is left for generic to refuse");
         // (an error stands in the text as sent: its BY at column 49, not 56 where the written `10 PERCENT` would put it)
         let e = crate::parsed::read("SELECT x FROM t TABLESAMPLE 10% WHERE x > ORDER BY 1").unwrap_err().to_string();
@@ -321,6 +348,38 @@ mod dialect {
         }
         let deep = format!("SELECT {}x * 2{} AS v", "[".repeat(16), " FOR x IN l]".repeat(16)); // (each one's body the next)
         assert!(parse(&deep).0.is_ok(), "{deep}");
+    }
+
+    /// `x IN ((SELECT …), y)`, one inside another's first subquery: each is read once, not once for the query and again for
+    /// the list, so the time grows with the text.
+    #[test]
+    fn a_lists_first_subquery_is_read_once() {
+        let nested = |depth: usize| format!("SELECT 1 WHERE {}1{}", "1 IN ((SELECT 1 WHERE ".repeat(depth), " = 1), 2)".repeat(depth));
+        assert!(parse(&nested(4)).0.is_ok());
+        let t = std::time::Instant::now();
+        let _ = parse(&nested(24)); // (past the depth a statement may have it is refused, as fast)
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+        // (what is one subquery stays one)
+        for one in ["(SELECT 1)", "((SELECT 1))", "(SELECT 1) UNION (SELECT 2)", "(SELECT 1) ORDER BY 1 LIMIT 1"] {
+            let with = format!("SELECT 1 IN ({one}), 1 IN ((SELECT 1), 2)");
+            let text = parse(&with).0.unwrap()[0].to_string();
+            assert!(text.contains(&format!("IN ({one})")) && text.contains("IN (coalesce((SELECT 1)), 2)"), "{text}");
+        }
+        // (and what generic reads as a list is left to it)
+        for list in ["((SELECT 1) + 1) * 2, 3", "(1, 2), (3, 4)", "(1), (SELECT 2)"] {
+            assert!(parse(&format!("SELECT 1 IN ({list})")).1.is_empty(), "{list}");
+        }
+    }
+
+    /// The parentheses of an `ALTER … USING (c::type)` are taken off in time that doesn't grow with them, however many there are:
+    /// past a few the statement is refused as it stands.
+    #[test]
+    fn a_usings_parentheses_are_taken_off_a_few_at_most() {
+        let using = |n: usize| format!("ALTER TABLE t ALTER COLUMN c TYPE INT USING {}c::INT{}", "(".repeat(n), ")".repeat(n));
+        assert!(parse(&using(20)).0.is_ok());
+        let t = std::time::Instant::now();
+        assert!(parse(&using(20_000)).0.is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     /// When both refuse, the error is the one of the parse that read further: a missing `]` after a comprehension points
@@ -610,6 +669,19 @@ mod passes {
         });
     }
 
+    /// An INSERT fires the hook that reads its alias only where it has one: a hook that fired has the text parsed once more,
+    /// and a bulk INSERT's is megabytes.
+    #[test]
+    fn an_insert_fires_the_hook_of_its_alias_only_where_it_has_one() {
+        let s = get();
+        let hook = s.all().iter().position(|p| p.name == "friendly.spelled").expect("the hook");
+        let rows = vec!["(1, 'x')"; 10_000].join(", ");
+        for table in ["t", "s.t", "\"My t\"", "TABLE t"] {
+            assert!(!s.fired(&format!("INSERT INTO {table} (id, v) VALUES {rows}")).has(hook), "{table}");
+            assert!(s.fired(&format!("INSERT INTO {table} AS x (id, v) VALUES {rows} ON CONFLICT (id) DO UPDATE SET v = x.v")).has(hook), "{table}");
+        }
+    }
+
     /// This build's passes run in the order the front ran them when each was named in `front::expand`: the refusals, the
     /// text's rewrites, then the tree passes' looks. A new pass takes a place of its own (`Passes::add`).
     #[test]
@@ -632,13 +704,13 @@ mod passes {
                 (Phase::Wants, "friendly.marked"),
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "meant.forms"),
-                (Phase::Wants, "join_using.forms"),
                 (Phase::Wants, "sort_names.forms"), // (an ORDER BY key that reads the FROM's column beside an alias of its name)
                 (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),
+                (Phase::Wants, "using.joins"), // (a join by its columns' names: the one column is written as the side's it is)
                 (Phase::Wants, "pg_casts.placed"), // (a compared placeholder, while a value sent with it would be read written there)
                 (Phase::Wants, "pg_casts.names_a_type"),
                 (Phase::Wants, "lateral.implicit"), // (DuckDB's LATERAL without the word: a FROM's subquery reading an earlier item)
@@ -652,6 +724,7 @@ mod passes {
                 (Phase::Parse, "pattern.hoist"),
                 (Phase::Parse, "friendly.spelled"),
                 (Phase::Parse, "pattern.spelled"),
+                (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),
@@ -665,6 +738,7 @@ mod passes {
                 (Phase::Parse, "friendly.glob"),
                 (Phase::Parse, "friendly.xor"),
                 (Phase::Parse, "friendly.exclude"),
+                (Phase::Parse, "friendly.in_subquery"),
             ]
         );
     }
@@ -772,7 +846,7 @@ mod format {
         assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (AUTHORS, 5), "the lake made here moves on, the other stays");
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (ZONES, 5), "the lake made here moves on, the other stays");
         for (lake, d) in [(new, here), (old, before)] {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(d);
@@ -918,7 +992,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None }), placed: None, rules: None, held: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None, keys: None }), placed: None, rules: None, held: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -964,7 +1038,7 @@ mod log {
     /// A table with a FOREIGN KEY checked on writes (`on` set), as an ALTER TABLE … ADD CONSTRAINT leaves it, whose rule is `id`.
     fn linked(id: &str) -> TableMeta {
         let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
+        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, index: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
         m
     }
 
@@ -972,7 +1046,7 @@ mod log {
     fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
         let rules = ids.map(|ids| crate::log::Against { ids, held: 0 });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
-        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
+        Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
 
     #[test]
@@ -1076,6 +1150,37 @@ mod log {
         }
         assert!(n.is_sorted(), "{n:?}");
         assert!(other < n[2], "nothing of another table's waits: {n:?}");
+        Ok(())
+    }
+
+    /// A flush landed alone (`Flush::alone`) is made under its own hold (`Sequencer::alone`), so it passes that hold, but it waits for
+    /// a pause, as the flushes after it do. An ordinary flush waits for that hold as well as for a pause.
+    #[tokio::test]
+    async fn a_flush_landed_alone_passes_its_hold_and_waits_for_a_pause() -> Result<()> {
+        let lake = Lake::open(&format!("memory://alone-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
+        for t in ["t", "u"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let flush = async |table: &str, producer: &str| pack(&lake, &[one_row(table, producer, None)]).await;
+        let alone = |f: Flush| Flush { alone: true, ..f };
+        let (t, hold) = (["t".to_string()], seq.alone(&["t".to_string()]).await?);
+        let first = acked(&seq.submit(alone(flush("t", "1").await?)).await?); // (it passes the hold: its own)
+        let paused = seq.pause(&t).await?;
+        let mut waiting = Box::pin(seq.enqueue(alone(flush("t", "2").await?)).await?.outcome());
+        seq.submit(Flush::default()).await?; // (it was seen, and waits for the pause)
+        assert!(futures::poll!(waiting.as_mut()).is_pending(), "a flush landed alone waits for a pause");
+        let mut ordinary = Box::pin(seq.enqueue(flush("t", "3").await?).await?.outcome());
+        seq.submit(Flush::default()).await?;
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "an ordinary flush waits for the pause and the hold");
+        drop(paused);
+        let second = acked(&waiting.await?);
+        assert!(first < second, "the first went in before the second: {first} {second}");
+        assert!(futures::poll!(ordinary.as_mut()).is_pending(), "the hold is left");
+        drop(hold);
+        seq.submit(Flush::default()).await?;
+        let third = acked(&ordinary.await?);
+        assert!(second < third, "the ordinary flush came after them: {second} {third}");
         Ok(())
     }
 
@@ -1198,7 +1303,7 @@ mod log {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let counts = "pondra$expectations"; // (`views::EXPECTED`)
-        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
+        let append = |p: &str, n: i64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![(counts.to_string(), rows(n))], followed: None };
         let f = pack(&lake, &[append("a", 1), append("b", 2)]).await?;
         let parts: Vec<(&str, bool, u64)> = f.parts.iter().map(|p| (p.table.as_str(), p.src.is_some(), p.rows)).collect();
         assert_eq!(parts, [("t", true, 1), ("t", true, 1), (counts, false, 1), (counts, false, 2)]);
@@ -1209,6 +1314,78 @@ mod log {
             _ => panic!("a flush with derived rows and a duplicate goes back to be packed again"),
         }
         assert!(matches!(s.commit(pack(&lake, &[append("b", 2)]).await?).await, Outcome::Acks(_)), "the rest, packed again");
+        done(lake, dir).await
+    }
+
+    /// A `Src` with no `keys` is written as it was before the field: no `keys` in its JSON, and a text without one reads back as None.
+    /// A look as of 7 not under a lock says `at` alone: `unlocked` is left out when it is false.
+    #[test]
+    fn src_without_keys_is_written_as_before() {
+        use crate::log::Looked;
+        let src = |keys: Option<Looked>| Src { producer: "a".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys };
+        let text = serde_json::to_string(&src(None)).unwrap();
+        assert!(!text.contains("\"keys\""), "{text}");
+        assert_eq!(serde_json::from_str::<Src>(&text).unwrap().keys, None);
+        let looked = serde_json::to_string(&src(Some(Looked { at: 7, unlocked: false, alone: false }))).unwrap();
+        assert!(looked.contains(r#""keys":{"at":7}"#), "{looked}");
+    }
+
+    /// A keyed write whose rows came after its keys were looked up (`Src::keys`) is met, not written: `Ack::met`, and its mark stays,
+    /// so it is sent again with its keys looked up again. The same is so for a write met by a row of its own flush, and the other
+    /// parts of that flush go in.
+    #[tokio::test]
+    async fn a_keyed_write_met_by_rows_after_its_look_is_not_written() -> Result<()> {
+        use crate::log::Looked;
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let looked = |at: u64, unlocked: bool| Some(Looked { at, unlocked, alone: false });
+        let met = |o: &Outcome| match o {
+            Outcome::Acks(a) => a.iter().map(|a| a.met).collect::<Vec<_>>(),
+            _ => panic!("acks, not a retry or a refusal"),
+        };
+        let mut s = Seq::start(&lake, 0).await?;
+        // (the first commit is number 1: a row no key lock held, after `at` 0)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("a", None)]).await?).await), [false]);
+        assert_eq!(s.next - 1, 1, "the commit a wrote");
+        // (looked up as of 0, an unlocked write meets the row of commit 1; its mark does not move)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(0, true))]).await?).await), [true], "met by a row after its look");
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(0, true))]).await?).await), [true], "still met: its mark stayed at 0");
+        assert_eq!(met(&s.commit(pack(&lake, &[append("b", looked(1, true))]).await?).await), [false], "looked up as of 1, it goes in");
+        // (a met part goes beside its flush's others: the others go in)
+        assert_eq!(met(&s.commit(pack(&lake, &[append("c", looked(1, true)), append("d", None)]).await?).await), [true, false], "a met part goes beside its flush's others");
+        // (met by a row of its own flush: the look is as of now, so only the row before it in the flush can meet it)
+        let now = s.next - 1;
+        assert_eq!(met(&s.commit(pack(&lake, &[append("e", None), append("f", looked(now, true))]).await?).await), [false, true], "met by the row of the flush before it");
+        // (so does a row whose sender names no producer, which nothing else is asked of)
+        let now = s.next - 1;
+        assert_eq!(met(&s.commit(pack(&lake, &[append("", None), append("g", looked(now, true))]).await?).await), [false, true], "met by a nameless row of its flush");
+        done(lake, dir).await
+    }
+
+    /// A locked keyed write (`Looked::unlocked` false: under its key locks) is met only by unlocked rows after its look: the locks
+    /// order the rest.
+    #[tokio::test]
+    async fn a_locked_keyed_write_is_met_only_by_an_unlocked_row() -> Result<()> {
+        use crate::log::Looked;
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let met = |o: &Outcome| match o {
+            Outcome::Acks(a) => a[0].met,
+            _ => panic!("acks, not a retry or a refusal"),
+        };
+        let locked = |at: u64| Some(Looked { at, unlocked: false, alone: false });
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(!met(&s.commit(pack(&lake, &[append("a", None)]).await?).await));
+        assert!(!met(&s.commit(pack(&lake, &[append("b", locked(0))]).await?).await), "a row under a lock after its look doesn't meet a lock");
+        assert!(!met(&s.commit(pack(&lake, &[append("c", locked(0))]).await?).await), "nor a second one");
+        // (an unlocked row looked up as of now is written; a locked write looked up as of 0 then meets it, and no other row of a lock)
+        let now = s.next - 1;
+        assert!(!met(&s.commit(pack(&lake, &[append("u", Some(Looked { at: now, unlocked: true, alone: false }))]).await?).await), "unlocked, looked up as of now: in");
+        assert!(met(&s.commit(pack(&lake, &[append("d", locked(0))]).await?).await), "met by the unlocked row");
         done(lake, dir).await
     }
 
@@ -1234,6 +1411,12 @@ mod log {
         f.checked = true;
         assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].stale), "a leader's checked flush is not checked again here");
         assert_eq!(mark(&lake, "leader").await, Some(1));
+        // (a column that gives each row a value came while the rows were on their way: they would read NULL in it for good, 535)
+        let mut filled = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        filled.filled = Some("c1".into());
+        lake.cat.commit(vec![(table_key("f"), json(&filled))], &[]).await?;
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the column came");
+        assert!(matches!(s.commit(pack(&lake, &[one_row("f", "with", Some(vec!["c1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
         let mut derived = one_row("t", "derived", Some(vec![]));
         derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
         // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so
@@ -1289,7 +1472,7 @@ mod log {
             a.src = src;
             a
         };
-        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from), by: None };
+        let src = |seq: u64, prev: Option<u64>, for_table: Option<&str>| Src { producer: "task:x".into(), seq, prev, door: false, for_table: for_table.map(String::from), by: None, keys: None };
         assert!(matches!(s.commit(pack(&lake, &[batch(src(1, None, Some("one")))]).await?).await, Outcome::Acks(a) if !a[0].gone), "made for t's table: committed");
         assert_eq!(mark(&lake, "task:x").await, Some(1));
         lake.cat.commit(vec![made("two")], &[]).await?; // (a new table under the name: the old one was renamed away)
@@ -1358,7 +1541,7 @@ mod log {
         let mut s = Seq::start(&lake, 0).await?;
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
-            let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None };
+            let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None, keys: None };
             Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
@@ -1717,19 +1900,20 @@ mod partition {
         assert!(Spec::parse("bucket(0, id)").is_err() && Spec::parse("bucket(id)").is_err() && Spec::parse("week(ts)").is_err() && Spec::parse("day(ts").is_err());
         assert!(Spec::parse("id, id").unwrap().check(&cols("Utf8")).is_err(), "a field twice");
         assert!(Spec::parse("day(id)").unwrap().check(&cols("Utf8")).is_err(), "day of a number");
+        assert!(Spec::parse("bucket(4, Name)").unwrap().check(&cols("Date64")).is_err(), "a bucket no write could work out");
         let file = crate::column_types::stored("file").map(|t| crate::answer::type_name(&t)).expect("FILE's struct");
         assert!(Spec::parse("Name").unwrap().check(&cols(&file)).is_err(), "a FILE's struct names no part");
     }
 
     /// An INET column's part is its address as the type shows it, never its bytes cast to text (which Arrow refuses).
-    #[tokio::test]
-    async fn an_inet_column_splits_by_its_address() {
+    #[test]
+    fn an_inet_column_splits_by_its_address() {
         use datafusion::arrow::datatypes::{Field as F, Schema};
         let field = crate::column_types::mark(F::new("ip", DataType::FixedSizeBinary(crate::column_types::inet::WIDTH as i32), true), &crate::column_types::INET);
         let text: ArrayRef = Arc::new(StringArray::from(vec![Some("10.0.0.1"), Some("2001:db8::1"), None, Some("10.0.0.1")]));
         let ip = crate::column_types::parsed(&text, &field).expect("a type with parse").unwrap();
         let b = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![ip]).unwrap();
-        let parts = split("ip", vec![b]).await.unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>();
+        let parts = split("ip", vec![b]).unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>();
         assert_eq!(parts, [("10.0.0.1".into(), 2), ("2001:db8::1".into(), 1), ("null".into(), 1)]);
     }
 }
@@ -2208,11 +2392,13 @@ mod store {
     }
 
     /// A leader's snapshot of its catalog (`Catalog::snapshot`, `kv::snapshot`) holds what a read of the whole store finds
-    /// at its commit, byte for byte: entries flushed, in the WAL, changed and deleted, inline data too. A reader trusts it
-    /// while its term is the latest and nothing was written after it, and not once a commit or a newer term is there. One
-    /// is written only when the catalog changed, and the newest two are kept.
+    /// at its commit, byte for byte: entries flushed, in the WAL, changed and deleted, inline data too. A reader lays over it
+    /// the store's log after its mark (`kv::slate::log_after`): a commit, a flush or a writer's open, put, changed or
+    /// deleted, comes out the same as a whole read. A hole in that log, or more than `LOG_FILES` files of it, is not read
+    /// over the snapshot. One is written only when the catalog changed, and the newest two are kept.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_snapshot_holds_the_whole_catalog_and_is_trusted_only_while_nothing_is_newer() -> Result<()> {
+    async fn a_snapshot_and_the_log_after_it_are_the_whole_catalog() -> Result<()> {
+        use object_store::ObjectStoreExt;
         let dir = std::env::temp_dir().join(format!("pondra-snapshot-{}", uuid::Uuid::new_v4()));
         let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let commit = |puts: Vec<(&str, &str)>, deletes: &[&str]| {
@@ -2232,25 +2418,57 @@ mod store {
         assert!(writer.cat.snapshot(7).await?, "the leader's first");
         assert!(!writer.cat.snapshot(7).await?, "nothing changed since");
         let store = writer.store.clone();
-        let opened = |term: u64| crate::kv::snapshot::opened(&store, Box::pin(async move { Some(term) }), |mark| crate::kv::slate::written_after(store.clone(), mark));
+        let opened = || crate::kv::snapshot::opened(&store, |mark| crate::kv::slate::log_after(store.clone(), mark));
         let all = || b"".to_vec()..vec![0xff];
         let whole = writer.cat.kv.scan_whole(all()).await?;
         assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));
-        let read = opened(7).await.expect("trusted: nothing newer");
+        let read = opened().await.expect("trusted: nothing after its mark");
         assert_eq!(read.scan(all(), false).await?, whole, "what a whole read finds, byte for byte");
         assert_eq!(read.get("t/s0001", false).await?.as_deref(), Some(&b"{\"i\":-1}"[..]));
-        assert!(opened(8).await.is_none(), "a newer term");
-        commit(vec![("t/later", "{}")], &[]).await?;
-        assert!(opened(7).await.is_none(), "a commit after it");
+        // (a put, a change and a delete after the snapshot: the log's files laid over it)
+        commit(vec![("t/later", "{}"), ("t/s0003", "{\"i\":-3}")], &["t/s0004"]).await?;
+        let laid = opened().await.expect("the commits after it are laid over");
+        assert_eq!(laid.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "a put, a change and a delete after it");
+        assert_eq!(laid.get("t/s0003", false).await?.as_deref(), Some(&b"{\"i\":-3}"[..]));
+        assert!(laid.get("t/s0004", false).await?.is_none(), "deleted after it");
+        writer.cat.checkpoint().await?; // (flushed: its log files still there)
+        assert_eq!(opened().await.expect("after a checkpoint").scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "flushed, its log still there");
+        // (a hole: the first of the log's two files after the mark gone, as the collector takes the older ones and never the
+        // last, so the log is not laid over the snapshot; back in place, it is)
+        commit(vec![("t/last", "{}")], &[]).await?;
+        let snapshots: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
+        let mark: u64 = snapshots[0].location.as_ref().rsplit('-').next().unwrap().parse()?; // (the only one yet)
+        let first = object_store::path::Path::from(format!("catalog/wal/{:020}.sst", mark + 1));
+        let kept_file = store.get(&first).await?.bytes().await?;
+        store.delete(&first).await?;
+        assert!(opened().await.is_none(), "a hole in the log after the mark");
+        store.put(&first, kept_file.into()).await?;
+        assert!(opened().await.is_some(), "the file back");
+        // (a second writer opens while the first still stands: its fence, an empty file, and its commit are laid over, also
+        // over a snapshot the first writes late, fenced out and not knowing it)
+        let second = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(opened().await.expect("after a writer's open").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "a writer's open, its fence laid over");
+        second.cat.commit(vec![("t/seconds".to_string(), b"{}".to_vec())], &["t/s0005".to_string()]).await?;
+        second.cat.wait_durable(second.cat.committed()).await;
+        assert!(writer.cat.snapshot(7).await?, "the first's late one");
+        assert_eq!(opened().await.expect("over a late snapshot").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "the second's commit is laid over the first's late snapshot");
+        let _ = writer.cat.close().await; // (fenced out: its last flush is refused)
+        // (more than `LOG_FILES` commits after the snapshot: the store is opened, not the snapshot)
+        for i in 0..=crate::kv::slate::LOG_FILES {
+            second.cat.commit(vec![(format!("t/more{i:03}"), b"{}".to_vec())], &[]).await?;
+            second.cat.wait_durable(second.cat.committed()).await;
+        }
+        assert!(opened().await.is_none(), "more than {} log files after it", crate::kv::slate::LOG_FILES);
         for round in 0..2 {
-            commit(vec![("t/round", if round == 0 { "0" } else { "1" })], &[]).await?;
-            assert!(writer.cat.snapshot(7).await?, "round {round}: changed");
+            second.cat.commit(vec![("t/round".to_string(), format!("{round}").into_bytes())], &[]).await?;
+            second.cat.wait_durable(second.cat.committed()).await;
+            assert!(second.cat.snapshot(7).await?, "round {round}: changed");
         }
         let kept: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
         assert_eq!(kept.len(), 2, "the newest two: {kept:?}");
-        let read = opened(7).await.expect("the newest");
-        assert_eq!(read.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "as it stands now");
-        writer.cat.close().await?;
+        let read = opened().await.expect("the newest");
+        assert_eq!(read.scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "as it stands now");
+        second.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

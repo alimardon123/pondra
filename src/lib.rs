@@ -53,6 +53,7 @@ use pondra_base::grouping;
 use pondra_base::{array_query, balanced, extremes, interval_math, interval_text, order_keys, row_values, united};
 // The statements 1.1 brings, refused by name in every form (`page.rs` and the node read the same list).
 mod kept;
+mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
@@ -68,6 +69,11 @@ use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
 pub use pondra_catalog::sketch;
 mod asof;
+mod correlated;
+mod outer_rows;
+mod pushed;
+mod sifted;
+mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
@@ -112,17 +118,19 @@ mod duck_text;
 mod duck_types;
 mod asks;
 mod friendly;
-mod join_using;
 mod sort_names;
+mod mixed;
 mod meant;
 mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
+mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
-mod lateral_join;
 mod leaves;
 mod narrowed;
+mod quantified;
 mod quoted;
 mod tried;
 mod list_reduce;
@@ -171,12 +179,18 @@ mod short_lists; // (an alias's or a WITH's list of names, shorter than what it 
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
+#[cfg(feature = "lake")] mod numbers_in_turn;
+#[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
 mod shown;
 mod in_turn;
+mod unread;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the hot columns are the lake's; what reads them, `unread`, is every build's)
+mod narrow;
 mod few_groups;
 mod nans;
 mod one_report;
@@ -188,9 +202,10 @@ mod jsonb_order;
 mod zones;
 mod similar_to;
 mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patterns and SIMILAR TO's)
-mod wrap_order;
 mod held;
 mod keys_below;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
+mod kept_keys;
 mod same_names;
 mod apart;
 mod late_rows;
@@ -245,6 +260,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod follow; // (one follow reader for /watch, Flight and MCP: step 13-3)
 #[cfg(feature = "lake")] mod copy;
 #[cfg(feature = "lake")] pub use pondra_platform::crypto;
+#[cfg(feature = "lake")] mod backends;
 #[cfg(feature = "lake")] mod cursors;
 #[cfg(feature = "lake")] mod guard;
 #[cfg(feature = "lake")] use pondra_catalog::hilbert;
@@ -319,6 +335,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "doors")] mod dbserver;
 #[cfg(feature = "lake")] mod drain;
 #[cfg(feature = "lake")] mod idle;
+#[cfg(feature = "lake")] use pondra_catalog::landing;
 #[cfg(feature = "lake")] use pondra_catalog::log;
 #[cfg(feature = "lake")] use pondra_catalog::manifest;
 #[cfg(feature = "lake")] pub mod memory;
@@ -359,6 +376,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;
 #[cfg(feature = "lake")] mod pg_types;
+#[cfg(all(feature = "doors", test))] mod pg_tools_tests;
+#[cfg(feature = "doors")] mod pg_params;
 #[cfg(feature = "doors")] mod pg_values;
 #[cfg(feature = "lake")] mod pg_copy;
 #[cfg(feature = "lake")] mod literals;
@@ -428,6 +447,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod write_iceberg; // (the Iceberg part's writer of its tables and of own tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod workspace;
 mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
+mod ranks; // (row_number, rank and dense_rank as bigints, ntile as an integer)
 
 /// The extensions this build has, in the order the registry adds them (`registry::get`): the host decides, so the
 /// floors below never name one. The node's own settings come first, so an extension's may build on them. A session gets

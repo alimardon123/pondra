@@ -21,6 +21,7 @@
 //! row of its own, `fact` naming it, which `pondra.health` reads. A count reads its whole object, so it is background work
 //! (`pace::slice`, kind `keys`): beside the node's statements it takes their share of the cores, and once a count owes a
 //! rest the facts left wait for a later sweep (one is counted each sweep, so none waits for ever).
+use pondra_base::sorts::Sorts;
 use crate::constraints::{Constraint, Kind};
 use crate::store::{json, table_key, Lake, TableMeta};
 use anyhow::Result;
@@ -145,7 +146,7 @@ async fn sweep_tables(app: &crate::app::App, most: usize) -> Result<()> {
         if grow {
             Box::pin(crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::MonitorsLog]), None, false, &crate::auth::Principal::node())).await?; // (the node's own; boxed: a big future)
         }
-        let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false, for_table: None, by: None }; // (its own table: no other takes its name)
+        let src = crate::log::Src { producer: kept.producer.clone(), seq: kept.seq.fetch_add(1, Relaxed) + 1, prev: None, door: false, for_table: None, by: None, keys: None }; // (its own table: no other takes its name)
         Box::pin(app.log()?.append(TABLE.into(), src, batch)).await?; // (the rows are in before the sweep moves on: a failure reads them again)
     }
     *kept.marks.lock().unwrap_or_else(|e| e.into_inner()) = Some((marks, counted, reached.or(after)));
@@ -213,7 +214,7 @@ async fn count_keys(lake: &Lake, kept: &Kept, holders: &BTreeSet<String>, counte
         }
     }
     kept.warned.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| live.contains(k)); // (a fact that is gone is forgotten)
-    work.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
+    work.order_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
     let start = after.map_or(0, |(o, f)| work.partition_point(|w| (w.0.as_str(), w.1.name.as_str()) <= (o.as_str(), f.as_str())));
     work.rotate_left(start);
     let (deadline, mut out, mut reached, mut ran) = (crate::clock::Instant::now() + KEY_BUDGET, vec![], None, false);

@@ -4,6 +4,7 @@
 //! `rights::asks` decides its right) until each family has its own. A family generic reads every form of is read from
 //! sqlparser's tree instead (PR 8c). What `write::parse` reads outside the section is GRANT and REVOKE (until step 6),
 //! the text rewrites (counted) and sqlparser's tree.
+use pondra_base::sorts::Sorts;
 use crate::ddl::Ddl;
 use crate::refusals::{Refused, Says};
 use crate::statements::{Read, Right, Run, Statement, Statements, CORE};
@@ -482,7 +483,7 @@ fn comment(w: &mut Words) -> Result<Stmt> {
     };
     w.expect("on")?;
     let mut kinds: Vec<&str> = crate::objects::all_kinds().map(|k| k.name).chain(["column"]).collect();
-    kinds.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    kinds.order_by_key(|k| std::cmp::Reverse(k.len()));
     let Some(kind) = kinds.into_iter().find(|k| w.begins(&k.split(' ').collect::<Vec<_>>())) else {
         return Ok(Stmt::Invalid(format!("COMMENT ON <kind> name IS 'text' | NULL: expected a kind of object (TABLE, COLUMN, VIEW, …) {}", w.near())));
     };

@@ -1,4 +1,5 @@
-//! A session's search path (round 34): `USE` and Postgres's `SET search_path`. A session says which
+//! A session's search path (round 34): `USE` and Postgres's `SET search_path`. A session is in one database, the one its
+//! client connected to or its last `USE`'s, and its path names schemas of it: no `SET` leaves it, as in Postgres. It says which
 //! database and schemas its one-part names mean, and that is worked out where SQL comes in: the
 //! session's path is written into the statement's text (`door`), so everything after it (the result
 //! cache, spread queries, the leader's writes, a task's stored body, history) sees full names and
@@ -14,7 +15,7 @@ use anyhow::{Context, Result};
 use datafusion::sql::sqlparser::ast::{self, CommentObject, CopySource, CreateTableLikeKind, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GrantObjects, ObjectName, ObjectNamePart, ObjectType, Query, Statement, TableFactor, TableObject, Value, VisitorMut};
 use datafusion::sql::sqlparser::{dialect::GenericDialect, keywords::Keyword, parser::Parser};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
@@ -32,9 +33,11 @@ impl Path {
     pub fn database(&self) -> &str { &self.entries[0].0 }
     pub fn schema(&self) -> &str { &self.entries[0].1 }
     /// The parts a name of `e` gets in front: none for this lake's public (the name is as it was),
-    /// its schema for another schema here, the database and schema for another lake's.
+    /// its schema for another schema here, the database and schema for another lake's. On a path that starts in another
+    /// database this lake's are said in full too: `crm.t` is that database's there (`resolve`), and a placed text may be
+    /// placed again (the Postgres door's, by the front).
     fn prefix(&self, e: &(String, String)) -> Vec<String> {
-        match (e.0 == self.here, e.1 == PUBLIC) {
+        match (e.0 == self.here && self.database() == self.here, e.1 == PUBLIC) {
             (true, true) => vec![],
             (true, false) => vec![e.1.clone()],
             (false, _) => vec![e.0.clone(), e.1.clone()],
@@ -44,15 +47,15 @@ impl Path {
 
 /// What a name names. Tables, views, sequences and indexes share one namespace, as in Postgres.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Fam {
+pub(crate) enum Fam {
     Relation,
     Routine,
     Type,
     Task,
 }
 
-/// What exists, in each place the path has it: (family, database, name in the lake), and each
-/// database's schemas (for `s.t` in another database). Built for the names one statement uses.
+/// What exists, in each place the path has it: (family, database, name in the lake), and, in another database, which of the
+/// schemas its `s.t`s say that database has, or else this lake. Built for the names one statement uses.
 #[derive(Default)]
 struct World {
     names: HashSet<(Fam, String, String)>,
@@ -63,40 +66,42 @@ impl World {
     fn holds(&self, fam: Fam, db: &str, name: &str) -> bool { self.names.contains(&(fam, db.to_string(), name.to_string())) }
 }
 
-/// The path a `search_path` text says: entries split at commas outside quotes, each a schema or a
-/// `database.schema`, quotes taken off and unquoted parts lower-cased. `$user` is left out, and no
-/// entry means this lake's public.
-pub fn parse(here: &str, text: &str) -> Path {
+/// The path a `search_path` text says in a session of database `db`: entries split at commas outside quotes, each a schema of
+/// `db` or a `database.schema`, quotes taken off and unquoted parts lower-cased. `$user` is left out, and no entry means `db`'s
+/// public.
+fn parse(here: &str, db: &str, text: &str) -> Path {
     static ENTRY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:"[^"]*"|[^,"])+"#).expect("a regex"));
     let mut entries: Vec<(String, String)> = ENTRY.find_iter(text).filter_map(|e| match crate::text::parts(e.as_str()).as_slice() {
-        [s] if s.as_str() != "$user" => Some((here.to_string(), s.clone())),
+        [s] if s.as_str() != "$user" => Some((db.to_string(), s.clone())),
         [d, s] => Some((d.clone(), s.clone())),
         _ => None,
     }).collect();
     if entries.is_empty() {
-        entries.push((here.to_string(), PUBLIC.to_string()));
+        entries.push((db.to_string(), PUBLIC.to_string()));
     }
     Path { here: here.to_string(), entries }
 }
 
-/// The path the current session set, if it set one other than this lake's public (else None). A session that set none,
-/// of a principal under WRITES TO BRANCH, starts in its branch once it is attached here (`home`).
+/// The path the current session set, if it is other than this lake's public (else None): its `search_path`'s schemas, in the
+/// database it is in (`set::place`), which is where it began (`home`) until a `USE` names another.
 pub fn current(lake: &Lake, scope: &Scope) -> Option<Path> {
-    // (the lake's name is worked out only where there is a path or a branch: a statement asks this about four times, and
+    // (the lake's name is worked out only where there is a path or a database: a statement asks this about four times, and
     // most sessions have neither)
-    let path = match crate::set::shown("search_path") {
-        Some(text) => parse(&lake_name(lake), &text),
-        None => home(lake, scope)?,
-    };
-    (path != Path::plain(&path.here)).then_some(path)
+    let (database, text) = crate::set::place();
+    let database = database.or_else(|| home(scope));
+    if database.is_none() && text.is_none() {
+        return None;
+    }
+    let here = lake_name(lake);
+    let path = parse(&here, database.as_deref().unwrap_or(&here), text.as_deref().unwrap_or_default());
+    (path != Path::plain(&here)).then_some(path)
 }
 
-/// Where a principal under WRITES TO BRANCH starts (step 6 piece 6d): its branch's public, as `USE DATABASE` puts a
-/// session there (`agent::ready` makes it as it signs in). Its branch, attached or not: one that isn't (it couldn't be
-/// made, or it expired unused) is refused by name (`world`), never read as this lake's (12-05 audit M2). None: this lake's.
-fn home(lake: &Lake, scope: &Scope) -> Option<Path> {
-    let branch = scope.asker().and(scope.branch())?.to_string(); // (a scope with no asker has no home: as before, when no principal asked)
-    Some(Path { here: lake_name(lake), entries: vec![(branch, PUBLIC.to_string())] })
+/// The database a principal under WRITES TO BRANCH starts in (step 6 piece 6d): its branch, as `USE DATABASE` puts a session
+/// there (`agent::ready` makes it as it signs in). Attached or not: one that isn't (it couldn't be made, or it expired unused)
+/// is refused by name (`world`), never read as this lake (12-05 audit M2). None: this lake.
+fn home(scope: &Scope) -> Option<String> {
+    scope.asker().and(scope.branch()).map(str::to_string) // (a scope with no asker has no home: as before, when no principal asked)
 }
 
 /// The refusal of a path's database that isn't attached (detached or dropped since the path was set, or a WRITES TO
@@ -108,11 +113,16 @@ fn unattached(db: &str, scope: &Scope) -> anyhow::Error {
     }
 }
 
-/// This lake's schemas on the current session's path (`public` when none is set): what Postgres's
-/// catalog calls visible (`pg_catalog.rs`).
-pub fn schemas_here(lake: &Lake, scope: &Scope) -> Vec<String> {
+/// `lake`'s schemas on the current session's path (`public` when none is set): what Postgres's
+/// catalog calls visible (`pg_catalog.rs`). `attached`: the name it is attached by here, which the path knows it by. None on one
+/// set to nothing, as pg_dump sets it, so that the catalog says every name
+/// with its schema (a statement still reads public's tables by a bare name: `parse`).
+pub fn schemas_here(lake: &Lake, attached: Option<&str>, scope: &Scope) -> Vec<String> {
+    if crate::set::shown("search_path").is_some_and(|text| text.trim().is_empty()) {
+        return vec![];
+    }
     match current(lake, scope) {
-        Some(p) => p.entries.iter().filter(|(d, _)| *d == p.here).map(|(_, s)| s.clone()).collect(),
+        Some(p) => p.entries.iter().filter(|(d, _)| d == attached.unwrap_or(&p.here)).map(|(_, s)| s.clone()).collect(),
         None => vec![PUBLIC.into()],
     }
 }
@@ -124,9 +134,9 @@ pub fn is_use(sql: &str) -> bool {
 }
 
 /// `USE crm`, `USE dev`, `USE dev.sales`, `USE DATABASE dev`, `USE CATALOG dev`, `USE SCHEMA sales`
-/// and `USE SCHEMA dev.sales`: the `search_path` text it sets. A name that is neither a database nor
-/// a schema here is refused by name, and so is one that is both.
-pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
+/// and `USE SCHEMA dev.sales`: the database it puts the session in, and the `search_path` text, a schema of it. A name that is
+/// neither a database nor a schema here is refused by name, and so is one that is both.
+pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<(String, String)> {
     static USE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?is)^\s*use\s+(?:(database|catalog|schema)\s+)?({NAME})(?:\s*\.\s*({NAME}))?\s*;?\s*$")).expect("a regex"));
     static WAREHOUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*use\s+warehouse\s+\S").expect("a regex"));
     if WAREHOUSE.is_match(sql) {
@@ -136,9 +146,8 @@ pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
     let kw = m.get(1).map(|k| k.as_str().to_lowercase());
     let first = crate::text::parts(&m[2]).into_iter().next().unwrap_or_default();
     let second = m.get(3).map(|s| crate::text::parts(s.as_str()).into_iter().next().unwrap_or_default());
-    let here = lake_name(lake);
-    let now = current(lake, scope).unwrap_or_else(|| Path::plain(&here));
-    let entry = match (kw.as_deref(), second) {
+    let now = current(lake, scope).unwrap_or_else(|| Path::plain(&lake_name(lake)));
+    let (database, schema) = match (kw.as_deref(), second) {
         (_, Some(schema)) => {
             schema_in(lake, &first, &schema).await?;
             (first, schema)
@@ -163,7 +172,7 @@ pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
             }
         }
     };
-    Ok(text_of(&here, &[entry]))
+    Ok((database, quoted(&schema)))
 }
 
 /// `SET SCHEMA 'x'` (Postgres's alias of `SET search_path TO x`, which sqlparser doesn't read): x.
@@ -263,6 +272,107 @@ fn printed(text: &str, was: &str, places: Places) -> Places {
         false if crate::context::already(text).is_some() => places.and(Places::Tree),
         false => Places::Lost,
     }
+}
+
+/// The schemas a session's bare names are looked for in, in order, as Postgres's catalog reads a path: its temporary tables' and
+/// `pg_catalog`, which it searches unasked, then the path's own (`schemas_here`). By it alone the catalog shows a name with its
+/// schema or without (`hidden`), whatever the name is of: a relation, a sequence in `nextval`, a function, a type.
+pub(crate) struct Visible {
+    pub(crate) schemas: Vec<String>,
+    behind: HashSet<(Fam, String, String)>, // (by schema and name, what an earlier schema has another of the name of)
+}
+
+impl Visible {
+    /// `all`: what the lake has, each of its family, by schema and name.
+    pub(crate) fn new<'a>(schemas: Vec<String>, all: impl Iterator<Item = (Fam, &'a str, &'a str)>) -> Visible {
+        let on: Vec<(Fam, &str, &str)> = all.filter(|(_, schema, _)| schemas.iter().any(|s| s == schema)).collect();
+        if on.windows(2).all(|two| two[0].1 == two[1].1) {
+            return Visible { schemas, behind: HashSet::new() }; // (all in one schema, as most lakes have it: nothing comes before)
+        }
+        let there: HashSet<(Fam, &str, &str)> = on.iter().copied().collect();
+        let hides = |fam: Fam, schema: &str, name: &str| schemas.iter().take_while(|s| *s != schema).any(|s| there.contains(&(fam, s.as_str(), name)));
+        let behind = on.iter().filter(|(fam, schema, name)| hides(*fam, schema, name)).map(|(fam, schema, name)| (*fam, schema.to_string(), name.to_string())).collect();
+        Visible { schemas, behind }
+    }
+
+    /// Does the name alone not read as `schema`'s: that is off the path, or an earlier one has one of the name?
+    pub(crate) fn hidden(&self, fam: Fam, schema: &str, name: &str) -> bool {
+        self.off(schema) || !self.behind.is_empty() && self.behind.contains(&(fam, schema.to_string(), name.to_string()))
+    }
+
+    /// The name as SQL says it: with its schema where it alone doesn't read as it.
+    pub(crate) fn said(&self, fam: Fam, schema: &str, name: &str) -> String {
+        match self.hidden(fam, schema, name) {
+            true => crate::objects::name_sql(&format!("{schema}.{name}")),
+            false => crate::objects::ident(name),
+        }
+    }
+
+    fn off(&self, schema: &str) -> bool { !self.schemas.iter().any(|s| s == schema) }
+}
+
+/// Stored texts (a view's query, a DEFAULT, a CHECK, an index's key, a function's RETURN) as Postgres shows them to a session some
+/// of public's names are hidden from (`Visible`): what they name of public, which they are stored without, said `public.t` where it is
+/// hidden. pg_dump reads them so, and what restores its dump has no path either: so they are in Postgres's words too
+/// (`pg_casts::in_postgres`). `routines` and `types`: public's, by which one's name is told from a function of the engine's.
+pub(crate) struct Whole<'a> {
+    path: Path,
+    skip: HashSet<String>,
+    world: World,
+    visible: &'a Visible,
+    scope: &'a Scope,
+}
+
+impl<'a> Whole<'a> {
+    /// None: every name of public's reads as it alone, so each text is shown as it is stored.
+    pub(crate) fn new(lake: &Lake, visible: &'a Visible, routines: impl Iterator<Item = String>, types: impl Iterator<Item = String>, scope: &'a Scope) -> Option<Whole<'a>> {
+        if !visible.off(PUBLIC) && !visible.behind.iter().any(|(_, schema, _)| schema == PUBLIC) {
+            return None;
+        }
+        let path = Path::plain(&lake_name(lake));
+        let names = routines.map(|n| (Fam::Routine, n)).chain(types.map(|n| (Fam::Type, n))).map(|(fam, n)| (fam, path.here.clone(), n)).collect();
+        Some(Whole { skip: HashSet::new(), world: World { names, ..World::default() }, path, visible, scope })
+    }
+
+    /// The query `sql` said so; as it is where nothing in it changes, or where it isn't read. `own`: the session's own, which reads
+    /// its temporary tables before public's, as no stored one does.
+    pub(crate) fn said(&self, sql: &str, own: bool) -> String {
+        let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
+        let mut walk = Walk { whole: Some(self.visible), view: true, ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
+        if !own {
+            walk.no_session();
+        }
+        let mut reworded = false;
+        for s in stmts.iter_mut() {
+            let _ = crate::walk::visit_mut(s, &mut walk);
+            reworded |= crate::pg_casts::in_postgres(s);
+        }
+        match &stmts[..] {
+            [one] if walk.changed || reworded => crate::text::sql(one),
+            _ => sql.to_string(),
+        }
+    }
+
+    /// The expression `e` said so. One with no call, no cast and no subquery names nothing, and isn't read.
+    pub(crate) fn expr(&self, e: &str) -> String {
+        if !e.contains('(') && !e.contains("::") {
+            return e.to_string();
+        }
+        self.said(&format!("SELECT {e}"), false).strip_prefix("SELECT ").unwrap_or(e).to_string()
+    }
+}
+
+/// What a stored query names, each once, as it is stored: its relations and its functions, the engine's own among them, but no WITH's
+/// name and nothing of this session's. `pg_depend` says by it what a view and a function read (`pg_catalog::depends`).
+pub(crate) fn names(sql: &str) -> BTreeSet<(Fam, String)> {
+    let Some((mut stmts, _)) = parse_text(sql) else { return BTreeSet::new() };
+    let (path, skip, scope) = (Path::plain(""), HashSet::new(), Scope::nothing());
+    let mut walk = Walk::new(&path, &skip, None, &scope);
+    walk.no_session();
+    for s in stmts.iter_mut() {
+        let _ = crate::walk::visit_mut(s, &mut walk);
+    }
+    walk.wanted.into_iter().map(|(fam, parts)| (fam, parts.join("."))).collect()
 }
 
 /// Stored SQL (a view's query) with its `current_*` as the reader's session has them: its path, else
@@ -381,18 +491,13 @@ async fn stored_current(lake: &Lake, sql: &str) -> Result<bool> {
 /// A name in SQL: its part as it is when it is a plain lower-case word, quoted otherwise.
 fn plain(p: &str) -> bool { !p.is_empty() && p.chars().enumerate().all(|(i, c)| c == '_' || c.is_ascii_lowercase() || (i > 0 && c.is_ascii_digit())) }
 
-fn quoted(p: &str) -> String { if plain(p) { p.into() } else { crate::text::quoted(p) } }
+fn quoted(p: &str) -> String { if plain(p) && p != "default" { p.into() } else { crate::text::quoted(p) } } // (a setting's bare `default` is none: `set::shown`)
 
 fn qualified(parts: &[String]) -> String { parts.iter().map(|p| quoted(p)).collect::<Vec<_>>().join(".") }
 
 /// A part of a name the path adds, as a SQL identifier.
 fn part(p: &str) -> ObjectNamePart {
     ObjectNamePart::Identifier(if plain(p) { ast::Ident::new(p) } else { ast::Ident::with_quote('"', p) })
-}
-
-/// The `search_path` text of entries: this lake's schemas bare, another database's as `db.schema`.
-fn text_of(here: &str, entries: &[(String, String)]) -> String {
-    entries.iter().map(|(d, s)| if d.as_str() == here { quoted(s) } else { format!("{}.{}", quoted(d), quoted(s)) }).collect::<Vec<_>>().join(", ")
 }
 
 /// A statement in `sql` that changes something whose name the path doesn't place, by its head, and what that is. A
@@ -461,17 +566,10 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
 /// `sql` parsed as the path reads it, after the text pass that writes a form sqlparser can't read (DuckDB's, `friendly::text`;
 /// `t AT (…)` is a hook's): with `Sent` where it left it as it came, so the tree's places are `sql`'s, else `Lost`.
 fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
-    let passed = crate::friendly::text(sql).ok()?.into_owned();
+    let logged = (crate::text::head(sql) == "create").then(|| crate::write::logged(sql)).flatten(); // (its query's names are placed too)
+    let passed = crate::friendly::text(logged.as_deref().unwrap_or(sql)).ok()?.into_owned();
     let places = Places::of(&passed, sql);
     crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
-}
-
-/// A name's parts, one place for one name: the family's own, when the name is one part.
-fn one_name(fam: Fam, parts: &[String]) -> Vec<(Fam, String)> {
-    match parts {
-        [n] => vec![(fam, n.clone())],
-        _ => vec![],
-    }
 }
 
 /// `name` (dotted, one place or more) with the parts the path puts in front of it, when it goes
@@ -484,11 +582,18 @@ fn placed(path: &Path, w: &World, fam: Fam, name: &str, creating: bool) -> Optio
 
 /// The parts to put in front of a name of `fam` that is written `parts`. Empty: it stays. None: it
 /// is not a name the path places (a routine or a type nothing on the path has stays as written, so
-/// `run` and the others are never taken for a function of the session's).
+/// `run` and the others are never taken for a function of the session's). In another database `s.t` is its own, where it has the
+/// schema and, of a relation, where only this lake does too: it isn't there then, as Postgres says, and never this lake's of the
+/// name, which a dump's `CREATE TABLE crm.t` would else make, unless the path names that schema of this lake (`lake.crm`). Any
+/// other `s.t` stays: `s` may be a database.
 fn resolve(path: &Path, w: &World, fam: Fam, parts: &[String], creating: bool) -> Option<Vec<String>> {
     match parts {
         [n] => pick(path, w, fam, n, creating).map(|e| path.prefix(e)),
-        [s, _] if path.database() != path.here && w.schemas.contains(&(path.database().to_string(), s.clone())) => Some(vec![path.database().to_string()]),
+        [s, _] if path.database() != path.here => {
+            let has = |db: &str| w.schemas.contains(&(db.to_string(), s.clone()));
+            let ours = || path.entries.iter().any(|(db, schema)| *db == path.here && schema == s);
+            (has(path.database()) || fam == Fam::Relation && has(&path.here) && !ours()).then(|| vec![path.database().to_string()])
+        }
         _ => None,
     }
 }
@@ -558,7 +663,7 @@ async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head], scope: &Scope
         if matches!(parts.as_slice(), [v] if matches!(v.as_str(), "select" | "from" | "with")) {
             return Ok(Some(sql.to_string())); // (SUMMARIZE SELECT …: a query, not a name)
         }
-        let w = world(lake, path, &one_name(*fam, &parts), scope).await?;
+        let w = world(lake, path, &[(*fam, parts.clone())], scope).await?;
         return Ok(Some(match resolve(path, &w, *fam, &parts, *creating).filter(|p| !p.is_empty()) {
             Some(prefix) => format!("{}{}.{}{}", &sql[..g.start()], qualified(&prefix), g.as_str(), &sql[g.end()..]),
             None => sql.to_string(),
@@ -585,13 +690,9 @@ async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str
         let (name, task) = crate::runs::task(&mut p, sql)?;
         (replace, quiet, name, task)
     };
-    let mut wanted = one_name(Fam::Task, &name_parts_dotted(&name));
-    for a in &task.after {
-        wanted.extend(one_name(Fam::Task, &name_parts_dotted(a)));
-    }
-    if let Some(f) = &task.with.on_failure {
-        wanted.extend(one_name(Fam::Routine, &name_parts_dotted(f)));
-    }
+    let mut wanted = vec![(Fam::Task, name_parts_dotted(&name))];
+    wanted.extend(task.after.iter().map(|a| (Fam::Task, name_parts_dotted(a))));
+    wanted.extend(task.with.on_failure.iter().map(|f| (Fam::Routine, name_parts_dotted(f))));
     let w = world(lake, path, &wanted, scope).await?;
     let place = |fam, n: &str, creating| placed(path, &w, fam, n, creating).unwrap_or_else(|| n.to_string());
     let full = place(Fam::Task, &name, true);
@@ -614,8 +715,8 @@ async fn expr(lake: &Lake, skip: &HashSet<String>, e: &str, scope: &Scope) -> Re
     Ok(q.strip_prefix("SELECT ").map_or_else(|| e.to_string(), str::to_string))
 }
 
-/// The names a statement uses that the path may mean, each once: what `world` must look up.
-fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: &Scope) -> Vec<(Fam, String)> {
+/// The names a statement uses, each once in its parts: what `world` must look up.
+fn collect(path: &Path, skip: &HashSet<String>, stmts: &mut [Statement], scope: &Scope) -> Vec<(Fam, Vec<String>)> {
     let mut walk = Walk::new(path, skip, None, scope);
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
@@ -636,26 +737,34 @@ fn apply(path: &Path, skip: &HashSet<String>, w: &World, stmts: &mut [Statement]
 }
 
 /// What exists of `wanted`, in each place the path has it. A name in one place is looked up only
-/// when there is more than one (a table is that place whether it exists or not).
+/// when there is more than one (a table is that place whether it exists or not). In another database, so are the schemas
+/// its two-part names say, each by its key.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, String)], scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<World>> {
+fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, Vec<String>)], scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<World>> {
     Box::pin(world_body(lake, path, wanted, scope))
 }
 
 /// `world`'s body, as its box polls it.
-async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, String)], scope: &Scope) -> Result<World> {
+async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, Vec<String>)], scope: &Scope) -> Result<World> {
     let mut w = World::default();
     if path.database() != path.here {
-        match ddl::database(lake, path.database()).await? {
-            Some(db) => w.schemas = ddl::schemas(&db).await?.into_iter().map(|s| (path.database().to_string(), s)).collect(),
-            None if !wanted.is_empty() => return Err(unattached(path.database(), scope)), // (its names would be placed in a database that isn't here)
-            None => {}
+        let theirs = ddl::database(lake, path.database()).await?;
+        for (fam, parts) in wanted {
+            let place = match (parts.as_slice(), &theirs) {
+                ([_], Some(_)) => continue,
+                ([_], None) => return Err(unattached(path.database(), scope)), // (it would be placed in a database that isn't here)
+                ([s, _], Some(db)) if ddl::has_schema(db, s).await? => (path.database().to_string(), s.clone()),
+                ([s, _], _) if *fam == Fam::Relation && ddl::has_schema(lake, s).await? => (path.here.clone(), s.clone()),
+                _ => continue,
+            };
+            w.schemas.insert(place);
         }
     }
     let single = path.entries.len() == 1;
     for (db, schema) in &path.entries {
         let Some(l) = ddl::database(lake, db).await? else { continue };
-        for (fam, n) in wanted {
+        for (fam, parts) in wanted {
+            let [n] = parts.as_slice() else { continue };
             if single && matches!(fam, Fam::Relation | Fam::Task) {
                 continue;
             }
@@ -691,12 +800,30 @@ struct Walk<'a> {
     skip: &'a HashSet<String>,
     scope: &'a Scope,
     world: Option<&'a World>, // (None: collecting)
-    ctes: Vec<Vec<String>>,   // the CTE names of the queries around: `WITH t AS …` makes no table `t`
+    ctes: Vec<With>,          // the CTEs of the queries around: `WITH t AS …` makes no table `t`
     temp: Vec<String>,        // the session's temporary tables and views, and the tables sent with the request
     temp_routines: Vec<String>, // the session's temporary functions
-    wanted: Vec<(Fam, String)>,
+    wanted: Vec<(Fam, Vec<String>)>, // (each name met, in its parts)
     changed: bool,
     view: bool,               // inside a stored view's query: its current_* stay, worked out as each reader reads it (`currents`)
+    whole: Option<&'a Visible>, // this lake's public is written too where it is hidden, which a name is otherwise without (`Whole`)
+}
+
+/// A query's WITH, as the walk goes through it: its names, and how many of its queries are behind. A name is a table's still in its own
+/// query and those before it (`WITH t AS (SELECT * FROM t)` reads the table t), but not in a WITH RECURSIVE.
+struct With {
+    names: Vec<String>,
+    recursive: bool,
+    behind: usize,
+}
+
+impl With {
+    fn of(q: &Query) -> With {
+        let names = q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::text::ident(&c.alias.name)).collect();
+        With { names, recursive: q.with.as_ref().is_some_and(|w| w.recursive), behind: 0 }
+    }
+
+    fn has(&self, name: &str) -> bool { self.names.iter().take(if self.recursive { usize::MAX } else { self.behind }).any(|n| n == name) }
 }
 
 impl<'a> Walk<'a> {
@@ -704,7 +831,23 @@ impl<'a> Walk<'a> {
         let (tables, views) = crate::temp::listed();
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
-        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false }
+        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false, whole: None }
+    }
+
+    /// For what a session didn't write, which reads nothing of the session's own.
+    fn no_session(&mut self) {
+        self.temp.clear();
+        self.temp_routines.clear();
+    }
+
+    /// The parts to write in front of a name (`resolve`), if any.
+    fn prefix(&self, w: &World, fam: Fam, parts: &[String], creating: bool) -> Option<Vec<String>> {
+        let prefix = resolve(self.path, w, fam, parts, creating)?;
+        let hidden = |visible: &Visible| parts.last().is_some_and(|n| visible.hidden(fam, PUBLIC, n));
+        match prefix.is_empty() {
+            true => self.whole.is_some_and(hidden).then(|| vec![PUBLIC.to_string()]),
+            false => Some(prefix),
+        }
     }
 
     /// Names a name the path never changes: a CTE, a temporary table, a table sent with the request
@@ -712,7 +855,7 @@ impl<'a> Walk<'a> {
     /// a table as it was (`ext:`, `at:`).
     fn free(&self, parts: &[String], fam: Fam) -> bool {
         let [n] = parts else { return false };
-        let shadowed = fam == Fam::Relation && (self.skip.contains(n) || self.temp.contains(n) || self.ctes.iter().any(|c| c.contains(n)))
+        let shadowed = fam == Fam::Relation && (self.skip.contains(n) || self.temp.contains(n) || self.ctes.iter().any(|c| c.has(n)))
             || fam == Fam::Routine && self.temp_routines.contains(n);
         shadowed || n.starts_with("pg_") || n.contains(['.', '/', ':']) // (a file's or a past's name: `"ext:…"`, `"at:…"`, `"x.parquet"`)
     }
@@ -723,15 +866,21 @@ impl<'a> Walk<'a> {
         if name.0.iter().any(|p| p.as_ident().is_some_and(|i| i.quote_style == Some('\''))) {
             return false; // ('data/x.csv': a file, as DuckDB reads it: `ext.rs`)
         }
-        let Some(parts) = name.0.iter().map(|p| p.as_ident().map(crate::text::ident)).collect::<Option<Vec<String>>>() else { return false };
+        let Some(mut parts) = name.0.iter().map(|p| p.as_ident().map(crate::text::ident)).collect::<Option<Vec<String>>>() else { return false };
         if self.free(&parts, fam) {
             return false;
         }
         let Some(w) = self.world else {
-            self.wanted.extend(one_name(fam, &parts));
+            self.wanted.push((fam, parts));
             return false;
         };
-        let Some(prefix) = resolve(self.path, w, fam, &parts, creating).filter(|p| !p.is_empty()) else { return false };
+        if self.whole.is_some() && parts.len() == 3 && parts[0] == self.path.here {
+            // (`lake.public.t`: the lake's own name goes, which no other database has)
+            name.0.remove(0);
+            parts.remove(0);
+            self.changed = true;
+        }
+        let Some(prefix) = self.prefix(w, fam, &parts, creating) else { return false };
         name.0.splice(0..0, prefix.iter().map(|p| part(p)));
         self.changed = true;
         true
@@ -756,6 +905,16 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// A column a table is made with, or is given: its type, and the table it REFERENCES.
+    fn column(&mut self, col: &mut ast::ColumnDef) {
+        self.ty(&mut col.data_type);
+        for o in col.options.iter_mut() {
+            if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
+                self.name(&mut f.foreign_table, Fam::Relation, false); // (the parent is placed as a table's name is)
+            }
+        }
+    }
+
     /// `GRANT … ON TABLE t` and the sequences, which are relations too.
     fn grants(&mut self, objects: Option<&mut GrantObjects>) {
         if let Some(GrantObjects::Tables(names) | GrantObjects::Sequences(names)) = objects {
@@ -765,13 +924,14 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `pondra_at(t, version => …)` (`past_names::at`'s reading of `t AT (…)`): `t` is the first argument.
+    /// `pondra_at(t, version => …)` (`past_names::at`'s reading of `t AT (…)`) and `changes(t)`: `t`, a name or a string, is the
+    /// first argument.
     fn at(&mut self, a: &mut ast::TableFunctionArgs) {
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) = a.args.first_mut() else { return };
         let mut name = match e {
             Expr::Identifier(i) => ObjectName::from(i.clone()),
             Expr::CompoundIdentifier(p) => ObjectName::from(p.clone()),
-            _ => return,
+            _ => return self.relation_text(e),
         };
         if self.name(&mut name, Fam::Relation, false) {
             *e = Expr::CompoundIdentifier(name.0.iter().filter_map(|p| p.as_ident().cloned()).collect());
@@ -791,16 +951,21 @@ impl<'a> Walk<'a> {
     /// `nextval('s')`, `currval('s')` and `setval('s', …)`: the sequence's name, a string.
     fn sequence_arg(&mut self, f: &mut ast::Function) {
         let FunctionArguments::List(l) = &mut f.args else { return };
-        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v)))) = l.args.first_mut() else { return };
-        let Value::SingleQuotedString(s) = &mut v.value else { return };
-        let parts: Vec<String> = s.split('.').map(str::to_string).collect();
+        let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) = l.args.first_mut() else { return };
+        self.relation_text(e);
+    }
+
+    /// A relation named by a string, as `nextval` and `changes` take one. An expression that is none stays.
+    fn relation_text(&mut self, e: &mut Expr) {
+        let Some(s) = name_text(e) else { return };
+        let parts = crate::text::parts(s); // (as the call reads it: `"Order_id_seq"` is its own name, `Order_id_seq` lower case)
         if self.free(&parts, Fam::Relation) {
             return;
         }
         match self.world {
-            None => self.wanted.extend(one_name(Fam::Relation, &parts)),
+            None => self.wanted.push((Fam::Relation, parts)),
             Some(w) => {
-                if let Some(prefix) = resolve(self.path, w, Fam::Relation, &parts, false).filter(|p| !p.is_empty()) {
+                if let Some(prefix) = self.prefix(w, Fam::Relation, &parts, false) {
                     let full = format!("{}.{s}", qualified(&prefix));
                     *s = full;
                     self.changed = true;
@@ -814,13 +979,15 @@ impl VisitorMut for Walk<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        let names = q.with.as_ref().map(|w| w.cte_tables.iter().map(|c| crate::text::ident(&c.alias.name)).collect()).unwrap_or_default();
-        self.ctes.push(names);
+        self.ctes.push(With::of(q));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
         self.ctes.pop();
+        if let Some(around) = self.ctes.last_mut() {
+            around.behind += 1; // (sqlparser walks a WITH's queries first, in their order: past its last, every name is behind)
+        }
         ControlFlow::Continue(())
     }
 
@@ -839,7 +1006,12 @@ impl VisitorMut for Walk<'_> {
                     self.name(name, Fam::Relation, false);
                 }
                 Some(a) if name.0.len() == 1 && crate::text::object(name) == "pondra_at" => self.at(a),
-                Some(_) => {}
+                Some(a) => {
+                    // (`FROM f(3)`: a function of the lake's, where the path has one; else `changes(t)` is the engine's, of the path's `t`)
+                    if !self.name(name, Fam::Routine, false) && name.0.len() == 1 && crate::text::object(name) == "changes" {
+                        self.at(a);
+                    }
+                }
             }
         }
         ControlFlow::Continue(())
@@ -851,7 +1023,7 @@ impl VisitorMut for Walk<'_> {
             return ControlFlow::Continue(());
         }
         match e {
-            Expr::Function(f) if matches!(one_part(&f.name).as_deref(), Some("nextval" | "currval" | "setval")) => self.sequence_arg(f),
+            Expr::Function(f) if of_a_sequence(&f.name) => self.sequence_arg(f),
             Expr::Function(f) => {
                 self.name(&mut f.name, Fam::Routine, false);
             }
@@ -872,14 +1044,7 @@ impl VisitorMut for Walk<'_> {
                 if !c.temporary {
                     self.name(&mut c.name, Fam::Relation, true);
                 }
-                for col in c.columns.iter_mut() {
-                    self.ty(&mut col.data_type);
-                    for o in col.options.iter_mut() {
-                        if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
-                            self.name(&mut f.foreign_table, Fam::Relation, false); // (REFERENCES p: the parent is placed as a table's name is)
-                        }
-                    }
-                }
+                c.columns.iter_mut().for_each(|col| self.column(col));
                 for k in c.constraints.iter_mut() {
                     if let ast::TableConstraint::ForeignKey(f) = k {
                         self.name(&mut f.foreign_table, Fam::Relation, false);
@@ -905,11 +1070,9 @@ impl VisitorMut for Walk<'_> {
                     self.view = true; // (a materialized view computes its rows now; a temporary one is the session's)
                 }
             }
+            // (the index's own name isn't placed by the path: an index is made in its table's schema, `index::made`)
             Statement::CreateIndex(i) => {
                 self.name(&mut i.table_name, Fam::Relation, false);
-                if let Some(n) = &mut i.name {
-                    self.name(n, Fam::Relation, true);
-                }
             }
             Statement::Drop { object_type, names, .. } => {
                 let fam = match object_type {
@@ -934,8 +1097,13 @@ impl VisitorMut for Walk<'_> {
             Statement::AlterTable(a) => {
                 self.name(&mut a.name, Fam::Relation, false);
                 for op in a.operations.iter_mut() {
-                    if let ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } = op {
-                        self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
+                    match op {
+                        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::ForeignKey(f), .. } => {
+                            self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
+                        }
+                        ast::AlterTableOperation::AddColumn { column_def, .. } => self.column(column_def),
+                        ast::AlterTableOperation::AlterColumn { op: ast::AlterColumnOperation::SetDataType { data_type, .. }, .. } => self.ty(data_type),
+                        _ => {}
                     }
                 }
             }
@@ -957,6 +1125,11 @@ impl VisitorMut for Walk<'_> {
             Statement::Truncate(t) => {
                 for x in t.table_names.iter_mut() {
                     self.name(&mut x.name, Fam::Relation, false);
+                }
+            }
+            Statement::Lock(l) => {
+                for t in l.tables.iter_mut() {
+                    self.name(&mut t.name, Fam::Relation, false);
                 }
             }
             Statement::Comment { object_type, object_name, .. } => match object_type {
@@ -1022,6 +1195,28 @@ fn one_part(name: &ObjectName) -> Option<String> {
     }
 }
 
+/// Is it `nextval`, `currval` or `setval`, `pg_catalog.` said or not (a dump sets its sequences by `pg_catalog.setval`)?
+fn of_a_sequence(name: &ObjectName) -> bool {
+    let own = match name.0.as_slice() {
+        [own] => own,
+        [schema, own] if schema.as_ident().is_some_and(|s| crate::text::ident(s) == "pg_catalog") => own,
+        _ => return false,
+    };
+    own.as_ident().is_some_and(|f| matches!(crate::text::ident(f).as_str(), "nextval" | "currval" | "setval"))
+}
+
+/// The text a call names a relation by: `'s'`, or `'s'::regclass`, as Postgres writes a sequence.
+fn name_text(e: &mut Expr) -> Option<&mut String> {
+    match e {
+        Expr::Cast { expr, data_type: DataType::Regclass, .. } => name_text(expr),
+        Expr::Value(v) => match &mut v.value {
+            Value::SingleQuotedString(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The `current_*` word an expression is (`CURRENT`), called with no arguments or written bare (unquoted). None for
 /// anything else, and for who is asking on the Postgres port, which says its sign-in's name there (`pg_catalog::rewrite`,
 /// as Postgres does, even on a node nobody signs in to).
@@ -1067,6 +1262,9 @@ mod tests {
             schemas: schemas.iter().map(|(d, s)| (d.to_string(), s.to_string())).collect(),
         }
     }
+
+    /// The path a session of this lake has: `super::parse`, in the database a session begins in.
+    fn parse(here: &str, text: &str) -> Path { super::parse(here, here, text) }
 
     fn rewrite(path: &Path, w: &World, sql: &str) -> String { rewrite_as(path, w, sql, &Scope::nothing()) }
 
@@ -1146,6 +1344,53 @@ mod tests {
         assert_eq!(parse("lake", "CRM").entries, vec![("lake".to_string(), "crm".to_string())]);
     }
 
+    /// In a session of another database, a schema alone is that database's and a path of none its public, as it is Postgres's own
+    /// there; a database is left by its name alone.
+    #[test]
+    fn a_paths_schemas_are_the_sessions_databases() {
+        for (text, entries) in [
+            ("", "dev.public"),
+            (r#""$user""#, "dev.public"),
+            ("public", "dev.public"),
+            (r#""$user", public"#, "dev.public"),
+            ("app", "dev.app"),
+            ("app, public", "dev.app dev.public"),
+            ("lake.crm, app", "lake.crm dev.app"),
+            ("other.sales", "other.sales"),
+        ] {
+            let path = super::parse("lake", "dev", text);
+            assert_eq!(path.entries.iter().map(|(d, s)| format!("{d}.{s}")).collect::<Vec<_>>().join(" "), entries, "{text}");
+            assert_eq!(path.here, "lake", "{text}");
+        }
+        // (a dump sets it to nothing, and names each table with its schema)
+        let (none, w) = (super::parse("lake", "dev", ""), world(&[], &[("dev", "public"), ("dev", "app"), ("lake", "public"), ("lake", "crm")]));
+        for (sql, said) in [
+            ("CREATE TABLE public.t (id INT)", "CREATE TABLE dev.public.t (id INT)"),
+            ("CREATE TABLE t (id INT)", "CREATE TABLE dev.public.t (id INT)"),
+            ("INSERT INTO app.t SELECT * FROM public.u", "INSERT INTO dev.app.t SELECT * FROM dev.public.u"),
+            ("CREATE TABLE crm.t (id INT)", "CREATE TABLE dev.crm.t (id INT)"), // (dev has no schema crm, and says so; this lake's isn't meant)
+            ("SELECT current_database(), current_schema()", "SELECT 'dev' AS current_database, 'public' AS current_schema"),
+        ] {
+            assert_eq!(rewrite(&none, &w, sql), said);
+        }
+    }
+
+    /// On a path of two databases a name is said in full wherever it is found, so a text placed twice (the Postgres door's, by the
+    /// front) is as it was placed once, though the session's database has a schema of the name, as a clone of this lake has them all.
+    #[test]
+    fn a_text_placed_twice_is_as_placed_once() {
+        let path = super::parse("lake", "dev", "app, lake.crm, lake.public");
+        let has = [(Fam::Relation, "dev", "app.t"), (Fam::Relation, "lake", "crm.u"), (Fam::Relation, "lake", "v"), (Fam::Routine, "lake", "f")];
+        for schemas in [&[("dev", "app"), ("lake", "crm")][..], &[("dev", "app"), ("dev", "crm"), ("lake", "crm")]] {
+            let w = world(&has, schemas);
+            let once = rewrite(&path, &w, "SELECT f(t.id) FROM t, u, v");
+            assert_eq!(once, "SELECT lake.public.f(t.id) FROM dev.app.t, lake.crm.u, lake.public.v");
+            assert_eq!(rewrite(&path, &w, &once), once);
+        }
+        // (a schema of this lake's that the path itself names is read by its name, where the session's database has none)
+        assert_eq!(rewrite(&path, &world(&has, &[("dev", "app"), ("lake", "crm")]), "SELECT * FROM crm.u"), "SELECT * FROM crm.u");
+    }
+
     #[test]
     fn prefixes() {
         let p = parse("lake", "crm, public");
@@ -1175,6 +1420,9 @@ mod tests {
         let dev = world(&[], &[("dev", "sales")]);
         assert_eq!(resolve(&other, &dev, Fam::Relation, &["sales".to_string(), "u".to_string()], false), Some(vec!["dev".to_string()]));
         assert_eq!(resolve(&other, &dev, Fam::Relation, &["s".to_string(), "u".to_string()], false), None, "not a schema of dev: it may be lake.table");
+        let ours = world(&[], &[("dev", "sales"), ("lake", "crm")]);
+        assert_eq!(resolve(&other, &ours, Fam::Relation, &["crm".to_string(), "u".to_string()], true), Some(vec!["dev".to_string()]), "dev has no crm: never this lake's");
+        assert_eq!(resolve(&other, &ours, Fam::Routine, &["crm".to_string(), "f".to_string()], false), None, "a function is this lake's alone");
         assert_eq!(resolve(&single, &dev, Fam::Relation, &["sales".to_string(), "u".to_string()], false), None, "this lake's own: left as written");
     }
 
@@ -1198,6 +1446,110 @@ mod tests {
         let two = parse("lake", "crm, public");
         let in_public = world(&[(Fam::Relation, "lake", "t")], &[]);
         assert_eq!(rewrite(&two, &in_public, "SELECT * FROM t"), "SELECT * FROM t");
+        // (an index is made in its table's schema, whatever the path: its own name stays as written)
+        assert!(rewrite(&crm, &none, "CREATE INDEX i ON s.t (a)").starts_with("CREATE INDEX i ON s.t"));
+        assert!(rewrite(&crm, &none, "CREATE INDEX i ON t (a)").starts_with("CREATE INDEX i ON crm.t"));
+    }
+
+    /// A WITH's name is a table's still in its own query and those before it, as in Postgres, which reads the table there; in a
+    /// WITH RECURSIVE it is the WITH's throughout.
+    #[test]
+    fn a_withs_name_is_a_tables_until_its_query_ends() {
+        let crm = parse("lake", "crm");
+        for (sql, said) in [
+            ("WITH t AS (SELECT * FROM t) SELECT * FROM t", "WITH t AS (SELECT * FROM crm.t) SELECT * FROM t"),
+            ("WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a, b", "WITH a AS (SELECT * FROM crm.b), b AS (SELECT * FROM a) SELECT * FROM a, b"),
+            ("WITH t AS (SELECT * FROM t WHERE a IN (SELECT a FROM t)) SELECT * FROM t WHERE a IN (SELECT a FROM t)",
+                "WITH t AS (SELECT * FROM crm.t WHERE a IN (SELECT a FROM crm.t)) SELECT * FROM t WHERE a IN (SELECT a FROM t)"),
+            ("SELECT * FROM t WHERE a IN (WITH t AS (SELECT 1 AS a) SELECT a FROM t)", "SELECT * FROM crm.t WHERE a IN (WITH t AS (SELECT 1 AS a) SELECT a FROM t)"),
+            ("WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t, u", "WITH RECURSIVE t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT n FROM t, crm.u"),
+        ] {
+            assert_eq!(rewrite(&crm, &world(&[], &[]), sql), said);
+        }
+    }
+
+    /// A function of the path's is placed in a FROM as it is in an expression, one nothing on the path has is left as written, a
+    /// sequence is placed however its name is written, and so is the table whose changes are read.
+    #[test]
+    fn a_function_in_a_from_and_a_sequence_by_regclass_are_placed() {
+        let crm = parse("lake", "crm");
+        let has = world(&[(Fam::Routine, "lake", "crm.bigs")], &[]);
+        for (sql, said) in [
+            ("SELECT * FROM bigs(3) AS b, others(1, 2)", "SELECT * FROM crm.bigs(3) AS b, others(1, 2)"),
+            ("SELECT * FROM t WHERE a IN (SELECT id FROM bigs(3))", "SELECT * FROM crm.t WHERE a IN (SELECT id FROM crm.bigs(3))"),
+            ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
+            ("SELECT pg_catalog.setval('s', 3, true)", "SELECT pg_catalog.setval('crm.s', 3, true)"), // (as a dump says it)
+            ("SELECT id FROM changes(t), changes('u'), changes(public.t)", "SELECT id FROM changes(crm.t), changes('crm.u'), changes(public.t)"),
+        ] {
+            assert_eq!(rewrite(&crm, &has, sql), said);
+        }
+    }
+
+    /// What a stored text names of public is said in full to a session it is hidden from, and only that: with no path, all of it, and with
+    /// crm first, what crm has one of the name of. As Postgres 16 says the same views (which takes `crm.` off too, where crm is first).
+    #[test]
+    fn a_stored_text_says_in_full_what_the_path_hides() {
+        let scope = Scope::nothing();
+        let has = [(Fam::Relation, "public", "t"), (Fam::Relation, "crm", "t"), (Fam::Relation, "public", "u"), (Fam::Routine, "public", "twice"), (Fam::Routine, "crm", "twice"),
+            (Fam::Routine, "public", "bigs"), (Fam::Type, "public", "t")];
+        let said = |schemas: &[&str], sql: &str| {
+            let visible = Visible::new(schemas.iter().map(|s| s.to_string()).collect(), has.iter().copied());
+            let world = world(&[(Fam::Routine, "lake", "twice"), (Fam::Routine, "lake", "bigs")], &[]);
+            Whole { path: Path::plain("lake"), skip: HashSet::new(), world, visible: &visible, scope: &scope }.said(sql, false)
+        };
+        for (sql, none, crm_first) in [
+            ("SELECT twice(id) FROM t", "SELECT public.twice(id) FROM public.t", "SELECT public.twice(id) FROM public.t"),
+            ("SELECT id FROM bigs(3), u", "SELECT id FROM public.bigs(3), public.u", "SELECT id FROM bigs(3), u"),
+            ("SELECT id FROM u WHERE id IN (SELECT max(id) FROM t)", "SELECT id FROM public.u WHERE id IN (SELECT max(id) FROM public.t)", "SELECT id FROM u WHERE id IN (SELECT max(id) FROM public.t)"),
+            ("WITH t AS (SELECT * FROM t) SELECT id FROM t", "WITH t AS (SELECT * FROM public.t) SELECT id FROM t", "WITH t AS (SELECT * FROM public.t) SELECT id FROM t"),
+            ("SELECT crm.twice(id) FROM crm.t", "SELECT crm.twice(id) FROM crm.t", "SELECT crm.twice(id) FROM crm.t"),
+            ("SELECT id FROM lake.public.u, lake.crm.t", "SELECT id FROM public.u, crm.t", "SELECT id FROM public.u, crm.t"),
+            ("SELECT nextval('u')", "SELECT nextval('public.u')", "SELECT nextval('u')"),
+            ("SELECT id FROM u WHERE m <> 'sad'::VARCHAR", "SELECT id FROM public.u WHERE m <> 'sad'", "SELECT id FROM u WHERE m <> 'sad'"),
+        ] {
+            assert_eq!([said(&[], sql), said(&["crm", "public"], sql)], [none, crm_first], "{sql}");
+        }
+        // (one with no call, no cast and no subquery is an expression that names nothing)
+        let visible = Visible::new(vec![], has.iter().copied());
+        let whole = Whole { path: Path::plain("lake"), skip: HashSet::new(), world: world(&[(Fam::Routine, "lake", "twice")], &[]), visible: &visible, scope: &scope };
+        for (e, said) in [("twice(3) + a", "public.twice(3) + a"), ("'it''s (twice)'", "'it''s (twice)'"), ("a > 0", "a > 0"), ("(SELECT max(a) FROM u)", "(SELECT max(a) FROM public.u)")] {
+            assert_eq!(whole.expr(e), said);
+        }
+    }
+
+    /// A name is its schema's alone unless an earlier schema has one of its own family by the name, and is said quoted where SQL
+    /// needs it.
+    #[test]
+    fn a_name_is_hidden_behind_its_own_familys() {
+        let has = [(Fam::Relation, "crm", "mood"), (Fam::Type, "public", "mood"), (Fam::Routine, "crm", "f"), (Fam::Routine, "public", "f"), (Fam::Type, "public", "Feel"), (Fam::Relation, "pg_temp_1", "t"), (Fam::Relation, "public", "t")];
+        let visible = |schemas: &[&str]| Visible::new(schemas.iter().map(|s| s.to_string()).collect(), has.iter().copied());
+        let (crm_first, none) = (visible(&["pg_temp_1", "crm", "public"]), visible(&["pg_temp_1"]));
+        for (fam, schema, name, first, alone) in [
+            (Fam::Type, "public", "mood", "mood", "public.mood"),
+            (Fam::Routine, "public", "f", "public.f", "public.f"),
+            (Fam::Routine, "crm", "f", "f", "crm.f"),
+            (Fam::Type, "public", "Feel", "\"Feel\"", "public.\"Feel\""),
+            (Fam::Relation, "public", "t", "public.t", "public.t"), // (a session's temporary table comes before every schema's)
+            (Fam::Relation, "pg_temp_1", "t", "t", "t"),
+        ] {
+            assert_eq!([crm_first.said(fam, schema, name), none.said(fam, schema, name)], [first, alone], "{fam:?} {schema}.{name}");
+        }
+    }
+
+    /// What a stored text names, as `pg_depend` lists it: the tables behind a WITH of their name among them, and functions in a FROM.
+    #[test]
+    fn a_stored_texts_names_are_its_tables_and_functions() {
+        for (sql, named) in [
+            ("SELECT twice(id) FROM t JOIN crm.u AS u ON u.id = t.id, bigs(3)", "Relation crm.u, Relation t, Routine bigs, Routine twice"),
+            ("WITH t AS (SELECT * FROM t) SELECT id FROM t", "Relation t"),
+            ("WITH big AS (SELECT id FROM t) SELECT id FROM big", "Relation t"),
+            ("SELECT nextval('s'::regclass) + currval('crm.s')", "Relation crm.s, Relation s"),
+            ("SELECT id FROM changes(t)", "Relation t, Routine changes"),
+            ("INSERT INTO t SELECT * FROM u; UPDATE v SET a = 1", "Relation t, Relation u, Relation v"),
+            ("return x + 1", ""),
+        ] {
+            assert_eq!(names(sql).iter().map(|(fam, name)| format!("{fam:?} {name}")).collect::<Vec<_>>().join(", "), named, "{sql}");
+        }
     }
 
     #[test]
@@ -1208,12 +1560,19 @@ mod tests {
         assert!(rewrite(&crm, &none, "DROP TABLE t").contains("DROP TABLE crm.t"));
         assert!(rewrite(&crm, &none, "COMMENT ON COLUMN t.a IS 'x'").contains("crm.t.a"));
         assert!(rewrite(&crm, &none, "TRUNCATE TABLE t").contains("TRUNCATE TABLE crm.t"));
+        assert_eq!(rewrite(&crm, &none, "LOCK TABLE t, ONLY s.u IN ACCESS SHARE MODE"), "LOCK TABLE crm.t, ONLY s.u IN ACCESS SHARE MODE");
         assert!(rewrite(&crm, &none, "SHOW COLUMNS FROM t").contains("crm.t"), "SHOW COLUMNS names its table");
         // (a FOREIGN KEY's parent is placed as a table's name is: under the path, where the path has it)
         let has = world(&[(Fam::Relation, "lake", "crm.customers")], &[]);
         assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT REFERENCES customers NOT ENFORCED)").contains("REFERENCES crm.customers"), "a column's parent");
         assert!(rewrite(&crm, &has, "CREATE TABLE orders (c INT, FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED)").contains("REFERENCES crm.customers"), "a table's parent");
         assert!(rewrite(&crm, &has, "ALTER TABLE orders ADD FOREIGN KEY (c) REFERENCES customers (id) NOT ENFORCED").contains("REFERENCES crm.customers"), "ALTER's parent");
+        assert!(rewrite(&crm, &has, "ALTER TABLE orders ADD COLUMN d INT REFERENCES customers NOT ENFORCED").contains("REFERENCES crm.customers"), "an added column's parent");
+        // (and a column's type, made with its table, added to it or changed)
+        let has = world(&[(Fam::Type, "lake", "crm.mood")], &[]);
+        for sql in ["CREATE TABLE t (m mood)", "ALTER TABLE t ADD COLUMN m mood", "ALTER TABLE t ALTER COLUMN m TYPE mood"] {
+            assert_eq!(rewrite(&crm, &has, sql), sql.replace("TABLE t", "TABLE crm.t").replace(" mood", " crm.mood"), "{sql}");
+        }
     }
 
     #[test]
@@ -1297,13 +1656,10 @@ mod tests {
         assert_eq!(set_schema("SET search_path TO crm"), None);
         assert!(is_use("  use crm"));
         assert!(!is_use("SELECT 1"));
-        assert_eq!(text_of("lake", &[("lake".to_string(), "crm".to_string())]), "crm");
-        assert_eq!(text_of("lake", &[("dev".to_string(), "public".to_string())]), "dev.public");
-        // (a quote inside a name is doubled, and the text reads back as the same entries)
-        let entries = [("lake".to_string(), "a\"b".to_string()), ("d\"e".to_string(), "Sales".to_string())];
-        let text = text_of("lake", &entries);
-        assert_eq!(text, r#""a""b", "d""e"."Sales""#);
-        assert_eq!(parse("lake", &text).entries, entries.to_vec(), "{text}");
+        assert_eq!((quoted("crm"), quoted("My Crm"), quoted("default")), ("crm".to_string(), r#""My Crm""#.to_string(), r#""default""#.to_string()));
+        // (a quote inside a name is doubled, and the text reads back as the same schema)
+        assert_eq!(quoted("a\"b"), r#""a""b""#);
+        assert_eq!(parse("lake", &quoted("a\"b")).entries, vec![("lake".to_string(), "a\"b".to_string())]);
         assert_eq!(qualified(&["a\"b".to_string(), "t".to_string()]), r#""a""b".t"#);
     }
 }

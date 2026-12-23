@@ -100,6 +100,29 @@ fn tail_segments<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u6
 /// `tail_segments`' body, as its box polls it.
 #[allow(clippy::too_many_arguments)]
 async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool, by: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
+    let listed = listed(lake, table, after, upto, filed).await?;
+    Ok((segments_read(lake, table, &listed, ord, sys, filed, by, None).await?, listed.seen))
+}
+
+/// The log's segments with rows of a table, before any row is read: by number, oldest first, the newest segment the look
+/// saw (`tail_segments`), and the table's entry.
+struct Listed {
+    segs: Vec<(u64, Arc<crate::store::Segment>)>,
+    seen: u64,
+    meta: Option<Arc<TableMeta>>,
+}
+
+impl Listed {
+    /// The least memory its log rows of `table` take in `s`'s columns: a string or a list its place (16 bytes) alone.
+    fn bytes(&self, table: &str, s: &Schema) -> usize {
+        let rows: u64 = self.segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.2).sum();
+        let width = |f: &Arc<Field>| match f.data_type() { DataType::Boolean => 0, t => t.primitive_width().unwrap_or(16) };
+        rows as usize * s.fields().iter().map(width).sum::<usize>()
+    }
+}
+
+/// `table`'s segments after `after` up to `upto`, the ones of its file commits too with `filed`.
+async fn listed(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool) -> Result<Listed> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
     let meta = lake.cat.meta(&table_key(table)).await?;
     let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
@@ -111,10 +134,17 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
             segs.push((n, seg));
         }
     }
+    Ok(Listed { segs, seen, meta })
+}
+
+/// The rows of `listed`'s segments, each one's in the order of the log (`tail_segments`). With `only`, in its columns alone.
+#[allow(clippy::too_many_arguments)]
+async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys: bool, filed: bool, by: bool, only: Option<&SchemaRef>) -> Result<Vec<(u64, Vec<RecordBatch>)>> {
+    let segs = &listed.segs;
     // Fetch many segments at once: on object storage each one may be a round trip. (A file
     // commit's rows come with their system columns: the log's rows get theirs from their segment.)
     let fetches: Vec<_> = segs.iter().map(|(n, seg)| async move {
-        let mut rows: Vec<(RecordBatch, bool)> = lake.segment_rows(*n, seg, table).await?.iter().map(|b| (b.clone(), true)).collect();
+        let mut rows: Vec<(RecordBatch, bool)> = lake.segment_columns(*n, seg, table, only.map(|s| s.as_ref())).await?.iter().map(|b| (b.clone(), true)).collect();
         if filed {
             rows.extend(filed_rows(lake, seg, table, false, 0, u64::MAX).await?.into_iter().map(|b| (b, false)));
         }
@@ -122,10 +152,11 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
     }).collect();
     let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
     // (a merge table's markers too: `TableMeta::reading`)
-    let target = match meta {
-        Some(m) if sys => Some(crate::sys::with_sys(&m).reading().schema()?),
-        Some(m) => Some(m.reading().schema()?),
-        None => None,
+    let target = match (only, &listed.meta) {
+        (Some(only), _) => Some(only.clone()),
+        (None, Some(m)) if sys => Some(crate::sys::with_sys(m).reading().schema()?),
+        (None, Some(m)) => Some(m.reading().schema()?),
+        (None, None) => None,
     };
     let mut out = vec![];
     for ((n, seg), rows) in segs.iter().zip(fetched) {
@@ -159,7 +190,7 @@ async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u
         }
         out.push((n, mine));
     }
-    Ok((out, seen))
+    Ok(out)
 }
 
 /// A table's log tail as its queries read it (`sources`): conformed to its read schema, in
@@ -176,7 +207,18 @@ pub struct Tail {
     bounds: Vec<Lazy>, // (one a batch of `rows`, in their order)
     ranges: Arc<Ranges>, // (its columns', over all of `rows`)
     ends: Vec<(u64, usize)>, // each segment with rows of the table, and the rows up to its end
+    /// The rows of a tail read by column (`only`) that fill a batch or more, held small (`hot::Piece`), oldest first.
+    pieces: Vec<Span>,
     bytes: usize,
+}
+
+/// The rows of a tail read by column that fill a batch or more, held small (`hot::Piece`): those of the segments `first` to
+/// `last`. A tail's pieces are in order, and its `rows` are all newer.
+#[derive(Clone)]
+struct Span {
+    first: u64,
+    last: u64,
+    rows: crate::hot::Piece,
 }
 
 /// The flags (keyed, system columns) and the fields a tail was read with, compared field by field, never printed: a
@@ -184,8 +226,9 @@ pub struct Tail {
 /// read schema (a JSON column's, two entries) as two, and a table's queries rebuilt its tail every other time (12-19).
 type Form = (bool, bool, datafusion::arrow::datatypes::Fields);
 
-const TAILS: usize = 128 << 20; // tails kept, per node
+const TAILS: usize = crate::store::TAIL_BYTES; // tails kept, per node
 const TAIL_BATCH: usize = 8192;
+const PIECE: usize = 1 << 16; // rows a piece of a tail read by column takes before it is closed at a segment's end
 
 impl Tail {
     /// Its rows up to segment `u`: a prefix (a slice of a query as of an older commit), with each whole batch's lazy bounds.
@@ -260,6 +303,92 @@ impl Tail {
         self.bounds.extend(self.rows[self.bounds.len()..].iter().map(unknown));
         Ok(())
     }
+
+    /// A tail read by column (`s`'s columns) with its rows of a batch or more held as pieces, cut at segments' ends: a
+    /// piece closes once it has `PIECE` rows or at the last segment, so a fold, which stops at a segment, finds most of
+    /// them whole. Fewer rows than a batch stay as they are.
+    fn hold(&mut self, s: &SchemaRef) -> Result<()> {
+        if self.rows.iter().map(|b| b.num_rows()).sum::<usize>() < TAIL_BATCH {
+            return Ok(());
+        }
+        let rows = std::mem::take(&mut self.rows);
+        let ends = std::mem::take(&mut self.ends);
+        self.bounds.clear();
+        self.ranges = Default::default();
+        let (mut from, mut first) = (0, None::<u64>);
+        for (i, &(n, end)) in ends.iter().enumerate() {
+            first.get_or_insert(n);
+            if end - from >= PIECE || i + 1 == ends.len() {
+                let part = slice_rows(&rows, from, end - from);
+                self.pieces.push(Span { first: first.take().unwrap_or(n), last: n, rows: crate::hot::Piece::of(s, &part)? });
+                from = end;
+            }
+        }
+        self.bytes = self.pieces.iter().map(|p| p.rows.bytes()).sum();
+        Ok(())
+    }
+
+    /// As much of a tail read by column as a read of (`after`, `upto`] can use: its pieces of segments after `after` and up
+    /// to `upto`. None where a piece holds segments on both sides of `after` (a fold stopped inside it). Its rows go when a
+    /// piece is newer than the read, or rows were filed since `after`: the read takes them again from its `through`.
+    fn within(&self, after: u64, upto: Option<u64>) -> Option<Tail> {
+        let mut t = self.clone();
+        t.pieces.retain(|p| p.last > after);
+        if t.pieces.first().is_some_and(|p| p.first <= after) {
+            return None;
+        }
+        let all = t.pieces.len();
+        t.pieces.retain(|p| upto.is_none_or(|u| p.last <= u));
+        if t.pieces.len() < all || t.ends.first().is_some_and(|e| e.0 <= after) {
+            t.rows.clear();
+            t.bounds.clear();
+            t.ends.clear();
+            t.ranges = Default::default();
+            t.through = t.pieces.last().map_or(after, |p| p.last);
+        }
+        t.of.0 = after;
+        t.through = t.through.max(after);
+        t.bytes = t.pieces.iter().map(|p| p.rows.bytes()).sum::<usize>() + t.rows.iter().map(|b| b.get_array_memory_size()).sum::<usize>();
+        Some(t)
+    }
+
+    /// The tail as it is kept in `most` bytes: whole where it fits, else its oldest pieces that do, so a log past the room
+    /// costs a read of what is past it alone. Its rows go first: they are the newest, and `through` is then the last piece's.
+    /// None when no piece is left.
+    fn cut(mut self, most: usize) -> Option<Tail> {
+        if self.bytes <= most {
+            return Some(self);
+        }
+        self.rows.clear();
+        self.bounds.clear();
+        self.ends.clear();
+        self.ranges = Default::default();
+        let mut bytes: usize = self.pieces.iter().map(|p| p.rows.bytes()).sum();
+        while bytes > most {
+            bytes -= self.pieces.pop()?.rows.bytes();
+        }
+        self.through = self.pieces.last()?.last;
+        self.bytes = bytes;
+        Some(self)
+    }
+}
+
+/// Rows `from` to `from + len` of `rows`, as slices of their batches.
+fn slice_rows(rows: &[RecordBatch], mut from: usize, mut len: usize) -> Vec<RecordBatch> {
+    let mut out = vec![];
+    for b in rows {
+        if len == 0 {
+            break;
+        }
+        if from >= b.num_rows() {
+            from -= b.num_rows();
+            continue;
+        }
+        let k = len.min(b.num_rows() - from);
+        out.push(b.slice(from, k));
+        (from, len) = (0, len - k);
+    }
+    out
 }
 
 /// Table `name`'s log rows that commits (`after`, `upto`] wrote past its files' mark, from its kept `Tail` in the form a
@@ -282,66 +411,106 @@ pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, u
 /// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes), as its queries read
 /// them, through the table's kept `Tail`, with each whole batch's lazy bounds (`kept_by_bounds`) and the tail they are of
 /// (`LogRows`); none when there are none.
-async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
+/// `asked`: the columns of `s` the read takes. Rows past what the node keeps whole (`TAILS`) are read, and kept, in those
+/// alone: each of a table's small changes during a load, joined to three million line items still in the log for four of
+/// their sixteen columns, had unpacked every column of them, 0.9 s and 650 MB of its 1.3 s. Such a tail is held as pieces
+/// (`Tail::hold`), so a read of the next commits takes the kept pieces of its own mark (`Tail::within`) and adds what is
+/// new. Fewer are read whole: once for every query, and the next only adds what is new.
+#[allow(clippy::too_many_arguments)]
+async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
     if upto.is_some_and(|u| u <= after) {
         return Ok(None); // (a slice of a spread query that reads no log)
     }
     let of_it = |t: &Arc<Tail>, u: u64| {
         let (rows, bounds) = t.upto_bounded(u);
-        (!rows.is_empty()).then(|| (rows, bounds, t.clone()))
+        (!rows.is_empty() || !t.pieces.is_empty()).then(|| (rows, bounds, t.clone()))
     };
-    let of = (after, (keyed, sys, s.fields().clone()));
-    let kept = tails_of(lake).lock().unwrap().get(table).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
-    if let (Some(t), Some(u)) = (&kept, upto) {
-        if u <= t.through {
-            return Ok(of_it(t, u));
+    let (mut s, mut only) = (s.clone(), false);
+    loop {
+        let form = (keyed, sys, s.fields().clone());
+        let (found, most) = {
+            let tails = tails_of(lake);
+            let mut tails = tails.lock().unwrap();
+            let found = tails.get(table).and_then(|forms| forms.iter().find(|t| t.of.1 == form && match only {
+                true => t.of.0 <= after, // (read by column: a form of an older mark, its pieces of the segments since `after`)
+                false => t.of.0 == after,
+            }).cloned());
+            (found, tails.most())
+        };
+        let kept: Option<Arc<Tail>> = match (only, found) {
+            (true, Some(t)) => t.within(after, upto).map(Arc::new),
+            (_, found) => found,
+        };
+        if let (Some(t), Some(u)) = (&kept, upto) {
+            if u <= t.through {
+                return Ok(of_it(t, u));
+            }
         }
+        let mut t = kept.map_or_else(|| Tail { of: (after, form), through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 }, |t| t.as_ref().clone());
+        let listed = listed(lake, table, t.through, upto, false).await?;
+        if let Some(asked) = asked.filter(|a| !only && a.len() < s.fields().len() && t.bytes + listed.bytes(table, &s) > most) {
+            (s, only) = (Arc::new(s.project(asked)?), true);
+            continue;
+        }
+        t.add(segments_read(lake, table, &listed, keyed, sys, false, false, only.then_some(&s)).await?, &s)?;
+        t.through = t.through.max(listed.seen);
+        if only {
+            t.hold(&s)?;
+        }
+        let t = Arc::new(t);
+        let kept = match only {
+            true => t.as_ref().clone().cut(most),
+            false => (t.bytes <= most).then(|| t.as_ref().clone()),
+        };
+        if let Some(k) = kept {
+            keep(&mut tails_of(lake).lock().unwrap(), table, Arc::new(k));
+        }
+        return Ok(of_it(&t, upto.unwrap_or(u64::MAX)));
     }
-    let mut t = kept.as_deref().cloned().unwrap_or(Tail { of, through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 });
-    let (segs, seen) = tail_segments(lake, table, t.through, upto, keyed, sys, false, false).await?;
-    t.add(segs, s)?;
-    t.through = t.through.max(seen);
-    let t = Arc::new(t);
-    if t.bytes <= TAILS {
-        keep(&mut tails_of(lake).lock().unwrap(), table, t.clone());
-    }
-    Ok(of_it(&t, upto.unwrap_or(u64::MAX)))
 }
 
 /// Keeps `t` as its table's tail of its form, in the cache `c` (with its total bytes). A newer
 /// mark wins over what is kept for the form. Nothing is kept while any form of the table has a
 /// newer mark: a slice read at an older one, as its coordinator saw it, keeps none, whichever
-/// form it reads. A kept tail drops the other forms' tails of the table at an older mark, and
-/// past `TAILS` the least recently used tables' go, then the table's other forms. The cache is by
+/// form it reads. A kept tail drops the other forms' tails of the table at an older mark, but for the
+/// pieces they hold past the new one (`Tail::within`). Past `TAILS` the table's oldest forms go until it fits alone, then the least recently used tables' tails. The cache is by
 /// table, so a keep looks at its table's few forms, under the lock, not at every table's twice.
 fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
     if c.get(table).is_some_and(|forms| forms.iter().any(|o| o.of.0 > t.of.0 || (o.of == t.of && t.through <= o.through))) {
         return;
     }
     let mut forms = c.pop(table).unwrap_or_default();
-    forms.retain(|o| o.of.1 != t.of.1 && o.of.0 >= t.of.0); // (its form's tail it replaces; another form's at an older mark)
+    // (its form's tail it replaces; another form's at an older mark goes, or goes on with its pieces past the new one)
+    forms.retain_mut(|o| {
+        if o.of.1 != t.of.1 && o.of.0 < t.of.0 {
+            let Some(on) = (!o.pieces.is_empty()).then(|| o.within(t.of.0, None)).flatten().filter(|on| !on.pieces.is_empty()) else { return false };
+            *o = Arc::new(on);
+        }
+        o.of.1 != t.of.1
+    });
     if t.bytes <= c.most() {
         forms.push(t); // (one past the whole bound is not kept, and pushes nothing out: the tails it replaces go, the rest stay)
     }
     let mut bytes = forms.iter().map(|o| o.bytes).sum::<usize>();
-    if bytes > c.most() {
-        // (the table alone past the bound: every other table goes, and its newest tail alone stays)
-        c.clear();
-        forms.drain(..forms.len() - 1);
-        bytes = forms[0].bytes;
+    while bytes > c.most() {
+        bytes -= forms.remove(0).bytes; // (the table alone past the bound: its oldest forms go)
     }
     if !forms.is_empty() {
         let _ = c.put(table.to_string(), forms, bytes);
     }
 }
 
-/// What this node keeps of `table`'s tail: each form's mark, the segment it is read through, and its rows (a test's
-/// message, where one isn't kept).
+/// What this node keeps of `table`'s tail: each form's mark, the segment it is read through, its rows and its columns (a
+/// test's message, where one isn't kept).
 #[cfg(test)]
-pub(crate) fn kept_forms(lake: &Lake, table: &str) -> Vec<(u64, u64, usize)> {
-    let forms = |f: &Vec<Arc<Tail>>| f.iter().map(|t| (t.of.0, t.through, t.rows.iter().map(|b| b.num_rows()).sum())).collect();
+pub(crate) fn kept_forms(lake: &Lake, table: &str) -> Vec<(u64, u64, usize, usize)> {
+    let forms = |f: &Vec<Arc<Tail>>| f.iter().map(|t| (t.of.0, t.through, t.rows.iter().map(|b| b.num_rows()).sum::<usize>() + t.pieces.iter().map(|p| p.rows.rows()).sum::<usize>(), t.of.1 .2.len())).collect();
     tails_of(lake).lock().unwrap().peek(table).map(forms).unwrap_or_default()
 }
+
+/// Starts this node's kept tails again, holding at most `bytes` of them.
+#[cfg(test)]
+pub(crate) fn keep_tails_within(lake: &Lake, bytes: usize) { *tails_of(lake).lock().unwrap() = Tails::new(bytes); }
 
 /// Tables' tails as queries read them (`tails_of`): by table, one a form, each table charged its forms' bytes.
 pub type Tails = crate::ledger::ByteLru<String, Vec<Arc<Tail>>>;
@@ -484,7 +653,8 @@ async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Tabl
     if keyed {
         fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
     }
-    let Some((batches, _, tail)) = tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &Arc::new(Schema::new(fields))).await? else { return Ok((None, files)) };
+    let Some((batches, _, tail)) = tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &Arc::new(Schema::new(fields)), None).await? else { return Ok((None, files)) };
+    debug_assert!(tail.pieces.is_empty(), "a whole read of the log has no pieces (`only` is not set)");
     Ok((Some(ctx.read_table(Arc::new(LogRows { schema: batches[0].schema(), batches, tail, known: known_in(ctx) }))?), files))
 }
 
@@ -494,15 +664,15 @@ async fn read_files(lake: &Lake, ctx: &SessionContext, files: Vec<&DataFile>, me
     if !crate::hot::of(lake).on() {
         return files_once(lake, ctx, &files, meta, schema).await;
     }
-    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, known_in(ctx), None)))?)
+    Ok(ctx.read_table(Arc::new(hot_files(lake, files.into_iter().cloned().collect(), meta, schema, known_in(ctx), None, vec![])))?)
 }
 
 /// What the catalog knows of the columns of the table whose read `ctx` plans (`Pruned::planned`), by name.
 fn known_in(ctx: &SessionContext) -> Arc<std::collections::HashMap<String, crate::hot::Known>> { ctx.state_ref().read().config().get_extension().unwrap_or_default() }
 
-fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>) -> crate::hot::HotFiles {
+fn hot_files(lake: &Lake, files: Vec<DataFile>, meta: &TableMeta, schema: &SchemaRef, known: Arc<std::collections::HashMap<String, crate::hot::Known>>, cuts: Option<Arc<crate::scan::Ranges>>, log: Vec<crate::hot::Piece>) -> crate::hot::HotFiles {
     let meta = { let mut t = TableMeta::with_list(meta.list().clone()); t.key = meta.key.clone(); t }; // (what reading a file takes of its table)
-    crate::hot::HotFiles { lake: lake.arc(), files, schema: schema.clone(), meta, known, cuts }
+    crate::hot::HotFiles { lake: lake.arc(), files, schema: schema.clone(), meta, known, cuts, log }
 }
 
 /// An append table that never changed, read through the hot columns, as a plan: its log tail and
@@ -514,14 +684,20 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
     let schema = meta.read_schema()?;
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
     let mut parts: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> = vec![];
-    if let Some((rows, bounds, tail)) = tail_bounded(lake, name, meta.tiered, upto, false, sys, &schema).await? {
-        let batches = kept_by_bounds(rows, &bounds, filters, &schema);
+    let asked = projection.map(|p| (0..schema.fields().len()).filter(|i| p.contains(i) || (p.is_empty() && *i == 0)).collect::<Vec<_>>());
+    let mut log = vec![]; // (a tail read by column: its pieces, held beside the files)
+    if let Some((rows, bounds, tail)) = tail_bounded(lake, name, meta.tiered, upto, false, sys, &schema, asked.as_deref()).await? {
+        // (the table's columns, or those asked alone; a tail of pieces alone has no rows to name them)
+        let held = rows.first().map_or_else(|| Arc::new(Schema::new(tail.of.1 .2.clone())), |b| b.schema());
+        let batches = kept_by_bounds(rows, &bounds, filters, &held);
         if !batches.is_empty() {
-            parts.push(LogRows { schema: schema.clone(), batches, tail, known: known.clone() }.read(projection)?);
+            let projection = projection.map(|p| p.iter().map(|&i| held.index_of(schema.field(i).name())).collect::<Result<Vec<_>, _>>()).transpose()?;
+            parts.push(LogRows { schema: held, batches, tail: tail.clone(), known: known.clone() }.read(projection.as_ref())?);
         }
+        log = tail.pieces.iter().map(|p| p.rows.clone()).collect();
     }
-    if !files.is_empty() {
-        parts.push(hot_files(lake, files, meta, &schema, known, cuts).scan(state, projection, &[], None).await?);
+    if !files.is_empty() || !log.is_empty() {
+        parts.push(hot_files(lake, files, meta, &schema, known, cuts, log).scan(state, projection, &[], None).await?);
     }
     if parts.is_empty() {
         parts.push(MemorySourceConfig::try_new_exec(&[vec![]], schema, projection.cloned())?);
@@ -750,6 +926,13 @@ fn guarded(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, 
     Some(Arc::new(Guarded { inner: t, name: name.to_string(), columns: scope.columns(name), why: None, shown: false, asked: asked.clone(), rows }))
 }
 
+/// The table or view `name`, which its reader doesn't know is there (`guarded`), as the views over it are planned against it:
+/// a read of it is refused, and says neither its name nor its columns to them.
+fn beneath(name: &str, t: Arc<dyn TableProvider>) -> Arc<dyn TableProvider> {
+    let why = "permission denied: SELECT on what a view here reads: its reader needs a grant on each table and view it reads (an admin sees which)";
+    Arc::new(Guarded { inner: t, name: name.to_string(), columns: None, why: Some(why.to_string()), shown: false, asked: Arc::from(""), rows: None })
+}
+
 /// Does `guarded` hide the table `name` from `scope` (a statement or a listing of this caller's)?
 fn guard_hides(scope: &crate::rights::Scope, name: &str, listing: bool) -> bool {
     !scope.whole() && !scope.sees(crate::rights::Object::Table(name)) && (listing || !scope.knows(name))
@@ -782,7 +965,8 @@ fn across(scope: &crate::rights::Scope, name: &str, t: Arc<dyn TableProvider>, l
 /// A table as a user granted some of it reads it (`users.rs`): planned as the table is, so that a statement naming a
 /// column it may not read is refused for that column, not told it isn't there; a scan of such a column is refused, the
 /// columns its filters use included, and every scan, if it may read none (or `why` not). The refusal names the columns
-/// the statement (`asked`) names itself: of `SELECT *` none, for they may be ones it is shown nowhere, as Postgres names
+/// its asker named (`asked`: the statement as they wrote it, `script::asked`): of `SELECT *` none, nor those a pass wrote
+/// where `to_json(t)`, `COLUMNS('…')` or an UPDATE stood, for they may be ones it is shown nowhere, as Postgres names
 /// none. `shown`: as a statement that shows its columns sees it (DESCRIBE, SHOW COLUMNS, `information_schema`: `shown`),
 /// with only the columns it may read.
 #[derive(Debug, Clone)]
@@ -795,6 +979,16 @@ struct Guarded {
     asked: Arc<str>,
     rows: Option<crate::row_scan::Rows>, // (its grant's filter on its rows: step 6 piece 5b, `row_scan`)
 }
+
+/// The table `scan` reads, where its asker may read only some of its columns, or none: what `told_of` asks. None: every column.
+pub fn in_part(scan: &datafusion::logical_expr::TableScan) -> Option<Arc<dyn TableProvider>> {
+    let p = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+    p.downcast_ref::<Guarded>().is_some_and(|g| !matches!(g.columns, Some(None))).then_some(p)
+}
+
+/// May a statement's history name `column` of this table (`in_part`'s; `history::named_columns`)? One its asker may read or
+/// named themselves: a `*` is every column in a plan, the rest too.
+pub fn told_of(table: &Arc<dyn TableProvider>, column: &str) -> bool { table.downcast_ref::<Guarded>().is_none_or(|g| g.reads(column) || names_column(&g.asked, column)) }
 
 /// Does `sql` name `column` itself: a word of it, not inside a string?
 fn names_column(sql: &str, column: &str) -> bool {
@@ -855,12 +1049,7 @@ impl Guarded {
     /// projection if so; refused as `SELECT` of the columns it may not read if not. Asked as a plan is run (`scan`) and as
     /// it is only described (`described`), so describing a query is refused as running it is.
     fn checked(&self, projection: Option<&Vec<usize>>, filters: &[Expr]) -> datafusion::error::Result<Option<Vec<usize>>> {
-        let denied = |not: &[String]| {
-            let named: Vec<&str> = not.iter().filter(|c| names_column(&self.asked, c)).map(String::as_str).collect(); // (the ones it asked for by name)
-            let what = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
-            datafusion::error::DataFusionError::Plan(self.why.clone().unwrap_or_else(|| format!("permission denied: SELECT{what} on {} (GRANT SELECT ON {} TO …)", self.name, self.name)))
-        };
-        let Some(columns) = &self.columns else { return Err(denied(&[])) };
+        let Some(columns) = &self.columns else { return Err(self.denied(&[])) };
         // (shown: its columns are the ones it may read, by place; the inner table's by name)
         let shown;
         let projection = match self.shown {
@@ -870,7 +1059,7 @@ impl Guarded {
                 // (a statement that also lists columns, reading every column it may read of a table that has more: `SELECT *`
                 // as far as this can tell, refused as it is anywhere else, never answered with fewer columns)
                 if places.len() == these.fields().len() && these.fields().len() < all.fields().len() {
-                    return Err(denied(&[]));
+                    return Err(self.denied(&[]));
                 }
                 shown = places.iter().map(|&i| all.index_of(these.field(i).name())).collect::<std::result::Result<Vec<usize>, _>>()?;
                 Some(&shown)
@@ -889,11 +1078,48 @@ impl Guarded {
             not.sort();
             not.dedup();
             if !not.is_empty() {
-                return Err(denied(&not));
+                return Err(self.denied(&not));
             }
         }
         Ok(projection)
     }
+
+    /// The refusal of a read of the columns `not`, naming those its asker named.
+    fn denied(&self, not: &[String]) -> datafusion::error::DataFusionError {
+        let named: Vec<&str> = not.iter().filter(|c| names_column(&self.asked, c)).map(String::as_str).collect();
+        let what = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
+        datafusion::error::DataFusionError::Plan(self.why.clone().unwrap_or_else(|| format!("permission denied: SELECT{what} on {} (GRANT SELECT ON {} TO …)", self.name, self.name)))
+    }
+
+    /// May its reader read `column` of it?
+    fn reads(&self, column: &str) -> bool { self.columns.as_ref().is_some_and(|c| c.as_ref().is_none_or(|c| c.contains(column))) }
+}
+
+/// `e`, which planning a statement in `state` ended in, as its asker is told it (`rights::said_to`). One that names a column
+/// of a table its asker may not read, which they didn't name, is that table's refusal: a `*` is every column by then, and
+/// DataFusion says which (`column "s.t.pay" must appear in the GROUP BY clause`). What is registered is looked through only
+/// here, on an error's way out, and never for a scope that is whole.
+pub fn said(state: &SessionState, e: datafusion::error::DataFusionError) -> datafusion::error::DataFusionError {
+    let scope = crate::rights::Scope::of_session(state.config());
+    let e = crate::rights::said_to(&scope, e);
+    if scope.whole() {
+        return e;
+    }
+    let (text, list) = (e.to_string(), state.catalog_list());
+    let schemas = list.catalog_names().into_iter().filter_map(|c| list.catalog(&c)).flat_map(|c| c.schema_names().into_iter().filter_map(|s| c.schema(&s)).collect::<Vec<_>>());
+    let tables: Vec<Arc<dyn TableProvider>> = schemas.flat_map(|s| s.table_names().into_iter().filter_map(|t| futures::FutureExt::now_or_never(s.table(&t))?.ok()?).collect::<Vec<_>>()).collect();
+    let guards: Vec<&Guarded> = tables.iter().filter_map(|t| t.downcast_ref::<Guarded>()).collect();
+    let hides = |g: &&&Guarded| {
+        g.inner.schema().fields().iter().any(|f| {
+            let c = f.name();
+            // (by its table's name; by an alias's or none, where no table it may read has one of the name)
+            let theirs = crate::rights::says_column(&text, Some(&g.name), c) || crate::rights::says_column(&text, None, c) && !guards.iter().any(|g| g.reads(c));
+            // (a word they wrote is theirs to hear, a string's too: `invalid input syntax for type bigint: "pay"`)
+            theirs && !g.reads(c) && !crate::rights::names_any(&g.asked, std::slice::from_ref(c))
+        })
+    };
+    let told = guards.iter().find(hides).map(|g| g.denied(&[]));
+    told.unwrap_or(e)
 }
 
 /// Is `filter` never true: FALSE or NULL, as `WHERE 1=0` is once simplified?
@@ -1573,7 +1799,7 @@ pub enum Told<T> {
 /// A door's statement, run where its answer may be handed over as its plan makes it: the hand-off, written once for
 /// every door (HTTP, Flight, Postgres). `statement` comes boxed where it is made (a statement's future is big, and each
 /// scope it went into would move it) with every scope it runs in around it, since once its answer is handed over its
-/// rest runs on aside in them, on `node` (`panics::work`), as its caller (`auth::caller`). `ended` says how that rest
+/// rest runs on aside in them, on `node` (`panics::rest`), as its caller (`auth::caller`). `ended` says how that rest
 /// ended, for the answer's `End`, which waits for it (`Pieces::end`). `hands`: false runs it with no hand, so its
 /// answer is collected. What it said before its first row (all it said, if nothing was handed) comes back with it;
 /// what it says later goes with the `End` (`answer::Status::notices`). The door's own `panics::work` covers it until
@@ -1608,7 +1834,7 @@ where
             // state, its audit line) is polled on the queries' runtime while its client reads, as the plan's partition tasks
             // are wherever the prefix spawned them (`spawns::off_node`). The node may still stop it for memory (`oom.rs`).
             let (said, late) = (ear.take(), ear.clone());
-            let rest = crate::panics::work(node, true, go);
+            let rest = crate::panics::rest(node, go); // (on this one's mark: what it wrote is in)
             node.tasks.aside(crate::auth::caller(), async move {
                 let how = ended(rest.await);
                 pieces.end(how, late.take()).await
@@ -1628,7 +1854,7 @@ enum Takes {
     Rows { patience: fn() -> std::time::Duration },
 }
 
-/// How long a format's part waits for its door: a client that stops reading would hold the query's turn and its memory.
+/// How long a format's part waits for its door: a client that stops reading would hold the query's memory.
 const FORMAT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Lets the query a request runs send its answer in pieces, until it is dropped (`arm`).
@@ -2096,13 +2322,26 @@ impl Maker {
 }
 
 /// Gives the door one part, or says why it can't: its client went, or took no part for `patience` (a client that stops
-/// reading would hold the query's turn and its memory for ever).
+/// reading would hold the query's memory for ever). A query whose door has two parts to read already waits here, the one
+/// place it does, and rests meanwhile: another takes its turn (`app::rests`), its timeout waits where its client fetches rows
+/// (`audit::rests`), and it stands in line for a turn before its plan is asked for more. What it holds then is bounded: those
+/// two parts, this one, what its plan's own channels take before they are full, and the memory its plan reserved.
 async fn give(tx: &Feed, piece: Result<crate::answer::Part>, patience: std::time::Duration) -> Result<()> {
-    match tokio::time::timeout(patience, tx.send(piece)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(gone()),
-        Err(_) if patience == FORMAT_PATIENCE => Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
-        Err(_) => Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    use tokio::sync::mpsc::error::TrySendError;
+    let piece = match tx.try_send(piece) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Closed(_)) => return Err(gone()),
+        Err(TrySendError::Full(piece)) => piece,
+    };
+    match crate::audit::rests(tokio::time::timeout(patience, crate::app::rests(tx.send(piece)))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(gone()),
+        Err(_) if patience == FORMAT_PATIENCE => return Err(crate::codes::coded("57014", "the client took no piece of the answer for a minute")),
+        Err(_) => return Err(crate::codes::coded("57014", format!("the client took no piece of the answer for {} s", patience.as_secs()))),
+    }
+    tokio::select! {
+        on = crate::app::goes_on() => on,
+        () = tx.closed() => Err(gone()), // (it leaves the line with its client)
     }
 }
 
@@ -2169,7 +2408,6 @@ pub fn mark(stage: &'static str) {
     let _ = TRACE.try_with(|t| t.borrow_mut().as_mut().map(|t| t.mark(stage)));
 }
 
-use crate::answer::schema;
 use crate::engine::sql;
 
 pub use crate::answer::read_ipc;
@@ -2191,21 +2429,49 @@ pub fn run_schema(ctx: &SessionContext, plan: &datafusion::logical_expr::Logical
 /// may not read (11-08 audit M6). A
 /// statement that reads only what it may costs one optimizer pass more, and none for a caller whose scope is whole.
 pub fn described(ctx: &SessionContext, plan: &datafusion::logical_expr::LogicalPlan) -> Result<datafusion::common::DFSchemaRef> {
-    use datafusion::common::tree_node::TreeNodeRecursion;
     if !crate::rights::Scope::of_session(ctx.state_ref().read().config()).whole() { // (the session's, whose it is planned for)
-        let optimized = ctx.state().optimize(plan)?;
-        optimized.apply_with_subqueries(|node| {
-            if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
-                if let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) {
-                    if let Some(g) = p.downcast_ref::<Guarded>() {
-                        g.checked(scan.projection.as_ref(), &scan.filters)?;
-                    }
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        may_be_told(&ctx.state(), plan)?;
     }
     run_schema(ctx, plan)
+}
+
+/// May `plan`, planned in `state` and not run, be told to its asker: its columns (`described`), its steps (an EXPLAIN of any
+/// form at any door, `engine::run_planned`)? Refused as its run would be. Nothing is asked where the scope is whole.
+pub fn may_be_told(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> Result<()> {
+    if crate::rights::Scope::of_session(state.config()).whole() {
+        return Ok(());
+    }
+    Ok(checked_scans(state, plan)?)
+}
+
+/// Each scan of `plan`, checked as its run would check it (`Guarded::checked`), and those of a view's own plan, which only
+/// its scan reads (`Guarded::get_logical_plan`): what a view reads asks its reader too (invariant 482).
+fn checked_scans(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> datafusion::error::Result<()> {
+    use datafusion::common::{tree_node::TreeNodeRecursion, Column};
+    use datafusion::logical_expr::{expr_rewriter::unnormalize_cols, utils::conjunction, LogicalPlan, LogicalPlanBuilder};
+    state.optimize(plan).map_err(|e| said(state, e))?.apply_with_subqueries(|node| {
+        let LogicalPlan::TableScan(scan) = node else { return Ok(TreeNodeRecursion::Continue) };
+        let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) else { return Ok(TreeNodeRecursion::Continue) };
+        let Some(g) = p.downcast_ref::<Guarded>() else { return Ok(TreeNodeRecursion::Continue) };
+        let projection = g.checked(scan.projection.as_ref(), &scan.filters)?;
+        if g.inner.is::<Table>() {
+            return Ok(TreeNodeRecursion::Continue); // (a table: its plan reads its files and log)
+        }
+        // (as `ViewTable`'s scan plans it: the columns and filters asked of it alone)
+        if let Some(view) = g.inner.get_logical_plan() {
+            let mut read = LogicalPlanBuilder::from(view.into_owned());
+            if let Some(filter) = conjunction(unnormalize_cols(scan.filters.iter().cloned())) {
+                read = read.filter(filter)?;
+            }
+            if let Some(columns) = projection {
+                let fields: Vec<Expr> = columns.iter().map(|&i| Expr::Column(Column::from(read.schema().qualified_field(i)))).collect();
+                read = read.project(fields)?;
+            }
+            checked_scans(state, &read.build()?)?;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
 }
 
 /// A table of this lake in a session: `t` in the default schema (`public`), `s.t` in schema `s`,
@@ -2466,7 +2732,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     ctx.state_ref().write().config_mut().set_extension(Arc::new(reading)); // (held by the session, and by every task planned from it)
     crate::hot::Seen::onto(&ctx); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
-    let asked: Arc<str> = Arc::from(if scope.whole() { "" } else { sql }); // (what a refusal of a column may name: `Guarded`)
+    let asked = if scope.whole() { Arc::from("") } else { crate::script::asked() }; // (what a refusal of a column may name: `Guarded`)
     let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
     for (_, v) in temps.iter_mut() {
         let expanded = crate::routines::expand_temp_view(lake, v, scope).await?; // (read as a stored view is: the door's rewrites, with the tables' types now; the text was kept as written)
@@ -2490,12 +2756,22 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         _ => (None, None, Default::default()),
     };
     let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
+    // (one of the session's own that only a word of the text is, `SELECT 'v'`, a catalog's listing `WHERE relname = 'v'`: none is
+    // read, so none is planned. The tables beneath it may be gone, and the statement would be refused for it)
+    temps.retain(|(n, _)| found.is_none() || own_names.contains(n));
     let mut views = match &found {
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
-    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n));
-    let temp_views = !temps.is_empty();
+    // (the session's own of a name stand over the lake's where the statement, or a view of its own, names it. A table or a view
+    // that only the lake's views read is the lake's)
+    let theirs: Vec<String> = match &found {
+        Some((tables, views)) => tables.keys().filter_map(|k| k.strip_prefix("t/")).chain(views.iter().map(|(n, _)| n.as_str())).filter(|n| !own_names.contains(*n)).map(str::to_string).collect(),
+        None => vec![],
+    };
+    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && (theirs.contains(n) || !crate::temp::tabled(n)));
+    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
+    let temp_views = !own.is_empty();
     views.extend(temps);
     let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
@@ -2548,12 +2824,12 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     let named_only = found.is_some(); // (each entry is a table it names)
     // (a name it reads that is neither a table nor a view here, its text's or its views': read by a path its entries don't
     // say (a materialized view's parts, a table at a moment, a system list…), so `reading` keeps its run by the catalog's version)
-    let unknown = match (&found, &mentioned) {
-        (Some((tables, views)), Some(m)) => local(&catalog, &m.tables).any(|n| {
+    let unread: Option<Vec<String>> = match (&found, &mentioned) {
+        (Some((tables, views)), Some(m)) => Some(local(&catalog, &m.tables).filter(|n| {
             let known = |n: &str| tables.contains_key(&table_key(n)) || views.iter().any(|(v, _)| v == n);
-            !known(&n) && !known(&n.to_lowercase())
-        }),
-        _ => true,
+            !known(n) && !known(&n.to_lowercase())
+        }).collect()),
+        _ => None,
     };
     let (mut read, mut ttl) = (std::collections::BTreeSet::new(), false); // (what `reading` notes: the tables read, and one whose rows age out without a commit)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
@@ -2634,7 +2910,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                 Some(t) => {
                     ctx.register_table(table_ref(name), t)?;
                 }
-                None => unlisted.push((name.to_string(), Arc::new(Guarded { inner: t, name: name.to_string(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None }) as Arc<dyn TableProvider>)),
+                None => unlisted.push((name.to_string(), beneath(name, t))),
             }
         }
     }
@@ -2661,9 +2937,10 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     }
     let past_read = !past.is_empty();
     let feed_read = !feed.is_empty();
-    for name in past {
-        if let Some(t) = at_read(lake, &ctx, &name, upto, named_sys, scope, &asked, false).await? {
-            ctx.register_table(datafusion::common::TableReference::bare(name), t)?;
+    let written = if past_read { crate::past_names::names(&seen) } else { vec![] }; // (its asker's; the rest are stored views' it reads)
+    for name in &past {
+        if let Some(t) = at_read(lake, &ctx, name, upto, named_sys, scope, &asked, !written.contains(name)).await? {
+            ctx.register_table(datafusion::common::TableReference::bare(name.clone()), t)?;
         }
     }
     for name in feed {
@@ -2904,26 +3181,25 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(schema, vec![batches.clone()])?))?;
         }
     }
-    crate::temp::register(&ctx, &text, named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
+    crate::temp::register(&ctx, |n| !theirs.iter().any(|t| t == n) && mentions(&text, n), named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
     if let Some((t, ..)) = &target {
         crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
     }
-    // A listing leaves out a table its user may not read, but a view over it is planned against it: the table is there
-    // for the views' planning and taken out again after, unless the session has a table of that name already.
-    let mut planned_only = vec![];
-    for (name, t) in unlisted {
-        if !ctx.table_exist(table_ref(&name))? {
-            ctx.register_table(table_ref(&name), t)?;
-            planned_only.push(table_ref(&name));
+    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
+    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
+    for name in unread.iter().flatten() {
+        let at = table_ref(name);
+        if views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
+            continue; // (an error: no such schema, which its planning says)
+        }
+        if let Some(row) = crate::seq::row(lake, name, scope).await? {
+            ctx.register_table(at, row)?;
         }
     }
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, !listing && except.is_empty(), listing).await?;
-    for name in planned_only {
-        ctx.deregister_table(name)?;
-    }
+    register_views(&ctx, views, &own, unlisted, !listing && except.is_empty(), listing).await?;
     if listing {
         let direct = crate::ext_names::names(sql);
         for n in crate::ext_names::names(&text).into_iter().filter(|n| !direct.contains(n)) {
@@ -2933,7 +3209,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // (what a remembered run notes (`reading`): the tables its entries read, and whether it read anything they don't say:
     // a listing, an unparsed text, a view or a file's name, a function the engine doesn't have, a table that ages out, the
     // system tables, another lake, a request's tables)
-    let other = !named_only || unknown || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
+    let other = !named_only || unread.as_ref().is_none_or(|n| !n.is_empty()) || temp_views || ext_read || past_read || feed_read || ttl || every || system_read
         || !lake.attached.read().unwrap().is_empty()
         || SENT.try_with(|s| !s.is_empty()).unwrap_or(false)
         || mentioned.as_ref().is_none_or(|m| m.functions.iter().any(|f| !crate::engine::own_functions().contains(f)));
@@ -2943,7 +3219,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         r.other |= other;
     });
     if (listing || shows_columns(sql) || crate::asks::showing()) && !scope.whole() {
-        shown(&ctx).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
+        shown(&ctx, &[own, past].concat()).await?; // (a table granted in part, as DESCRIBE or a listing shows it: the columns its user may read)
     }
     Ok(ctx)
 }
@@ -2960,8 +3236,25 @@ fn shows_columns(sql: &str) -> bool {
 /// `ctx`'s tables as a statement that shows their columns (DESCRIBE, SHOW COLUMNS, `information_schema`) shows them to a
 /// user granted some of them: one granted in part, or one it holds another privilege on, with the columns it may read
 /// (`Guarded::shown`), and so with no name of one it may not. The views over it were planned against all of its columns
-/// first (`register_views`), so a view granted whole reads what it reads.
-async fn shown(ctx: &SessionContext) -> Result<()> {
+/// first (`register_views`), so a view granted whole reads what it reads. The session's own views and the statement's queries
+/// read at a moment (`(SELECT …) AT (…)`), `own`, were granted by nobody: each shows the columns that a query of it may read
+/// (`v AS SELECT * FROM t` told every column of `t`).
+async fn shown(ctx: &SessionContext, own: &[String]) -> Result<()> {
+    use datafusion::catalog::view::ViewTable;
+    for name in own {
+        let Ok(view) = ctx.table_provider(table_ref(name)).await else { continue }; // (one that couldn't be planned, in a listing)
+        let Some(plan) = view.downcast_ref::<ViewTable>().map(|v| v.logical_plan().clone()) else { continue };
+        if described(ctx, &plan).is_ok() {
+            continue;
+        }
+        let read = |c: &datafusion::common::Column| {
+            let one = datafusion::logical_expr::LogicalPlanBuilder::from(plan.clone()).project([Expr::Column(c.clone())]).and_then(|b| b.build());
+            one.is_ok_and(|one| described(ctx, &one).is_ok())
+        };
+        let columns = plan.schema().columns().into_iter().filter(read).map(|c| c.name).collect();
+        ctx.deregister_table(table_ref(name))?;
+        ctx.register_table(table_ref(name), Arc::new(Guarded { inner: view, name: name.clone(), columns: Some(Some(columns)), why: None, shown: false, asked: Arc::from(""), rows: None }))?;
+    }
     for c in ctx.catalog_names() {
         let Some(catalog) = ctx.catalog(&c) else { continue };
         for s in catalog.schema_names() {
@@ -3120,8 +3413,8 @@ fn merging_a_sort(e: &anyhow::Error) -> bool {
 
 /// A table (`t AT (…)`: ADR-043), a view or a query (`v AT (…)`, `(SELECT …) AT (…)`: V4) as it was, by its name
 /// `"at:…"`, guarded as a plain read of it is: an attached lake's by the grants naming it; None when its reader may not
-/// see it at all. `inside`: one a view or a query read at a moment reads, which is there for it however its reader is
-/// granted, and refused when read (`session_reading`'s `unlisted`). A query's is guarded table by table (`view_at`).
+/// see it at all. `inside`: one a stored view, or a view or a query read at a moment, reads, which is there for it however its
+/// reader is granted, and refused when read (`beneath`). A query's is guarded table by table (`view_at`).
 #[allow(clippy::too_many_arguments)]
 fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope, asked: &'a Arc<str>, inside: bool) -> futures::future::BoxFuture<'a, Result<Option<Arc<dyn TableProvider>>>> {
     Box::pin(async move {
@@ -3133,7 +3426,7 @@ fn at_read<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, upto: Opt
         let seen = if attached { across(scope, &table, t.clone(), false, &None, asked) } else { guarded(scope, &table, t.clone(), false, asked) };
         Ok(match (seen, inside) {
             (Some(t), _) => Some(t),
-            (None, true) => Some(Arc::new(Guarded { inner: t, name: table, columns: None, why: None, shown: false, asked: asked.clone(), rows: None })),
+            (None, true) => Some(beneath(&table, t)),
             (None, false) => None,
         })
     })
@@ -3224,32 +3517,53 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
 /// Stored views over the tables `ctx` has now — again, if they are there already: a node's shares
 /// of its tables replace them (`spmd.rs`), and the views must read those. One view may use
 /// another: until none is left. A view its user may not see (`guarded`) is there for the views over it to be planned
-/// against, and taken out after, as a table is (`session`'s `unlisted`).
-pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, strict: bool, listing: bool) -> Result<()> {
+/// against, and taken out after, as a table is (`unlisted`, `session`'s). `own`: those that are the session's temporary ones,
+/// which no grant names, so none is asked for: what each reads is guarded as it is anywhere (a user granted some tables was
+/// told their own view isn't there). Their user wrote them, so each is planned as a statement of its user's is, with none of
+/// what they may not see there: `v AS SELECT * FROM t` would tell them that `t` is, and its columns.
+pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String)>, own: &[String], unlisted: Vec<(String, Arc<dyn TableProvider>)>, strict: bool, listing: bool) -> Result<()> {
     if views.is_empty() {
         return Ok(()); // (most statements name no view: the state's copy below and its drop were 0.23M instructions of each)
     }
     let scope = &crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (the session's: none, nothing)
-    let (mut failed, mut planned_only) = (None, vec![]);
+    let mut failed = None;
     let asked: Arc<str> = Arc::from(""); // (a view granted in part: its refusals name no column)
+    // (what is there for the lake's views alone; not where the session has a table of the name already)
+    let mut planned_only: Vec<(datafusion::common::TableReference, Arc<dyn TableProvider>)> = vec![];
+    for (name, t) in unlisted {
+        if !ctx.table_exist(table_ref(&name))? {
+            ctx.register_table(table_ref(&name), t.clone())?;
+            planned_only.push((table_ref(&name), t));
+        }
+    }
     // (one copy of the session's state for every view: its catalog is the session's, so each view registered is seen by
     // those planned after it. `sql` made two copies of all of it for each view: 40% of registering 100 views)
-    let state = ctx.state();
+    let mut state = ctx.state();
+    crate::untyped::listen(&mut state, views.iter().map(|(_, sql)| sql.as_str()))?;
     while !views.is_empty() {
         let before = views.len();
         let mut left = vec![];
         for (name, sql) in views {
-            match crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await {
+            let own = own.contains(&name);
+            for (at, _) in planned_only.iter().filter(|_| own) {
+                ctx.deregister_table(at.clone())?;
+            }
+            let planned = crate::engine::view_plan(&state, &crate::sys::planned(&sql)?).await;
+            for (at, t) in planned_only.iter().filter(|_| own) {
+                ctx.register_table(at.clone(), t.clone())?;
+            }
+            match planned {
                 Ok(plan) => {
                     ctx.deregister_table(table_ref(&name))?;
+                    planned_only.retain(|(at, _)| *at != table_ref(&name)); // (the session's own view, over what it hides)
                     let view = Arc::new(datafusion::catalog::view::ViewTable::new(plan, Some(crate::ext_names::readable(&sql)))); // (its files as SQL named them)
-                    match guarded(scope, &name, view.clone(), listing, &asked) {
-                        Some(v) => ctx.register_table(table_ref(&name), v)?,
-                        None => {
-                            planned_only.push(table_ref(&name));
-                            ctx.register_table(table_ref(&name), Arc::new(Guarded { inner: view, name: name.clone(), columns: None, why: None, shown: false, asked: asked.clone(), rows: None }))?
-                        }
-                    };
+                    let read = if own { Some(view.clone() as Arc<dyn TableProvider>) } else { guarded(scope, &name, view.clone(), listing, &asked) };
+                    let read = read.unwrap_or_else(|| {
+                        let unseen = beneath(&name, view);
+                        planned_only.push((table_ref(&name), unseen.clone()));
+                        unseen
+                    });
+                    ctx.register_table(table_ref(&name), read)?;
                 }
                 Err(e) => {
                     failed = Some(anyhow::anyhow!("view {name}: {e}"));
@@ -3265,8 +3579,8 @@ pub async fn register_views(ctx: &SessionContext, mut views: Vec<(String, String
         }
         views = left;
     }
-    for name in planned_only {
-        ctx.deregister_table(name)?;
+    for (at, _) in planned_only {
+        ctx.deregister_table(at)?;
     }
     Ok(())
 }
@@ -3278,7 +3592,7 @@ pub async fn over(lake: &Lake, source: &str, rows: Vec<RecordBatch>, sql: &str) 
     let sql = crate::sys::planned(sql)?;
     // (rows under SQL's names, in SQL's order: a `*` lists them as it did when the task or view was planned, after a column
     // moved too; what read them before a move reads them by name since, `ddl::keep_readers`)
-    let (out, batches) = crate::fresh::run(lake, source, schema(&meta.sql_columns())?, &rows, &sql, "", Ok).await?; // (its plan kept, when it reads the rows alone)
+    let (out, batches) = crate::fresh::run(lake, source, meta.sql_schema()?, &rows, &sql, "", Ok).await?; // (its plan kept, when it reads the rows alone)
     Ok(datafusion::arrow::compute::concat_batches(&out, &batches)?)
 }
 
@@ -3422,7 +3736,7 @@ mod tests {
         use std::sync::Arc;
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let batch = |v: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(v))]).unwrap();
-        let mut t = super::Tail { of: (3, Default::default()), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 };
+        let mut t = super::Tail { of: (3, Default::default()), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
         // (segments 4, 6 and 9 with rows of it, 7 with none; 6's in two batches)
         t.add(vec![(4, vec![batch(vec![1, 2])]), (6, vec![batch(vec![3]), batch(vec![4, 5])]), (7, vec![]), (9, vec![batch(vec![6])])], &schema).unwrap();
         let values = |bs: Vec<RecordBatch>| bs.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
@@ -4599,7 +4913,7 @@ mod tests {
 
     /// A tail of form `name` at mark `of` through segment `through`, `bytes` long (the cache keeps only sizes here).
     fn tail(name: &str, of: u64, through: u64, bytes: usize) -> Arc<Tail> {
-        Arc::new(Tail { of: (of, form(name)), through, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes })
+        Arc::new(Tail { of: (of, form(name)), through, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes })
     }
 
     type Cache = Tails;
@@ -4639,8 +4953,8 @@ mod tests {
         // (each map hashes with keys of its own, so some copy prints its entries the other way round)
         let b = (0..64).map(|_| json()).find(|b| format!("{b:?}") != format!("{a:?}")).expect("a copy that prints otherwise");
         let mut c = cache();
-        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, a)), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 100 }));
-        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, b.clone())), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 100 }));
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, a)), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 100 }));
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, b.clone())), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 100 }));
         assert_eq!(kept(&c), 1, "one form: the second read found the first's tail, and keeps none of its own");
         assert!(c.peek("t").unwrap()[0].of == (5, (true, true, b)), "found by the copy that prints otherwise");
     }
@@ -4702,16 +5016,17 @@ mod tests {
     }
 
     #[test]
-    fn past_the_budget_the_least_recent_tables_go_then_the_tables_other_forms() {
+    fn past_the_budget_the_tables_oldest_forms_go_then_the_least_recent_tables() {
         let mut c = cache();
         keep(&mut c, "u", tail("a", 1, 1, TAILS / 2));
         keep(&mut c, "t", tail("a", 5, 9, TAILS / 2));
         keep(&mut c, "t", tail("b", 5, 9, TAILS / 4)); // (over: u is the least recently used table)
         assert!(found(&c, "u", "a").is_none(), "the least recently used table goes");
         assert_eq!(kept(&c), 2, "t's two forms fit");
-        keep(&mut c, "t", tail("c", 5, 9, TAILS / 2)); // (over with one table left: its newest tail alone)
-        assert!(found(&c, "t", "c").is_some() && kept(&c) == 1);
-        assert_eq!(c.bytes(), TAILS / 2);
+        keep(&mut c, "u", tail("a", 1, 1, TAILS / 8));
+        keep(&mut c, "t", tail("c", 5, 9, TAILS / 2)); // (over alone: its oldest form goes, and no other table's tail)
+        assert!(found(&c, "t", "a").is_none() && ["b", "c"].iter().all(|f| found(&c, "t", f).is_some()) && found(&c, "u", "a").is_some());
+        assert_eq!(c.bytes(), TAILS / 8 * 7);
         assert_eq!(c.bytes(), kept_bytes(&c));
     }
 
@@ -4728,7 +5043,7 @@ mod tests {
         // Two `Arc`s of one schema, as two segments' batches may carry them.
         let (first, second) = (fresh(), fresh());
         assert!(!Arc::ptr_eq(&first, &second));
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
         t.add(vec![(1, vec![batch(&first, vec![1, 2])])], &first).unwrap();
         t.add(vec![(2, vec![batch(&second, vec![3])])], &fresh()).unwrap();
         assert_eq!(t.bounds.len(), t.rows.len());
@@ -4758,7 +5073,7 @@ mod tests {
             let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![from, from + 1])), Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![version, version]))];
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         };
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
         t.add(vec![(1, vec![b(1, 5)]), (2, vec![b(3, 6)]), (3, vec![b(5, 7)])], &schema).unwrap();
         assert_eq!(t.bounds.len(), 3);
         assert!(t.bounds.iter().all(|slots| slots.iter().all(|slot| slot.get().is_none())), "nothing is worked out before a scan asks");
@@ -4781,7 +5096,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let v = |range: std::ops::Range<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(range)) as ArrayRef]).unwrap();
         // Two small batches that fill `TAIL_BATCH` together: `add` re-cuts them at 8,192, so segment 1 ends inside the first.
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
         t.add(vec![(1, vec![v(0..5000)]), (2, vec![v(5000..10000)])], &schema).unwrap();
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.bounds.len(), 2);
@@ -4809,5 +5124,85 @@ mod tests {
             let rows = crate::engine::collect(df).await.unwrap();
             assert_eq!(described, rows[0].schema().fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>(), "{sql}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tail_pieces {
+    //! A tail read by column, held in pieces (`Tail::hold`): what `within` and `cut` keep of it for a read of later segments.
+    use super::{Span, Tail};
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    fn schema() -> SchemaRef { Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)])) }
+
+    fn batch(rows: usize) -> RecordBatch { RecordBatch::try_new(schema(), vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))]).unwrap() }
+
+    /// `rows` rows of one column, as the piece of segments `first` to `last`.
+    fn span(first: u64, last: u64, rows: usize) -> Span { Span { first, last, rows: crate::hot::Piece::of(&schema(), &[batch(rows)]).unwrap() } }
+
+    fn tail(pieces: Vec<Span>, through: u64) -> Tail {
+        let bytes = pieces.iter().map(|p| p.rows.bytes()).sum();
+        Tail { of: (0, Default::default()), through, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces, bytes }
+    }
+
+    /// Pieces of segments 1-2, 3-5 and 6-8, through 8.
+    fn three() -> Tail { tail(vec![span(1, 2, 10), span(3, 5, 10), span(6, 8, 10)], 8) }
+
+    fn lasts(t: &Tail) -> Vec<u64> { t.pieces.iter().map(|p| p.last).collect() }
+
+    #[test]
+    fn a_mark_inside_a_piece_keeps_none_of_it() {
+        assert!(three().within(4, None).is_none(), "segments 3 to 5 are on both sides of mark 4");
+    }
+
+    #[test]
+    fn a_mark_between_two_pieces_keeps_the_later_one() {
+        let t = three().within(5, None).expect("the mark is between two pieces");
+        assert_eq!((lasts(&t), t.through, t.of.0), (vec![8], 8, 5));
+    }
+
+    #[test]
+    fn an_upto_between_two_pieces_keeps_the_earlier_one_through_its_last_segment() {
+        let t = three().within(0, Some(4)).expect("the read stops between two pieces");
+        assert_eq!((lasts(&t), t.through), (vec![2], 2));
+    }
+
+    #[test]
+    fn cut_keeps_the_oldest_pieces_that_fit_and_none_when_none_fits() {
+        let one = span(1, 2, 10).rows.bytes();
+        let t = three().cut(2 * one).expect("two pieces fit");
+        assert_eq!((lasts(&t), t.through), (vec![2, 5], 5));
+        assert!(three().cut(0).is_none(), "no piece fits");
+        let mut t = three();
+        t.add(vec![(9, vec![batch(3)])], &schema()).unwrap();
+        let t = t.cut(1 << 20).expect("all of it fits");
+        assert_eq!((lasts(&t), t.rows.len(), t.ends.clone()), (vec![2, 5, 8], 1, vec![(9, 3)]), "the few rows after the pieces stay too");
+    }
+
+    #[test]
+    fn another_forms_pieces_past_a_newer_mark_go_on() {
+        let form = |name: &str| (false, false, vec![Field::new(name, DataType::Int64, false)].into());
+        let mut kept = super::tails();
+        super::keep(&mut kept, "t", Arc::new(Tail { of: (0, form("a")), ..three() }));
+        super::keep(&mut kept, "t", Arc::new(Tail { of: (5, form("b")), ..tail(vec![], 9) }));
+        let forms = kept.peek("t").unwrap();
+        assert_eq!(forms.iter().map(|t| (t.of.0, t.through, lasts(t))).collect::<Vec<_>>(), vec![(5, 8, vec![8]), (5, 9, vec![])]);
+        super::keep(&mut kept, "t", Arc::new(Tail { of: (7, form("b")), ..tail(vec![], 9) }));
+        assert_eq!(kept.peek("t").unwrap().len(), 1, "a mark inside its last piece leaves the other form none");
+    }
+
+    #[test]
+    fn a_tail_of_a_batch_or_more_is_held_in_pieces_cut_at_segments() {
+        let s = schema();
+        let mut t = tail(vec![], 0);
+        t.add(vec![(1, vec![batch(5_000)]), (2, vec![batch(5_000)])], &s).unwrap();
+        t.hold(&s).unwrap();
+        assert!(t.rows.is_empty() && t.ends.is_empty(), "the rows are pieces now");
+        assert_eq!(t.pieces.iter().map(|p| (p.first, p.last, p.rows.rows())).collect::<Vec<_>>(), vec![(1, 2, 10_000)]);
+        assert!(t.within(1, None).is_none(), "a fold of segment 1 stops inside the piece");
+        assert_eq!(t.within(2, None).map(|t| t.pieces.len()), Some(0), "a fold of both keeps none");
     }
 }

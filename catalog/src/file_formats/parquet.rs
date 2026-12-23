@@ -25,15 +25,17 @@ use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::Arc;
 use anyhow::Result;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::array::Array;
+use datafusion::arrow::datatypes::{ArrowNativeType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::ArrowWriter;
-use datafusion::parquet::basic::{Compression, ZstdLevel};
+use datafusion::parquet::basic::{Compression, Encoding, Type as Physical, ZstdLevel};
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use datafusion::parquet::file::page_index::column_index::{ColumnIndex, ColumnIndexMetaData};
 use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::schema::types::ColumnPath;
 use std::collections::BTreeMap;
 
 #[derive(Debug)]
@@ -46,7 +48,7 @@ impl TableFileFormat for Parquet {
     fn name(&self) -> &'static str { "parquet" }
     fn ending(&self) -> &'static str { "parquet" }
     fn about(&self) -> &'static str { "the default: columnar files, which other engines read too, that a table's data is written in unless it names another format" }
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer(writer(schema, keys)?))) }
+    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), first: vec![], waits: (0, 0), w: None })) }
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)) }
     /// (Parquet's row selection: the pages and row groups no selected row is in are skipped unread)
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> {
@@ -404,22 +406,56 @@ fn kept(gone: &[u64], rows: u64) -> RowSelection {
     out.into()
 }
 
-struct Writer(ArrowWriter<Vec<u8>>);
+/// A file being written. It begins once it has the rows its columns are judged by (`LOOKED`), or at its end.
+struct Writer {
+    schema: SchemaRef,
+    keys: Vec<String>,
+    first: Vec<RecordBatch>,
+    waits: (usize, usize), // their rows and bytes
+    w: Option<ArrowWriter<Vec<u8>>>,
+}
+
+impl Writer {
+    /// Begins the file with the rows that waited.
+    fn begin(&mut self) -> Result<()> {
+        let first = std::mem::take(&mut self.first);
+        let mut w = writer(self.schema.clone(), &self.keys, &first)?;
+        for b in &first {
+            w.write(b)?;
+        }
+        self.w = Some(w);
+        Ok(())
+    }
+}
 
 impl TableWriter for Writer {
-    fn write(&mut self, b: &RecordBatch) -> Result<()> { Ok(self.0.write(b)?) }
-    fn bytes(&self) -> usize { self.0.bytes_written() + self.0.in_progress_size() }
+    fn write(&mut self, b: &RecordBatch) -> Result<()> {
+        if let Some(w) = &mut self.w {
+            return Ok(w.write(b)?);
+        }
+        self.first.push(b.clone());
+        self.waits = (self.waits.0 + b.num_rows(), self.waits.1 + crate::answer::size(b));
+        if self.waits.0 >= LOOKED {
+            self.begin()?;
+        }
+        Ok(())
+    }
+    fn bytes(&self) -> usize { self.w.as_ref().map_or(self.waits.1, |w| w.bytes_written() + w.in_progress_size()) }
     // (the writer only appends, and counts what it wrote itself: what reached its sink is final; what its own buffer
     // still holds reaches the emptied sink after it)
     fn written(&mut self, at_least: usize) -> Vec<u8> {
-        match self.0.inner().len() >= at_least.max(1) {
-            true => std::mem::take(self.0.inner_mut()),
-            false => vec![],
+        match &mut self.w {
+            Some(w) if w.inner().len() >= at_least.max(1) => std::mem::take(w.inner_mut()),
+            _ => vec![],
         }
     }
     fn finish(mut self: Box<Self>) -> Result<Finished> {
-        let footer = self.0.finish()?; // (its statistics: the file's min and max, without a second pass)
-        Ok(Finished { bytes: std::mem::take(self.0.inner_mut()), stats: Box::new(footer) })
+        if self.w.is_none() {
+            self.begin()?;
+        }
+        let mut w = self.w.take().expect("begun");
+        let footer = w.finish()?; // (its statistics: the file's min and max, without a second pass)
+        Ok(Finished { bytes: std::mem::take(w.inner_mut()), stats: Box::new(footer) })
     }
 }
 
@@ -448,7 +484,9 @@ const KEYED_PAGE: usize = 64 << 10;
 /// table held hundreds of MB a partition (ClickBench's 105 columns on four cores: a top-10 of every
 /// column peaked at 1.9 GB, and a node in a 1.6 GB container was killed; 1.0 GB in groups of this
 /// size, and faster). A narrower table's million rows stay one group (TPC-H's lineitem: 34 MB).
-pub fn writer(schema: SchemaRef, keys: &[String]) -> Result<ArrowWriter<Vec<u8>>> {
+///
+/// `first` is what the file begins with, which its columns of numbers are encoded by (`packs`).
+pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Result<ArrowWriter<Vec<u8>>> {
     let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES));
     if !keys.is_empty() {
         props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
@@ -459,15 +497,78 @@ pub fn writer(schema: SchemaRef, keys: &[String]) -> Result<ArrowWriter<Vec<u8>>
     if let [k] = keys {
         props = props.set_column_dictionary_enabled(k.as_str().into(), false);
     }
+    for path in packed(&schema, first)? {
+        props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
+    }
     // System columns: row ids count up, deltas of a few bits each; versions and times repeat per
     // commit, and plain values the codec squeezes are what costs least to write (the files come
     // out the size they were without them).
     for c in crate::text::NAMES.iter().filter(|c| schema.index_of(c).is_ok()) {
-        let path: datafusion::parquet::schema::types::ColumnPath = (*c).into();
-        let encoding = if *c == crate::text::ROW_ID { datafusion::parquet::basic::Encoding::DELTA_BINARY_PACKED } else { datafusion::parquet::basic::Encoding::PLAIN };
+        let path: ColumnPath = (*c).into();
+        let encoding = if *c == crate::text::ROW_ID { Encoding::DELTA_BINARY_PACKED } else { Encoding::PLAIN };
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, encoding);
     }
     Ok(ArrowWriter::try_new_with_options(vec![], schema, plain(props.build()))?)
+}
+
+/// How many of a file's first rows its columns of numbers are judged by (`packs`).
+const LOOKED: usize = 4096;
+
+/// The columns of whole numbers (integers, dates, times, decimals of up to 18 digits) that a file beginning with `first` holds
+/// bit-packed: `packs`, by what they hold there. (One inside a list or a struct is left as it is.)
+fn packed(schema: &Schema, first: &[RecordBatch]) -> Result<Vec<ColumnPath>> {
+    let file = datafusion::parquet::arrow::ArrowSchemaConverter::new().convert(schema)?;
+    let numbers = file.columns().iter().filter(|c| matches!(c.physical_type(), Physical::INT32 | Physical::INT64) && c.path().parts().len() == 1);
+    let mut out = vec![];
+    for c in numbers {
+        let mut values = vec![];
+        for a in first.iter().filter_map(|b| b.column_by_name(c.name())) {
+            add_numbers(a.slice(0, a.len().min(LOOKED)).as_ref(), &mut values);
+        }
+        if packs(&values, if c.physical_type() == Physical::INT32 { 32 } else { 64 }) {
+            out.push(c.path().clone());
+        }
+    }
+    Ok(out)
+}
+
+/// `a`'s numbers, its NULLs left out. (Of a type of fewer than 32 bits, none: it has few values, as a dictionary likes.)
+fn add_numbers(a: &dyn Array, to: &mut Vec<i64>) {
+    fn add<T: ArrowNativeType>(a: &dyn Array, to: &mut Vec<i64>, number: impl Fn(T) -> i64) {
+        let data = a.to_data();
+        to.extend(data.buffer::<T>(0).iter().take(a.len()).enumerate().filter(|(i, _)| a.is_valid(*i)).map(|(_, v)| number(*v)));
+    }
+    match a.data_type().primitive_width() {
+        Some(4) => add::<i32>(a, to, i64::from),
+        Some(8) => add::<i64>(a, to, |v| v),
+        Some(16) => add::<i128>(a, to, |v| v as i64), // (a decimal the file holds in 64 bits)
+        _ => {}
+    }
+}
+
+/// A dictionary of more values than this in a row group is hardly worth it: the page they are in is read whole first, and
+/// each value is then a jump into it.
+const DICTIONARY: usize = 64 << 10;
+
+/// Is a column that begins with `values` best held as each value's distance from the one before, in as few bits as a
+/// stretch of them needs (DELTA_BINARY_PACKED), and not as places in a dictionary, which Parquet's writer begins every
+/// column with and leaves for plain values once it is full? It is when its distances take fewer bits than the places would
+/// (keys in order, times, counters), or when so few values come twice that a row group holds more of them than a
+/// dictionary should (`DICTIONARY`: prices, a big table's keys in another), unless its distances are as wide as its values
+/// (`width` bits: hashes). TPC-H's order keys take 1.3 MB so, not 6.4, its prices 18 and not 21, and both are read three
+/// times as fast (ADR-097).
+fn packs(values: &[i64], width: usize) -> bool {
+    let bits = |n: u64| (u64::BITS - n.leading_zeros()) as usize;
+    let mut apart = values.to_vec();
+    apart.sort_unstable();
+    apart.dedup();
+    let (n, twice) = (values.len(), values.len() - apart.len());
+    let steps: Vec<i64> = values.windows(2).map(|w| w[1].wrapping_sub(w[0])).collect();
+    let wide = |s: &[i64]| s.iter().max().zip(s.iter().min()).map_or(0, |(max, min)| bits(max.wrapping_sub(*min) as u64)) * s.len();
+    // (the encoder's stretches: 64 values; the mean rounded up: a tie is the dictionary's)
+    let step = steps.chunks(64).map(wide).sum::<usize>().div_ceil(steps.len().max(1));
+    let many = n > 0 && twice * 2 * DICTIONARY < n * n; // (of N values drawn evenly, n draws give about n²/2N twice)
+    step < bits(apart.len().saturating_sub(1) as u64) || many && step < width
 }
 
 /// Writer options with the Parquet file's own types only: no Arrow schema in its footer, which would
@@ -505,7 +606,7 @@ mod tests {
         use datafusion::arrow::datatypes::{DataType, Field};
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let keys = ["id".to_string()];
-        let (mut whole, mut taken) = (Box::new(Writer(writer(schema.clone(), &keys).unwrap())), Box::new(Writer(writer(schema.clone(), &keys).unwrap())));
+        let (mut whole, mut taken) = (PARQUET.writer(schema.clone(), &keys).unwrap(), PARQUET.writer(schema.clone(), &keys).unwrap());
         let (mut out, mut early) = (vec![], 0);
         for k in 0..60i64 {
             let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(k * 10_000..(k + 1) * 10_000)) as ArrayRef]).unwrap();
@@ -552,7 +653,7 @@ mod tests {
             Arc::new(StringArray::from_iter_values((0..5_000).map(|i| format!("{i:0200}")))),
         ])?;
         let pages = |keys: &[String]| -> anyhow::Result<(usize, bool)> {
-            let mut w = writer(schema.clone(), keys)?;
+            let mut w = writer(schema.clone(), keys, &[])?;
             w.write(&rows)?;
             let bytes = bytes::Bytes::from(w.into_inner()?);
             let read = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes, ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required))?;
@@ -566,6 +667,52 @@ mod tests {
         assert!(!key_dict, "a one-column key has no dictionary");
         let (plain, id_dict) = pages(&[])?;
         assert!(plain < keyed / 4 && id_dict, "a table without a key: {plain} pages, a dictionary of id {id_dict}");
+        Ok(())
+    }
+
+    /// A column of whole numbers is bit-packed when its values lie close to the ones before them, or hardly one comes twice;
+    /// one of few values keeps its dictionary, hashes stay as they are, and what a list holds isn't judged. Its first rows are
+    /// waited for: batches of 100 are judged together. Each reads back as it was written, a file of three rows and one of
+    /// none too.
+    #[test]
+    fn a_column_of_numbers_is_packed_by_what_its_first_rows_hold() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array, ListArray, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::Int64Type;
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        const N: i64 = 20_000;
+        let hash = |i: i64| (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64).rotate_left(31).wrapping_mul(0x94D0_49BB_1331_11EB_u64 as i64);
+        let some = |i: i64, of: i64| hash(i).rem_euclid(of);
+        let columns: Vec<(&str, bool, ArrayRef)> = vec![
+            ("order", true, Arc::new(Int64Array::from_iter_values((0..N).map(|i| i / 4 * 3)))),
+            ("price", true, Arc::new(Decimal128Array::from_iter_values((0..N).map(|i| some(i, 10_000_000) as i128)).with_precision_and_scale(15, 2)?)),
+            ("part", true, Arc::new(Int32Array::from_iter((0..N).map(|i| (i % 7 != 0).then(|| some(i, 2_000_000) as i32))))),
+            ("at", true, Arc::new(TimestampMicrosecondArray::from_iter_values((0..N).map(|i| 1_700_000_000_000_000 + i * 1_000_000 + some(i, 900_000))))),
+            ("supplier", false, Arc::new(Int64Array::from_iter_values((0..N).map(|i| some(i, 1_000))))),
+            ("day", false, Arc::new(Date32Array::from_iter_values((0..N).map(|i| 9_000 + some(i, 2_500) as i32)))),
+            ("line", false, Arc::new(Int32Array::from_iter_values((0..N).map(|i| (i % 7) as i32)))),
+            ("small", false, Arc::new(Int16Array::from_iter_values((0..N).map(|i| i as i16)))),
+            ("user", false, Arc::new(Int64Array::from_iter_values((0..N).map(|i| hash(some(i, 3_000)))))),
+            ("hash", false, Arc::new(Int64Array::from_iter_values((0..N).map(hash)))),
+            ("nothing", false, Arc::new(Int64Array::new_null(N as usize))),
+            ("list", false, Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>((0..N).map(|i| Some(vec![Some(i), Some(i + 1)]))))),
+        ];
+        let whole = RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(name, _, a)| (*name, a.clone(), true)))?;
+        for rows in [N as usize, 3, 0] {
+            let of = whole.slice(0, rows);
+            let mut w = PARQUET.writer(of.schema(), &[])?;
+            for from in (0..rows).step_by(100) {
+                w.write(&of.slice(from, 100.min(rows - from)))?;
+            }
+            let file = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(w.finish()?.bytes))?;
+            if rows == N as usize {
+                for ((name, packed, _), c) in columns.iter().zip(file.metadata().row_group(0).columns()) {
+                    assert_eq!(c.encodings().any(|e| e == Encoding::DELTA_BINARY_PACKED), *packed, "{name}: {:?}", c.encodings().collect::<Vec<_>>());
+                    assert!(!packed || c.dictionary_page_offset().is_none(), "{name}: no dictionary beside it");
+                }
+            }
+            let back = file.build()?.collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(datafusion::arrow::compute::concat_batches(&of.schema(), &back)?, of, "{rows} rows");
+        }
         Ok(())
     }
 

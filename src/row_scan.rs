@@ -13,7 +13,7 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, DFSchema, DataFusionError, Result, ScalarValue};
-use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::execution::{FunctionRegistry, SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -68,13 +68,33 @@ pub async fn scan(state: &dyn Session, inner: &Arc<dyn TableProvider>, table: &s
 }
 
 /// `sql` over `schema`'s columns, as this session plans it: coerced to their types and simplified (a filter on the
-/// reader's name that names someone else is FALSE by now).
+/// reader's name that names someone else is FALSE by now), but in the node's time zone, never its reader's: the rows a
+/// grant shows are the same whatever zone they are asked for in, as those its filter lets a writer write are.
 fn planned(state: &dyn Session, schema: &SchemaRef, sql: &str) -> Result<Expr> {
     let Some(session) = state.as_any().downcast_ref::<SessionState>() else { return internal_err!("a filter on rows is planned in a session") };
+    let own = in_the_nodes_zone(session)?;
+    let session = own.as_ref().unwrap_or(session);
     let df = DFSchema::try_from(schema.as_ref().clone())?;
     let e = crate::row_filter::printed_expr(session, sql, &df)?; // (in a filter's dialect, never its reader's: 11-20 audit H2)
     let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::new(df.clone())).build());
     simplifier.simplify(simplifier.coerce(e, &df)?)
+}
+
+/// `state` with the node's own time zone, its functions told of it as SET tells them; None for a session in UTC, or in it.
+fn in_the_nodes_zone(state: &SessionState) -> Result<Option<SessionState>> {
+    let Some(zone) = crate::zones::elsewhere(state.config_options()) else { return Ok(None) };
+    let node = crate::optimize::config(datafusion::prelude::SessionConfig::new()).options().execution.time_zone.clone();
+    if node.as_ref() == Some(&zone) {
+        return Ok(None);
+    }
+    let mut own = state.clone();
+    own.config_mut().options_mut().execution.time_zone = node;
+    let config = own.config().options().clone();
+    let told: Vec<_> = own.scalar_functions().values().filter_map(|f| f.inner().with_updated_config(&config).map(Arc::new)).collect();
+    for f in told {
+        own.register_udf(f)?;
+    }
+    Ok(Some(own))
 }
 
 /// Can `e`, a condition already coerced to its columns' types, be worked out on a row its reader's grant hides, and tell
@@ -91,7 +111,7 @@ pub fn leakproof(e: &Expr, schema: &Schema) -> bool {
     let ok = |x: &Expr| leakproof(x, schema);
     match e {
         Expr::Column(_) => true,
-        Expr::Cast(c) => type_of(&c.expr, schema).is_some_and(|from| widens(&from, c.field.data_type())) && ok(&c.expr),
+        Expr::Cast(c) => type_of(&c.expr, schema).is_some_and(|from| crate::casts::widens(&from, c.field.data_type())) && ok(&c.expr),
         Expr::TryCast(c) => ok(&c.expr),
         Expr::BinaryExpr(b) => matches!(b.op, Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or) && ok(&b.left) && ok(&b.right),
         Expr::Not(x) | Expr::IsNull(x) | Expr::IsNotNull(x) | Expr::IsTrue(x) | Expr::IsFalse(x) | Expr::IsUnknown(x) | Expr::IsNotTrue(x) | Expr::IsNotFalse(x) | Expr::IsNotUnknown(x) => ok(x),
@@ -114,45 +134,6 @@ fn type_of(e: &Expr, schema: &Schema) -> Option<DataType> {
         Expr::Cast(c) => Some(c.field.data_type().clone()),
         Expr::TryCast(c) => Some(c.field.data_type().clone()),
         _ => None,
-    }
-}
-
-/// Does a cast from `from` to `to` hold every value it is given, so it fails on none: an integer to a wider one (or a signed
-/// one wider than an unsigned), to a float64 or to a decimal with room for its digits; a float to a float64; a decimal
-/// to one with as many digits before the point and after; text to text with longer offsets; a dictionary to its values.
-pub(crate) fn widens(from: &DataType, to: &DataType) -> bool {
-    use DataType::*;
-    // (an integer: signed, its bytes, its decimal digits)
-    let int = |t: &DataType| match t {
-        Int8 => Some((true, 1u8, 3i16)),
-        Int16 => Some((true, 2, 5)),
-        Int32 => Some((true, 4, 10)),
-        Int64 => Some((true, 8, 19)),
-        UInt8 => Some((false, 1, 3)),
-        UInt16 => Some((false, 2, 5)),
-        UInt32 => Some((false, 4, 10)),
-        UInt64 => Some((false, 8, 20)),
-        _ => None,
-    };
-    let decimal = |t: &DataType| match t {
-        Decimal128(p, s) | Decimal256(p, s) => Some((*p as i16, *s as i16)),
-        _ => None,
-    };
-    if from == to || from == &Null {
-        return true;
-    }
-    match (from, to) {
-        (Dictionary(_, values), to) => values.as_ref() == to,
-        (Float16 | Float32, Float64) => true,
-        (Utf8, LargeUtf8 | Utf8View) | (LargeUtf8 | Utf8View, LargeUtf8 | Utf8View) => true,
-        (Date32, Date64) => true,
-        _ => match (int(from), int(to), decimal(from), decimal(to)) {
-            (Some((fs, fb, _)), Some((ts, tb, _)), ..) => (fs == ts && tb >= fb) || (!fs && ts && tb > fb),
-            (Some(_), None, _, None) => to == &Float64,
-            (Some((_, _, digits)), _, _, Some((p, s))) => p - s >= digits,
-            (None, _, Some((p1, s1)), Some((p2, s2))) => s2 >= s1 && p2 - s2 >= p1 - s1,
-            _ => false,
-        },
     }
 }
 
@@ -339,6 +320,7 @@ mod tests {
 
     #[test]
     fn a_cast_widens_only_when_it_holds_every_value() {
+        use crate::casts::widens;
         use DataType::*;
         for (from, to) in [(Int8, Int64), (UInt16, Int32), (UInt64, UInt64), (Int64, Float64), (Float32, Float64), (Int32, Decimal128(12, 2)), (Decimal128(5, 2), Decimal128(8, 3)), (Utf8, LargeUtf8), (Null, Int8), (Date32, Date64)] {
             assert!(widens(&from, &to), "{from} to {to} holds every value");

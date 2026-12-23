@@ -3,6 +3,7 @@
 //! the ones the monitors kept before (`monitors.rs`), and its columns in each version kept. Nothing is stored and nothing
 //! is set up: a row is a finding, and only an alert sends one. Each asker sees the tables and columns
 //! `pondra.table_metrics` shows it.
+use pondra_base::sorts::Sorts;
 use crate::rights::Scope;
 use crate::seasonal::{Column, Version};
 use crate::store::Lake;
@@ -91,7 +92,7 @@ async fn found(lake: &Lake, state: &SessionState, kept: Option<Arc<dyn TableProv
     let mut found = vec![];
     for (name, versions) in tables {
         let mut versions: Vec<Version> = versions.into_values().collect();
-        versions.sort_by_key(|v| v.at_ms);
+        versions.order_by_key(|v| v.at_ms);
         let names = types.get(&name); // (each live column's stored name, by name)
         let current: Vec<(String, String)> = versions.last().map(|v| v.columns.iter().map(|c| (names.and_then(|m| m.get(&c.name)).map_or_else(|| c.name.clone(), |(_, s)| s.clone()), c.name.clone())).collect()).unwrap_or_default();
         let none = vec![];
@@ -142,7 +143,7 @@ fn kept_columns(shown: &[RecordBatch]) -> Result<BTreeMap<String, Vec<(i64, Vec<
     }
     Ok(by.into_iter().map(|(t, vs)| {
         let mut vs: Vec<(i64, Vec<(String, String)>)> = vs.into_values().collect();
-        vs.sort_by_key(|v| v.0);
+        vs.order_by_key(|v| v.0);
         (t, vs)
     }).collect())
 }

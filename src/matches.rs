@@ -472,18 +472,18 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
     let resume_out = resume_batch(&markers, &part, &resume_meta)?;
     let (wv, w0v) = (w as u64, w0);
     let view_meta = Arc::new(view_meta);
-    let (view_parts, _) = crate::change::appends(lake, seq, view, &view_meta, vec![], nonempty(view_rows), &producer, false, false, None, None).await?; // (new rows: their ids)
+    let (view_parts, _) = crate::change::appends(lake, seq, view, &view_meta, vec![], nonempty(view_rows), &producer, false, crate::change::Looked::No, None, None).await?; // (new rows: their ids)
     let mut pending = flush_parts(view_parts, view, &view_meta, &producer, wv, w0v)?;
-    let (held_parts, _) = crate::change::appends(lake, seq, &held_name, &held_meta, nonempty(gone_held), nonempty(new_held), &format!("{producer}$held"), false, false, None, None).await?;
+    let (held_parts, _) = crate::change::appends(lake, seq, &held_name, &held_meta, nonempty(gone_held), nonempty(new_held), &format!("{producer}$held"), false, crate::change::Looked::No, None, None).await?;
     pending.extend(flush_parts(held_parts, &held_name, &held_meta, &format!("{producer}$held"), wv, w0v)?);
-    let (resume_parts, _) = crate::change::appends(lake, seq, &resume_name, &resume_meta, vec![], nonempty(resume_out), &format!("{producer}$resume"), false, false, None, None).await?;
+    let (resume_parts, _) = crate::change::appends(lake, seq, &resume_name, &resume_meta, vec![], nonempty(resume_out), &format!("{producer}$resume"), false, crate::change::Looked::No, None, None).await?;
     pending.extend(flush_parts(resume_parts, &resume_name, &resume_meta, &format!("{producer}$resume"), wv, w0v)?);
     if at > at0 {
         let batch = match late {
             0 => RecordBatch::new_empty(crate::views::expected_table(lake).schema()?),
             n => crate::once::late_batch(view, &m.id, n)?,
         };
-        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false, for_table: None, by: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None });
+        pending.push(Append { table: EXPECTED.into(), src: Src { producer: late_producer, seq: at, prev: Some(at0), door: false, for_table: None, by: None, keys: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None });
     }
 
     // The commit, under the lake's lock: this view still the one this run is for.
@@ -705,11 +705,11 @@ fn nonempty(b: RecordBatch) -> Vec<RecordBatch> {
 /// part (its producer's seq must move with the flush, as `rerun` sends them).
 fn flush_parts(parts: Vec<Append>, table: &str, meta: &TableMeta, producer: &str, seq: u64, prev: u64) -> Result<Vec<Append>> {
     let mut parts = match parts.is_empty() {
-        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None, by: None }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
+        true => vec![Append { table: table.to_string(), src: Src { producer: String::new(), seq: 0, prev: None, door: false, for_table: None, by: None, keys: None }, batch: RecordBatch::new_empty(meta.schema()?), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }],
         false => parts,
     };
     for a in &mut parts {
-        a.src = Src { producer: producer.to_string(), seq, prev: Some(prev), door: false, for_table: None, by: None };
+        a.src = Src { producer: producer.to_string(), seq, prev: Some(prev), door: false, for_table: None, by: None, keys: None };
     }
     Ok(parts)
 }

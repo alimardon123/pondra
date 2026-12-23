@@ -100,6 +100,9 @@ pub struct Commit {
     pub(crate) rows: Option<String>,
     #[serde(default)]
     pub(crate) marked: u64,
+    /// The table's last filled column when its files were read (`TableMeta::filled`): they may lack one added since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) filled: Option<String>,
 }
 
 impl Commit {
@@ -153,7 +156,7 @@ mod as_written_tests {
         let md = ParquetMetaDataReader::new().parse_and_finish(&bytes)?;
         let schema = datafusion::parquet::arrow::parquet_to_arrow_schema(md.file_metadata().schema_descr(), md.file_metadata().key_value_metadata())?;
         let meta = TableMeta::made(crate::store::Made { columns: vec![("s".into(), "Utf8".into())], ..Default::default() });
-        let err = partition(&md, &schema, &meta, "s", "f.parquet", 6).await.unwrap_err();
+        let err = partition(&md, &schema, &meta, "s", "f.parquet", 6).unwrap_err();
         assert!(format!("{err:#}").contains("doesn't count the NULLs"), "{err:#}");
         Ok(())
     }
@@ -254,7 +257,7 @@ async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: &
         }
     }
     if let Some(spec) = &meta.partition {
-        (f.part, f.spec) = (partition(&md, &schema, meta, spec, &f.path, rows).await?, meta.spec);
+        (f.part, f.spec) = (partition(&md, &schema, meta, spec, &f.path, rows)?, meta.spec);
     }
     ((f.stats, f.bounds), f.nulls, f.sizes) = (crate::bounds::kept(&ranges, crate::format::typed(lake).await?), Some(nulls), crate::manifest::sizes(&md));
     Ok(f)
@@ -263,7 +266,7 @@ async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: &
 /// The one part a file's rows hold (as `partition::split` names it), by its footer's ranges of the partition's
 /// columns; a file holding more than one is refused by name, and so is any file of a table bucketed by a column: a
 /// bucket isn't in order with its column, so no range says which one the rows are in.
-async fn partition(md: &datafusion::parquet::file::metadata::ParquetMetaData, schema: &Schema, meta: &TableMeta, spec: &str, path: &str, rows: u64) -> Result<String> {
+fn partition(md: &datafusion::parquet::file::metadata::ParquetMetaData, schema: &Schema, meta: &TableMeta, spec: &str, path: &str, rows: u64) -> Result<String> {
     use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
     let parsed = crate::partition::Spec::parse(spec)?;
     ensure!(!parsed.fields.iter().any(|f| matches!(f.transform, crate::partition::Transform::Bucket(_))), "{path}: its footer can't say which bucket ({spec}) its rows are in; a bucketed table takes its rows with INSERT … SELECT");
@@ -291,7 +294,7 @@ async fn partition(md: &datafusion::parquet::file::metadata::ParquetMetaData, sc
         });
     }
     let batch = datafusion::arrow::array::RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), values)?;
-    let parts: Vec<String> = crate::partition::split(spec, vec![batch]).await?.into_iter().map(|(p, _)| p).collect();
+    let parts: Vec<String> = crate::partition::split(spec, vec![batch])?.into_iter().map(|(p, _)| p).collect();
     ensure!(parts.len() == 1, "{path}: it holds rows of more than one partition ({spec}: {}); the table's partition spec, as it publishes it, puts each in a file of its own", parts.join(", "));
     Ok(parts.into_iter().next().expect("one"))
 }
@@ -495,7 +498,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
                     }
                 }
             }
-            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None, by: c.by.clone() }; // (the job, once)
+            let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None, by: c.by.clone(), keys: None }; // (the job, once)
             let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
             marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
@@ -553,7 +556,7 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
         lake.ids.refill(seq.block().await?);
     };
     let batch = crate::sys::stamp(&rows, first)?;
-    let append = Append { table: table.into(), src: Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+    let append = Append { table: table.into(), src: Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
     loop {
         match seq.submit(crate::log::pack(lake, std::slice::from_ref(&append)).await?).await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: derive again)

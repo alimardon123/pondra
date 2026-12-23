@@ -578,7 +578,7 @@ fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
 /// the caller's role.
 async fn write(app: &App, who: crate::statement::Who, sql: &str, params: Given, trace: Option<String>) -> Result<i64, Status> {
     no_sql_transaction(sql)?;
-    if !statement::is_write(sql) {
+    if !statement::writes(sql) {
         return Err(refused("22023", "not a write statement"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };
@@ -763,7 +763,8 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
     let (app, log2, table2) = (app.clone(), log.clone(), table.clone());
     let mut load = crate::writer::Load::new(&app, who.clone(), "Flight DoPut", &table); // (its line in the audit log, as its acks end)
     let mut who = who; // (the caller, for its grants in the task below)
-    let (acks_tx, mut acks_rx) = tokio::sync::mpsc::channel::<Result<crate::writer::Queued, Status>>(256);
+    // (each batch with whom it was sent for then, as its ack's error is told: `Scope::told`)
+    let (acks_tx, mut acks_rx) = tokio::sync::mpsc::channel::<Result<(crate::writer::Queued, crate::auth::Scope), Status>>(256);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel(); // (acks are small; a client may read them only at the end)
     let node = app.lake.node.clone();
     node.tasks.spawn_as(crate::auth::caller(), async move {
@@ -811,8 +812,8 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
                     let (seq, prev) = if producer.is_empty() { (0, None) } else { (first + i, (i > 0).then(|| first + i - 1)) };
                     writer.put_sent(b, left_out, producer.clone(), seq, prev).await.map_err(|r| match r {
                         crate::writer::Refused::Rights(e) => denied_as(&who, e),
-                        r => worded(&who).status(anyhow::Error::from(r)),
-                    })
+                        r => worded(&who).status(who.scope.told(r.into())),
+                    }).map(|q| (q, who.scope.clone()))
                 }
                 Err(e) => Err(e),
             };
@@ -827,10 +828,10 @@ fn append(app: &App, who: crate::auth::Principal, table: String, producer: Strin
     node.tasks.spawn_as(crate::auth::caller(), async move {
         while let Some(queued) = acks_rx.recv().await {
             let acked = match queued {
-                Ok(crate::writer::Queued { ack, src, rows: batch }) => {
+                Ok((crate::writer::Queued { ack, src, rows: batch }, scope)) => {
                     // (overtaken by the batch after it on the way to the leader, it goes again: `Log::sent_again`)
                     // (an ack's error is the log's, never a routine's: told as to anyone, as this task outlives the call)
-                    let ack = log.sent_again(ack.await, &table, &src, &batch).await.map_err(PLAIN.err());
+                    let ack = log.sent_again(ack.await, &table, &src, &batch).await.map_err(|e| PLAIN.status(scope.told(e)));
                     ack.map(|a| {
                         let mut a = serde_json::to_value(a).unwrap_or_default();
                         a["rows"] = batch.rows().num_rows().into();

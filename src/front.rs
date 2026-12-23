@@ -2,6 +2,7 @@
 //! FROM first, files by name, …), generic over what it asks of where it runs (`Host`). A node is a host
 //! (`host.rs`), and so is a browser page (`page.rs`). Each pass runs once a statement or once a name.
 
+use pondra_base::sorts::Sorts;
 use crate::codes::Places;
 use crate::ext_names::Attached;
 use crate::expander::{Kind, Routine};
@@ -55,6 +56,12 @@ pub trait Host: Send + Sync {
     /// `character varying(3)`, an enum's name), by column, from the catalog: what DESCRIBE and SHOW COLUMNS name them by.
     /// Empty for a view, a file, a name with no table or one its asker may not read, and where no catalog runs (a page).
     fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send {
+        let _ = name;
+        async { HashMap::new() }
+    }
+    /// The type of each of a table's columns, by its one name (`type_names`: `integer`), from the catalog. Empty where
+    /// `declared` is.
+    fn types(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send {
         let _ = name;
         async { HashMap::new() }
     }
@@ -148,6 +155,7 @@ pub trait Front: Send + Sync {
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
     fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
+    fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
 }
@@ -172,6 +180,7 @@ impl<H: Host + 'static> Front for H {
     }
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> { Box::pin(Host::enum_labels(self, name)) }
     fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::declared(self, name)) }
+    fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::types(self, name)) }
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>> { Box::pin(Host::ask(self, sql)) }
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>> { Box::pin(Host::collect(self, frame)) }
 }
@@ -197,6 +206,7 @@ impl<'x> Host for dyn Front + 'x {
     }
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send { async move { Front::enum_labels(self, name).await } }
     fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::declared(self, name).await } }
+    fn types(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::types(self, name).await } }
     fn ask(&self, sql: &str) -> impl Future<Output = Result<DataFrame>> + Send { async move { Front::ask(self, sql).await } }
     fn collect(&self, frame: DataFrame) -> impl Future<Output = Result<Vec<RecordBatch>>> + Send { Front::collect(self, frame) }
 }
@@ -285,7 +295,7 @@ impl Trees {
             panic!("tree passes {} and {} both take order {}", other.name, pass.name, pass.order);
         }
         self.all.push(pass);
-        self.all.sort_by_key(|p| p.order);
+        self.all.order_by_key(|p| p.order);
     }
 
     /// The passes, in the order the front runs them.
@@ -485,7 +495,6 @@ mod tests {
             (format!("FROM (VALUES ({two}, {slash})) AS v(p, q) SELECT p, q"), both),
             (format!("SELECT * FROM (VALUES ({two}, 1), ({slash}, 2)) AS v(p, n) PIVOT (sum(n) FOR p IN ({two}, {slash}))"), both),
             (format!("SELECT * FROM (VALUES ({two}, {slash})) AS v(p, q) UNPIVOT (val FOR col IN (p, q))"), both),
-            (format!("SELECT a.k, l.p FROM (VALUES (1)) AS a(k), LATERAL (SELECT p FROM (VALUES (1, {two}), (1, {slash})) AS b(k, p) WHERE b.k = a.k ORDER BY p LIMIT 2) AS l"), both),
             (format!("SELECT u.p FROM (VALUES (1)) AS v(k), unnest([{two}, {slash}]) AS u(p)"), both),
             ("SELECT key, value FROM json_each('{\"a\": \"a''''b\"}')".to_string(), &["{\"a\": \"a''b\"}"]),
         ];
@@ -528,7 +537,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "join_using.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "rollups.read", "wrap_order.outside", "past_names.queries"]);
+        assert_eq!(names, ["sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

@@ -46,7 +46,8 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
     let offsets = crate::ddl::feed_offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)
     // Its columns: the query planned over the topic's (no records needed).
     let schema = crate::answer::schema(&crate::kafka_client::columns())?;
-    let (ctx, plan) = over(lake, &feed, datafusion::arrow::record_batch::RecordBatch::new_empty(schema)).await?;
+    // (in the node's time zone, as its records are: its maker's isn't theirs)
+    let (ctx, plan) = crate::set::of_node(Box::pin(over(lake, &feed, datafusion::arrow::record_batch::RecordBatch::new_empty(schema)))).await?;
     let columns: Vec<(String, String)> = crate::query::run_schema(&ctx, plan.logical_plan())?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect(); // (the types as the query runs)
     let meta = { let mut entry = TableMeta::with_columns(columns); entry.publish = crate::store::default_publish(); entry.ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     lake.cat.commit(vec![(table_key(name), json(&meta)), (feed_key(name), json(&feed))], &offsets).await?;
@@ -169,7 +170,7 @@ async fn shard(app: App, view: String, p: i32, scope: &crate::rights::Scope) -> 
         let rows = datafusion::arrow::compute::concat_batches(&out_schema, &df.collect().await?)?;
         let target = lake.cat.get::<TableMeta>(&table_key(&view)).await?.context("the view's table is gone")?.schema()?;
         let rows = crate::query::cast_as(&rows, &target)?;
-        let src = crate::log::Src { producer: producer.clone(), seq: next as u64, prev: Some(done), door: false, for_table: None, by: None }; // (the rows and the offset, if the offset is still `done`)
+        let src = crate::log::Src { producer: producer.clone(), seq: next as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }; // (the rows and the offset, if the offset is still `done`)
         let ack = app.log()?.append(view.clone(), src, rows).await?;
         if ack.conflict || ack.duplicate {
             at = None; // (another run got there first: on from what it committed)

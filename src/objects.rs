@@ -3,6 +3,7 @@
 //! (`Op`). Comments are kept apart (`cm/{family}/{name}`, and follow a rename or go with a drop, from `ddl::apply`). The kinds
 //! themselves, their prefixes and the registry's `kinds` section are in `kinds.rs`, which this module re-exports.
 //! A new kind is an entry in the registry's kinds section and, for a new family, its lister in `Listers`, registered by the extension that owns the kind.
+use pondra_base::sorts::Sorts;
 use crate::branch::{Bases, BASES};
 /// The catalog's one listing (step 13-1): every table and view of a lake and those attached to it, as a scope may see them,
 /// with the lake each is in and what each holds. A door serves it from here (step 13-10's gate, `tools/layers.py`).
@@ -160,7 +161,7 @@ pub(crate) async fn listing(lake: &Lake, scope: &Scope, form: Form) -> Result<Ve
             families.push(k.family);
         }
     }
-    listers.sort_by_key(|l| families.iter().position(|f| *f == l.family).unwrap_or(usize::MAX));
+    listers.order_by_key(|l| families.iter().position(|f| *f == l.family).unwrap_or(usize::MAX));
     // (`Made` reads only the families a project declares a kind of: no database's, share's or provider's record is read for it)
     listers.retain(|l| form != Form::Made || declared(l.family));
     let mut all = vec![];
@@ -322,10 +323,12 @@ fn indexes<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Re
         let mut all = vec![];
         for (name, l) in lakes_for(lake, scope, form).await {
             for (k, i) in l.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
-                if !(if name == here { scope.sees(crate::rights::Object::Table(&i.table)) } else { scope.sees_named(&format!("{name}.{}", i.table)) }) {
+                let (schema, table) = crate::text::split(&i.table);
+                let Some(seen) = crate::ddl::seen(scope, (name != here).then_some(name.as_str()), schema, table) else { continue };
+                let meta = l.cat.meta(&table_key(&i.table)).await?;
+                if seen.shown.is_some_and(|these| i.names_hidden(meta.as_deref(), |c| !these.contains(c))) {
                     continue;
                 }
-                let meta = l.cat.meta(&table_key(&i.table)).await?;
                 let lake_part = if name == here { String::new() } else { format!("{}.", ident(&name)) };
                 let def = crate::index::create_sql(&ident(crate::text::split(&k[3..]).1), &format!("{lake_part}{}", name_sql(&i.table)), &i, meta.as_deref());
                 all.push(Object::new("index", &name, &k[3..], Some(def)));
@@ -549,7 +552,8 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
         format!("{} {ty}{merge}{null}{default}", ident(c))
     }).collect();
     if !m.key.is_empty() {
-        parts.push(format!("PRIMARY KEY ({})", list_sql(&m.key)));
+        let named = if m.key_name.is_empty() { String::new() } else { format!("CONSTRAINT {} ", ident(&m.key_name)) };
+        parts.push(format!("{named}PRIMARY KEY ({})", list_sql(&m.key)));
     }
     parts.extend(m.checks.iter().map(|(n, c)| format!("CONSTRAINT {} CHECK ({c})", ident(n))));
     parts.extend(m.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e)))); // (EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)
@@ -661,15 +665,18 @@ pub(crate) fn materialized_sql(name: &str, v: &crate::views::View, meta: Option<
     format!("CREATE MATERIALIZED VIEW {name}{list}{with}{moves} AS\n{query}{after}")
 }
 
+/// A routine's parameter as its CREATE says it: its name, `ty`, and after `word` (`DEFAULT`, a macro's `:=`; None: not said) what it is
+/// where a call leaves it out.
+pub(crate) fn param_sql(p: &crate::expander::Param, ty: Option<String>, word: Option<&str>) -> String {
+    let default = word.zip(p.default.as_ref()).map(|(word, default)| format!("{word} {default}"));
+    [p.named().map(ident), ty, default].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
 /// `CREATE FUNCTION`, `CREATE MACRO` or `CREATE PROCEDURE`, in the form it was made in.
 pub(crate) fn routine_sql(name: &str, r: &crate::expander::Routine) -> String {
     use crate::expander::Kind as R;
     let macro_ = r.what() == "macro";
-    let params = r.params.iter().map(|p| {
-        let named = Some(p.name.as_str()).filter(|n| !n.chars().all(|c| c.is_ascii_digit())).map(ident);
-        let default = p.default.as_ref().map(|d| if macro_ { format!(":= {d}") } else { format!("DEFAULT {d}") });
-        [named, p.ty.clone(), default].into_iter().flatten().collect::<Vec<_>>().join(" ")
-    }).collect::<Vec<_>>().join(", ");
+    let params = r.params.iter().map(|p| param_sql(p, p.ty.clone(), Some(if macro_ { ":=" } else { "DEFAULT" }))).collect::<Vec<_>>().join(", ");
     if macro_ {
         return format!("CREATE MACRO {name}({params}) AS {}{}", if r.kind == R::Table { "TABLE " } else { "" }, r.body);
     }
@@ -701,8 +708,7 @@ pub(crate) fn routine_sql(name: &str, r: &crate::expander::Routine) -> String {
         s += &format!(" WITH ({})", with.join(", "));
     }
     // (a SQL function of an expression: RETURN it; anything else is a body in dollar quotes)
-    let expression = r.language == "sql" && r.kind == R::Macro && Parser::new(&GenericDialect {}).try_with_sql(&r.body).and_then(|mut p| p.parse_expr().map(|_| p.peek_token().token == Token::EOF)).unwrap_or(false);
-    match expression {
+    match r.is_expression() {
         true => format!("{s} RETURN {}", r.body),
         false => format!("{s} LANGUAGE {} AS {}", r.language, dollar(&r.body)),
     }
@@ -748,7 +754,7 @@ pub enum Op {
 /// The kind words a statement names (`materialized view`, `column`, …), longest first.
 static KIND_WORDS: LazyLock<String> = LazyLock::new(|| {
     let mut words: Vec<&str> = all_kinds().map(|k| k.name).chain(["column"]).collect();
-    words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    words.order_by_key(|w| std::cmp::Reverse(w.len()));
     words.iter().map(|w| w.replace(' ', r"\s+")).collect::<Vec<_>>().join("|")
 });
 
@@ -1127,8 +1133,8 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         }
         link_to(lake, &table, &old, c).await?;
     }
-    // (a link's id is the leader's: said again, it is the same link)
-    let blank = |k: &[Constraint]| k.iter().map(|c| Constraint { id: String::new(), ..c.clone() }).collect::<Vec<_>>();
+    // (a link's id is the leader's: said again, it is the same link. A UNIQUE made as an index is said as SHOW CREATE writes it)
+    let blank = |k: &[Constraint]| k.iter().map(|c| Constraint { id: String::new(), index: false, ..c.clone() }).collect::<Vec<_>>();
     ensure!(blank(&constraints) == blank(&old.constraints), "{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT");
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();
     if let Some((c, _)) = was.iter().find(|(c, _)| enums.get(c) != old.col(c).and_then(|h| h.labels.as_ref())) {
@@ -1175,6 +1181,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         ("SEQUENCE BY", old.order.clone().unwrap_or_default(), new.order.clone().unwrap_or_default()),
         ("TTL", old.ttl.as_ref().map(|t| span(t.1)).unwrap_or_default(), new.ttl.as_ref().map(|t| span(t.1)).unwrap_or_default()),
         ("publish", old.publish.join(", "), new.publish.join(", ")),
+        ("PRIMARY KEY's name", old.key_name.clone(), new.key_name.clone()),
         ("retention", old.retention_secs.map(span).unwrap_or_default(), new.retention_secs.map(span).unwrap_or_default()),
     ] {
         if was != now {

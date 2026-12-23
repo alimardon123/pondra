@@ -6,13 +6,14 @@
 //! (SHA-1 of `blob <size>\0` and the bytes), so local changes come from the folder's files and the
 //! record alone, with no network.
 
+use pondra_base::sorts::Sorts;
 use crate::ext;
 use crate::files::{APPLIES, VERSIONS};
 use crate::lake_files::under_files;
 use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
-use crate::store::{Changed, Lake};
+use crate::store::{missing, Changed, Lake};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray};
@@ -264,7 +265,7 @@ pub async fn git_token(lake: &Lake, repository: &str, name: Option<&str>, scope:
     let mut covering: Vec<(&String, usize)> = all.iter().filter(|(n, s)| s.kind == "git" && ext::usable(n, s, scope)).filter_map(|(n, s)| {
         s.scope.as_deref().filter(|scope| within(scope, repository)).map(|scope| (n, scope.trim_end_matches('/').len()))
     }).collect();
-    covering.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
+    covering.order_by_key(|(_, len)| std::cmp::Reverse(*len));
     let name = match name {
         Some(n) => {
             ensure!(covering.iter().any(|(m, _)| *m == n), "git secret {n} doesn't cover {repository} for you: its SCOPE must, and you need USAGE on it");
@@ -315,8 +316,6 @@ pub fn folder_of(name: &str) -> Result<String> {
 }
 
 fn short(folder: &str) -> &str { folder.strip_prefix("files/").unwrap_or(folder) }
-
-fn missing(e: &anyhow::Error) -> bool { matches!(e.downcast_ref::<object_store::Error>(), Some(object_store::Error::NotFound { .. })) }
 
 /// The name a user's file was put under, from where the store keeps it (`store::file_place`): `a%23b.sql` is `a#b.sql`, and `%C3%A9.sql`,
 /// put before 12-22, `é.sql`.

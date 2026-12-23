@@ -8,6 +8,7 @@
 //! which keeps its files too. An older release reads no `dk/` record: it leaves them, and they expire once this one
 //! leads again. A secret comes back still sealed, and nothing shows a record's values: `dk/` is no page's
 //! (`objects::readable`), and a branch never takes one.
+use pondra_base::sorts::Sorts;
 use crate::store::{json, Lake};
 use anyhow::{Context, Result};
 use object_store::ObjectStoreExt as _;
@@ -219,7 +220,7 @@ fn id_put_back(id: String) -> crate::store::Change<'static> {
 async fn members(lake: &Lake, with: &[(String, String)], by: &crate::auth::Principal) -> (Vec<String>, Vec<Value>) {
     let mut back = vec![];
     let mut with: Vec<&(String, String)> = with.iter().collect();
-    with.sort_by_key(|(kind, _)| match kind.as_str() {
+    with.order_by_key(|(kind, _)| match kind.as_str() {
         "table" => 0,
         k if family(k).is_ok_and(|f| f == "routine") => 1,
         _ => 2,

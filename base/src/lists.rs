@@ -38,9 +38,16 @@ pub struct More {
     pub rows: fn(&dyn std::any::Any) -> Vec<Value>,
 }
 
-/// The registry's section of `More`.
+/// What the lake a query runs on says in each of the build's rows of a list (`Rows::Built`), for a reader given the whole
+/// process's rows or not (as `Rows::Now`'s): what a setting is on its node (`pondra.settings`). A docs page has the build's.
+pub struct Told {
+    pub list: &'static str,
+    pub tell: fn(&dyn std::any::Any, bool, &mut Value),
+}
+
+/// The registry's section of `More` and `Told`.
 #[derive(Default)]
-pub struct Mores(Vec<More>);
+pub struct Mores(Vec<More>, Vec<Told>);
 
 impl Section for Mores {
     const NAME: &'static str = "lists' lake rows";
@@ -48,6 +55,7 @@ impl Section for Mores {
 
 impl Mores {
     pub fn add(&mut self, more: More) { self.0.push(more); }
+    pub fn tell(&mut self, told: Told) { self.1.push(told); }
 }
 
 /// One list: `pondra.<name>`, its columns in order, and its rows, each a JSON object of those columns.
@@ -98,6 +106,13 @@ pub fn mentioned(sql: &str) -> Vec<&'static List> {
 /// (`node_metrics::sees_process`): never a remembered one (`App::remembers`).
 pub fn now(sql: &str) -> bool { mentioned(sql).iter().any(|l| matches!(l.rows, Rows::Now(_))) }
 
+/// Does `sql` name a list whose rows are its node's and its reader's: one read now (`now`), or one a node says its own in
+/// (`Told`: `pondra.settings`)?
+pub fn of_a_node(sql: &str) -> bool {
+    let told = |l: &List| crate::registry::get().find::<Mores>().is_some_and(|m| m.1.iter().any(|t| t.list == l.name));
+    mentioned(sql).into_iter().any(|l| matches!(l.rows, Rows::Now(_)) || told(l))
+}
+
 /// A list's rows now, as a docs page reads them: a node's list has none without its lake.
 pub fn rows(list: &List) -> Vec<Value> {
     match list.rows {
@@ -107,12 +122,15 @@ pub fn rows(list: &List) -> Vec<Value> {
 }
 
 /// A list's rows as a query on `lake` reads them, for a reader given the whole process's rows or not (`process`): a list of
-/// the build's with the rows the lake adds to it (`More`).
+/// the build's with what the lake says in them (`Told`) and the rows it adds to them (`More`).
 pub fn rows_on(list: &List, lake: &dyn std::any::Any, process: bool) -> Vec<Value> {
     match list.rows {
         Rows::Built(rows) => {
             let r = crate::registry::get();
             let mut all = rows(r);
+            for told in r.find::<Mores>().map_or(&[][..], |m| &m.1).iter().filter(|t| t.list == list.name) {
+                all.iter_mut().for_each(|row| (told.tell)(lake, process, row));
+            }
             for more in r.find::<Mores>().map_or(&[][..], |m| &m.0).iter().filter(|m| m.list == list.name) {
                 all.extend((more.rows)(lake));
             }

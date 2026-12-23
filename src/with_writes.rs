@@ -57,10 +57,23 @@ struct Part {
     write: Option<Write>,
 }
 
-/// The table a part writes, as SQL names it, and the words a refusal names the write by (`DELETE FROM orders`).
+/// The table a part writes, as SQL names it, the words a refusal names the write by (`DELETE FROM orders`), and whether it
+/// skips the rows another writer's conflict with (`skips`).
 struct Write {
     table: String,
     said: String,
+    skips: bool,
+}
+
+impl Write {
+    /// `stmt`'s, which writes `table`.
+    fn of(stmt: &Statement, table: String) -> Write { Write { said: format!("{} {table}", word(stmt)), skips: skips(stmt), table } }
+}
+
+/// Is it an `INSERT … ON CONFLICT DO NOTHING`, or an `INSERT OR IGNORE`?
+fn skips(stmt: &Statement) -> bool {
+    let Statement::Insert(i) = stmt else { return false };
+    i.ignore || matches!(i.or, Some(ast::SqliteOnConflict::Ignore)) || matches!(&i.on, Some(ast::OnInsert::OnConflict(c)) if matches!(c.action, ast::OnConflictAction::DoNothing))
 }
 
 /// Counts a statement's queries that write, and whether any of them locks rows, as the walk meets them.
@@ -140,7 +153,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
                     returns: returns(stmt),
                     columns: c.alias.columns.iter().map(|d| ident(&d.name)).collect(),
                 });
-                parts.push(Part { reads: with_name(relations(&*c.query), &table), write: Some(Write { said: format!("{} {table}", word(stmt)), table }) });
+                parts.push(Part { reads: with_name(relations(&*c.query), &table), write: Some(Write::of(stmt, table)) });
             }
             None if before_last || (after_last && tail_steps) => {
                 steps.push(Step::Rows { name, sql: format!("WITH {}{} SELECT * FROM {}", if with.recursive { "RECURSIVE " } else { "" }, crate::text::print_cte(c), crate::text::print_name(&c.alias.name)) });
@@ -171,7 +184,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
         }
     };
     let rest_part = match target(&rest_stmt) {
-        Some(table) => Part { reads: with_name(relations(&rest_stmt), &table), write: Some(Write { said: format!("{} {table}", word(&rest_stmt)), table }) },
+        Some(table) => Part { reads: with_name(relations(&rest_stmt), &table), write: Some(Write::of(&rest_stmt, table)) },
         None => Part { reads: relations(&rest_stmt), write: None },
     };
     parts.push(rest_part);
@@ -224,7 +237,10 @@ impl WithWrites {
 }
 
 /// Runs a WITH that writes: the checks that need the node, then its steps and rest in one transaction (the caller's, or one of
-/// its own: `txn::as_one`). A statement with no step to run first is a lone write, and runs as one.
+/// its own: `txn::as_one`). A statement with no step to run first is a lone write, and runs as one. Where its client was told
+/// its columns (`returning::promise`), one that answers others now is refused before that transaction commits, so nothing of it
+/// is written: asked of the answer itself, as asking ahead of the steps would plan each of them once more at every run. Its
+/// parts are asked nothing, as a step's RETURNING answers the next part, not the client.
 pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Result<Answer> {
     names(app, w, &who.scope).await?;
     if w.steps.is_empty() {
@@ -232,6 +248,7 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
     }
     temps(w)?;
     clash(&w.parts, &reads_with_views(app, w, &who.scope).await?)?;
+    crate::txn::apart(app).await?; // (sent with others and no BEGIN: its parts land together, whatever each of them writes)
     if let (Some(j), false) = (&job, crate::txn::open()) {
         for p in &w.parts {
             if let Some(wr) = &p.write {
@@ -242,16 +259,29 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
             }
         }
     }
+    let told = returning::promise();
+    let go = |who: Who| {
+        let told = told.clone();
+        async move {
+            let answer = returning::promised(Arc::new(|_: &Schema| true), steps(app, w, who)).await?;
+            match told.is_none_or(|told| told(&answer.schema)) {
+                true => Ok(answer),
+                false => Err(returning::changed()),
+            }
+        }
+    };
     if crate::txn::open() {
-        return steps(app, w, who).await;
+        return go(who).await;
     }
-    let out = crate::txn::as_one(app, job.clone(), move || steps(app, w, who.clone())).await?;
+    let skips = w.parts.iter().any(|p| p.write.as_ref().is_some_and(|w| w.skips));
+    let out = crate::txn::as_one(app, job.clone(), skips, move || go(who.clone())).await?;
     out.ok_or_else(|| applied(job.as_deref().unwrap_or_default()))
 }
 
 /// The columns the answer will have, worked out without writing (a Postgres Describe). Each plain CTE is planned, and each write
 /// with RETURNING answers its columns, under the rows of the parts before it; the rest answers its planned columns (a query), its
 /// RETURNING's (a write with one), or none (a write without one).
+#[cfg_attr(not(feature = "doors"), allow(dead_code))] // (what a door that describes a statement asks: `statement::described_here`)
 pub async fn columns(app: &App, w: &WithWrites, scope: &crate::rights::Scope) -> Result<Option<SchemaRef>> {
     let mut sent = crate::query::SENT.try_with(|t| t.as_ref().clone()).unwrap_or_default();
     for step in &w.steps {
@@ -355,7 +385,7 @@ async fn write_columns(app: &App, sql: &str, scope: &crate::rights::Scope) -> Re
 
 /// The schema a query answers with, planned and not run (here, and for Flight's empty answers and its plans: `flight.rs`).
 pub(crate) async fn planned(app: &App, sql: &str, scope: &crate::rights::Scope) -> Result<SchemaRef> {
-    let ctx = crate::query::session_for(&app.lake, sql, "", None, scope).await?;
+    let ctx = crate::pg_catalog::session_for_write(&app.lake, sql, None, scope).await?;
     let df = crate::engine::sql(&ctx, &crate::sys::planned(sql)?).await?;
     Ok(Arc::new(crate::answer::arrow_schema(crate::query::described(&ctx, df.logical_plan())?.as_arrow()))) // (refused as its run would be)
 }

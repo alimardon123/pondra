@@ -1,6 +1,6 @@
 //! to_char: the text one template pattern gives for a timestamp, as Postgres 16 prints it.
 
-use super::{marker, Pat, Suffix, DAYS, JULIAN_OFFSET, MONTHS, ROMAN};
+use super::{marker, offset_text, Pat, Suffix, DAYS, JULIAN_OFFSET, MONTHS, ROMAN};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Weekday};
 
 /// What a pattern prints before its suffix is added.
@@ -27,8 +27,8 @@ pub struct Span {
     pub micros: i64,
 }
 
-/// The text of one pattern for `t`.
-pub(super) fn pattern(t: &NaiveDateTime, p: &Pat) -> Result<String, String> { Ok(text(value(t, p)?, p)) }
+/// The text of one pattern for `t`, read on the clock `zone` tells of (`to_char`).
+pub(super) fn pattern(t: &NaiveDateTime, p: &Pat, zone: &dyn Fn() -> (i32, String)) -> Result<String, String> { Ok(text(value(t, p, zone)?, p)) }
 
 /// The text of one pattern for a length of time.
 pub(super) fn span(s: Span, p: &Pat) -> Result<String, String> { Ok(text(span_value(s, p)?, p)) }
@@ -139,7 +139,7 @@ fn span_value(s: Span, p: &Pat) -> Result<Out, String> {
 }
 
 /// The value a pattern prints for `t`, or an error when the pattern isn't supported.
-fn value(t: &NaiveDateTime, p: &Pat) -> Result<Out, String> {
+fn value(t: &NaiveDateTime, p: &Pat, zone: &dyn Fn() -> (i32, String)) -> Result<Out, String> {
     let kw = p.kw;
     let d = t.date();
     let of_day = i64::from(t.num_seconds_from_midnight()) * 1_000_000 + i64::from(t.nanosecond().min(999_999_999) / 1000);
@@ -161,10 +161,13 @@ fn value(t: &NaiveDateTime, p: &Pat) -> Result<Out, String> {
             Out::Text(marker(kw, if d.year() <= 0 { "BC" } else { "AD" }))
         }
         // FM strips the hour's padding, so the zone of a UTC value prints as +0 (TZH keeps +00).
-        "OF" => Out::Text(if p.fm { "+0" } else { "+00" }.to_string()),
-        "TZH" => Out::Text("+00".to_string()),
-        "TZM" => Out::Text("00".to_string()),
-        "TZ" => Out::Text(String::new()),
+        "OF" => Out::Text(offset_text(zone().0, p.fm)),
+        "TZH" => {
+            let (east, _) = zone();
+            Out::Text(format!("{}{:02}", if east < 0 { '-' } else { '+' }, east.unsigned_abs() / 3600))
+        }
+        "TZM" => Out::Text(format!("{:02}", zone().0.unsigned_abs() % 3600 / 60)),
+        "TZ" => Out::Text(cased(kw, &zone().1)),
         "Y,YYY" => Out::Grouped(year),
         "YYYY" => Out::Num(year, 4),
         "YYY" => Out::Num(year % 1000, 3),

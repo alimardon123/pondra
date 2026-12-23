@@ -2,14 +2,13 @@
 
 The owner's standing rules for what lands, where and in what order. AGENTS.md's "Rules that bite" points here.
 
-## The redesign, one step at a time
+## The redesign, and what comes after it
 
-Main takes the redesign, one step at a time in the order of the project's `designs/redesign/redesign.md` (v2.1, §12);
-the project's `redesign-wip/lane-map.md` says which lane takes which step or part. Each step passes its own gate before
-the next starts, and main stays releasable after each. Work parked at the freeze (patches under the project's
-`<lane>-wip/`) is redone on the redesigned layout, never landed as it is. No release is tagged while it runs (the
-owner, 11-07), rc.1 and 0.80.0 included: first the architecture is made modular, flexible, reusable and easy to extend,
-swap or remove, and proven to work; then L1 recommends the version for him to tag.
+Main took the redesign a step at a time, in the order of the project's `designs/redesign/redesign.md` (v2.1, §12), and
+it was done on 2026-12-23. What it left for later is in `docs/roadmap.md` and the project's closing summary. Work parked
+at the freeze (patches under the project's `<lane>-wip/`) is redone on the redesigned layout, never landed as it is. A
+large change still lands the same way: in steps, each through its own gate before the next starts, and main releasable
+after each. No release is tagged until L1 has recommended the version and the owner has picked it (the owner, 11-07).
 
 ## Two branches
 

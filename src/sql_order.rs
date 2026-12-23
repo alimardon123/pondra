@@ -23,7 +23,7 @@ use crate::jsonb_order;
 use crate::order_keys;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{internal_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, Case, GroupingSet, ScalarFunction, Sort as SortKey};
@@ -62,11 +62,27 @@ pub struct SqlOrder;
 fn float(t: &DataType) -> bool { matches!(t, DataType::Float32 | DataType::Float64) }
 
 /// Whether a value orders by a key of its own and not as it is.
-fn keyed(f: &Field) -> bool { jsonb_order::is(f) || order_keys::keyed(f.data_type()) }
+pub(crate) fn keyed(f: &Field) -> bool { jsonb_order::is(f) || order_keys::keyed(f.data_type()) }
+
+/// `a`, a column of field `f`, with each value in the one spelling its equals share: a jsonb's numbers without their last zeros
+/// (`jsonb_order::sames`), any other type's as `order_keys::one_spelling` has it. For rows matched by their bytes; the rows
+/// kept keep their own.
+pub(crate) fn one_spelling(f: &Field, a: &datafusion::arrow::array::ArrayRef) -> Result<datafusion::arrow::array::ArrayRef> {
+    if !jsonb_order::is(f) {
+        return order_keys::one_spelling(a);
+    }
+    Ok(datafusion::arrow::compute::cast(&jsonb_order::sames(a)?, a.data_type())?) // (a jsonb is text: back to its own type, a view or not)
+}
+
+/// `a`, a column of field `f`, as the key an ORDER BY sorts it by: a jsonb's (`jsonb_order::keys`), any other type's as
+/// `order_keys::keys` has it. For rows sorted outside a query (a kept view's first rows).
+pub(crate) fn order_key(f: &Field, a: &datafusion::arrow::array::ArrayRef) -> Result<datafusion::arrow::array::ArrayRef> {
+    if jsonb_order::is(f) { jsonb_order::keys(a) } else { order_keys::keys(a) }
+}
 
 /// Whether two values may be one in SQL and not to DataFusion's `=`: a jsonb, an interval, or a nested type that holds a float
 /// or an interval.
-fn split(f: &Field) -> bool {
+pub(crate) fn split(f: &Field) -> bool {
     let parts = |t: &DataType| float(t) || matches!(t, DataType::Float16 | DataType::Interval(IntervalUnit::MonthDayNano));
     jsonb_order::is(f) || order_keys::keyed(f.data_type()) && holds(f.data_type(), &parts)
 }
@@ -106,10 +122,11 @@ impl By {
     }
 
     fn key(self, e: Expr) -> Result<Expr> {
+        let read = |e: Expr| if matches!(e, Expr::Literal(ScalarValue::List(_), _)) { Ok(e) } else { jsonb_order::quoted(&e).unwrap_or(Ok(e)) };
         let (by, e) = match self {
             By::Type => (&*KEY, e),
-            By::JsonbOrder => (&JSONB[0], jsonb_order::quoted(&e).unwrap_or(Ok(e))?),
-            By::JsonbSame => (&JSONB[1], jsonb_order::quoted(&e).unwrap_or(Ok(e))?),
+            By::JsonbOrder => (&JSONB[0], read(e)?),
+            By::JsonbSame => (&JSONB[1], read(e)?),
         };
         Ok(Expr::ScalarFunction(ScalarFunction::new_udf(by.clone(), vec![e])))
     }
@@ -168,6 +185,19 @@ fn asks(op: &Operator) -> Option<Asked> {
     }
 }
 
+/// The keys a jsonb and the list after its ANY or ALL go by. (An interval's or a list's are `any_of`'s own.)
+fn beside_any(f: &ScalarFunction, schema: &DFSchema) -> Option<By> {
+    let ("pondra_any" | "pondra_all", [x, list, Expr::Literal(op, _)]) = (f.func.name(), &f.args[..]) else { return None };
+    let orders = match op.try_as_str().flatten()? {
+        "=" | "<>" => false,
+        "<" | "<=" | ">" | ">=" => true,
+        _ => return None,
+    };
+    let x = field(x, schema)?;
+    let texts = matches!(field(list, schema)?.data_type(), DataType::List(item) if item.data_type().is_string());
+    (jsonb_order::is(&x) && texts).then(|| By::of(&x, orders))
+}
+
 /// Whether a window's frame counts its rows by an offset of its key (`RANGE BETWEEN INTERVAL '1 day' PRECEDING …`), which a key
 /// of another type can't take.
 fn offset(f: &WindowFrame) -> bool {
@@ -176,7 +206,7 @@ fn offset(f: &WindowFrame) -> bool {
 }
 
 /// The aggregates whose answer is the same in whatever order their rows come (a float's sum but for its last digit).
-const UNORDERED: &[&str] = &["count", "min", "max", "sum", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "median"];
+pub(crate) const UNORDERED: &[&str] = &["count", "min", "max", "sum", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "median"];
 
 /// Whether `f` is given an order it doesn't read (`count(x ORDER BY y)`). DataFusion hands a grouped one its sort columns as
 /// arguments, which these take none of.
@@ -187,7 +217,7 @@ fn may(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr(b) => asks(&b.op).is_some(),
         Expr::Between(_) | Expr::InList(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::Case(Case { expr: Some(_), .. }) => true,
-        Expr::ScalarFunction(f) => matches!((f.func.name(), f.args.len()), ("nullif", 2) | ("greatest" | "least", 2..)),
+        Expr::ScalarFunction(f) => matches!((f.func.name(), f.args.len()), ("nullif", 2) | ("greatest" | "least", 2..) | ("pondra_any" | "pondra_all", 3)),
         Expr::AggregateFunction(f) => !f.params.order_by.is_empty() || f.params.distinct || matches!(f.func.name(), "max" | "min"),
         Expr::WindowFunction(f) => !f.params.partition_by.is_empty() || !f.params.order_by.is_empty() || matches!(f.fun.name(), "max" | "min"),
         _ => false,
@@ -207,6 +237,7 @@ fn wanted(e: &Expr, schema: &DFSchema) -> bool {
         Expr::Case(Case { expr: Some(x), when_then_expr, .. }) => !x.is_volatile() && when_then_expr.iter().all(|(w, _)| both(x, w, schema, SAME).is_some()),
         Expr::ScalarFunction(f) => match (f.func.name(), &f.args[..]) {
             ("nullif", [x, y]) => !x.is_volatile() && both(x, y, schema, SAME).is_some(),
+            ("pondra_any" | "pondra_all", _) => beside_any(f, schema).is_some(),
             ("greatest" | "least", [x, rest @ ..]) => !rest.is_empty() && rest.iter().all(|y| matches!(both(x, y, schema, ORDER), Some(By::Type))),
             _ => false,
         },
@@ -298,6 +329,13 @@ fn keyed_in(e: Expr, schema: &DFSchema) -> Result<Expr> {
             let by = by(&x, &y, SAME);
             let same = by.key(x.clone())?.eq(by.key(y)?);
             Expr::Case(Case::new(None, vec![(Box::new(same), Box::new(null))], Some(Box::new(x))))
+        }
+        Expr::ScalarFunction(mut f) if matches!(f.func.name(), "pondra_any" | "pondra_all") => {
+            let by = beside_any(&f, schema).unwrap_or(By::Type);
+            for x in &mut f.args[..2] {
+                *x = by.key(std::mem::take(x))?;
+            }
+            Expr::ScalarFunction(f)
         }
         Expr::ScalarFunction(mut f) => {
             f.func = if f.func.name() == "greatest" { GREATEST.clone() } else { LEAST.clone() };
@@ -608,6 +646,7 @@ impl AnalyzerRule for SqlOrder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
 
     /// A DISTINCT aggregate over a DOUBLE is the GROUP BY DataFusion makes of one over any other type, its keys beside its
     /// name: a hash table of all the values in one accumulator is slower, and `approx_median(DISTINCT x)` can't run as one.

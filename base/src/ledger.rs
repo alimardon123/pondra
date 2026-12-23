@@ -10,6 +10,7 @@
 //! - `Holds`, what holds room on the process's spill disk (step 5, piece 7c): one list (`room`) that a shuffle's pieces,
 //!   each lake's query spills and the lakes in memory are on, so a spill's check counts all of them once.
 
+use crate::sorts::Sorts;
 use datafusion::common::human_readable_size;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
@@ -499,7 +500,7 @@ impl Ledger {
         caches.retain(|(_, c)| c.strong_count() > 0);
         let kinds = kinds_of(caches.iter().map(|(name, _)| *name));
         let mut alive: Vec<_> = caches.iter().filter_map(|(name, c)| Some((*name, c.upgrade()?))).collect();
-        alive.sort_by_key(|(name, _)| kinds.iter().position(|kind| kind == name)); // (stable: a name's in the order charged)
+        alive.order_by_key(|(name, _)| kinds.iter().position(|kind| kind == name)); // (stable: a name's in the order charged)
         alive
     }
 
@@ -609,7 +610,7 @@ pub fn give_back_across(ledgers: &[Arc<Ledger>], bytes: usize, inside_only: bool
     let mut freed = 0;
     for kind in kinds {
         let mut holding: Vec<(&Arc<Ledger>, usize)> = ledgers.iter().map(|l| (l, l.held_of(kind))).filter(|(_, held)| *held > 0).collect();
-        holding.sort_by_key(|(_, held)| std::cmp::Reverse(*held));
+        holding.order_by_key(|(_, held)| std::cmp::Reverse(*held));
         for (ledger, _) in holding {
             if freed >= bytes {
                 return freed;
