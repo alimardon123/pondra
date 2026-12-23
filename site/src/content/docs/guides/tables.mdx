@@ -345,8 +345,9 @@ ALTER TABLE events SET (publish = delta);
 
 Some changes aren't possible, and the error says what to do instead:
 
-- A column's type can only widen: a smaller integer to a bigger one, `REAL` to `DOUBLE`, a `DECIMAL`
-  to more digits.
+- A column's type can change in place only where it widens: a smaller integer to a bigger one, `REAL` to `DOUBLE`, a `DECIMAL`
+  to more digits. Any other type (`ALTER TABLE t ALTER COLUMN c TYPE ty USING expr`) writes the table's rows again, each one with the
+  value of `expr`, and refuses the change if a value doesn't cast, a check or key breaks, or a view reads the column.
 - `partition_by` can't change, because each file holds one partition.
 - `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused while the table has rows, which would have no value for it. With a
   `DEFAULT` it is taken, and [the rows are written again with it](/pondra/sql/statements/#a-column-with-a-value-for-the-rows-there).

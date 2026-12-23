@@ -7588,7 +7588,7 @@ def columns():
     q("CREATE MATERIALIZED VIEW per_user AS SELECT user, count(*) AS n FROM clicks GROUP BY user")
     refused = {
         "a key column": _raises(lambda: q("ALTER TABLE users DROP COLUMN id")),
-        "narrowing": _raises(lambda: q("ALTER TABLE events ALTER COLUMN total TYPE INT")),
+        "narrowing to a text too short": _raises(lambda: q("ALTER TABLE events ALTER COLUMN total TYPE VARCHAR(1)")),
         "a column a view reads": _raises(lambda: q("ALTER TABLE clicks RENAME COLUMN user TO who")),
         "a partition column": (q("DROP MATERIALIZED VIEW per_user"), _raises(lambda: q("ALTER TABLE clicks DROP COLUMN ts")))[1],
         "a clash": _raises(lambda: q("ALTER TABLE events RENAME COLUMN user TO id")),

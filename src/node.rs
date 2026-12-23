@@ -6505,6 +6505,73 @@ mod tests {
         .await
     }
 
+    /// `ALTER TABLE … ALTER COLUMN … TYPE … USING` whose rows are written again (`replace::retyped`): the table made again with
+    /// its values; a bad value, a USING Postgres refuses or a DEFAULT that doesn't hold leaves the rows and the type as they were;
+    /// and an ALTER sent again under its job is answered as a duplicate, not run twice.
+    #[test]
+    fn a_column_retyped_with_its_rows_written_again() {
+        on_a_deep_stack(retyped_steps)
+    }
+
+    async fn retyped_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let sent = |sql: &str, job: Option<&str>| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), job.map(str::to_string), &node);
+            let run = |sql: &'static str| {
+                let sent = sent(sql, None);
+                async move { sent.await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let refused = |sql: &'static str| {
+                let sent = sent(sql, None);
+                async move {
+                    let e = sent.await.err().unwrap_or_else(|| panic!("{sql}: taken"));
+                    (crate::codes::of(&e), format!("{e:#}"))
+                }
+            };
+            let read = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let entry = |table: &'static str| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap() }
+            };
+
+            run("CREATE TABLE r (id BIGINT PRIMARY KEY, v TEXT)").await;
+            run("INSERT INTO r VALUES (1, '1'), (2, '2')").await;
+            run("ALTER TABLE r ALTER COLUMN v TYPE INT USING v::int").await;
+            assert_eq!(read("SELECT id, v + 1 FROM r ORDER BY id").await, "1 2\n2 3", "the values as the new type");
+            assert_eq!(refused("ALTER TABLE r ALTER COLUMN v TYPE BOOLEAN").await.0, "42804", "no USING: no assignment cast from an integer to a boolean");
+
+            run("CREATE TABLE b (v TEXT)").await;
+            run("INSERT INTO b VALUES ('x')").await;
+            let (code, said) = refused("ALTER TABLE b ALTER COLUMN v TYPE INT USING v::int").await;
+            assert_eq!(code, "22P02", "{said}");
+            assert_eq!(read("SELECT v FROM b").await, "x", "the row and its type, as they were");
+
+            run("CREATE TABLE d (id BIGINT, a TEXT DEFAULT '5')").await;
+            let (code, said) = refused("ALTER TABLE d ALTER COLUMN a TYPE INT USING a::int").await;
+            assert_eq!(code, "42804", "{said}");
+            assert!(said.contains("DROP DEFAULT first"), "{said}");
+
+            let (code, _) = refused("ALTER TABLE r ALTER COLUMN v TYPE INT USING sum(id)").await;
+            assert_eq!(code, "42803", "an aggregate isn't a USING's");
+
+            // (the same statement under one job twice: the second is answered as a duplicate, and the rows are written once)
+            let once = sent("ALTER TABLE r ALTER COLUMN v TYPE TEXT USING v::TEXT", Some("retype-1")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(once["table"], "r");
+            let again = sent("ALTER TABLE r ALTER COLUMN v TYPE TEXT USING v::TEXT", Some("retype-1")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(again["duplicate"], true);
+            assert_eq!(read("SELECT id, v FROM r ORDER BY id").await, "1 1\n2 2");
+
+            // (a keyed table's key: the column in it is written again with the key's new values, as its own rows)
+            assert!(entry("r").await.key.iter().any(|k| k == "id"), "still keyed by id");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `ALTER TABLE … ADD COLUMN` with a value for the rows there (ADR-090). A table with no rows takes the column in its entry
     /// alone: the table it was. One with rows is made again with them: a constant or `now()` is one value for all of them, a
     /// `random()` one each, a sequence counts them in the order they were written; it keeps its key, its layout, its rules and

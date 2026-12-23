@@ -574,6 +574,22 @@ impl Stored {
         }
     }
 
+    /// The enum labels of a column, set or cleared (none): an enum column's, as its type is changed.
+    fn label_column(&mut self, stored: &str, labels: Option<Enum>) {
+        if let Some(c) = self.at(stored) {
+            c.labels = labels;
+        }
+    }
+
+    /// A column gets the next id of the list: its field id in another engine's files is then a new one, as a DROP and an
+    /// ADD give (`column::field_id`).
+    fn renumber_column(&mut self, stored: &str) {
+        let id = self.next_id();
+        if let Some(c) = self.at(stored) {
+            c.id = id;
+        }
+    }
+
     fn set_order(&mut self, stored: Vec<String>) {
         let as_stored: Vec<&str> = self.columns.iter().filter(|c| !c.dropped && c.stored_name() != "_deleted").map(Col::stored_name).collect();
         self.order = match as_stored.starts_with(&stored.iter().map(String::as_str).collect::<Vec<_>>()) {
@@ -990,10 +1006,11 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
-    /// The id of the last ADD COLUMN that gave the rows there a value (NOT NULL, a DEFAULT, an identity: `ddl::Filled`,
-    /// ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column came have no value for
-    /// it, and would read as NULL in it for good, so their write is sent again (invariant 535). (A node from before that writes
-    /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
+    /// The id of the last ADD COLUMN (or ALTER COLUMN … TYPE written again) that gave the rows there a value (NOT NULL, a DEFAULT,
+    /// an identity: `ddl::Filled`, ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column
+    /// came, or before its type changed, have no value for it, and would read as NULL in it for good, so their write is sent
+    /// again (invariant 535). (A node from before that writes the entry again drops it: in a rolling upgrade's mix, rows on their
+    /// way through the ALTER may land without the value.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,
     /// The id of the last enforced FOREIGN KEY made that names this table: a write that takes a row or a key of it away looks
@@ -1554,6 +1571,13 @@ impl TableMeta {
 
     /// The type a text column is held as (a uuid, JSON, a length: `types.rs`), or none: as text, its enum gone too.
     pub fn hold_column(&mut self, stored: &str, held: Option<String>) { self.edit(|f| f.hold_column(stored, held)) }
+
+    /// The enum labels of a column (set, or cleared with none), as ALTER COLUMN … TYPE of an enum makes them.
+    pub fn label_column(&mut self, stored: &str, labels: Option<Enum>) { self.edit(|f| f.label_column(stored, labels)) }
+
+    /// The column gets a new id (see `Stored::renumber_column`): a rewritten table's column, whose field id another engine
+    /// must not read under its old type.
+    pub fn renumber_column(&mut self, stored: &str) { self.edit(|f| f.renumber_column(stored)) }
 
     /// SQL's order of the live columns, by stored name: kept only when it isn't the stored order (or its start), so a
     /// table whose columns are back in stored order keeps nothing and pays nothing (`moved`).

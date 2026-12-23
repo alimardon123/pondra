@@ -3670,10 +3670,10 @@ pub(crate) async fn relation_kind(lake: &Lake, name: &str) -> Result<Option<&'st
 /// checked as `t`. A uuid's words are as they were; JSON's name the type.
 fn not_held(column: &str, t: &str) -> String {
     if t == "uuid" {
-        return format!("{column} can't become a uuid: a column is a uuid only from when it is made, since the rows there were never checked as uuids (a new UUID column can take them: UPDATE … SET new = {column}::uuid)");
+        return format!("{column} can't become a uuid by changing its type: the rows there were never checked as uuids, so ALTER TABLE t ALTER COLUMN {column} TYPE uuid USING {column}::uuid checks and writes them");
     }
     let shown = t.to_lowercase();
-    format!("{column} can't become {shown}: a column is {shown} only from when it is made, since the rows there were never checked as {shown} (a new {shown} column can take them: UPDATE … SET new = {column}::{t})")
+    format!("{column} can't become {shown} by changing its type: the rows there were never checked as {shown}, so ALTER TABLE t ALTER COLUMN {column} TYPE {shown} USING {column}::{t} checks and writes them")
 }
 
 /// What a column's rows must fit for a type that holds less than its own to be taken (`narrowed`).
@@ -3719,7 +3719,7 @@ impl Narrowed {
     fn refused(&self, table: &str, column: &str, rows: u64) -> anyhow::Error {
         match self {
             Narrowed::Length(n) => crate::codes::coded("22001", format!("value too long for type character varying({n}) ({rows} rows of {table} are longer): UPDATE {table} SET {column} = left({column}, {n}) WHERE length({column}) > {n} first")),
-            Narrowed::Places(t, p) => crate::codes::coded("22008", format!("{rows} rows of {table} have more than {p} digits past the second in {column}: UPDATE {table} SET {column} = CAST({column} AS {}) first, which rounds them", crate::types::written(t))),
+            Narrowed::Places(t, p) => crate::codes::coded("42804", format!("{rows} rows of {table} have more than {p} digits past the second in {column}: ALTER TABLE {table} ALTER COLUMN {column} TYPE {} rounds them, writing the rows again", crate::types::written(t))),
         }
     }
 }
@@ -4003,6 +4003,10 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 // A length on text, or a moment's digits: one that holds more is taken at once; one that holds less, once the rows
                 // there fit it, which `alter_column` looks at first (`narrowed`). A column held as uuid, JSON or an enum is text
                 // too (Postgres casts them by assignment), so its held type and labels are taken off before the length is put on.
+                if let Some(Narrowed::Places(..)) = narrowed(m, column, &sql_type)? {
+                    // (its rows are written again, rounded, by the ALTER: `replace::retyped`; an entry alone can't round them)
+                    return Err(crate::codes::coded("42804", format!("{column} has more digits past the second than {sql_type}: ALTER TABLE {name} ALTER COLUMN {column} TYPE {sql_type} rounds its rows, writing them again")));
+                }
                 if !carry && narrowed(m, column, &sql_type)?.is_some() {
                     return Err(crate::codes::coded("42804", format!("{column}'s type changed meanwhile: its rows are looked at for one that holds less when its ALTER runs, so run the ALTER again")));
                 }
@@ -4019,7 +4023,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 if !(old == new || widens(&old, &new)) {
                     // (a type of the types section by its own name, a FILE's not its struct: `column_types`)
                     let shown = held.as_deref().filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| crate::type_names::name(&old), str::to_lowercase);
-                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, REAL to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
+                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, REAL to DOUBLE, a DECIMAL to more digits), which every file already written still reads as: ALTER TABLE {name} ALTER COLUMN {column} TYPE {sql_type} USING {column}::{sql_type} writes its rows again")));
                 }
                 if old != new && partition.contains(&stored) {
                     return Err(crate::codes::coded("0A000", format!("{column} is {name}'s partition_by column, and its files are in folders named by its values as they are written now: its type stays (CREATE TABLE … WITH (partition_by = …) AS SELECT … with a CAST makes a table with the other)")));

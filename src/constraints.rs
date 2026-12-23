@@ -955,7 +955,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         }
         Change::AddRule(_) => unreachable!("an AddRule is an AddCheck or added above"),
         Change::AddCheck(name, cond) => {
-            if let Some(e) = crate::rules::not_a_row_rule(&cond) {
+            if let Some(e) = crate::rules::not_a_row_rule(&cond, "check constraint") {
                 return Err(e.context(format!("CONSTRAINT {name}")));
             }
             ensure!(!taken(table, &m, &name), name_taken(table, &name, false));

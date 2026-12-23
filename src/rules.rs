@@ -506,22 +506,33 @@ pub fn free_name(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
     (0u32..).map(|n| if n == 0 { base.to_string() } else { format!("{base}{n}") }).find(|c| !taken(c)).unwrap_or_else(|| base.to_string())
 }
 
-/// Why a check's condition can't be a row's rule, in Postgres's words and codes: an aggregate (42803; a rule over a whole
-/// table's rows is step 9 Q1b's) or a subquery (0A000; a rule reading another table is Q1c's). None: a row's rule.
-pub fn not_a_row_rule(check: &str) -> Option<anyhow::Error> {
-    use datafusion::sql::sqlparser::ast::Expr;
+/// Why an expression can't be a row's rule, in Postgres's words and codes, `words` being what it is (`check constraint`, or
+/// `transform expression` for an ALTER COLUMN … TYPE's USING): a subquery (0A000), a window call (42P20), an aggregate (42803)
+/// and a call that gives rows (0A000). A check's aggregate goes in EXPECT, and its subquery is step 9's. None: a row's rule.
+pub fn not_a_row_rule(check: &str, words: &str) -> Option<anyhow::Error> {
+    use datafusion::sql::sqlparser::ast::{Expr, ObjectName};
     let e = crate::parsed::expression(check).ok()?; // (one that doesn't parse is refused by its planning)
-    let aggregate = |n: &datafusion::sql::sqlparser::ast::ObjectName| {
+    let of_check = words == "check constraint"; // (a check's own hints; the others are Postgres's words alone)
+    let plural = format!("{words}s");
+    let name_of = |n: &ObjectName| n.0.last().map(|p| p.to_string().trim_matches('"').to_lowercase()).unwrap_or_default();
+    let aggregate = |n: &ObjectName| {
         use datafusion::execution::FunctionRegistry;
-        let n = n.0.last().map(|p| p.to_string().trim_matches('"').to_lowercase()).unwrap_or_default();
-        crate::defaults::base().udaf(&n).is_ok()
+        crate::defaults::base().udaf(&name_of(n)).is_ok()
     };
+    let set_returning = |n: &ObjectName| matches!(name_of(n).as_str(), "generate_series" | "unnest");
     let mut why = None;
     let _ = crate::walk::visit_expressions(&e, |x| {
         why = match x {
-            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => Some(crate::codes::coded("0A000", "cannot use subquery in check constraint (a check reading another table comes with step 9 Q1c)")),
-            Expr::Function(f) if f.over.is_none() && aggregate(&f.name) => Some(crate::codes::coded("42803", "aggregate functions are not allowed in check constraints: an aggregate goes in EXPECT (…), whose totals are kept as each commit lands")),
-            Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", "window functions are not allowed in check constraints")),
+            Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => {
+                let hint = if of_check { " (a check reading another table comes with step 9 Q1c)" } else { "" };
+                Some(crate::codes::coded("0A000", format!("cannot use subquery in {words}{hint}")))
+            }
+            Expr::Function(f) if f.over.is_none() && aggregate(&f.name) => {
+                let hint = if of_check { ": an aggregate goes in EXPECT (…), whose totals are kept as each commit lands" } else { "" };
+                Some(crate::codes::coded("42803", format!("aggregate functions are not allowed in {plural}{hint}")))
+            }
+            Expr::Function(f) if f.over.is_some() => Some(crate::codes::coded("42P20", format!("window functions are not allowed in {plural}"))),
+            Expr::Function(f) if f.over.is_none() && set_returning(&f.name) => Some(crate::codes::coded("0A000", format!("set-returning functions are not allowed in {plural}"))),
             _ => None,
         };
         if why.is_some() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
@@ -1497,12 +1508,20 @@ mod tests {
     /// naming the piece that brings it.
     #[test]
     fn a_check_over_more_than_its_row_is_refused_with_postgres_codes() {
-        let code = |c: &str| not_a_row_rule(c).map(|e| crate::codes::of(&e).to_string());
+        let code = |c: &str| not_a_row_rule(c, "check constraint").map(|e| crate::codes::of(&e).to_string());
         assert_eq!(code("sum(amount) > 0").as_deref(), Some("42803"));
         assert_eq!(code("amount > (SELECT max(amount) FROM t)").as_deref(), Some("0A000"));
         assert_eq!(code("id IN (SELECT id FROM t)").as_deref(), Some("0A000"));
         assert_eq!(code("EXISTS (SELECT 1)").as_deref(), Some("0A000"));
         assert_eq!(code("amount > 0 AND lower(code) <> 'x'"), None);
-        assert!(crate::codes::words(&not_a_row_rule("count(*) > 1").expect("refused")).contains("goes in EXPECT"));
+        // (an ALTER COLUMN … TYPE's USING is refused in Postgres's words for a transform expression)
+        let using = |c: &str| not_a_row_rule(c, "transform expression").map(|e| (crate::codes::of(&e).to_string(), crate::codes::words(&e)));
+        assert_eq!(using("(SELECT 5)").map(|e| e.0), Some("0A000".into()));
+        assert_eq!(using("sum(a)").map(|e| e.0), Some("42803".into()));
+        assert_eq!(using("row_number() OVER ()").map(|e| e.0), Some("42P20".into()));
+        assert_eq!(using("generate_series(1, 2)").map(|e| e.0), Some("0A000".into()));
+        assert_eq!(using("(SELECT 5)").map(|e| e.1).as_deref(), Some("cannot use subquery in transform expression"));
+        assert_eq!(using("a + 1"), None);
+        assert!(crate::codes::words(&not_a_row_rule("count(*) > 1", "check constraint").expect("refused")).contains("goes in EXPECT"));
     }
 }

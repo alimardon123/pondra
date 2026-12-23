@@ -41,8 +41,9 @@ calls it now:
   in SQL names; the log keeps stored names (`log::pack` renames, `TableMeta::to_stored`), and a
   field under a name SQL no longer knows — a writer from before a rename — is left out, never
   taken for the column now stored under that name.
-- **`ALTER COLUMN … TYPE` only widens** (a smaller integer to a bigger one, FLOAT to DOUBLE, a
-  DECIMAL to more digits at the same scale): every file already written reads as the new type.
+- **`ALTER COLUMN … TYPE` changes the entry alone only where it widens** (a smaller integer to a bigger one, FLOAT to DOUBLE, a
+  DECIMAL to more digits at the same scale): every file already written reads as the new type. Any other type writes the table
+  again (`ALTER COLUMN … TYPE … USING`, `replace::retyped`): the new files hold the new type, and the column gets a new id.
 - **Refused:** key, partition, TTL and `order_by` columns can't be dropped; system columns can't
   be touched; a column a view names can't be dropped or retyped while that view stands
   (a view that doesn't name it doesn't stop it); a RENAME rewrites the plain views that name it as written (refused where it

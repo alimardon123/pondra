@@ -1,0 +1,734 @@
+# ALTER TABLE … ALTER COLUMN … TYPE with USING (L6 t7), each answer as Postgres 16 gives it, where DuckDB 2.0 answers
+# differently (the cases of /tmp/l6/reg/at.txt). A type that changes its rows writes the table again: the values, the checks,
+# the key and the rows that get refused are the ones an INSERT of them would meet.
+
+# No USING: an assignment's cast only. Text goes to a number only with a USING (42804), a number widens or rounds.
+statement ok
+CREATE TABLE t1 (s TEXT)
+
+statement ok
+INSERT INTO t1 VALUES ('5'), (' 7 '), (NULL)
+
+statement error 42804
+ALTER TABLE t1 ALTER COLUMN s TYPE int
+
+query I
+SELECT count(*) FROM t1 WHERE s IS NOT NULL
+----
+2
+
+statement ok
+DROP TABLE t1
+
+# A USING that gives a value that doesn't cast: 22P02, and nothing changes.
+statement ok
+CREATE TABLE t2 (s TEXT)
+
+statement ok
+INSERT INTO t2 VALUES ('5'), ('x')
+
+statement error 22P02
+ALTER TABLE t2 ALTER COLUMN s TYPE int USING s::int
+
+query T
+SELECT s FROM t2 ORDER BY s
+----
+5
+x
+
+statement ok
+DROP TABLE t2
+
+# 5000000000 out of INTEGER: 22003.
+statement ok
+CREATE TABLE t3 (a BIGINT)
+
+statement ok
+INSERT INTO t3 VALUES (5), (5000000000)
+
+statement error 22003
+ALTER TABLE t3 ALTER COLUMN a TYPE int
+
+statement ok
+DROP TABLE t3
+
+# A DOUBLE rounds to a whole number, half to even.
+statement ok
+CREATE TABLE t4 (a DOUBLE PRECISION)
+
+statement ok
+INSERT INTO t4 VALUES (2.5), (3.5), (-1.5)
+
+statement ok
+ALTER TABLE t4 ALTER COLUMN a TYPE int
+
+query I
+SELECT a FROM t4 ORDER BY a
+----
+-2
+2
+4
+
+statement ok
+DROP TABLE t4
+
+# A USING that reads another column.
+statement ok
+CREATE TABLE t5 (a INT, b INT)
+
+statement ok
+INSERT INTO t5 VALUES (1, 2), (3, 4)
+
+statement ok
+ALTER TABLE t5 ALTER COLUMN a TYPE int USING a + b
+
+query II
+SELECT a, b FROM t5 ORDER BY b
+----
+3 2
+7 4
+
+statement ok
+DROP TABLE t5
+
+# A VARCHAR(n) over longer texts: 22001 with no USING; a USING that cuts them takes them cut.
+statement ok
+CREATE TABLE t6 (a TEXT)
+
+statement ok
+INSERT INTO t6 VALUES ('abcdef')
+
+statement error 22001
+ALTER TABLE t6 ALTER COLUMN a TYPE varchar(3)
+
+statement ok
+ALTER TABLE t6 ALTER COLUMN a TYPE varchar(3) USING a::varchar(3)
+
+query T
+SELECT a FROM t6
+----
+abc
+
+statement ok
+DROP TABLE t6
+
+# A number to a VARCHAR(n) that is too short for it: 22001, as the rows read.
+statement ok
+CREATE TABLE t7 (a BIGINT)
+
+statement ok
+INSERT INTO t7 VALUES (12345)
+
+statement error 22001
+ALTER TABLE t7 ALTER COLUMN a TYPE varchar(3)
+
+statement ok
+DROP TABLE t7
+
+# A DEFAULT that doesn't hold in the new type: 42804 with the DEFAULT named, and the rows stay.
+statement ok
+CREATE TABLE t8 (a TEXT DEFAULT '5', b INT)
+
+statement ok
+INSERT INTO t8 (b) VALUES (1)
+
+statement error 42804 default for column "a" cannot be cast automatically to type int
+ALTER TABLE t8 ALTER COLUMN a TYPE int USING a::int
+
+statement ok
+INSERT INTO t8 (b) VALUES (2)
+
+query TI
+SELECT a, b FROM t8 ORDER BY b
+----
+5 1
+5 2
+
+statement ok
+DROP TABLE t8
+
+# A DEFAULT that holds: a number's text is the DEFAULT's text, each row keeps its value.
+statement ok
+CREATE TABLE t9 (a BIGINT DEFAULT 5, b INT)
+
+statement ok
+INSERT INTO t9 (b) VALUES (1)
+
+statement ok
+ALTER TABLE t9 ALTER COLUMN a TYPE text
+
+statement ok
+INSERT INTO t9 (b) VALUES (2)
+
+query TI
+SELECT a, b FROM t9 ORDER BY b
+----
+5 1
+5 2
+
+statement ok
+DROP TABLE t9
+
+# A key: the new values are looked at first, 23505 before any row is written.
+statement ok
+CREATE TABLE t10 (a DOUBLE PRECISION PRIMARY KEY)
+
+statement ok
+INSERT INTO t10 VALUES (1.2), (1.4)
+
+statement error 23505
+ALTER TABLE t10 ALTER COLUMN a TYPE int
+
+query R
+SELECT a FROM t10 ORDER BY a
+----
+1.2
+1.4
+
+statement ok
+DROP TABLE t10
+
+# A key of text: the rows are the same rows, with the key's new values.
+statement ok
+CREATE TABLE t11 (a INT PRIMARY KEY, b TEXT)
+
+statement ok
+INSERT INTO t11 VALUES (1, 'x'), (2, 'y')
+
+statement ok
+ALTER TABLE t11 ALTER COLUMN a TYPE text
+
+query TT
+SELECT a, b FROM t11 ORDER BY a
+----
+1 x
+2 y
+
+# A keyed table takes its upserts and deletes by the new key.
+statement ok
+INSERT INTO t11 VALUES (1, 'z') ON CONFLICT (a) DO UPDATE SET b = EXCLUDED.b
+
+query TT
+SELECT a, b FROM t11 ORDER BY a
+----
+1 z
+2 y
+
+statement ok
+DELETE FROM t11 WHERE a = '2'
+
+query I
+SELECT count(*) FROM t11
+----
+1
+
+statement ok
+DROP TABLE t11
+
+# NOT NULL runs again over the new rows: 23502.
+statement ok
+CREATE TABLE t12 (a TEXT NOT NULL)
+
+statement ok
+INSERT INTO t12 VALUES ('')
+
+statement error 23502
+ALTER TABLE t12 ALTER COLUMN a TYPE int USING nullif(a, '')::int
+
+statement ok
+DROP TABLE t12
+
+# A CHECK runs again over the new rows: 23514 for a value it refuses, 42883 when it doesn't hold in the new type.
+statement ok
+CREATE TABLE t13 (a INT CHECK (a > 0))
+
+statement ok
+INSERT INTO t13 VALUES (1)
+
+statement error 23514
+ALTER TABLE t13 ALTER COLUMN a TYPE int USING -a
+
+statement ok
+DROP TABLE t13
+
+statement ok
+CREATE TABLE t14 (a TEXT CHECK (a <> ''))
+
+statement ok
+INSERT INTO t14 VALUES ('1')
+
+statement error 42883
+ALTER TABLE t14 ALTER COLUMN a TYPE int USING a::int
+
+statement ok
+DROP TABLE t14
+
+# A moment to a date, and to a zoned moment with a USING.
+statement ok
+CREATE TABLE t15 (a TIMESTAMP)
+
+statement ok
+INSERT INTO t15 VALUES ('2020-01-02 03:04:05')
+
+statement ok
+ALTER TABLE t15 ALTER COLUMN a TYPE date
+
+query T
+SELECT a FROM t15
+----
+2020-01-02
+
+statement ok
+DROP TABLE t15
+
+statement ok
+CREATE TABLE t16 (a TIMESTAMP)
+
+statement ok
+INSERT INTO t16 VALUES ('2020-01-02 03:04:05')
+
+statement ok
+ALTER TABLE t16 ALTER COLUMN a TYPE timestamptz USING a AT TIME ZONE 'America/New_York'
+
+query B
+SELECT a = timestamptz '2020-01-02 08:04:05+00' FROM t16
+----
+true
+
+statement ok
+DROP TABLE t16
+
+# Text to JSONB, and to UUID, each value checked as it is written.
+statement ok
+CREATE TABLE t17 (a TEXT)
+
+statement ok
+INSERT INTO t17 VALUES ('{"a": 1}')
+
+statement ok
+ALTER TABLE t17 ALTER COLUMN a TYPE jsonb USING a::jsonb
+
+query T
+SELECT a::text FROM t17
+----
+{"a": 1}
+
+statement ok
+DROP TABLE t17
+
+statement ok
+CREATE TABLE t18 (a TEXT)
+
+statement ok
+INSERT INTO t18 VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')
+
+statement ok
+ALTER TABLE t18 ALTER COLUMN a TYPE uuid USING a::uuid
+
+query T
+SELECT a::text FROM t18
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+statement ok
+DROP TABLE t18
+
+# An integer to a boolean: a USING says how, and none is no assignment cast (42804).
+statement ok
+CREATE TABLE t19 (a INT)
+
+statement ok
+INSERT INTO t19 VALUES (1), (0), (NULL)
+
+statement ok
+ALTER TABLE t19 ALTER COLUMN a TYPE boolean USING a <> 0
+
+query B
+SELECT a FROM t19 ORDER BY a
+----
+false
+true
+NULL
+
+statement ok
+DROP TABLE t19
+
+statement ok
+CREATE TABLE t20 (a INT)
+
+statement ok
+INSERT INTO t20 VALUES (1), (0)
+
+statement error 42804
+ALTER TABLE t20 ALTER COLUMN a TYPE boolean
+
+statement ok
+DROP TABLE t20
+
+# A boolean to an integer, by a CASE.
+statement ok
+CREATE TABLE t21 (a BOOLEAN)
+
+statement ok
+INSERT INTO t21 VALUES (true), (false)
+
+statement ok
+ALTER TABLE t21 ALTER COLUMN a TYPE int USING CASE WHEN a THEN 1 ELSE 0 END
+
+query I
+SELECT a FROM t21 ORDER BY a
+----
+0
+1
+
+statement ok
+DROP TABLE t21
+
+# A USING Postgres refuses: a subquery, an aggregate, a window call, a name that isn't there (0A000, 42803, 42P20, 42703).
+statement ok
+CREATE TABLE t22 (a INT)
+
+statement ok
+INSERT INTO t22 VALUES (1)
+
+statement error 0A000
+ALTER TABLE t22 ALTER COLUMN a TYPE int USING (SELECT 5)
+
+statement error 42803
+ALTER TABLE t22 ALTER COLUMN a TYPE int USING sum(a)
+
+statement error 42P20
+ALTER TABLE t22 ALTER COLUMN a TYPE int USING row_number() OVER ()
+
+statement error 42703
+ALTER TABLE t22 ALTER COLUMN a TYPE int USING nope + 1
+
+query I
+SELECT a FROM t22
+----
+1
+
+statement ok
+DROP TABLE t22
+
+# A NUMERIC rounds to its new scale; a value out of the new precision is 22003.
+statement ok
+CREATE TABLE t23 (a NUMERIC(10,2))
+
+statement ok
+INSERT INTO t23 VALUES (1.25), (123.45)
+
+statement ok
+ALTER TABLE t23 ALTER COLUMN a TYPE numeric(4,1)
+
+query R
+SELECT a FROM t23 ORDER BY a
+----
+1.3
+123.5
+
+statement ok
+DROP TABLE t23
+
+statement ok
+CREATE TABLE t24 (a NUMERIC(10,2))
+
+statement ok
+INSERT INTO t24 VALUES (12345.45)
+
+statement error 22003
+ALTER TABLE t24 ALTER COLUMN a TYPE numeric(4,1)
+
+statement ok
+DROP TABLE t24
+
+# An empty text column: the type without a USING is still refused (42804), with no row to look at.
+statement ok
+CREATE TABLE t25 (a TEXT)
+
+statement error 42804
+ALTER TABLE t25 ALTER COLUMN a SET DATA TYPE int
+
+statement ok
+DROP TABLE t25
+
+# Two changes in one ALTER, with a SET DEFAULT: each change is made by itself, and the default holds for a later row.
+statement ok
+CREATE TABLE t26 (a INT, b TEXT)
+
+statement ok
+INSERT INTO t26 VALUES (1, '2')
+
+statement ok
+ALTER TABLE t26 ALTER COLUMN a TYPE bigint, ALTER COLUMN b TYPE int USING b::int, ALTER COLUMN b SET DEFAULT 0
+
+statement ok
+INSERT INTO t26 (a) VALUES (7)
+
+query II
+SELECT a, b FROM t26 ORDER BY a
+----
+1 2
+7 0
+
+statement ok
+DROP TABLE t26
+
+# A view that reads the column refuses the change by name (0A000); a view that doesn't read it goes on.
+statement ok
+CREATE TABLE t27 (a INT, b TEXT)
+
+statement ok
+INSERT INTO t27 VALUES (1, '2')
+
+statement ok
+CREATE VIEW v27 AS SELECT b FROM t27
+
+statement error 0A000
+ALTER TABLE t27 ALTER COLUMN b TYPE int USING b::int
+
+statement ok
+DROP VIEW v27
+
+statement ok
+CREATE VIEW v27 AS SELECT a FROM t27
+
+statement ok
+ALTER TABLE t27 ALTER COLUMN b TYPE int USING b::int
+
+query I
+SELECT a FROM v27
+----
+1
+
+statement ok
+DROP VIEW v27
+
+statement ok
+DROP TABLE t27
+
+# An identity column takes a whole-number type; a text one is refused (22023). Its numbers go on.
+statement ok
+CREATE TABLE t28 (a INT GENERATED BY DEFAULT AS IDENTITY, b TEXT)
+
+statement ok
+INSERT INTO t28 (b) VALUES ('2')
+
+statement ok
+ALTER TABLE t28 ALTER COLUMN a TYPE bigint
+
+statement ok
+INSERT INTO t28 (b) VALUES ('3')
+
+query IT
+SELECT a, b FROM t28 ORDER BY a
+----
+1 2
+2 3
+
+statement error 22023 identity column type must be smallint, integer, or bigint
+ALTER TABLE t28 ALTER COLUMN a TYPE text
+
+statement ok
+DROP TABLE t28
+
+# A FOREIGN KEY of this table, its child column changed: the types must still compare (Postgres: they do for bigint and int).
+statement ok
+CREATE TABLE p29 (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE t29 (a BIGINT REFERENCES p29 (id))
+
+statement ok
+INSERT INTO p29 VALUES (1)
+
+statement ok
+INSERT INTO t29 VALUES (1)
+
+statement ok
+ALTER TABLE t29 ALTER COLUMN a TYPE int
+
+query I
+SELECT a FROM t29
+----
+1
+
+statement ok
+DROP TABLE t29
+
+statement ok
+DROP TABLE p29
+
+# A FOREIGN KEY whose types don't compare any more: refused (42804), the column stays.
+statement ok
+CREATE TABLE p30 (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE t30 (a INT REFERENCES p30 (id))
+
+statement ok
+INSERT INTO p30 VALUES (1)
+
+statement ok
+INSERT INTO t30 VALUES (1)
+
+statement error 42804
+ALTER TABLE t30 ALTER COLUMN a TYPE text
+
+query I
+SELECT a FROM t30
+----
+1
+
+statement ok
+DROP TABLE t30
+
+statement ok
+DROP TABLE p30
+
+# A partition column: its values are written again in the folders the table makes of them.
+statement ok
+CREATE TABLE ep32 (day INT, v INT) WITH (partition_by = 'day')
+
+statement ok
+INSERT INTO ep32 VALUES (1, 10), (2, 20)
+
+statement ok
+ALTER TABLE ep32 ALTER COLUMN day TYPE BIGINT
+
+query II
+SELECT day, v FROM ep32 ORDER BY day
+----
+1 10
+2 20
+
+statement ok
+DROP TABLE ep32
+
+# A text column of digits, changed by a USING, reads as the number.
+statement ok
+CREATE TABLE t33 (a TEXT)
+
+statement ok
+INSERT INTO t33 VALUES ('1')
+
+statement ok
+ALTER TABLE t33 ALTER COLUMN a TYPE int USING a::int
+
+query I
+SELECT a FROM t33
+----
+1
+
+statement ok
+DROP TABLE t33
+
+# A refused ALTER leaves the rows and the type; an INSERT and an UPDATE after it take the new type.
+statement ok
+CREATE TABLE t34 (a TEXT, b INT)
+
+statement ok
+INSERT INTO t34 VALUES ('1', 1), ('x', 2)
+
+statement error 22P02
+ALTER TABLE t34 ALTER COLUMN a TYPE int USING a::int
+
+query TI
+SELECT a, b FROM t34 ORDER BY b
+----
+1 1
+x 2
+
+statement ok
+DELETE FROM t34 WHERE b = 2
+
+statement ok
+ALTER TABLE t34 ALTER COLUMN a TYPE int USING a::int
+
+statement ok
+INSERT INTO t34 VALUES (2, 2)
+
+statement ok
+UPDATE t34 SET a = a + 10 WHERE b = 2
+
+query II
+SELECT a, b FROM t34 ORDER BY b
+----
+1 1
+12 2
+
+statement ok
+DROP TABLE t34
+
+# A renamed column keeps its name, and a USING may name it by the new name.
+statement ok
+CREATE TABLE t35 (a INT, w TEXT)
+
+statement ok
+ALTER TABLE t35 RENAME COLUMN w TO v
+
+statement ok
+INSERT INTO t35 VALUES (1, '2')
+
+statement ok
+ALTER TABLE t35 ALTER COLUMN v TYPE int USING v::int + a
+
+query I
+SELECT v FROM t35
+----
+3
+
+statement ok
+DROP TABLE t35
+
+# A UNIQUE column's new values are looked at first, as a key's: 23505, and the rows stay.
+statement ok
+CREATE TABLE tu (a DOUBLE PRECISION UNIQUE)
+
+statement ok
+INSERT INTO tu VALUES (1.2), (1.4)
+
+statement error 23505
+ALTER TABLE tu ALTER COLUMN a TYPE int
+
+query R
+SELECT a FROM tu ORDER BY a
+----
+1.2
+1.4
+
+statement ok
+DROP TABLE tu
+
+# An enum from text: no USING is no assignment cast (42804); a USING checks each value as it is written (22P02).
+statement ok
+CREATE TYPE mood_t AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TABLE te (m TEXT)
+
+statement ok
+INSERT INTO te VALUES ('ok'), ('nope')
+
+statement error 42804
+ALTER TABLE te ALTER COLUMN m TYPE mood_t
+
+statement error 22P02
+ALTER TABLE te ALTER COLUMN m TYPE mood_t USING m::mood_t
+
+statement ok
+DELETE FROM te WHERE m = 'nope'
+
+statement ok
+ALTER TABLE te ALTER COLUMN m TYPE mood_t USING m::mood_t
+
+query T
+SELECT m::text FROM te
+----
+ok
+
+statement ok
+DROP TABLE te
+
+statement ok
+DROP TYPE mood_t
