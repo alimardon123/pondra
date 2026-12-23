@@ -403,7 +403,7 @@ fn outer(e: &Expr, base: &DFSchema) -> Result<Expr> {
 /// `e`, an EXISTS, an IN, an ANY or an ALL whose subquery is this rule's, as the one value it is: a subquery's of its own.
 fn as_value(e: &Expr, base: &DFSchema) -> Result<Option<LogicalPlan>> {
     let ask = |s: &LogicalPlan, left: &Expr, op: Operator, all: bool| -> Result<Option<LogicalPlan>> {
-        if left.exists(|e| Ok(subquery(e).is_some()))? {
+        if asks(left) {
             return Ok(None);
         }
         let is = Expr::BinaryExpr(BinaryExpr::new(Box::new(outer(left, base)?), op, Box::new(Expr::Column(column(s)))));
@@ -592,7 +592,7 @@ fn kept(f: &Filter, names: &Names) -> Result<Option<LogicalPlan>> {
     for c in terms(&f.predicate) {
         match c {
             c if ours(&c, &scope, At::Term(false))? => mine.push(c),
-            c if c.exists(|e| Ok(subquery(e).is_some()))? || c.is_volatile() => rest.push(c),
+            c if asks(&c) || c.is_volatile() => rest.push(c),
             c => plain.push(c),
         }
     }

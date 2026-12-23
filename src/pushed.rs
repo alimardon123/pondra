@@ -621,7 +621,7 @@ impl<'a> Rows<'a> {
             _ => return Ok(None),
         };
         let Some(i) = self.number(outer).filter(|i| !p.keys.contains_key(i) && !self.exact.contains(i)) else { return Ok(None) };
-        let plain = e.any_column_refs() && !e.is_volatile() && !e.exists(|e| Ok(matches!(e, Expr::OuterReferenceColumn(..)) || subquery(e).is_some()))?;
+        let plain = e.any_column_refs() && !e.is_volatile() && !crate::optimize::any_in(e, &mut |e| matches!(e, Expr::OuterReferenceColumn(..)) || subquery(e).is_some());
         if !plain {
             return Ok(None);
         }

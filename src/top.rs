@@ -16,7 +16,6 @@ use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt3
 use datafusion::arrow::compute::{concat_batches, filter_record_batch, lexsort_to_indices, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
-use datafusion::common::tree_node::TreeNode;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
 use std::collections::HashSet;
@@ -300,8 +299,8 @@ fn under(mut p: &LogicalPlan) -> Option<&LogicalPlan> {
 /// Whether an expression reads other rows than its own (a subquery, an outer reference, a window or an aggregate), or
 /// may answer otherwise with nothing else changing (`now()`, `random()`).
 fn other(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(..) | Expr::WindowFunction(_) | Expr::AggregateFunction(_))
-        || matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != datafusion::logical_expr::Volatility::Immutable))).unwrap_or(true)
+    crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(..) | Expr::WindowFunction(_) | Expr::AggregateFunction(_))
+        || matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != datafusion::logical_expr::Volatility::Immutable))
 }
 
 /// `column <= n` (or `< n + 1`, `= 1`, either way round): the column and n.

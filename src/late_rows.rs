@@ -64,7 +64,7 @@ impl PhysicalOptimizerRule for LateRows {
             return Ok(plan);
         }
         let config = Arc::new(config.clone());
-        plan.transform_down(|p| match late(&p, &config)? {
+        crate::optimize::execs_down(plan, &mut |p| match late(&p, &config)? {
             Some(late) => Ok(Transformed::new(late, true, TreeNodeRecursion::Jump)),
             None => Ok(Transformed::no(p)),
         })
@@ -129,7 +129,7 @@ fn late(p: &Arc<dyn ExecutionPlan>, config: &Arc<ConfigOptions>) -> Result<Optio
         .expr()
         .iter()
         .map(|e| {
-            let expr = e.expr.clone().transform(|n| match n.downcast_ref::<Column>() {
+            let expr = crate::optimize::values_up(e.expr.clone(), &mut |n| match n.downcast_ref::<Column>() {
                 Some(c) => Ok(Transformed::yes(Arc::new(Column::new(c.name(), keys.iter().position(|k| *k == c.index()).expect("a key"))) as Arc<dyn PhysicalExpr>)),
                 None => Ok(Transformed::no(n)),
             });

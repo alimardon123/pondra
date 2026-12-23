@@ -1369,8 +1369,8 @@ pub struct TopFirst;
 
 impl datafusion::physical_optimizer::PhysicalOptimizerRule for TopFirst {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &datafusion::common::config::ConfigOptions) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-        plan.transform_down(|p| {
+        use datafusion::common::tree_node::{Transformed, TransformedResult};
+        crate::optimize::execs_down(plan, &mut |p| {
             let Some(sort) = p.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>().filter(|s| s.fetch().is_some()) else { return Ok(Transformed::no(p)) };
             Ok(match top_first(sort.input(), sort.expr())? {
                 Some(input) => Transformed::yes(replace_children_if_necessary(p.clone(), vec![input])?),

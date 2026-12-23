@@ -478,7 +478,7 @@ impl PhysicalLooks for Undealt {
 
 impl PhysicalOptimizerRule for Undealt {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let input = match p.children().first() {
                 Some(input) if exec_in_turn(&p) => undealt(input)?,
                 _ => None,

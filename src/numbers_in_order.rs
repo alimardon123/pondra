@@ -172,7 +172,7 @@ impl crate::optimize::PhysicalLooks for NumbersInOrder {
 impl PhysicalOptimizerRule for NumbersInOrder {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         // (from the top: the projections over the numbers' step, which read them, run with it)
-        plan.transform_up(made_once).data()?.transform_down(|p| {
+        crate::optimize::execs_down(crate::optimize::execs_up(plan, &mut made_once)?.data, &mut |p| {
             let mut at = &p;
             while let Some(read) = at.downcast_ref::<ProjectionExec>() {
                 at = read.input();

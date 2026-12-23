@@ -49,14 +49,13 @@ impl Term {
         let mut reads: Vec<usize> = collect_columns(narrow).iter().map(|c| c.index()).collect();
         reads.sort_unstable();
         reads.dedup();
-        let narrow = Arc::clone(narrow)
-            .transform(|e| {
-                Ok(match e.downcast_ref::<Column>() {
-                    Some(c) => Transformed::yes(Arc::new(Column::new(c.name(), reads.binary_search(&c.index()).expect("a column it reads"))) as _),
-                    None => Transformed::no(e),
-                })
+        let narrow = crate::optimize::values_up(Arc::clone(narrow), &mut |e| {
+            Ok(match e.downcast_ref::<Column>() {
+                Some(c) => Transformed::yes(Arc::new(Column::new(c.name(), reads.binary_search(&c.index()).expect("a column it reads"))) as _),
+                None => Transformed::no(e),
             })
-            .data()?;
+        })
+        .data()?;
         Ok(Term { whole, reads, narrow })
     }
 }

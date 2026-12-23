@@ -8,7 +8,7 @@
 //! probe partitions wait for each other at a barrier, so a partition run alone would never end. `InTask` is the
 //! optimizer rule a page adds last (`planned`). A node keeps DataFusion's own, which has a runtime.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
@@ -103,7 +103,7 @@ pub struct InTask;
 
 impl PhysicalOptimizerRule for InTask {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let plan = plan.transform_up(in_task_node)?.data;
+        let plan = crate::optimize::execs_up(plan, &mut in_task_node)?.data;
         // (the root is merged by `collect` and `collect_partitioned`, so it must have one partition by the time they run)
         Ok(match plan.output_partitioning().partition_count() > 1 {
             true => Arc::new(InTaskExec::merging(plan)),

@@ -73,7 +73,7 @@ impl crate::optimize::PhysicalLooks for Reuse {
 
 impl PhysicalOptimizerRule for Reuse {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        if plan.exists(|p| Ok(p.is::<ReuseExec>()))? {
+        if crate::optimize::any_exec(&plan, &mut |p| p.is::<ReuseExec>()) {
             return Ok(plan);
         }
         // A spread query's slice holds a copy that splits over the nodes, and each node holds its own share of it from the
@@ -84,7 +84,7 @@ impl PhysicalOptimizerRule for Reuse {
         // grouped and ranked once a use. Its exchanges run once for every use (`alike`). Every node decides alike: the
         // copies are alike on each node or on none, and their statistics are the whole table's. A use a join filters
         // keeps its own copy there too (`keyed`): the joins of a step filter its scans as it runs (`spmd::filtered`).
-        let spread = crate::optimize::spread(&plan)?;
+        let spread = crate::optimize::spread(&plan);
         let (whole, apart) = (plan.clone(), std::cell::OnceCell::new()); // (worked out only for a copy that may hold across)
         let apart = |p: &Arc<dyn ExecutionPlan>, ids: &Ids| ids.of(p).is_none_or(|k| apart.get_or_init(|| self::apart(&whole, ids)).contains(&k));
         hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p, ids| !spread || crate::spmd::stays(p) || (crate::spmd::holds(p) && !apart(p, ids)))
@@ -140,8 +140,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     // used more often (`used_more`). (Each node it looks at is `plan`'s own: one it holds isn't looked into, and one it
     // doesn't keeps its children.)
     let mut held: HashMap<usize, Arc<Held>> = HashMap::new();
-    let plan = plan
-        .transform_down(|p| {
+    let plan = crate::optimize::execs_down(plan, &mut |p| {
             let Some(k) = ids.of(&p) else { return Ok(Transformed::no(p)) };
             if seen.get(&k).is_none_or(|&n| n < 2) || !worth(&p)? || !may(&p, &ids) || used_more(&p, seen[&k], &seen, &ids, may)? {
                 return Ok(Transformed::no(p));
@@ -152,7 +151,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
         .data()?;
     // A use a join above filters as the query runs keeps its own copy (`keyed`).
     let plan = match keyed_on {
-        true => plan.transform_up(|p| keyed(p)).data()?,
+        true => crate::optimize::execs_up(plan, &mut |p| keyed(p)).data()?,
         false => plan,
     };
     // A copy held where it is used just once (its other uses were inside a wider one, or kept their own) runs as it did.
@@ -163,7 +162,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    plan.transform_up(|p| match p.downcast_ref::<ReuseExec>() {
+    crate::optimize::execs_up(plan, &mut |p| match p.downcast_ref::<ReuseExec>() {
         Some(r) => {
             let n = uses[&Arc::as_ptr(&r.held)];
             r.held.uses.store(n, Relaxed);
@@ -279,7 +278,7 @@ pub(crate) fn alike(plans: Vec<Arc<dyn ExecutionPlan>>) -> Result<Vec<Arc<dyn Ex
     plans
         .into_iter()
         .map(|plan| {
-            plan.transform_up(|p| {
+            crate::optimize::execs_up(plan, &mut |p| {
                 let Some(r) = p.downcast_ref::<ReuseExec>().filter(|r| !crate::spmd::stays(&r.input)) else { return Ok(Transformed::no(p)) };
                 match first.get(&Arc::as_ptr(&r.held)) {
                     Some(input) if !Arc::ptr_eq(input, &r.input) => Ok(Transformed::yes(Arc::new(ReuseExec { input: input.clone(), held: r.held.clone() }) as Arc<dyn ExecutionPlan>)),
@@ -337,7 +336,7 @@ fn worth(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     if ["DynamicFilter", "WorkTable", "ReuseExec", "scalar_subquery("].iter().any(|s| text.contains(s)) || answers_otherwise(p)? {
         return Ok(false);
     }
-    if !p.exists(|n| Ok(["Aggregate", "Join", "Window"].iter().any(|s| n.name().contains(s))))? {
+    if !crate::optimize::any_exec(p, &mut |n| ["Aggregate", "Join", "Window"].iter().any(|s| n.name().contains(s))) {
         return Ok(false);
     }
     if groups_at_top(p) {
@@ -422,7 +421,7 @@ fn keyed(p: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>
 /// `keys_below` finds a grouping (through the same operators), and `build` holds no other use of it; None otherwise.
 fn unheld(plan: &Arc<dyn ExecutionPlan>, build: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(r) = plan.downcast_ref::<ReuseExec>() {
-        let own = build.exists(|n| Ok(n.downcast_ref::<ReuseExec>().is_some_and(|b| Arc::ptr_eq(&b.held, &r.held))))?;
+        let own = crate::optimize::any_exec(build, &mut |n| n.downcast_ref::<ReuseExec>().is_some_and(|b| Arc::ptr_eq(&b.held, &r.held)));
         return Ok((!own && grouped(&r.input)).then(|| r.input.clone()));
     }
     if !passes(plan) {

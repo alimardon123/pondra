@@ -17,7 +17,7 @@
 //!   taken in the order the rows came in, and for the rows a LIMIT then dropped too. A sort by the numbers themselves stays.
 //!   `numbers_in_order.rs` keeps the rows in that order till they're numbered.
 
-use crate::optimize::{any_step, expr_up, exprs_mapped, plans_told, wants, Looks};
+use crate::optimize::{any_in, any_step, expr_up, exprs_mapped, plans_told, wants, Looks};
 use datafusion::arrow::array::{Array, AsArray, Int64Array, ListArray, UInt64Array};
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
@@ -176,7 +176,7 @@ fn call<'a>(e: &'a Expr, name: &str) -> Option<(&'a ScalarFunction, &'a Expr)> {
 
 /// Whether a call in `e` takes a number.
 fn takes(e: &Expr) -> bool {
-    e.exists(|e| Ok(call(e, "nextval").is_some() || call(e, NUMBERS).is_some())).unwrap_or(false)
+    any_in(e, &mut |e| call(e, "nextval").is_some() || call(e, NUMBERS).is_some())
 }
 
 /// Whether the rows of `plan`, which a sort is about to order, are numbered in that order (`sorted_first`).

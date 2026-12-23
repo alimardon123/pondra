@@ -8,7 +8,7 @@
 //! 83.0 s to 80.0 s, q72 1.02 to 0.55 s, q22 4.10 to 2.58 s, q99 0.37 to 0.15 s (each half idle before); TPC-H, whose
 //! dates are spread through its files, as it was.
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::Result;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
@@ -38,10 +38,10 @@ impl crate::optimize::PhysicalLooks for Morsels {
 impl PhysicalOptimizerRule for Morsels {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         // (a spread query's slices are planned alike on every node, its scans' shares by the spread analysis)
-        if !config.execution.enable_file_stream_work_stealing || !config.optimizer.repartition_file_scans || crate::optimize::spread(&plan)? {
+        if !config.execution.enable_file_stream_work_stealing || !config.optimizer.repartition_file_scans || crate::optimize::spread(&plan) {
             return Ok(plan);
         }
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let Some(scan) = p.downcast_ref::<DataSourceExec>() else { return Ok(Transformed::no(p)) };
             let Some(files) = scan.data_source().downcast_ref::<FileScanConfig>() else { return Ok(Transformed::no(p)) };
             Ok(match finer(files) {
