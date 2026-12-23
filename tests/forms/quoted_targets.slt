@@ -70,3 +70,122 @@ SELECT "Price" FROM "Books"
 
 statement error
 UPDATE "Books" AS "B" SET "Price" = 1 WHERE b."Id" = 2
+
+# An alias of the table being written hides the table's name: a reference to that name needs a relation of its own in its query,
+# or around it (Postgres 16's answers). The keyed table t, then a few of the same forms on the unkeyed table m.
+statement ok
+CREATE TABLE t (id BIGINT PRIMARY KEY, c TEXT)
+
+statement ok
+CREATE TABLE u (id BIGINT)
+
+statement ok
+INSERT INTO t VALUES (1, 'abc'), (2, 'q')
+
+statement error 42P01
+DELETE FROM t AS x WHERE t.id > 1
+
+statement error 42P01
+UPDATE t AS x SET id = t.id + 1
+
+statement error 42P01
+UPDATE t AS x SET c = 'z' RETURNING t.id
+
+statement error 42P01
+UPDATE t AS x SET c = 'z' RETURNING t.*
+
+statement error 42P01
+UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE t.id = 1
+
+statement error 42P01
+DELETE FROM t AS x WHERE x.id = 1 AND t.id = 1
+
+statement error 0A000
+UPDATE t AS x SET id = 1 FROM u AS x
+
+statement error 0A000
+DELETE FROM t AS x USING t WHERE t = 1
+
+statement ok
+UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE id = 1
+
+query IT
+SELECT id, c FROM t ORDER BY id
+----
+1 q
+2 q
+
+statement ok
+DELETE FROM t AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.id > x.id)
+
+query IT
+SELECT id, c FROM t ORDER BY id
+----
+2 q
+
+statement ok
+INSERT INTO t VALUES (1, 'abc')
+
+statement ok
+UPDATE t AS x SET c = 'w' FROM t WHERE t.id = x.id AND t.id = 2
+
+statement ok
+DELETE FROM t AS x USING t WHERE t.id = x.id AND t.id = 2
+
+query IT
+SELECT id, c FROM t ORDER BY id
+----
+1 abc
+
+statement ok
+UPDATE t AS x SET c = 'k' WHERE x.id IN (SELECT count(t.*) FROM t)
+
+query IT
+UPDATE t AS x SET c = 'u' WHERE x.id = 1 RETURNING x.*
+----
+1 u
+
+statement ok
+CREATE TABLE m (id BIGINT, c TEXT)
+
+statement ok
+INSERT INTO m VALUES (1, 'abc'), (2, 'q')
+
+statement error 42P01
+UPDATE m AS x SET id = m.id + 1
+
+statement ok
+UPDATE m AS x SET c = (SELECT m.c FROM m WHERE m.id = 2) WHERE id = 1
+
+statement ok
+DELETE FROM m AS x WHERE EXISTS (SELECT 1 FROM m WHERE m.id > x.id)
+
+statement ok
+INSERT INTO m VALUES (1, 'abc')
+
+statement ok
+UPDATE m AS x SET c = 'w' FROM m WHERE m.id = x.id AND m.id = 2
+
+statement ok
+DELETE FROM m AS x USING LATERAL generate_series(1, 1) AS m(v) WHERE x.id = m.v
+
+query IT
+SELECT id, c FROM m ORDER BY id
+----
+2 w
+
+# The same column set twice in one SET is refused (42601): an UPDATE, an upsert's SET and a MERGE's UPDATE SET.
+statement error 42601
+UPDATE t SET id = 7, id = 8
+
+statement error 42601
+UPDATE t SET (id, c) = (7, 'q'), c = 'r'
+
+statement error 42601
+UPDATE t SET id = 7, ID = 8
+
+statement error 42601
+INSERT INTO t VALUES (1, 'x') ON CONFLICT (id) DO UPDATE SET c = 'a', c = 'b'
+
+statement error 42601
+MERGE INTO t USING u AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET c = 'x', c = 'y'

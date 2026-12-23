@@ -184,9 +184,6 @@ pub fn merge_refused(m: &ast::Merge) -> Option<String> {
                 if let Some((Some(q), c)) = set.iter().find(|(q, _)| q.as_ref().is_some_and(|q| *q != target)) {
                     return Some(format!("MERGE … UPDATE SET {q}.{c}: only the target's columns are set ({target}.{c}, or {c})"));
                 }
-                if let Some(c) = twice(set.into_iter().map(|(_, c)| c).collect()) {
-                    return Some(format!("MERGE … UPDATE SET {c} = …, {c} = …: one value a column"));
-                }
             }
             ast::MergeAction::Insert(i) => {
                 if i.insert_predicate.is_some() {

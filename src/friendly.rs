@@ -2445,11 +2445,13 @@ fn unparen(q: &mut Query) {
     }
 }
 
-/// `DELETE FROM t AS d …` and `UPDATE t AS u …`: the target's alias comes off, and the references to
-/// it are written as the table's own name, which is what change.rs builds its query over (`d.id` had
-/// no `d` there, so a correlated EXISTS failed). Refused when another relation of the statement is
-/// visibly named the alias or the table: the rename would be caught by it. Names are compared as SQL means them, and the table's
-/// is written as its statement writes it, quoted or not (Entity Framework's `UPDATE "Books" AS b … WHERE b."Price" > 2`).
+/// `DELETE FROM t AS d …` and `UPDATE t AS u …`: the target's alias comes off, and the references to it are written as the
+/// table's own name, which is what change.rs builds its query over (`d.id` had no `d` there, so a correlated EXISTS failed).
+/// With the alias off, the table's name is not visible in the statement (Postgres), so each relation of the statement that is
+/// visibly named as the table is given a name of its own (`t_1`) and the references to it with that name. A reference to the
+/// table's name where no relation named so is in its query or around it is refused (42P01). A relation visibly named as the
+/// alias is refused: the rename would be caught by it. Names are compared as SQL means them, and the table's is written as its
+/// statement writes it, quoted or not (Entity Framework's `UPDATE "Books" AS b … WHERE b."Price" > 2`).
 fn unalias(s: &mut Statement) -> Result<()> {
     let target = match s {
         Statement::Delete(d) => match &mut d.from {
@@ -2465,77 +2467,282 @@ fn unalias(s: &mut Statement) -> Result<()> {
     if alias == ident(&table) {
         return Ok(());
     }
-    // (the target itself is not visited: its name is the table's now)
-    let mut r = Renamed { alias, table, shadow: None };
+    // (a new name must be none of the statement's words: its text as it reads now, in lower case)
+    let mut a = Aliased { key: ident(&table), alias, table, taken: crate::text::sql(s).to_lowercase(), fresh: 0, named: false, bare: false, params: vec![], scopes: vec![] };
     match s {
-        Statement::Delete(d) => {
-            let _ = crate::walk::visit_mut(&mut d.selection, &mut r);
-            let _ = crate::walk::visit_mut(&mut d.using, &mut r);
-            returning(&mut d.returning, &mut r);
-        }
-        Statement::Update(u) => {
-            let _ = crate::walk::visit_mut(&mut u.assignments, &mut r);
-            let _ = crate::walk::visit_mut(&mut u.from, &mut r);
-            let _ = crate::walk::visit_mut(&mut u.selection, &mut r);
-            returning(&mut u.returning, &mut r);
-        }
+        Statement::Delete(d) => a.delete(d)?,
+        Statement::Update(u) => a.update(u)?,
         _ => {}
     }
-    match r.shadow {
-        Some(n) => Err(crate::codes::coded("0A000", format!("{} is the alias of {} here, and another relation of this statement is named {n}: give that one another name", r.alias, r.table.value))),
-        None => Ok(()),
+    // (the table's name alone, a whole row or a column, with a relation named so: refused as it was)
+    if a.bare && a.named {
+        return Err(a.shadow(&a.key));
     }
+    Ok(())
 }
 
-/// A RETURNING list's references to the alias, `t.*` too, written as the table's name (`returning.rs` reads them so).
-fn returning(items: &mut Option<Vec<SelectItem>>, r: &mut Renamed) {
-    let _ = crate::walk::visit_mut(items, r);
-    for item in items.iter_mut().flatten() {
-        if let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) = item {
-            if n.0.len() == 1 && n.0[0].as_ident().is_some_and(|i| ident(i) == r.alias) {
-                *n = ObjectName::from(vec![r.table.clone()]);
+/// The walk that writes an aliased target's references as its table's name (`unalias`), with the scope of each query it is in.
+struct Aliased {
+    alias: String,              // the target's alias, as SQL means it
+    table: Ident,               // the table's name, as written
+    key: String,                // the table's name, as SQL means it
+    taken: String,              // the statement's text in lower case: a new name is none of its words
+    fresh: usize,               // the last number a new name was given
+    named: bool,                // a relation of the statement is visibly named as the table
+    bare: bool,                 // the table's name stands alone somewhere (a whole row, or a column of that name)
+    params: Vec<String>,        // the lambda parameters the walk is inside, which shadow a name
+    scopes: Vec<Option<Ident>>, // per query the walk is inside: its relation named as the table, given its new name
+}
+
+impl Aliased {
+    fn delete(&mut self, d: &mut Delete) -> Result<()> {
+        let mut found = None;
+        if let Some(using) = &mut d.using {
+            self.froms(using, &mut found)?;
+        }
+        self.scopes.push(found);
+        self.walk(&mut d.selection)?;
+        self.walk(&mut d.using)?;
+        self.items(&mut d.returning)?;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn update(&mut self, u: &mut Update) -> Result<()> {
+        let mut found = None;
+        if let Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)) = &mut u.from {
+            self.froms(from, &mut found)?;
+        }
+        self.scopes.push(found);
+        self.walk(&mut u.assignments)?;
+        self.walk(&mut u.from)?;
+        self.walk(&mut u.selection)?;
+        self.items(&mut u.returning)?;
+        self.scopes.pop();
+        Ok(())
+    }
+
+    /// The relations of one FROM or USING, each visibly named as the table given its name (`factor`).
+    fn froms(&mut self, tables: &mut [TableWithJoins], found: &mut Option<Ident>) -> Result<()> {
+        for t in tables.iter_mut() {
+            self.factor(&mut t.relation, found)?;
+            for j in t.joins.iter_mut() {
+                self.factor(&mut j.relation, found)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One relation: a join's inside first, then the relation itself if its visible name is the table's (renamed, and kept in
+    /// `found`, the query's one) or the alias's (refused).
+    fn factor(&mut self, f: &mut TableFactor, found: &mut Option<Ident>) -> Result<()> {
+        if let TableFactor::NestedJoin { table_with_joins, .. } = f {
+            self.froms(std::slice::from_mut(&mut **table_with_joins), found)?;
+        }
+        let Some(shown) = visible(f) else { return Ok(()) };
+        if shown == self.alias {
+            return Err(self.shadow(&shown));
+        }
+        if shown != self.key {
+            return Ok(());
+        }
+        ensure!(found.is_none(), crate::codes::coded("42712", format!("table name \"{}\" specified more than once", self.table.value)));
+        let new = self.fresh();
+        self.named = true;
+        if let Some(slot) = alias_slot(f) {
+            match slot.as_mut() {
+                Some(a) => a.name = new.clone(),
+                None => *slot = Some(TableAlias { explicit: true, name: new.clone(), columns: vec![], at: None }),
+            }
+        }
+        *found = Some(new);
+        Ok(())
+    }
+
+    /// The next name a relation may be given: the table's name and a number, one that no word of the statement is.
+    fn fresh(&mut self) -> Ident {
+        loop {
+            self.fresh += 1;
+            let name = format!("{}_{}", self.table.value, self.fresh);
+            if !self.taken.contains(&name.to_lowercase()) {
+                let mut new = Ident::new(name);
+                new.quote_style = self.table.quote_style;
+                return new;
             }
         }
     }
-}
 
-/// Renames one alias's references to a table's name, and notes a relation of the statement that is
-/// visibly named the alias or the table (the rename would be caught by it).
-struct Renamed {
-    alias: String, // (as SQL means it)
-    table: Ident,  // (as written)
-    shadow: Option<String>,
-}
+    /// The name a qualifier of the table's name means here: the nearest query with a relation named so.
+    fn resolve(&self) -> Result<Ident> {
+        match self.scopes.iter().rev().find_map(|s| s.clone()) {
+            Some(new) => Ok(new),
+            None => Err(crate::codes::coded("42P01", format!("invalid reference to FROM-clause entry for table \"{}\": write {}, the alias it has here", self.table.value, self.alias))),
+        }
+    }
 
-impl VisitorMut for Renamed {
-    type Break = ();
+    fn shadow(&self, other: &str) -> anyhow::Error {
+        crate::codes::coded("0A000", format!("{} is the alias of {} here, and another relation of this statement is named {other}: give that one another name", self.alias, self.table.value))
+    }
 
-    fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
-        match visible(t) {
-            Some(n) if n == self.alias || n == ident(&self.table) => {
-                self.shadow = Some(n);
-                ControlFlow::Break(())
+    fn shadowed(&self, part: &Ident) -> bool {
+        let name = ident(part);
+        self.params.contains(&name)
+    }
+
+    /// One reference: the alias's `x.c` and `x.s.a` written as the table's name, the table's `t.c` (`main.t.c` too) written as
+    /// the relation's name, and a bare table name noted (`bare`).
+    fn refer(&mut self, e: &mut Expr) -> Result<()> {
+        match e {
+            Expr::Identifier(id) => {
+                if ident(id) == self.key && !self.shadowed(id) {
+                    self.bare = true;
+                }
             }
+            Expr::CompoundIdentifier(parts) => {
+                if parts.len() < 2 || self.shadowed(&parts[0]) {
+                    return Ok(());
+                }
+                let first = ident(&parts[0]);
+                if first == self.alias {
+                    parts[0] = self.table.clone();
+                } else if first == self.key {
+                    parts[0] = self.resolve()?;
+                } else if parts.len() == 3 && ident(&parts[1]) == self.key {
+                    *parts = vec![self.resolve()?, parts[2].clone()];
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A `x.*` or `t.*` (a select list's, a RETURNING's, a call's argument), written as `refer` writes a reference.
+    fn wildcard(&mut self, n: &mut ObjectName) -> Result<()> {
+        let parts: Vec<Ident> = n.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
+        match parts.as_slice() {
+            [q] if ident(q) == self.alias => *n = ObjectName::from(vec![self.table.clone()]),
+            [q] if ident(q) == self.key => *n = ObjectName::from(vec![self.resolve()?]),
+            [_, q] if ident(q) == self.key => *n = ObjectName::from(vec![self.resolve()?]),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn wildcards(&mut self, items: &mut [SelectItem]) -> Result<()> {
+        for item in items.iter_mut() {
+            if let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) = item {
+                self.wildcard(n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A RETURNING list: its wildcards, then its references.
+    fn items(&mut self, items: &mut Option<Vec<SelectItem>>) -> Result<()> {
+        if let Some(list) = items.as_mut() {
+            self.wildcards(list)?;
+        }
+        self.walk(items)
+    }
+
+    /// `n` walked with this visitor, which breaks with the refusal it makes.
+    fn walk<N: VisitMut>(&mut self, n: &mut N) -> Result<()> {
+        match crate::walk::visit_mut(n, self) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => Ok(()),
+        }
+    }
+
+    /// A call's `t.*` argument (`count(t.*)`), as `wildcard` writes it.
+    fn function(&mut self, f: &mut Function) -> Result<()> {
+        if let FunctionArguments::List(l) = &mut f.args {
+            for a in l.args.iter_mut() {
+                if let FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(n)) = a {
+                    self.wildcard(n)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VisitorMut for Aliased {
+    type Break = anyhow::Error;
+
+    fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
+        // (the query's own relations are named before its list and its expressions are read: they say which name `t.` means)
+        let mut found = None;
+        match self.froms(&mut s.from, &mut found) {
+            Ok(()) => {
+                self.scopes.push(found);
+                or_break(self.wildcards(&mut s.projection))
+            }
+            Err(e) => ControlFlow::Break(e),
+        }
+    }
+
+    fn post_visit_select(&mut self, _: &mut Select) -> ControlFlow<anyhow::Error> {
+        self.scopes.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+        // (a FROM's relations are named as their query opens; one still named so here is one this walk doesn't reach, refused)
+        match visible(f) {
+            Some(n) if n == self.alias || n == self.key => ControlFlow::Break(self.shadow(&n)),
             _ => ControlFlow::Continue(()),
         }
     }
 
-    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if let Expr::CompoundIdentifier(parts) = e {
-            if parts.len() == 2 && ident(&parts[0]) == self.alias {
-                parts[0] = self.table.clone();
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+        match e {
+            Expr::Lambda(l) => {
+                self.params.extend(lambda_params(l));
+                ControlFlow::Continue(())
             }
+            Expr::Function(f) => or_break(self.function(f)),
+            _ => ControlFlow::Continue(()),
         }
-        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<anyhow::Error> {
+        if let Expr::Lambda(l) = e {
+            let n = lambda_params(l).len();
+            self.params.truncate(self.params.len().saturating_sub(n));
+            return ControlFlow::Continue(());
+        }
+        or_break(self.refer(e))
     }
 }
 
-/// The name a relation is visible by in its statement, as SQL means it: its alias, else its table's last name part.
-fn visible(t: &TableFactor) -> Option<String> {
-    match t {
-        TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(ident(&a.name)),
+/// The name a relation is visible by in its statement, as SQL means it: its alias, else a table's last name part.
+fn visible(t: &mut TableFactor) -> Option<String> {
+    let last = match t {
         TableFactor::Table { name, .. } => name.0.last().and_then(|p| p.as_ident()).map(ident),
         _ => None,
+    };
+    match alias_slot(t)? {
+        Some(a) => Some(ident(&a.name)),
+        None => last,
+    }
+}
+
+/// The alias slot of a FROM item, which every kind of one has (empty where it has none yet).
+fn alias_slot(t: &mut TableFactor) -> Option<&mut Option<TableAlias>> {
+    match t {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => Some(alias),
     }
 }
 
@@ -5242,6 +5449,51 @@ pub(crate) fn lambda(e: &Expr) -> Option<Expr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An aliased write's references as Postgres 16 answers them, once the alias is off: each relation named as the table gets a
+    /// name of its own (`t_1`), a qualifier of the table's name with no such relation is refused (42P01), and a relation named as
+    /// the alias is refused (0A000). The statement in and the statement out, both read the same way, so only what they mean is compared.
+    #[test]
+    fn aliased_writes_name_the_table_as_postgres_does() {
+        let written = |sql: &str| -> Result<String> {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)?;
+            unalias(&mut stmts[0])?;
+            Ok(crate::text::sql(&stmts[0]))
+        };
+        for (sql, wanted) in [
+            ("DELETE FROM t AS x WHERE x.id > 1", "DELETE FROM t WHERE t.id > 1"),
+            ("UPDATE t AS x SET id = x.id + 1 WHERE x.id = 1 RETURNING x.id, x.*", "UPDATE t SET id = t.id + 1 WHERE t.id = 1 RETURNING t.id, t.*"),
+            ("UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE id = 1", "UPDATE t SET c = (SELECT t_1.c FROM t AS t_1 WHERE t_1.id = 2) WHERE id = 1"),
+            ("DELETE FROM t AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.id > x.id)", "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t AS t_1 WHERE t_1.id > t.id)"),
+            ("UPDATE t AS x SET id = 1 FROM t WHERE t.id = x.id AND t.id = 2", "UPDATE t SET id = 1 FROM t AS t_1 WHERE t_1.id = t.id AND t_1.id = 2"),
+            ("DELETE FROM t AS x USING t WHERE t.id = x.id AND t.id = 2", "DELETE FROM t USING t AS t_1 WHERE t_1.id = t.id AND t_1.id = 2"),
+            ("DELETE FROM t AS x WHERE t = 1", "DELETE FROM t WHERE t = 1"),
+            ("DELETE FROM main.t AS x WHERE x.id = 1 AND (SELECT count(*) FROM main.t WHERE main.t.id > 1) > 0", "DELETE FROM main.t WHERE t.id = 1 AND (SELECT count(*) FROM main.t AS t_1 WHERE t_1.id > 1) > 0"),
+            ("DELETE FROM t AS x WHERE x.s.a = 1", "DELETE FROM t WHERE t.s.a = 1"),
+            ("DELETE FROM t WHERE t.id > 1", "DELETE FROM t WHERE t.id > 1"),
+        ] {
+            let got = written(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            assert_eq!(got, written(wanted).unwrap(), "{sql}");
+        }
+        let refused = |sql: &str| {
+            let mut stmts = Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            let e = unalias(&mut stmts[0]).expect_err(sql);
+            (crate::codes::of(&e).to_string(), e.to_string())
+        };
+        for (sql, code, said) in [
+            ("UPDATE t AS x SET id = t.id + 1 WHERE x.id = 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("DELETE FROM t AS x WHERE t.id > 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("UPDATE t AS x SET c = 'q' RETURNING t.*", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE t.id = 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("DELETE FROM main.t AS x WHERE main.t.id = 1", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("DELETE FROM t AS x WHERE x.s.a = 1 AND t.s.a = 2", "42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"),
+            ("UPDATE t AS x SET id = 1 FROM u AS x", "0A000", "x is the alias of t here, and another relation of this statement is named x: give that one another name"),
+            ("DELETE FROM t AS x USING t WHERE t = 1", "0A000", "x is the alias of t here, and another relation of this statement is named t: give that one another name"),
+        ] {
+            let (got, text) = refused(sql);
+            assert_eq!((got.as_str(), text.as_str()), (code, said), "{sql}");
+        }
+    }
 
     /// DuckDB's PIVOT and UNPIVOT statements read as the old text pass wrote them (`reordered`), its clauses in any case,
     /// a FROM item of any kind, with a hook's form inside; and refused where it refused them, said where the parse stopped.
