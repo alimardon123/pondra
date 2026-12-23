@@ -51,8 +51,13 @@ pub use crate::table_record::Enum;
 /// step 8 PR 8c2).
 pub(crate) fn read(w: &mut crate::words::Words) -> Result<Stmt> {
     let verb = w.next().map(|v| v.word()).unwrap_or_default();
+    // (a composite, a range or a type of C's is a kind that isn't kept, and no mistake as an enum written wrong is)
+    let mut form = w.clone();
+    let as_enum = w.0.windows(2).any(|two| two[1].word() == "as" && two[0].word() == "enum"); // (the next word is the last)
+    let unkept = !as_enum && form.is("type") && form.name().is_ok();
     Ok(match crate::rules::types::read(&verb, w) {
         Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::Type(c)]),
+        Err(why) if verb == "create" => Stmt::Refused(if unkept { "0A000" } else { "42601" }, why),
         Err(why) => Stmt::Invalid(why),
     })
 }
@@ -214,6 +219,20 @@ pub async fn declared_of(lake: &Lake, name: &str) -> std::collections::HashMap<S
     let Ok((other, local)) = crate::ddl::resolve(lake, name).await else { return Default::default() };
     match other.as_deref().unwrap_or(lake).cat.meta(&table_key(&local)).await {
         Ok(Some(m)) => m.list().columns.iter().filter_map(|c| Some((c.name.clone(), one_name(c)?))).collect(),
+        _ => Default::default(),
+    }
+}
+
+/// The type of each of `name`'s columns by the one name of its Arrow type (`type_names::named`), of the tables `declared_of`
+/// tells of.
+pub async fn types_of(lake: &Lake, name: &str) -> std::collections::HashMap<String, String> {
+    let types = |m: &TableMeta| m.list().columns.iter().filter(|c| !c.dropped).map(|c| (c.name.clone(), crate::type_names::named(c.sql_type()))).collect();
+    if let Some(of) = crate::temp::entry(name, types) {
+        return of;
+    }
+    let Ok((other, local)) = crate::ddl::resolve(lake, name).await else { return Default::default() };
+    match other.as_deref().unwrap_or(lake).cat.meta(&table_key(&local)).await {
+        Ok(Some(m)) => types(&m),
         _ => Default::default(),
     }
 }

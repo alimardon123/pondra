@@ -63,7 +63,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 125. **A change to another lake's table is its leader's, with everything it reads that the leader
    can't read sent along** (`change::for_leader`: this lake's tables, files here, the session's
    temporary tables, as `__sent_N`). `harness.py across`: that lake has tables of the same names
-   with other rows, so a relation not sent reads the wrong rows.
+   with other rows, so a relation not sent reads the wrong rows. That leader carries it out as its node, so what the
+   caller may do is asked here: another table of that lake is left to it only where the caller reads all of it, and is
+   read here by the caller's grants otherwise (test: 530's).
 127. **A folder named relatively is where the node runs, made absolute** (`ddl::full`: canonical if
    it exists, otherwise absolute with `.` and `..` removed, since object stores refuse them).
    Delta and Iceberg tables written to one (`write_delta("out/x")`) and read back
@@ -135,16 +137,21 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `seq::Held`), answered once durable, so a value given out is never given again, through a
    leader's kill too. Every sequence op takes a log number of its own (`*next += 1`), which is the
    sequence's `version`: a node's block from before a change (`ALTER`, `setval`, a rename) is told
-   apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). A
-   DEFAULT's for rows of `VALUES` are taken in the rows' order before they are written (`write::whole_rows`,
-   `seq::taken`). A query's calls of one sequence take a number each, row by row, those in rows of `VALUES` too
-   (`numbers_in_turn.rs`: DataFusion runs equal calls of a step once, so two were given one number, and a `VALUES`
-   with a call in it as one-row queries at once). Rows under an ORDER BY are numbered in its order, and those a LIMIT
-   drops take none (`numbers_in_order.rs`; `tests/forms/numbers_in_turn.slt`). An identity column owns its sequence; `ALWAYS`
+    apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). A
+    DEFAULT's for rows of `VALUES` are taken in the rows' order before they are written (`write::whole_rows`,
+    `seq::taken`), and a `currval` or `lastval()` in them answers by its place among those (`seq::places`). A query's
+    calls of one sequence take a number each, row by row, those in rows of `VALUES` too
+    (`numbers_in_turn.rs`: DataFusion runs equal calls of a step once, so two were given one number, and a `VALUES`
+    with a call in it as one-row queries at once). Rows under an ORDER BY are numbered in its order, and those a LIMIT
+    drops take none (`numbers_in_order.rs`; `tests/forms/numbers_in_turn.slt`). An identity column owns its sequence,
+    which goes with it; `ALWAYS`
    refuses a value given or set at every SQL door (428C9); loading doors (JSON, Arrow, Kafka,
    Flight, `COPY`) keep a given value, as Postgres's `COPY` does. `harness.py sequences`: with the
    numbers shared, "…RESTART…" hands out the old block; "after the leader is killed…" checks no
-   value comes twice.
+   value comes twice. A transaction's `TRUNCATE … RESTART IDENTITY` numbers its rows by its own copy of
+   the counter, one such transaction at a time (`txn::restarts`), and its COMMIT carries the copy: the
+   leader moves the counter past those rows before the commit (`seq::cleared`: a stop after it leaves a
+   gap), and back to them after it, before the transaction's locks go (`txn::commit_here`).
 235. **An index is an object, never a promise of speed** (`index.rs`, `ix/{schema.name}`): `CREATE
    INDEX` keeps its definition (keys over stored column names, so a rename is followed), says in a
    notice that nothing is built (files' ranges and `CLUSTER BY` are what skip data), and shares the
@@ -285,7 +292,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `UNDROP DATABASE` takes the mark off (the server's `POST /databases/{name}/undrop`). A new database of its name lets it
    go (that CREATE's notice says so); the server's ten-minute sweep, and a branch's base's hourly one, delete it once its
    time is up, and a branch's pins keep its bases' files until then. `DROP DATABASE d PURGE` deletes it at once.
-   `cargo test --lib undrop::`
+   `dropped_by` is the statement's user from a follower too, which tells its leader who asked (`write::ddl_for`); a leader
+   takes that name from a node alone (`Principal::a_node`), never from a caller's own request.
+   `cargo test --lib undrop::`, and the sim's `what_a_followers_statement_drops_is_kept_as_its_users`
 
 498. **A change in the feed names the user whose statement made it (`_changed_by`), or NULL where its writer said none; never
    another user's** (`query::tail_by`, `change::feed`, ADR-080). The test that fails without it is
@@ -299,6 +308,27 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 504. **Every word of a write statement is carried out or refused by name (0A000)** (`rules/said.rs`): it takes each of
    sqlparser's statements apart with no `..`, so a field sqlparser learns later doesn't build until it is read. `DELETE … LIMIT 1`
    was read as `DELETE …`, and deleted every row. `cargo test --lib rules::said::`, `tests/forms/writes.slt`
+530. **A sequence is moved by the lake it is in, and a table of an attached database takes that database's numbers**
+   (`seq::Meant`, `seq::attached`). A row filled here for `b.t` has its DEFAULTs and identities by the names their sequences
+   have here (`nextval('b.public.t_id_seq')`, in full, as a schema here may be called `b` too: `seq::in_full`), so
+   `seq::next` alone finds the lake: its record, its leader (or whoever leads it for
+   the moment, `write::sequence_there`), its block, and the caller's grants on `b.t`. What fills such a row reads its DEFAULTs
+   off `seq::attached`'s entry, or through `defaults::Node::of_database`: off the plain entry, they would move this lake's
+   sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, once the
+   caller's grants here let it move each; one of this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
+   `seq::tests::another_databases_sequences`; `harness.py schemas`, "an INSERT into an attached database nobody leads…".
+535. **An `ADD COLUMN` that gives the rows there a value gives it to every row, those on their way too** (`TableMeta::filled`,
+   ADR-090). A file without the column reads as NULL in it, so a row shaped before the column came would have no value for
+   good: the entry's id of its last such column is one of the ids a write's rows are held to (`TableMeta::rule_ids`), and one shaped
+   under another is sent again or refused (40001), another engine's commit too (`adopt::Commit::filled`). The column goes into
+   the entry alone only where the table has no row with its appends held (`defaults::unwritten`), at a transaction's COMMIT too.
+   A table with rows is written again, as for `ADD PRIMARY KEY`, and none of them is lost: a row that came since the copy's
+   commit refuses the replace though the log let its segment go (`replace::written_since`), and so does another table in its place
+   (`Rewrite::of`); each run copies under a job of its
+   own, so a statement sent again finds no set of its first run's "written already", in a table that is gone (`replace::run_of`);
+   and the rows read are the lake's, not a session's temporary table's of the name (`temp::aside`).
+   `cargo test --lib an_added_columns_value`, `a_part_checked_against_other_rules_is_stale`, `a_row_written_during_a_long_copy`,
+   `an_alter_sent_again_after_its_copy`, `a_table_replaced_while_it_was_copied`, `a_table_made_again_keeps_its_own_rows`, `tests/forms/add_column.slt`
 518. **A script sent again under its job repeats nothing** (`write::run_once`, ADR-088). Every statement of a job its client named
    (`store::client_named`) leaves a mark and is asked for it before it is planned: one that changed no row, or made or altered a
    table, a mark of its own after it (`leave_mark`), since the statements after it may have written what it would now take; a

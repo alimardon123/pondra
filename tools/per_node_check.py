@@ -143,7 +143,7 @@ PROCESS = {
     "path.rs:LATE": "regexes and constants",
     "pg_json.rs:FUNCTIONS": "Postgres's JSON operators' and functions' definitions, made once: nothing of a lake",
     "pg_json_edit.rs:FUNCTIONS": "the JSON edits' definitions, made once: nothing of a lake",
-    "pg_json_sets.rs:SETS": "the JSON set functions' names and columns, built into the binary",
+    "pg_json_sets.rs:SETS": "the set functions' names and columns (JSON's and a text's), built into the binary",
     "routines.rs:SEEN": "SQL type names worked out by a session with nothing of a lake",
     "python.rs:BUSY": LOCK,
     "python.rs:CHOICE": "how many times this machine's Python was chosen (`choose`), which is the machine's: each lake's workers start again on the new one",

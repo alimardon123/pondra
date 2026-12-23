@@ -4,7 +4,7 @@ use pondra_base::sorts::Sorts;
 use crate::data_file::DataFile;
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use datafusion::common::{parsers::CompressionTypeVariant, GetExt};
+use datafusion::common::{parsers::CompressionTypeVariant, DataFusionError, GetExt};
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::datasource::file_format::{csv::CsvFormat, json::JsonFormat, parquet::ParquetFormat, FileFormat};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -19,7 +19,7 @@ use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, Sca
 use datafusion::sql::sqlparser::ast::{Expr, TableFactor, Value};
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use crate::ext_spec::{is, readable, spec, Spec};
@@ -34,7 +34,7 @@ pub fn version(spec: &Spec) -> Result<Option<i64>> {
 /// Might `sql` name files? (A cheap test, before anything is parsed.)
 pub fn mentions(sql: &str) -> bool {
     static FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)'(s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(from|join|using)\s+'|\b(read_parquet|parquet_scan|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_arrow|read_delta|read_iceberg|delta_scan|iceberg_scan)\s*\(").expect("a regex")
+        crate::text::look(r"(?i)'(s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(from|join|using)\s+'|\b(read_parquet|parquet_scan|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_arrow|read_delta|read_iceberg|delta_scan|iceberg_scan)\s*\(")
     });
     FILES.is_match(sql)
 }
@@ -725,6 +725,9 @@ pub async fn inferred(format: &dyn FileFormat, state: &dyn datafusion::catalog::
 
 /// The files' columns; files whose notes differ (pandas' metadata, each file's own) merged without them.
 async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<SchemaRef> {
+    if let Some(csv) = format.downcast_ref::<CsvFormat>() {
+        return Ok(csv_schema(csv, state, store, files).await?);
+    }
     let mut each = vec![];
     if format.get_ext() == "arrow" {
         for f in files {
@@ -744,6 +747,66 @@ async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session
         }
         r => Ok(r?),
     }
+}
+
+/// A CSV's columns, from its first records as DataFusion infers them (`CsvFormat::infer_schema`, whose reading this is), but for
+/// times that name their zone. Arrow's reader types `2024-03-01T00:00:00Z` and `2024-03-01 00:00:00+02` as a TIMESTAMP with no
+/// zone, and applies the offset: a session elsewhere then read UTC's clock as its own, hours off. A column whose sampled texts
+/// all name one is a TIMESTAMPTZ, in every session, as DuckDB has it. One where some do and some don't is text, which whatever
+/// takes it reads a value at a time (`zones::given_in`): no one type holds both, and Arrow would read those with none in UTC.
+async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> datafusion::error::Result<SchemaRef> {
+    use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
+    use datafusion::object_store::ObjectStoreExt;
+    let mut left = csv.options().schema_infer_max_rec.unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD);
+    let (mut each, mut samples) = (vec![], vec![]);
+    for f in files {
+        let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
+        let read = store.get(&f.location).await.map_err(|e| named(DataFusionError::ObjectStore(Box::new(e))))?;
+        let bytes = csv.read_to_delimited_chunks_from_stream(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed());
+        let mut lines = vec![]; // (what was read of the file, kept to be looked at again: no second request)
+        let (schema, records) = csv.infer_schema_from_stream(state, left, bytes.inspect_ok(|b| lines.push(b.clone()))).await.map_err(named)?;
+        each.push(schema);
+        samples.push(Sample { lines, records: left });
+        left -= records;
+        if left == 0 {
+            break;
+        }
+    }
+    let schema = Schema::try_merge(each)?;
+    if !schema.fields().iter().any(|f| matches!(f.data_type(), DataType::Timestamp(_, None))) {
+        return Ok(Arc::new(schema));
+    }
+    // (a date alone names no zone either)
+    let zoned = valued(csv, state, &samples, r"^(\d{4}-\d\d-\d\d([T ]\d\d:\d\d:\d\d(\.\d+)?)?)?$").await?;
+    let plain = valued(csv, state, &samples, r"^(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?[^\d.].*)?$").await?;
+    let fields: Vec<FieldRef> = schema.fields().iter().map(|f| match f.data_type() {
+        DataType::Timestamp(unit, None) if zoned.contains(f.name()) => {
+            let t = if plain.contains(f.name()) { DataType::Utf8 } else { DataType::Timestamp(*unit, Some("+00:00".into())) };
+            Arc::new(f.as_ref().clone().with_data_type(t))
+        }
+        _ => f.clone(),
+    }).collect();
+    Ok(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+}
+
+/// What was read of a CSV file to infer its columns: its bytes, in chunks that end with a line, and how many records of them
+/// at most.
+struct Sample {
+    lines: Vec<bytes::Bytes>,
+    records: usize,
+}
+
+/// The columns of a CSV's `samples` that hold a value other than those the pattern `none` takes for no value: inferred again
+/// with these as NULL, a column of nothing else has no type.
+async fn valued(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, samples: &[Sample], none: &str) -> datafusion::error::Result<HashSet<String>> {
+    let csv = CsvFormat::default().with_options(csv.options().clone()).with_null_regex(Some(none.to_string()));
+    let mut out = HashSet::new();
+    for s in samples {
+        let lines: Vec<datafusion::error::Result<bytes::Bytes>> = s.lines.iter().cloned().map(Ok).collect();
+        let (schema, _) = csv.infer_schema_from_stream(state, s.records, futures::stream::iter(lines)).await?;
+        out.extend(schema.fields().iter().filter(|f| !f.data_type().is_null()).map(|f| f.name().clone()));
+    }
+    Ok(out)
 }
 
 /// Schemas merged; when their notes differ, merged without them.
@@ -973,6 +1036,9 @@ pub fn keys(found: &[Found], spec: &Spec, hive_types: &[FieldRef], columns: &[(S
 /// its own order when they aren't the table's, `[]` when they are) as `schema`, read by DataFusion's listing tables a folder
 /// at a time, each folder's keys as its value, cast to the schema's types. Files that hold the same columns in the same
 /// order are read together; a CSV file's columns are its header's, a column it lacks NULL under `union_by_name`.
+/// A CSV's columns declared a TIMESTAMP or a DATE (`columns`, `types`) are read as texts and cast as Postgres casts them, the
+/// zone one names dropped (`leaves::spelled`): Arrow's reader moved `2024-03-01 00:00:00+02` to UTC's clock. One whose type was
+/// inferred names no zone (`csv_schema`), and stays that reader's.
 pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])], schema: &SchemaRef, spec: &Spec) -> Result<DataFrame> {
     use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig};
     use datafusion::prelude::{cast, ident, lit};
@@ -981,8 +1047,11 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     let fields: Vec<FieldRef> = schema.fields().iter().filter(|f| !folder_keys.contains(f.name())).cloned().collect();
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
     let mut in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
+    // (`columns` declares them all, `types` those it names, `"at" TIMESTAMP`, COPY INTO's among them)
     let guessed = |f: &Field| !spec.options.contains_key("columns") && !spec.options.get("types").is_some_and(|t| t.contains(&format!("{} ", crate::text::quoted(f.name()))));
+    let written = |f: &Field| spec.format == "csv" && matches!(f.data_type(), DataType::Timestamp(_, None) | DataType::Date32) && !guessed(f); // (read as the texts the file writes)
     let read_as = |f: &Field| match (spec.format.as_str(), f.data_type()) {
+        _ if written(f) => DataType::Utf8,
         ("csv", DataType::Date32) if guessed(f) => DataType::Date64, // (a DATE that the sample guessed is read with its time, which `Days` refuses: Arrow's reader drops it without a word)
         ("csv" | "json", t) if t.is_decimal() => DataType::Utf8, // (its number's text, for `file_numbers::Number`)
         ("json", t) if t.is_integer() && !guessed(f) => DataType::Utf8, // (Arrow's JSON reader cuts 1.9 to 1)
@@ -1046,7 +1115,9 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
                 (false, true) => lit(datafusion::common::ScalarValue::Null),
                 (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
             };
-            Ok(cast(value, f.data_type().clone()).alias(f.name()))
+            let value = cast(value, f.data_type().clone());
+            let value = if written(f) { crate::leaves::spelled(value, df.schema())?.data } else { value };
+            Ok(value.alias(f.name()))
         }).collect::<Result<Vec<_>>>()?;
         let df = df.select(typed)?;
         out = Some(match out {
@@ -1638,6 +1709,65 @@ mod tests {
         let err = read_files(&ctx, &[("mem:///c/b.csv", "", WHOLE)], &schema, &spec).await.unwrap().collect().await.unwrap_err();
         let refusal = crate::casts::parse_refusal(&err.to_string()).expect("the reader's refusal, in its words");
         assert_eq!(crate::codes::words(&anyhow::Error::from(refusal)), r#"invalid input syntax for type integer: "2.5""#);
+    }
+
+    /// A CSV column whose sampled times name their zone is a TIMESTAMPTZ and holds their instants; one whose times name none is
+    /// a TIMESTAMP, as before; one of both is text. A NULL says nothing, and neither does a column of anything else.
+    #[tokio::test]
+    async fn a_csv_column_of_times_that_name_their_zone_is_a_timestamptz() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{TimeUnit, TimestampSecondType};
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for (key, text) in [
+            ("z/a.csv", "at,local,both,note\n2024-03-01T00:00:00Z,2024-03-01T00:00:00,2024-03-01T00:00:00Z,x Z\n,,2024-03-01,\n2024-03-01 00:00:00+02,2024-03-01,,y+02\n"),
+            ("m/a.csv", "at\n2024-03-01T00:00:00Z\n"),
+            ("m/b.csv", "at\n2024-03-01T00:00:00\n"),
+            ("f/a.csv", "at\n2024-03-01 00:00:00.5 America/New_York\n"),
+        ] {
+            store.put(&Path::from(key), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
+        }
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let state = ctx.state();
+        let of = |at: &str| Spec { urls: vec![format!("mem:///{at}/*.csv")], format: "csv".to_string(), options: BTreeMap::new() };
+        let types = async |at: &str| {
+            let found = listed(&state, &of(at), &outside, |_| None).await.unwrap();
+            schema_of(&state, &of(at), &found).await.unwrap()
+        };
+        let zoned = |unit| DataType::Timestamp(unit, Some("+00:00".into()));
+        let schema = types("z").await;
+        let got: Vec<DataType> = schema.fields().iter().map(|f| f.data_type().clone()).collect();
+        assert_eq!(got, [zoned(TimeUnit::Second), DataType::Timestamp(TimeUnit::Second, None), DataType::Utf8, DataType::Utf8]);
+        assert_eq!(types("m").await.field(0).data_type(), &DataType::Utf8, "one file's times name a zone, the other's don't");
+        assert_eq!(types("f").await.field(0).data_type(), &zoned(TimeUnit::Millisecond));
+
+        let rows = read_files(&ctx, &[("mem:///z/a.csv", "", &[][..])], &schema, &of("z")).await.unwrap().collect().await.unwrap();
+        let at = rows[0].column(0).as_primitive::<TimestampSecondType>();
+        assert_eq!(at.iter().collect::<Vec<_>>(), [Some(1_709_251_200), None, Some(1_709_244_000)]);
+    }
+
+    /// A CSV's column declared a TIMESTAMP or a DATE keeps the time its texts write, whatever zone they name, as Postgres's cast
+    /// of such a text does (`2024-03-01 00:00:00+02` was 22:00 the day before); a text that names none reads as before.
+    #[tokio::test]
+    async fn a_csv_column_declared_a_timestamp_keeps_the_time_written() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::{Date32Type, TimeUnit, TimestampMicrosecondType};
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let text = "at,day\n2024-03-01T00:00:00+02,2024-03-01 00:00:00+02\n,\n2024-03-01 00:00:00.5 America/New_York,2024-03-01T23:30:00-05:00\n2024-03-01 00:00:00,2024-03-01\n";
+        store.put(&Path::from("w/a.csv"), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("at", DataType::Timestamp(TimeUnit::Microsecond, None), true), Field::new("day", DataType::Date32, true)]));
+        for option in ["columns", "types"] {
+            let options = BTreeMap::from([(option.to_string(), "\"at\" TIMESTAMP, \"day\" DATE".to_string())]);
+            let spec = Spec { urls: vec!["mem:///w/a.csv".to_string()], format: "csv".to_string(), options };
+            let rows = read_files(&ctx, &[("mem:///w/a.csv", "", &[][..])], &schema, &spec).await.unwrap().collect().await.unwrap();
+            let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+            let (at, day) = (rows.column(0).as_primitive::<TimestampMicrosecondType>(), rows.column(1).as_primitive::<Date32Type>());
+            const MIDNIGHT: i64 = 1_709_251_200_000_000; // (2024-03-01 00:00:00)
+            assert_eq!(at.iter().collect::<Vec<_>>(), [Some(MIDNIGHT), None, Some(MIDNIGHT + 500_000), Some(MIDNIGHT)], "{option}");
+            assert_eq!(day.iter().collect::<Vec<_>>(), [Some(19_783), None, Some(19_783), Some(19_783)], "{option}");
+        }
     }
 
     /// A name's compression ending is read as the format before it, with the compression as an option: `x.csv.gz` is gzip-ed

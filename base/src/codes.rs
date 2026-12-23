@@ -265,6 +265,76 @@ impl std::fmt::Display for Violation {
 
 impl std::error::Error for Violation {}
 
+/// What an error is about: a table, as its lake names it, and the column or the constraint of it that was broken. The Postgres
+/// port says each in a field of its own (`s t c n`), where a driver gives them to an application (psycopg's
+/// `e.diag.constraint_name`); the words every door says name them too. A refusal crosses nodes with it (`ABOUT`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct About {
+    pub table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
+    /// Another database's table: that database, as it is attached here (`there`). None: this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+}
+
+/// The header one node tells another what its refusal is about in, beside `x-pondra-sqlstate`: an `About` as JSON.
+pub const ABOUT: &str = "x-pondra-about";
+
+impl About {
+    pub fn column(table: &str, name: &str) -> About { About { table: table.into(), column: Some(name.into()), constraint: None, database: None } }
+    pub fn constraint(table: &str, name: &str) -> About { About { table: table.into(), column: None, constraint: Some(name.into()), database: None } }
+
+    /// `error`, about this: found again by `about`, its words and its code as they were.
+    pub fn on(self, error: anyhow::Error) -> anyhow::Error { anyhow::Error::new(Named { about: self, error }) }
+}
+
+/// What `e` is about, where who refused said it.
+pub fn about(e: &anyhow::Error) -> Option<&About> {
+    e.chain().find_map(|c| match (c.downcast_ref::<Named>(), c.downcast_ref::<At>()) {
+        (Some(n), _) => Some(&n.about),
+        (_, Some(a)) => about(&a.error),
+        _ => None,
+    })
+}
+
+/// `e`, a write's into a table of the database attached here as `database`: about that database's table, which a user's grants
+/// name by it (`Scope::told`), never this one's of the same name.
+pub fn there(e: anyhow::Error, database: &str) -> anyhow::Error {
+    match about(&e).cloned() {
+        Some(a) => About { database: Some(database.into()), ..a }.on(e),
+        None => e,
+    }
+}
+
+/// `e`, another node's refusal read back, about what that node said in `ABOUT` (None, or a node from before it: `e` as it is).
+pub fn about_said(e: anyhow::Error, said: Option<&[u8]>) -> anyhow::Error {
+    match said.and_then(|s| serde_json::from_slice::<About>(s).ok()) {
+        Some(about) => about.on(e),
+        None => e,
+    }
+}
+
+/// An error with what it is about. It stands in the error's chain in place of the error it carries, as `At` does.
+#[derive(Debug)]
+pub struct Named {
+    about: About,
+    error: anyhow::Error,
+}
+
+impl std::fmt::Display for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.error) } // (its first words only, as `At`)
+}
+
+impl std::error::Error for Named {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { self.error.chain().nth(1) }
+}
+
+/// Did a rule refuse a row's value (`Violation`)?
+pub fn violates(e: &anyhow::Error) -> bool { links(e).into_iter().any(|c| c.is::<Violation>()) }
+
 /// Where in its statement's own text an error stood (E1, l6/e1-plan.md): its position in characters from the text's
 /// start, the first at 1, as Postgres's `P` field counts. A door says it only where the spot is known in the text its
 /// caller sent (`parsed::located`, `statement::spanned`; a script's statement's, `placed`), and says it once, beside
@@ -442,22 +512,27 @@ fn in_text(e: &anyhow::Error, text: &str) -> Option<usize> {
 fn ats(e: &anyhow::Error) -> Vec<&At> {
     let mut out = vec![];
     for c in e.chain() {
-        if let Some(a) = c.downcast_ref::<At>() {
-            out.push(a);
-            out.extend(ats(&a.error));
+        out.extend(c.downcast_ref::<At>());
+        if let Some(e) = carried(c) {
+            out.extend(ats(e));
             break;
         }
     }
     out
 }
 
-/// `e`'s chain with an `At` read as the error it carries, so a typed error under one is still found.
+/// The error an `At` or a `Named` stands in place of.
+fn carried<'a>(c: &'a (dyn std::error::Error + 'static)) -> Option<&'a anyhow::Error> {
+    c.downcast_ref::<At>().map(|a| &a.error).or_else(|| c.downcast_ref::<Named>().map(|n| &n.error))
+}
+
+/// `e`'s chain with an `At` or a `Named` read as the error it carries, so a typed error under one is still found.
 fn links(e: &anyhow::Error) -> Vec<&(dyn std::error::Error + 'static)> {
     let mut out = vec![];
     for c in e.chain() {
-        match c.downcast_ref::<At>() {
-            Some(a) => {
-                out.extend(links(&a.error));
+        match carried(c) {
+            Some(e) => {
+                out.extend(links(e));
                 break;
             }
             None => out.push(c),
@@ -541,7 +616,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("more than one row returned by a subquery") || has("scalar subquery returned more than one row") => "21000", // cardinality_violation (`one_row::MANY`; DataFusion's and spmd's words for one that reads no outer row)
         _ if has("nextval: reached") => "2200H",                                                // sequence_generator_limit_exceeded
         _ if has("is not yet defined in this session") => "55000",                              // object_not_in_prerequisite_state
-        _ if has("is not a variable which can be viewed with 'show'") => "42704",                // undefined_object (Postgres: unrecognized configuration parameter)
+        _ if has("is not a variable which can be viewed with 'show'") || has("unrecognized configuration parameter") => "42704", // undefined_object (DataFusion's words, and Postgres's, which `SHOW my.setting` raises in SQL)
         _ if has("is a session's:") => "55000",                                                 // (a SET, BEGIN or TEMP table sent with no session: send x-pondra-session)
         _ if has("violates check constraint") => "23514",                                       // check_violation
         _ if has("violates foreign key constraint") => "23503",                                 // foreign_key_violation (a link's FAIL, carried in words: an INSERT … SELECT's)
@@ -597,7 +672,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("come in 1.0") || has("come in 1.1") || has("comes in 1.1") || has("coming in 1.1") => "0A000", // feature_not_supported (a statement 1.1 brings, or a table kept as Iceberg or Delta, refused by name where it is read as text: `kept.rs`)
         _ if has("come with extensions") || has("with vector indexes") => "0A000", // feature_not_supported (a table's format or a vector's type, kept free for 1.2 and after 1.0: `kept.rs`)
         _ if has("not supported") || has("isn't supported") || has("not implemented") || has("not yet supported") => "0A000", // feature_not_supported
-        _ if has("would have no value for it") || has(" column: it stays") || has("takes its type alone") || has("one table at a time") || has("'s last column (drop table") => "0A000", // (a node's ALTER TABLE: a column filled over rows already there, or a key, partition, TTL or order column dropped)
+        _ if has(" column: it stays") || has("one table at a time") || has("'s last column (drop table") => "0A000", // (a node's ALTER TABLE: a key, partition, TTL or order column dropped)
         _ if has("read-only") || has("read only") => "25006",                                   // read_only_sql_transaction
         _ if has("names given") => "42P10", // invalid_column_reference (a derived table's names that don't match its columns, `AS d(x, y, z)`; last, as a name of a column or table is the user's own text)
         _ => "XX000",                                                                          // internal_error
@@ -921,6 +996,7 @@ mod tests {
         assert_eq!(of("table t already exists"), "42P07");
         assert_eq!(of("multiple primary keys for table \"t\" are not allowed"), "42P16");
         assert_eq!(of("Error during planning: 'nope' is not a variable which can be viewed with 'SHOW'"), "42704");
+        assert_eq!(of("Execution error: unrecognized configuration parameter \"my.tenant\""), "42704");
         assert_eq!(of("a transaction is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>)"), "55000");
         assert_eq!(of("External error: invalid input value for enum mood: \"angry\" (its labels: 'sad', 'ok')"), "22P02"); // (a bulk INSERT's stream)
         assert_eq!(of("type \"mood\" does not exist"), "42704");
@@ -938,7 +1014,6 @@ mod tests {
         assert_eq!(of("CREATE TABLE … USING delta: tables kept as Delta come in 1.1; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)"), "0A000");
         assert_eq!(of("HALFVEC(n): half-precision vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"), "0A000");
         assert_eq!(of("a is t's last column (DROP TABLE t)"), "0A000");
-        assert_eq!(of("ALTER TABLE t ADD COLUMN d … NOT NULL, DEFAULT or an identity: the rows already there would have no value for it (add it, then UPDATE t SET d = …)"), "0A000");
         assert_eq!(of("v is a view: write to the tables it reads"), "42809");
         assert_eq!(of("t is a table"), "42809");
         assert_ne!(of("no topic t on this Pondra node: a topic is a table (CREATE TABLE t …)"), "42809"); // (said of a topic, not a name)

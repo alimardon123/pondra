@@ -31,7 +31,7 @@ async fn columns(lake: &Lake, spec: &crate::ext_names::Spec, scope: &crate::righ
 /// False: another writer made one first.
 async fn make(lake: &Lake, root: &str, columns: &[(String, String)], scope: &crate::rights::Scope) -> Result<bool> {
     let body = crate::iceberg::empty(root, columns, crate::log::now_ms()).context("a column's type has no Iceberg equivalent")?.to_string();
-    if !put_new(lake, &format!("{root}/metadata/v1.metadata.json"), body.into_bytes(), scope).await? {
+    if !crate::landing::commit(put_new(lake, &format!("{root}/metadata/v1.metadata.json"), body.into_bytes(), scope)).await? {
         return Ok(false);
     }
     let (store, hint) = crate::ext::store(lake, &format!("{root}/metadata/version-hint.text"), scope).await?;
@@ -1022,7 +1022,7 @@ mod tests {
                 let mut parts = vec![];
                 for i in 0..a.len() {
                     let one = RecordBatch::try_new(schema.clone(), vec![a.slice(i, 1)]).unwrap();
-                    let split = crate::partition::split(&own_text, vec![one]).await.unwrap();
+                    let split = crate::partition::split(&own_text, vec![one]).unwrap();
                     parts.push(split[0].0.clone());
                 }
                 let texts: Vec<String> = want.iter().map(|v| match v { Value::Null => "null".into(), Value::String(s) => s.clone(), v => v.to_string() }).collect();

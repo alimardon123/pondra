@@ -3192,7 +3192,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     if old.iter().any(|b| b.num_rows() > 0) {
         crate::views::mark_followers(lake, view).await?;
     }
-    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, old, new, &producer, false, false, None, None).await?; // (a view's rows: upserts, each side's batches made one there)
+    let (mut pending, _) = crate::change::appends(lake, seq, view, meta, old, new, &producer, false, crate::change::Looked::No, None, None).await?; // (a view's rows: upserts, each side's batches made one there)
     let progress_only = pending.is_empty();
     if progress_only {
         // (nothing came out different: only its progress moves, both parts' together)

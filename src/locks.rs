@@ -1,5 +1,6 @@
 //! Row locks, kept by the leader (ADR-067 §3–§7). A transaction's write locks the rows it changes;
 //! a write that finds a row held waits, first come first served, until its holder commits or ends.
+//! `LOCK TABLE` locks a table's name the same way (`txn::lock_tables`), which only another LOCK asks for.
 //! An autocommitted write registers as appending to its table once its locks are its own (`take`'s
 //! `flight`), and a writer that changes rows under the lake's lock closes the table first (`close`,
 //! the gate): the appends in flight land before it reads the rows, and no new one enters until it commits.
@@ -377,11 +378,12 @@ pub async fn take(node: &NodeState, lake: &Lake, owner: &str, keys: &[String], w
         };
         match asked {
             Ask::Granted => {}
-            Ask::Deadlock => return Err(coded("40P01", "deadlock detected: this write waits for a row another transaction holds, and that one waits for a row this one holds")),
+            Ask::Deadlock => return Err(coded("40P01", "deadlock detected: this statement waits for a lock another transaction holds, and that one waits for a lock this one holds")),
             Ask::Ended => return Err(coded("55P03", "its locks were let go: its transaction ended, so it takes no more")),
             Ask::Wait(_, token) if wait == Some(Duration::ZERO) => {
                 t.lock().unwrap().cancel(key, token, Instant::now()); // (its place in the queue goes: nothing waits)
-                return Err(coded("55P03", "could not obtain lock on a row: it is held by another transaction (NOWAIT)"));
+                let what = if key.contains(crate::txn::KEY_SEP) { "a row".to_string() } else { format!("relation \"{key}\"") }; // (a table's own name: `txn::lock_tables`)
+                return Err(coded("55P03", format!("could not obtain lock on {what}: it is held by another transaction (NOWAIT)")));
             }
             Ask::Wait(rx, token) => {
                 // (an appender waits for no row lock: a writer closing its table waits for this append, and this wait would
@@ -639,8 +641,8 @@ pub type Place = (Weak<Lake>, Option<Leader>, String);
 /// What a write takes its locks as (`passes`): its owner (a transaction's id, or an autocommitted write's), and the
 /// settings it was asked with. `txn`: a transaction's (its COMMIT or ROLLBACK lets the locks go); else an autocommitted
 /// write's, which registers as appending to its table once its keys are its own. `locking`: the write takes row locks at
-/// all. `committed`: READ COMMITTED, where a moved row is read again rather than refused. `wait`: `lock_timeout` (None: as
-/// long as it takes). `taken`: the owner has asked for locks, so their release is due when its statement ends. `scope`:
+/// all. `committed`: READ COMMITTED, where a moved row is read again rather than refused. `most`: the rows it changes at most,
+/// before it is its leader's to carry out (`Wide`). `wait`: `lock_timeout` (None: as long as it takes). `taken`: the owner has asked for locks, so their release is due when its statement ends. `scope`:
 /// whom the write's rows are worked out for (its statement's asker).
 pub struct Locks<'a> {
     pub app: &'a crate::app::App,
@@ -650,6 +652,7 @@ pub struct Locks<'a> {
     pub txn: bool,
     pub locking: bool,
     pub committed: bool,
+    pub most: Option<usize>,
     pub wait: Option<Duration>,
     pub taken: &'a AtomicBool,
     pub scope: &'a crate::rights::Scope,
@@ -665,8 +668,8 @@ impl Locks<'_> {
 /// The passes of a write or a locking read (ADR-067 §3, §6), the same at every door: `pass(at)` works its rows out as of
 /// commit `at` and names their keys, which are locked; if one of them changed after `at`, the pass runs again as of the
 /// commit the locks were granted at (READ COMMITTED), or the write is refused (REPEATABLE READ, 40001). With no locks
-/// (`locking` false, or a transaction's more than `LOCK_MAX` keys, which its COMMIT checks) the first pass stands; an autocommitted
-/// write of more than `LOCK_MAX` is its leader's (`Wide`). A pass that adds no key the statement doesn't
+/// (`locking` false, or a transaction's more than `LOCK_MAX` keys, which its COMMIT checks) the first pass stands; a write of more
+/// than `Locks::most` is its leader's (`Wide`). A pass that adds no key the statement doesn't
 /// hold already works its rows out under locks it has, as of the newest commit: that pass stands, and the passes end. The
 /// only cap is `LOCK_MAX`: each pass that goes on locks a key it hadn't held, and a write that needs more than that locks none. Returns the value, the commit
 /// it is good as of, and the keys locked (None: none).
@@ -687,7 +690,7 @@ where
             }
             Err(e) => return Err(e),
         };
-        if l.locking && !l.txn && keys.len() > LOCK_MAX {
+        if l.most.is_some_and(|most| keys.len() > most) {
             return Err(Wide.into());
         }
         if !l.locking || keys.is_empty() || keys.len() > LOCK_MAX {
