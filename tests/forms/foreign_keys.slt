@@ -259,9 +259,12 @@ CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON DELETE SET 
 statement error 0A000
 CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) ON UPDATE SET NULL (p))
 
-# DEFERRABLE on a FOREIGN KEY stays refused
-statement error 0A000
+# DEFERRABLE on a FOREIGN KEY is taken: it is made, and waits for COMMIT once SET CONSTRAINTS says so
+statement ok
 CREATE TABLE fb_x (id INT PRIMARY KEY, p INT REFERENCES fb_q (id) DEFERRABLE)
+
+statement ok
+DROP TABLE fb_x
 
 statement ok
 DROP TABLE fb_n

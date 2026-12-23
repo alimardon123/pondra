@@ -359,6 +359,22 @@ struct Txn {
     alone: bool,            // one write's own (`as_one`): its session's implicit block, where it has one, keeps what it owes (`owing`)
     implicit: Option<Implicit>, // the statements' of an implicit block (`together`): none to a transaction's words, and a BEGIN makes it its client's
     inserted: usize,        // the bytes of the rows its INSERTs gave it, at least those it still holds of them (`insert_room`)
+    waits: Waits,           // which DEFERRABLE keys wait for its COMMIT, as its SET CONSTRAINTS left them (`waits`)
+}
+
+/// Which DEFERRABLE keys wait for COMMIT, as this transaction's SET CONSTRAINTS left them (as each is made otherwise). A savepoint
+/// copies it. It says what a statement leaves unasked, nothing else: COMMIT works out what is owed from the rows it kept
+/// (invariant 563).
+#[derive(Clone, Default)]
+struct Waits {
+    all: Option<bool>,             // the last ALL's
+    named: BTreeMap<String, bool>, // (by `links::mark`: said since)
+}
+
+/// Does the key `mark`, made `defer`, wait for the COMMIT of this session's open transaction? Not outside one, nor in what runs at once.
+pub(crate) fn waits(mark: &str, defer: crate::table_record::Defer) -> bool {
+    use crate::table_record::Defer;
+    defer != Defer::Never && !once() && with_txn(|t| t.waits.named.get(mark).copied().or(t.waits.all).unwrap_or(defer == Defer::Deferred)).unwrap_or(false)
 }
 
 /// What an end leaves to do in its session (`After`): an open transaction's, or an implicit block's (`Block`).
@@ -581,6 +597,7 @@ struct Mark {
     kept: Kept,
     keys: BTreeMap<String, Vec<String>>, // (each keyed table's key whose rows it kept: a DROP since forgets its `ByKey`)
     sets: Option<Sets>, // (its session's settings then, if it had SET one)
+    waits: Waits,       // (which keys waited then: `Txn::waits`)
 }
 
 /// The DDL a transaction keeps until COMMIT (step 10: `kept_ddl`, `index_kept`), as one: a savepoint takes it whole and ROLLBACK
@@ -2649,7 +2666,7 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone() });
+        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone(), waits: t.waits.clone() });
         Ok(())
     })
 }
@@ -2676,10 +2693,10 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let mut then = None;
     let out = on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { tables, reads, kept, keys, sets, .. } = t.marks[i].clone();
+        let Mark { tables, reads, kept, keys, sets, waits, .. } = t.marks[i].clone();
         let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
-        (t.tables, t.reads, t.kept) = (tables, reads, kept);
+        (t.tables, t.reads, t.kept, t.waits) = (tables, reads, kept, waits);
         t.turned += 1;
         t.marks.truncate(i + 1);
         t.failed = None;
@@ -2856,7 +2873,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, again: false, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0, waits: Waits::default(),
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -3534,25 +3551,65 @@ pub fn mark_locked() {
 }
 
 /// The constraints a `SET CONSTRAINTS` names (`set::constraints`), as Postgres asks for them: each is there (42704), in its schema
-/// or in one of the session's path, and none is deferred, as none here is DEFERRABLE (42809; `rules::create` refuses one that says
-/// so). IMMEDIATE is what each is already. Read from Postgres's catalog, which has this transaction's own tables too.
+/// or in one of the session's path (every table of that name it finds), and DEFERRED of one that isn't DEFERRABLE is 42809; IMMEDIATE
+/// of one that isn't is nothing. A DEFERRABLE key is kept as waiting for COMMIT or not (`Waits`), so that COMMIT looks at the rows the
+/// transaction keeps (invariant 563); IMMEDIATE first looks at what waits now (`links::now`), as a statement would have. Outside a
+/// transaction the names are looked for, and nothing else is done. Read from Postgres's catalog, which has this transaction's own tables too.
 pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferred: bool, scope: &crate::rights::Scope) -> Result<()> {
     use crate::text::plain_lit;
+    let lone = crate::temp::here().is_none_or(|n| lone(&n)); // (no transaction to keep what waits in)
+    let mut keys: Vec<(String, crate::table_record::Defer)> = vec![]; // (each DEFERRABLE key named: its mark, and how its entry says it waits)
     for name in names {
         let full = crate::text::object(name);
         let (within, short) = match full.rsplit_once('.') {
-            Some((schema, short)) => (format!("connamespace = {}::regnamespace", plain_lit(&crate::objects::ident(schema))), short),
-            None => ("pg_table_is_visible(conrelid)".to_string(), full.as_str()),
+            Some((schema, short)) => (format!("c.connamespace = {}::regnamespace", plain_lit(&crate::objects::ident(schema))), short),
+            None => ("pg_table_is_visible(c.conrelid)".to_string(), full.as_str()),
         };
-        let found = app.query(&format!("SELECT 1 FROM pg_constraint WHERE conname = {} AND {within}", plain_lit(short)), None, scope).await?;
-        if !found.iter().any(|b| b.num_rows() > 0) {
+        let rows = app.query(&format!("SELECT c.condeferrable, n.nspname, r.relname FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE c.conname = {} AND {within}", plain_lit(short)), None, scope).await?;
+        let mut found = vec![];
+        for b in &rows {
+            let (schemas, rels) = (crate::columnar::text_arg(b.column(1))?, crate::columnar::text_arg(b.column(2))?);
+            found.extend(b.column(0).as_boolean().iter().zip(schemas).zip(rels).filter_map(|((d, s), r)| Some((d?, s?, r?))));
+        }
+        if found.is_empty() {
             return Err(crate::codes::coded("42704", format!("constraint \"{short}\" does not exist")));
         }
-        if deferred {
-            return Err(crate::codes::coded("42809", format!("constraint \"{short}\" is not deferrable")));
+        for (deferrable, schema, rel) in found {
+            if !deferrable {
+                if deferred {
+                    return Err(crate::codes::coded("42809", format!("constraint \"{short}\" is not deferrable")));
+                }
+                continue;
+            }
+            let child = crate::text::join(&schema, &rel);
+            let Some(m) = crate::links::entry(&app.lake, &child).await? else { continue };
+            if let Some(k) = m.constraints.iter().find(|k| k.name == short) {
+                keys.push((crate::links::mark(&child, &k.id), k.held.defer));
+            }
         }
     }
+    if !lone {
+        if sent_together() {
+            together(app).await?;
+        }
+        if !deferred {
+            let marks: BTreeSet<String> = keys.iter().map(|(m, _)| m.clone()).collect();
+            let chosen = |mark: &str, defer: crate::table_record::Defer| (names.is_empty() || marks.contains(mark)) && waits(mark, defer);
+            crate::links::now(&app.lake, &chosen).await?;
+        }
+        with_own(|t| match names.is_empty() {
+            true => t.waits = Waits { all: Some(deferred), named: Default::default() },
+            false => keys.iter().for_each(|(m, _)| {
+                t.waits.named.insert(m.clone(), deferred);
+            }),
+        })?;
+    }
     Ok(())
+}
+
+/// Each table the open transaction keeps rows of, with the rows it took away and the rows it put (`links::now`). None out of a transaction.
+pub(crate) fn kept_rows() -> Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)> {
+    with_txn(|t| t.tables.iter().map(|(n, c)| (n.clone(), c.old.clone(), c.new.clone())).collect()).unwrap_or_default()
 }
 
 /// `LOCK TABLE` in a mode that keeps itself out (`set::lock`): each table's name is locked for this session's transaction, as a
@@ -6247,6 +6304,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // (the rows of the tables on either side of an enforced FOREIGN KEY, and the parents its rows name: `links`)
     let (mut own, mut asks) = (crate::links::Own::new(), BTreeSet::new());
     let (mut pending, mut flown) = (vec![], crate::lake_lock::Flown::new());
+    let mut asked: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new(); // (the parents each table's rows looked up, where a DEFERRABLE key is among its links: `again` at COMMIT)
     let (mut read, mut read_as) = (BTreeMap::new(), BTreeMap::new()); // (the tables a loading door may write a row of its own into: `log::Flush::read`, and each as its checks read it)
     for (i, (name, ..)) in c.tables.iter().enumerate() {
         let (new, old) = std::mem::take(&mut rows[i]);
@@ -6384,6 +6442,9 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         // (a key made here is proved whole below: the rows of a table made here say nothing of it, its entry hasn't the key yet)
         parents.retain(|p, _| stored.links().any(|l| l.enforced && !keys.iter().any(|k| k.link.id == l.id) && l.references.as_ref().is_some_and(|(r, _)| r == p)));
         crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
+        if rules.links.iter().any(|l| l.enforced && l.held.defer != crate::table_record::Defer::Never) {
+            asked.insert(name.clone(), parents.clone());
+        }
         crate::change::read_at(&mut p, name, parents);
         pending.extend(p);
     }
@@ -6414,6 +6475,15 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     }
     let mut seen = lake.visible();
     Box::pin(let_go.check(lake, seen, &c.looked)).await?;
+    // (a DEFERRABLE key's rows may never have been looked up, `Host::waits`: every such key's, whatever the transaction said of it,
+    // as nothing it kept says which did, invariant 563. The rows of this commit's own parents count, those it takes away don't: above)
+    if !asked.is_empty() {
+        for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| l.held.defer != crate::table_record::Defer::Never && !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
+            let Some(mut all) = asked.remove(&child) else { continue };
+            crate::rules::earliest(&mut all, parents);
+            crate::change::read_at(&mut pending, &child, all);
+        }
+    }
     if !keys.is_empty() {
         crate::links::proved(lake, &keys, &let_go.own, seen).await?;
     }
@@ -7387,7 +7457,7 @@ mod tests {
         Txn {
             id: id.into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         }
     }
 
@@ -7489,7 +7559,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -7567,7 +7637,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));

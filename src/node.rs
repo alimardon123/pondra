@@ -15614,7 +15614,7 @@ mod tests {
             run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap();
             run("CREATE TABLE a (id BIGINT, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap(); // (rows appended, no key to look for)
             run("CREATE TABLE x (v BIGINT)").await.unwrap();
-            // (their links enforced by hand: no statement makes one yet, `rules::create::not_yet`)
+            // (their links enforced by hand, beside those a statement makes)
             for t in ["c", "a"] {
                 let key = crate::store::table_key(t);
                 let mut m: crate::store::TableMeta = app.lake.cat.get(&key).await.unwrap().unwrap();
@@ -22239,7 +22239,7 @@ mod tests {
     }
 
     /// SET CONSTRAINTS, as Postgres 16 answers it over constraints none of which is DEFERRABLE: IMMEDIATE is done already, DEFERRED
-    /// by name is refused, and so is a name none has. ALL DEFERRED says that nothing is.
+    /// by name is refused, and so is a name none has. ALL DEFERRED says nothing, as Postgres does.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn set_constraints_says_what_is_true_of_each() {
@@ -22255,8 +22255,7 @@ mod tests {
             assert_eq!(client.ask(sql).await, ["C SET CONSTRAINTS", "Z T"], "{sql}");
             assert!(client.prepared(sql).await.iter().any(|m| m == "C SET CONSTRAINTS"), "{sql}, prepared");
         }
-        let said = client.ask("SET CONSTRAINTS ALL DEFERRED").await;
-        assert!(said[0].starts_with("N 00000 SET CONSTRAINTS ALL DEFERRED: no constraint here is DEFERRABLE") && said[1..] == ["C SET CONSTRAINTS", "Z T"], "{said:?}");
+        assert_eq!(client.ask("SET CONSTRAINTS ALL DEFERRED").await, ["C SET CONSTRAINTS", "Z T"], "no notice: Postgres says nothing");
         client.ask("CREATE TABLE own (a INT, CONSTRAINT its_own UNIQUE (a))").await;
         assert_eq!(client.ask("SET CONSTRAINTS its_own IMMEDIATE").await, ["C SET CONSTRAINTS", "Z T"], "a table of its transaction");
         client.ask("ROLLBACK").await;

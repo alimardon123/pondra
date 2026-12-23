@@ -5,7 +5,8 @@
 //! `on`): a row whose key no parent row holds is counted, left out or refused, as its clause says; a row with a NULL in any
 //! key column passes (MATCH SIMPLE, Postgres's default); a MATCH FULL link (`Link::full`) breaks on a row whose key is part
 //! NULL, without asking its parent, and passes only an all-NULL one; and each link reads its parent once per write, through `Host::held`. Nothing
-//! here names a lake module: rules are in every build, a page's too.
+//! here names a lake module: rules are in every build, a page's too. A DEFERRABLE key whose transaction says it waits (`Host::waits`)
+//! is not asked here, so the rows it kept are checked at COMMIT (`links::again`), and a MATCH FULL half NULL is still refused now.
 //!
 //! A self-reference of a statement's rows is checked over all of them, as Postgres checks it after the statement: a bulk
 //! write that spans batches (`Host::spans`) leaves it to `write::settled`. A door's stream (Kafka, `/append`, DoPut, a COPY
@@ -95,7 +96,7 @@ pub(crate) async fn look<H: Host>(link: &Link, keys: RecordBatch, found: &mut Ex
 /// A self-reference's row held only by a row of the same batch that this link then leaves out stays (there is no second
 /// pass). A self-reference of a write that spans batches waits for `write::settled`, which checks it over all the write's
 /// rows after the table's other links, so a row that breaks both is counted or left out under the other link (only step 0
-/// is done here). The errors come before a key given twice (`keys::once`), which Postgres raises first, since its FOREIGN KEY checks
+/// is done here). A key that waits for COMMIT (`Host::waits`) asks nothing here either, but a MATCH FULL half NULL still breaks it. The errors come before a key given twice (`keys::once`), which Postgres raises first, since its FOREIGN KEY checks
 /// run after the row: accepted.
 pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch, found: &mut Expected, host: &H) -> Result<RecordBatch> {
     for link in &t.links {
@@ -109,8 +110,9 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         if link.rule.on == OnViolation::Fail && bad.contains(&true) {
             return Err(half_null(name, link));
         }
-        // (a self-reference of a write that spans batches waits for `write::settled`: its parent may be in another batch)
-        let waits = host.spans() && link.parent == name;
+        // (a self-reference of a write that spans batches waits for `write::settled`: its parent may be in another batch; or the key
+        // is one that waits for its transaction's COMMIT, which looks at the rows it kept, `links::again`)
+        let waits = (host.spans() && link.parent == name) || host.waits(name, link);
         let cand_rows: Vec<usize> = (0..n).filter(|&i| candidate[i] && !waits).collect();
         if !cand_rows.is_empty() {
             let asked = key_columns.iter().map(|c| filter(c.as_ref(), &BooleanArray::from(candidate.clone()))).collect::<Result<Vec<_>, _>>()?;

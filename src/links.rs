@@ -17,7 +17,7 @@ use crate::codes::coded;
 use crate::ddl::Ddl;
 use crate::rules::{keys, Expected, Link, Table};
 use crate::store::json;
-use crate::table_record::{Action, Constraint, Kind};
+use crate::table_record::{Action, Constraint, Held, Kind};
 use crate::store::{table_key, DataFile, Lake, TableMeta};
 use crate::text::quoted;
 use crate::write::Stmt;
@@ -74,7 +74,7 @@ pub(crate) fn takes(stored: &TableMeta, stmt: &Stmt) -> bool {
 }
 
 /// Table `name`'s entry as this statement reads it: its transaction's own, else the lake's.
-async fn entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
+pub(crate) async fn entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
     match crate::txn::own_in(lake, name) {
         Some(own) => Ok(own),
         None => lake.cat.meta(&table_key(name)).await,
@@ -398,6 +398,7 @@ impl LetGo {
                 Some((_, new)) => k.named_by(lake, keys, new).await?,
                 None => None,
             };
+            let mine = found.is_some();
             if found.is_none() {
                 let still = match from.get(&k.mark()) {
                     Some(from) => k.doubted(lake, keys, *from, at).await?,
@@ -409,8 +410,9 @@ impl LetGo {
             }
             if let Some(shown) = found {
                 return Err(match *acts {
-                    true => k.unrun(parent, self.ran.contains(parent)),
-                    false => k.still_referenced(parent, &shown),
+                    // (its own row, put in after the action ran, under a key that waits for COMMIT: run again, it would break it again)
+                    true if !(mine && self.ran.contains(parent)) => k.unrun(parent, self.ran.contains(parent)),
+                    _ => k.still_referenced(parent, &shown),
                 });
             }
         }
@@ -423,7 +425,13 @@ impl LetGo {
 /// REPEATABLE READ, else now: under READ COMMITTED a lock may have been waited for since the snapshot, and a child deleted meanwhile
 /// is no reference.)
 pub(crate) async fn after(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
-    let let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[], &Default::default()).await?;
+    let mut let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[], &Default::default()).await?;
+    // (a key that waits for COMMIT isn't asked now, but for its RESTRICT, which never waits, as in Postgres)
+    if let_go.keys.iter().any(|(_, k, ..)| crate::txn::waits(&k.mark(), k.link.held.defer)) {
+        let (stay, gone) = let_go.own.get(name).map(|(old, new)| parted(old, new)).transpose()?.unwrap_or_default();
+        let restricts = |h: &Held| (h.on_delete == Action::Restrict && !gone.is_empty()) || (h.on_update == Action::Restrict && !stay.is_empty());
+        let_go.keys.retain(|(_, k, _, acts)| *acts || restricts(&k.link.held) || !crate::txn::waits(&k.mark(), k.link.held.defer));
+    }
     let_go.check(lake, crate::txn::repeatable().unwrap_or_else(|| lake.visible()), &Default::default()).await
 }
 
@@ -483,6 +491,8 @@ pub(crate) async fn follow(app: &crate::app::App, name: &str, stored: &Arc<Table
                     } else if let Some(lost) = lost {
                         match action == Action::Restrict {
                             true => k.unnamed(lake, &parent, &lost, now()).await?,
+                            // (a NO ACTION key that waits for COMMIT is looked at there, as its rows are kept: `LetGo::check`)
+                            false if crate::txn::waits(&k.mark(), k.link.held.defer) => {}
                             false => owed.push((parent.clone(), k.clone(), lost)),
                         }
                     }
@@ -491,7 +501,8 @@ pub(crate) async fn follow(app: &crate::app::App, name: &str, stored: &Arc<Table
         }
         for (parent, k, action, keys, lost) in todo {
             let Some((meta, old, new, all)) = k.act(app, &parent, action, &keys, &mut room, by).await? else { continue };
-            // (a DEFAULT may be the very key that went; a row one of the child's checks left as it was still names it)
+            // (a DEFAULT may be the very key that went; a row one of the child's checks left as it was still names it; a SET DEFAULT's
+            // own look never waits, as in Postgres)
             if let (true, Some(lost)) = (action == Action::SetDefault || !all, lost) {
                 owed.push((parent, k.clone(), lost));
             }
@@ -548,10 +559,28 @@ pub(crate) async fn looked(lake: &Lake, rows: Vec<(String, Vec<RecordBatch>, Vec
     Ok(out)
 }
 
+/// SET CONSTRAINTS … IMMEDIATE: what this session's transaction owes the keys `chosen` picks, asked now of the rows it keeps, as a
+/// statement would have asked it: its new rows' parents, then the rows that name what it took away. 23503 as at a statement.
+pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record::Defer) -> bool + Sync)) -> Result<()> {
+    let mut own = Own::new();
+    for (name, old, new) in crate::txn::kept_rows() {
+        let Some(m) = entry(lake, &name).await?.filter(|m| m.kept_for.is_some() || holds(m) || crate::txn::names(&name)) else { continue };
+        own.insert(name, as_kept(&m, &old, &new)?);
+    }
+    // (`again` reads the parents as this session's statements do: `Node::held` takes the transaction's snapshot, and lays its rows over
+    // the parent, so a key it deleted isn't held)
+    again(lake, &own, &|child, l| chosen(&mark(child, &l.rule.id), l.held.defer)).await?;
+    let mut let_go = LetGo::of(lake, own, &[], &Default::default()).await?;
+    let_go.keys.retain(|(_, k, ..)| chosen(&k.mark(), k.link.held.defer));
+    let_go.ran = let_go.parents().into_iter().collect(); // (each statement ran its actions)
+    let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await
+}
+
 /// The rows `own` puts in tables with enforced keys, looked up again in their parents: they were sent back, as one let a key go
 /// since (`Ack::stale`). Refused as the first look refuses a row (23503); else, per table, the commit each parent was read as of.
 /// `which` (table, link) says which links to ask: a COMMIT that takes keys off must not refuse a row for one of them, which the
-/// lake's entries still have until it is in (`mark`).
+/// lake's entries still have until it is in (`mark`). Also the rows of a DEFERRABLE key that its transaction never looked up, as
+/// its key waits for COMMIT (`Host::waits`): the rows it kept are looked at here, whatever the statements said.
 pub(crate) async fn again(lake: &Lake, own: &Own, which: &(dyn Fn(&str, &Link) -> bool + Sync)) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
     let mut out = BTreeMap::new();
     for (name, (_, new)) in own {

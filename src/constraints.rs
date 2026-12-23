@@ -449,8 +449,6 @@ pub(crate) async fn links_format(lake: &Lake, enforced: bool) -> Result<()> {
 /// is left as it is. In a transaction's own statement (`txn::link_kept`) the parent is the table as the transaction has it
 /// (`txn::own_in`): one it made, altered or renamed is found, and one it dropped is not.
 pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut Constraint) -> Result<()> {
-    // (a key Pondra enforces is refused before any parent is looked for: none is taken yet, and a table made with one is not kept)
-    crate::rules::create::not_yet(c)?;
     use crate::codes::coded;
     let enforced = c.kind == Kind::ForeignKey && c.enforced;
     if enforced {
@@ -919,10 +917,13 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 (k.enforced, k.on, k.held) = (false, Some(OnViolation::Keep), Default::default());
             }
             if let Some(d) = defer {
-                ensure!(k.enforced || d == crate::table_record::Defer::Never, crate::codes::coded("0A000", "DEFERRABLE: only a FOREIGN KEY Pondra enforces may wait; say ENFORCED with it"));
+                ensure!(k.enforced || d == crate::table_record::Defer::Never, crate::codes::coded("0A000", "DEFERRABLE: only a FOREIGN KEY Pondra enforces may wait: write ENFORCED with it"));
+                // (a transaction that kept an orphan while the key could wait would COMMIT after this, where no key that never waits is looked up: its rows met another id, 40001)
+                if k.held.defer != crate::table_record::Defer::Never && d == crate::table_record::Defer::Never {
+                    k.id = uuid::Uuid::new_v4().to_string();
+                }
                 k.held.defer = d;
             }
-            crate::rules::create::not_yet(k)?; // (DEFERRABLE of an enforced key: 0A000 till it is built)
             if unenforce {
                 links_format(lake, false).await?; // (an older node would write past a link)
                 let found: Vec<crate::rules::Expect> = m.to_rules()?.links.into_iter().filter(|l| l.rule.name == name).map(|l| l.rule).collect();

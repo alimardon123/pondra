@@ -191,6 +191,10 @@ pub trait Host: Sync {
     /// self-reference's rows are checked at the statement's end, over all of them (`write::settled`), not batch by batch
     /// (`links::check`). False: each batch is the whole write (a door's batch, a change's rows: one batch each).
     fn spans(&self) -> bool { false }
+
+    /// Does `link` of table `name` wait for the COMMIT of the transaction these rows are kept in, which looks at every row it kept
+    /// (`links::again`)? False: it is looked at now.
+    fn waits(&self, _name: &str, _link: &Link) -> bool { false }
 }
 
 /// `batches` as one batch, each conformed to the first one's schema (or, where some have `_row_id`, the first of those: a new row's is
