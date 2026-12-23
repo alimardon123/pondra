@@ -116,6 +116,12 @@ pub trait Kv: crate::ledger::Charged {
     /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
     /// flush waits at are there (`App::tidy_one_off`). A store without levels never is.
     fn crowded(&self) -> bool { false }
+    /// A node follows this leader's commits (its stream was asked for): its view reads the store's manifests only, so a
+    /// writer by the log alone opens the store (`tend`). Nothing to do for the others.
+    fn followed(&self) {}
+    /// Leader, each second: what the store must do for itself. A writer by the log alone opens the store whole once its log
+    /// is long or a node follows it (`log_writer`). Nothing to do for the others.
+    async fn tend(&self) -> Result<(), Error> { Ok(()) }
     /// A writer that lives for one statement (`pondra sql`): its compactor starts now, and this waits, `cap` at
     /// most, until fewer than `below` level-0 files wait (none of its own runs long enough to start it alone). A store
     /// without levels has nothing to do.

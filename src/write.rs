@@ -5,7 +5,7 @@
 //! isn't a node reaches the leader over HTTP, through the bucket when it can't (`inbox.rs`), or
 //! leads for a moment itself when nobody does.
 use pondra_base::sorts::Sorts;
-use crate::terms::{alive, claim, holder, latest, release, wait_for, Holder};
+use crate::terms::{alive, latest, wait_for, Holder};
 use crate::log::{decode_flush, encode_flush, pack, Append, Outcome, Sequencer, Src};
 use crate::query::session_for;
 use crate::answer::schema;
@@ -4737,7 +4737,9 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
     let store = crate::store::counted(open_store(dir, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
     let mut unled = false; // (the process woken to lead the lake failed once: `inbox::NotLed`)
     loop {
-        match holder(&store, Some(node.at(dir))).await? {
+        // (a one-off writer reads the catalog's view beside its look at the holder, so it can lead on the log alone: `lead`)
+        let (held, view) = crate::cluster::look(&store, node.at(dir), one_off).await;
+        match held? {
             // (another `pondra sql` is recording: wait)
             Holder::Recording(t) => wait_for(&store, &t, Some(node.at(dir))).await,
             Holder::Led(t) => {
@@ -4771,8 +4773,9 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
                 }
             }
             Holder::Free(t) => {
-                let Some(term) = claim(&store, t.map_or(1, |t| t.n + 1), "", node.at(dir)).await? else { continue };
-                return match Box::pin(lead(dir, &store, term.n, &mut req, node)).await { // (on the heap: 63 KB, a one-off writer's alone)
+                let before = t.map_or(0, |t| t.n);
+                let Some((term, view)) = crate::cluster::claimed(&store, before, "", node.at(dir), view).await? else { continue };
+                return match Box::pin(lead(dir, &store, term.n, &mut req, node, view)).await { // (on the heap: 63 KB, a one-off writer's alone)
                     // Another one-off writer took the catalog while this one was leading (both
                     // found the lake idle). Start over with the same job: whoever wins records it
                     // once, and the rest go through them.
@@ -5084,20 +5087,37 @@ pub(crate) fn start_over(why: &str, job: &str, life: &dyn Lifecycle) -> ! {
 
 /// Nobody leads: record the write under our own term, and whatever waits in the inbox, then let go, however it ends.
 /// `req` None records nothing (`lead_only`); it is taken once the lake is ours (left for another leader if it isn't).
-async fn lead(dir: &str, store: &Store, term: u64, req: &mut Option<Request>, node: &Arc<NodeState>) -> Result<Value> {
+/// `view`: the catalog's proven view the lake opens over (`cluster::claimed`, ADR-094); None opens the store whole.
+async fn lead(dir: &str, store: &Store, term: u64, req: &mut Option<Request>, node: &Arc<NodeState>, view: Option<crate::kv::View>) -> Result<Value> {
     let marks = crate::terms::mark_every(&node.tasks, store.clone(), term);
-    let out = led(dir, term, req, node).await;
+    let (out, lake) = led(dir, term, req, node, view).await;
     marks.abort(); // (its mark stops before the term is let go, so no mark lands after it)
-    release(store, term, &node.claims).await; // the next writer or node doesn't have to wait
+    // (where its log ends, once its catalog closed whole in its time: the next writer goes on from it, `step_down`, ADR-094)
+    let log_end = match lake {
+        Some(lake) => lake.leave(Some(term)).await,
+        None => None,
+    };
+    crate::terms::step_down(store, term, &node.claims, log_end).await; // the next writer or node doesn't have to wait
     out
 }
 
-async fn led(dir: &str, term: u64, req: &mut Option<Request>, node: &Arc<NodeState>) -> Result<Value> {
-    let lake = Lake::open(dir, true, false, node.clone()).await?; // (the catalog's writer: fences any older one)
+/// `lead`'s open, recovery and work on the lake. The lake comes back with the answer, for `lead` to leave; None when it never
+/// opened, or its recovery was refused (then it is closed here, and leads nothing).
+async fn led(dir: &str, term: u64, req: &mut Option<Request>, node: &Arc<NodeState>, view: Option<crate::kv::View>) -> (Result<Value>, Option<Arc<Lake>>) {
+    let lake = match Lake::open_as(dir, view, node.clone()).await { // (the catalog's writer: fences any older one)
+        Ok(lake) => lake,
+        Err(e) => return (Err(e), None),
+    };
     if let Err(e) = crate::replica::recover(&lake, "", term, None).await {
         let _ = lake.cat.close().await; // (refused, it leads nothing: no writer of ours stays for the next leader to fence)
-        return Err(e);
+        return (Err(e), None);
     }
+    let out = led_on(lake.clone(), req, node).await;
+    (out, Some(lake))
+}
+
+/// The work of a leader on its recovered lake: the write, the inbox, and the checkpoint.
+async fn led_on(lake: Arc<Lake>, req: &mut Option<Request>, node: &Arc<NodeState>) -> Result<Value> {
     let (seq, lock) = (Sequencer::start(lake.clone(), None).await?, crate::lake_lock::LakeLock::of(&lake));
     let out = match req.take() {
         Some(r) => {

@@ -94,10 +94,10 @@ pub struct Log {
 }
 
 /// Most WAL files `log_after` reads: past this many after a snapshot, a reader opens the store instead.
-pub const LOG_FILES: usize = 32;
+pub const LOG_FILES: usize = 64;
 
 /// How many WAL files `log_after` reads at once.
-const LOG_IN_FLIGHT: usize = 16;
+const LOG_IN_FLIGHT: usize = 32;
 
 /// What the catalog's log changed after WAL file `mark`, in order: each file a flush or a writer's open made, from the file
 /// after `mark` on, read whole (`WholeWal`). None when the log cannot be laid over the snapshot: a file after `mark` is
@@ -125,7 +125,7 @@ pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Lo
         if files.iter().enumerate().any(|(i, (id, _))| *id != mark + 1 + i as u64) {
             return Ok(None);
         }
-        // (each file read whole, 16 at once, in order; a zero-byte one is a writer's fence, and is not read)
+        // (each file read whole, `LOG_IN_FLIGHT` at once, in order; a zero-byte one is a writer's fence, and is not read)
         let fetched: Vec<(u64, Bytes)> = futures::stream::iter(files)
             .map(|(id, size)| {
                 let store = store.clone();
@@ -206,6 +206,12 @@ impl Writer {
     /// compactor and garbage collector, started once the node serves, each ticking on the bucket's time of the lake at
     /// `lake` (`At::bucket_us`). `local`: a folder, where each write's WAL is flushed at once.
     pub(crate) async fn open(store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> Result<Writer, Error> {
+        Self::open_telling(store, lake, cache_dir, local, node, Arc::new(tokio::sync::watch::Sender::new(0))).await
+    }
+
+    /// `open`, with the newest manifest it writes told to `published` (`Kv::published`). A log writer that opens the store
+    /// whole hands over its own sender, so a receiver it gave out before hears the store's manifests too.
+    pub(crate) async fn open_telling(store: Store, lake: &str, cache_dir: Option<PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>, published: Arc<tokio::sync::watch::Sender<u64>>) -> Result<Writer, Error> {
         let life = node.life.clone();
         // Poll object storage rarely when idle (that's an idle writer's request bill), but often
         // enough that compaction keeps up with the checkpoints. A one-off writer (a guest that leads) lives for
@@ -227,7 +233,7 @@ impl Writer {
         // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
-        let wal = WholeWal::over(store.clone());
+        let wal = WholeWal::over_telling(store.clone(), published);
         let db = Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
         wal.publish(db.manifest().id());
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
@@ -542,7 +548,7 @@ struct WholeWal {
     put: Put, // the WAL files written through it
     told: Told,
     own: Arc<Own>,
-    published: tokio::sync::watch::Sender<u64>,
+    published: Arc<tokio::sync::watch::Sender<u64>>, // (shared: a log writer keeps its own, and hands it to the store it opens)
 }
 
 /// A follower's reader polls the bucket every `store::FOLLOWER_POLL` for the manifest after its newest, and reads SlateDB's
@@ -698,8 +704,11 @@ const WHOLE_KEPT: usize = 8 << 20; // …those kept, this many bytes at most…
 const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a replay reads a file's parts within a second
 
 impl WholeWal {
-    fn over(store: Store) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published: tokio::sync::watch::Sender::new(0) })
+    fn over(store: Store) -> Arc<WholeWal> { Self::over_telling(store, Arc::new(tokio::sync::watch::Sender::new(0))) }
+
+    /// `over`, telling `published` the newest manifest it writes.
+    fn over_telling(store: Store, published: Arc<tokio::sync::watch::Sender<u64>>) -> Arc<WholeWal> {
+        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published })
     }
 
     /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.

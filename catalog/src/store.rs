@@ -2913,6 +2913,21 @@ pub const FOLLOWER_POLL: Duration = Duration::from_secs(1);
 pub const READER_ONE_SNAPSHOT: Duration = Duration::from_secs(3600);
 
 impl Lake {
+    /// A leader's last steps, as its node stops: the snapshot (for a term, and a lake that is in the bucket; 10 s at most,
+    /// its error printed), then the catalog's close (5 s at most). Returns where the log ends when the close returned in
+    /// time: nothing of this writer's comes after that file. None otherwise.
+    pub async fn leave(&self, term: Option<u64>) -> Option<u64> {
+        if let Some(n) = term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
+            if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot(n)).await {
+                eprintln!("the catalog's snapshot at the stop: {e:#}");
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(5), self.cat.close()).await {
+            Ok(Ok(())) => self.cat.log_end(),
+            _ => None,
+        }
+    }
+
     /// `writer`: the leader. `streamed`: a follower, which also gets every commit streamed from
     /// the leader, so its own catalog view only needs the leader's checkpoints (no log replay).
     /// What opening a folder with no catalog says (a follower of a leader still making one waits).
@@ -5456,6 +5471,13 @@ impl Catalog {
 
     /// The number of its log's last file (`Kv::log_end`).
     pub fn log_end(&self) -> Option<u64> { self.kv.log_end() }
+
+    /// A node follows this leader's commits (`Kv::followed`).
+    pub fn followed(&self) { self.kv.followed() }
+
+    /// Leader, each second: what the store does for itself (`Kv::tend`); nothing for a reader. An error is returned as
+    /// `checkpoint` returns one, for the caller's loop to say.
+    pub async fn tend(&self) -> Result<()> { Ok(self.kv.tend().await?) }
 
     /// Has its own node's stop closed it (`close`)? Then a read or write that fails was cut by the stop, not gone wrong.
     pub fn closed(&self) -> bool { self.closing.load(Relaxed) }

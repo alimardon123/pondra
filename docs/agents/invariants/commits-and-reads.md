@@ -283,7 +283,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    newest, and reads the WAL files after its mark (`kv::slate::log_after`) side by side, then lays their changes over it.
    The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered
    one after another, so a one-off writer, an older release or a crashed leader's last commits are in the log whoever
-   wrote them. A gap after the mark, more than 32 files, or a merge in the log opens SlateDB as before, as does any
+   wrote them. A gap after the mark, more than 64 files, or a merge in the log opens SlateDB as before, as does any
    failure. The newest is the one with the greatest mark. The newest two are kept. Three requests, and one more a WAL
    file, where SlateDB's open waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
 531. **Whoever takes the lake's lock reads the lake with every write asked for under it before, though its asker went away**
@@ -316,3 +316,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_one_off_writer_after_a_killed_node_opens_the_store_whole`,
    `one_off_writers_fold_the_log_now_and_then`, `one_off_writes_at_the_same_moment_each_land_once`, `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `a_view_is_gone_on_from_only_where_the_leader_before_says_its_log_ends`,
    `a_one_off_writer_commits_by_the_log_and_reads_what_a_model_holds`, `the_collector_keeps_every_fence`.
+563. **Every leader starts on the catalog's log, and opens the store whole only where a follower or a long log needs it** (`cluster::claimed`,
+   `Cluster::join`, `write::lead`, `backup::take_here`, `Lake::open_as`, `Lake::leave`, `Catalog::tend`, `Catalog::followed`, ADR-096). A node that may lead reads
+   the view beside its look at the holder (`cluster::look`), and takes it with the term it claims (`proven`, as a one-off writer does: 562), so its start asks no store's manifest.
+   It opens the store whole once its log passes a multiple of 32 files (`tend`), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
+   and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop writes the snapshot and the close, and `left` with the end of the log when the close returned in time.
+   A term taken back, a term followed, and a new or unproven lake open whole, as before.
+   Tests: `a_node_starts_on_the_log_of_a_lake_left_cleanly`, `a_node_that_is_followed_opens_the_store_and_its_followers_read_every_commit`,
+   `a_node_that_started_light_and_was_killed_loses_nothing`, `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`,
+   `a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back` (src/node.rs).

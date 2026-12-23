@@ -1934,6 +1934,105 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
     }
 }
 
+/// A node that starts on a lake a one-off writer left cleanly starts on the catalog's log and not on the store: its first
+/// answer, a read and a write, reads no manifest and no compacted file of the store (ADR-096). A guest then reads every row.
+#[tokio::test(start_paused = true)]
+async fn a_node_starts_on_the_log_of_a_lake_left_cleanly() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.guest(2, "INSERT INTO t VALUES (2)", "two").await.unwrap();
+        c.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
+        let began = crate::clock::now();
+        c.start(0).await.unwrap();
+        let read = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
+        let to_answer = c.faults(0).trips(began).len();
+        assert_eq!(ids_of(&read), vec![1, 2], "seed {seed}: a node's first read\n{}", c.met());
+        c.sql(0, "INSERT INTO t VALUES (3)").await.unwrap();
+        let calls = c.faults(0).trips(began);
+        let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: the store's own files read\n{}", met(&calls));
+        println!("seed {seed}: a node's start: {to_answer} bucket calls to its first answer, {} to its write", calls.len());
+        c.stop(0);
+        c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let all = c.guest(3, "SELECT id FROM t ORDER BY id", "read all").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: a guest's read after the node\n{}", c.met());
+    }
+}
+
+/// A node that starts beside a node that leads on the log is a follower of it, and the leader opens its store whole for
+/// the follower's stream (`Catalog::followed`, ADR-096). Every node reads every write, and when the leader is killed a
+/// follower leads, with every row there.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_is_followed_opens_the_store_and_its_followers_read_every_commit() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 3);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (2)").await.unwrap();
+        c.start(1).await.unwrap();
+        c.start(2).await.unwrap();
+        c.sql(1, "INSERT INTO t VALUES (3)").await.unwrap();
+        c.sql(2, "INSERT INTO t VALUES (4)").await.unwrap();
+        let want = vec![1, 2, 3, 4];
+        for m in 0..3 {
+            c.until(&format!("member {m} reads every row"), Duration::from_secs(30), || async { c.sql(m, "SELECT id FROM t ORDER BY id").await.ok().is_some_and(|a| ids_of(&a) == want) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+        }
+        c.kill(0);
+        c.until("a follower takes over", Duration::from_secs(60), || async { c.role(1).await.as_deref() == Some("leader") || c.role(2).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+        c.until("every row after the takeover", Duration::from_secs(30), || async { c.sql(1, "SELECT id FROM t ORDER BY id").await.ok().is_some_and(|a| ids_of(&a) == want) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+    }
+}
+
+/// A node that started on the log and was killed loses nothing: its commits are in the log, so a guest and the next node read
+/// every row once, past a fold of the log (ADR-096).
+#[tokio::test(start_paused = true)]
+async fn a_node_that_started_light_and_was_killed_loses_nothing() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.start(0).await.unwrap();
+        for i in 1..=40 {
+            c.sql(0, &format!("INSERT INTO t VALUES ({i})")).await.unwrap_or_else(|e| panic!("seed {seed}: row {i}: {e:#}"));
+        }
+        c.kill(0);
+        let want: Vec<i64> = (1..=40).collect();
+        let all = c.guest(1, "SELECT id FROM t ORDER BY id", "read after the kill").await.unwrap();
+        assert_eq!(ids_of(&all), want, "seed {seed}: a guest's read after the kill\n{}", c.met());
+        c.start(1).await.unwrap();
+        let all = c.sql(1, "SELECT id FROM t ORDER BY id").await.unwrap();
+        assert_eq!(ids_of(&all), want, "seed {seed}: a node's read after the kill\n{}", c.met());
+    }
+}
+
+/// A leader that started on the log, frozen, is passed by a follower, and thawed: its later write is refused or lands once,
+/// and every row is there once (ADR-096: the store's fence and the log's numbers hold as for a node that opened the store).
+#[tokio::test(start_paused = true)]
+async fn a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (2)").await.unwrap();
+        c.start(1).await.unwrap();
+        c.until("the follower hears its leader", Duration::from_secs(10), || async { c.known(1).await == 2 }).await.unwrap();
+        c.faults(0).freeze();
+        c.until("the follower takes over", Duration::from_secs(60), || async { c.role(1).await.as_deref() == Some("leader") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        c.sql(1, "INSERT INTO t VALUES (3)").await.unwrap();
+        c.faults(0).thaw();
+        let stale = c.sql(0, "INSERT INTO t VALUES (4)").await; // (the old leader still believes it leads)
+        c.until("the old leader rejoins as a follower", Duration::from_secs(60), || async { c.role(0).await.as_deref() == Some("follower") }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        if stale.is_err() {
+            c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap(); // (refused: sent again, through the new leader)
+        }
+        let want = vec![1, 2, 3, 4];
+        c.until("every row once", Duration::from_secs(30), || async { c.sql(1, "SELECT id FROM t ORDER BY id").await.ok().is_some_and(|a| ids_of(&a) == want) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+    }
+}
+
 /// A node that committed and was killed left no `left` for its term, so the next one-off write can't prove the lake's state
 /// and opens the store whole, leaving an empty log file (the store's fence). That write's stop wrote the snapshot, so the
 /// write after it reads no manifest (ADR-094 points 1 and 2).

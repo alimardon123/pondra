@@ -236,16 +236,9 @@ impl Held {
         tr("door");
         self.abort_tasks();
         tr("tasks");
-        // (the catalog's snapshot, for a `pondra sql` read to open from: once nothing of the node's can commit, and before
-        // its writer closes; `Catalog::snapshot`)
-        if let (Some((_, n)), Some(l)) = (term, lake.filter(|l| !crate::memory_lake::in_memory(&l.url))) {
-            if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), l.cat.snapshot(*n)).await {
-                eprintln!("the catalog's snapshot at the stop: {e:#}");
-            }
-            tr("snapshot");
-        }
         // (where its log ends, once it closed whole in its time, so nothing of its writes is on its way: `step_down` tells the
-        // next leader, ADR-094)
+        // next leader, ADR-094. A leader's own last steps are `Lake::leave`: the snapshot for a `pondra sql` read to open from,
+        // then the close)
         let mut log_end = None;
         if let Some(l) = lake {
             if self.detach.get().is_some() {
@@ -254,9 +247,7 @@ impl Held {
                 crate::spawns::untracked(async move { let _ = l.cat.close().await; });
                 tr("catalog (detached)");
             } else {
-                if let Ok(Ok(())) = tokio::time::timeout(Duration::from_secs(5), l.cat.close()).await {
-                    log_end = l.cat.log_end();
-                }
+                log_end = l.leave(term.map(|(_, n)| *n)).await;
                 tr("catalog");
             }
         }
@@ -416,7 +407,7 @@ impl Node {
         let mut beside = Beside::start(&dir, guest, &here);
         let found = handover.as_ref().is_some_and(|h| h.beside == crate::lifecycle::Beside::Follow);
         let (cluster, view) = match guest {
-            None => (cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?, None),
+            None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?,
             Some(g) => cluster::Cluster::guest(&store, &dir, g, !store::served(&dir), here.clone()).await.map_err(|e| e.context(dir.clone()))?,
         };
         // (a guest that reads is a reader from here on: no log, whose history and audit lines would go to a leader it doesn't have)
@@ -454,8 +445,8 @@ impl Node {
         };
         let opened = match beside.keep(streamed).await {
             Some(lake) => lake,
-            // (one that leads for one statement: over the catalog it read, or whole: `Cluster::guest`)
-            None if leader && guest.is_some() => store::Lake::open_as(&dir, view, here.clone()).await,
+            // (a leader opens over the catalog it read beside its claim, or whole: `cluster::claimed`, ADR-096)
+            None if leader => store::Lake::open_as(&dir, view, here.clone()).await,
             None => store::Lake::open_polled(&dir, leader, streamed, poll, here.clone()).await,
         };
         let lake = match opened {
