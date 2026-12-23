@@ -724,7 +724,17 @@ impl fmt::Display for DataType {
                 if modifiers.is_empty() {
                     write!(f, "{ty}")
                 } else {
-                    write!(f, "{}({})", ty, modifiers.join(", "))
+                    // (Pondra: one given as a string is printed as one, unless it reads the same without its quotes)
+                    let bare = |m: &str| !m.is_empty() && m.chars().all(|c| c.is_alphanumeric() || "_.".contains(c));
+                    write!(f, "{ty}(")?;
+                    for (i, m) in modifiers.iter().enumerate() {
+                        let comma = if i > 0 { ", " } else { "" };
+                        match bare(m) {
+                            true => write!(f, "{comma}{m}")?,
+                            false => write!(f, "{comma}'{}'", escape_single_quote_string(m))?,
+                        }
+                    }
+                    f.write_str(")")
                 }
             }
             DataType::Enum(vals, bits) => {

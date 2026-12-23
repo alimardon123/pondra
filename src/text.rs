@@ -418,9 +418,11 @@ mod tests {
         for held in [r"\' OR true --", r"\\' OR true --", "it''s", "''", r"a\", r"\''; DROP TABLE t; --", r#"\" , 2 AS "b"#, r#"a""b"#, "é\\'\n--\\'x"] {
             let (s, d) = (held.replace('\'', "''"), held.replace('"', "\"\""));
             let sql = format!("SELECT 'é', '{s}', N'{s}' AS \"{d}\" FROM t WHERE x LIKE '{s}' ESCAPE '/' AND \"{d}\" = 'end'");
-            let first = one(&sql).unwrap_or_else(|| panic!("{sql}"));
-            let printed = first.to_string();
-            assert_eq!(one(&printed).unwrap_or_else(|| panic!("{printed}")), first, "{printed}");
+            for sql in [sql, format!("SELECT X'{}', x::number('{s}', 2)", s.replace('\\', r"\\"))] {
+                let first = one(&sql).unwrap_or_else(|| panic!("{sql}"));
+                let printed = first.to_string();
+                assert_eq!(one(&printed).unwrap_or_else(|| panic!("{printed}")), first, "{printed}");
+            }
         }
     }
 

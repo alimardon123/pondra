@@ -6524,6 +6524,10 @@ $$""")
             for door, ask in {"params": lambda: q(json.dumps({"sql": sql, "params": {"v": v}}).encode(), headers={"content-type": "application/json"}), "quotes": lambda: q(sql.replace("$v", quoted(v)))}.items():
                 if got := ask():
                     wrong[(door, sql, v)] = got[:3]
+    # (the bytes' form too: after `X'41'` the rest was a statement of its own, and took every row away)
+    said = err("SELECT current_user, X'41''; DELETE FROM words; --'")
+    if "HexStringLiteral" not in said or q("SELECT count(*) AS n FROM words") != [{"n": 1}]:
+        wrong["X'…'"] = said
     # (a string that holds SQL holds doubled quotes: its readers take it as they take any other)
     for spark, s in [("SELECT '' AS s", ""), ("SELECT 'it\\'s' AS s", "it's"), ("SELECT '\\\\\\' OR' AS s", "\\' OR")]:
         if (got := q(f"SELECT s FROM spark_sql({quoted(spark)})")) != [{"s": s}]:

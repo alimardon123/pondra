@@ -276,7 +276,7 @@ impl fmt::Display for Value {
             Value::NationalStringLiteral(v) => write!(f, "N'{}'", escape_single_quote_string(v)),
             Value::QuoteDelimitedStringLiteral(v) => v.fmt(f),
             Value::NationalQuoteDelimitedStringLiteral(v) => write!(f, "N{v}"),
-            Value::HexStringLiteral(v) => write!(f, "X'{v}'"),
+            Value::HexStringLiteral(v) => write!(f, "X'{}'", escape_escaped_string(v)), // (read with backslash escapes)
             Value::Boolean(v) => write!(f, "{v}"),
             Value::SingleQuotedByteStringLiteral(v) => write!(f, "B'{}'", escape_single_quote_string(v)),
             Value::DoubleQuotedByteStringLiteral(v) => write!(f, "B\"{}\"", escape_double_quote_string(v)),
@@ -677,7 +677,8 @@ mod tests {
             // (R''' opens a triple-quoted string here, so a raw one never starts with a quote)
             for sql in [
                 format!("SELECT '{s}', N'{s}', B'{s}', R'x{s}', \"{d}\" AS \"{d}\" FROM t WHERE x LIKE '{s}' ESCAPE '/' AND y = 'end'"),
-                format!("CREATE TABLE t (a INT COMMENT '{s}') COMMENT = '{s}'"),
+                format!("CREATE TABLE t (a INT COMMENT '{s}', b geometry('{s}', 4326, POINT)) COMMENT = '{s}'"),
+                format!("SELECT X'{}'", held.replace('\\', r"\\").replace('\'', "''")),
                 format!("COMMENT ON TABLE t IS '{s}'"),
                 format!("COPY t FROM '{s}' (NULL '{s}', QUOTE '''')"),
             ] {

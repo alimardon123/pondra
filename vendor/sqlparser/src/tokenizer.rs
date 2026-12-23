@@ -310,7 +310,7 @@ impl fmt::Display for Token {
             Token::NationalQuoteDelimitedStringLiteral(ref s) => write!(f, "N{s}"),
             Token::EscapedStringLiteral(ref s) => write!(f, "E'{}'", escape_escaped_string(s)),
             Token::UnicodeStringLiteral(ref s) => write!(f, "U&'{}'", escape_unicode_string(s)),
-            Token::HexStringLiteral(ref s) => write!(f, "X'{s}'"),
+            Token::HexStringLiteral(ref s) => write!(f, "X'{}'", escape_escaped_string(s)),
             Token::SingleQuotedByteStringLiteral(ref s) => write!(f, "B'{}'", single(s)),
             Token::TripleSingleQuotedByteStringLiteral(ref s) => write!(f, "B'''{s}'''"),
             Token::DoubleQuotedByteStringLiteral(ref s) => write!(f, "B\"{}\"", double(s)),
