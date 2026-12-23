@@ -2580,29 +2580,30 @@ async fn a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_n
         let (before, sleeper, early) = (terms().await, c.guest_faults(1), c.guest_faults(2));
         let last = c.bucket().paths("lake/catalog/wal/").await.iter().filter_map(|p| number_of(p)).max().unwrap();
         let next = format!("lake/catalog/wal/{:020}.sst", last + 1);
-        sleeper.far(TRIP);
-        early.far(TRIP); // (its calls listed: `Faults::trips`)
+        let step = Duration::from_millis(200);
+        sleeper.far(step);
+        early.far(Duration::from_secs(1)); // (its calls listed, and each slow enough to stop it between two: `Faults::trips`)
         let began = crate::clock::now();
+        let there = || async { c.bucket().paths("lake/catalog/wal/").await.contains(&next) };
         let others = async {
-            c.until("the early one looks whether the next term is free", Duration::from_secs(20), || async { early.trips(began).iter().any(|t| t.contains("cluster/term/0")) }).await?;
-            tokio::time::sleep(TRIP * 2).await; // (its look is whole)
-            early.freeze();
+            c.until("the early one asks whether the next term is free", Duration::from_secs(20), || async { early.trips(began).iter().any(|t| t.contains("cluster/term/0")) }).await?;
+            early.freeze(); // (it hears that it is, and its file waits)
             c.until("the sleeper claims", Duration::from_secs(20), || async { terms().await > before }).await?;
-            tokio::time::sleep(TRIP * trips).await; // (so much further on: each of its next steps in turn)
+            tokio::time::sleep(step * trips).await; // (so much further on: each of its next steps in turn)
             sleeper.freeze();
+            early.far(TRIP);
             early.thaw();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            c.until("the file with the log's next number", Duration::from_secs(5), there).await?;
             c.start(0).await?;
             tokio::time::sleep(Duration::from_secs(70)).await; // (past the collector's minute)
             c.sql(0, "CHECKPOINT").await?;
-            let gone = || async { !c.bucket().paths("lake/catalog/wal/").await.contains(&next) };
-            c.until("the early one's file is folded and deleted", Duration::from_secs(300), gone).await?;
+            c.until("that file folded and deleted", Duration::from_secs(300), || async { !there().await }).await?;
             sleeper.thaw();
             anyhow::Ok(())
         };
         let making = async {
-            c.until("the early one has begun its look", Duration::from_secs(20), || async { !early.trips(began).is_empty() }).await?;
-            tokio::time::sleep(TRIP * 2).await; // (its claim comes after that look)
+            c.until("the early one frozen", Duration::from_secs(20), || async { early.is_frozen() }).await?;
+            tokio::time::sleep(Duration::from_secs(2)).await; // (its last answer is in: the claim comes after that look)
             c.guest(1, "CREATE TABLE s (id BIGINT)", "slept").await
         };
         let (made, wrote, others) = tokio::join!(making, c.guest(2, "INSERT INTO t VALUES (1)", "one"), others);
