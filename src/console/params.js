@@ -71,7 +71,7 @@ export function bar(doc) {
 function given(doc, list = declared(doc.ed.value).filter(p => !p.own)) {
   doc.given = Object.fromEntries(list.filter(p => (doc.kept?.[p.name] ?? '') !== '').map(({ name }) => {
     const v = doc.kept[name].trim();
-    return [name, /^-?\d+(\.\d+)?$/.test(v) && Math.abs(+v) < 2 ** 53 ? +v : v === 'true' || v === 'false' ? v === 'true' : v];
+    return [name, /^-?\d+(\.\d+)?$/.test(v) && Math.abs(+v) < 2 ** 53 ? (v.includes('.') && v.replace(/\D/g, '').length > 15 ? { sql: v } : +v) : v === 'true' || v === 'false' ? v === 'true' : v];
   }));
 }
 
@@ -84,7 +84,7 @@ export async function hover(doc, e) {
   if (!m) { ta.title = ''; return; }
   if (Date.now() - known.at > 2000 || known.doc !== doc) { known = { at: Date.now(), doc, list: await rows('SELECT name, value, coalesce(declared, type) AS type FROM pondra.variables', sessionOf(doc)).catch(() => []) }; S.sqlVars = known.list.map(v => v.name); }
   const p = declared(ta.value).find(p => p.name === m[1]), v = known.list.find(v => v.name === m[1]);
-  ta.title = [`$${m[1]}${p?.type ? ' ' + p.type : ''}${p?.default ? ' = ' + p.default : ''}`, p?.about, v ? `Now: ${v.value ?? 'NULL'}${v.type ? ` (${v.type.toLowerCase()})` : ''}` : doc.given?.[m[1]] != null ? `Given: ${doc.given[m[1]]}` : 'Not set in this tab yet'].filter(Boolean).join('\n');
+  ta.title = [`$${m[1]}${p?.type ? ' ' + p.type : ''}${p?.default ? ' = ' + p.default : ''}`, p?.about, v ? `Now: ${v.value ?? 'NULL'}${v.type ? ` (${v.type.toLowerCase()})` : ''}` : doc.given?.[m[1]] != null ? `Given: ${doc.given[m[1]].sql ?? doc.given[m[1]]}` : 'Not set in this tab yet'].filter(Boolean).join('\n');
 }
 
 /** The tab's SQL variables, for the Variables view. */

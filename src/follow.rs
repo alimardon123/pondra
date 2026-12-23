@@ -126,9 +126,14 @@ pub(crate) async fn watchable(lake: &Lake, table: &str) -> anyhow::Result<()> {
 /// The rows of `table` committed after `after`, up to and with `upto`, as `kind` reads them.
 pub async fn read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<Vec<RecordBatch>> {
     followable(lake, table).await?;
-    match kind {
-        Kind::Rows => crate::query::tail(lake, table, after, Some(upto), false).await,
-        Kind::Changes => crate::change::feed(lake, table, after, Some(upto)).await,
+    let rows = match kind {
+        Kind::Rows => crate::query::tail(lake, table, after, Some(upto), false).await?,
+        Kind::Changes => crate::change::feed(lake, table, after, Some(upto)).await?,
+    };
+    // (each column of a type whose storage isn't text marked as it, so an answer shows its text: an INET's address)
+    match lake.cat.meta(&crate::store::table_key(table)).await? {
+        Some(m) => rows.into_iter().map(|b| m.marked(b)).collect(),
+        None => Ok(rows),
     }
 }
 

@@ -51,6 +51,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (Parquet leaves NaN out, and a NaN must not be pruned away): a second pass over every column
    cost more than the system columns' encoding. Only exact statistics count: a row group whose
    min or max is missing or cut short (strings over 64 bytes) leaves the column without a range.
+   A scan prunes by a float column's range only where no NaN can satisfy the filter, or where the file's own entry gives the range (`nans.rs`).
 66. **A keyed table's files come in generations** (one `ord` per tiering round: a file per
    partition). Compaction takes whole generations, newest back (`tier::run`), and counts them,
    not files; a keyed table is published only as one generation (`outside::publishable`); reads let
