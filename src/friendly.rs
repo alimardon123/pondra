@@ -290,6 +290,19 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Prefix(excluded_frame),
             }),
         },
+        // (`x IN ((SELECT …), y)`: sqlparser reads the list's first subquery as all of it, and refuses the comma)
+        Pass {
+            name: "friendly.in_subquery",
+            order: 57,
+            words: vec![],
+            marks: vec![&["in", "(", "("]],
+            literals: true,
+            run: Run::Parse(Parse {
+                claims: "in ((",
+                reads: &["SELECT 2 IN ((SELECT 1), 2)", "SELECT x NOT IN ((SELECT 1) + 1, 2) FROM t", "SELECT * FROM t WHERE x IN ((SELECT 1), (SELECT 2)) AND x > 0"],
+                hook: Hook::Infix { next: in_subquery_next, read: in_subquery_read, settle: |_| {} },
+            }),
+        },
         Pass {
             name: "friendly.lambda",
             order: 20,
@@ -650,6 +663,39 @@ fn in_list_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
     let not = p.parse_keyword(Keyword::NOT);
     p.next_token(); // (the IN that `in_list_next` saw)
     Some(p.parse_subexpr(IN_LIST).map(|list| negated(not, templated("array_has($_1, $_2)", &[list, left.clone()]))))
+}
+
+/// Whether the tokens ahead are `[NOT] IN ((…)` and more of a list's item after the inner parentheses: a comma, or an
+/// operator. After them the end of the list, or what goes on with a query (`UNION`, `ORDER BY`, …), is sqlparser's to read:
+/// one subquery, whose rows the list is. One look along the item's tokens, so a subquery inside it is read once.
+fn in_subquery_next(p: &Parser) -> Option<u8> {
+    let [a, b, c, d] = p.peek_tokens_ref::<4>();
+    let opens = |t: &TokenWithSpan| matches!(t.token, Token::LParen);
+    if !((word_is(a, "in") && opens(b) && opens(c)) || (word_is(a, "not") && word_is(b, "in") && opens(c) && opens(d))) {
+        return None;
+    }
+    let mut depth = 0;
+    let item = (0..).map(|n| p.peek_nth_token_no_skip(n).token).skip_while(|t| {
+        depth += match t {
+            Token::LParen => 1,
+            Token::RParen => -1,
+            _ => 0,
+        };
+        !(matches!(t, Token::EOF) || depth == 1 && matches!(t, Token::RParen))
+    });
+    let next = item.skip(1).find(|t| !matches!(t, Token::Whitespace(_)))?; // (past the item's own closing parenthesis)
+    let query = matches!(&next, Token::Word(w) if matches!(w.keyword, Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT | Keyword::MINUS | Keyword::ORDER | Keyword::LIMIT | Keyword::OFFSET | Keyword::FETCH));
+    (!query && !matches!(next, Token::RParen | Token::EOF)).then_some(IN_LIST)
+}
+
+/// `x [NOT] IN ((…) …, …)`, a list of values as sqlparser reads one whose first is no subquery.
+fn in_subquery_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    in_subquery_next(p)?;
+    let negated = p.parse_keyword(Keyword::NOT);
+    p.next_token(); // (the IN and the parenthesis that `in_subquery_next` saw)
+    p.next_token();
+    let list = p.parse_comma_separated(Parser::parse_expr).and_then(|list| p.expect_token(&Token::RParen).map(|_| list));
+    Some(list.map(|list| Expr::InList { expr: Box::new(left.clone()), list, negated }))
 }
 
 /// `found`, under NOT when `not` (`Expr::Nested`, as NOT's own is read): `[NOT] IN [list]`'s and `[NOT] GLOB`'s.

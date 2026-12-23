@@ -89,6 +89,23 @@ SELECT 2 IN [1, 2], 3 IN [1, 2], 2 NOT IN [1, 2]
 ----
 true false false
 
+# A list whose first value is a subquery, as Postgres and DuckDB read it: that value, not the whole list
+query BBBB
+SELECT 2 IN ((SELECT 1), 2), 3 IN ((SELECT 1), 2), 3 NOT IN ((SELECT 1), (SELECT 2)), 2 IN ((SELECT 1) + 1, 7)
+----
+true false true true
+
+query I
+SELECT count(*) FROM (VALUES (1), (2), (3)) AS t(a) WHERE a IN ((SELECT max(x) FROM (VALUES (1), (3)) AS u(x)), 1)
+----
+2
+
+# Each call of a FROM's function is its own, in two subqueries of one statement
+query II
+SELECT (SELECT max(g) FROM generate_series(1, 3) AS u(g)), (SELECT max(g) FROM generate_series(1, 5) AS u(g))
+----
+3 5
+
 query BBBBB
 SELECT 'pq' GLOB 'p*', 'pq' GLOB 'P*', 'a*' GLOB 'a\*', 'ab' GLOB 'a\*', 'abc' GLOB '[!x]?c'
 ----

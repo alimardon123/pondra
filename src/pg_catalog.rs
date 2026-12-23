@@ -9,7 +9,7 @@
 use crate::path::{Fam, Visible};
 use crate::pg_functions::{int_arg, text_arg, texts_out};
 use crate::rights::{names_any, Privilege};
-use crate::type_names::{arrays, format_type, pg_of, schema, PgType, TYPES};
+use crate::type_names::{arrays, format_type, pg_of, schema, PgType, TYPES, VECTOR};
 use crate::store::{Lake, TableMeta};
 use crate::users::On;
 use anyhow::Result;
@@ -407,7 +407,7 @@ fn depends(l: &Lakes) -> Vec<Vec<ScalarValue>> {
             Some((if fam == Fam::Routine { PROC } else { CLASS }, *on))
         }).collect()
     };
-    let mut rows = vec![];
+    let mut rows = vec![row(1247, VECTOR, 3079, VECTOR_EXTENSION, 0, "e")];
     for r in &l.rels {
         rows.push(row(CLASS, r.oid, 2615, schema_oid(&r.schema), 0, "n"));
         for (column, id) in &r.identity {
@@ -694,7 +694,7 @@ const CATALOG: &[(&str, u32)] = &[("pg_class", 1259), ("pg_namespace", 2615), ("
     ("pg_stat_user_tables", 12007), ("pg_stat_all_tables", 12008), ("pg_sequences", 12009), ("pg_policies", 12010), ("pg_available_extensions", 12011), ("pg_default_acl", 826),
     ("pg_db_role_setting", 2964), ("pg_aggregate", 2600), ("pg_conversion", 2607), ("pg_foreign_data_wrapper", 2328), ("pg_foreign_server", 1417), ("pg_auth_members", 1261),
     ("pg_operator", 2617), ("pg_opfamily", 2753), ("pg_amop", 2602), ("pg_amproc", 2603), ("pg_transform", 3576), ("pg_ts_config", 3602), ("pg_ts_dict", 3600), ("pg_ts_parser", 3601), ("pg_ts_template", 3764),
-    ("pg_subscription", 6100), ("pg_init_privs", 3394), ("pg_seclabel", 3596), ("pg_seclabels", 12012), ("pg_largeobject_metadata", 2995), ("pg_user_mappings", 12013), ("pg_stat_user_indexes", 12014), ("pg_stat_all_indexes", 12015)];
+    ("pg_subscription", 6100), ("pg_init_privs", 3394), ("pg_seclabel", 3596), ("pg_shseclabel", 3592), ("pg_seclabels", 12012), ("pg_largeobject_metadata", 2995), ("pg_user_mappings", 12013), ("pg_stat_user_indexes", 12014), ("pg_stat_all_indexes", 12015)];
 
 /// The rows each table holds in the log and not yet in its files. Tiering takes them within seconds,
 /// but until then a table filled a moment ago would read as empty to a tool that sizes tables by
@@ -1309,7 +1309,7 @@ fn referred<'a>(rels: &'a [Rel], name: &str) -> Option<&'a Rel> {
 fn constraint_oid(r: &Rel, c: &crate::constraints::Constraint) -> u32 { oid("cn", &format!("{}.{}.{}", r.schema, r.name, c.name)) }
 
 fn i2s(v: &[i16]) -> ScalarValue { ScalarValue::List(ScalarValue::new_list_nullable(&v.iter().map(|x| i2(*x)).collect::<Vec<_>>(), &DataType::Int16)) }
-fn texts(v: &[String]) -> ScalarValue { ScalarValue::List(ScalarValue::new_list_nullable(&v.iter().map(|x| s(x.clone())).collect::<Vec<_>>(), &DataType::Utf8)) }
+fn texts<T: Clone + Into<String>>(v: &[T]) -> ScalarValue { ScalarValue::List(ScalarValue::new_list_nullable(&v.iter().map(|x| s(x.clone())).collect::<Vec<_>>(), &DataType::Utf8)) }
 
 const OID: DataType = DataType::UInt32;
 const TEXT: DataType = DataType::Utf8;
@@ -1350,13 +1350,24 @@ fn storage(typ: u32, len: i16) -> &'static str {
 const ACL_DEFAULTS: &[(&str, &str, &str)] = &[("c", "", ""), ("r", "", "arwdDxt"), ("s", "", "rwU"), ("d", "Tc", "CTc"), ("f", "X", "X"), ("l", "U", "U"), ("L", "", "rw"), ("p", "", "sA"),
     ("n", "", "UC"), ("t", "", "C"), ("F", "", "U"), ("S", "", "U"), ("T", "U", "U")];
 
+/// The role public is owned by in Postgres since 15, `pg_database_owner`, by its fixed oid: pg_dump writes nothing of a
+/// public it finds as Postgres makes one (its owner, its privileges `PUBLIC_ACL`, its comment), and a restore of what it
+/// wrote for any other asked for a superuser.
+const DATABASE_OWNER: (u32, &str) = (6171, "pg_database_owner");
+const PUBLIC_ACL: &[&str] = &["pg_database_owner=UC/pg_database_owner", "=U/pg_database_owner"];
+
+/// The extension the `vector` type is a member of, as pgvector's is, so a dump holds no `CREATE TYPE` of it, which Postgres
+/// refuses. Its oid is among Postgres's own (under 16384), which pg_dump leaves out: a VECTOR column is a `real[]` to every
+/// client, so nothing in a dump needs pgvector where it is restored.
+const VECTOR_EXTENSION: u32 = 14_000;
+
 /// The roles `pg_roles` lists, as (oid, name, superuser, login): the session's user first, which may be no user of the
-/// lake's (a token's, such as `admin`), then the lake's other users and roles the caller may see.
+/// lake's (a token's, such as `admin`), then the lake's other users and roles the caller may see, and `DATABASE_OWNER`.
 fn role_rows(l: &Lakes) -> Vec<(u32, String, bool, bool)> {
     let row = |m: &Member| (l.role_oid(&m.name), m.name.clone(), m.superuser, m.login);
     let (own, others): (Vec<&Member>, Vec<&Member>) = l.members.iter().partition(|m| m.name == l.user);
     let own = own.first().map_or_else(|| (l.role_oid(&l.user), l.user.clone(), l.user == "admin", true), |m| row(m));
-    std::iter::once(own).chain(others.into_iter().map(row)).collect()
+    std::iter::once(own).chain(others.into_iter().map(row)).chain([(DATABASE_OWNER.0, DATABASE_OWNER.1.to_string(), false, false)]).collect()
 }
 
 fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, Arc<MemTable>)>> {
@@ -1372,7 +1383,10 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         };
     }
     add!("pg_namespace", &[("oid", OID), ("nspname", TEXT), ("nspowner", OID), ("nspacl", list(TEXT))],
-        l.schemas.iter().map(|(oid, name)| vec![o(*oid), s(name.clone()), o(owner), n()]).collect());
+        l.schemas.iter().map(|(oid, name)| match *oid {
+            2200 => vec![o(2200), s(name.clone()), o(DATABASE_OWNER.0), texts(PUBLIC_ACL)],
+            oid => vec![o(oid), s(name.clone()), o(owner), n()],
+        }).collect());
     // Relations: tables, views, materialized views, and each key's index.
     // (each table's rows are made only when the statement reads that table: any catalog query made every column's
     // rows before, 20,000 of them on a lake of 1,000 tables of 20 columns)
@@ -1450,6 +1464,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
     // COMMENT ON: a relation's (objsubid 0) and a column's (its number), all of pg_class (oid 1259).
     let mut described = vec![];
     if want("pg_description") {
+        described.push(vec![o(2200), o(2615), i4(0), s("standard public schema")]);
         for r in &l.rels {
             described.extend(r.comment.iter().map(|c| vec![o(r.oid), o(1259), i4(0), s(c.clone())]));
             described.extend(r.columns.iter().enumerate().filter_map(|(i, (c, ..))| Some(vec![o(r.oid), o(1259), i4(i as i32 + 1), s(r.comments.get(c)?.clone())])));
@@ -1658,13 +1673,14 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         out.push((KEYWORDS, table(&[("word", TEXT), ("catcode", TEXT), ("barelabel", BOOL), ("catdesc", TEXT), ("baredesc", TEXT)],
             words.into_iter().map(|(w, c, label)| vec![s(w), s(c), b(label), class(c), bare(label)]).collect())?));
     }
+    add!("pg_extension", &[("oid", OID), ("extname", TEXT), ("extowner", OID), ("extnamespace", OID), ("extrelocatable", BOOL), ("extversion", TEXT), ("extconfig", list(OID)), ("extcondition", list(TEXT))],
+        vec![vec![o(VECTOR_EXTENSION), s("vector"), o(owner), o(2200), b(true), s(env!("CARGO_PKG_VERSION")), n(), n()]]);
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
         ("pg_inherits", vec![("inhrelid", OID), ("inhparent", OID), ("inhseqno", INT4), ("inhdetachpending", BOOL)]),
         ("pg_collation", vec![("oid", OID), ("collname", TEXT), ("collnamespace", OID), ("collowner", OID), ("collprovider", TEXT), ("collisdeterministic", BOOL), ("collencoding", INT4), ("collcollate", TEXT), ("collctype", TEXT),
             ("colliculocale", TEXT), ("collicurules", TEXT), ("collversion", TEXT)]),
-        ("pg_extension", vec![("oid", OID), ("extname", TEXT), ("extowner", OID), ("extnamespace", OID), ("extrelocatable", BOOL), ("extversion", TEXT), ("extconfig", list(OID)), ("extcondition", list(TEXT))]),
         ("pg_range", vec![("rngtypid", OID), ("rngsubtype", OID), ("rngmultitypid", OID), ("rngcollation", OID), ("rngsubopc", OID), ("rngcanonical", TEXT), ("rngsubdiff", TEXT)]),
         ("pg_trigger", vec![("oid", OID), ("tgrelid", OID), ("tgparentid", OID), ("tgname", TEXT), ("tgfoid", OID), ("tgtype", INT2), ("tgenabled", TEXT), ("tgisinternal", BOOL),
             ("tgconstrrelid", OID), ("tgconstrindid", OID), ("tgconstraint", OID), ("tgdeferrable", BOOL), ("tginitdeferred", BOOL), ("tgnargs", INT2), ("tgattr", list(INT2)),
@@ -1701,6 +1717,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             ("subdisableonerr", BOOL), ("subpasswordrequired", BOOL), ("subrunasowner", BOOL), ("subconninfo", TEXT), ("subslotname", TEXT), ("subsynccommit", TEXT), ("subpublications", list(TEXT)), ("suborigin", TEXT)]),
         ("pg_init_privs", vec![("objoid", OID), ("classoid", OID), ("objsubid", INT4), ("privtype", TEXT), ("initprivs", list(TEXT))]),
         ("pg_seclabel", vec![("objoid", OID), ("classoid", OID), ("objsubid", INT4), ("provider", TEXT), ("label", TEXT)]),
+        ("pg_shseclabel", vec![("objoid", OID), ("classoid", OID), ("provider", TEXT), ("label", TEXT)]),
         ("pg_seclabels", vec![("objoid", OID), ("classoid", OID), ("objsubid", INT4), ("objtype", TEXT), ("objnamespace", OID), ("objname", TEXT), ("provider", TEXT), ("label", TEXT)]),
         ("pg_largeobject_metadata", vec![("oid", OID), ("lomowner", OID), ("lomacl", list(TEXT))]),
         ("pg_user_mappings", vec![("umid", OID), ("srvid", OID), ("srvname", TEXT), ("umuser", OID), ("usename", TEXT), ("umoptions", list(TEXT))]),
@@ -2962,7 +2979,9 @@ pub async fn register(ctx: &SessionContext, lake: &Lake, user: &str, sql: &str) 
                 l.rights.others.insert(m.name.clone(), p.scope);
             }
         }
-        l.rights.others.entry("public".into()).or_insert_with(crate::rights::Scope::nothing);
+        for none in ["public", DATABASE_OWNER.1] {
+            l.rights.others.entry(none.into()).or_insert_with(crate::rights::Scope::nothing);
+        }
     }
     if ["has_sequence_privilege", "pg_sequences"].iter().any(|w| words.contains(w)) {
         // (an attached lake's sequence moves from here too, for whoever's grants name a table of it that takes from it: `seq::may_move`)
@@ -3542,15 +3561,15 @@ fn column_name(e: &ast::Expr) -> Option<String> {
 fn vector_text(e: &ast::Expr) -> Option<ast::Expr> { expr(&format!("array_to_string({}, ' ')", crate::text::print(e))) }
 
 /// Catalog tables that are always empty here: a subquery that joins one gives no row.
-const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_inherits", "pg_collation", "pg_extension", "pg_range", "pg_trigger",
+const EMPTY: &[&str] = &["pg_publication_namespace", "pg_publication_rel", "pg_shdescription", "pg_inherits", "pg_collation", "pg_range", "pg_trigger",
     "pg_foreign_table", "pg_partitioned_table", "pg_policy", "pg_statistic_ext", "pg_publication", "pg_event_trigger", "pg_cast", "pg_policies",
     "pg_default_acl", "pg_db_role_setting", "pg_aggregate", "pg_conversion", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_available_extensions", "pg_operator", "pg_opfamily", "pg_amop", "pg_amproc",
-    "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_largeobject_metadata", "pg_user_mappings"];
+    "pg_transform", "pg_ts_config", "pg_ts_dict", "pg_ts_parser", "pg_ts_template", "pg_subscription", "pg_init_privs", "pg_seclabel", "pg_seclabels", "pg_shseclabel", "pg_largeobject_metadata", "pg_user_mappings"];
 
 /// The catalog's columns of options, privileges and settings, lists no object here has, each with the table it is of. Whole
 /// names: a user's own column may end as one of these does (`products.options`).
 const UNSET: &[(&str, &str)] = &[("reloptions", "pg_class"), ("relacl", "pg_class"), ("attoptions", "pg_attribute"), ("attfdwoptions", "pg_attribute"), ("attacl", "pg_attribute"),
-    ("nspacl", "pg_namespace"), ("typacl", "pg_type"), ("proacl", "pg_proc"), ("proconfig", "pg_proc"), ("lanacl", "pg_language"), ("datacl", "pg_database"), ("rolconfig", "pg_roles"),
+    ("typacl", "pg_type"), ("proacl", "pg_proc"), ("proconfig", "pg_proc"), ("lanacl", "pg_language"), ("datacl", "pg_database"), ("rolconfig", "pg_roles"),
     ("useconfig", "pg_user"), ("spcoptions", "pg_tablespace"), ("spcacl", "pg_tablespace"), ("setconfig", "pg_db_role_setting"), ("defaclacl", "pg_default_acl"), ("extconfig", "pg_extension"),
     ("fdwoptions", "pg_foreign_data_wrapper"), ("fdwacl", "pg_foreign_data_wrapper"), ("srvoptions", "pg_foreign_server"), ("srvacl", "pg_foreign_server"), ("ftoptions", "pg_foreign_table"),
     ("umoptions", "pg_user_mappings"), ("lomacl", "pg_largeobject_metadata")];
@@ -4667,7 +4686,7 @@ mod tests {
         // The session's user is role 10, whatever says so, and is listed once; every other it may see is by its name (`members_of`:
         // not the lake's superuser, whose role it isn't in).
         assert_eq!(column(&ctx, "SELECT concat_ws(' ', CAST(oid AS VARCHAR), rolname, CAST(rolsuper AS VARCHAR)) FROM pg_roles ORDER BY rolname").await,
-            vec![format!("{} analyst false", oid("u", "analyst")), "10 u false".to_string()]);
+            vec![format!("{} analyst false", oid("u", "analyst")), "6171 pg_database_owner false".to_string(), "10 u false".to_string()]);
         assert_eq!(column(&ctx, "SELECT DISTINCT rolname FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner UNION SELECT tableowner FROM pg_tables UNION SELECT pg_get_userbyid(10)").await, vec!["u"]);
         assert_eq!(column(&ctx, "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'analyst'").await, vec!["false"]);
         assert_eq!(column(&ctx, "SELECT usename FROM pg_user ORDER BY usename").await, vec!["u"]);

@@ -728,6 +728,9 @@ SELECT description, classoid, objoid, objsubid FROM pg_catalog.pg_description OR
 -- @ pg_dump labels
 SELECT label, provider, classoid, objoid, objsubid FROM pg_catalog.pg_seclabels ORDER BY classoid, objoid, objsubid
 
+-- @ pg_dump -Fc database's labels
+SELECT provider, label FROM pg_catalog.pg_shseclabel WHERE classoid = 'pg_catalog.pg_database'::pg_catalog.regclass AND objoid = '16384'
+
 -- @ pg_dump dumpEnumType
 PREPARE dumpEnumType(pg_catalog.oid) AS
 SELECT oid, enumlabel FROM pg_catalog.pg_enum WHERE enumtypid = $1 ORDER BY enumsortorder
