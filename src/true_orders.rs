@@ -209,7 +209,7 @@ impl PhysicalOptimizerRule for Placed {
         }
         let plan = match config.optimizer.top_down_join_key_reordering {
             true => PlanWithKeyRequirements::new_default(plan).transform_down(adjust_input_keys_ordering).data()?.plan,
-            false => plan.transform_up(|p| reorder_join_keys_to_inputs(p).map(Transformed::yes)).data()?,
+            false => crate::optimize::execs_up(plan, &mut |p| reorder_join_keys_to_inputs(p).map(Transformed::yes)).data()?,
         };
         let plan = crate::shown::each(plan, &|p| if ShownExec::is(p).is_none() { less(p, sorts) } else { Ok(None) })?;
         let placed = self.0.optimize(plan, config)?;
@@ -239,7 +239,7 @@ impl PhysicalOptimizerRule for Met {
             Ok(plan) => return Ok(plan),
             Err(e) => e,
         };
-        let sorted = plan.transform_up(sorted_below)?;
+        let sorted = crate::optimize::execs_up(plan, &mut sorted_below)?;
         match sorted.transformed {
             true => self.0.optimize(sorted.data, config).map_err(|_| refused),
             false => Err(refused),

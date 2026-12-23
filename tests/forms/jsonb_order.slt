@@ -1,0 +1,444 @@
+# JSONB values are compared, sorted and grouped by value, as Postgres does it (jsonb_order.rs). Each went by its text
+# (12-22): `doc->'n' > '10'` kept 9, and 2.0 wasn't 2.
+statement ok
+CREATE TABLE docs (id INT, doc JSONB)
+
+statement ok
+INSERT INTO docs VALUES (1, '{"n": 9}'), (2, '{"n": 18}'), (3, '{"n": "x"}'), (4, '{"n": 2.0}'), (5, '{}'), (6, '{"n": 2}'), (7, NULL), (8, '{"n": [1]}'), (9, '{"n": null}'), (10, '{"n": true}')
+
+query I
+SELECT id FROM docs WHERE doc->'n' > '10' ORDER BY id
+----
+2
+8
+10
+
+query I
+SELECT id FROM docs WHERE doc->'n' <= '9' ORDER BY id
+----
+1
+3
+4
+6
+9
+
+query I
+SELECT id FROM docs WHERE '9' < doc->'n' ORDER BY id
+----
+2
+8
+10
+
+query I
+SELECT id FROM docs WHERE doc->'n' BETWEEN '2' AND '9.0' ORDER BY id
+----
+1
+4
+6
+
+query I
+SELECT id FROM docs WHERE doc->'n' = '2' ORDER BY id
+----
+4
+6
+
+query I
+SELECT id FROM docs WHERE doc->'n' IN ('9.00', '18') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM docs WHERE doc->'n' <> '2' ORDER BY id
+----
+1
+2
+3
+8
+9
+10
+
+query I
+SELECT id FROM docs WHERE doc = '{"n": 2.00}' ORDER BY id
+----
+4
+6
+
+query I
+SELECT id FROM docs WHERE doc > '{"n": 9}' ORDER BY id
+----
+2
+8
+10
+
+query I
+SELECT id FROM docs ORDER BY doc->'n', id
+----
+9
+3
+4
+6
+1
+2
+10
+8
+5
+7
+
+query I
+SELECT id FROM docs ORDER BY doc->'n' DESC NULLS LAST, id LIMIT 4
+----
+8
+10
+2
+1
+
+query I
+SELECT id FROM docs ORDER BY doc, id
+----
+5
+9
+3
+4
+6
+1
+2
+10
+8
+7
+
+query T
+SELECT string_agg(id::text, ',' ORDER BY doc->'n' DESC, id) AS ids FROM docs WHERE id < 7
+----
+5,2,1,4,6,3
+
+query II
+SELECT id, rank() OVER (ORDER BY doc->'n') AS r FROM docs WHERE id IN (1, 2, 4, 6) ORDER BY id
+----
+1 3
+2 4
+4 1
+6 1
+
+query II
+SELECT id, count(*) OVER (PARTITION BY doc->'n') AS n FROM docs WHERE id IN (1, 2, 4, 6) ORDER BY id
+----
+1 1
+2 1
+4 2
+6 2
+
+query II
+SELECT min(id) AS id, count(*) AS n FROM docs GROUP BY doc->'n' ORDER BY 1
+----
+1 1
+2 1
+3 1
+4 2
+5 2
+8 1
+9 1
+10 1
+
+query BI
+SELECT (doc->'n' < '10') AS less, count(*) AS n FROM docs GROUP BY doc->'n' < '10' ORDER BY 1
+----
+false 3
+true 5
+NULL 2
+
+query II
+SELECT count(DISTINCT doc->'n') AS n, count(DISTINCT doc) AS docs FROM docs
+----
+7 8
+
+query I
+SELECT count(*) AS n FROM (SELECT DISTINCT doc->'n' FROM docs) q
+----
+8
+
+query T
+SELECT n FROM (SELECT doc->'n' AS n FROM docs WHERE id IN (1, 2) GROUP BY doc->'n') q WHERE n > '10'
+----
+18
+
+query II
+SELECT a.id, b.id FROM docs a JOIN docs b ON a.doc = b.doc AND a.id < b.id
+----
+4 6
+
+query II
+SELECT a.id, b.id FROM docs a JOIN docs b ON a.doc->'n' < b.doc->'n' WHERE a.id = 2 ORDER BY b.id
+----
+2 8
+2 10
+
+query I
+SELECT id FROM docs WHERE doc->'n' IN (SELECT doc->'n' FROM docs WHERE id = 6) ORDER BY id
+----
+4
+6
+
+query I
+SELECT id FROM docs WHERE doc->'n' >= ALL (SELECT doc->'n' FROM docs WHERE id IN (1, 4)) ORDER BY id
+----
+1
+2
+8
+10
+
+query IT
+SELECT id, CASE doc->'n' WHEN '2' THEN 'two' WHEN '9.0' THEN 'nine' ELSE 'other' END AS c FROM docs WHERE id < 7 ORDER BY id
+----
+1 nine
+2 other
+3 other
+4 two
+5 other
+6 two
+
+query IT
+SELECT id, nullif(doc->'n', '2')::text AS n FROM docs WHERE id IN (1, 4, 6) ORDER BY id
+----
+1 9
+4 NULL
+6 NULL
+
+query BBBBBB
+SELECT '{"a": 2}'::jsonb > '{"a": 10}'::jsonb AS a, '[1, 2]'::jsonb < '[10]'::jsonb AS b, '{}'::jsonb < '{"a": 1}'::jsonb AS c, '[]'::jsonb < 'null'::jsonb AS d, '{"b": 1, "a": 2}'::jsonb = '{"a": 2.0, "b": 1}'::jsonb AS e, '"9"'::jsonb < '10'::jsonb AS f
+----
+false false true true true true
+
+query I
+SELECT DISTINCT ON (doc->'n') id FROM docs WHERE id IN (1, 2, 4, 6) ORDER BY doc->'n', id
+----
+4
+1
+2
+
+statement error 22P02 invalid input syntax for type json
+SELECT id FROM docs WHERE doc->'n' > 'ten'
+
+statement ok
+DROP TABLE docs
+
+# (through a window's functions a jsonb stays one, and a NULL among an IN list's values too)
+statement ok
+CREATE TABLE jw(id int, d jsonb)
+
+statement ok
+INSERT INTO jw VALUES (1, '9'), (2, '18'), (3, '2.0'), (4, '2')
+
+query IBBBB
+SELECT id, lag(d) OVER (ORDER BY id) > d AS a, first_value(d) OVER (ORDER BY id) > d AS b, last_value(d) OVER (ORDER BY id) = '2'::jsonb AS c, nth_value(d, 2) OVER (ORDER BY id) > d AS e FROM jw ORDER BY id
+----
+1 NULL false false NULL
+2 false false false false
+3 true true true true
+4 false true true true
+
+query IB
+SELECT id, x > d AS a FROM (SELECT id, d, lead(d) OVER (ORDER BY id) AS x FROM jw) q ORDER BY id
+----
+1 true
+2 false
+3 false
+4 NULL
+
+query I
+SELECT id FROM jw WHERE d IN ('2.00', NULL, '18.0') ORDER BY id
+----
+2
+3
+4
+
+query ITB
+SELECT id, CASE d WHEN NULL THEN 'none' WHEN '2' THEN 'two' ELSE 'other' END AS c, d IN ('9.0', NULL) AS i FROM jw ORDER BY id
+----
+1 other true
+2 other NULL
+3 two NULL
+4 two NULL
+
+query TI
+SELECT d::text, count(*) FROM jw GROUP BY d ORDER BY d
+----
+18 1
+2 2
+9 1
+
+# (its text sorts and compares as text, `d::text` in the list being d's name in Postgres; a cast to a number as one)
+query T
+SELECT d::text AS x FROM jw ORDER BY x
+----
+18
+2
+2.0
+9
+
+query IBB
+SELECT id, d::text > '10' AS t, d > '10' AS j FROM jw ORDER BY id
+----
+1 true false
+2 true true
+3 true false
+4 true false
+
+query II
+SELECT count(DISTINCT d::text), count(DISTINCT d) FROM jw
+----
+4 3
+
+query I
+SELECT d::int AS i FROM jw WHERE id < 4 ORDER BY d::int DESC
+----
+18
+9
+2
+
+# (two reads of one column in a comparison, in a WHERE, a call, a FILTER, a CASE and a subquery)
+statement ok
+CREATE TABLE two(id int, d jsonb)
+
+statement ok
+INSERT INTO two VALUES (1, '{"n": 1, "m": 1}'), (2, '{"n": 2, "m": 5}'), (3, '{"n": 9, "m": 10}'), (4, '{"m": 3}')
+
+query I
+SELECT id FROM two WHERE d->'n' = d->'m'
+----
+1
+
+query IBBB
+SELECT id, d->'n' < d->'m' AS a, coalesce(d->'n' = d->'m', false) AS b, d->>'n' < d->>'m' AS c FROM two ORDER BY id
+----
+1 false true false
+2 true false true
+3 true false false
+4 NULL false NULL
+
+query III
+SELECT count(*) FILTER (WHERE d->'n' < d->'m'), sum(CASE WHEN d->'n' = d->'m' THEN 1 ELSE 0 END), count(nullif(d->'n', d->'m')) FROM two
+----
+2 1 2
+
+query I
+SELECT id FROM two WHERE d->'n' IN (d->'m', '9') ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM two WHERE d->'n' = (SELECT max(id)::text::jsonb FROM two WHERE d->'n' = d->'m')
+----
+1
+
+# (and in a lambda, whose body is all that follows its arrow: DuckDB's)
+query III
+SELECT len(list_filter(l, d -> d->>'n' = '1')) AS a, len(list_filter(l, LAMBDA d: d->>'n' = d->>'m')) AS b, len(list_filter(l, d -> d->>'n' = '1' OR d->>'m' = '5')) AS c FROM (SELECT ['{"n":1,"m":1}'::JSON, '{"n":2,"m":5}'::JSON] AS l) q
+----
+1 1 2
+
+query T
+SELECT list_transform(['{"n":{"k":1}}'::JSON, '{"n":{"k":2}}'::JSON], d -> d->'n'->>'k')
+----
+[1, 2]
+
+query T
+SELECT list_transform([1, 2], x -> 1 || 'a')
+----
+[1a, 1a]
+
+# (a jsonb's text under a UNION is text, whatever stands beside it)
+statement ok
+CREATE TABLE texts_of(id int, d jsonb)
+
+statement ok
+INSERT INTO texts_of VALUES (1, '{"n": 2, "m": 10}'), (2, '{"n": 2.0, "m": 5}'), (3, '{"n": 10, "m": 9}'), (4, '{"m": 3}')
+
+query T
+SELECT x FROM (SELECT (d->'n')::text AS x FROM texts_of UNION ALL SELECT 'abc') q ORDER BY x
+----
+10
+2
+2.0
+abc
+NULL
+
+query T
+SELECT (d->'n')::text AS x FROM texts_of UNION SELECT (d->'m')::text FROM texts_of ORDER BY x
+----
+10
+2
+2.0
+3
+5
+9
+NULL
+
+query II
+SELECT count(DISTINCT x), count(*) FILTER (WHERE x > '10') FROM (SELECT (d->'n')::text AS x FROM texts_of UNION ALL SELECT (d->'m')::text FROM texts_of) q
+----
+6 5
+
+# (a CASE or a COALESCE of jsonb is one: compared, sorted, grouped and chosen from by its value)
+query I
+SELECT id FROM texts_of WHERE coalesce(d->'n', d->'m') > '3' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM texts_of WHERE CASE WHEN id = 1 THEN d->'m' ELSE d->'n' END > '3' ORDER BY id
+----
+1
+3
+
+query IT
+SELECT id, coalesce(d->'n', '3') AS c FROM texts_of ORDER BY c DESC, id
+----
+3 10
+4 3
+1 2
+2 2.0
+
+query I
+SELECT count(*) FROM texts_of GROUP BY coalesce(d->'n', '2') ORDER BY 1
+----
+1
+3
+
+query ITTT
+SELECT id, greatest(d->'n', d->'m') AS g, least(d->'n', d->'m', '4') AS l, nullif(d->'n', '2') AS n FROM texts_of ORDER BY g, id
+----
+4 3 3 NULL
+2 5 2.0 NULL
+1 10 2 NULL
+3 10 4 10
+
+query T
+SELECT coalesce(d->'k', '{"b":1,"a":2}') AS c FROM texts_of WHERE id = 1
+----
+{"a": 2, "b": 1}
+
+statement error 22P02 invalid input syntax for type json
+SELECT coalesce(d->'k', 'none') FROM texts_of
+
+# (a JSON number is a number to an integer's cast, rounded as a numeric is)
+query II
+SELECT (d->'n')::int AS i, ('-2.5'::jsonb)::bigint AS r FROM texts_of WHERE id = 2
+----
+2 -3
+
+# (`->` and `->>` before ANY and ALL)
+query I
+SELECT id FROM texts_of WHERE d->>'n' = ANY(ARRAY['2', '10']) ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM texts_of WHERE d->>'n' <> ALL(ARRAY['2', '10']) ORDER BY id
+----
+2
+
+statement ok
+DROP TABLE texts_of

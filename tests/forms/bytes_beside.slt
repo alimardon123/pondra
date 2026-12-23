@@ -1,0 +1,49 @@
+# A quoted text beside a BYTEA is bytes as Postgres writes them, `'\x00ff'`, in every comparison, in IN, BETWEEN, `||` and
+# CASE. DuckDB writes these `'\x00\xFF'`, and reads the text's own characters, so Postgres's reading is ours. Postgres 16's answers.
+statement ok
+CREATE TABLE bt (i INT, b BYTEA)
+
+statement ok
+INSERT INTO bt VALUES (1, '\x00ff'), (2, 'abc'), (3, NULL), (4, '\x01')
+
+query IT
+SELECT i, encode(b, 'hex') FROM bt ORDER BY i
+----
+1 00ff
+2 616263
+3 NULL
+4 01
+
+query IBBBBBBBB
+SELECT i, b = '\x00ff', '\x00ff' <> b, b < '\x01', b IS DISTINCT FROM '\x00ff', b IN ('\x00ff', '\x01'), b NOT IN ('\x00ff'), b BETWEEN '\x00' AND '\x01', b = 'abc' FROM bt ORDER BY i
+----
+1 true false true false true false true false
+2 false true false true false true false true
+3 NULL NULL NULL true NULL NULL NULL NULL
+4 false true false true true true true false
+
+query I
+SELECT i FROM bt WHERE b = '\x00ff' OR b = '\x01' ORDER BY i
+----
+1
+4
+
+query ITTTTT
+SELECT i, encode(b || '\xff', 'hex'), encode('\xff' || b, 'hex'), encode(CASE WHEN b IS NULL THEN '\x00ff' ELSE b END, 'hex'), CASE b WHEN '\x01' THEN 'one' ELSE 'other' END, encode(COALESCE(b, '\x02'), 'hex') FROM bt ORDER BY i
+----
+1 00ffff ff00ff 00ff other 00ff
+2 616263ff ff616263 616263 other 616263
+3 NULL NULL 00ff other 02
+4 01ff ff01 01 one 01
+
+query TT
+SELECT encode(('{"\\x00ff",abc}'::bytea[])[1], 'hex'), encode(('{"\\x00ff",abc}'::bytea[])[2], 'hex')
+----
+00ff 616263
+
+statement error 22023 invalid hexadecimal digit: "z"
+SELECT i FROM bt WHERE b = '\xzz'
+
+statement ok
+DROP TABLE bt
+

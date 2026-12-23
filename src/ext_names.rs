@@ -117,8 +117,8 @@ pub fn table(t: &TableFactor, formats: &[FormatAdded]) -> Result<Option<String>>
 }
 
 /// The name a FROM's files go by where it gives them none, as DuckDB has it: a file's own up to its first dot
-/// (`'sales/Orders.v2.csv'` is `orders`), a reader's (`read_csv(…)` is `read_csv`), a table's of an attached catalog. None for a
-/// pattern of files, which DuckDB gives no name either, and for what isn't files.
+/// (`'sales/Orders.v2.csv'` is `orders`), a pattern of files as it is written (`"sales/*.csv"`), a reader's (`read_csv(…)` is
+/// `read_csv`), a table's of an attached catalog. None for what isn't files.
 pub(crate) fn called(t: &TableFactor, outside: &[(String, Attached)], formats: &[FormatAdded]) -> Option<String> {
     let TableFactor::Table { name, args, alias: None, .. } = t else { return None };
     match &name.0[..] {
@@ -128,9 +128,12 @@ pub(crate) fn called(t: &TableFactor, outside: &[(String, Attached)], formats: &
         }
         [file] => {
             let file = &file.as_ident().filter(|i| i.quote_style == Some('\''))?.value;
+            if glob_at(file).is_some() {
+                return Some(file.clone());
+            }
             let path = path_of(file);
             let own = path.trim_end_matches('/').rsplit('/').next()?.split('.').next()?;
-            (glob_at(file).is_none() && !own.is_empty()).then(|| own.to_string())
+            (!own.is_empty()).then(|| own.to_string())
         }
         [catalog, .., t] if args.is_none() => {
             let catalog = crate::text::ident(catalog.as_ident()?);
@@ -714,8 +717,13 @@ fn blanks_as_text(s: SchemaRef) -> SchemaRef {
     Arc::new(Schema::new_with_metadata(s.fields().iter().map(text).collect::<Vec<_>>(), s.metadata().clone()))
 }
 
-/// The files' columns; files whose notes differ (pandas' metadata, each file's own) merged without them.
+/// The files' columns (`column_types::outside`), as `noted` reads them.
 pub async fn inferred(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<SchemaRef> {
+    Ok(crate::column_types::outside(noted(format, state, store, files).await?))
+}
+
+/// The files' columns; files whose notes differ (pandas' metadata, each file's own) merged without them.
+async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<SchemaRef> {
     let mut each = vec![];
     if format.get_ext() == "arrow" {
         for f in files {

@@ -66,6 +66,8 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, substrings()); // (SUBSTRING of bytes too)
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::intervals::planner()); // (n * INTERVAL '37 seconds')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(NullConcat)); // (NULL || NULL)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::duck_lists::operators())); // (tags @> ARRAY['a'], tags && ARRAY['a'])
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::quoted::Quoted)); // (ok = 'yes', at + '1 day')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
@@ -272,14 +274,14 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::file_formats::FileFormats>().add(&crate::file_formats::parquet::PARQUET); // (a table's data files: Parquet, the default)
         #[cfg(feature = "vortex")]
         r.section_mut::<crate::file_formats::FileFormats>().add(&crate::file_formats::vortex::VORTEX); // (and Vortex's, in a build with its feature)
-        r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of); // (a JSON or CSV answer shows it as text)
+        r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::join_using::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::join_using::pass(), crate::sort_names::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
-        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::join_using::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
+        for p in [crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::join_using::tree_pass(), crate::sort_names::tree_pass(), crate::friendly::tree_pass(), crate::wrap_order::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -465,6 +467,9 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::quantile_sketch::register(&ctx); // approx_percentile_cont and approx_median (over DataFusion's), approx_percentile_accumulate, approx_percentile_combine, approx_percentile_estimate: Pondra's own sketch (before dialect_fns, as hll's)
     crate::ordered_aggs::register(&ctx); // array_agg: a DISTINCT one in the order it asks for
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
+    crate::sql_order::register(&ctx); // max and min whose order is SQL's (a NaN in a group), pondra_order_key(x): what a query compares and sorts by
+    pondra_base::any_of::functions().into_iter().for_each(|f| ctx.register_udf(f)); // pondra_any(x, list, op), pondra_all: x op ANY(list) and x op ALL(list)
+    crate::quoted::register(&ctx); // coalesce, nullif, greatest and least: a quoted text among their values read as their type
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
     ctx.register_udf(crate::pg_regex::substring()); // pondra_substring(x, p): substring(x FROM p), planned in Substrings below
     crate::column_sql::register(&ctx); // pondra_inet(x), pondra_inet_text(x), pondra_file(x), …: casts to a column type and from it
@@ -472,6 +477,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::finish::register(&ctx); // pondra_moments(x): what a view kept for a variance (made before format 7)
     crate::fvar::register_parts(&ctx); // pondra_mean_parts(x), pondra_var_parts(x): what a view keeps for an average and a variance
     crate::optimize::register_zoned(&ctx); // to_timestamp(column): in the zone its type says
+    pondra_base::moment::register(&ctx); // now() and clock_timestamp(), in microseconds
     crate::zones::register(&ctx); // pondra_at_time_zone(x, z): AT TIME ZONE and timezone(z, x), as Postgres answers
     // `pg_bytea` gives Postgres's bytea functions, `byte_length` among them (DataFusion's other byte functions, sha256
     // and md5, take BINARY as they are); substr is below.
@@ -851,9 +857,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
         crate::whole_windows::made(stmt)?;
     }
-    let plan = match stmt {
-        Ok(stmt) => state.statement_to_plan(stmt).await,
-        Err(e) => Err(e),
+    if let (Ok(stmt), true) = (&mut stmt, crate::short_lists::wanted(sql)) {
+        crate::short_lists::made(stmt);
+    }
+    let whole = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
+    let plan = match (stmt, whole) {
+        (Ok(stmt), Some(whole)) => Box::pin(whole.planned(state, stmt)).await,
+        (Ok(stmt), None) => state.statement_to_plan(stmt).await,
+        (Err(e), _) => Err(e),
     }
     .map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
@@ -882,10 +893,10 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
 /// Volatile whatever it says, and its own word is its routine's (`App::remembered`).
 pub(crate) fn moving_in(plan: &LogicalPlan) -> std::collections::BTreeSet<String> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::functions::datetime::{current_date::CurrentDateFunc, current_time::CurrentTimeFunc, now::NowFunc};
+    use datafusion::functions::datetime::{current_date::CurrentDateFunc, current_time::CurrentTimeFunc};
     let moving = |f: &ScalarUDF| {
         let inner = f.inner();
-        f.signature().volatility == Volatility::Volatile || inner.is::<NowFunc>() || inner.is::<CurrentDateFunc>() || inner.is::<CurrentTimeFunc>()
+        f.signature().volatility == Volatility::Volatile || pondra_base::moment::is_now(f) || inner.is::<CurrentDateFunc>() || inner.is::<CurrentTimeFunc>()
     };
     let mut names = std::collections::BTreeSet::new();
     let _ = plan.apply_with_subqueries(|node| {

@@ -633,6 +633,7 @@ mod passes {
                 (Phase::Wants, "friendly.aliases"),
                 (Phase::Wants, "meant.forms"),
                 (Phase::Wants, "join_using.forms"),
+                (Phase::Wants, "sort_names.forms"), // (an ORDER BY key that reads the FROM's column beside an alias of its name)
                 (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)

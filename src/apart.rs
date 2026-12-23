@@ -29,7 +29,7 @@
 //! given a name of its own first, which nothing else in a plan has. The rule also let an expression's name go with the
 //! comparison in it, and the step over a select list, a GROUP BY or a FILTER then found no such column: it keeps it.
 use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, plans_down, plans_told, plans_up};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
 use datafusion::logical_expr::{EmptyRelation, Expr, ExpressionPlacement, ExprSchemable, LogicalPlan, Projection};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
@@ -287,6 +287,7 @@ fn set_apart(e: Expr) -> Result<Transformed<Expr>> {
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::common::JoinConstraint;
     use datafusion::logical_expr::logical_plan::builder::table_scan;
     use datafusion::logical_expr::{Join, LogicalPlanBuilder};

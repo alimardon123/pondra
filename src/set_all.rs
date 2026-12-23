@@ -22,7 +22,7 @@ use datafusion::arrow::array::{BooleanArray, RecordBatch};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, NullEquality, Result, ScalarValue};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -117,7 +117,7 @@ impl PhysicalOptimizerRule for Counted {
             return Ok(plan);
         }
         let partitioned = config.execution.target_partitions > 1;
-        plan.transform_up(|p| Ok(match counting(&p, partitioned)? {
+        crate::optimize::execs_up(plan, &mut |p| Ok(match counting(&p, partitioned)? {
             Some(c) => Transformed::yes(c),
             None => Transformed::no(p),
         }))
@@ -295,11 +295,11 @@ struct Counts {
 }
 
 impl Counts {
-    /// The rows' keys as bytes, -0.0 as 0.0 (`zeros_in::zeroed`): `=` calls them one value, and the sides' hash
+    /// The rows' keys as bytes, -0.0 as 0.0 (`order_keys::one_spelling`): `=` calls them one value, and the sides' hash
     /// partitioning puts them in one partition, while their bytes differ (12-20 closing run, case 0). The rows kept are
     /// the batch's own, each zero with its sign.
     fn encoded(&self, b: &RecordBatch, keys: &Exprs) -> Result<Rows> {
-        let columns = keys.iter().map(|k| Ok(crate::zeros_in::zeroed(&k.evaluate(b)?.into_array(b.num_rows())?))).collect::<Result<Vec<_>>>()?;
+        let columns = keys.iter().map(|k| crate::order_keys::one_spelling(&k.evaluate(b)?.into_array(b.num_rows())?)).collect::<Result<Vec<_>>>()?;
         Ok(self.rows.convert_columns(&columns)?)
     }
 

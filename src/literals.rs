@@ -140,24 +140,10 @@ fn fold(e: &Expr, ctx: &SimplifyContext) -> Option<ScalarValue> {
         },
         Expr::Cast(c) => {
             let v = fold(&c.expr, ctx)?;
-            // (what the optimizer's `Seconds` rule does before a text is cast to a time: `'… 10:30'` has seconds first)
-            let v = match (c.field.data_type(), text(&v).and_then(crate::optimize::seconds)) {
-                (DataType::Timestamp(..), Some(s)) => ScalarValue::Utf8(Some(s)),
-                _ => v,
-            };
-            // (`casts::into` rounds a fraction going into an integer, as the planned path's `casts::Rounds` does; a cast
-            // that fails is the planned path's error to report)
-            let cast = crate::casts::into(&v.to_array().ok()?, c.field.data_type()).ok()?;
+            // (as the planned path's `casts::Rounds` reads it; a cast that fails is the planned path's error to report)
+            let cast = crate::leaves::cast_as(&v.to_array().ok()?, c.field.data_type(), false).ok()?;
             ScalarValue::try_from_array(&cast, 0).ok()
         }
-        _ => None,
-    }
-}
-
-/// The text of a string constant, of any of DataFusion's string types.
-fn text(v: &ScalarValue) -> Option<&str> {
-    match v {
-        ScalarValue::Utf8(s) | ScalarValue::Utf8View(s) | ScalarValue::LargeUtf8(s) => s.as_deref(),
         _ => None,
     }
 }
@@ -171,7 +157,7 @@ fn typed(mut rows: Vec<Vec<ScalarValue>>, target: &Schema) -> Option<Vec<Vec<Sca
         for (v, f) in row.iter_mut().zip(crate::write::by_position(target)) {
             let t = f.data_type();
             if t.is_floating() || t.is_decimal() {
-                *v = v.cast_to(t).ok()?;
+                *v = ScalarValue::try_from_array(&crate::leaves::cast_as(&v.to_array().ok()?, t, false).ok()?, 0).ok()?; // (the float nearest to it)
             }
         }
     }

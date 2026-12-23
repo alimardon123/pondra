@@ -11,7 +11,7 @@ use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -50,7 +50,7 @@ pub struct Checked;
 
 impl PhysicalOptimizerRule for Checked {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| node(p, config)).data()
+        crate::optimize::execs_up(plan, &mut |p| node(p, config)).data()
     }
 
     fn name(&self) -> &str {
@@ -83,7 +83,7 @@ pub(crate) fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Tran
 }
 
 fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    Arc::clone(e).transform_up(|x| {
+    crate::optimize::values_up(Arc::clone(e), &mut |x| {
         if let Some(b) = x.downcast_ref::<BinaryExpr>().filter(|b| matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply)) {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
             return Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>));
@@ -507,16 +507,7 @@ fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     }
     let t = e.get_type(schema).ok()?;
     let (lo, hi) = bounds(&t)?;
-    let value = |x: &Expr| -> Option<i128> {
-        if x.is_volatile() {
-            return None;
-        }
-        let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
-        match simplifier.simplify(x.clone()).ok()? {
-            Expr::Literal(v, _) => whole(&v),
-            _ => None,
-        }
-    };
+    let value = |x: &Expr| crate::optimize::constant(x).and_then(|v| whole(&v));
     let (answer, text) = match e {
         Expr::BinaryExpr(b) => {
             let (l, r) = (value(&b.left)?, value(&b.right)?);
