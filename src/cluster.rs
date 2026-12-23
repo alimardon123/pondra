@@ -28,7 +28,7 @@ use crate::lifecycle::{Beside, Guest};
 use crate::replica::ReplicaLog;
 use crate::store::{Frame, Lake, Store};
 use crate::unled::{Began, Unled};
-use crate::terms::{alive, claim, claim_beside, deaf, gone_here, holder, holder_beside, latest, listen, lock_dir, lock_path, log_left_at, log_left_at_by, mark_alive, newest, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
+use crate::terms::{alive, claim, claim_beside, deaf, free, gone_here, held, holder, latest, led, listen, lock_dir, lock_path, log_left_at, log_left_at_by, mark_alive, newest, Newest, open_lock, reread_clock, say, stepped_down, superseded, wait_for, Ear, Holder, Term, LEASE};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -118,7 +118,7 @@ impl Cluster {
             };
             match now {
                 Holder::Led(t) | Holder::Recording(t) | Holder::Free(Some(t)) if reader => break (t, None), // (we only read anyway)
-                Holder::Free(None) if reader => break (Term { n: 0, addr: String::new(), lock: String::new(), bell: false }, None),
+                Holder::Free(None) if reader => break (Term::unnamed(0), None),
                 Holder::Led(t) if !may_lead => break (t, None),
                 _ if !may_lead => {
                     // (the node that serves this store leads it: wait for it, never take its place)
@@ -155,9 +155,11 @@ impl Cluster {
                 }
                 Holder::Recording(t) => wait_for(store, &t, Some(node.at(lake))).await, // a `pondra sql` INSERT is recording: wait
                 Holder::Free(t) => {
-                    after_a_node = t.as_ref().is_some_and(|t| !t.addr.is_empty()); // (a one-off writer's term has no members)
                     let before = t.as_ref().map_or(0, |t| t.n);
-                    if let Some((t, view)) = claimed(store, before, addr, node.at(lake)).await? {
+                    let was_led = async { futures::future::OptionFuture::from(t.as_ref().map(|t| led(store, t))).await.unwrap_or(false) }; // (a one-off writer's term has no members)
+                    let (was_led, claim) = futures::join!(was_led, claimed(store, before, addr, node.at(lake)));
+                    after_a_node = was_led;
+                    if let Some((t, view)) = claim? {
                         break (t, view); // (or someone else just did: look again)
                     }
                 }
@@ -187,19 +189,19 @@ impl Cluster {
         let mut seen = None;
         if guest == Guest::WritesOnce && may_lead && crate::store::place(lake)? == crate::store::Place::Bucket && node.settings.parse::<u32>("PONDRA_TRIES").unwrap_or(0) < 2 {
             let (found, alone) = alone(store, lake, &node).await?;
-            if let (Holder::Free(Some(t)), Some((unled, view))) = (&found, alone) {
-                let mut writer = made("", Term { addr: String::new(), ..t.clone() }, false, true, false, (false, false), node.clone());
+            if let Some((after, unled, view)) = alone {
+                let mut writer = made("", Term::unnamed(after), false, true, false, (false, false), node.clone());
                 Arc::get_mut(&mut writer).expect("made just now: no other handle").unled = Some(unled);
                 return Ok((writer, Some(view)));
             }
             seen = Some(found);
         }
         loop {
-            let found = match seen.take() {
-                Some(found) => found,
-                None => holder(store, Some(node.at(lake))).await?,
+            let newest = match seen.take() {
+                Some(newest) => newest,
+                None => newest(store).await?,
             };
-            match found {
+            match held(store, newest, Some(node.at(lake))).await? {
                 Holder::Led(t) => {
                     let follower = made("", t.clone(), false, false, false, (false, false), node.clone());
                     if (!writes || !crate::env::is_set("PONDRA_NO_DIRECT")) && follower.leader_alive().await {
@@ -222,7 +224,7 @@ impl Cluster {
                 // (nobody alive: a read reads what is there, and a write claims the next term and leads it)
                 Holder::Free(t) => {
                     if !writes {
-                        return Ok((made("", t.unwrap_or(Term { n: 0, addr: String::new(), lock: String::new(), bell: false }), true, may_lead, false, (false, false), node.clone()), None));
+                        return Ok((made("", t.unwrap_or(Term::unnamed(0)), true, may_lead, false, (false, false), node.clone()), None));
                     }
                     if !may_lead {
                         return Err(not_led());
@@ -722,32 +724,38 @@ async fn answers(t: &Term, node: &crate::node_state::NodeState) -> bool {
     }
 }
 
-/// The lake's holder, and where nobody holds it and it was left whole, the catalog as it stands with when this was looked at: a
-/// write that is one file of the catalog's log needs no term then (ADR-098). The log's own create condition decides
-/// who writes next, and the terms are listed once more after the log's files are: a leader claims before it writes any, so
+/// The lake's newest term, and where its leader left the lake whole, the term's number and the catalog as it stands with when this was
+/// looked at: a write that is one file of the catalog's log needs no term then (ADR-098). The log's own create condition decides
+/// who writes next, and the term after is asked for once the log's files are listed: a leader claims before it writes any, so
 /// one whose file is in the view is seen. None where the newest leader didn't say where its log ends, where something waits in the
-/// inbox, or where the store's upkeep is due with the next file: the writer claims, and does them.
-async fn alone(store: &Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<(Holder, Option<(Arc<Unled>, kv::View)>)> {
+/// inbox, or where the store's upkeep is due with the next file: the writer claims, and does them. Two round trips.
+async fn alone(store: &Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<(Option<Newest>, Option<(u64, Arc<Unled>, kv::View)>)> {
     let (began, at) = (Began::now(), node.at(lake));
-    let held = holder_beside(store, Some(at), |n| log_left_at_by(store, n, at));
-    let seen = async { futures::join!(kv::view_then(store, newest(store)), crate::inbox::empty(store)) };
-    let (held, ((view, last), empty)) = match futures::future::select(std::pin::pin!(held), std::pin::pin!(seen)).await {
-        futures::future::Either::Left((held, seen)) => match held? {
-            held @ (Holder::Free(Some(_)), Some(Some(_))) => (held, seen.await),
-            (held, _) => return Ok((held, None)), // (led, or left in a way that asks for a claim: known already, so nothing is waited for)
-        },
-        futures::future::Either::Right((seen, held)) => (held.await?, seen),
+    let (say, said) = tokio::sync::oneshot::channel();
+    let left = async {
+        let newest = newest(store).await?;
+        let Some(n) = newest.as_ref().and_then(|t| t.over) else { return Ok((newest, None)) };
+        let _ = say.send(n);
+        anyhow::Ok((newest, log_left_at_by(store, n, at).await.map(|end| (n, end))))
     };
-    let (holder, left) = held;
-    let alone = match (&holder, left.flatten(), view) {
-        (Holder::Free(Some(t)), Some(left), Some(mut view)) if empty && last.flatten() == Some(t.n) && view.last() >= left && !view.due() => {
-            let unled = Unled::new(store, at, node.clone(), began, (t.n, view.last()));
+    let unclaimed = async { free(store, said.await.ok()? + 1).await.then_some(()) };
+    let seen = async { futures::join!(kv::view_then(store, unclaimed), crate::inbox::empty(store)) };
+    let ((newest, left), ((view, unclaimed), empty)) = match futures::future::select(std::pin::pin!(left), std::pin::pin!(seen)).await {
+        futures::future::Either::Left((left, seen)) => match left? {
+            left @ (_, Some(_)) => (left, seen.await),
+            (newest, None) => return Ok((newest, None)), // (led, or left in a way that asks for a claim: known already, so nothing is waited for)
+        },
+        futures::future::Either::Right((seen, left)) => (left.await?, seen),
+    };
+    let alone = match (left, view, unclaimed.flatten()) {
+        (Some((n, end)), Some(mut view), Some(())) if empty && view.last() >= end && !view.due() => {
+            let unled = Unled::new(store, at, node.clone(), began, (n, view.last()));
             view.unled(unled.clone());
-            Some((unled, view))
+            Some((n, unled, view))
         }
         _ => None,
     };
-    Ok((holder, alone))
+    Ok((newest, alone))
 }
 
 /// Claims term `before + 1` for `addr` (empty for a one-off writer), and reads the catalog as it stands beside the claim

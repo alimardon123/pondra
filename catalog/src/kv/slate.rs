@@ -40,7 +40,7 @@ fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: D
         // (a reader of one view, which never polls, reads the catalog's snapshot and the log after it: three requests, and
         // one a log file since, where SlateDB's open is about 25, mostly one after another)
         if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
-            if let Some(kv) = super::snapshot::opened(&store, |mark| log_after(store.clone(), mark)).await {
+            if let Some(kv) = super::snapshot::opened(&store).await {
                 return Ok(kv);
             }
         }
@@ -104,21 +104,50 @@ pub const LOG_FILES: usize = 64;
 /// How many WAL files `log_after` reads at once.
 const LOG_IN_FLIGHT: usize = 32;
 
+/// The most files of the log that one listing shows (S3's page): a log longer than that is listed again, past the mark.
+const PAGE: usize = 1000;
+
+/// The catalog's log files as they were listed beside its snapshots (`log_files`), for `log_after`.
+pub struct Files {
+    found: Vec<object_store::ObjectMeta>,
+    told: Option<super::Listed>, // not told yet: these are a long log's first files, not all of them
+}
+
+impl Files {
+    /// Is a commit after `mark` among them?
+    pub(super) fn go_on(&self, mark: u64) -> bool { self.found.iter().any(|m| m.size > 0 && wal_id(&m.location).is_some_and(|id| id > mark)) }
+}
+
+/// Lists the catalog's log beside its snapshots, so that a reader waits for both at once: `told` is sent to once that is done
+/// (`kv::view_then`).
+pub async fn log_files(store: &Store, mut told: Option<super::Listed>) -> Result<Files, Error> {
+    use futures::{StreamExt, TryStreamExt};
+    let found: Vec<_> = store.list(Some(&object_store::path::Path::from(WAL))).take(PAGE).try_collect().await.map_err(|e| Error::new(false, e))?;
+    if found.len() < PAGE {
+        if let Some(told) = told.take() {
+            let _ = told.send(()); // (nobody waits any more: as well)
+        }
+    }
+    Ok(Files { found, told })
+}
+
 /// What the catalog's log changed after WAL file `mark`, in order: each file a flush or a writer's open made, from the file
 /// after `mark` on, read whole (`WholeWal`). None when the log cannot be laid over the snapshot: a file after `mark` is
 /// missing (SlateDB's collector takes the log's files before the newest manifest's replay point and keeps the one at it,
 /// so a file it took after `mark` shows as a hole here), there are more than `LOG_FILES` files or more than `WHOLE_KEPT` bytes of them, or an
-/// entry is a merge (the catalog writes none). Errors when a file cannot be read (one collected meanwhile).
-pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Log>, Error>> { log_after_telling(store, mark, None) }
-
-/// `log_after`, which sends to `told` once the files are listed (`kv::view_then`).
-pub(super) fn log_after_telling(store: Store, mark: u64, told: Option<super::Listed>) -> BoxFuture<'static, Result<Option<Log>, Error>> {
+/// entry is a merge (the catalog writes none). Errors when a file cannot be read (one collected meanwhile). A log listed just before
+/// a snapshot was may lack files the snapshot holds: nothing is after the mark then, and the snapshot is newer than the listing.
+pub fn log_after(store: Store, files: Files, mark: u64) -> BoxFuture<'static, Result<Option<Log>, Error>> {
     Box::pin(async move {
         use futures::{StreamExt, TryStreamExt};
         use object_store::ObjectStoreExt;
-        let listed: Vec<object_store::ObjectMeta> = store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(LOG_FILES + 1).try_collect().await.map_err(|e| Error::new(false, e))?;
+        let Files { found, told } = files;
+        let listed: Vec<object_store::ObjectMeta> = match found.len() < PAGE {
+            true => found.into_iter().filter(|m| wal_id(&m.location).is_none_or(|id| id > mark)).collect(),
+            false => store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(LOG_FILES + 1).try_collect().await.map_err(|e| Error::new(false, e))?,
+        };
         if let Some(told) = told {
-            let _ = told.send(()); // (nobody waits any more: as well)
+            let _ = told.send(());
         }
         // (a file's id is in its name; anything else in the folder means the log is not what it should be)
         let mut files = Vec::with_capacity(listed.len());

@@ -53,18 +53,16 @@ struct Seen {
 /// commit to seed the staged database with) or the lake has a torn move, which is refused where the store is opened.
 /// The caller opens the store whole then. `told` is sent to once the log's files are listed (`kv::view_then`).
 async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
-    let (read, unmoved) = tokio::join!(
-        snapshot::read(store, |mark| {
-            let store = store.clone();
-            Box::pin(async move {
-                // (the bytes of the mark's own file are asked for beside the snapshot's read: the seed when the log has no
-                // commit after the mark)
-                let (log, at) = tokio::join!(slate::log_after_telling(store.clone(), mark, told), file_at(&store, mark));
-                Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
-            })
-        }),
-        unmoved(store)
-    );
+    let read = snapshot::read(store, slate::log_files(store, told), |files, mark| {
+        let store = store.clone();
+        Box::pin(async move {
+            // (no commit after the mark: the seed is the mark's own file)
+            let at = async { if files.go_on(mark) { None } else { file_at(&store, mark).await } };
+            let (log, at) = tokio::join!(slate::log_after(store.clone(), files, mark), at);
+            Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
+        })
+    });
+    let (read, unmoved) = tokio::join!(read, unmoved(store));
     let (names, _, all, log) = read.filter(|_| unmoved)?;
     Some(Seen { all, last: log.last, seed: log.seed?, names, unled: None })
 }
