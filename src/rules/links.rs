@@ -9,7 +9,8 @@
 //! is not asked here, so the rows it kept are checked at COMMIT (`links::again`), a MATCH FULL's half NULL too.
 //!
 //! A self-reference of a statement's rows is checked over all of them, as Postgres checks it after the statement: a bulk
-//! write that spans batches (`Host::spans`) leaves it to `write::settled`. A door's stream (Kafka, `/append`, DoPut, a COPY
+//! write that spans batches (`Host::spans`) leaves it to `write::settled`, and an enforced key's parent to one look at the
+//! files it wrote (`links::files_met`). A door's stream (Kafka, `/append`, DoPut, a COPY
 //! past 32 MB outside a transaction, which commits chunk by chunk) is one write per batch, so there a parent comes in the same
 //! batch or before it.
 use super::keys;
@@ -122,8 +123,9 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         if link.rule.on == OnViolation::Fail && bad.contains(&true) {
             return Err(half_null(name, link));
         }
-        // (a self-reference of a write that spans batches waits for `write::settled`: its parent may be in another batch)
-        let waits = (host.spans() && link.parent == name) || put_off;
+        // (a write that spans batches: a self-reference waits for `write::settled`, as its parent may be in another batch, and an
+        // enforced key's parent is asked once, of the files: `crate::links::files_met`)
+        let waits = (host.spans() && (link.enforced || link.parent == name)) || put_off;
         let cand_rows: Vec<usize> = (0..n).filter(|&i| candidate[i] && !waits).collect();
         if !cand_rows.is_empty() {
             let asked = key_columns.iter().map(|c| filter(c.as_ref(), &BooleanArray::from(candidate.clone()))).collect::<Result<Vec<_>, _>>()?;

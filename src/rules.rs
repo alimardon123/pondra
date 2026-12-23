@@ -188,8 +188,8 @@ pub trait Host: Sync {
     fn caught_up(&self, _seen: u64) -> impl Future<Output = Result<bool>> + Send { async { Ok(false) } }
 
     /// Whether the write this host serves spans more batches than the one being decided (a bulk write's streams): then a
-    /// self-reference's rows are checked at the statement's end, over all of them (`write::settled`), not batch by batch
-    /// (`links::check`). False: each batch is the whole write (a door's batch, a change's rows: one batch each).
+    /// self-reference's rows are checked at the statement's end, over all of them (`write::settled`), and so are an enforced
+    /// FOREIGN KEY's (`links::files_met`), not batch by batch (`links::check`). False: each batch is the whole write (a door's batch, a change's rows: one batch each).
     fn spans(&self) -> bool { false }
 
     /// Does `link` of table `name` wait for the COMMIT of the transaction these rows are kept in, which looks at every row it kept
@@ -1031,6 +1031,14 @@ mod tests {
         assert_eq!(kept.num_rows(), 5, "the 9 is not refused here");
         assert!(found.counts.is_empty() && found.dropped.is_none(), "nor counted or left out");
         assert!(host.0.asked.lock().unwrap().is_empty(), "and no parent is asked");
+
+        // (an enforced key's parent is asked once, of the files the write wrote, not a batch at a time: `links::files_met`)
+        let mut t = linked(OnViolation::Fail);
+        t.links[0].enforced = true;
+        let host = Spanning(parents(vec![1, 2]));
+        let (kept, found) = decided(&t, "s.t", child_rows(), &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 5, "an enforced key's 9 is not refused here either");
+        assert!(host.0.asked.lock().unwrap().is_empty() && found.parents.is_empty(), "and its parent is not asked");
 
         let mut t = linked_pair(OnViolation::Keep, true);
         t.links[0].parent = "s.t".into();

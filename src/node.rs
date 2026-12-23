@@ -17587,6 +17587,10 @@ mod tests {
             node_write(&app, &node, "DELETE FROM p WHERE id = 9", None).await.unwrap();
             crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b1: {e:#}"));
             assert_eq!(count_of(&app, "a").await, "20000", "20,000 rows in");
+            // (a key no parent holds, one row of many batches: refused as its files are written, once they are)
+            let gone = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(CASE WHEN i = 19999 THEN 77 ELSE 1 END AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b0", None).await;
+            let words = refused(gone.map(|_| ()), "23503");
+            assert!(words.contains(r#"Key (pid)=(77) is not present in table "p""#), "{words}");
             // (a file naming 8 in one row, and 8 gone before it is recorded: refused with that key, and none of it lands)
             let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(CASE WHEN i = 777 THEN 8 ELSE 1 END AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b2", None).await.unwrap().expect("files");
             node_write(&app, &node, "DELETE FROM p WHERE id = 8", None).await.unwrap();

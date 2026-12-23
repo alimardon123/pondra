@@ -71,7 +71,7 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
 ### Loading
 
 11. **A bulk write is checked once, with one join**: `INSERT … SELECT` and `COPY` write their files, then their distinct keys are
-    asked of the parent (`links::files_met`).
+    asked of the parent (`links::files_met`). In a cluster each node asks for the files it wrote.
 12. **Kafka, Flight, HTTP and `COPY FROM STDIN` check each batch**, wait for no lock, and say what they read. A batch with a key no
     parent holds is refused whole (23503), so a child that comes before its parent is. For change streams, whose tables come in any
     order, `NOT ENFORCED ON VIOLATION KEEP` is the right key.
