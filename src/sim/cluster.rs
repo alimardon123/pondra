@@ -280,7 +280,7 @@ impl Cluster {
         let dir = format!("sim://{}-{name}/lake", self.name);
         let path = format!("/sql?job={}", url::form_urlencoded::byte_serialize(job.as_bytes()).collect::<String>());
         let mut last = anyhow!("not run");
-        for _ in 0..5 {
+        for tries in 0..5 {
             // (its process: the task that runs it, and its node's tasks, all ended where they are when it stops at a point)
             let node: Arc<Mutex<Weak<crate::node_state::NodeState>>> = Default::default();
             let ran: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Default::default();
@@ -308,9 +308,10 @@ impl Cluster {
             // (its host's end is kept while it runs: a node whose host is gone stops the process on a failure, and a guest
             // stopped at a point fails its own work)
             let (host, mut told) = crate::node::Host::beside();
-            let kind = if crate::statement::reads_only(sql) { crate::node::Guest::Reads } else { crate::node::Guest::Writes }; // (as `pondra sql` picks it)
+            let kind = crate::statement::guest_for(sql); // (as `pondra sql` picks it)
             let mut options = crate::node::Options::guest(&dir, vec![], kind);
             (options.given, options.host) = (given, Some(host));
+            options.settings = options.settings.with("PONDRA_TRIES", tries.to_string()); // (as `write::start_over` hands it on)
             let (path, body) = (path.clone(), sql.as_bytes().to_vec());
             let run = crate::spawns::untracked(async move {
                 let node = crate::node::Node::open(options).await?;
@@ -330,14 +331,26 @@ impl Cluster {
                 Ok(serde_json::from_str(&said).unwrap_or(serde_json::Value::Null))
             });
             *lock(&ran) = Some(run.abort_handle());
-            let ended = run.await;
-            life.end(); // (its process is over, whichever way it ended)
             // (sent back to run again, by whichever of its tasks: the command runs itself again there and then, so what the rest
-            // of this run answered is never seen)
-            if let Some(why) = std::iter::from_fn(|| told.events.try_recv().ok()).find_map(|e| match e { crate::node::Event::Restart(why) => Some(why), _ => None }) {
-                last = anyhow!("{name} started over: {why}");
-                continue;
-            }
+            // of this run answered, or still waits for, is never seen)
+            let mut run = std::pin::pin!(run);
+            let ended = loop {
+                tokio::select! {
+                    biased;
+                    Some(event) = told.events.recv() => if let crate::node::Event::Restart(why) = event { break Err(why) },
+                    ended = &mut run => break Ok(ended),
+                }
+            };
+            life.end(); // (its process is over, whichever way it ended)
+            let ended = match ended {
+                Ok(ended) => ended,
+                Err(why) => {
+                    lock(&ran).take().inspect(tokio::task::AbortHandle::abort);
+                    lock(&node).upgrade().inspect(|n| n.tasks.abort_all());
+                    last = anyhow!("{name} started over: {why}");
+                    continue;
+                }
+            };
             match ended {
                 Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(e)) if crate::write::fenced(&e) => last = e,

@@ -185,6 +185,8 @@ pub(crate) struct Held {
     detach: OnceLock<()>,
     /// The node's state (`node_state.rs`), set as its start begins: what its drain and its door's close act on.
     node: OnceLock<Arc<crate::node_state::NodeState>>,
+    /// The one-off writer it is, if it took no term: it may claim one after all (`led`).
+    unled: OnceLock<Arc<crate::unled::Unled>>,
     /// The node's replica log once its start opened it or was handed it: what a handover hands (`Node::handing_over`).
     replica: OnceLock<Arc<replica::ReplicaLog>>,
 }
@@ -206,6 +208,16 @@ impl Held {
         }
     }
 
+    /// The term this node leads, to be given back: its own, or the one that a writer with none claimed after all. It claims none from here.
+    async fn led(&self) -> Option<&(store::Store, u64)> {
+        if let Some(unled) = self.unled.get() {
+            if let Some(term) = unled.over().await {
+                let _ = self.term.set(term);
+            }
+        }
+        self.term.get()
+    }
+
     /// What a node does once drained (`drain.rs`, which the program runs first, with a second signal
     /// racing it): what it committed is made durable, the catalog is checkpointed, and a leader gives up
     /// its term, so the next node leads at once instead of waiting out the lease (invariant 210). A node
@@ -214,7 +226,7 @@ impl Held {
     /// loops, then its catalog's own work, so nothing of it writes the lake once its term is given back (a keep-alive
     /// left running would write the leader's mark again).
     pub(crate) async fn stop(&self) {
-        let (term, lake) = (self.term.get(), self.lake.get());
+        let (term, lake) = (self.led().await, self.lake.get());
         let t0 = crate::clock::Instant::now();
         let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_START") { eprintln!("stop: {w} {:.2} s", t0.elapsed().as_secs_f64()) };
         // (a lake in memory goes with its node: no other node will read what it made durable)
@@ -276,7 +288,13 @@ pub struct Node {
     guest: Option<app::App>,
     /// What `--idle-exit` looks at for work left (`idle::ended`).
     work: crate::idle::Work,
+    /// The snapshot a one-off writer with no term writes beside its statement, when many files of the log follow the last one
+    /// (`Lake::snapshot_beside`): its end waits for it.
+    snapshot: Option<tokio::task::JoinHandle<()>>,
 }
+
+/// A one-off writer with no term that finds this many files of the log after its newest snapshot writes one, beside its own file, so a read never lays many over it.
+const SNAPSHOT_BEHIND: u64 = 8;
 
 /// A guest that reads opens its lake beside its term look (`Node::start`): this is that open, made at the same time as the
 /// look and kept if the look finds no leader to stream from. One that finds a leader lets it finish and closes it, as
@@ -394,7 +412,7 @@ impl Node {
             }
         }
         // (a guest that writes can't lead a lake read through another server: refused by name, as `write::deliver` refuses it)
-        if guest == Some(Guest::Writes) && here.reaches.of(&dir).is_some_and(|r| r.read_only) {
+        if guest.is_some_and(|g| g != Guest::Reads) && here.reaches.of(&dir).is_some_and(|r| r.read_only) {
             return Err(crate::write::read_only_refused(&dir));
         }
         // (a guest that reads begins its lake's open here, beside the term look: the look and the open are each requests to
@@ -410,7 +428,13 @@ impl Node {
         let leader = cluster.is_leader();
         // (the node that serves its store leads it: its followers' store is in this process, invariant 299)
         anyhow::ensure!(!serve_store || leader, "--serve-store: {dir} is led by the node at {}; the node that serves a lake's store leads it (stop that node first)", cluster.leader.addr);
-        if leader {
+        // (a one-off writer that took no term gives none back, unless it claims one after all, and marks none until then)
+        let unled = cluster.unled().cloned();
+        let behind = view.as_ref().map_or(0, |v| v.behind());
+        if let Some(unled) = &unled {
+            let _ = held.unled.set(unled.clone());
+        }
+        if leader && unled.is_none() {
             // (taken before the trace below, so a stop that follows the trace line finds it)
             let _ = held.term.set((store.clone(), cluster.leader.n)); // (given back by a stop from here on: `Held::stop`)
         }
@@ -420,7 +444,7 @@ impl Node {
             // as `write::lead` does: its task ends with the node.)
             if lives {
                 cluster.clone().keep_alive(store.clone(), &dir, &here); // (beside the catalog's opening, not before it: C5)
-            } else {
+            } else if unled.is_none() {
                 let _ = terms::mark_every(&here.tasks, store.clone(), cluster.leader.n);
             }
         }
@@ -495,6 +519,14 @@ impl Node {
             let _ = held.detach.set(()); // (a reader owes nothing: its close is let go, `Held::stop`; an inbox guest's writes are answered before it)
         }
         tr("the lake open");
+        // (what a program of one statement commits is one file of the log, sent as it ends: `Node::finish`)
+        if leader && guest == Some(Guest::WritesOnce) {
+            lake.cat.answer_staged(true);
+        }
+        let snapshot = match unled {
+            Some(_) if behind >= SNAPSHOT_BEHIND => Some(lake.snapshot_beside(cluster.leader.n).await),
+            _ => None,
+        };
         for spec in &attached {
             attach(&lake, spec, &addr, lives).await?;
         }
@@ -516,7 +548,11 @@ impl Node {
         if let Some(h) = &handover {
             runs::beside(&lake, h.from.clone(), cluster::follow_bound(&here));
         }
-        let app = node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start).await?;
+        // (a leader that lives has a file of its own in the log before it answers anything: `Catalog::begin`)
+        let begin = (leader && lives && store::place(&dir)? == store::Place::Bucket).then(|| lake.cat.begin());
+        let (app, begun) = futures::join!(node::start_app(lake.clone(), cluster.clone(), replica.clone(), &start), futures::future::OptionFuture::from(begin));
+        begun.transpose()?;
+        let app = app?;
         if let Some(from) = handover.as_ref().and_then(|h| h.from.upgrade()) {
             history::hand(&from, &app);
         }
@@ -624,7 +660,7 @@ impl Node {
                 door.drain.door_closed();
             });
         }
-        Ok(Node { held, served, router, pg: pg_door, flight: flight_door, kafka: kafka_door, owner, guest: guest_app, work })
+        Ok(Node { held, served, router, pg: pg_door, flight: flight_door, kafka: kafka_door, owner, guest: guest_app, work, snapshot })
     }
 
     /// The node's state (`node_state.rs`): its lifecycle, its drain and its uses.
@@ -706,20 +742,35 @@ impl Node {
     pub async fn ask(&self, method: &str, path: &str, body: Vec<u8>) -> anyhow::Result<http::Response<axum::body::Body>> {
         use tower::ServiceExt;
         let req = request(method, path, &[], body, self.owner.as_deref())?;
-        Ok(self.router.clone().oneshot(req).await.unwrap_or_else(|never| match never {}))
+        let answer = self.router.clone().oneshot(req);
+        let answer = match (self.held.unled.get(), self.held.lake.get()) {
+            (Some(unled), Some(lake)) => unled.beside(&lake.cat, answer).await,
+            _ => answer.await,
+        };
+        Ok(answer.unwrap_or_else(|never| match never {}))
     }
 
     /// Ends a guest once its statement is answered: a guest that leads drains the inbox (the writers that couldn't reach
     /// it) and waits for what it committed to be durable, then it stops, on every path, so its term is given back. What
     /// the drain or the wait gave is returned after the stop. A node that lives is only stopped.
-    pub async fn finish(self) -> anyhow::Result<()> {
+    pub async fn finish(mut self) -> anyhow::Result<()> {
         let Some(app) = self.guest.clone() else {
             self.stop().await;
             return Ok(());
         };
         let drained = async {
+            // (a writer that took no term is done once its file is in the log, its history's line in it, unless it claimed one after all)
+            if self.held.unled.get().is_some() {
+                history::end_writers(&app.lake).await;
+                let snapshot = futures::future::OptionFuture::from(self.snapshot.take().map(|s| tokio::time::timeout(Duration::from_secs(10), s)));
+                futures::join!(app.lake.cat.wait_durable(app.lake.cat.committed()), snapshot);
+                if self.held.led().await.is_none() {
+                    return Ok(());
+                }
+            }
             if let Some(seq) = &app.seq {
                 history::hurry_writers(&app.lake); // (its statement's line goes in beside the inbox's listing)
+                app.lake.cat.answer_staged(false); // (what the inbox's writers are told is in the bucket)
                 inbox::drain(&app.lake, seq, &app.lock, false).await?;
                 app.lake.cat.wait_durable(app.lake.cat.committed()).await; // (no cap: the answer is printed after this, and a leader's acks are durable already)
                 // (what it wrote is durable: a long log is tiered on the way out; one that fails is left to the next)

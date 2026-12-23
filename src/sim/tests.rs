@@ -2055,7 +2055,8 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_its_log_never_the_stor
 fn ids_of(answer: &serde_json::Value) -> Vec<i64> { rows(answer).iter().filter_map(|r| r["id"].as_i64()).collect() }
 
 /// A one-off write (a guest that writes) adds its file to the catalog's log and opens no store: the writes after the first
-/// read no manifest and no compacted file (ADR-094). A node then starts, reads every row, writes and stops, and a guest
+/// read no manifest and no compacted file (ADR-094). Over a lake left cleanly, that write claims no term and writes no `left`
+/// mark: its one file is the only write it makes (ADR-098). A node then starts, reads every row, writes and stops, and a guest
 /// writes again: every row is there.
 #[tokio::test(start_paused = true)]
 async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
@@ -2070,12 +2071,17 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
         let calls = c.guest_faults(3).trips(began);
         let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
         assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: the store's own files read\n{}", met(&calls));
+        assert!(writes_to(&calls, "cluster/term/").is_empty(), "seed {seed}: a term written for a write over a lake left cleanly\n{}", met(&calls));
+        assert_eq!(writes_to(&calls, "lake/catalog/wal/").len(), 1, "seed {seed}: the log's files written\n{}", met(&calls));
+        assert!(writes_to(&calls, "cluster/left/").is_empty(), "seed {seed}: a `left` mark written\n{}", met(&calls));
+        assert!(calls.len() <= 11, "seed {seed}: {} bucket calls, more than 11\n{}", calls.len(), met(&calls));
         println!("seed {seed}: a one-off write: {} bucket calls, none on the store's manifests", calls.len());
         c.start(0).await.unwrap();
         let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
         assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: a node's read\n{}", c.met());
         c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap();
-        // (beside a node that leads, a write goes to it, and reads nothing of the catalog to lead with. The first one beside a lake's
+        // (beside a node that leads, a write goes to it, and reads no snapshot to lead with: they are listed beside the look for a
+        // leader, a read only once there is none. The first one beside a lake's
         // first node reads the nodes' key there: `what_starts_beside_a_lakes_first_node_finds_its_key_at_once`)
         c.guest(4, "INSERT INTO t VALUES (5)", "first beside").await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2083,7 +2089,7 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
         let began = crate::clock::now();
         c.guest(3, "INSERT INTO t VALUES (6)", "beside").await.unwrap();
         let calls = c.guest_faults(3).trips(began);
-        assert!(!calls.iter().any(|t| t.contains("lake/catalog/snapshot")), "seed {seed}: a write beside a node read the catalog's snapshot\n{}", met(&calls));
+        assert!(!calls.iter().any(|t| t.contains("Get lake/catalog/snapshot")), "seed {seed}: a write beside a node read the catalog's snapshot\n{}", met(&calls));
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         c.guest(1, "INSERT INTO t VALUES (7)", "seven").await.unwrap();
@@ -2093,8 +2099,9 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
 }
 
 /// What starts beside a lake's first node signs its calls with the nodes' key, which that node, on the catalog's log, has just made
-/// and written there alone (`Catalog::from_view`, ADR-096). So a guest's write, a guest's read and a second node are each served in a
-/// few seconds, not after the 10 s that a key is waited for.
+/// and written there alone (`Catalog::from_view`, ADR-096), and sees what the log held before that node (`cluster::catch_up`). So a
+/// guest's write, a guest's read and a second node are each served at once: not after the 10 s that a key is waited for, nor once the
+/// node has opened its store.
 #[tokio::test(start_paused = true)]
 async fn what_starts_beside_a_lakes_first_node_finds_its_key_at_once() {
     for seed in seeds() {
@@ -2106,7 +2113,7 @@ async fn what_starts_beside_a_lakes_first_node_finds_its_key_at_once() {
         let took = |began: crate::clock::Instant, what: &str| {
             let took = began.elapsed();
             println!("seed {seed}: {what} beside the lake's first node: {took:?}");
-            assert!(took < Duration::from_secs(5), "seed {seed}: {what} beside the lake's first node took {took:?}\n{}", c.met());
+            assert!(took < Duration::from_millis(600), "seed {seed}: {what} beside the lake's first node took {took:?}\n{}", c.met());
         };
         let began = crate::clock::Instant::now();
         c.guest(2, "INSERT INTO t VALUES (3)", "beside").await.unwrap();
@@ -2314,6 +2321,55 @@ async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
     }
 }
 
+/// A program that leads (it makes a table) falls asleep before its first file, while a one-off writer that looked at the lake before that
+/// claim takes the log's next number. A node then leads: it folds that file into the store, and its collector deletes it, so the number is free
+/// again. The sleeper's file, sent as it wakes, would be below all that anybody reads: its statement runs again instead. The table and the row are both there.
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number() {
+    for (seed, trips) in seeds().into_iter().flat_map(|s| (0..6u32).map(move |trips| (s, trips))) {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let terms = || async { c.bucket().paths("lake/cluster/term/").await.len() };
+        let (before, sleeper, early) = (terms().await, c.guest_faults(1), c.guest_faults(2));
+        let last = c.bucket().paths("lake/catalog/wal/").await.iter().filter_map(|p| number_of(p)).max().unwrap();
+        let next = format!("lake/catalog/wal/{:020}.sst", last + 1);
+        let step = Duration::from_millis(200);
+        sleeper.far(step);
+        early.far(Duration::from_secs(1)); // (its calls listed, and each slow enough to stop it between two: `Faults::trips`)
+        let began = crate::clock::now();
+        let there = || async { c.bucket().paths("lake/catalog/wal/").await.contains(&next) };
+        let others = async {
+            c.until("the early one asks whether the next term is free", Duration::from_secs(20), || async { early.trips(began).iter().any(|t| t.contains("cluster/term/0")) }).await?;
+            early.freeze(); // (it hears that it is, and its file waits)
+            c.until("the sleeper claims", Duration::from_secs(20), || async { terms().await > before }).await?;
+            tokio::time::sleep(step * trips).await; // (so much further on: each of its next steps in turn)
+            sleeper.freeze();
+            early.far(TRIP);
+            early.thaw();
+            c.until("the file with the log's next number", Duration::from_secs(5), there).await?;
+            c.start(0).await?;
+            tokio::time::sleep(Duration::from_secs(70)).await; // (past the collector's minute)
+            c.sql(0, "CHECKPOINT").await?;
+            c.until("that file folded and deleted", Duration::from_secs(300), || async { !there().await }).await?;
+            sleeper.thaw();
+            anyhow::Ok(())
+        };
+        let making = async {
+            c.until("the early one frozen", Duration::from_secs(20), || async { early.is_frozen() }).await?;
+            tokio::time::sleep(Duration::from_secs(2)).await; // (its last answer is in: the claim comes after that look)
+            c.guest(1, "CREATE TABLE s (id BIGINT)", "slept").await
+        };
+        let (made, wrote, others) = tokio::join!(making, c.guest(2, "INSERT INTO t VALUES (1)", "one"), others);
+        others.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the others: {e:#}\n{}", c.met()));
+        made.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the sleeper: {e:#}\n{}", c.met()));
+        wrote.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the early one: {e:#}\n{}", c.met()));
+        for (sql, rows) in [("SELECT id FROM t ORDER BY id", vec![1]), ("SELECT id FROM s ORDER BY id", vec![])] {
+            let all = c.sql(0, sql).await.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: {sql}: {e:#}\n{}", c.met()));
+            assert_eq!(ids_of(&all), rows, "seed {seed}, {trips} trips on: {sql}\n{}", c.met());
+        }
+    }
+}
+
 /// Two one-off writes at the same moment, and one while a node starts: each row is in the table exactly once.
 #[tokio::test(start_paused = true)]
 async fn one_off_writes_at_the_same_moment_each_land_once() {
@@ -2328,6 +2384,172 @@ async fn one_off_writes_at_the_same_moment_each_land_once() {
         wrote.unwrap();
         let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
         assert_eq!(ids_of(&all), vec![1, 2, 3], "seed {seed}: each row once\n{}", c.met());
+    }
+}
+
+/// The calls among `calls` (`Faults::trips` lines) that write to a path holding `part`: a put or a create.
+fn writes_to<'a>(calls: &'a [String], part: &str) -> Vec<&'a String> {
+    calls.iter().filter(|t| t.split_once("ms  ").is_some_and(|(_, call)| (call.starts_with("Put ") || call.starts_with("Create ")) && call.contains(part))).collect()
+}
+
+/// The log number a catalog file is named by: `{number}.sst`, or a snapshot's `…-{number}`.
+fn number_of(path: &str) -> Option<u64> { path.trim_end_matches(".sst").rsplit(['/', '-']).next()?.parse().ok() }
+
+/// The first answer `sql` gives member `m`, once it gives one within 60 s on the sim's clock: a member that starts again
+/// answers nothing until it serves.
+async fn first_answer(c: &Cluster, m: usize, sql: &str) -> anyhow::Result<serde_json::Value> {
+    let end = crate::clock::now() + Duration::from_secs(60);
+    loop {
+        match c.sql(m, sql).await {
+            Ok(answer) => return Ok(answer),
+            Err(e) if crate::clock::now() >= end => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// `sql` run by guest `g` with job `job`, sent again with the same job when a send gives up after its five runs: at most ten sends.
+async fn sent_until_it_lands(c: &Cluster, g: usize, sql: &str, job: &str) -> anyhow::Result<serde_json::Value> {
+    let mut last = anyhow::anyhow!("not sent");
+    for _ in 0..10 {
+        match c.guest(g, sql, job).await {
+            Ok(answer) => return Ok(answer),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// A node that starts while a one-off write runs, at each of fourteen moments in turn: its first read answers the row, and
+/// the row is there once. Whichever moment the write lands at, the node's first answer has the row (ADR-098, point 5).
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_starts_beside_a_one_off_write_answers_with_its_row() {
+    for seed in seeds() {
+        for step in 0..14u32 {
+            let c = Cluster::new(seed, 1);
+            c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+            c.faults(0).far(TRIP);
+            let later = async {
+                tokio::time::sleep(TRIP / 2 * step).await;
+                c.guest(1, "INSERT INTO t VALUES (1)", "one").await
+            };
+            let (started, wrote) = tokio::join!(c.start(0), later);
+            // (a start may answer that the node had to start again: its first read then waits until it serves)
+            if let Err(why) = &started {
+                println!("seed {seed}, step {step}: member 0 started again: {why:#}");
+            }
+            wrote.unwrap_or_else(|e| panic!("seed {seed}, step {step}: the insert: {e:#}\n{}", c.met()));
+            let first = first_answer(&c, 0, "SELECT id FROM t ORDER BY id").await.unwrap_or_else(|e| panic!("seed {seed}, step {step}: the first read: {e:#}\n{}", c.met()));
+            assert_eq!(ids_of(&first), vec![1], "seed {seed}, step {step}: the first read\n{}", c.met());
+            c.sql(0, "INSERT INTO t VALUES (2)").await.unwrap();
+            let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+            assert_eq!(ids_of(&all), vec![1, 2], "seed {seed}, step {step}: a guest's read\n{}", c.met());
+        }
+    }
+}
+
+/// A one-off writer that sleeps alone, once it has read the lake's `left` mark, wakes to a lake where nobody else wrote, and
+/// its row is there once. It sleeps for 45, 55 or 100 s, frozen after so many round trips past its first. A started member
+/// and a guest then read exactly its row, and both write and read on (ADR-098).
+#[tokio::test(start_paused = true)]
+async fn a_one_off_writer_that_slept_alone_writes_its_row_once() {
+    for seed in seeds() {
+        for slept in [45u64, 55, 100] {
+            for trips in 0..7u32 {
+                let c = Cluster::new(seed, 1);
+                c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+                let sleeper = c.guest_faults(1);
+                sleeper.far(TRIP); // (its calls listed: `Faults::trips`)
+                let began = crate::clock::now();
+                let sleeping = async {
+                    c.until("the writer reads the lake's left marks", Duration::from_secs(20), || async { sleeper.trips(began).iter().any(|t| t.contains("cluster/left/")) }).await?;
+                    tokio::time::sleep(TRIP * trips).await; // (so much further on: each of its next steps in turn)
+                    sleeper.freeze();
+                    tokio::time::sleep(Duration::from_secs(slept)).await;
+                    sleeper.thaw();
+                    anyhow::Ok(())
+                };
+                let (wrote, sleeping) = tokio::join!(c.guest(1, "INSERT INTO t VALUES (1)", "one"), sleeping);
+                sleeping.unwrap_or_else(|e| panic!("seed {seed}, {slept} s, {trips} trips on: the sleeper's naps: {e:#}"));
+                wrote.unwrap_or_else(|e| panic!("seed {seed}, {slept} s, {trips} trips on: the writer: {e:#}\n{}", c.met()));
+                let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+                assert_eq!(ids_of(&all), vec![1], "seed {seed}, {slept} s, {trips} trips on: the row once\n{}", c.met());
+                c.guest(2, "INSERT INTO t VALUES (2)", "two").await.unwrap();
+                c.start(0).await.unwrap();
+                let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
+                assert_eq!(ids_of(&all), vec![1, 2], "seed {seed}, {slept} s, {trips} trips on: a started member's read\n{}", c.met());
+            }
+        }
+    }
+}
+
+/// Writers whose machines' clocks are a minute apart, one ahead and one behind, write beside each other and beside a clock that
+/// is right: each insert takes under 5 s, each row is there for a guest's read, and a member started with its right clock
+/// writes one more row soon after it serves. A writer reads the bucket's clock from an answer's date, so a writer behind
+/// the last one is not refused after a wait of 10 s (ADR-098).
+#[tokio::test(start_paused = true)]
+async fn one_off_writers_whose_clocks_are_apart_write_beside_each_other() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest_faults(1).clock_off(60_000);
+        c.guest_faults(2).clock_off(-60_000);
+        for round in 0..2i64 {
+            for g in 1..=3usize {
+                let i = round * 3 + g as i64;
+                let began = crate::clock::now();
+                c.guest(g, &format!("INSERT INTO t VALUES ({i})"), &format!("row {i}")).await.unwrap_or_else(|e| panic!("seed {seed}: row {i} by guest {g}: {e:#}\n{}", c.met()));
+                assert!(began.elapsed() < Duration::from_secs(5), "seed {seed}: row {i} by guest {g} took {:?}\n{}", began.elapsed(), c.met());
+            }
+        }
+        let all = c.guest(3, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), (1..=6).collect::<Vec<i64>>(), "seed {seed}: a guest's read\n{}", c.met());
+        c.start(0).await.unwrap();
+        let began = crate::clock::now();
+        c.sql(0, "INSERT INTO t VALUES (7)").await.unwrap_or_else(|e| panic!("seed {seed}: the started member's row: {e:#}\n{}", c.met()));
+        assert!(began.elapsed() < Duration::from_secs(5), "seed {seed}: the started member's row took {:?}\n{}", began.elapsed(), c.met());
+        let all = c.guest(3, "SELECT id FROM t ORDER BY id", "read again").await.unwrap();
+        assert_eq!(ids_of(&all), (1..=7).collect::<Vec<i64>>(), "seed {seed}: a guest's read after the started member\n{}", c.met());
+    }
+}
+
+/// Thirty one-off inserts, each awaited: after each, the newest snapshot of the catalog is at most ten log files behind the
+/// newest log file, so a snapshot is left now and then and no reader replays a long log. Every row is there at the end.
+#[tokio::test(start_paused = true)]
+async fn one_off_writes_leave_a_snapshot_now_and_then() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let bucket = c.bucket().clone();
+        for i in 1..=30i64 {
+            c.guest(1, &format!("INSERT INTO t VALUES ({i})"), &format!("row {i}")).await.unwrap_or_else(|e| panic!("seed {seed}: row {i}: {e:#}\n{}", c.met()));
+            let log: Vec<u64> = bucket.paths("lake/catalog/wal").await.iter().filter_map(|p| number_of(p)).collect();
+            let mark = bucket.paths("lake/catalog/snapshot").await.iter().filter_map(|p| number_of(p)).max().unwrap_or(0);
+            let behind = log.iter().filter(|n| **n > mark).count();
+            assert!(behind <= 10, "seed {seed}: after row {i}, the newest snapshot (log {mark}) is {behind} log files behind\n{}", c.met());
+        }
+        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), (1..=30).collect::<Vec<i64>>(), "seed {seed}: a guest's read\n{}", c.met());
+    }
+}
+
+/// Eight one-off writers at the same moment, one row each: a writer whose five runs all give up is sent again with the same
+/// job, so each row is there once at the end.
+#[tokio::test(start_paused = true)]
+async fn eight_one_off_writers_at_once_each_land_once() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let sent = futures::future::join_all((1..=8usize).map(|g| {
+            let c = &c;
+            async move { sent_until_it_lands(c, g, &format!("INSERT INTO t VALUES ({g})"), &format!("row {g}")).await }
+        }))
+        .await;
+        for (g, answer) in sent.into_iter().enumerate() {
+            answer.unwrap_or_else(|e| panic!("seed {seed}: row {} by guest {}: {e:#}\n{}", g + 1, g + 1, c.met()));
+        }
+        let all = c.guest(9, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), (1..=8).collect::<Vec<i64>>(), "seed {seed}: each row once\n{}", c.met());
     }
 }
 
