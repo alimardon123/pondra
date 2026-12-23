@@ -1371,8 +1371,8 @@ pub fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
 /// A job id for a write that names none: `auto-` and 32 hex digits, kept for the retry window (`store::kept_ms`).
 pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) }
 
-/// Whether `job` is one `auto_job` made, or one made from it (a files INSERT tried again as `{job}-again`, a statement's
-/// DDL, `{job}#ddl0`, write.rs). The clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
+/// Whether `job` is one `auto_job` made, or one made from it (a statement's DDL,
+/// `{job}#ddl0`, write.rs). The clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
 /// client that names its job as this does is answered as one made here, which only means it isn't told a resend is safe
 /// (`lands_once`).
 pub fn made_here(job: &str) -> bool {
@@ -2260,7 +2260,6 @@ mod tests {
             ("orders-feed", "08006", once), // (`/append`'s and Flight's DoPut producers, named by their clients)
             ("", "08006", twice),
             (&*format!("sql:{}", auto_job()), "40003", unknown),
-            (&*format!("sql:{}-again", auto_job()), "40003", unknown), // (a files INSERT tried again, write.rs)
             (&*format!("sql:{}#ddl0", auto_job()), "40003", unknown), // (a statement's DDL)
             (&*format!("job:{}", auto_job()), "40003", unknown), // (an INSERT's files)
             ("job:nightly-load", "08006", once),

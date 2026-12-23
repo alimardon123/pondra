@@ -184,13 +184,17 @@ pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Lo
 const L0_MOST: usize = 64;
 const CROWDED: usize = L0_MOST / 2;
 
+/// The log's file is written this long after the last when nothing waits for it in the bucket (`Kv::hurry`): commits that
+/// enough followers hold are acknowledged by those copies, and share one file a second, where each PUT followed the last at once
+/// (five a second at any load, most of what small writes cost).
+const LOG_EVERY: Duration = Duration::from_secs(1);
+
 /// The leader's SlateDB writer, with its upkeep: `close` stops the upkeep first, then the writer.
 pub(crate) struct Writer {
     db: Db,
     upkeep: Upkeep,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
-    flush_now: bool, // a local lake's writer: each write's WAL flushed at once (`write`)
     node: Arc<crate::node_state::NodeState>, // whose: its flushes and upkeep are on its list, and end with it (its `serving` says the upkeep may start)
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
@@ -225,7 +229,7 @@ impl Writer {
         });
         // (the compactor and the garbage collector start once the node serves: their first reads
         // were most of a cold start's, C5; `upkeep`)
-        let settings = Settings { garbage_collector_options: None, flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(10), l0_sst_size_bytes: 16 << 20, l0_max_ssts: L0_MOST, l0_max_ssts_per_key: 32, max_unflushed_bytes: 64 << 20, compactor_options: None, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
+        let settings = Settings { garbage_collector_options: None, flush_interval: Some(LOG_EVERY), manifest_poll_interval: Duration::from_secs(10), l0_sst_size_bytes: 16 << 20, l0_max_ssts: L0_MOST, l0_max_ssts_per_key: 32, max_unflushed_bytes: 64 << 20, compactor_options: None, object_store_cache_options: object_cache(cache_dir), ..Default::default() };
         // (a flush's blocks stay out of the cache: everything committed is in the overlay already)
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
@@ -235,7 +239,7 @@ impl Writer {
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
         // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
         let upkeep = upkeep(wal.clone() as Store, lake, compactor_options.unwrap_or_default(), collector(local), local, &node);
-        Ok(Writer { db, upkeep, blocks, wal, flush_now: local, node, tasks: tokio::runtime::Handle::current() })
+        Ok(Writer { db, upkeep, blocks, wal, node, tasks: tokio::runtime::Handle::current() })
     }
 }
 
@@ -284,18 +288,21 @@ impl Kv for Writer {
 
     async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<Arc<dyn Written>, Error> {
         let handle: Arc<dyn Written> = Arc::new(guarded(self.db.write(batch(puts, deletes))).await?);
-        if self.flush_now {
-            // (its WAL written now, not at the next tick of `flush_interval`: a commit waited about a
-            // millisecond for it. On a disk a write is a file whichever way; a bucket keeps the tick,
-            // which lets writes made together share one PUT.)
-            let db = self.db.clone();
-            self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
-        }
         Ok(handle)
+    }
+
+    /// (One file at a time: what is written while one is on its way goes in the next, all of it, however often this is asked.)
+    fn hurry(&self) {
+        let db = self.db.clone();
+        self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
     }
 
     async fn checkpoint(&self) -> Result<(), Error> {
         guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
+    }
+
+    fn unfolded(&self) -> u64 {
+        self.wal.put.last().saturating_sub(self.db.manifest().replay_after_wal_id())
     }
 
     fn crowded(&self) -> bool {
