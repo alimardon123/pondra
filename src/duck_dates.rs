@@ -607,6 +607,8 @@ impl Seconds {
         use std::str::FromStr;
         matches!(Unit::from_str(part), Ok(Unit::Second))
     }
+    /// Whether `part` names the milliseconds: the seconds with their fraction, times a thousand (`25.575401` is `25575.401`).
+    fn millis(part: &str) -> bool { matches!(part, "ms" | "msec" | "msecs" | "millisecond" | "milliseconds") }
     /// Whether this module works out `part` of an interval, or of the difference of two timestamps: every one but nanoseconds,
     /// which Postgres hasn't.
     fn of_a_span(part: &str, x: &DataType) -> bool { matches!(x, DataType::Interval(_) | DataType::Duration(_)) && !part.starts_with("ns") && !part.starts_with("nano") }
@@ -620,7 +622,7 @@ impl ScalarUDFImpl for Seconds {
     fn return_field_from_args(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> Result<FieldRef> {
         let (part, x) = (Self::named(args.scalar_arguments.first().copied().flatten()).unwrap_or_default(), args.arg_fields.get(1));
         let to = match x.is_some_and(|x| Self::of_a_span(&part, x.data_type())) {
-            _ if Self::seconds(&part) => DataType::Float64,
+            _ if Self::seconds(&part) || Self::millis(&part) => DataType::Float64,
             true if part == "epoch" => DataType::Float64,
             true => DataType::Int32,
             false => match (of_ours(&part), x) {
@@ -642,15 +644,18 @@ impl ScalarUDFImpl for Seconds {
         if let Some(ours) = of_ours(&part) {
             return ours.invoke_with_args(ScalarFunctionArgs { args: vec![args.args[1].clone()], arg_fields: vec![args.arg_fields[1].clone()], ..args });
         }
-        if !Self::seconds(&part) {
+        let millis = Self::millis(&part);
+        if !(Self::seconds(&part) || millis) {
             return self.0.invoke_with_args(args);
         }
         columnar::answered(args, |args| {
             let a = args.args[1].to_array(args.number_rows)?;
             let (secs, subsecs) = (date_part(&a, DatePart::Second)?, date_part(&a, DatePart::Nanosecond)?);
             let (secs, subsecs) = (secs.as_primitive::<Int32Type>(), subsecs.as_primitive::<Int32Type>());
-            // (the nanoseconds past the whole second; a NULL there, where they overflow, as none: DataFusion's `seconds`)
-            let out = secs.iter().zip(subsecs.iter()).map(|(s, n)| s.map(|s| s as f64 + (n.unwrap_or(0) % 1_000_000_000) as f64 / 1e9));
+            // (the nanoseconds past the whole second; a NULL there, where they overflow, as none: DataFusion's `seconds`. A
+            // millisecond scales both: the same sum, a thousand times over)
+            let scale = if millis { 1000.0 } else { 1.0 };
+            let out = secs.iter().zip(subsecs.iter()).map(|(s, n)| s.map(|s| s as f64 * scale + (n.unwrap_or(0) % 1_000_000_000) as f64 / (1e9 / scale)));
             Ok(Arc::new(out.collect::<datafusion::arrow::array::Float64Array>()))
         })
     }
@@ -695,6 +700,12 @@ mod tests {
     async fn the_sub_second_parts_count_the_seconds_too() {
         assert_eq!(row("SELECT millisecond(TIMESTAMP '2021-08-03 11:59:44.123456'), microsecond(TIMESTAMP '2021-08-03 11:59:44.123456'), nanosecond(TIMESTAMP '2021-08-03 11:59:44.123456')").await.unwrap(), ["44123", "44123456", "44123456000"]);
         assert_eq!(row("SELECT millisecond(INTERVAL '1.5 seconds'), nanosecond(INTERVAL '1.5 seconds')").await.unwrap(), ["1500", "1500000000"]);
+    }
+
+    #[tokio::test]
+    async fn milliseconds_keep_their_fraction_and_microseconds_stay_whole() {
+        assert_eq!(row("SELECT extract(milliseconds FROM TIMESTAMP '2024-01-01 00:00:25.575401'), date_part('millisecond', TIMESTAMP '2024-01-01 00:00:25.575401'), date_part('milliseconds', INTERVAL '25.575401 seconds')").await.unwrap(), ["25575.401", "25575.401", "25575.401"]);
+        assert_eq!(row("SELECT date_part('microsecond', TIMESTAMP '2024-01-01 00:00:25.575401')").await.unwrap(), ["25575401"]);
     }
 
     #[tokio::test]

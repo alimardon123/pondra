@@ -365,3 +365,14 @@ SELECT sum(i)::text, sum(DISTINCT i)::text, avg(i)::text FROM (VALUES (INTERVAL 
 
 statement error 42883 avg
 SELECT avg('1'::text)
+
+# extract and date_part of milliseconds keep the fraction (the seconds times a thousand); microseconds stay whole
+query TTT
+SELECT CAST(extract(milliseconds FROM TIMESTAMP '2024-01-01 00:00:25.575401') AS VARCHAR), CAST(date_part('millisecond', TIMESTAMP '2024-01-01 00:00:25.575401') AS VARCHAR), CAST(date_part('milliseconds', INTERVAL '25.575401 seconds') AS VARCHAR)
+----
+25575.401 25575.401 25575.401
+
+query T
+SELECT CAST(date_part('microsecond', TIMESTAMP '2024-01-01 00:00:25.575401') AS VARCHAR)
+----
+25575401

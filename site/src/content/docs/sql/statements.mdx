@@ -323,6 +323,8 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `sign(x)` | a `DOUBLE` (a `NUMERIC` for one) | a `TINYINT` | Postgres's: `sign(-2.5) / 2` is `-0.5`, where a `TINYINT` divided as a whole number gave `0` |
 | `regexp_matches('abc', '(b)')` | a set of rows: each match's groups, `{b}` | `true` | Postgres's; `regexp_like(s, re)` says whether a text matches, and in a lambda (`COLUMNS(c -> …)`, `list_filter(l, x -> …)`) it is DuckDB's |
 | `concat(ARRAY[1, 2], NULL, ARRAY[3])` | `'{1,2}{3}'`: each argument's text | `[1, 2, 3]` | Postgres's; `list_concat` and `\|\|` join lists |
+| `SELECT generate_series(1, 3)` | three rows | `[1, 2, 3]` | three rows, Postgres's; `range(1, 4)` is the list |
+| `concat(1, true)` | `'1t'` | `'1true'` | Postgres's: a boolean is `t` or `f` in `concat` and `concat_ws`; `true::text` stays `true` |
 | `json_object('{a,1,b,2}')`, `json_object(keys, values)` of two arrays | `{"a" : "1", "b" : "2"}` | refused | Postgres's; `json_object('a', 1)` is DuckDB's `{"a":1}` |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |
 | `x / 0.0`, `ln(0.0)`, `sqrt(-1.0)`, `power(-8, 1.0 / 3)` of `DOUBLE`s | refused | `inf`, `-inf`, `NaN` | DuckDB's. A whole number or a `DECIMAL` over zero is refused (`22012`), as Postgres refuses it: DuckDB's `/` of them is a `DOUBLE`'s |

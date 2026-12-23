@@ -45,12 +45,13 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
         (1, "date_format(to_timestamp_seconds(CAST($_1 AS BIGINT)), 'yyyy-MM-dd HH:mm:ss')"),
         (2, "date_format(to_timestamp_seconds(CAST($_1 AS BIGINT)), $_2)"),
     ]),
-    // (`make_ym_interval`: make_interval's months, its years then months; `try_make_interval` is make_interval with the parts left out 0)
+    // (`make_ym_interval`: make_interval's months, its years then months; `try_make_interval` is make_interval with the parts left out 0,
+    // and keeps its NULL for an interval out of range: `pondra_try_make_interval`, which `pg_functions` registers)
     ("spark_make_ym_interval", &[(1, "make_interval($_1, 0, 0, 0, 0, 0, 0)"), (2, "make_interval($_1, $_2, 0, 0, 0, 0, 0)")]),
     ("spark_try_make_interval", &[
-        (0, "make_interval(0, 0, 0, 0, 0, 0, 0)"), (1, "make_interval($_1, 0, 0, 0, 0, 0, 0)"), (2, "make_interval($_1, $_2, 0, 0, 0, 0, 0)"),
-        (3, "make_interval($_1, $_2, $_3, 0, 0, 0, 0)"), (4, "make_interval($_1, $_2, $_3, $_4, 0, 0, 0)"), (5, "make_interval($_1, $_2, $_3, $_4, $_5, 0, 0)"),
-        (6, "make_interval($_1, $_2, $_3, $_4, $_5, $_6, 0)"), (7, "make_interval($_1, $_2, $_3, $_4, $_5, $_6, $_7)"),
+        (0, "pondra_try_make_interval(0, 0, 0, 0, 0, 0, 0)"), (1, "pondra_try_make_interval($_1, 0, 0, 0, 0, 0, 0)"), (2, "pondra_try_make_interval($_1, $_2, 0, 0, 0, 0, 0)"),
+        (3, "pondra_try_make_interval($_1, $_2, $_3, 0, 0, 0, 0)"), (4, "pondra_try_make_interval($_1, $_2, $_3, $_4, 0, 0, 0)"), (5, "pondra_try_make_interval($_1, $_2, $_3, $_4, $_5, 0, 0)"),
+        (6, "pondra_try_make_interval($_1, $_2, $_3, $_4, $_5, $_6, 0)"), (7, "pondra_try_make_interval($_1, $_2, $_3, $_4, $_5, $_6, $_7)"),
     ]),
     // (a pattern is Java's, whose `.` stops at a newline and whose `^` and `$` are the text's ends: the flag `p`)
     // (`split(x, regex[, limit])`: each match marked with U+0001 and the text cut there (text that holds U+0001 is refused,
@@ -459,7 +460,7 @@ mod tests {
         fits("SELECT spark_timestamp_seconds(1230219000.123) FROM t", "to_timestamp_micros(CAST((1230219000.123) * 1000000 AS BIGINT))");
         fits("SELECT spark_array_prepend(a, 'd') FROM t", "array_prepend('d', a)");
         fits("SELECT spark_make_ym_interval(-1, 1) FROM t", "make_interval((-1), 1, 0, 0, 0, 0, 0)");
-        fits("SELECT spark_try_make_interval(100, null, 3) FROM t", "make_interval(100, NULL, 3, 0, 0, 0, 0)");
+        fits("SELECT spark_try_make_interval(100, null, 3) FROM t", "pondra_try_make_interval(100, NULL, 3, 0, 0, 0, 0)");
         fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', 2) FROM t", "ELSE array_append(array_slice(");
         fits("SELECT spark_split('oneAtwoBthreeC', '[ABC]', -1) FROM t", "WHEN (-1) <= 0 OR ");
     }

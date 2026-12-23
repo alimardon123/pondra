@@ -177,3 +177,23 @@ query T
 SELECT normalized_interval(INTERVAL '40 days') = INTERVAL '1 month 10 days'
 ----
 true
+
+# width_bucket is Postgres's: the bucket of [low, high) cut into count equal ones, 0 below it and count + 1 past it
+query IIIII
+SELECT width_bucket(5.35, 0.024, 10.06, 5), width_bucket(-1, 0, 10, 5), width_bucket(11, 0, 10, 5), width_bucket(2, 10, 0, 5), width_bucket(0, -1e100, 1, 10)
+----
+3 0 6 5 10
+
+query I
+SELECT width_bucket(CAST('inf' AS DOUBLE), 0, 10, 5)
+----
+6
+
+statement error 2201G
+SELECT width_bucket(1, 0, 10, 0)
+
+statement error 2201G
+SELECT width_bucket(1, 2, 2, 5)
+
+statement error 22003
+SELECT width_bucket(11, 0, 10, 2147483647)

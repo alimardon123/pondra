@@ -1,5 +1,5 @@
 //! Forms DataFusion takes and answers wrongly, written as ones it answers as Postgres does: row values compared
-//! (`row_values`) and `ARRAY(SELECT …)` (`array_query`). Each is a rewrite of the
+//! (`row_values`), `ARRAY(SELECT …)` (`array_query`) and `generate_series` in a SELECT list (`series_rows`). Each is a rewrite of the
 //! statement's tree in the base crate; this module is where the front runs them: after the casts (a JSON call's rows are an
 //! `unnest` by then) and before DuckDB's forms. One DataFusion refuses is here too: an ORDER BY position of a grouped
 //! SELECT's expression (`placed`). And two in an aggregate's call: `every`, Postgres's name for `bool_and`, and a number in
@@ -17,7 +17,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms"],
+        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "generate_series"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -43,6 +43,7 @@ fn wants(sql: &str) -> bool {
             r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*(?:(?:any|all|some)\s*)?\(",
             r"|\)\s*(?:not\s+)?in\s*\(\s*(?:\(|(?:select|with|values|table|from)\b)",
             r"|\bevery\s*\(",
+            r"|\bgenerate_series\s*\(",
             r"|(?:\bas|::)\s*(?:n?varchar|char(?:acter)?(?:\s+varying)?)\s*\(",
             &format!(r"|\border\s+by\b(?:{no_paren}*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:{no_paren}|\({no_paren}*\))*)?\)"),
             &format!(r"|(?:\bgroup\s+by\b|\(){any}\border\s+by\b(?:{any},)?\s*{place}"),
@@ -304,6 +305,8 @@ fn rewrite(s: &mut Statement) -> Result<bool> {
 
 fn written(s: &mut Statement) -> Result<bool> {
     let mut changed = crate::row_values::rewrite(s)?;
+    // (before `array_query`: its `ARRAY(SELECT generate_series(…))` is then a query of rows, which it reads as one)
+    changed |= crate::series_rows::rewrite(s);
     changed |= crate::array_query::rewrite(s, &crate::pg_functions::apart)?;
     Ok(placed(s)? | changed)
 }
@@ -333,6 +336,7 @@ mod tests {
             "SELECT x::TIMESTAMP_S FROM t",
             "SELECT string_agg(s, ',' ORDER BY 1) FROM t",
             "SELECT array_agg(s ORDER BY s, 2 DESC NULLS LAST, lower(u)) FROM t",
+            "SELECT generate_series(1, 3) AS g",
         ] {
             assert!(wants(sql), "{sql}");
         }

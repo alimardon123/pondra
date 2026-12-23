@@ -78,3 +78,9 @@ SELECT p.x, p.y FROM (SELECT unnest(lttb(x, y, 3 ORDER BY x)) AS p FROM (VALUES 
 1 1
 4 8
 5 3
+
+# percentile_cont of a REAL is a DOUBLE; quantile_cont, DuckDB's name for it, keeps the REAL
+query TT
+SELECT CAST(percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS VARCHAR), CAST(quantile_cont(x, 0.5) AS VARCHAR) FROM (VALUES (CAST(1.9 AS REAL))) AS t(x)
+----
+1.9000000357627869 1.9
