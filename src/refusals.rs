@@ -7,6 +7,7 @@
 //! An entry is skipped where the statements section takes its words (`statements::taken_in`): an extension that takes them
 //! (1.1's pipelines) replaces the refusal, whichever registers first. Where a taken entry's words begin a refused one's
 //! (the core's COMMENT ON and 1.1's COMMENT ON PIPELINE), the longer decides, as between two taken entries.
+use pondra_base::sorts::Sorts;
 use crate::registry::{Registry, Section};
 use crate::words::Words;
 
@@ -142,7 +143,7 @@ impl Refusals {
         let words = Words::of(sql)?;
         let longest_taken = taken(sql);
         entries.retain(|r| r.words.len() > longest_taken && words.begins(r.words));
-        entries.sort_by_key(|r| std::cmp::Reverse(r.words.len()));
+        entries.order_by_key(|r| std::cmp::Reverse(r.words.len()));
         entries.into_iter().find_map(|r| {
             let said = match r.says {
                 Says::Fixed(s) => Some(s.replace("{}", &r.words.join(" "))),
@@ -266,7 +267,7 @@ mod tests {
         let words = Words::of(sql)?;
         let longest_taken = taken(sql);
         entries.retain(|r| r.words.len() > longest_taken && words.begins(r.words));
-        entries.sort_by_key(|r| std::cmp::Reverse(r.words.len()));
+        entries.order_by_key(|r| std::cmp::Reverse(r.words.len()));
         entries.into_iter().find_map(|r| {
             let said = match r.says {
                 Says::Fixed(s) => Some(s.replace("{}", &r.words.join(" "))),

@@ -18,6 +18,7 @@
 //!
 //! Bytes are `BINARY` columns: `byte_length`, `sha256`, `md5`, `encode(…, 'base64')`, `decode`
 //! and `substr` (`engine.rs`: DataFusion's own takes only text) work on them.
+use pondra_base::sorts::Sorts;
 use crate::lake_files::{self, under_files, Filed};
 use crate::store::{missing, Changed, Lake};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
@@ -369,7 +370,7 @@ pub async fn versions(lake: &Lake, path: &str) -> anyhow::Result<Vec<Version>> {
             }
         }
     }
-    out.sort_by(|a, b| (b.ms, &b.id).cmp(&(a.ms, &a.id))); // (saves in the same millisecond: by id, which is dated)
+    out.order_by(|a, b| (b.ms, &b.id).cmp(&(a.ms, &a.id))); // (saves in the same millisecond: by id, which is dated)
     Ok(out)
 }
 
@@ -490,7 +491,7 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
         Some(Deleted { path, at_ms: note.at, by: note.by, bytes: note.bytes, version })
     };
     let mut out: Vec<Deleted> = futures::stream::iter(newest).map(read).buffer_unordered(16).filter_map(|d| async { d }).collect().await;
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.order_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 

@@ -13,6 +13,7 @@
 //!
 //! Manifests and lists are written once and never changed; a replaced list goes to the table's
 //! garbage like a replaced Parquet file. Every node caches them in memory (and the SSD tier).
+use pondra_base::sorts::Sorts;
 use crate::store::{DataFile, Lake, TableMeta};
 use anyhow::Result;
 use futures::TryStreamExt;
@@ -325,7 +326,7 @@ pub fn to_seal(meta: &TableMeta) -> Vec<&DataFile> {
     }
     let stamped = meta.stamped > 0;
     let mut by_age: Vec<&DataFile> = meta.files.iter().collect();
-    by_age.sort_by_key(|f| (stamped && f.since == 0, f.ord));
+    by_age.order_by_key(|f| (stamped && f.since == 0, f.ord));
     let n = (meta.files.len() - SEAL).min(by_age.iter().take_while(|f| !stamped || f.since > 0).count());
     by_age.truncate(n);
     by_age
@@ -339,8 +340,8 @@ pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool
     let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::row_stamps::with_sys(meta).schema()?);
     let (mut sealing, kept): (Vec<DataFile>, Vec<DataFile>) = std::mem::take(&mut meta.files).into_iter().partition(|f| taking.contains(&f.path));
     meta.files = kept;
-    meta.files.sort_by_key(|f| f.ord);
-    sealing.sort_by(|a, b| (&a.part, a.ord).cmp(&(&b.part, b.ord))); // (a manifest covers few partitions)
+    meta.files.order_by_key(|f| f.ord);
+    sealing.order_by(|a, b| (&a.part, a.ord).cmp(&(&b.part, b.ord))); // (a manifest covers few partitions)
     let mut list = list(lake, meta).await?;
     list.extend(write(lake, &dir, &sealing, &schema).await?);
     // Merge the newest run of small manifests once there are 16 (lists stay about files / BIG long).

@@ -135,9 +135,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `seq::Held`), answered once durable, so a value given out is never given again, through a
    leader's kill too. Every sequence op takes a log number of its own (`*next += 1`), which is the
    sequence's `version`: a node's block from before a change (`ALTER`, `setval`, a rename) is told
-   apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). `VALUES`
-   rows take theirs in order (`write::whole_rows` → `seq::taken`: DataFusion plans a `VALUES` with a
-   call in it as one-row projections run at once). An identity column owns its sequence; `ALWAYS`
+   apart by it and dropped. A commit that only takes blocks is quiet (invariant 224). A
+   DEFAULT's for rows of `VALUES` are taken in the rows' order before they are written (`write::whole_rows`,
+   `seq::taken`). A query's calls of one sequence take a number each, row by row, those in rows of `VALUES` too
+   (`numbers_in_turn.rs`: DataFusion runs equal calls of a step once, so two were given one number, and a `VALUES`
+   with a call in it as one-row queries at once). Rows under an ORDER BY are numbered in its order, and those a LIMIT
+   drops take none (`numbers_in_order.rs`; `tests/forms/numbers_in_turn.slt`). An identity column owns its sequence; `ALWAYS`
    refuses a value given or set at every SQL door (428C9); loading doors (JSON, Arrow, Kafka,
    Flight, `COPY`) keep a given value, as Postgres's `COPY` does. `harness.py sequences`: with the
    numbers shared, "…RESTART…" hands out the old block; "after the leader is killed…" checks no

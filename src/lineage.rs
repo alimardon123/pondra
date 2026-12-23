@@ -15,6 +15,7 @@
 //! statements, or every user's for a superuser, as `pondra.history` shows them. Each end carries its lasting id
 //! (`source_id`, `target_id`: `store::ObjectId`, as `pondra.objects` shows it), the history's as it kept it, so an edge follows
 //! its object through a rename (governance seam 3, step 12).
+use pondra_base::sorts::Sorts;
 use crate::rights::{Object, Scope};
 use crate::store::Lake;
 use anyhow::Result;
@@ -235,7 +236,7 @@ async fn history_edges(lake: &Lake, ctx: &datafusion::prelude::SessionContext, h
         }
     }
     // (two rows of one edge: one from before ids, one after, named alike now: kept apart, as each was kept)
-    out.sort_by(|a, b| (&a.source, &a.target, &a.who).cmp(&(&b.source, &b.target, &b.who)));
+    out.order_by(|a, b| (&a.source, &a.target, &a.who).cmp(&(&b.source, &b.target, &b.who)));
     Ok(out)
 }
 

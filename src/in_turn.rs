@@ -34,7 +34,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// A condition, and what it needs to run on fewer rows: the columns it reads (by their places in the batch), and
-/// itself over those columns alone.
+/// itself over those columns alone. One that may fail (`undecided.rs`) is tried so by itself first, and asked whole, over the
+/// batch and beside the others, where that fails.
 #[derive(Debug)]
 struct Term {
     whole: Arc<dyn PhysicalExpr>,
@@ -44,10 +45,11 @@ struct Term {
 
 impl Term {
     fn new(whole: Arc<dyn PhysicalExpr>) -> Result<Self> {
-        let mut reads: Vec<usize> = collect_columns(&whole).iter().map(|c| c.index()).collect();
+        let narrow = crate::undecided::tried(&whole);
+        let mut reads: Vec<usize> = collect_columns(narrow).iter().map(|c| c.index()).collect();
         reads.sort_unstable();
         reads.dedup();
-        let narrow = crate::optimize::values_up(whole.clone(), &mut |e| {
+        let narrow = crate::optimize::values_up(Arc::clone(narrow), &mut |e| {
             Ok(match e.downcast_ref::<Column>() {
                 Some(c) => Transformed::yes(Arc::new(Column::new(c.name(), reads.binary_search(&c.index()).expect("a column it reads"))) as _),
                 None => Transformed::no(e),
@@ -95,7 +97,7 @@ impl std::fmt::Display for InTurn {
 }
 
 /// The rows `value` (a condition's, `rows` long) is true on: its values where it isn't NULL.
-fn trues(value: ColumnarValue, rows: usize) -> Result<BooleanBuffer> {
+pub(crate) fn trues(value: ColumnarValue, rows: usize) -> Result<BooleanBuffer> {
     let array = value.into_array(rows)?;
     let Some(b) = array.as_boolean_opt() else { return internal_err!("a filter's condition gave {}, not a boolean", array.data_type()) };
     Ok(match b.nulls() {
@@ -124,8 +126,14 @@ impl PhysicalExpr for InTurn {
                 let columns: Vec<ArrayRef> = t.reads.iter().map(|&c| take(batch.column(c), at, None)).collect::<std::result::Result<_, _>>()?;
                 let schema = Arc::new(batch.schema().project(&t.reads)?);
                 let some = RecordBatch::try_new_with_options(schema, columns, &RecordBatchOptions::new().with_row_count(Some(at.len())))?;
-                let these = trues(t.narrow.evaluate(&some)?, at.len())?;
-                let still: UInt32Array = these.set_indices().map(|j| at.value(j)).collect();
+                let still: UInt32Array = match t.narrow.evaluate(&some) {
+                    Ok(these) => trues(these, at.len())?.set_indices().map(|j| at.value(j)).collect(),
+                    Err(e) if Arc::ptr_eq(&t.whole, crate::undecided::tried(&t.whole)) => return Err(e),
+                    Err(_) => {
+                        let these = trues(t.whole.evaluate(batch)?, rows)?;
+                        at.values().iter().copied().filter(|&j| these.value(j as usize)).collect()
+                    }
+                };
                 if still.is_empty() {
                     return none();
                 }
