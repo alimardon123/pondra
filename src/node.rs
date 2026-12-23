@@ -15224,14 +15224,25 @@ mod tests {
             // in: `column_lineage::note`. None of the writes below is the first)
             run_sql(&app, &node, "INSERT INTO big SELECT i, 0 FROM generate_series(1, 0) g(i)").await.unwrap();
             let tiering = app.lock.lock().await; // (a tiering pass holds the lake's lock: nothing of the writes may wait for it)
-            let (at, by) = (&app, &node);
-            let bigs = (0..4i64).map(|k| async move { run_sql(at, by, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * 100_000 + 1, k * 100_000 + 12_000)).await });
-            let ones = async {
-                for n in 0..20 {
-                    run_sql(&app, &node, &format!("INSERT INTO big VALUES ({}, 1)", 900_000 + n)).await.unwrap();
-                }
+            let (at, by, rows) = (&app, &node, 100_000);
+            let over = std::sync::atomic::AtomicBool::new(false);
+            let bigs = async {
+                let all = (0..2i64).map(|k| async move { run_sql(at, by, &format!("INSERT INTO big SELECT i, {k} FROM generate_series({}, {}) g(i)", k * rows + 1, (k + 1) * rows)).await });
+                let answers = futures::future::join_all(all).await;
+                over.store(true, std::sync::atomic::Ordering::Relaxed);
+                answers
             };
-            let (answers, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async { tokio::join!(futures::future::join_all(bigs), ones) })
+            // (one-row INSERTs, one after another until the big ones are in: a look at that many keys takes several of their commits, so
+            // each big one is met every time it is sent, and only its leader's own landing gets it in)
+            let ones = async {
+                let mut n = 0u64;
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    run_sql(at, by, &format!("INSERT INTO big VALUES ({}, 1)", 9_000_000 + n)).await.unwrap();
+                    n += 1;
+                }
+                n
+            };
+            let (answers, ones) = tokio::time::timeout(std::time::Duration::from_secs(60), async { tokio::join!(bigs, ones) })
                 .await
                 .expect("all of them answered within 60 s, with the lake's lock held");
             for answer in answers {
@@ -15239,7 +15250,7 @@ mod tests {
             }
             drop(tiering);
             let count: u64 = run_sql(&app, &node, "SELECT count(*) FROM big").await.unwrap().parse().unwrap();
-            assert_eq!(count, 48_020, "four big INSERTs of 12,000 new keys and twenty one-row ones");
+            assert_eq!(count, 2 * rows as u64 + ones, "the two big INSERTs, and the one-row ones beside them");
             marks.abort();
         }
         .await
