@@ -2552,7 +2552,7 @@ mod tests {
         let url = format!("memory://packed-{}", uuid::Uuid::new_v4().simple());
         let lake = Lake::open_as(&url, None, crate::node_state::NodeState::unhosted()).await?;
         let rows = loaded(2_000);
-        let part = || Part { table: "t".into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None };
+        let part = || Part { table: "t".into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default() };
         let has = |bytes: &[u8]| bytes.windows(b"pondra.held".len()).any(|w| w == b"pondra.held");
         let read = |bytes: &[u8], only: Option<&Schema>| -> Result<RecordBatch> {
             let batches = decode_part(bytes, only)?;

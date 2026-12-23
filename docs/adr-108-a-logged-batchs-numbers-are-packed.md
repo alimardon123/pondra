@@ -1,6 +1,6 @@
 # ADR-108: a logged batch's numbers are packed
 
-**Date:** 2026-12-23 · **Status:** accepted, built; not yet measured end to end · **Builds on:** ADR-097 (numbers are packed),
+**Date:** 2026-12-23 · **Status:** accepted, built · **Builds on:** ADR-097 (numbers are packed),
 ADR-107 (the cheaper cut goes first), ADR-039 (the lake's format)
 
 ## Context
@@ -39,5 +39,13 @@ made wide again to be read. The log's rows had no such form: their bytes were wr
 
 ## What it gives
 
-NUMBERS: a bulk load's log bytes for its numbers, 119 ms and 8.7 MB as they were, 17 ms and 7.9 MB packed (pyarrow, 500,000 line items).
+TPC-H Q5 kept at SF10 as its six tables come in tenths (about 6 million line items each), three batches, programs in turns on 4 cores and 16 GB:
+
+| | logged as they were | packed |
+|---|---|---|
+| Three tenths, until the view answers | 16.9 s, 31.0 s of CPU | 15.3 s, 27.0 s |
+| Peak memory | 1,559 MB | 1,466 MB |
+| A change of 0.1% (about 75,000 rows) | 0.172 s, 0.37 s of CPU | 0.178 s, 0.38 s (level) |
+| The log's bytes for one append of 600,000 line items | 24.5 MB | 23.6 MB |
+
 The read side is the same as a held column's: a row is made wide where it is read, and a log that is read whole pays the unpacking once.
