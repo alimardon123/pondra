@@ -472,6 +472,7 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Drop a constraint | `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name`. A key is not dropped in place (`0A000`): `CREATE TABLE u AS SELECT * FROM t` makes a table without one |
 | Change the layout | `ALTER TABLE t CLUSTER BY (user)`, `ALTER TABLE t TTL ts + INTERVAL '2 hours'`, `ALTER TABLE t SEQUENCE BY ts` |
 | Change options | `ALTER TABLE t SET (publish = delta, retention = '7 days')` |
+| Give an owner | `ALTER TABLE t OWNER TO role`, and `ALTER VIEW`, `ALTER SCHEMA` and the other kinds that have an owner: a notice that Pondra keeps no owners, and the statement changes nothing (what a role may do is what `GRANT` gave it), as a dump's `ALTER … OWNER TO` needs |
 | Empty | `TRUNCATE [TABLE [IF EXISTS]] t [, t2 …] [RESTART IDENTITY] [CASCADE]` (several: all of them or none, in one commit). `CASCADE` empties the tables that reference one of them by a `FOREIGN KEY` too; without it, a table an enforced `FOREIGN KEY` names is refused (`0A000`, as in Postgres), and the rows of one said `NOT ENFORCED` stay. `RESTART IDENTITY` starts the ids again in a commit after the rows' (in a transaction: for its own rows at once, for everyone's once it commits) |
 | Drop | `DROP TABLE [IF EXISTS] t [, t2 …] [CASCADE] [PURGE]` (several: all of them or none, in one commit). `CASCADE` takes the views that read any of them too |
 | Bring back what was dropped | `UNDROP TABLE t`, `UNDROP VIEW v`, `UNDROP FUNCTION f`, … (`pondra.dropped` lists each) |
@@ -1200,6 +1201,7 @@ SELECT taxed(100) AS t;
 | Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
 | Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …', secrets = 'name, …', files = 'place, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach, `secrets` the lake's secrets it reads, `files` the places it reads files from |
 | List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
+| Postgres's built-in extensions | `CREATE EXTENSION [IF NOT EXISTS] name`, `DROP EXTENSION [IF EXISTS] name`, `ALTER EXTENSION name UPDATE`, `COMMENT ON EXTENSION name IS …` of `plpgsql`, `pgcrypto`, `uuid-ossp` or `vector`: a notice, with nothing to install, as their functions are built in. Another name is refused (`42704`) |
 
 `COPY table TO …` is short for `COPY (SELECT * FROM table) TO …`. A URL needs a secret whose `SCOPE`
 covers it (a user's query, one it has `USAGE` on), and only an admin may write files. A path on a

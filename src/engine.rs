@@ -1285,7 +1285,7 @@ mod tests {
     #[test]
     fn a_session_has_every_function_set_in_order() {
         let sets: Vec<_> = crate::registry::get().section::<Functions>().names().filter(|(_, tier)| *tier == "process").map(|(set, _)| set).collect();
-        assert_eq!(sets, ["spark", "engine", "postgres", "match_recognize", "ai"]);
+        assert_eq!(sets, ["spark", "engine", "postgres", "pgcrypto", "match_recognize", "ai"]);
         let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         use datafusion::execution::FunctionRegistry;
         for f in ["pmod", "pondra_json_text", "quote_ident", "gen_random_uuid", "ai_embed"] {

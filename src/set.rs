@@ -43,6 +43,7 @@ pub fn is(sql: &str) -> bool {
     (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE" | "UNLISTEN" | "LOCK")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
+        || matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "COMMENT") && crate::built_in_already::is(sql) // (Postgres's built-in extensions, and OWNER TO: `built_in_already.rs`)
 }
 
 /// What Postgres's tools send that has nothing to do here (dbt and BI tools send it, and `pgbench -i` its `v` step): `ANALYZE
@@ -240,6 +241,11 @@ pub enum Done {
 /// Carry out a `SET`, `RESET`, `PREPARE`, `EXECUTE`, `DEALLOCATE` or `DISCARD` for the current session. `scope`: the asker's, whom a
 /// PREPARE's query plans for (the rest plan nothing).
 pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Done> {
+    if let Some(said) = crate::built_in_already::said(sql) {
+        let said = said?; // (Postgres's built-in extensions and OWNER TO: a notice, and nothing changes)
+        crate::routines::heard(crate::answer::Notice::notice(said.notice));
+        return Ok(Done::Said(Kind::new(said.tag)));
+    }
     if let Some(said) = crate::extension::statement(lake, sql).await {
         let said = said?; // (DuckDB's INSTALL and LOAD: no session needed; the notice goes to the client as the others do)
         crate::routines::heard(crate::answer::Notice::notice(said.notice));

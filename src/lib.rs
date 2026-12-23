@@ -57,6 +57,8 @@ mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
+#[cfg(feature = "lake")] mod pg_crypto; // (gen_random_bytes and hmac: the host's crypto, its own set of functions)
+pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notices: set.rs asks it, as it asks `extension`)
 pub mod ext_names;
 mod file_numbers;
 use pondra_base::ext_spec;
@@ -486,6 +488,7 @@ pub(crate) fn built_in() -> &'static registry::Built {
         &sparksql::SPARK,
         &engine::ENGINE,
         &pg_functions::POSTGRES,
+        #[cfg(feature = "lake")] &pg_crypto::PGCRYPTO, // (pgcrypto's random bytes and HMAC: the platform's crypto, a host's set)
         &matcher::MATCH_RECOGNIZE,
         &measures::SEMANTIC,
         #[cfg(feature = "lake")]
