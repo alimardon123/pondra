@@ -8,7 +8,7 @@ prints src/behind.rs 4  # 309 and 310 name a column by its print when it has no 
 prints src/diff.rs 2  # shown in errors
 prints src/expander.rs 1  # 565 compares two prints (never parsed)
 prints src/ext.rs 1  # 1373 is shown in a refusal, as the COPY to write
-prints src/friendly.rs 7  # shown in errors (2419, 3824, 3972, 3981, 4106); 890 is a key and 1811 a column's name, both from the print (compared or listed, not parsed here)
+prints src/friendly.rs 6  # shown in errors (2419, 3824, 3972, 3981, 4106); 890 is a key and 1811 a column's name, both from the print (compared or listed, not parsed here)
 prints src/layout.rs 1  # shown in an error
 prints src/measure_query.rs 3  # shown in errors (never parsed)
 prints src/measure_views.rs 4  # shown in errors (152, 156, 158); 164 tests a print for a marker (never parsed)

@@ -1,5 +1,6 @@
 //! The lake's lock (`App::lock`), with group commit's turns: see `LakeLock`. Row locks are `locks.rs`'s. And the writes whose
 //! asker went away before their answer (`Left`), which the lock waits for.
+use crate::landing::UnderWay;
 use crate::store::Lake;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -42,7 +43,7 @@ pub struct Left {
 
 impl Left {
     /// The answer to a write that `said` brings: a write left if it is dropped before.
-    pub fn answer<T>(self: &Arc<Self>, said: oneshot::Receiver<T>) -> Answer<T> { Answer { said, asked: self.asked() } }
+    pub fn answer<T>(self: &Arc<Self>, said: oneshot::Receiver<T>) -> Answer<T> { Answer { said, asked: self.asked(), way: UnderWay::default() } }
 
     /// An answer there already.
     pub fn answered<T>(self: &Arc<Self>, v: T) -> Answer<T> {
@@ -90,11 +91,15 @@ impl Drop for Asked {
 pub struct Answer<T> {
     said: oneshot::Receiver<T>,
     asked: Asked,
+    way: UnderWay, // (until it comes; nobody's, where no statement answers for the write)
 }
 
 impl<T> Answer<T> {
     /// Nobody waits for it, and nothing was held for it: no write left on its way.
     pub fn unawaited(self) { self.asked.heard() }
+
+    /// The write is on `way` until its answer is in: no cancel or timeout says its statement was stopped (`landing`).
+    pub fn on_its_way(self, way: UnderWay) -> Self { Answer { way, ..self } }
 }
 
 impl<T> std::future::Future for Answer<T> {
@@ -102,6 +107,9 @@ impl<T> std::future::Future for Answer<T> {
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
         let out = std::pin::Pin::new(&mut self.said).poll(cx);
         self.asked.heard |= out.is_ready();
+        if let std::task::Poll::Ready(Ok(_)) = out {
+            std::mem::take(&mut self.way).landed();
+        }
         out
     }
 }

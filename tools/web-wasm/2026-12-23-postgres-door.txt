@@ -1,0 +1,6 @@
++1150000
+The Postgres door's change (ADR-086, 087, 090): a TIMESTAMPTZ in its session's time zone, in every cast, call and sum;
+statements sent as one that are one transaction; an added column with its value in every row; what Postgres 16 answers for
+its catalog, its arrays and its set-returning functions. 1.32 MB over main's module on CI on 12-23, some 0.25 MB of it
+#1988's, #1997's and #1998's, which it holds. In 3,300 small functions: no one of them is over 100 KB.
+Allowed for this change by the owner on 12-23. The size pass after the redesign takes it back.

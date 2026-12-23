@@ -1,0 +1,33 @@
+# An interval as text is Postgres's wherever one is made: by a cast a query writes, by the one `||`, `concat` and `format` add
+# (`5.000000000 secs` before), and the time between two instants, whose days are counted, in a list too.
+query TTT
+SELECT CAST(INTERVAL '1 day 5 seconds' AS TEXT), INTERVAL '1 day 5 seconds' || ' ago', 'in ' || INTERVAL '-1 mon 1 day'
+----
+1 day 00:00:05 1 day 00:00:05 ago in -1 mons +1 day
+
+query TT
+SELECT concat(INTERVAL '5 seconds', '!'), concat_ws('/', INTERVAL '1 hour', INTERVAL '2 days')
+----
+00:00:05! 01:00:00/2 days
+
+query TT
+SELECT CAST(TIMESTAMP '2024-01-02 00:00:05' - TIMESTAMP '2024-01-01' AS TEXT), (TIMESTAMP '2024-01-01' - TIMESTAMP '2024-01-02 01:00:00.5') || ''
+----
+1 day 00:00:05 -1 days -01:00:00.5
+
+query T
+SELECT CAST([TIMESTAMP '2024-01-02 00:00:05' - TIMESTAMP '2024-01-01'] AS TEXT)
+----
+['1 day 00:00:05']
+
+statement ok
+CREATE TABLE ivt (id INT, a TIMESTAMP, b TIMESTAMP)
+
+statement ok
+INSERT INTO ivt VALUES (1, '2024-01-01 00:00:00', '2024-01-01 01:02:05'), (2, '2024-01-01 00:00:00', NULL)
+
+query IT
+SELECT id, 'took ' || (b - a) FROM ivt ORDER BY id
+----
+1 took 01:02:05
+2 NULL

@@ -5,7 +5,7 @@
 //! moment it is durable, and they lay those changes over their own (slightly behind) view of the
 //! catalog: every node sees a commit within milliseconds, while the bucket stays the source of truth.
 use anyhow::{bail, Context, Result};
-use crate::table_record::{Enum, Finish, Identity};
+use crate::table_record::{identity_default, Enum, Finish, Identity};
 use bytes::Bytes;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -669,12 +669,20 @@ impl Record {
     /// The list, written as it or not.
     fn new(list: Stored, listed: bool) -> Record { Record { list, listed, ..Default::default() } }
 
-    /// A decoded entry's: the list it was written as, or the list of its format 5's fields.
+    /// A decoded entry's: the list it was written as, or the list of its format 5's fields. An identity column's DEFAULT is made
+    /// from the sequence it counts in, whatever text the entry keeps: older builds left a name with capitals unquoted there
+    /// (`nextval('Mx_id_seq')`), which SQL reads as another sequence's.
     fn read(list: Option<Stored>, m: Made) -> Record {
-        match list {
+        let mut r = match list {
             Some(list) => Record::new(list, true),
             None => Record::of(m),
+        };
+        for c in &mut r.list.columns {
+            if let (Some(i), Some(default)) = (c.identity.as_ref().filter(|i| !i.sequence.is_empty()), &mut c.default) {
+                *default = identity_default(&i.sequence);
+            }
         }
+        r
     }
 
     /// The column stored as `stored`: looked through, or found by its index on a wide table.
@@ -871,6 +879,11 @@ pub struct TableMeta {
     pub object_id: ObjectId,
     #[serde(default)]
     pub key: Vec<String>, // primary key: non-empty = upsert table (latest row per key wins)
+    /// The name the key's statement gave it (`CONSTRAINT pk PRIMARY KEY (…)`, `RENAME CONSTRAINT`), which a renamed table keeps, as in
+    /// Postgres; empty when it gave none: `{table}_pkey` then (`key_called`). (A node from before that writes the entry again
+    /// drops it, and the key goes by that name.)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_name: String,
     #[serde(default)]
     pub merge: BTreeMap<String, String>, // merge table: rows per key combine (column -> sum|min|max)
     pub files: Vec<DataFile>, // the recent files; older ones of append tables are sealed (`manifest.rs`)
@@ -977,6 +990,12 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
+    /// The id of the last ADD COLUMN that gave the rows there a value (NOT NULL, a DEFAULT, an identity: `ddl::Filled`,
+    /// ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column came have no value for
+    /// it, and would read as NULL in it for good, so their write is sent again (invariant 535). (A node from before that writes
+    /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled: Option<String>,
     /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
     /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
     /// has no files and no log rows of its own (`kept_by`).
@@ -1546,6 +1565,32 @@ impl TableMeta {
     /// SET or DROP DEFAULT.
     pub fn set_default(&mut self, stored: &str, expr: Option<String>) { self.edit(|f| f.set_default(stored, expr)) }
 
+    /// Its identity columns that count in the sequence `a` count in `b` from now on, and those in `b` in `a`, as the two
+    /// exchange their names (`seq::again`, `seq::make_way`). Whether one did.
+    pub fn renumber(&mut self, a: &str, b: &str) -> bool {
+        let mut found = false;
+        self.edit(|l| {
+            for c in l.columns.iter_mut() {
+                if let Some(i) = c.identity.as_mut().filter(|i| i.sequence == a || i.sequence == b) {
+                    i.sequence = if i.sequence == a { b } else { a }.to_string();
+                    c.default = Some(identity_default(&i.sequence));
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+
+    /// ADD GENERATED … AS IDENTITY: the column is `identity`, its DEFAULT its sequence's next value.
+    pub fn set_identity(&mut self, stored: &str, identity: Identity) {
+        self.edit(|l| {
+            if let Some(c) = l.at(stored) {
+                c.default = Some(identity_default(&identity.sequence));
+                c.identity = Some(identity);
+            }
+        })
+    }
+
     /// SET or DROP NOT NULL.
     pub fn set_not_null(&mut self, stored: &str, not_null: bool) { self.edit(|f| f.set_not_null(stored, not_null)) }
 
@@ -1585,12 +1630,15 @@ impl TableMeta {
     /// key's rows by design, so it has no such refusal.
     pub fn key_checked(&self) -> bool { !self.key.is_empty() && self.merge.is_empty() }
 
+    /// What the key of this table, called `table`, is called (`table_record::pkey`): asked of a table with a key.
+    pub fn key_called(&self, table: &str) -> String { crate::table_record::pkey(&self.key_name, table) }
+
     /// The FOREIGN KEYs checked on writes: kind ForeignKey, `on` set, `references` set with as many columns as the key
     /// has. The one place that says which constraints are checked links.
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
-    /// The ids of the rules that keep, leave out or count a row: EXPECT's, then each link's (`Table::rule_ids`).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())) }
+    /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()) }
 
     /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
     /// have no ids of their own (`rule_ids`). 0 with none.
@@ -1635,6 +1683,7 @@ impl TableMeta {
             typed,
             columns,
             key: self.key.iter().map(|c| self.name_of(c).to_string()).collect(),
+            key_name: self.key_name.clone(),
             key_checked: self.key_checked(),
             unique: self
                 .constraints
@@ -1662,6 +1711,7 @@ impl TableMeta {
                     })
                 })
                 .collect(),
+            filled: self.filled.clone(),
         })
     }
 
@@ -5593,7 +5643,8 @@ impl Catalog {
         if self.kept.load(Relaxed) {
             self.hooked(&mut puts, &mut deletes, &mut olds).await?; // (in the write order: each entry's old value is the one this replaces)
         }
-        Ok(Some(self.ordered(id, writes, puts, deletes, t1).await?.0))
+        let way = crate::landing::under_way()?; // (once in the order, it lands whoever waits for it)
+        Ok(Some(self.ordered(id, writes, puts, deletes, t1).await?.0.on_its_way(way)))
     }
 
     /// One record changed in the write order (`write_with`): `change` gives the record's new value from the one there, or None
@@ -7163,8 +7214,8 @@ pub(crate) mod tests {
     fn with_rules() -> TableMeta {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
-        let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into() };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, id: String::new() };
+        let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into(), serial: false };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new() };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -7187,7 +7238,7 @@ pub(crate) mod tests {
     #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, id: id.into() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into() };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;
@@ -7886,6 +7937,23 @@ pub(crate) mod tests {
         }
         println!("{entries} entries of {} releases: {releases:?}", releases.len());
         assert!(releases.contains("0.22.0") && releases.len() >= 10 && entries >= 100, "{releases:?}, {entries} entries");
+    }
+
+    /// An identity column's DEFAULT is read from the sequence it counts in, whichever shape the entry has (`Record::read`): an
+    /// older build left a name with capitals unquoted there, which SQL reads as another's. A DEFAULT of one's own stays as written.
+    #[test]
+    fn an_identitys_default_is_read_from_its_sequence() {
+        let own = "nextval('Mx_Id_seq')".to_string();
+        let made = Made {
+            columns: vec![("Id".into(), "Int64".into()), ("n".into(), "Int64".into())],
+            defaults: [("Id".to_string(), own.clone()), ("n".to_string(), own)].into(),
+            identity: [("Id".to_string(), Identity { sequence: "Mx_Id_seq".into(), ..Default::default() })].into(),
+            ..Default::default()
+        };
+        for r in [Record::read(None, made.clone()), Record::read(Some(Stored::of(&made)), Made::default())] {
+            let defaults: Vec<Option<&str>> = r.list.columns.iter().map(|c| c.default.as_deref()).collect();
+            assert_eq!(defaults, [Some("nextval('\"Mx_Id_seq\"')"), Some("nextval('Mx_Id_seq')")]);
+        }
     }
 
     fn old_entry_reads_as_before(at: &str, raw: &serde_json::Value) {
