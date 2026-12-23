@@ -51,6 +51,14 @@ pub(crate) enum Kept {
 }
 
 impl Kept {
+    /// The rows `mask` has.
+    pub(crate) fn of(mask: BooleanBuffer) -> Kept {
+        match mask.count_set_bits() * 5 <= mask.len() {
+            true => Kept::At(mask.set_indices().map(|i| i as u32).collect()),
+            false => Kept::Some(mask),
+        }
+    }
+
     /// How many they are, of a batch of `rows`.
     pub(crate) fn count(&self, rows: usize) -> usize {
         match self {

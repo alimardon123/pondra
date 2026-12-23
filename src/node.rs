@@ -12499,13 +12499,13 @@ mod tests {
             assert!(meta("altered").await.unwrap().files.iter().all(|f| !folded.contains(&f.path)), "folded again, as the table is now");
             assert_eq!(objects("dropped").await, Vec::<String>::new(), "a dropped table's fold is let go");
             assert!(meta("purged").await.unwrap().purged() > was.1.purged(), "folded and purged");
-            // (a published table alone, its rows changed again)
+            // (a published table alone, its rows changed again: its tombstones' files are the first)
             run_sql(&app, &node, "UPDATE purged SET v = 10 WHERE id = 1").await.unwrap();
-            let (was, before) = (meta("purged").await.unwrap(), objects("purged").await);
+            let (was, before) = (meta("purged").await.unwrap(), objects("purged$deleted").await);
             let held = app.lock.lock().await;
             let second = step();
             for i in 0.. {
-                if objects("purged").await.iter().any(|f| !before.contains(f)) {
+                if objects("purged$deleted").await.iter().any(|f| !before.contains(f)) {
                     break;
                 }
                 assert!(i < 3000, "no fold of the published table ran beside the commit holding the lock");

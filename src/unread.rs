@@ -8,7 +8,7 @@
 //!
 //! The rows, their order, their errors and the plan (`shown`) are the filter's own.
 use crate::in_turn::{trues, turned, InTurn, Kept, Term};
-use crate::kept_keys::Lookups;
+use crate::kept_keys::{Asks, Lookups};
 use crate::narrow::{wide, Base};
 use crate::shown::{each, in_place, Runs, ShownExec};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
@@ -136,9 +136,9 @@ fn holds(_: &Arc<dyn ExecutionPlan>) -> bool { false }
 /// `plan` as a scan of hot columns that looks up the keys of a join with its `column` (`kept_keys`); None for another step,
 /// or where it doesn't pay.
 #[cfg(feature = "lake")]
-pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, rows: &mut dyn FnMut() -> Option<usize>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::asked(plan, column, rows) }
+pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks, left: usize) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::asked(plan, column, join, left) }
 #[cfg(not(feature = "lake"))]
-pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &mut dyn FnMut() -> Option<usize>) -> Option<Arc<dyn ExecutionPlan>> { None }
+pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Asks, _: usize) -> Option<Arc<dyn ExecutionPlan>> { None }
 
 /// A plan's batches, some or all of their columns unread.
 pub(crate) type Rows = Pin<Box<dyn Stream<Item = Result<Unread>> + Send>>;

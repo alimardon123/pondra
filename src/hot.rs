@@ -32,7 +32,7 @@
 //! for a filter on the time; a top-N reads the batches in its key's order, so its bound is tight
 //! after the first few, either way round.
 use crate::store::{DataFile, Lake, Lineage, TableMeta};
-use crate::kept_keys::{KeptKeys, Lookups, Values};
+use crate::kept_keys::{KeptKeys, Lookups, Values, Way};
 use crate::unread::{Cell, Unread};
 use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
 use anyhow::{Context, Result};
@@ -1224,7 +1224,7 @@ impl HotSource {
             most = most.max(compute::max(whole(1)?.as_primitive::<Int64Type>()).unwrap_or(most));
         }
         let span = usize::try_from(most.checked_sub(least)?).ok()?.checked_add(1)?;
-        Some(Values { column, of: field.data_type().clone(), least, span })
+        Some(Values { column, of: field.data_type().clone(), least, span, way: Way::Bits })
     }
 
     /// The rows its partitions read.
@@ -1344,14 +1344,16 @@ pub(crate) fn unread(plan: &Arc<dyn ExecutionPlan>, partition: usize) -> Option<
     Some((Box::new(s.unread(partition).inspect(move |b| output.add(b.rows))), s.lookups()))
 }
 
-/// `plan` as a hot scan that looks up the keys of a join with its `column`, whose build side has `rows` rows; None for
-/// another step, or where it doesn't pay (`kept_keys`).
-pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, rows: &mut dyn FnMut() -> Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+/// `plan` as a hot scan that looks up the keys of `join` with its `column`, `left` of its rows past the filters above it; None
+/// for another step, or where it doesn't pay (`kept_keys`).
+pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &crate::kept_keys::Asks, left: usize) -> Option<Arc<dyn ExecutionPlan>> {
     let s = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<HotSource>().filter(|s| s.fetch.is_none())?;
-    let values = s.values(*s.projection_indices().get(column)?)?;
-    if s.asked.iter().any(|a| a.column == values.column) || !values.pay(s.rows()) || !values.many(rows()?) {
+    let read = s.projection_indices();
+    let mut values = s.values(*read.get(column)?)?;
+    if s.asked.iter().any(|a| a.column == values.column) {
         return None;
     }
+    values.way = values.way(s.rows(), left, read.len() - 1, join)?;
     let asked = s.asked.iter().cloned().chain([values]).collect();
     Some(DataSourceExec::from_data_source(HotSource { asked: Arc::new(asked), ..s.clone() }))
 }
