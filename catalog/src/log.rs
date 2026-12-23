@@ -955,19 +955,31 @@ pub async fn pack_as(lake: &Lake, pending: &[Append], entries: &[(String, Arc<Ta
 /// producer whose commit put each table's there (`job:{job}`), as an append's is its `src.producer`.
 pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>) -> Result<Flush> { pack_seeded(lake, pending, followed, followed_by, &[]).await }
 
+/// Each part's rows as the log holds them (`encode_ipc`; no bytes for no rows), and their count in the part. Past a slice of values
+/// on a thread that may block, so what is worked out beside it goes on (`pack_seeded`).
+async fn encoded(parts: Vec<(Part, RecordBatch)>) -> Result<Vec<(Part, Vec<u8>)>> {
+    let values: usize = parts.iter().map(|(_, b)| crate::answer::size(b)).fold(0, usize::saturating_add);
+    let encode = move || {
+        let one = |(part, b): (Part, RecordBatch)| {
+            let bytes = if b.num_rows() > 0 { encode_ipc(&[crate::row_stamps::compact(&b)?])? } else { vec![] };
+            Ok((Part { rows: b.num_rows() as u64, ..part }, bytes))
+        };
+        parts.into_iter().map(one).collect()
+    };
+    match values > SLICE && !crate::machine::process().one_loop() {
+        true => tokio::task::spawn_blocking(encode).await?,
+        false => encode(),
+    }
+}
+
 /// `pack_with`, and `pack_as`'s `entries`.
 async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>, entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> {
     let packed = lake.visible(); // (its views read the tables they join as of this commit, or a later one: M18b2)
-    let (mut data, mut parts) = (vec![], vec![]);
-    let mut add = |table: &str, batch: &RecordBatch, src: Option<Src>, placed: Option<u64>, against: Option<Against>| -> Result<()> {
-        let off = data.len() as u64;
-        if batch.num_rows() > 0 {
-            data.extend(encode_ipc(&[crate::row_stamps::compact(batch)?])?);
-        }
+    let part = |table: &str, src: Option<Src>, placed: Option<u64>, against: Option<Against>| {
         let (rules, held) = against.map(|a| (a.ids, a.held)).unzip();
-        parts.push(Part { table: table.into(), off, len: data.len() as u64 - off, rows: batch.num_rows() as u64, src, placed, rules, held });
-        Ok(())
+        Part { table: table.into(), off: 0, len: 0, rows: 0, src, placed, rules, held } // (its place is given it as its bytes are laid down)
     };
+    let mut appended: Vec<(Part, RecordBatch)> = vec![];
     // (each batch's producer, in its place: a view names the run its dropped rows came with, its hook's `derive`)
     let mut by: BTreeMap<String, Vec<String>> = followed.iter().map(|(t, b)| (t.clone(), vec![followed_by.get(t).cloned().unwrap_or_default(); b.len()])).collect();
     let mut by_table = followed;
@@ -980,18 +992,24 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
             Some(m) => m.to_stored(&a.batch)?,
             None => a.batch.clone(),
         };
-        add(&a.table, &stored, Some(a.src.clone()), a.placed, a.rules.clone())?;
+        appended.push((part(&a.table, Some(a.src.clone()), a.placed, a.rules.clone()), stored));
         for (table, batch) in a.derived_from() {
             by_table.entry(table.clone()).or_default().push(batch);
             by.entry(table).or_default().push(a.src.producer.clone());
         }
     }
     // (after every append's part, so part i is append i: `send` takes a retried one out by its part's index)
-    for (table, batch) in pending.iter().flat_map(|a| &a.also) {
-        add(table, batch, None, None, None)?;
-    }
-    for (table, batch) in derived(lake, &by_table, &by).await? {
-        add(&table, &batch, None, None, None)?;
+    appended.extend(pending.iter().flat_map(|a| &a.also).map(|(table, batch)| (part(table, None, None, None), batch.clone())));
+    // (side by side: a million line items take as long to compress as a view of them takes to join, and neither needs the other)
+    let (appended, made) = tokio::try_join!(encoded(appended), derived(lake, &by_table, &by))?;
+    let made = encoded(made.into_iter().map(|(table, batch)| (part(&table, None, None, None), batch)).collect()).await?;
+    let (mut data, mut parts) = (vec![], vec![]);
+    for (part, bytes) in appended.into_iter().chain(made) {
+        parts.push(Part { off: data.len() as u64, len: bytes.len() as u64, ..part });
+        match data.is_empty() {
+            true => data = bytes,
+            false => data.extend(bytes),
+        }
     }
     let mut f = Flush { parts, packed, ..Default::default() };
     if data.len() > inline_bytes(lake) {
@@ -1404,8 +1422,8 @@ pub fn own_mark(producer: &str, now: u64) -> Vec<(String, Vec<u8>)> {
 /// A job id for a write that names none: `auto-` and 32 hex digits, kept for the retry window (`store::kept_ms`).
 pub fn auto_job() -> String { format!("auto-{}", uuid::Uuid::new_v4().simple()) }
 
-/// Whether `job` is one `auto_job` made, or one made from it (a files INSERT tried again as `{job}-again`, a statement's
-/// DDL, `{job}#ddl0`, write.rs). The clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
+/// Whether `job` is one `auto_job` made, or one made from it (a statement's DDL,
+/// `{job}#ddl0`, write.rs). The clients' own `auto-` ids don't start with 32 hex digits (`auto-until<S>-{producer}-{n}`, `auto-{producer}-{n}`); a
 /// client that names its job as this does is answered as one made here, which only means it isn't told a resend is safe
 /// (`lands_once`).
 pub fn made_here(job: &str) -> bool {
@@ -2255,6 +2273,24 @@ mod tests {
         assert_eq!(decode(&piece).unwrap(), vec![batch]);
     }
 
+    /// Parts are encoded in their order, each with its own rows' count and bytes, on a thread that may block (more than a slice
+    /// of values: the first round) as in place: `send` takes a retried append out by its part's index.
+    #[tokio::test]
+    async fn parts_are_encoded_in_their_order_wherever_that_is() {
+        let of = |n: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
+        for big in [SLICE as i64 / 8 + 1, 10] {
+            let part = |t: &str| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None };
+            let given = [("a", of(big)), ("b", of(0)), ("a", of(1))];
+            let made = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect()).await.unwrap();
+            assert_eq!(made.len(), given.len());
+            for ((part, bytes), (table, rows)) in made.iter().zip(&given) {
+                assert_eq!((part.table.as_str(), part.rows as usize, bytes.is_empty()), (*table, rows.num_rows(), rows.num_rows() == 0));
+                let read: usize = if bytes.is_empty() { 0 } else { decode(bytes).unwrap().iter().map(|b| b.num_rows()).sum() };
+                assert_eq!(read, rows.num_rows());
+            }
+        }
+    }
+
     /// A leader knows what came since its first commit alone (`Written::since`): keys looked up before that meet it, under a
     /// lock or not (invariant 561). From then on a look under a lock is met by the rows no lock held, and one without by any.
     #[test]
@@ -2300,7 +2336,6 @@ mod tests {
             ("orders-feed", "08006", once), // (`/append`'s and Flight's DoPut producers, named by their clients)
             ("", "08006", twice),
             (&*format!("sql:{}", auto_job()), "40003", unknown),
-            (&*format!("sql:{}-again", auto_job()), "40003", unknown), // (a files INSERT tried again, write.rs)
             (&*format!("sql:{}#ddl0", auto_job()), "40003", unknown), // (a statement's DDL)
             (&*format!("job:{}", auto_job()), "40003", unknown), // (an INSERT's files)
             ("job:nightly-load", "08006", once),

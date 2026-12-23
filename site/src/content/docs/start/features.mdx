@@ -102,7 +102,7 @@ pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080
 ```
 
 ### Replicated acknowledgements
-`--ack replicated` acknowledges a write once two nodes hold it, in about 4 ms on any storage, and the bucket gets the write a moment later. [Clusters](/pondra/guides/clusters/#failover)
+`--ack replicated` acknowledges a write once two nodes hold it, in about 4 ms on any storage, and the bucket gets the write within about a second. [Clusters](/pondra/guides/clusters/#failover)
 
 ```bash norun
 pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080 --ack replicated

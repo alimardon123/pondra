@@ -114,12 +114,12 @@ The same idea covers the rest:
 
 | | `--ack durable` (default) | `--ack replicated` |
 |---|---|---|
-| Acknowledged when | The commit is in the bucket: one object-store write (on a local disk, flushed to it) | `--replicas` nodes hold it (default 2: the leader in memory, a follower on its local disk). The bucket gets it a moment later |
+| Acknowledged when | The commit is in the bucket: one object-store write (on a local disk, flushed to it) | `--replicas` nodes hold it (default 2: the leader in memory, a follower on its local disk). The bucket gets it within about a second |
 | Local disk | 5 ms, and about 1 ms more to flush it to the disk | Not measured separately |
 | Cloudflare R2, near bucket | 300 ms median (458 ms worst of 8 to 10) | 2 ms median (5 ms worst) |
 | Cloudflare R2, far bucket | 723 ms median (1,000 ms worst) | 2 ms median (4 ms worst) |
 | It survives | Anything: it is in the bucket, or flushed to the local disk (a power loss too) | Any one node dying, the leader included |
-| It does not survive | | The leader and every holder dying in the same moment, before the bucket has the write (one bucket write: 0.3 to 0.7 s on R2) |
+| It does not survive | | The leader and every holder dying in the same moment, before the bucket has the write (up to a second, and one bucket write: 0.3 to 0.7 s on R2) |
 
 ```bash norun
 pondra serve s3://my-bucket/lake --ack replicated --addr 10.0.0.1:8080
@@ -217,8 +217,8 @@ and `--ack replicated`. The local disk column was measured on 2026-10-11 on a 4-
   the acknowledgement (9 ms at the median on local disk).
 - **`pondra sql`** sees every write already in the bucket, so it is fresh, but it is not fast on
   far-away storage: it spends about 20 sequential requests opening the catalog. For reads that are
-  fast and fresh, join with `pondra serve --reader`. With `--ack replicated`, `pondra sql` can be up
-  to one bucket write behind the acknowledgements.
+  fast and fresh, join with `pondra serve --reader`. With `--ack replicated`, `pondra sql`, and
+  another cluster that attached the lake, can be up to a second and one bucket write behind the acknowledgements.
 - **Delta and Iceberg readers** see the table as of the last tiering round: a few sequential round
   trips to the bucket, and Iceberg needs two more than Delta. A plain keyed table shows as of its last
   tiering round. A keyed table with `order_by` or merge columns shows as of its last full compaction. At the

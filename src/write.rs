@@ -3154,8 +3154,18 @@ fn unplaced(table: &str, given: &[(String, String)], theirs: String, ours: Strin
 }
 
 /// What `record` says of files written with their rows' system columns once something follows
-/// their table: the INSERT goes again, without them (`on_node_as` does it at once).
-pub const AGAIN: &str = "INSERT again, its files without their system columns";
+/// their table: the INSERT goes again, without them (`again`).
+const AGAIN: &str = "INSERT again, its files without their system columns";
+
+/// Whether an INSERT whose files `record` refused writes them again at once (`AGAIN`), under the same job: nothing of it was
+/// recorded. Ok a moment later, when this node sees what follows the table; any other refusal is the INSERT's own.
+pub(crate) async fn again(refused: anyhow::Error) -> Result<()> {
+    if !format!("{refused:#}").contains(AGAIN) {
+        return Err(refused);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Ok(())
+}
 
 /// The commit number and time a bulk INSERT's files are stamped with, and its block of row ids
 /// (None: its files are written without them, and take a lineage when recorded). A table views or
@@ -4495,11 +4505,13 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
             let recorded = Box::pin(app.record_files(f)).await;
             crate::query::mark("INSERT: files recorded");
             return match recorded {
-                Err(e) if format!("{e:#}").contains(AGAIN) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await; // (this node sees the view by then: without them)
-                    Box::pin(on_node_as(app, Stmt::Insert(table, query.clone()), Some(format!("{job}-again")), files, by)).await
+                // (as the job it is: under another name its client's resend found no mark and wrote the rows a second time, and a
+                // COPY's file was never noted as loaded, `copy::load_of`)
+                Err(e) => {
+                    again(e).await?;
+                    Box::pin(on_node_as(app, Stmt::Insert(table, query.clone()), Some(job), files, by)).await
                 }
-                other => other,
+                recorded => recorded,
             };
         }
         (None, _) => bail!("no table {table}"),

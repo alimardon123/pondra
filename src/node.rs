@@ -8096,34 +8096,44 @@ mod tests {
             let node = crate::auth::Principal::node();
             let rows = |from: i64, n: i64, more: &str| (from..from + n).map(|x| format!("({x}, 'text {x}', {}, {}.25{more})", x % 10, x * 3)).collect::<Vec<_>>().join(", ");
             run_sql(&app, &node, "CREATE TABLE t (id BIGINT, s VARCHAR, b BIGINT, d DECIMAL(10, 2))").await.unwrap();
-            for from in [0, 2_000, 4_000] {
-                run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(from, 2_000, ""))).await.unwrap();
+            for from in [0, 4_000, 8_000] {
+                run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(from, 4_000, ""))).await.unwrap();
             }
             run_sql(&app, &node, "ALTER TABLE t ADD COLUMN extra VARCHAR").await.unwrap();
-            run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(6_000, 3, ", 'x'"))).await.unwrap();
+            run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(12_000, 3, ", 'x'"))).await.unwrap();
             let asked = [
-                ("SELECT sum(id) AS n FROM t", "18015003"),
-                ("SELECT count(*) AS n FROM t", "6003"),
-                ("SELECT s, d FROM t WHERE b = 1 AND id > 5990 ORDER BY ALL", "text 5991 17973.25\ntext 6001 18003.25"),
+                ("SELECT sum(id) AS n FROM t", "72030003"),
+                ("SELECT count(*) AS n FROM t", "12003"),
+                ("SELECT s, d FROM t WHERE b = 1 AND id > 11990 ORDER BY ALL", "text 11991 35973.25\ntext 12001 36003.25"),
                 ("SELECT d, b, id FROM t WHERE id IN (3, 2500, 5999, 6000) ORDER BY id", "9.25 3 3\n7500.25 0 2500\n17997.25 9 5999\n18000.25 0 6000"),
-                ("SELECT extra, count(*) AS n FROM t GROUP BY extra ORDER BY n", "x 3\n 6000"),
-                ("SELECT count(DISTINCT _row_id) AS n, count(DISTINCT _version) AS commits FROM t", "6003 4"),
-                ("SELECT * FROM t WHERE id > 6001", "6002 text 6002 2 18006.25 x"),
-                ("SELECT sum(id) + 0 AS n FROM t", "18015003"),
+                ("SELECT extra, count(*) AS n FROM t GROUP BY extra ORDER BY n", "x 3\n 12000"),
+                ("SELECT count(DISTINCT _row_id) AS n, count(DISTINCT _version) AS commits FROM t", "12003 4"),
+                ("SELECT * FROM t WHERE id > 12001", "12002 text 12002 2 36006.25 x"),
+                ("SELECT sum(id) + 0 AS n FROM t", "72030003"),
+                ("SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id", "12003"),
             ];
-            for most in [128 << 20, 100_000] {
+            for most in [256 << 20, 100_000] {
                 crate::query::keep_tails_within(&app.lake, most);
-                for (sql, want) in asked {
-                    assert_eq!(run_sql(&app, &node, &format!("{sql} -- within {most}")).await.unwrap(), want, "{sql}, within {most}");
+                for pass in 0..2 {
+                    // (twice, each text its own: the second read is of what the first kept, and gives the same rows)
+                    for (sql, want) in asked {
+                        assert_eq!(run_sql(&app, &node, &format!("{sql} -- within {most}, pass {pass}")).await.unwrap(), want, "{sql}, within {most}, pass {pass}");
+                    }
                 }
                 let kept = crate::query::kept_forms(&app.lake, "t");
                 match most {
-                    100_000 => assert!(kept.iter().all(|f| f.3 < 5) && kept.iter().any(|f| (f.2, f.3) == (6_003, 1)), "the numbers asked for alone: {kept:?}"),
-                    _ => assert!(kept.iter().any(|f| f.2 == 6_003 && f.3 >= 5), "the rows whole: {kept:?}"),
+                    100_000 => assert!(kept.iter().all(|f| f.3 < 5) && kept.iter().any(|f| (f.2, f.3) == (12_003, 1)), "the numbers asked for alone: {kept:?}"),
+                    _ => assert!(kept.iter().any(|f| f.2 == 12_003 && f.3 >= 5), "the rows whole: {kept:?}"),
                 }
             }
-            run_sql(&app, &node, "INSERT INTO t VALUES (6003, 'text', 3, 1, 'x')").await.unwrap();
-            assert_eq!(run_sql(&app, &node, "SELECT sum(id) AS n FROM t").await.unwrap(), "18021006", "a kept column goes on from the rows added since");
+            run_sql(&app, &node, "INSERT INTO t VALUES (12003, 'text', 3, 1, 'x')").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT sum(id) AS n FROM t").await.unwrap(), "72042006", "a kept column goes on from the rows added since");
+            // A fold of the table files what was read, then 9,000 more rows come: the pieces before the mark are not read
+            // again, and the new rows are read in the columns asked.
+            app.tier_all(0).await.unwrap();
+            run_sql(&app, &node, &format!("INSERT INTO t VALUES {}", rows(12_004, 9_000, ""))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT sum(id) AS n FROM t -- after a fold").await.unwrap(), "220573506", "the rows before the fold and after it");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id -- after a fold").await.unwrap(), "21004", "a self join by column after a fold");
         }
         .await
     }
@@ -20445,6 +20455,51 @@ mod tests {
             let again = crate::ext::scope(true, run_sql(&app, &node, &copy)).await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM ice").await.unwrap(), "2", "{again}");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM pondra.loads WHERE name = 'ice'").await.unwrap(), "1");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A bulk INSERT whose table a materialized view began to follow while its files were written writes them again (`write::again`)
+    /// as the job it is: sent again it is the duplicate it is, by SQL and by `/insert`, and a COPY's file is noted as loaded. The
+    /// second try was once another job, and the client's resend put every row in twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_insert_written_again_for_a_view_made_meanwhile_lands_once() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            let outside = std::env::temp_dir().join(format!("pondra-again-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("rows.csv"), "a\n1\n2\n3\n").unwrap();
+            const SLOW: &str = "SELECT CAST(i AS BIGINT) FROM generate_series(1, 3) g(i) WHERE pg_sleep(1) IS NOT NULL";
+            let copy = format!("COPY INTO t FROM (SELECT a FROM '{}' WHERE pg_sleep(1) IS NOT NULL)", outside.join("rows.csv").display());
+            for way in ["sql", "insert", "copy"] {
+                let send = || async {
+                    match way {
+                        "sql" => crate::write::on_node(app, crate::write::parse(&format!("INSERT INTO t {SLOW}")).unwrap(), Some("nightly-sql".into()), node).await,
+                        "insert" => crate::writer::insert_rows(app, "t", "nightly-insert".into(), SLOW.into(), node).await,
+                        _ => crate::ext::scope(true, crate::write::on_node(app, crate::write::parse(&copy).unwrap(), None, node)).await,
+                    }
+                };
+                run_sql(app, node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+                let view = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    run_sql(app, node, "CREATE MATERIALIZED VIEW v AS SELECT count(*) AS n FROM t").await.unwrap();
+                };
+                let (first, ()) = tokio::join!(send(), view);
+                assert_eq!(first.unwrap_or_else(|e| panic!("{way}: {e:#}"))["rows"], 3, "{way}");
+                let t = app.lake.table_meta("t").await.unwrap();
+                assert!(!t.files.is_empty() && t.files.iter().all(|f| !f.sys), "{way}: its files were written again, without system columns");
+                let again = send().await.unwrap_or_else(|e| panic!("{way}: {e:#}"));
+                assert!(again["duplicate"] == true || again["rows"] == 0, "{way}, sent again: {again}");
+                assert_eq!(run_sql(app, node, "SELECT count(*) FROM t").await.unwrap(), "3", "{way}, sent again");
+                for sql in ["DROP MATERIALIZED VIEW v", "DROP TABLE t"] {
+                    run_sql(app, node, sql).await.unwrap();
+                }
+            }
             std::fs::remove_dir_all(&outside).ok();
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
