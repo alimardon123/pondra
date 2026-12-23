@@ -272,12 +272,15 @@ impl Unled {
         if due && !self.lead().await? {
             return Ok(false);
         }
-        self.holds(id, FRESH).await;
+        if self.began.age() >= FRESH {
+            self.holds(id, FRESH).await;
+        }
         self.files.send_modify(|f| f.0 = id);
         Ok(true)
     }
 
-    /// The first file after its claim is this writer's still, if `id` is that one (`First::holds`). True: it leads.
+    /// The first file after its claim is this writer's still, if `id` is that one (`First::holds`). True: it leads. Asked only once the look is
+    /// old: until then no number after it was deleted, and nothing waits for a claim that is on its way.
     async fn holds(&self, id: u64, within: Duration) -> bool {
         let led = self.led.lock().await;
         if let Led::Term(_, first) = &*led {
@@ -293,7 +296,7 @@ impl Unled {
             true => f.1 = id,
             false => f.0 = f.1,
         });
-        if there && !self.holds(id, SURE).await && self.began.age() >= SURE {
+        if there && self.began.age() >= SURE && !self.holds(id, SURE).await {
             self.node.life.restart("the bucket's answer came too late to tell whose file is in the log", &[]);
         }
     }
@@ -316,7 +319,7 @@ impl Unled {
                 Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
                 Ok(_) => return Ok(false),
                 Err(object_store::Error::NotFound { .. }) => {
-                    if self.holds(landed + 1, FRESH).await || self.began.age() < FRESH {
+                    if self.began.age() < FRESH || self.holds(landed + 1, FRESH).await {
                         return Ok(true);
                     }
                     if !self.lead().await? {
