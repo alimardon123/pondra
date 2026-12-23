@@ -86,7 +86,7 @@ impl AggregateUDFImpl for PercentileDisc {
 }
 
 /// The state of a percentile that keeps its values: one List of them, of their type.
-fn values_state(name: &str, ty: &DataType) -> FieldRef {
+pub(crate) fn values_state(name: &str, ty: &DataType) -> FieldRef {
     let list = DataType::List(Arc::new(Field::new_list_field(ty.clone(), true)));
     Arc::new(Field::new(format!("{name}[values]"), list, true))
 }

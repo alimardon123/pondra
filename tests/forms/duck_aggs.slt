@@ -84,3 +84,24 @@ query TT
 SELECT CAST(percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS VARCHAR), CAST(quantile_cont(x, 0.5) AS VARCHAR) FROM (VALUES (CAST(1.9 AS REAL))) AS t(x)
 ----
 1.899999976158142 1.9
+
+# DISTINCT in the aggregates that don't mind it (distinct.rs): the repeats are dropped, as Postgres and DuckDB drop them.
+query T
+SELECT json_agg(DISTINCT x)::text FROM (VALUES (2), (1), (2)) t(x)
+----
+[1, 2]
+
+query I
+SELECT product(DISTINCT x)::bigint FROM (VALUES (1), (2), (2), (7)) t(x)
+----
+14
+
+query R
+SELECT round(stddev(DISTINCT x), 4) FROM (VALUES (1.0), (2.0), (2.0), (7.0)) t(x)
+----
+3.2146
+
+query R
+SELECT round(covar_pop(DISTINCT x, y), 4) FROM (VALUES (1.0, 2.0), (2.0, 3.0), (2.0, 3.0), (7.0, 5.0)) t(x, y)
+----
+3.1111
