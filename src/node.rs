@@ -1530,6 +1530,145 @@ mod tests {
         }
     }
 
+    /// A CREATE TABLE … AS whose first try is still at its INSERT when a second try of it, under the same job, is answered by
+    /// another node: the table keeps that try's rows, once. The first try's own INSERT, sent on or failed, is no error, and
+    /// its undo leaves the table, since the job's rows are in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answered_ctas_stays_when_an_earlier_try_of_it_ends() {
+        let node = crate::auth::Principal::node();
+        for (query, rows) in [("SELECT 1 AS id", 1), ("VALUES (1), (2)", 2), ("SELECT 1 AS id WHERE 1 = 0", 0)] {
+            for mode in ["sent on", "failed"] {
+                let (app, _marks) = lake_app().await;
+                let Some(crate::write::Stmt::Create(c)) = crate::write::parse(&format!("CREATE TABLE t AS {query}")) else { panic!("{query}") };
+                let (app_r, node_r, c_r) = (app.clone(), node.clone(), c.clone());
+                let run = move |s: crate::write::Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+                    let (app, node, c) = (app_r.clone(), node_r.clone(), c_r.clone());
+                    Box::pin(async move {
+                        if matches!(&s, crate::write::Stmt::Insert(..)) {
+                            // (the second try, under the same job, answered first; then this try's own INSERT)
+                            crate::write::create_on_node(&app, &c, "job", false, &node).await.unwrap();
+                            return match mode {
+                                "sent on" => crate::write::on_node(&app, s, Some("job".into()), &node).await,
+                                _ => Err(anyhow::anyhow!("the first try's INSERT failed")),
+                            };
+                        }
+                        crate::write::on_node(&app, s, Some("job".into()), &node).await
+                    })
+                };
+                let out = crate::write::create_as(run, &app.lake, &c, "job", false, &mut |_: &str| {}, &node.scope, None).await;
+                assert!(out.is_ok(), "{query} {mode}: {out:?}");
+                let count = run_sql(&app, &node, "SELECT 'rows: ' || count(*) AS n FROM t").await.unwrap();
+                assert!(count.contains(&format!("rows: {rows}")), "{query} {mode}: {count}");
+            }
+            let (app, _marks) = lake_app().await;
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(&format!("CREATE TABLE t AS {query}")) else { panic!("{query}") };
+            crate::write::create_on_node(&app, &c, "job", false, &node).await.unwrap();
+            let left = crate::write::drop_made(&app, "t", "job", &node).await.unwrap();
+            assert_eq!(left["kept"], true, "{query}: {left}");
+            let count = run_sql(&app, &node, "SELECT 'rows: ' || count(*) AS n FROM t").await.unwrap();
+            assert!(count.contains(&format!("rows: {rows}")), "{query} undo: {count}");
+        }
+    }
+
+    /// A CREATE TABLE … AS whose INSERT fails before any row lands leaves no table, as the undo always did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ctas_whose_insert_fails_before_any_row_lands_leaves_no_table() {
+        let node = crate::auth::Principal::node();
+        for query in ["SELECT 1 AS id", "VALUES (1), (2)"] {
+            let (app, _marks) = lake_app().await;
+            let Some(crate::write::Stmt::Create(c)) = crate::write::parse(&format!("CREATE TABLE t AS {query}")) else { panic!("{query}") };
+            let run = |s: crate::write::Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+                let (app, node) = (app.clone(), node.clone());
+                Box::pin(async move {
+                    if matches!(&s, crate::write::Stmt::Insert(..)) {
+                        return Err(anyhow::anyhow!("the INSERT failed"));
+                    }
+                    crate::write::on_node(&app, s, Some("job".into()), &node).await
+                })
+            };
+            assert!(crate::write::create_as(run, &app.lake, &c, "job", false, &mut |_: &str| {}, &node.scope, None).await.is_err(), "{query}");
+            let gone = run_sql(&app, &node, "SELECT * FROM t").await.err().unwrap();
+            assert_eq!(crate::codes::of(&gone), "42P01", "{query}: {gone:#}");
+        }
+    }
+
+    /// A CREATE OR REPLACE TABLE … AS whose replace step is refused leaves no staged table behind, and the old table's rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replace_whose_last_step_is_refused_leaves_no_staged_table() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        run_sql(&app, &node, "INSERT INTO t VALUES (1), (2)").await.unwrap();
+        let Some(crate::write::Stmt::Create(c)) = crate::write::parse("CREATE OR REPLACE TABLE t AS SELECT 9 AS id") else { panic!("replace") };
+        let run = |s: crate::write::Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+            let (app, node) = (app.clone(), node.clone());
+            Box::pin(async move {
+                if matches!(&s, crate::write::Stmt::Ddl(ds) if ds.iter().any(|d| matches!(d, crate::ddl::Ddl::ReplaceTable { .. }))) {
+                    return Err(anyhow::anyhow!("the replace was refused"));
+                }
+                crate::write::on_node(&app, s, Some("job".into()), &node).await
+            })
+        };
+        assert!(crate::write::create_as(run, &app.lake, &c, "job", false, &mut |_: &str| {}, &node.scope, None).await.is_err());
+        let staged = crate::sys::staged("t", "job");
+        assert!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&staged)).await.unwrap().is_none(), "{staged} is left");
+        assert!(run_sql(&app, &node, "SELECT 'rows: ' || count(*) AS n FROM t").await.unwrap().contains("rows: 2"));
+    }
+
+    /// A plain CREATE TABLE sent under a job whose INSERT ran before is made: only a CREATE TABLE … AS is kept by its job's rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_create_table_under_a_job_whose_insert_ran_before_is_made() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        run_sql(&app, &node, "CREATE TABLE s (id BIGINT)").await.unwrap();
+        crate::write::on_node(&app, crate::write::parse("INSERT INTO s VALUES (1)").unwrap(), Some("j".into()), &node).await.unwrap();
+        crate::write::on_node(&app, crate::write::parse("CREATE TABLE p (id BIGINT)").unwrap(), Some("j".into()), &node).await.unwrap();
+        assert!(run_sql(&app, &node, "SELECT count(*) FROM p").await.is_ok());
+    }
+
+    /// `ALTER TABLE … ADD PRIMARY KEY` whose first try filled a staged table and was cut off at the replace: sent again under the
+    /// same job, it makes a new staged table, and the table ends with its key and every row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_key_sent_again_after_a_failed_try_keeps_every_row() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        run_sql(&app, &node, "CREATE TABLE t (id BIGINT, v BIGINT)").await.unwrap();
+        run_sql(&app, &node, "INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").await.unwrap();
+        let key = vec!["id".to_string()];
+        let run = |s: crate::write::Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+            let (app, node) = (app.clone(), node.clone());
+            Box::pin(async move {
+                if matches!(&s, crate::write::Stmt::Ddl(ds) if ds.iter().any(|d| matches!(d, crate::ddl::Ddl::ReplaceTable { .. }))) {
+                    return Err(anyhow::anyhow!("the replace was cut off"));
+                }
+                crate::write::on_node(&app, s, Some("job".into()), &node).await
+            })
+        };
+        assert!(crate::replace::add_key(&run, &app, "t", &key, "job", &mut |_: &str| {}, &node).await.is_err());
+        crate::write::on_node(&app, crate::write::Stmt::AddKey("t".into(), key.clone()), Some("job".into()), &node).await.unwrap();
+        let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+        assert_eq!(m.key, key);
+        assert!(run_sql(&app, &node, "SELECT 'rows: ' || count(*) AS n FROM t").await.unwrap().contains("rows: 3"));
+    }
+
+    /// A staged table of another try of an `ALTER TABLE … ADD PRIMARY KEY` is still there under the job: the ALTER sent under that
+    /// job is refused by name, and the table keeps its rows and has no key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_key_is_refused_while_another_try_of_it_has_a_staged_table() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        run_sql(&app, &node, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        run_sql(&app, &node, "INSERT INTO t VALUES (1), (2)").await.unwrap();
+        let staged = crate::sys::staged("t", "job");
+        let spec = r#"{"columns": [["id", "Int64"]], "made_by": "job"}"#.to_string();
+        crate::write::on_node(&app, crate::write::Stmt::Define(staged, spec), Some("job".into()), &node).await.unwrap();
+        let refused = crate::write::on_node(&app, crate::write::Stmt::AddKey("t".into(), vec!["id".into()]), Some("job".into()), &node).await.unwrap_err();
+        assert_eq!(crate::codes::of(&refused), "55006", "{refused:#}");
+        assert!(run_sql(&app, &node, "SELECT 'rows: ' || count(*) AS n FROM t").await.unwrap().contains("rows: 2"));
+        let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+        assert!(m.key.is_empty());
+    }
+
     /// `TRUNCATE a, b` sent again under its job is a duplicate whole, though its first try found rows in `a` alone: `b`'s,
     /// written since, stay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

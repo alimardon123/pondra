@@ -1740,8 +1740,9 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
 /// PURGE, or `retention = '0 seconds'`, it isn't, and its files go once a day old
 /// (`tier::collect_orphans`; an own table's whole folder at the next round instead: `set_aside`, I9e). It leaves the shares
 /// that hand it out (`shares::tables_moved`).
-/// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped. The leader decides it
-/// here, under the lake's lock: a follower may not see the table yet, and another statement's table under the name stays.
+/// `made_by` (a failed `CREATE TABLE … AS SELECT`'s undo): only a table that job made is dropped, and not one its rows are in
+/// (`filled`). The leader decides it here, under the lake's lock: a follower may not see the table yet, and another
+/// statement's table under the name stays.
 /// `with`: the tables the same drop also drops (a DROP SCHEMA's, a transaction's), whose links to it go too (`droppable`).
 /// `by`: who drops it, which its kept copy says (`Principal::user`).
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
@@ -1749,11 +1750,29 @@ pub(crate) fn drop_table<'a>(lake: &'a Lake, name: &'a str, if_exists: bool, pur
     Box::pin(drop_table_body(lake, name, if_exists, purge, made_by, with, by))
 }
 
+/// The answer of an undo that leaves the table it was sent for, `name`, made by `job`: another try of the job's statement filled
+/// it, and was answered (12-23 audit H3). The job's rows are in, and in this table, since none is made for rows that are in
+/// already (`write::table_def`): the undoing try is a `duplicate`. Or the table holds a row, whatever its mark is (one expires;
+/// an INSERT tried again has another): rows land with their mark, so a table to undo holds none. None: it goes. A staged
+/// table always does: nobody was answered with one, and a replace whose last step was refused lets its filled one go.
+async fn filled(lake: &Lake, name: &str, job: &str) -> Result<Option<Value>> {
+    if crate::sys::staged_for(name).is_some() {
+        return Ok(None);
+    }
+    Ok(match crate::write::wrote(lake, job).await? {
+        true => Some(j!({"table": name, "dropped": false, "kept": true, "duplicate": true})),
+        false => crate::write::holds_rows(lake, name).await?.then(|| j!({"table": name, "dropped": false, "kept": true})),
+    })
+}
+
 /// `drop_table`'s body, as its box polls it.
 async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, made_by: Option<&str>, with: &[String], by: &str) -> Result<Value> {
     if let Some(job) = made_by {
         if lake.cat.get::<TableMeta>(&table_key(name)).await?.and_then(|m| m.made_by).as_deref() != Some(job) {
             return Ok(j!({"table": name, "dropped": false, "kept": true}));
+        }
+        if let Some(kept) = filled(lake, name, job).await? {
+            return Ok(kept);
         }
     }
     if lake.cat.get::<StoredView>(&query_key(name)).await?.is_some_and(|v| v.external) {
@@ -1770,6 +1789,13 @@ async fn drop_table_body(lake: &Lake, name: &str, if_exists: bool, purge: bool, 
         return Ok(j!({"table": name, "dropped": false}));
     };
     let mut d = dropping(lake, name, &meta, purge, with, by).await?;
+    if let Some(job) = made_by {
+        // (asked again now that the table's appends are held, `dropping`: the lake's lock stops no log flush, so its rows may
+        // have landed since. Nothing of the drop is written yet, and its hold ends with it)
+        if let Some(kept) = filled(lake, name, job).await? {
+            return Ok(kept);
+        }
+    }
     lake.cat.commit(std::mem::take(&mut d.puts), &std::mem::take(&mut d.gone)).await?;
     Ok(d.dropped(lake).await)
 }

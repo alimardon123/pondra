@@ -459,7 +459,8 @@ async fn made(app: &crate::statement::App, who: &crate::auth::Principal, target:
         // purged, and only while it is the one this job made. Named as the SQL names it, so a table of an attached lake too:
         // `statement::drop_made`)
         match crate::statement::drop_made(app, who, target, &job).await {
-            Some(Ok(_)) => taken = taken.map_err(|r| undone(r, &format!("{name} is dropped again"))),
+            Some(Ok(v)) if v["kept"] != true => taken = taken.map_err(|r| undone(r, &format!("{name} is dropped again"))),
+            Some(Ok(_)) => {} // (another's by now, or it holds rows: the commit's own refusal stands)
             Some(Err(e)) => eprintln!("left {name} as it is: the drop after its staged create's commit was refused didn't answer: {e:#}"),
             None => {} // (not one DROP TABLE: nothing run)
         }
@@ -530,7 +531,7 @@ async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, tar
     let job = format!("iceberg-replace:{name}:{}", snapshot.as_ref().map_or_else(|| uuid::Uuid::new_v4().to_string(), |s| s["snapshot-id"].to_string()));
     let (as_written, schema_id) = (aligned(&request["schema"]), snapshot.map_or(Value::Null, |s| s["schema-id"].clone()));
     let said = std::sync::Arc::new(std::sync::Mutex::new(None::<(Refusal, String)>)); // (the fill's commit's refusal, if it was refused, and its staged table)
-    let (app_, lake_, said_, who_) = (app.clone(), lake.clone(), said.clone(), who.clone());
+    let (app_, lake_, said_, who_, name_) = (app.clone(), lake.clone(), said.clone(), who.clone(), name.to_string());
     let fill = move |staged: String| -> futures::future::BoxFuture<'static, Option<anyhow::Result<Value>>> {
         Box::pin(async move {
             if data.is_empty() {
@@ -539,6 +540,11 @@ async fn replaced(app: &crate::statement::App, who: &crate::auth::Principal, tar
             let current = json!({"metadata": {"current-schema-id": schema_id}}); // (the staged table's: the schema the replace made current)
             let taken = match prepare_as(&lake_, &staged, &current, &json!({"requirements": [], "updates": data}), as_written, &who_).await.map_err(door) {
                 Ok(Some(c)) => commit(&app_, &lake_, vec![c]).await,
+                // (the snapshot's files are in already, and not in this staged table, just made: an earlier try's, let go since.
+                // It would take the old table's place empty)
+                Ok(None) if lake_.table_meta_if(&staged).await.ok().flatten().is_none_or(|m| m.files.is_empty() && m.sealed.is_none()) => {
+                    Err(refused(409, "CommitFailedException", format!("{name_}: this snapshot's files went into a table that was let go: replace it with a new snapshot")))
+                }
                 Ok(None) => Ok(Value::Null),
                 Err(e) => Err(e),
             };
