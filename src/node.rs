@@ -6556,6 +6556,9 @@ mod tests {
                 "CREATE MATERIALIZED VIEW named AS SELECT o.id, c.name, o.n FROM orders o JOIN customers c ON c.id = o.who"] {
                 run(sql).await;
             }
+            while crate::views::filling(&app.lake, "orders").await.unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await; // (from then on each write keeps the view itself)
+            }
             for sql in ["CREATE TEMP TABLE customers (id BIGINT, name TEXT)", "INSERT INTO customers VALUES (1, 'nobody')", "UPDATE orders SET n = 2 WHERE id = 1", "INSERT INTO orders VALUES (2, 1, 5)"] {
                 in_session(&app, "temps-2", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
