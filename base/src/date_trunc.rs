@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 const DAY: i64 = 86_400;
 const NANOS: i64 = 1_000_000_000;
-/// DataFusion's refusal of a unit no part is, and the parts it takes.
+/// DataFusion's refusal of a unit it doesn't know, and the units it takes.
 const UNSUPPORTED: &str = "Unsupported date_trunc granularity";
 const PARTS: &str = "microsecond, millisecond, second, minute, hour, day, week, month, quarter, year";
 
@@ -142,15 +142,18 @@ fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i64> {
 /// Whether a time zone's name says UTC, whose days are as long every time.
 fn is_utc(zone: &str) -> bool { matches!(zone, "UTC" | "utc" | "Z" | "+00:00" | "+00" | "Etc/UTC") }
 
-/// `x`, a moment's column or an interval's, cut to `part`: a moment in `zone`'s local time when there is one.
+/// `x`, a moment's column or an interval's, cut to `part`: a moment by the local time of `zone`, else of its own zone.
 fn cut(part: Part, x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {
     match x.data_type().clone() {
-        DataType::Timestamp(unit, _) => match unit {
-            TimeUnit::Second => moments::<TimestampSecondType>(x, part, 1, zone),
-            TimeUnit::Millisecond => moments::<TimestampMillisecondType>(x, part, 1_000, zone),
-            TimeUnit::Microsecond => moments::<TimestampMicrosecondType>(x, part, 1_000_000, zone),
-            TimeUnit::Nanosecond => moments::<TimestampNanosecondType>(x, part, NANOS, zone),
-        },
+        DataType::Timestamp(unit, own) => {
+            let zone = zone.or(own.as_deref());
+            match unit {
+                TimeUnit::Second => moments::<TimestampSecondType>(x, part, 1, zone),
+                TimeUnit::Millisecond => moments::<TimestampMillisecondType>(x, part, 1_000, zone),
+                TimeUnit::Microsecond => moments::<TimestampMicrosecondType>(x, part, 1_000_000, zone),
+                TimeUnit::Nanosecond => moments::<TimestampNanosecondType>(x, part, NANOS, zone),
+            }
+        }
         _ => Ok(Arc::new(x.as_primitive::<IntervalMonthDayNanoType>().unary::<_, IntervalMonthDayNanoType>(|i| part.cut_interval(i)))),
     }
 }
@@ -224,7 +227,7 @@ impl ScalarUDFImpl for Trunc {
     }
 
     /// The unit as a literal is cut by it. A unit that is a column is worked out by each text of it (`columnar::by_text`),
-    /// a NULL unit is a NULL answer, and a unit no part is refused as DataFusion refuses a literal's.
+    /// a NULL unit is a NULL answer, and a unit it doesn't know is refused as DataFusion refuses a literal's.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         if !matches!(args.args.get(1).map(|x| x.data_type()), Some(DataType::Timestamp(..) | INTERVAL)) {
             return self.inner.invoke_with_args(args);
@@ -417,8 +420,13 @@ mod tests {
             Some(utc_us(2021, 8, 15, 13, 0, 0)),
         ]));
         assert_eq!(&got, &want);
+        // (a column of units cuts a TIMESTAMPTZ by its own zone, as one unit does)
+        let units: ArrayRef = Arc::new(StringArray::from(vec!["day"]));
+        let moment: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![utc_us(2021, 8, 15, 0, 30, 0)]).with_timezone("America/New_York"));
+        let want: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![utc_us(2021, 8, 14, 4, 0, 0)]).with_timezone("America/New_York"));
+        assert_eq!(&invoke(&ours(), vec![ColumnarValue::Array(units), ColumnarValue::Array(moment)], 1).unwrap(), &want);
         let unknown: ArrayRef = Arc::new(StringArray::from(vec!["fortnight"]));
         let moment = ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(Some(0), None));
-        assert!(invoke(&ours(), vec![ColumnarValue::Array(unknown), moment], 1).is_err(), "a unit no part is is refused");
+        assert!(invoke(&ours(), vec![ColumnarValue::Array(unknown), moment], 1).is_err(), "a unit it doesn't know is refused");
     }
 }
