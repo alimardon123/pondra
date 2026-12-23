@@ -2,23 +2,32 @@
 //! of the sorted non-NULL values, exact, of any type Arrow can sort) under DuckDB's names `quantile_disc` and `quantile`, and
 //! DuckDB's `reservoir_quantile` (below its sample size, the value at index `floor(p * (n - 1))`, which is not the same rule),
 //! the median absolute deviation (both medians interpolated, a DOUBLE), and the mode (`spark_mode`, the most frequent value).
+//! Postgres's percentile_cont and median (`Continuous`) keep DataFusion's answers for a number with one fraction, and answer
+//! an interval, a date, a timestamp or a time, or a list of fractions, here.
 //! `register` adds them to every session
 //! (`dialect_fns::register` calls it).
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, ListArray};
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray};
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::{cast, concat, filter, sort_to_indices, SortOptions};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type};
-use datafusion::common::{plan_err, DataFusionError, Result, ScalarValue};
-use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, TypeSignature, Volatility};
+use datafusion::arrow::compute::{cast, concat, filter, partition, sort_to_indices, take, SortOptions};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
+use datafusion::common::{internal_err, plan_err, DataFusionError, Result, ScalarValue};
+use datafusion::functions_aggregate::median::median_udaf;
+use datafusion::functions_aggregate::percentile_cont::percentile_cont_udaf;
+use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::function::{AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs};
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
+use datafusion::logical_expr::utils::AggregateOrderSensitivity;
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, Expr, GroupsAccumulator, ReversedUDAF, Signature, TypeSignature, Volatility};
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 
-/// Registers `percentile_disc` (with `quantile_disc` and `quantile`), `reservoir_quantile`, `mad` and `spark_mode` in `ctx`.
+/// Registers `percentile_disc` (with `quantile_disc` and `quantile`), `reservoir_quantile`, `mad` and `spark_mode` in `ctx`,
+/// and `percentile_cont` (with `quantile_cont`) and `median` over DataFusion's, as `Continuous`.
 pub fn register(ctx: &SessionContext) {
     let two = || Signature::any(2, Volatility::Immutable);
     ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "percentile_disc", aliases: vec!["quantile_disc".into(), "quantile".into()], reservoir: false, double: false, signature: two() }));
@@ -30,6 +39,8 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "spark_percentile_disc", aliases: vec![], reservoir: false, double: true, signature: two() }));
     ctx.register_udaf(AggregateUDF::from(Mad(Signature::numeric(1, Volatility::Immutable))));
     ctx.register_udaf(Mode::udaf());
+    ctx.register_udaf(Continuous::udaf(percentile_cont_udaf()));
+    ctx.register_udaf(Continuous::udaf(median_udaf()));
 }
 
 /// `percentile_disc(x, p)` (`WITHIN GROUP (ORDER BY x)` is the same call with the sort in `order_bys`): one of x's values, of
@@ -60,46 +71,72 @@ impl AggregateUDFImpl for PercentileDisc {
     }
     fn supports_within_group_clause(&self) -> bool { true }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let (percentiles, list) = percentiles_of(&args.exprs[1])?;
+        let (percentiles, list) = percentiles_of(&args.exprs[1], self.name)?;
         let descending = args.order_bys.first().is_some_and(|sort| sort.options.descending);
-        Ok(Box::new(Discrete { percentiles, list, descending, reservoir: self.reservoir, ty: args.expr_fields[0].data_type().clone(), out: args.return_field.data_type().clone(), values: vec![] }))
+        let rule = if self.reservoir { Rule::Reservoir } else { Rule::Nearest };
+        Ok(Box::new(Discrete { percentiles, list, descending, rule, distinct: args.is_distinct, ty: args.expr_fields[0].data_type().clone(), out: args.return_field.data_type().clone(), values: vec![] }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        let list = DataType::List(Arc::new(Field::new_list_field(args.input_fields[0].data_type().clone(), true)));
-        Ok(vec![Arc::new(Field::new(format!("{}[values]", args.name), list, true))])
+        Ok(vec![values_state(args.name, args.input_fields[0].data_type())])
     }
+}
+
+/// The state of a percentile that keeps its values: one List of them, of their type.
+fn values_state(name: &str, ty: &DataType) -> FieldRef {
+    let list = DataType::List(Arc::new(Field::new_list_field(ty.clone(), true)));
+    Arc::new(Field::new(format!("{name}[values]"), list, true))
 }
 
 /// The percentiles: a literal number from 0 to 1, or a list of them (DuckDB's `quantile_disc(x, [0.25, 0.75])`, a value
-/// each), and whether it was a list. Anything else is refused with 22003, saying what it was.
-fn percentiles_of(expr: &Arc<dyn PhysicalExpr>) -> Result<(Vec<f64>, bool)> {
-    let within = |p: f64| if (0.0..=1.0).contains(&p) { Ok(p) } else { Err(refused(format!("not {p}"))) };
+/// each), and whether it was a list. A NULL in a list answers NULL there; a NULL alone is refused. Anything else is refused
+/// with 22003, saying what it was, as `name`'s.
+fn percentiles_of(expr: &Arc<dyn PhysicalExpr>, name: &str) -> Result<(Vec<Option<f64>>, bool)> {
+    let within = |p: f64| if (0.0..=1.0).contains(&p) { Ok(p) } else { Err(refused(name, format!("not {p}"))) };
     match expr.downcast_ref::<Literal>().map(|l| l.value()) {
         Some(ScalarValue::List(list)) if list.len() == 1 && list.is_valid(0) => {
             let ps = cast(&list.value(0), &DataType::Float64)?;
-            let ps = ps.as_primitive::<Float64Type>().iter().map(|p| p.ok_or_else(|| refused("not NULL".to_string())).and_then(within)).collect::<Result<Vec<_>>>()?;
+            let ps = ps.as_primitive::<Float64Type>().iter().map(|p| p.map(within).transpose()).collect::<Result<Vec<_>>>()?;
             Ok((ps, true))
         }
         Some(v) => match v.cast_to(&DataType::Float64) {
-            Ok(ScalarValue::Float64(Some(p))) => Ok((vec![within(p)?], false)),
-            _ => Err(refused("not a literal number".to_string())),
+            Ok(ScalarValue::Float64(Some(p))) => Ok((vec![Some(within(p)?)], false)),
+            _ => Err(refused(name, "not a literal number".to_string())),
         },
-        None => Err(refused("not a literal number".to_string())),
+        None => Err(refused(name, "not a literal number".to_string())),
     }
 }
 
-fn refused(why: String) -> DataFusionError {
-    crate::codes::for_datafusion(crate::codes::coded("22003", format!("percentile_disc's percentile is a number from 0 to 1: {why}")))
+/// The percentiles an aggregate call asks for, and whether they are a list. A median asks for 0.5 (it has no second argument).
+fn percentiles_in(args: &AccumulatorArgs, name: &str) -> Result<(Vec<Option<f64>>, bool)> {
+    match args.exprs.get(1) {
+        Some(expr) => percentiles_of(expr, name),
+        None => Ok((vec![Some(0.5)], false)),
+    }
+}
+
+fn refused(name: &str, why: String) -> DataFusionError {
+    crate::codes::for_datafusion(crate::codes::coded("22003", format!("{name}'s percentile is a number from 0 to 1: {why}")))
+}
+
+/// How a percentile picks from the sorted values: the discrete rules (`Nearest`, DuckDB's `reservoir_quantile` as `Reservoir`),
+/// or Postgres's continuous one, which interpolates between two values (`Between`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    Nearest,
+    Reservoir,
+    Between,
 }
 
 /// The percentile's accumulator: the batches' non-NULL values as they came (state: one List of them, as percentile_cont
-/// keeps its own), concatenated and sorted once at the end.
+/// keeps its own), concatenated and sorted once at the end. Its values are sorted by their keys (`order_keys::keys`), which is
+/// the order SQL has; with `distinct`, equal keys next to each other are one value.
 #[derive(Debug)]
 struct Discrete {
-    percentiles: Vec<f64>,
+    percentiles: Vec<Option<f64>>,
     list: bool,
     descending: bool,
-    reservoir: bool,
+    rule: Rule,
+    distinct: bool,
     ty: DataType,
     out: DataType,
     values: Vec<ArrayRef>,
@@ -113,6 +150,68 @@ impl Discrete {
         }
         let refs: Vec<&dyn Array> = self.values.iter().map(|a| a.as_ref()).collect();
         Ok(concat(&refs)?)
+    }
+}
+
+/// The value at `p` of the sorted values `picks` (indices into `all`, in order), by `rule`; `keys` are the keys they sort by,
+/// where two equal keys are one value (`Between` takes the lower one for them).
+fn pick(rule: Rule, all: &ArrayRef, keys: &ArrayRef, picks: &[usize], p: f64) -> Result<ScalarValue> {
+    let n = picks.len() as f64;
+    let value = |i: usize| ScalarValue::try_from_array(all.as_ref(), i);
+    match rule {
+        Rule::Nearest => value(picks[(p * n).ceil().max(1.0) as usize - 1]),
+        Rule::Reservoir => value(picks[(p * (n - 1.0)).floor() as usize]),
+        Rule::Between => {
+            let at = p * (n - 1.0);
+            let (lo, hi) = (at.floor() as usize, at.ceil() as usize);
+            let (a, b) = (picks[lo], picks[hi]);
+            // (two infinities would interpolate to NaN, so equal keys take the lower value)
+            let same = lo == hi || ScalarValue::try_from_array(keys.as_ref(), a)? == ScalarValue::try_from_array(keys.as_ref(), b)?;
+            if same {
+                value(a)
+            } else {
+                between(all, a, b, at - lo as f64)
+            }
+        }
+    }
+}
+
+/// Postgres's percentile_cont between the values at `a` and `b` (indices into `all`, `a` the lower): `a` plus `f` of the way to
+/// `b`. A float's is `a + f * (b - a)`; an interval's is worked per field, the difference and the sum per field and the product
+/// by `scale` (as Postgres's interval_mul does); a timestamp's or a time's is its number in its unit, `a + round(f * (b - a))`.
+fn between(all: &ArrayRef, a: usize, b: usize, f: f64) -> Result<ScalarValue> {
+    match all.data_type() {
+        DataType::Float64 => {
+            let x = all.as_primitive::<Float64Type>();
+            Ok(ScalarValue::Float64(Some(x.value(a) + f * (x.value(b) - x.value(a)))))
+        }
+        DataType::Interval(IntervalUnit::MonthDayNano) => {
+            let x = all.as_primitive::<IntervalMonthDayNanoType>();
+            let (lo, hi) = (x.value(a), x.value(b));
+            let step = crate::interval_math::scale(per_field(hi, lo, false)?, f)?;
+            Ok(ScalarValue::IntervalMonthDayNano(Some(per_field(lo, step, true)?)))
+        }
+        t @ (DataType::Timestamp(..) | DataType::Time64(_)) => {
+            let number = |i: usize| Ok::<i64, DataFusionError>(cast(&all.slice(i, 1), &DataType::Int64)?.as_primitive::<Int64Type>().value(0));
+            let (x, y) = (number(a)?, number(b)?);
+            let step = (f * (i128::from(y) - i128::from(x)) as f64).round() as i128;
+            let at = Int64Array::from(vec![(i128::from(x) + step) as i64]);
+            ScalarValue::try_from_array(&cast(&at, t)?, 0)
+        }
+        t => internal_err!("percentile_cont between values of {t}"),
+    }
+}
+
+/// An interval's fields added or taken away (`plus` or not), each checked (22008 past its field).
+fn per_field(a: IntervalMonthDayNano, b: IntervalMonthDayNano, plus: bool) -> Result<IntervalMonthDayNano> {
+    let (m, d, n) = if plus {
+        (a.months.checked_add(b.months), a.days.checked_add(b.days), a.nanoseconds.checked_add(b.nanoseconds))
+    } else {
+        (a.months.checked_sub(b.months), a.days.checked_sub(b.days), a.nanoseconds.checked_sub(b.nanoseconds))
+    };
+    match (m, d, n) {
+        (Some(m), Some(d), Some(n)) => Ok(IntervalMonthDayNano::new(m, d, n)),
+        _ => Err(crate::codes::refused("22008", "interval out of range")),
     }
 }
 
@@ -150,19 +249,176 @@ impl Accumulator for Discrete {
         if all.is_empty() {
             return ScalarValue::try_from(&self.out);
         }
+        let elem = match &self.out {
+            DataType::List(f) => f.data_type().clone(),
+            t => t.clone(),
+        };
+        let keys = crate::order_keys::keys(&all)?;
         let options = SortOptions { descending: self.descending, nulls_first: false };
-        let order = sort_to_indices(all.as_ref(), Some(options), None)?;
-        let n = all.len() as f64;
-        let rank = |p: f64| if self.reservoir { (p * (n - 1.0)).floor() as usize } else { (p * n).ceil().max(1.0) as usize - 1 };
-        let values = self.percentiles.iter().map(|&p| ScalarValue::try_from_array(all.as_ref(), order.value(rank(p)) as usize)).collect::<Result<Vec<_>>>()?;
+        let order = sort_to_indices(keys.as_ref(), Some(options), None)?;
+        let mut picks: Vec<usize> = order.values().iter().map(|&i| i as usize).collect();
+        if self.distinct {
+            let sorted = take(keys.as_ref(), &order, None)?;
+            picks = partition(&[sorted])?.ranges().into_iter().map(|r| picks[r.start]).collect();
+        }
+        let mut values = Vec::with_capacity(self.percentiles.len());
+        for p in &self.percentiles {
+            values.push(match p {
+                Some(p) => pick(self.rule, &all, &keys, &picks, *p)?,
+                None => ScalarValue::try_from(&elem)?,
+            });
+        }
         match self.list {
-            true => Ok(ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.ty))),
+            true => Ok(ScalarValue::List(ScalarValue::new_list_nullable(&values, &elem))),
             false => values.into_iter().next().expect("one percentile").cast_to(&self.out),
         }
     }
 
     fn size(&self) -> usize {
         size_of::<Self>() + self.values.iter().map(|a| a.get_array_memory_size()).sum::<usize>()
+    }
+}
+
+/// `percentile_cont` and `median` (DataFusion's, under the same names): a number with one fraction is DataFusion's, as it was.
+/// The rest is `Discrete` with `Rule::Between`: an interval, a date (a timestamp of microseconds, as its median is one), a
+/// timestamp or a time, and any value at a list of fractions (a list of percentiles, a value each, DuckDB's `quantile_cont`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Continuous {
+    inner: Arc<AggregateUDF>,
+    aliases: Vec<String>,
+    signature: Signature,
+}
+
+/// The arguments' types take the values here (`ours`): a median of one of the kinds below, or a percentile of one or of any
+/// value at a list of fractions. `median` is the one-argument function, a percentile the two-argument one.
+fn ours(median: bool, types: &[DataType]) -> bool {
+    let kind = |t: &DataType| matches!(t, DataType::Interval(_) | DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_));
+    match types {
+        [t] => median && kind(t),
+        [t, f] => !median && (kind(t) || matches!(f, DataType::List(_))),
+        _ => false,
+    }
+}
+
+/// The type a value takes here: an interval is MonthDayNano, a date a microsecond timestamp, a time a microsecond time (a
+/// nanosecond one stays), a timestamp as it is, a number (or NULL) a DOUBLE. None for any other type.
+fn value_type(t: &DataType) -> Option<DataType> {
+    Some(match t {
+        DataType::Interval(_) => DataType::Interval(IntervalUnit::MonthDayNano),
+        DataType::Date32 | DataType::Date64 => DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Time32(_) => DataType::Time64(TimeUnit::Microsecond),
+        DataType::Timestamp(..) | DataType::Time64(_) => t.clone(),
+        DataType::Null => DataType::Float64,
+        t if t.is_numeric() => DataType::Float64,
+        _ => return None,
+    })
+}
+
+/// The type a fraction takes here: a number (or NULL) a DOUBLE, a list of them a list of DOUBLEs. None for any other type.
+fn fraction_type(t: &DataType) -> Option<DataType> {
+    match t {
+        DataType::List(f) if f.data_type().is_numeric() || f.data_type().is_null() => Some(DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)))),
+        t if t.is_numeric() || t.is_null() => Some(DataType::Float64),
+        _ => None,
+    }
+}
+
+/// The argument types of a call, as DataFusion coerced them.
+fn types_of(args: &AccumulatorArgs) -> Vec<DataType> {
+    args.expr_fields.iter().map(|f| f.data_type().clone()).collect()
+}
+
+impl Continuous {
+    fn udaf(inner: Arc<AggregateUDF>) -> AggregateUDF {
+        // (the named arguments DataFusion's have keep working)
+        let signature = Signature { parameter_names: inner.signature().parameter_names.clone(), ..Signature::user_defined(Volatility::Immutable) };
+        AggregateUDF::new_from_impl(Continuous { aliases: inner.aliases().to_vec(), inner, signature })
+    }
+
+    fn is_median(&self) -> bool {
+        self.inner.name() == "median"
+    }
+}
+
+impl AggregateUDFImpl for Continuous {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn aliases(&self) -> &[String] {
+        &self.aliases
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        let coerced = match types {
+            [t] if ours(self.is_median(), types) => value_type(t).map(|v| vec![v]),
+            [t, f] if ours(self.is_median(), types) => value_type(t).zip(fraction_type(f)).map(|(v, f)| vec![v, f]),
+            _ => None,
+        };
+        match coerced {
+            Some(c) => Ok(c),
+            None => {
+                let fields = types.iter().map(|t| Arc::new(Field::new("", t.clone(), true))).collect::<Vec<FieldRef>>();
+                Ok(fields_with_udf(&fields, self.inner.as_ref())?.iter().map(|f| f.data_type().clone()).collect())
+            }
+        }
+    }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        if !ours(self.is_median(), types) {
+            return self.inner.inner().return_type(types);
+        }
+        Ok(match types.get(1) {
+            Some(DataType::List(_)) => DataType::List(Arc::new(Field::new_list_field(types[0].clone(), true))),
+            _ => types[0].clone(),
+        })
+    }
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let (percentiles, list) = percentiles_in(&args, self.inner.name())?;
+        let types = types_of(&args);
+        if !ours(self.is_median(), &types) {
+            return self.inner.inner().accumulator(args);
+        }
+        let descending = args.order_bys.first().is_some_and(|sort| sort.options.descending);
+        Ok(Box::new(Discrete { percentiles, list, descending, rule: Rule::Between, distinct: args.is_distinct, ty: types[0].clone(), out: args.return_field.data_type().clone(), values: vec![] }))
+    }
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        let types: Vec<DataType> = args.input_fields.iter().map(|f| f.data_type().clone()).collect();
+        if !ours(self.is_median(), &types) {
+            return self.inner.inner().state_fields(args);
+        }
+        Ok(vec![values_state(args.name, &types[0])])
+    }
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        !ours(self.is_median(), &types_of(&args)) && self.inner.inner().groups_accumulator_supported(args)
+    }
+    fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
+        percentiles_in(&args, self.inner.name())?;
+        self.inner.inner().create_groups_accumulator(args)
+    }
+    fn simplify(&self) -> Option<AggregateFunctionSimplification> {
+        // (DataFusion's turns a percentile at 0 or 1 into min or max: kept for numbers, not for what is ours)
+        let inner = self.inner.inner().simplify()?;
+        let median = self.is_median();
+        Some(Box::new(move |f: AggregateFunction, info: &SimplifyContext| {
+            let types = f.params.args.iter().map(|x| info.get_data_type(x)).collect::<Result<Vec<_>>>()?;
+            if ours(median, &types) {
+                return Ok(Expr::AggregateFunction(f));
+            }
+            inner(f, info)
+        }))
+    }
+    fn order_sensitivity(&self) -> AggregateOrderSensitivity {
+        self.inner.inner().order_sensitivity()
+    }
+    fn supports_within_group_clause(&self) -> bool {
+        self.inner.inner().supports_within_group_clause()
+    }
+    fn reverse_expr(&self) -> ReversedUDAF {
+        self.inner.inner().reverse_expr()
+    }
+    fn documentation(&self) -> Option<&Documentation> {
+        self.inner.inner().documentation()
     }
 }
 
@@ -352,11 +608,16 @@ impl Accumulator for Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::prelude::SessionConfig;
 
     /// The answers of `sql`, one per row (its first column), as the values DataFusion gives them.
     async fn answers(sql: &str) -> Vec<ScalarValue> {
-        let ctx = SessionContext::new();
-        register(&ctx);
+        answers_in(&SessionContext::new(), sql).await
+    }
+
+    /// `answers` in the session `ctx` (registered here).
+    async fn answers_in(ctx: &SessionContext, sql: &str) -> Vec<ScalarValue> {
+        register(ctx);
         let mut out = vec![];
         for batch in ctx.sql(sql).await.unwrap().collect().await.unwrap() {
             for row in 0..batch.num_rows() {
@@ -426,5 +687,106 @@ mod tests {
         assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not 2"), "{e}");
         let e = refusal("SELECT quantile_disc(x, x) FROM (VALUES (1), (2)) AS t(x)").await;
         assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not a literal number"), "{e}");
+    }
+
+    /// percentile_cont of a list of fractions, as Postgres 16 answers it: each fraction interpolated, a NULL where it is NULL,
+    /// `[]` for an empty list, NULL with no rows at all; percentile_disc's list keeps its NULL too.
+    #[tokio::test]
+    async fn a_list_of_fractions_is_answered_a_value_each() {
+        let four = "FROM (VALUES (1), (2), (3), (4)) AS t(x)";
+        let floats = |xs: &[Option<f64>]| ScalarValue::List(ScalarValue::new_list_nullable(&xs.iter().map(|x| ScalarValue::Float64(*x)).collect::<Vec<_>>(), &DataType::Float64));
+        assert_eq!(answers(&format!("SELECT percentile_cont(ARRAY[0.25, 0.5]) WITHIN GROUP (ORDER BY x) {four}")).await, vec![floats(&[Some(1.75), Some(2.5)])]);
+        assert_eq!(answers(&format!("SELECT quantile_cont(x, [0.25, 0.5]) {four}")).await, vec![floats(&[Some(1.75), Some(2.5)])]);
+        assert_eq!(answers(&format!("SELECT percentile_cont(ARRAY[0.25, NULL, 0.5]) WITHIN GROUP (ORDER BY x) {four}")).await, vec![floats(&[Some(1.75), None, Some(2.5)])]);
+        assert_eq!(answers(&format!("SELECT percentile_cont(CAST(ARRAY[] AS DOUBLE[])) WITHIN GROUP (ORDER BY x) {four}")).await, vec![floats(&[])]);
+        let no_rows = answers("SELECT percentile_cont(CAST(ARRAY[] AS DOUBLE[])) WITHIN GROUP (ORDER BY x) FROM (VALUES (1)) AS t(x) WHERE x > 5").await;
+        assert_eq!(no_rows, vec![ScalarValue::try_from(&DataType::List(Arc::new(Field::new_list_field(DataType::Float64, true)))).unwrap()]);
+        let ints = |xs: &[Option<i64>]| ScalarValue::List(ScalarValue::new_list_nullable(&xs.iter().map(|x| ScalarValue::Int64(*x)).collect::<Vec<_>>(), &DataType::Int64));
+        assert_eq!(answers(&format!("SELECT percentile_disc(ARRAY[0.25, NULL, 0.5]) WITHIN GROUP (ORDER BY x) {four}")).await, vec![ints(&[Some(1), None, Some(2)])]);
+        // (a number's answer with one fraction is DataFusion's, as before: a DOUBLE)
+        assert_eq!(answers(&format!("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) {four}")).await, vec![ScalarValue::Float64(Some(2.5))]);
+    }
+
+    /// DISTINCT is honoured: its equal values are one, for percentile_disc too (`quantile_disc(DISTINCT x, 0.6)` over 1,1,1,4 is 4).
+    #[tokio::test]
+    async fn distinct_percentiles_take_each_value_once() {
+        let ones = "FROM (VALUES (1), (1), (1), (4)) AS t(x)";
+        assert_eq!(answers(&format!("SELECT quantile_disc(DISTINCT x, 0.6) {ones}")).await, vec![ScalarValue::Int64(Some(4))]);
+        assert_eq!(answers(&format!("SELECT quantile_cont(DISTINCT x, [0.5, 1.0]) {ones}")).await, vec![ScalarValue::List(ScalarValue::new_list_nullable(&[ScalarValue::Float64(Some(2.5)), ScalarValue::Float64(Some(4.0))], &DataType::Float64))]);
+    }
+
+    /// Intervals: a percentile interpolates each field, as Postgres does (`1 month` and `3 days`, at 0.3: `12 days -21:36:00`),
+    /// over DESC too; a median of two, and of `1 month` (30 days), 40 days and 50 days, is 40 days.
+    #[tokio::test]
+    async fn percentiles_and_medians_of_intervals_are_intervals() {
+        let iv = |m: i32, d: i32, ns: i64| ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(m, d, ns)));
+        let month_and_days = "FROM (VALUES (INTERVAL '1 month'), (INTERVAL '3 days')) AS t(x)";
+        assert_eq!(answers(&format!("SELECT percentile_cont(0.3) WITHIN GROUP (ORDER BY x) {month_and_days}")).await, vec![iv(0, 12, -77_760_000_000_000)]);
+        let days = "FROM (VALUES (INTERVAL '1 day'), (INTERVAL '3 days'), (CAST(NULL AS INTERVAL))) AS t(x)";
+        let list = ScalarValue::List(ScalarValue::new_list_nullable(&[iv(0, 3, 0), iv(0, 3, -51_840_000_000_000), iv(0, 1, 0)], &DataType::Interval(IntervalUnit::MonthDayNano)));
+        assert_eq!(answers(&format!("SELECT percentile_cont(ARRAY[0, 0.3, 1]) WITHIN GROUP (ORDER BY x DESC) {days}")).await, vec![list]);
+        assert_eq!(answers("SELECT median(x) FROM (VALUES (INTERVAL '1 day'), (INTERVAL '3 days')) AS t(x)").await, vec![iv(0, 2, 0)]);
+        assert_eq!(answers("SELECT median(x) FROM (VALUES (INTERVAL '1 month'), (INTERVAL '40 days'), (INTERVAL '50 days')) AS t(x)").await, vec![iv(0, 40, 0)]);
+    }
+
+    /// Dates, timestamps and times: a date's median is a timestamp at noon, a timestamp keeps its type and its zone, and
+    /// a time keeps its type; two timestamps 3 µs apart give the first + 2 µs (1.5 rounded up).
+    #[tokio::test]
+    async fn medians_of_dates_timestamps_and_times_keep_their_kind() {
+        let noon = "TIMESTAMP '2024-01-01 12:00:00'";
+        assert_eq!(answers(&format!("SELECT median(x) = {noon} FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02')) AS t(x)")).await, vec![ScalarValue::Boolean(Some(true))]);
+        assert_eq!(answers(&format!("SELECT quantile_cont(x, 0.5) = {noon} FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02')) AS t(x)")).await, vec![ScalarValue::Boolean(Some(true))]);
+        assert_eq!(answers("SELECT median(x) = TIMESTAMP '2024-01-01 10:30:00' FROM (VALUES (TIMESTAMP '2024-01-01 10:00:00'), (TIMESTAMP '2024-01-01 11:00:00')) AS t(x)").await, vec![ScalarValue::Boolean(Some(true))]);
+        let utc = "Timestamp(Microsecond, Some(\"UTC\"))";
+        let zoned = format!("SELECT median(x) = arrow_cast(TIMESTAMP '2024-01-01 10:30:00', '{utc}') FROM (VALUES (arrow_cast(TIMESTAMP '2024-01-01 10:00:00', '{utc}')), (arrow_cast(TIMESTAMP '2024-01-01 11:00:00', '{utc}'))) AS t(x)");
+        assert_eq!(answers(&zoned).await, vec![ScalarValue::Boolean(Some(true))]);
+        assert_eq!(answers("SELECT median(x) = TIME '10:30:00' FROM (VALUES (TIME '10:00:00'), (TIME '11:00:00')) AS t(x)").await, vec![ScalarValue::Boolean(Some(true))]);
+        let micro = "Timestamp(Microsecond, None)";
+        let three_us = format!("SELECT quantile_cont(x, 0.5) = arrow_cast(TIMESTAMP '2024-01-01 00:00:00.000002', '{micro}') FROM (VALUES (arrow_cast(TIMESTAMP '2024-01-01 00:00:00', '{micro}')), (arrow_cast(TIMESTAMP '2024-01-01 00:00:00.000003', '{micro}'))) AS t(x)");
+        assert_eq!(answers(&three_us).await, vec![ScalarValue::Boolean(Some(true))]);
+    }
+
+    /// A median of dates is one per group: two groups, the second all NULL (NULL); `median(d, 0.3)` over dates is refused.
+    #[tokio::test]
+    async fn grouped_medians_of_dates_are_one_each_and_all_null_is_null() {
+        let grouped = "SELECT median(x) FROM (VALUES (1, DATE '2024-01-01'), (1, DATE '2024-01-02'), (2, CAST(NULL AS DATE))) AS t(g, x) GROUP BY g ORDER BY g";
+        assert_eq!(answers(grouped).await, vec![ScalarValue::TimestampMicrosecond(Some(1_704_110_400_000_000), None), ScalarValue::TimestampMicrosecond(None, None)]);
+        refusal("SELECT median(x, 0.3) FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02')) AS t(x)").await;
+    }
+
+    /// FILTER takes the rows of its condition only: the median of the 1-day and 3-day rows, unfiltered, the median of three.
+    #[tokio::test]
+    async fn a_filtered_median_of_intervals_takes_its_rows_only() {
+        let rows = "FROM (VALUES (1, INTERVAL '1 day'), (1, INTERVAL '3 days'), (2, INTERVAL '10 days')) AS t(g, x)";
+        assert_eq!(answers(&format!("SELECT median(x) FILTER (WHERE g = 1) {rows}")).await, vec![ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 2, 0)))]);
+        assert_eq!(answers(&format!("SELECT median(x) {rows}")).await, vec![ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 3, 0)))]);
+    }
+
+    /// Partial states merge: 20 values in 2 groups over 4 partitions, in batches of 2 (the evens 2..20 give 6.5 and 11.0 at
+    /// 0.25 and 0.5, the odds 1..19 give 5.5 and 10.0).
+    #[tokio::test]
+    async fn partial_states_of_a_list_of_fractions_merge() {
+        let config = SessionConfig::new().with_target_partitions(4).with_batch_size(2);
+        let values = (1..=20).map(|x| format!("({x})")).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT percentile_cont(ARRAY[0.25, 0.5]) WITHIN GROUP (ORDER BY x), g FROM (SELECT x % 2 AS g, x FROM (VALUES {values}) AS v(x)) GROUP BY g ORDER BY g");
+        let floats = |xs: &[f64]| ScalarValue::List(ScalarValue::new_list_nullable(&xs.iter().map(|x| ScalarValue::Float64(Some(*x))).collect::<Vec<_>>(), &DataType::Float64));
+        assert_eq!(answers_in(&SessionContext::new_with_config(config), &sql).await, vec![floats(&[6.5, 11.0]), floats(&[5.5, 10.0])]);
+    }
+
+    /// A fraction of 1.5 is refused with 22003 for a number too, alone or in a list.
+    #[tokio::test]
+    async fn a_continuous_fraction_out_of_range_is_refused_with_22003() {
+        let e = refusal("SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (2)) AS t(x)").await;
+        assert!(e.to_string().contains("percentile_cont's percentile is a number from 0 to 1: not 1.5"), "{e}");
+        assert_eq!(crate::codes::of(&anyhow::Error::new(e)), "22003");
+        let e = refusal("SELECT quantile_cont(x, [0.5, 1.5]) FROM (VALUES (1), (2)) AS t(x)").await;
+        assert!(e.to_string().contains("percentile_cont's percentile is a number from 0 to 1: not 1.5"), "{e}");
+    }
+
+    /// A text is refused, as before (the words are not tested): a median of text, a list of fractions over text.
+    #[tokio::test]
+    async fn a_text_is_refused_by_the_median_and_the_percentile() {
+        refusal("SELECT median(x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
+        refusal("SELECT percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
     }
 }

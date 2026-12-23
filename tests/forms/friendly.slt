@@ -584,6 +584,77 @@ SELECT weighted_avg(x, g) FROM qd
 statement error 22003 percentile_disc's percentile is a number from 0 to 1
 SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM qd
 
+# Postgres's percentile_cont of a list of fractions, a value each (1..4: 1.75 and 2.5), a NULL fraction a NULL, and
+# percentile_disc's list the same
+query T
+SELECT percentile_cont(ARRAY[0.25, 0.5]) WITHIN GROUP (ORDER BY x)::text FROM (VALUES (1), (2), (3), (4)) AS t(x)
+----
+[1.75, 2.5]
+
+query B
+SELECT array_element(percentile_cont(ARRAY[0.25, NULL, 0.5]) WITHIN GROUP (ORDER BY x), 2) IS NULL FROM (VALUES (1), (2), (3), (4)) AS t(x)
+----
+true
+
+query I
+SELECT array_element(percentile_disc(ARRAY[0.25, NULL, 0.5]) WITHIN GROUP (ORDER BY x), 3) FROM (VALUES (1), (2), (3), (4)) AS t(x)
+----
+2
+
+# DISTINCT is honoured: over 1, 1, 1, 4 the percentiles see 1 and 4 once each
+query I
+SELECT quantile_disc(DISTINCT x, 0.6) FROM (VALUES (1), (1), (1), (4)) AS t(x)
+----
+4
+
+query B
+SELECT array_element(quantile_cont(DISTINCT x, [0.5, 1.0]), 1) = 2.5 AND array_element(quantile_cont(DISTINCT x, [0.5, 1.0]), 2) = 4.0 FROM (VALUES (1), (1), (1), (4)) AS t(x)
+----
+true
+
+# Postgres's percentile_cont of intervals: each field interpolated (1 month and 3 days at 0.3 is 12 days -21:36:00), a median
+# of 1 day and 3 days is 2 days, and of 1 month, 40 days and 50 days is 40 days
+query T
+SELECT (percentile_cont(0.3) WITHIN GROUP (ORDER BY x))::text FROM (VALUES (INTERVAL '1 month'), (INTERVAL '3 days')) AS t(x)
+----
+12 days -21:36:00
+
+query B
+SELECT median(x) = INTERVAL '2 days' FROM (VALUES (INTERVAL '1 day'), (INTERVAL '3 days')) AS t(x)
+----
+true
+
+query B
+SELECT median(x) = INTERVAL '40 days' FROM (VALUES (INTERVAL '1 month'), (INTERVAL '40 days'), (INTERVAL '50 days')) AS t(x)
+----
+true
+
+# A median of dates is a timestamp at noon, list_median takes the same median, and a median of times is a time at 10:30
+query T
+SELECT median(x)::text FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02')) AS t(x)
+----
+2024-01-01 12:00:00
+
+query T
+SELECT list_median([DATE '2024-01-01', DATE '2024-01-02'])::text
+----
+2024-01-01 12:00:00
+
+query B
+SELECT median(x) = TIME '10:30:00' FROM (VALUES (TIME '10:00:00'), (TIME '11:00:00')) AS t(x)
+----
+true
+
+statement error 22003 percentile_cont's percentile is a number from 0 to 1
+SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM qd
+
+# A text is refused by the median and by a list of fractions, as before
+statement error
+SELECT median(x) FROM (VALUES ('a'), ('b')) AS t(x)
+
+statement error
+SELECT percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES ('a'), ('b')) AS t(x)
+
 # DuckDB's list_select, list_where, list_grade_up, typeof, strip_accents and nfc_normalize (D1). A NULL item shows as
 # nothing in a list's text, so it is tested as an item (`array_element(…, n) IS NULL`).
 query T
