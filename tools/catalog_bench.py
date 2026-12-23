@@ -327,6 +327,11 @@ def postgres():
 
 
 NEW = 10  # commits, each from a process of its own (the `new process` rows)
+FOOTNOTE = """Outside the bucket, so not counted: DuckLake's catalog (its Postgres or SQLite database). Iceberg's catalog is a
+SQLite file outside the bucket too (`iceberg, sqlite catalog`): its rows count the format's own requests only, none of a catalog
+service's. Each commit is in the bucket for Pondra, Delta, Paimon and Lance (Paimon's catalog is its filesystem: a directory in the bucket). Every library runs at its defaults, and the bench runs no
+compaction of its own. Hudi isn't run: its Python package only reads, its writers are Spark's and Flink's. DuckLake's one-row
+commits are inlined in its catalog (its default limit is 10 rows), so they write no file: its small-commit rows are its catalog's."""
 
 
 def ducklake(kind):
@@ -403,6 +408,7 @@ def main():
             print(skipped, flush=True)
         else:
             bench_formats.formats(name, bench)
+    print(FOOTNOTE, flush=True)
     if A.out:
         json.dump({"latency": A.latency, "rows_in_t": A.rows, "commits": A.commits, "rows": rows}, open(A.out, "w"), indent=1)
 
