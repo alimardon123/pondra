@@ -109,9 +109,27 @@ pub fn piece_rows(b: &RecordBatch) -> Vec<RecordBatch> {
 
 /// The bytes a batch's rows take — not the buffers they sit in, which a batch cut from a bigger
 /// one shares with it, and a builder leaves half empty.
-pub fn size(b: &RecordBatch) -> usize {
-    use datafusion::arrow::array::Array;
-    b.columns().iter().map(|c| c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size())).sum()
+pub fn size(b: &RecordBatch) -> usize { b.columns().iter().map(values_size).sum() }
+
+/// `size`, a column's. Arrow's own count of a slice (`get_slice_memory_size`) leaves out the strings past 12 bytes that a
+/// view points to, and takes in every item of a list's buffer for a few of its rows.
+pub fn values_size(c: &ArrayRef) -> usize {
+    use datafusion::arrow::array::{Array, AsArray};
+    let own = || c.to_data().get_slice_memory_size().unwrap_or_else(|_| c.get_array_memory_size());
+    // (never more than the buffers hold: a value many rows share isn't counted for each)
+    let pointed = |used: usize, buffers: &[datafusion::arrow::buffer::Buffer]| used.min(buffers.iter().map(|b| b.len()).sum());
+    let items = |values: ArrayRef, from: usize, to: usize| values_size(&values.slice(from, to - from));
+    let nulls = c.nulls().map_or(0, |_| c.len().div_ceil(8));
+    match c.data_type() {
+        DataType::Utf8View => { let v = c.as_string_view(); own() + pointed(v.total_buffer_bytes_used(), v.data_buffers()) }
+        DataType::BinaryView => { let v = c.as_binary_view(); own() + pointed(v.total_buffer_bytes_used(), v.data_buffers()) }
+        DataType::List(_) => { let (l, o) = (c.as_list::<i32>(), c.as_list::<i32>().value_offsets()); nulls + size_of_val(o) + items(l.values().clone(), o[0] as usize, o[c.len()] as usize) }
+        DataType::LargeList(_) => { let (l, o) = (c.as_list::<i64>(), c.as_list::<i64>().value_offsets()); nulls + size_of_val(o) + items(l.values().clone(), o[0] as usize, o[c.len()] as usize) }
+        DataType::Map(..) => { let (m, o) = (c.as_map(), c.as_map().value_offsets()); nulls + size_of_val(o) + items(Arc::new(m.entries().clone()), o[0] as usize, o[c.len()] as usize) }
+        DataType::FixedSizeList(..) => nulls + values_size(c.as_fixed_size_list().values()),
+        DataType::Struct(_) => nulls + c.as_struct().columns().iter().map(values_size).sum::<usize>(),
+        _ => own(),
+    }
 }
 
 /// Batches as the pieces a door sends them in: small ones next to each other as one, up to about `PIECE` (a plan's batches
@@ -1894,6 +1912,31 @@ mod tests {
         assert_eq!(concat_batches(&big.schema(), &cut).unwrap().num_rows(), 400_010);
         let apart = pieces([sample(10), sample(10).project(&[0]).unwrap()]);
         assert_eq!(apart.len(), 2, "batches of two schemas stay apart");
+    }
+
+    /// 12-22 hunt F1: a string view's slice size is its 16 bytes, whatever it points to: a shuffle's bucket of 8,192
+    /// strings of 2,000 bytes counted 128 KB for the 16 MB it held.
+    #[test]
+    fn a_batchs_size_counts_the_strings_its_views_point_to() {
+        use datafusion::arrow::array::{Array, ListArray, StringArray, StringViewArray, StructArray};
+        let text = |i: usize| format!("{i:02000}");
+        let views: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..100).map(text)));
+        let own = values_size(&views);
+        assert!((200_000..=200_000 + 100 * 16 + 100).contains(&own), "{own}");
+        let plain: ArrayRef = Arc::new(StringArray::from_iter_values((0..100).map(text)));
+        assert!(values_size(&plain).abs_diff(own) < 2_000, "as a plain string's: {}", values_size(&plain));
+        assert_eq!(values_size(&views.slice(10, 1)), 2_016, "a slice counts its own rows");
+        let short: ArrayRef = Arc::new(StringViewArray::from_iter_values((0..100).map(|i| i.to_string())));
+        assert_eq!(values_size(&short), 1_600, "a short one is in its view");
+        let one = StringViewArray::from_iter_values([text(0)]);
+        let shared: ArrayRef = Arc::new(StringViewArray::try_new(vec![one.views()[0]; 100].into(), one.data_buffers().to_vec(), None).unwrap());
+        assert_eq!(values_size(&shared), 2_000 + 1_600, "a value the rows share is there once");
+        let field = Arc::new(Field::new("s", DataType::Utf8View, true));
+        let inside: ArrayRef = Arc::new(StructArray::from(vec![(field.clone(), views.clone())]));
+        assert_eq!(values_size(&inside), own);
+        let list: ArrayRef = Arc::new(ListArray::new(field, datafusion::arrow::buffer::OffsetBuffer::from_lengths([1; 100]), views, None));
+        assert_eq!(values_size(&list), own + 101 * 4);
+        assert_eq!(values_size(&list.slice(10, 1)), 2_016 + 2 * 4, "and a list's its rows' own items");
     }
 
     #[test]
