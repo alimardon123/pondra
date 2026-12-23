@@ -2297,6 +2297,38 @@ mod tests {
         Ok(())
     }
 
+    /// A program of one statement (`answer_staged`) over a view: two commits are both answered before any of them is in the
+    /// bucket, and once a wait asks, all they wrote is one file of the log. Closed and opened again, both are there.
+    #[tokio::test]
+    async fn a_program_of_one_statement_puts_all_it_wrote_in_one_file_of_the_log() -> Result<()> {
+        use futures::StreamExt;
+        let url = format!("memory://one-{}", uuid::Uuid::new_v4().simple());
+        let open = |view| Lake::open_as(&url, view, crate::node_state::NodeState::unhosted());
+        let files = |lake: Arc<Lake>| async move { lake.store.list(Some(&"catalog/wal".into())).count().await };
+        let first = open(None).await?;
+        first.cat.commit(vec![("x/0".to_string(), b"1".to_vec())], &[]).await?;
+        first.cat.wait_durable(first.cat.committed()).await; // (so it is a file of the log)
+        assert!(first.cat.snapshot(1).await?, "a snapshot, which a view needs");
+        first.cat.close().await?;
+        let view = kv::view(&first.store).await;
+        assert!(view.is_some(), "the lake's view");
+        let lake = open(view).await?;
+        lake.cat.answer_staged();
+        let (before, committed) = (files(lake.clone()).await, lake.cat.committed());
+        lake.cat.commit(vec![("x/1".to_string(), b"1".to_vec())], &[]).await?;
+        lake.cat.commit(vec![("x/2".to_string(), b"1".to_vec())], &[]).await?;
+        assert_eq!(lake.cat.committed(), committed + 2, "both are answered");
+        assert_eq!(files(lake.clone()).await, before, "neither is in the bucket yet");
+        lake.cat.wait_durable(lake.cat.committed()).await;
+        assert_eq!(files(lake.clone()).await, before + 1, "all they wrote is one file of the log");
+        lake.cat.close().await?;
+        let next = open(None).await?;
+        assert_eq!(next.cat.scan_raw("x/", "x0").await?.len(), 3, "both are there");
+        next.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
     /// The store as a leader opens it, whose next write fails once this says so: a leader goes on from an error that isn't its end.
     struct Flaky(Arc<std::sync::atomic::AtomicBool>);
 

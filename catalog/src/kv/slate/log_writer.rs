@@ -262,6 +262,9 @@ impl LogWriter {
         let whole = self
             .whole
             .get_or_try_init(|| async {
+                // (a flush that `hurry` started may still run while this closes the staged database: it finds the database
+                // closed and its error is dropped. No write can be in it meanwhile, as every write holds the turn, and this
+                // flush has what was written before.)
                 if !self.shut.load(Relaxed) {
                     self.db.flush().await?;
                     self.shut.store(true, Relaxed); // (closed or closing from here: a write that finds no store opens it)
@@ -353,10 +356,15 @@ impl Kv for LogWriter {
         }
     }
 
-    /// (Before the store is open the log's file goes out at once anyway, and there is nothing to fold it into.)
+    /// What was written goes to the lake now: by the whole store once it is open, else by the staged database's WAL, which
+    /// is written only when asked (`slate::staged`). Not once `grow_held` has closed the staged database (`shut`): the store
+    /// that replaces it takes what is written.
     fn hurry(&self) {
         if let Some(whole) = self.whole.get() {
-            whole.hurry();
+            return whole.hurry();
+        }
+        if !self.shut.load(Relaxed) {
+            self.db.hurry(&self.node);
         }
     }
 
@@ -470,6 +478,13 @@ mod tests {
 
     fn model(pairs: &[(&str, &str)]) -> BTreeMap<Vec<u8>, Bytes> { pairs.iter().map(|(k, v)| (k.as_bytes().to_vec(), Bytes::from(v.to_string()))).collect() }
 
+    /// A write's durability, asked as a commit's wait asks it: the bucket is told to take what is written first (`Kv::hurry`),
+    /// since a staged database writes its WAL only when asked.
+    async fn durable_now(kv: &dyn Kv, write: Arc<dyn Written>) -> Result<(), Error> {
+        kv.hurry();
+        write.durable().await
+    }
+
     /// The whole of `kv`, as a scan of all of it reads it, is `want`.
     async fn assert_model(kv: &dyn Kv, want: &BTreeMap<Vec<u8>, Bytes>) -> anyhow::Result<()> {
         let got: BTreeMap<Vec<u8>, Bytes> = kv.scan_whole(b"".to_vec()..vec![0xff]).await?.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect();
@@ -488,14 +503,14 @@ mod tests {
         let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         let mut want = model(&[("a", "1"), ("b", "2")]);
         assert_model(&*kv, &want).await?;
-        kv.write(&puts(&[("c", "3")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "3")]), &[]).await?).await?;
         want.insert(b"c".to_vec(), Bytes::from_static(b"3"));
         assert_model(&*kv, &want).await?;
-        kv.write(&puts(&[("a", "9"), ("d", "4")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("a", "9"), ("d", "4")]), &[]).await?).await?;
         want.insert(b"a".to_vec(), Bytes::from_static(b"9"));
         want.insert(b"d".to_vec(), Bytes::from_static(b"4"));
         assert_model(&*kv, &want).await?;
-        kv.write(&[], &["b".to_string()]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&[], &["b".to_string()]).await?).await?;
         want.remove(&b"b"[..]);
         assert_model(&*kv, &want).await?;
         assert_eq!(kv.get("a", true).await?, Some(Bytes::from_static(b"9")));
@@ -510,7 +525,7 @@ mod tests {
         let v = view(&store).await.expect("a view after the snapshot");
         assert_eq!(v.all, want, "the snapshot and the log after it hold the model");
         let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        kv.write(&puts(&[("e", "5")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("e", "5")]), &[]).await?).await?;
         want.insert(b"e".to_vec(), Bytes::from_static(b"5"));
         assert_model(&*kv, &want).await?;
         kv.close().await?;
@@ -530,11 +545,11 @@ mod tests {
         leader(&store, &[("a", "1")]).await?;
         let kv = open(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         let mut want = model(&[("a", "1")]);
-        kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
         want.insert(b"b".to_vec(), Bytes::from_static(b"2"));
         kv.compact(1000, Duration::from_millis(100)).await?;
         assert_model(&*kv, &want).await?;
-        kv.write(&puts(&[("c", "3")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "3")]), &[]).await?).await?;
         want.insert(b"c".to_vec(), Bytes::from_static(b"3"));
         assert_model(&*kv, &want).await?;
         kv.close().await?;
@@ -551,9 +566,32 @@ mod tests {
         let next = v.last + 1;
         store.put(&slate::wal_path(next), PutPayload::from_static(b"a newer writer's")).await?;
         let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        let refused = tokio::time::timeout(Duration::from_secs(10), async { kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await }).await.expect("an answer, not a wait");
+        let refused = tokio::time::timeout(Duration::from_secs(10), async { durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await }).await.expect("an answer, not a wait");
         let e = refused.expect_err("fenced out of the lake's next log file");
         assert!(e.closed(), "{e}");
+        Ok(())
+    }
+
+    /// Two writes of one statement are in the staged database, not yet in the lake, when a newer writer's file takes the next
+    /// number. The statement's one file is refused whole: its durability fails, and the lake has no file after the taken one.
+    #[tokio::test]
+    async fn two_commits_over_a_taken_number_leave_nothing() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "1")]).await?;
+        let v = view(&store).await.expect("a view");
+        let last = v.last;
+        let kv = open(v, store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        let first = kv.write(&puts(&[("b", "2")]), &[]).await?;
+        let second = kv.write(&puts(&[("c", "3")]), &[]).await?;
+        store.put(&slate::wal_path(last + 1), PutPayload::from_static(b"a newer writer's")).await?;
+        let refused = tokio::time::timeout(Duration::from_secs(10), durable_now(&*kv, first)).await.expect("an answer, not a wait");
+        let e = refused.expect_err("the statement's file is refused");
+        assert!(e.closed(), "{e}");
+        let also = tokio::time::timeout(Duration::from_secs(10), durable_now(&*kv, second)).await.expect("an answer, not a wait");
+        assert!(also.is_err(), "the second commit of the same file is refused too");
+        let ids = log(&store).await;
+        assert!(!ids.contains(&(last + 2)), "no file after the taken one: {ids:?}");
+        assert_eq!(ids.last(), Some(&(last + 1)), "the newer writer's file is the last: {ids:?}");
         Ok(())
     }
 
@@ -608,7 +646,7 @@ mod tests {
         assert!(kv::proven(read().await, Some(end + 1), &store).await.is_none(), "a commit we can't see");
         // (another writer's commit lands after our look)
         let (early, kv) = (read().await, open(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?);
-        kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
         kv.close().await?;
         assert_eq!(kv.log_end(), Some(end + 1), "its one file is the log's next");
         let again = kv::proven(early, kv.log_end(), &store).await.expect("read again");
@@ -636,14 +674,14 @@ mod tests {
         assert_eq!(*published.borrow(), 0, "no word yet: a follower polls the bucket");
         let mut want = model(&[("a", "1")]);
         kv.followed();
-        kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
         want.insert(b"b".to_vec(), Bytes::from_static(b"2"));
         assert!(kv.whole.get().is_none(), "not opened before the tend");
         // (a write during the tend lands once, whichever side of the open it is on)
         let beside = puts(&[("d", "4")]);
         let (tended, during) = tokio::join!(kv.tend(), kv.write(&beside, &[]));
         tended?;
-        during?.durable().await?;
+        durable_now(&*kv, during?).await?;
         want.insert(b"d".to_vec(), Bytes::from_static(b"4"));
         assert!(kv.whole.get().is_some(), "a followed writer opens the store at the tend");
         published.changed().await?;
@@ -651,7 +689,7 @@ mod tests {
         let r = slate::Reader::open(store.clone(), true, None, Duration::from_secs(1)).await?;
         assert_eq!(r.get("b", false).await?, Some(Bytes::from_static(b"2")), "the newest manifest holds what was written before the open");
         r.close().await?;
-        kv.write(&puts(&[("c", "3")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "3")]), &[]).await?).await?;
         want.insert(b"c".to_vec(), Bytes::from_static(b"3"));
         assert_model(&*kv, &want).await?;
         kv.close().await?;
@@ -668,7 +706,7 @@ mod tests {
         let store: Store = Arc::new(InMemory::new());
         leader(&store, &[("a", "1")]).await?;
         let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        kv.write(&puts(&[("b", "2")]), &[]).await?.durable().await?;
+        durable_now(&*kv, kv.write(&puts(&[("b", "2")]), &[]).await?).await?;
         kv.followed();
         let stop = Arc::new(AtomicBool::new(false));
         let reads = {
@@ -702,7 +740,7 @@ mod tests {
         let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         let mut want = model(&[("a", "1")]);
         for (i, key) in ["b", "c", "d"].into_iter().enumerate() {
-            kv.write(&puts(&[(key, "v")]), &[]).await?.durable().await?;
+            durable_now(&*kv, kv.write(&puts(&[(key, "v")]), &[]).await?).await?;
             want.insert(key.as_bytes().to_vec(), Bytes::from_static(b"v"));
             let done = kv.snapshot(10 + i as u64, 1).await?.expect("a snapshot, for a write since the last");
             done.await?;
@@ -730,7 +768,7 @@ mod tests {
         let mut opened = None;
         for i in 0..70u64 {
             let key = format!("k{i:03}");
-            kv.write(&puts(&[(key.as_str(), "v")]), &[]).await?.durable().await?;
+            durable_now(&*kv, kv.write(&puts(&[(key.as_str(), "v")]), &[]).await?).await?;
             want.insert(key.into_bytes(), Bytes::from_static(b"v"));
             let before = kv.whole.get().is_none();
             kv.tend().await?;

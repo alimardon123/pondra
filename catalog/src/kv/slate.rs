@@ -300,11 +300,7 @@ impl Kv for Writer {
         Ok(handle)
     }
 
-    /// (One file at a time: what is written while one is on its way goes in the next, all of it, however often this is asked.)
-    fn hurry(&self) {
-        let db = self.db.clone();
-        self.node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
-    }
+    fn hurry(&self) { flush_soon(self.db.clone(), &self.node) }
 
     async fn checkpoint(&self) -> Result<(), Error> {
         guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
@@ -435,12 +431,18 @@ impl Written for WriteHandle {
 /// could ever clear it. (A follower reads the files of a manifest it polled a second ago at most: `store::FOLLOWER_POLL`.)
 /// Never a writer's fence (an empty WAL file): it keeps a leader that was cut off, and comes back, from writing that
 /// number again (ADR-094). SlateDB's own setting only counts them, for a LIST each time.
-pub(super) fn collector(local: bool) -> GarbageCollectorOptions {
+/// On a bucket a WAL file is never collected before it is a minute old, whatever `PONDRA_GC_SECS` says: a one-off writer with
+/// no term counts on that minute (ADR-098). The interval is as set.
+pub(super) fn collector(local: bool) -> GarbageCollectorOptions { collector_of(local, crate::env::secs_given("PONDRA_GC_SECS")) }
+
+/// `collector`, given the setting (`PONDRA_GC_SECS`) as it is read.
+fn collector_of(local: bool, gc: Option<Duration>) -> GarbageCollectorOptions {
     let every = |interval: Duration, min_age: Duration| Some(GarbageCollectorDirectoryOptions { interval: Some(interval), min_age, dry_run: false });
-    let (gc, s) = (crate::env::secs_given("PONDRA_GC_SECS"), Duration::from_secs);
+    let s = Duration::from_secs;
     let (wal, secs) = (gc.unwrap_or(s(if local { 5 } else { 60 })), gc.unwrap_or(s(60)));
+    let wal_age = if local { wal } else { wal.max(s(60)) };
     let compacted = if local { every(s(10), s(60)) } else { GarbageCollectorOptions::default().compacted_options };
-    GarbageCollectorOptions { wal_options: every(wal, wal), wal_fence_options: None, manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() }
+    GarbageCollectorOptions { wal_options: every(wal, wal_age), wal_fence_options: None, manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() }
 }
 
 /// One batch for SlateDB: the puts, then the deletes (a key both put and deleted ends deleted, as `Kv::write` says).
@@ -463,11 +465,20 @@ pub(super) struct Staging {
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
 
+/// Flushes `db`'s WAL now, in a task of the node's (`Kv::hurry`). One file at a time: what is written while one is on its way
+/// goes in the next, all of it, however often this is asked. Its error is dropped: whoever waits for a write hears it there.
+fn flush_soon(db: Db, node: &crate::node_state::NodeState) {
+    node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
+}
+
 /// The staged database (`Staging`), over `store`, the store that holds its files: the clock as `Writer::open` has it, and
 /// no compactor, collector or cache, as a one-off writer never runs them. Its manifest is polled only hourly: nothing else
-/// writes the catalog while a one-off writer holds the lake.
+/// writes the catalog while a one-off writer holds the lake. Its WAL is written only when asked to flush (`Staging::hurry`,
+/// `flush`) or at its close, not every millisecond: whoever waits for a write asks (`Kv::hurry`), and what was written until
+/// then goes in one file, so a statement's commits are one file of the log (ADR-098, point 3). (A leader whose commits its
+/// followers' copies acknowledge, where nothing waits, opens the whole store within a second: `LogWriter::tend`.)
 pub(super) async fn staged(store: Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<Staging, Error> {
-    let settings = Settings { flush_interval: Some(Duration::from_millis(1)), manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
+    let settings = Settings { flush_interval: None, manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
     let db = Db::builder("catalog", store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache_disabled().build().await?;
     Ok(Staging { db, tasks: tokio::runtime::Handle::current() })
 }
@@ -477,6 +488,9 @@ impl Staging {
     pub(super) async fn write(&self, puts: &[(String, Bytes)], deletes: &[String]) -> Result<WriteHandle, Error> {
         guarded(self.db.write(batch(puts, deletes))).await
     }
+
+    /// What was written goes to the lake now, without waiting for the caller (`Kv::hurry`): `flush`, in a task of the node's.
+    pub(super) fn hurry(&self, node: &Arc<crate::node_state::NodeState>) { flush_soon(self.db.clone(), node) }
 
     /// Writes the WAL it holds to its store now: everything written so far is in the lake when this returns.
     pub(super) async fn flush(&self) -> Result<(), Error> {
@@ -1352,5 +1366,20 @@ mod tests {
         assert_eq!(open_under(&cache), 0, "closed, the catalogs hold none of the cache's files (open while reading: {held:?})");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    /// On a bucket a WAL file is kept a minute, whatever the setting says, and the interval is as set; a local folder keeps
+    /// what the setting says, as it did (`collector_of`).
+    #[test]
+    fn a_bucket_keeps_a_wal_file_a_minute_at_least() {
+        let wal = |local, gc| {
+            let o = collector_of(local, gc).wal_options.expect("a WAL collector");
+            (o.interval, o.min_age)
+        };
+        assert_eq!(wal(false, None), (Some(Duration::from_secs(60)), Duration::from_secs(60)), "a bucket's default");
+        assert_eq!(wal(false, Some(Duration::from_secs(5))), (Some(Duration::from_secs(5)), Duration::from_secs(60)), "a short setting: the interval, not the age");
+        assert_eq!(wal(false, Some(Duration::from_secs(300))), (Some(Duration::from_secs(300)), Duration::from_secs(300)), "a long one is kept as set");
+        assert_eq!(wal(true, None), (Some(Duration::from_secs(5)), Duration::from_secs(5)), "a local folder's default");
+        assert_eq!(wal(true, Some(Duration::from_secs(2))), (Some(Duration::from_secs(2)), Duration::from_secs(2)), "a local folder: as set");
     }
 }

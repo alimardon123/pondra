@@ -3099,13 +3099,16 @@ impl Lake {
             // for it, so what a failover has to recover — and could lose — stays bounded.)
             let ahead = d.id.saturating_sub(*cat.durable.borrow());
             let close = ahead <= AHEAD;
+            // (a program of one statement (`answer_staged`): nothing here waits for the bucket or asks it. What it wrote goes out
+            // as one file once a wait asks (`wait_durable`, which its end does before anything prints))
+            let staged = cat.staged.load(Relaxed);
             let mut hurried = need == 0 || ahead > HURRY;
-            if hurried {
+            if hurried && !staged {
                 cat.kv.hurry();
             }
             let mut late = std::pin::pin!(tokio::time::sleep(LATE));
             let mut by = "its followers";
-            loop {
+            while !staged {
                 if need > 0 && close && cat.holders(d.id) >= need {
                     break;
                 }
@@ -3944,6 +3947,7 @@ pub struct Catalog {
     kept: AtomicBool,             // leader: each write keeps its catalog hooks' records (`keep_records`)
     whole: AtomicBool,            // and they are whole and durable, so a reader may take them for the entries (`records_kept`)
     closing: AtomicBool,          // its own node's stop closed it (`close`): an error from it is no fence
+    staged: AtomicBool,           // a program of one statement: its commits are answered as the store takes them (`answer_staged`)
     life: Life,                   // what a fence restarts: its lake's (`fatal`)
     metrics: Arc<crate::metrics::Metrics>, // its node's, which count its records read and written
     tasks: crate::spawns::Tasks,  // its node's: a write whose asker goes away is gone on with there (`ordered`)
@@ -4575,7 +4579,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -4674,6 +4678,11 @@ impl Catalog {
         let a = self.acks.lock().unwrap();
         a.1.iter().filter(|m| a.0.get(*m).is_some_and(|&(first, upto)| (first..=upto).contains(&id))).count()
     }
+
+    /// A program of one statement: its commits are answered as the store takes them, and are in the bucket once somebody waits
+    /// for that (`wait_durable`), which its end does before anything prints (`Node::finish`, ADR-098). So all it wrote goes in
+    /// one file of the log.
+    pub fn answer_staged(&self) { self.staged.store(true, Relaxed); }
 
     /// Leader: wait until write `id` is in the bucket.
     pub async fn wait_durable(&self, id: u64) {
