@@ -2577,7 +2577,7 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     match e {
         Expr::Cast { kind, data_type, expr: inner, .. } => {
             spell(data_type)?;
-            let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. });
+            let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. } | DataType::Bytea);
             match inner.as_mut() {
                 // (`1E-7::numeric`: the number itself, as its plain digits)
                 Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if numeric(data_type) => {
@@ -2587,7 +2587,7 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
                     Ok(None)
                 }
                 e => match read_literal(e, data_type) {
-                    Err(_) if lenient => Ok(None), // (`TRY_CAST('abc' AS INTERVAL)`: a text that is no interval is left to the cast, which makes it NULL)
+                    Err(_) if lenient => Ok(None), // (`TRY_CAST('abc' AS INTERVAL)`: a text that is no interval, or no bytea, is left to the cast, which makes it NULL)
                     r => r,
                 },
             }
@@ -3469,14 +3469,19 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("make_interval", _) if matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|x| matches!(x, FunctionArg::Named { .. }))) => {
                     const PARTS: [&str; 7] = ["years", "months", "weeks", "days", "hours", "mins", "secs"];
                     let FunctionArguments::List(l) = &mut f.args else { unreachable!() };
-                    let (mut parts, mut by_name): ([Option<FunctionArgExpr>; 7], bool) = Default::default();
+                    let (mut parts, mut names): ([Option<FunctionArgExpr>; 7], Vec<String>) = Default::default();
                     for (i, x) in std::mem::take(&mut l.args).into_iter().enumerate() {
                         let (place, value) = match x {
                             FunctionArg::Named { name, arg, .. } => {
-                                by_name = true;
-                                (PARTS.iter().position(|p| *p == ident(&name)), arg)
+                                let name = ident(&name);
+                                if names.contains(&name) {
+                                    return Err(crate::codes::coded("42601", format!("argument name \"{name}\" used more than once")));
+                                }
+                                names.push(name);
+                                (PARTS.iter().position(|p| Some(*p) == names.last().map(String::as_str)), arg)
                             }
-                            FunctionArg::Unnamed(arg) if !by_name => (Some(i), arg),
+                            FunctionArg::Unnamed(arg) if names.is_empty() => (Some(i), arg),
+                            FunctionArg::Unnamed(_) => return Err(crate::codes::coded("42601", "positional argument cannot follow named argument")),
                             _ => (None, FunctionArgExpr::Wildcard),
                         };
                         match place.and_then(|i| parts.get_mut(i)).filter(|part| part.is_none()) {
@@ -5445,8 +5450,13 @@ mod tests {
         assert_eq!(call("split(tags, ',')").unwrap(), "string_split(tags, ',')");
         assert_eq!(call("make_interval(1, days => 5, \"secs\" := x)").unwrap(), "make_interval(1, 0, 0, 5, 0, 0, x)");
         assert_eq!(call("make_interval(1, 2)").unwrap(), "make_interval(1, 2)");
-        for wrong in ["make_interval(dayz => 5)", "make_interval(1, years => 5)", "make_interval(days => 5, days => 6)", "make_interval(days => 5, 3)"] {
-            assert!(call(wrong).unwrap_err().to_string().contains("make_interval takes its parts"), "{wrong}");
+        for (wrong, why) in [
+            ("make_interval(dayz => 5)", "make_interval takes its parts"),
+            ("make_interval(1, years => 5)", "make_interval takes its parts"),
+            ("make_interval(days => 5, DAYS => 6)", "argument name \"days\" used more than once"),
+            ("make_interval(days => 5, 3)", "positional argument cannot follow named argument"),
+        ] {
+            assert!(call(wrong).unwrap_err().to_string().contains(why), "{wrong}");
         }
         assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
         assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
