@@ -2038,6 +2038,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(filters, Arc::new(WideTopN { kept: false })); // (before the filters are pushed down: then they go into the scan)
     rules.insert(rules.iter().position(|r| r.name() == "PushdownSort").unwrap_or(rules.len()), Arc::new(crate::late_rows::LateRows)); // (before DataFusion's sort and dynamic filter pushdown: they then find its narrow top-N's scan)
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
+    rules.insert(requirements + 1, looked(Arc::new(crate::kept_order::Undealt))); // (after: the exchanges it takes out are there)
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)
     rules.push(Arc::new(crate::held::LeanBuilds)); // (and a join whose rows another join gathers; after it: below a lean sort nothing is asked)
@@ -2240,6 +2241,7 @@ fn conds(e: &Arc<dyn PhysicalExpr>) -> Vec<Cond<usize>> {
 }
 
 fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
+    let e = crate::undecided::tried(e);
     use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, InListExpr, Literal, NotExpr};
     fn column(e: &Arc<dyn PhysicalExpr>) -> Option<usize> {
         match e.downcast_ref::<PhysicalColumn>() {

@@ -4,44 +4,72 @@
 //! DataFusion works each out on all of a batch's rows (but for a few it can do without), in the order its rules left them,
 //! which isn't the written one: it said "Divide by zero" (12-22).
 //!
-//! `in_turn` finds each AND and OR with a part that may fail (`may_fail`), as `checked.rs` reads a plan's expressions. The parts
-//! that can't stand first, as they were, where the rules after it read them; the rest are one `Undecided`. That works them out
-//! as before, and only where that fails, each on the rows the others leave undecided, whichever order they come in: a part
-//! that fails there too waits for the ones after it. So a query that answered costs what it did.
+//! `in_turn` finds each AND and OR with a part that may fail (`may_fail`), as `checked.rs` reads a plan's expressions. Each such
+//! part of an AND is an `Undecided` in its place, so that a filter still works its conditions out one after another
+//! (`in_turn.rs`); an OR's are one. It works its part out as before, and only where that fails, each of the AND's or OR's parts
+//! on the rows the others leave undecided, whichever order they come in: a part that fails there too waits for the ones after
+//! it. So a query that answered costs what it did. Where only the rows count that the condition is true on (a filter, a CASE's
+//! WHEN), a NULL settles an AND as a false does.
 use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::compute::{and_kleene, or_kleene};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::cast::as_boolean_array;
-use datafusion::common::Result;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
+use crate::balanced;
+use crate::in_turn::trues;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 type Exprs = Vec<Arc<dyn PhysicalExpr>>;
 
+/// The most parts of an AND that are each an `Undecided` of its own: each holds the others too, and more are one.
+const EACH: usize = 4;
+
 /// `e`, over `schema`'s rows, with each AND and OR in it that has a part which may fail written so that its parts fail on no row
-/// the others settle.
-pub(crate) fn in_turn(e: Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+/// the others settle. `keeps`: only the rows it is true on count (the module's doc).
+pub(crate) fn in_turn(e: Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     if !may_fail(&e, schema) {
         return Ok(Transformed::no(e)); // (most conditions)
     }
-    e.transform_down(|x| {
-        let Some(op) = joins(&x) else { return Ok(Transformed::no(x)) };
-        let parts = parts(&x, op);
-        if !parts.iter().any(|p| may_fail(p, schema)) || is_volatile(&x) {
-            return Ok(Transformed::new(x, false, TreeNodeRecursion::Jump));
+    let Some(op) = joins(&e) else {
+        // (a CASE's children: each WHEN and its answer, and the ELSE)
+        let whens = e.downcast_ref::<CaseExpr>().filter(|c| c.expr().is_none()).map_or(0, |c| 2 * c.when_then_expr().len());
+        let mut at = 0;
+        return e.map_children(|c| {
+            at += 1;
+            in_turn(c, schema, at < whens && at % 2 == 1)
+        });
+    };
+    // (a volatile part is drawn once a row, so it stays as it is, and settles none for the others)
+    let parts: Vec<(Arc<dyn PhysicalExpr>, bool, bool)> = parts(&e, op).into_iter().map(|p| {
+        let (fails, drawn) = (may_fail(&p, schema), is_volatile(&p));
+        Ok((in_turn(p, schema, keeps).data()?, fails && !drawn, drawn))
+    }).collect::<Result<_>>()?;
+    let failing = parts.iter().filter(|(_, fails, _)| *fails).count();
+    if failing == 0 || parts.iter().filter(|(.., drawn)| !drawn).count() < 2 {
+        return Ok(Transformed::yes(all(parts.into_iter().map(|(p, ..)| p).collect(), op)));
+    }
+    let settling = |but: Option<usize>| parts.iter().enumerate().filter(|(i, (_, fails, drawn))| !drawn && but.map_or(!fails, |but| *i != but)).map(|(_, (p, ..))| Arc::clone(p)).collect::<Exprs>();
+    let undecided = |parts: Exprs, beside: Exprs| Arc::new(Undecided::new(op, parts, beside, keeps)) as Arc<dyn PhysicalExpr>;
+    let told = match op == Operator::And && failing <= EACH {
+        true => parts.iter().enumerate().map(|(i, (p, fails, _))| if *fails { undecided(vec![Arc::clone(p)], settling(Some(i))) } else { Arc::clone(p) }).collect(),
+        false => {
+            let failing = parts.iter().filter(|(_, fails, _)| *fails).map(|(p, ..)| Arc::clone(p)).collect();
+            parts.iter().filter(|(_, fails, _)| !fails).map(|(p, ..)| Arc::clone(p)).chain([undecided(failing, settling(None))]).collect()
         }
-        let (fail, plain): (Exprs, Exprs) = parts.into_iter().partition(|p| may_fail(p, schema));
-        let fail = fail.into_iter().map(|p| in_turn(p, schema).data()).collect::<Result<Exprs>>()?;
-        let undecided: Arc<dyn PhysicalExpr> = Arc::new(Undecided::new(op, fail, plain.clone()));
-        Ok(Transformed::new(all(plain.into_iter().chain([undecided]), op), true, TreeNodeRecursion::Jump))
-    })
+    };
+    Ok(Transformed::yes(all(told, op)))
 }
+
+/// What a condition works out first, and nearly always alone: an `Undecided`'s parts, joined; any other itself. What reads a
+/// condition for what it says reads this.
+pub(crate) fn tried(e: &Arc<dyn PhysicalExpr>) -> &Arc<dyn PhysicalExpr> { e.downcast_ref::<Undecided>().map_or(e, |u| &u.whole) }
 
 /// AND or OR, where `e` is one.
 fn joins(e: &Arc<dyn PhysicalExpr>) -> Option<Operator> { e.downcast_ref::<BinaryExpr>().map(|b| *b.op()).filter(|op| matches!(op, Operator::And | Operator::Or)) }
@@ -58,8 +86,13 @@ fn parts(e: &Arc<dyn PhysicalExpr>, op: Operator) -> Exprs {
     parts
 }
 
-fn all(parts: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>, op: Operator) -> Arc<dyn PhysicalExpr> {
-    parts.into_iter().reduce(|l, r| Arc::new(BinaryExpr::new(l, op, r))).expect("a part")
+/// `parts` joined by `op`: a long chain by halves, or a walk of it would be as deep as it is long.
+fn all(parts: Exprs, op: Operator) -> Arc<dyn PhysicalExpr> {
+    let join = |l, r| Arc::new(BinaryExpr::new(l, op, r)) as Arc<dyn PhysicalExpr>;
+    match parts.len() > balanced::LONG {
+        true => balanced::balanced(&mut parts.into_iter(), &join),
+        false => parts.into_iter().reduce(join).expect("a part"),
+    }
 }
 
 /// Whether `e` may fail on some row: whatever isn't known here to answer on every one (a division, a cast that not every value
@@ -67,13 +100,22 @@ fn all(parts: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>, op: Operator) -> 
 fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     use Operator::*;
     let itself = |e: &Arc<dyn PhysicalExpr>| match e.downcast_ref::<BinaryExpr>() {
-        Some(b) => !matches!(b.op(), Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or),
+        Some(b) => match b.op() {
+            Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom | And | Or => false,
+            Divide | Modulo => !divides(b.right()),
+            _ => true,
+        },
         None => match e.downcast_ref::<CastExpr>() {
             Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
             None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
     e.exists(|e| Ok(itself(e))).unwrap_or(true)
+}
+
+/// Whether any whole number is divided by `e`: a constant that is neither 0 nor -1 (the least number has no negation).
+fn divides(e: &Arc<dyn PhysicalExpr>) -> bool {
+    e.downcast_ref::<Literal>().is_some_and(|l| l.value().data_type().is_integer() && l.value().cast_to(&DataType::Int64).is_ok_and(|v| !matches!(v, ScalarValue::Int64(None | Some(0 | -1)))))
 }
 
 /// Whether a cast from `from` to `to` answers on every value there is: one that `widens`, and others that lose a part of it. A
@@ -90,26 +132,28 @@ fn answers(from: &DataType, to: &DataType) -> bool {
         }
 }
 
-/// The parts of an AND or an OR that may fail (the module's doc). The others (`beside`) stand before it, and settle rows for it.
+/// A part of an AND or an OR that may fail, or all of those (the module's doc). The others (`beside`) settle rows for it.
 #[derive(Debug)]
 struct Undecided {
     op: Operator,
     parts: Exprs,
     beside: Exprs,
+    keeps: bool,
     whole: Arc<dyn PhysicalExpr>, // (`parts`, joined: what is tried first)
     failed: AtomicBool,           // (a batch's rows had one fail, so the next batch's aren't tried together)
 }
 
 impl Undecided {
-    fn new(op: Operator, parts: Exprs, beside: Exprs) -> Undecided {
-        let whole = all(parts.iter().cloned(), op);
-        Undecided { op, parts, beside, whole, failed: AtomicBool::new(false) }
+    fn new(op: Operator, parts: Exprs, beside: Exprs, keeps: bool) -> Undecided {
+        let whole = all(parts.clone(), op);
+        Undecided { op, parts, beside, keeps, whole, failed: AtomicBool::new(false) }
     }
 
     /// Each part on the rows that no other settles, and what the rows settled by `beside` have too: `op`'s own of both.
     fn one_by_one(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let settles = self.op == Operator::Or; // (a true settles an OR, a false an AND)
-        let mut answer = BooleanArray::from(vec![!settles; batch.num_rows()]);
+        let rows = batch.num_rows();
+        let mut answer = BooleanArray::from(vec![!settles; rows]);
         let mut left: Vec<&Arc<dyn PhysicalExpr>> = self.beside.iter().chain(&self.parts).collect();
         while !left.is_empty() {
             let (mut later, mut refused) = (vec![], None);
@@ -118,9 +162,12 @@ impl Undecided {
                 if open.true_count() == 0 {
                     return Ok(ColumnarValue::Array(Arc::new(answer)));
                 }
-                match part.evaluate_selection(batch, &open).and_then(|v| v.into_array(batch.num_rows())) {
-                    Ok(said) if settles => answer = or_kleene(&answer, as_boolean_array(&said)?)?,
-                    Ok(said) => answer = and_kleene(&answer, as_boolean_array(&said)?)?,
+                let said = part.evaluate_selection(batch, &open).and_then(|v| match self.keeps {
+                    true => Ok(BooleanArray::new(trues(v, rows)?, None)),
+                    false => Ok(as_boolean_array(&v.into_array(rows)?)?.clone()),
+                });
+                match said {
+                    Ok(said) => answer = if settles { or_kleene(&answer, &said)? } else { and_kleene(&answer, &said)? },
                     Err(e) => {
                         refused.get_or_insert(e);
                         later.push(*part);
@@ -137,11 +184,11 @@ impl Undecided {
 }
 
 impl PartialEq for Undecided {
-    fn eq(&self, other: &Self) -> bool { self.op == other.op && self.parts == other.parts && self.beside == other.beside }
+    fn eq(&self, other: &Self) -> bool { (self.op, self.keeps) == (other.op, other.keeps) && self.parts == other.parts && self.beside == other.beside }
 }
 impl Eq for Undecided {}
 impl std::hash::Hash for Undecided {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { (self.op, &self.parts, &self.beside).hash(state) }
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { (self.op, self.keeps, &self.parts, &self.beside).hash(state) }
 }
 
 impl std::fmt::Display for Undecided {
@@ -172,7 +219,7 @@ impl PhysicalExpr for Undecided {
 
     fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn PhysicalExpr>>) -> Result<Arc<dyn PhysicalExpr>> {
         let beside = children.split_off(self.parts.len());
-        Ok(Arc::new(Undecided::new(self.op, children, beside)))
+        Ok(Arc::new(Undecided::new(self.op, children, beside, self.keeps)))
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.whole.fmt_sql(f) }
