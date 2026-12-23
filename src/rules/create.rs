@@ -4,6 +4,7 @@
 //! (the key, identity, NOT NULL, DEFAULTs, CHECKs, WITH options, MERGE and constraints). `Table::of_create` makes the table
 //! those declare over the columns a form planned. Nothing here reads a catalog, a lake or a session, so the same rules run in
 //! a browser as on a node.
+use pondra_base::sorts::Sorts;
 use crate::text::{ident, object};
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast;
@@ -1119,7 +1120,7 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
     let kept: Vec<String> = items.iter().enumerate().filter(|(n, _)| !gone[*n]).map(|(n, &(a, b))| {
         let (at, mut text) = (w.start(a), w.text(a, b).to_string());
         let mut e = std::mem::take(&mut edits[n]);
-        e.sort_by_key(|(f, _, _)| std::cmp::Reverse(*f));
+        e.order_by_key(|(f, _, _)| std::cmp::Reverse(*f));
         for (from, to, put) in e {
             text.replace_range(from - at..to - at, &put);
         }

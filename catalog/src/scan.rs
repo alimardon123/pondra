@@ -3,6 +3,7 @@
 //! deletion vectors, Iceberg's position deletes and deletion vectors) as a row selection, so the
 //! reader never decodes a deleted row; filters reach row groups and pages as for any Parquet.
 //! In the core, so a page reads with it too.
+use pondra_base::sorts::Sorts;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -1043,7 +1044,7 @@ impl Files {
         let parts = state.config().target_partitions().max(1);
         let mut groups: Vec<(u64, Vec<datafusion::datasource::listing::PartitionedFile>)> = vec![(0, vec![]); parts];
         let count = files.len();
-        files.sort_by(|a, b| b.size.cmp(&a.size).then(a.key.cmp(&b.key)));
+        files.order_by(|a, b| b.size.cmp(&a.size).then(a.key.cmp(&b.key)));
         for f in files {
             let mut pf = datafusion::datasource::listing::PartitionedFile::new_from_meta(datafusion::object_store::ObjectMeta {
                 location: datafusion::object_store::path::Path::parse(&f.key).map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?,

@@ -347,7 +347,7 @@ impl AnalyzerRule for Quotients {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        crate::optimize::plans_told(plan, &mut |plan| {
+        crate::optimize::plans_typed(plan, &mut |plan| {
             if !crate::optimize::wants(self, &plan, config) {
                 return Ok(Transformed::no(plan)); // (nearly every step: no division in it)
             }
@@ -356,7 +356,7 @@ impl AnalyzerRule for Quotients {
                 schema.merge(&DFSchema::try_from_qualified_schema(ts.table_name.clone(), &ts.source.schema())?); // (its filters name its own columns)
             }
             let t = crate::optimize::named_exprs(plan, &mut |e| crate::optimize::expr_up(e, &mut |e| division(e, &schema)))?;
-            if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) } // (a node above reads the types its columns have now)
+            if t.transformed { t.map_data(crate::optimize::settled) } else { Ok(t) }
         })
         .data()
     }

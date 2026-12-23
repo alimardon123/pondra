@@ -5,6 +5,7 @@
 //! then on, so a 0 reads as "not since then", never as "never": history keeps a
 //! week by default, and none with `PONDRA_HISTORY=off`, where `since` is null.
 //! The counts are of the statements `pondra.history` shows the asker: everyone's to a superuser, else the asker's own.
+use pondra_base::sorts::Sorts;
 use crate::rights::Scope;
 use crate::store::Lake;
 use anyhow::Result;
@@ -63,7 +64,7 @@ pub(crate) async fn table(lake: &Lake, ctx: &datafusion::prelude::SessionContext
     let rows: Vec<(&String, &Used)> = all.iter().collect();
     let top = |u: &Used| {
         let mut by = u.by.clone();
-        by.sort_by(|(a, m), (b, n)| n.cmp(m).then(a.cmp(b)));
+        by.order_by(|(a, m), (b, n)| n.cmp(m).then(a.cmp(b)));
         (!by.is_empty()).then(|| by.iter().take(TOP).map(|(who, n)| format!("{} ({n})", if who.is_empty() { "-" } else { who })).collect::<Vec<_>>().join(", "))
     };
     let int = |f: &dyn Fn(&Used) -> i64| Arc::new(rows.iter().map(|(_, u)| Some(f(u))).collect::<Int64Array>()) as ArrayRef;

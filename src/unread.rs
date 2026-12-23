@@ -169,7 +169,7 @@ pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskConte
 #[derive(Debug)]
 struct Sifted {
     turn: Arc<InTurn>,
-    schemas: Arc<[SchemaRef]>, // (each condition's columns)
+    schemas: Arc<[Vec<SchemaRef>]>, // (each condition's columns, as each of its `ways` reads them)
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -177,7 +177,7 @@ struct Sifted {
 fn sifted(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
     let Some(f) = plan.downcast_ref::<FilterExec>().filter(|f| holds(f.input())) else { return Ok(None) };
     let turn = InTurn::of(f.predicate())?;
-    let schemas = turn.terms().iter().map(|t| Ok(Arc::new(f.input().schema().project(&t.reads)?))).collect::<Result<_>>()?;
+    let schemas = turn.terms().iter().map(|t| t.ways().map(|t| Ok(Arc::new(f.input().schema().project(&t.reads)?))).collect()).collect::<Result<_>>()?;
     Ok(Some(Arc::new(Sifted { turn: Arc::new(turn), schemas, metrics: ExecutionPlanMetricsSet::new() })))
 }
 
@@ -201,7 +201,7 @@ impl Runs for Sifted {
             let time = baseline.elapsed_compute().timer();
             let got = sift.poll(cx, &mut |mut b| {
                 selectivity.add_total(b.rows);
-                let kept = turn.kept(b.rows, &mut |i, t, at| b.trues(t, &schemas[i], at))?;
+                let kept = turn.kept(b.rows, &mut |i, t, at| t.settled(&mut |way, t| b.trues(t, &schemas[i][way], at)))?;
                 let kept = keys.cut(&b, kept);
                 b.kept(kept, out.as_deref())
             });
@@ -436,6 +436,22 @@ pub(crate) mod tests {
             assert!(sifted || plan.contains("KeysExec"), "{sql}: no filter runs with its scan\n{plan}");
             assert!(!no, "{sql}");
             assert_eq!(plan, as_was, "{sql}");
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+
+    /// A condition that fails on a row another settles is worked out beside it (`undecided.rs`), over all the rows or the few
+    /// that are left.
+    #[tokio::test]
+    async fn a_sifted_condition_fails_on_no_row_another_settles() {
+        let (with, without) = (session(true), session(false));
+        for sql in [
+            "SELECT k FROM t WHERE k <> 7 AND 100 / (k - 7) > 1",
+            "SELECT k, s FROM t WHERE 100 / (k - 7007) > 1 AND k <> 7007 AND s = 'y'",
+            "SELECT k, p FROM t WHERE d = DATE '2023-01-05' AND 1000 / (k % 3) > 1 AND k % 3 <> 0",
+        ] {
+            let ((plan, rows, sifted), (_, expected, _)) = (run(&with, sql).await, run(&without, sql).await);
+            assert!(sifted && rows.contains("| k"), "{sql}: {rows}\n{plan}");
             assert_eq!(rows, expected, "{sql}");
         }
     }

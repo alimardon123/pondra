@@ -34,12 +34,14 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// A condition, and what it needs to run on fewer rows: the columns it reads (by their places in the batch), and
-/// itself over those columns alone.
+/// itself over those columns alone. One that may fail (`undecided.rs`) is tried so by itself first, and `beside` the others
+/// where that fails (`settled`).
 #[derive(Debug)]
 pub(crate) struct Term {
     whole: Arc<dyn PhysicalExpr>,
     pub(crate) reads: Vec<usize>,
     pub(crate) narrow: Arc<dyn PhysicalExpr>,
+    beside: Option<Box<Term>>,
 }
 
 /// The rows a filter keeps of a batch.
@@ -71,17 +73,33 @@ impl Kept {
 
 impl Term {
     pub(crate) fn new(whole: Arc<dyn PhysicalExpr>) -> Result<Self> {
-        let mut reads: Vec<usize> = collect_columns(&whole).iter().map(|c| c.index()).collect();
+        let first = crate::undecided::tried(&whole);
+        let beside = if Arc::ptr_eq(first, &whole) { None } else { Some(Box::new(Term::over(&whole)?)) };
+        let first = Term::over(first)?;
+        Ok(Term { whole, beside, ..first })
+    }
+
+    /// `e` over the columns it reads alone.
+    fn over(e: &Arc<dyn PhysicalExpr>) -> Result<Self> {
+        let mut reads: Vec<usize> = collect_columns(e).iter().map(|c| c.index()).collect();
         reads.sort_unstable();
         reads.dedup();
-        let narrow = crate::optimize::values_up(whole.clone(), &mut |e| {
+        let narrow = crate::optimize::values_up(Arc::clone(e), &mut |e| {
             Ok(match e.downcast_ref::<Column>() {
                 Some(c) => Transformed::yes(Arc::new(Column::new(c.name(), reads.binary_search(&c.index()).expect("a column it reads"))) as _),
                 None => Transformed::no(e),
             })
         })
         .data()?;
-        Ok(Term { whole, reads, narrow })
+        Ok(Term { whole: Arc::clone(e), reads, narrow, beside: None })
+    }
+
+    /// Itself, and, where it may fail, itself beside the others: as `settled` tries them.
+    pub(crate) fn ways(&self) -> impl Iterator<Item = &Term> { std::iter::once(self).chain(self.beside.as_deref()) }
+
+    /// The rows it is true on, as `on` works one of its `ways` (its number, and itself) out: the second only where the first fails.
+    pub(crate) fn settled(&self, on: &mut dyn FnMut(usize, &Term) -> Result<BooleanBuffer>) -> Result<BooleanBuffer> {
+        on(0, self).or_else(|e| self.beside.as_deref().map_or(Err(e), |t| on(1, t)))
     }
 }
 
@@ -183,10 +201,12 @@ impl PhysicalExpr for InTurn {
         let rows = batch.num_rows();
         let kept = self.kept(rows, &mut |_, t, at| {
             let Some(at) = at else { return trues(t.whole.evaluate(batch)?, rows) };
-            let columns: Vec<ArrayRef> = t.reads.iter().map(|&c| take(batch.column(c), at, None)).collect::<std::result::Result<_, _>>()?;
-            let schema = Arc::new(batch.schema().project(&t.reads)?);
-            let some = RecordBatch::try_new_with_options(schema, columns, &RecordBatchOptions::new().with_row_count(Some(at.len())))?;
-            trues(t.narrow.evaluate(&some)?, at.len())
+            t.settled(&mut |_, t| {
+                let columns: Vec<ArrayRef> = t.reads.iter().map(|&c| take(batch.column(c), at, None)).collect::<std::result::Result<_, _>>()?;
+                let schema = Arc::new(batch.schema().project(&t.reads)?);
+                let some = RecordBatch::try_new_with_options(schema, columns, &RecordBatchOptions::new().with_row_count(Some(at.len())))?;
+                trues(t.narrow.evaluate(&some)?, at.len())
+            })
         })?;
         let mask = match kept {
             Kept::All => BooleanBuffer::new_set(rows),

@@ -12,6 +12,7 @@
 //! the files' records and the table's sketches (`sketch.rs`), read without a scan; NULL where it has none (a view, a keyed
 //! table) or for a caller who may not read the whole table. A call becomes its rows, as `pondra.find` does.
 
+use pondra_base::sorts::Sorts;
 use crate::find::PartRow;
 use crate::objects::Object;
 use crate::store::{table_key, About, Lake};
@@ -108,7 +109,7 @@ async fn described(lake: &Lake, name: &str, all: &[Object], scope: &crate::right
 fn named<'a>(all: &'a [Object], words: &[String], here: &str) -> Option<&'a Object> {
     let first = |o: &&Object| !matches!(o.kind, "table" | "view" | "materialized view" | "external table" | "schema");
     let mut found: Vec<&Object> = all.iter().filter(|o| reached(o, here).iter().any(|r| r == words)).collect();
-    found.sort_by_key(first);
+    found.order_by_key(first);
     found.into_iter().next()
 }
 
@@ -271,7 +272,7 @@ async fn reads(l: &Lake, o: &Object, all: &[Object], scope: &crate::rights::Scop
             out.push(Row { is: "reads", kind: t.kind.to_string(), lake: t.lake.clone(), schema: t.schema.clone(), object: t.name.clone(), name: t.name.clone(), comment: t.comment.clone(), ..Row::default() });
         }
     }
-    out.sort_by(|a, b| (&a.lake, &a.schema, &a.name).cmp(&(&b.lake, &b.schema, &b.name)));
+    out.order_by(|a, b| (&a.lake, &a.schema, &a.name).cmp(&(&b.lake, &b.schema, &b.name)));
     Ok(out)
 }
 
