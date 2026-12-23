@@ -3505,8 +3505,11 @@ pub(crate) fn key_texts(b: &RecordBatch, key: &[String]) -> Result<Vec<String>> 
 /// Each row's key, as text.
 fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     let cols = key_columns(b, key)?;
-    Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
+    Ok((0..b.num_rows()).map(|i| key_at(&cols, i).into_iter().map(str::to_string).collect()).collect())
 }
+
+/// Row `i`'s key, of `key_columns`' texts: borrowed, as a big INSERT asks for every row's (`written_since`).
+fn key_at(cols: &[ArrayRef], i: usize) -> Vec<&str> { cols.iter().map(|c| c.as_string::<i32>().value(i)).collect() }
 
 /// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 (`one_spelling`).
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
@@ -4673,14 +4676,17 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
 }
 
 /// Did a commit after `at` write a row of keyed `table` (`meta`, in SQL's names) whose key one of `rows` has (a change's, as they
-/// are appended)? Asked under the lake's lock, which tiering takes: the log still holds them.
+/// are appended)? Asked under the lake's lock, which tiering takes: the log still holds them. Without it, `log_since` is asked after.
 pub(crate) async fn written_since(lake: &Lake, table: &str, meta: &TableMeta, at: u64, rows: impl Iterator<Item = &RecordBatch>) -> Result<bool> {
-    let mut since: HashSet<Vec<String>> = HashSet::new();
-    for b in crate::query::tail(lake, table, at, None, true).await? {
-        since.extend(keys_of(&b, &meta.key)?);
+    let tail = crate::query::tail(lake, table, at, None, true).await?;
+    let came = tail.iter().map(|b| key_columns(b, &meta.key)).collect::<Result<Vec<_>>>()?;
+    let since: HashSet<Vec<&str>> = came.iter().flat_map(|cols| (0..cols.first().map_or(0, |c| c.len())).map(move |i| key_at(cols, i))).collect();
+    if since.is_empty() {
+        return Ok(false);
     }
     for b in rows {
-        if keys_of(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), &meta.key)?.iter().any(|k| since.contains(k)) {
+        let cols = key_columns(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), &meta.key)?;
+        if (0..b.num_rows()).any(|i| since.contains(&key_at(&cols, i))) {
             return Ok(true);
         }
     }
