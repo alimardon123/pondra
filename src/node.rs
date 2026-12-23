@@ -14365,29 +14365,30 @@ mod tests {
         .await
     }
 
-    /// Files filed into a table a GROUP BY view joins, whose rows a view that view reads is made from too: the file commit goes in,
-    /// though it holds that view's appends up for itself. The sequencer sent it back for its own hold, for ever, under the lake's lock.
+    /// Another engine's files filed into a table a GROUP BY view joins, whose rows a view that view reads is made from too: the
+    /// file commit goes in, though it holds that view's appends up for itself. The sequencer sent it back for its own hold, for
+    /// ever, under the lake's lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn files_go_in_past_the_hold_their_commit_takes() {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            let run = |sql: &'static str| {
-                let (app, node) = (&app, &node);
-                async move { tokio::time::timeout(std::time::Duration::from_secs(60), run_sql(app, node, sql)).await.unwrap_or_else(|_| panic!("{sql}: no answer")).unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
-            };
-            for sql in ["CREATE TABLE j (k BIGINT, n TEXT)", "CREATE MATERIALIZED VIEW v AS SELECT k, n FROM j", "CREATE MATERIALIZED VIEW w AS SELECT v.n AS n, count(*) AS c FROM v JOIN j ON v.k = j.k GROUP BY v.n"] {
-                run(sql).await;
+            for sql in ["CREATE TABLE j (k BIGINT, n TEXT)", "CREATE MATERIALIZED VIEW v AS SELECT k, n FROM j", "CREATE MATERIALIZED VIEW w AS SELECT v.n AS n, count(*) AS c FROM v JOIN j ON v.k = j.k GROUP BY v.n", "INSERT INTO j VALUES (0, 'one')",
+                        "CREATE TABLE theirs (k BIGINT, n TEXT)", "INSERT INTO theirs SELECT i, 'many' FROM generate_series(1, 1000) g(i)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            run("INSERT INTO j VALUES (0, 'one')").await;
-            run("INSERT INTO j SELECT i, 'many' FROM generate_series(1, 200000) g(i)").await; // (a query's rows go in as files)
-            for _ in 0..200 {
-                if run("SELECT string_agg(n || ' ' || c, ', ' ORDER BY n) FROM w").await == "many 200000, one 1" {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            app.tier_all(0).await.unwrap();
+            let files = app.lake.cat.meta(&crate::store::table_key("theirs")).await.unwrap().unwrap().files.clone();
+            assert!(!files.is_empty(), "its rows in files");
+            let commit = crate::adopt::FileCommit { table: "j".into(), job: "another-engine-j".into(), added: files, ..Default::default() };
+            {
+                let _held = app.lock.lock().await; // (a file commit is the leader's, under the lake's lock)
+                let filed = crate::adopt::file(&app.lake, app.seq.as_ref().expect("the leader's sequencer"), std::slice::from_ref(&commit));
+                tokio::time::timeout(std::time::Duration::from_secs(30), filed).await.expect("the files go in past their own commit's hold").unwrap().expect("filed now");
             }
-            assert_eq!(run("SELECT string_agg(n || ' ' || c, ', ' ORDER BY n) FROM w").await, "many 200000, one 1");
+            for (view, holds) in [("SELECT count(*) FROM v", "1001"), ("SELECT string_agg(n || ' ' || c, ', ' ORDER BY n) FROM w", "many 1000, one 1")] {
+                assert_eq!(run_sql(&app, &node, view).await.unwrap(), holds, "{view}: in the files' own commit");
+            }
             marks.abort();
         }
         .await
