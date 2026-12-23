@@ -391,6 +391,10 @@ impl LetGo {
 
     pub(crate) fn is_empty(&self) -> bool { self.keys.is_empty() }
 
+    /// No action may have run for what it takes away, as the keys were switched off (`txn::switched_off`): a row that still names it is
+    /// refused as under a key without one (23503), and not told to run again.
+    pub(crate) fn none_ran(&mut self) { self.keys.iter_mut().for_each(|(.., acts)| *acts = false); }
+
     /// The tables it takes a key away from (`Flush::lets_go`), and those it looks in.
     pub(crate) fn parents(&self) -> Vec<String> { self.keys.iter().map(|(p, ..)| p.clone()).collect::<BTreeSet<_>>().into_iter().collect() }
     pub(crate) fn children(&self) -> Vec<String> { self.keys.iter().map(|(_, k, ..)| k.child.clone()).collect::<BTreeSet<_>>().into_iter().collect() }
@@ -439,7 +443,7 @@ pub(crate) async fn after(lake: &Lake, name: &str, stored: &TableMeta, old: &[Re
         return Ok(()); // (an INSERT takes no key away)
     }
     if crate::txn::switched_off(name) {
-        return Ok(()); // (its COMMIT looks, `txn::left_unasked`: a RESTRICT waits too, as Postgres asks it no more than the others)
+        return Ok(()); // (its COMMIT looks, `Commit::unasked`: a RESTRICT waits too, as Postgres asks it no more than the others)
     }
     let mut let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[], &Default::default()).await?;
     // (a key that waits for COMMIT isn't asked now, but for its RESTRICT, which never waits, as in Postgres)
@@ -587,11 +591,10 @@ pub(crate) async fn looked(lake: &Lake, rows: Vec<(&str, &[RecordBatch], &[Recor
     Ok(out)
 }
 
-/// SET CONSTRAINTS … IMMEDIATE, and the COMMIT of a transaction that switched keys off (`txn::left_unasked`): what this session's
-/// transaction owes the keys `chosen` picks, asked now of the rows it keeps, as a statement would have asked it: its new rows' parents,
-/// then the rows that name what it took away. 23503 as at a statement. `ran`: its statements ran the keys' actions. The commit each
-/// child's parents were read as of (`again`).
-pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record::Defer) -> bool + Sync), ran: bool) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
+/// SET CONSTRAINTS … IMMEDIATE: what this session's transaction owes the keys `chosen` picks, asked now of the rows it keeps, as a
+/// statement would have asked it: its new rows' parents, then the rows that name what it took away. 23503 as at a statement. `ran`:
+/// its statements ran the keys' actions.
+pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record::Defer) -> bool + Sync), ran: bool) -> Result<()> {
     let mut own = Own::new();
     for (name, old, new) in crate::txn::kept_rows() {
         let Some(m) = entry(lake, &name).await?.filter(|m| m.kept_for.is_some() || holds(m) || crate::txn::names(&name)) else { continue };
@@ -599,15 +602,14 @@ pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record:
     }
     // (`again` reads the parents as this session's statements do: `Node::held` takes the transaction's snapshot, and lays its rows over
     // the parent, so a key it deleted isn't held)
-    let parents = again(lake, &own, &|child, l| chosen(&mark(child, &l.rule.id), l.held.defer)).await?;
+    again(lake, &own, &|child, l| chosen(&mark(child, &l.rule.id), l.held.defer)).await?;
     let mut let_go = LetGo::of(lake, own, &[], &Default::default()).await?;
     let_go.keys.retain(|(_, k, ..)| chosen(&k.mark(), k.link.held.defer));
     match ran {
         true => let_go.ran = let_go.parents().into_iter().collect(), // (each statement ran its actions)
-        false => let_go.keys.iter_mut().for_each(|(.., acts)| *acts = false), // (none ran: a row that still names one is refused as under any key)
+        false => let_go.none_ran(),
     }
-    let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await?;
-    Ok(parents)
+    let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await
 }
 
 /// Is `body` the DO block Rails sends once its fixtures are in (`check_all_foreign_keys_valid!`, on by default in a new application)?

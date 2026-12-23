@@ -18683,6 +18683,23 @@ mod tests {
             in_session(&app, "o4", "INSERT INTO c VALUES (3, 2)").await.unwrap();
             run("DELETE FROM p WHERE id = 2").await.unwrap();
             refused(in_session(&app, "o4", "COMMIT").await, "23503");
+            // (and one another session puts in after it: the COMMIT reads the parents as they are then, not as its statement did)
+            in_session(&app, "o6", "BEGIN").await.unwrap();
+            in_session(&app, "o6", "ALTER TABLE c DISABLE TRIGGER ALL").await.unwrap();
+            in_session(&app, "o6", "INSERT INTO c VALUES (6, 6)").await.unwrap();
+            run("INSERT INTO p VALUES (6)").await.unwrap();
+            in_session(&app, "o6", "COMMIT").await.unwrap();
+            run("DELETE FROM p WHERE id = 6").await.unwrap();
+            assert_eq!(count_of(&app, "c").await, "0", "the CASCADE took it again");
+            // (a table renamed since keeps its switch. And a statement that began before the transaction, another request's of the session,
+            // isn't switched off by it: no COMMIT would ask its rows)
+            in_session(&app, "o7", "BEGIN").await.unwrap();
+            in_session(&app, "o7", "ALTER TABLE c DISABLE TRIGGER ALL").await.unwrap();
+            let off = async { (crate::txn::switched_off("c"), crate::txn::began(None, async { crate::txn::switched_off("c") }).await) };
+            assert_eq!(crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("o7".into())), off).await, (true, false));
+            in_session(&app, "o7", "ALTER TABLE c RENAME TO c2").await.unwrap();
+            in_session(&app, "o7", "INSERT INTO c2 VALUES (7, 99)").await.unwrap();
+            in_session(&app, "o7", "ROLLBACK").await.unwrap();
             // (the switch went with its transaction, and the next is asked at its statement)
             in_session(&app, "o4", "BEGIN").await.unwrap();
             fk_words(&in_session(&app, "o4", "INSERT INTO c VALUES (3, 2)").await.unwrap_err());

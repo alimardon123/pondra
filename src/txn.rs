@@ -370,38 +370,32 @@ struct Waits {
     all: Option<bool>,             // the last ALL's
     named: BTreeMap<String, bool>, // (by `links::mark`: said since)
     off: BTreeSet<String>,         // the tables whose triggers it disabled (`triggers_set`)
-    unasked: bool,                 // a statement asked nothing of a key as it was switched off (`switched_off`): its COMMIT asks first
+    unasked: bool,                 // a statement asked nothing of a key as it was switched off (`switched_off`, `Commit::unasked`)
 }
 
 /// Does the key `mark`, made `defer`, wait for the COMMIT of this session's open transaction? Not outside one, nor in what runs at once.
 pub(crate) fn waits(mark: &str, defer: crate::table_record::Defer) -> bool {
     use crate::table_record::Defer;
-    defer != Defer::Never && !once() && with_txn(|t| t.waits.named.get(mark).copied().or(t.waits.all).unwrap_or(defer == Defer::Deferred)).unwrap_or(false)
+    defer != Defer::Never && its_waits(|w| w.named.get(mark).copied().or(w.all).unwrap_or(defer == Defer::Deferred)).unwrap_or(false)
+}
+
+/// `f` of what waits in the transaction the current statement writes in. None: it writes in none, so what it leaves unasked nobody
+/// would ask: it runs at once, or outside the one another request of its session has begun since (`its_own`).
+fn its_waits<R>(f: impl FnOnce(&mut Waits) -> R) -> Option<R> {
+    if once() {
+        return None;
+    }
+    with_txn(|t| its_own(t).is_ok().then(|| f(&mut t.waits))).flatten()
 }
 
 /// Are the enforced keys of `table`, its own and those that name it, switched off for what this session's open transaction changes
 /// there (`DISABLE TRIGGER ALL`, `session_replication_role = replica`)? Postgres then never asks them. Here a statement asks them
-/// nothing and runs none of their actions, and the COMMIT looks at every row the transaction kept, so no key is left broken
-/// (`left_unasked`, for which this notes that it was asked). Not outside a transaction, whose one statement is its COMMIT.
+/// nothing and runs none of their actions, and the COMMIT asks every enforced key of the rows the transaction kept, so none is left
+/// broken (`Commit::unasked`, which this notes). Not outside a transaction, where a statement is its own COMMIT.
 pub(crate) fn switched_off(table: &str) -> bool {
-    let Some(named) = with_txn(|t| t.waits.off.contains(table)).filter(|_| !once()) else { return false };
+    let Some(named) = its_waits(|w| w.off.contains(table)) else { return false };
     let off = named || crate::set::shown(crate::set::REPLICATION_ROLE).is_some_and(|r| r.eq_ignore_ascii_case("replica"));
-    if off {
-        with_txn(|t| t.waits.unasked = true);
-    }
-    off
-}
-
-/// What a COMMIT looks at first in a transaction that switched keys off: every enforced key of the rows it kept, as SET CONSTRAINTS
-/// ALL IMMEDIATE does, whose parents' commits go with the rows as if their statements had read them. While it is open yet, as the look
-/// reads as its statements do; refused, it ends as any COMMIT refused does (its caller's).
-async fn left_unasked(app: &crate::app::App) -> Result<()> {
-    let Some(id) = with_txn(|t| (t.waits.unasked && t.failed.is_none()).then(|| t.id.clone())).flatten() else { return Ok(()) };
-    // (boxed here, so a COMMIT that owes nothing holds none of it)
-    for (child, parents) in Box::pin(crate::links::now(&app.lake, &|_, _| true, false)).await? {
-        kept_found(&child, &id, crate::rules::Expected { parents, ..Default::default() })?;
-    }
-    Ok(())
+    off && its_waits(|w| w.unasked = true).is_some()
 }
 
 /// `ALTER TABLE table DISABLE | ENABLE TRIGGER ALL` (`set::triggers`), which Rails sends around its fixtures and `pg_restore
@@ -412,21 +406,18 @@ pub async fn triggers_set(app: &crate::app::App, table: &str, off: bool) -> Resu
     use crate::answer::Notice;
     let short = crate::text::split(table).1;
     let keyed = off && (names(table) || crate::links::entry(&app.lake, table).await?.is_some_and(|m| m.kept_for.is_some() || crate::links::holds(&m)));
-    if crate::temp::here().is_none_or(|n| lone(&n)) {
-        if keyed {
-            crate::routines::heard(Notice { code: "25P01", ..Notice::warning(format!("the foreign keys of \"{short}\" stay on: DISABLE TRIGGER ALL switches them off in a transaction block alone, until it commits")) });
-        }
-        return Ok(());
-    }
     if sent_together() {
         together(app).await?;
     }
-    with_own(|t| match off {
+    let switched = with_own(|t| match off {
         true => t.waits.off.insert(table.to_string()),
         false => t.waits.off.remove(table),
     })?;
     if keyed {
-        crate::routines::heard(Notice::notice(format!("the foreign keys of \"{short}\" are looked at when this transaction commits")));
+        crate::routines::heard(match switched {
+            Some(_) => Notice::notice(format!("the foreign keys of \"{short}\" are looked at when this transaction commits")),
+            None => Notice { code: "25P01", ..Notice::warning(format!("the foreign keys of \"{short}\" stay on: DISABLE TRIGGER ALL switches them off in a transaction block alone, until it commits")) },
+        });
     }
     Ok(())
 }
@@ -762,6 +753,9 @@ impl Txn {
         self.kept.indexes.iter_mut().filter(|i| i.index.table == name).for_each(|i| i.index.table = to.to_string());
         self.kept.fed.iter_mut().filter(|(w, _)| w.target == name).for_each(|(w, _)| w.target = to.to_string());
         self.waits.named = std::mem::take(&mut self.waits.named).into_iter().map(|(mark, waits)| (crate::links::marked_as(mark, name, to), waits)).collect();
+        if self.waits.off.remove(name) {
+            self.waits.off.insert(to.to_string());
+        }
         self.marks.iter_mut().for_each(|m| m.moved |= m.kept.makes(name));
     }
 
@@ -3373,7 +3367,6 @@ pub async fn together(app: &crate::app::App) -> Result<()> {
 /// them, and before one of them that commits by itself (`apart`). Whether there was anything. An error is the commit's, and
 /// nothing of it is written: refused, or ended while it sat idle.
 pub async fn land(app: &crate::app::App) -> Result<bool> {
-    let looked = left_unasked(app).await;
     let taken = crate::temp::here().and_then(|n| n.block.as_ref()?.taken(&n.at, &n.name));
     let Some(mut t) = taken else { return Ok(false) };
     if t.state != State::Open {
@@ -3384,7 +3377,6 @@ pub async fn land(app: &crate::app::App) -> Result<bool> {
         return Err(aborted(&why));
     }
     let wrote = !only_read(&t);
-    looked.inspect_err(|_| release_txn(&t))?;
     send(app, t).await?;
     if wrote {
         crate::statement::durably(app, None).await?; // (as each would have asked it, sent alone)
@@ -3936,7 +3928,8 @@ pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferr
         if !deferred {
             let marks: BTreeSet<String> = keys.iter().map(|(m, _)| m.clone()).collect();
             let chosen = |mark: &str, defer: crate::table_record::Defer| (names.is_empty() || marks.contains(mark)) && waits(mark, defer);
-            crate::links::now(&app.lake, &chosen, true).await?;
+            let ran = !with_txn(|t| t.waits.unasked).unwrap_or(false); // (where keys were switched off, no action may have run)
+            crate::links::now(&app.lake, &chosen, ran).await?;
         }
         with_own(|t| match names.is_empty() {
             true => (t.waits.all, t.waits.named) = (Some(deferred), Default::default()),
@@ -5823,6 +5816,10 @@ pub struct Commit {
     /// takes from their parent, each with the commit read. Sent only where a table is named by one, which an older leader can't open.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub looked: BTreeMap<String, u64>,
+    /// A statement of it asked nothing of a FOREIGN KEY, as it was switched off (`switched_off`): the leader asks every enforced key of
+    /// its rows, as it does every DEFERRABLE one's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unasked: bool,
     /// The name each table its CREATE TABLEs made under a hidden name has once committed, by the hidden one (`made_rows`): what its
     /// checks' findings are kept under (`pondra.rejects` shows a table's by its name).
     #[serde(skip)]
@@ -5906,6 +5903,7 @@ impl Commit {
             by: self.by.clone(),
             restarted: BTreeMap::new(),
             looked: BTreeMap::new(),
+            unasked: false, // (its enforced keys are the transaction's, proved whole by its COMMIT: `own_links`)
             shown: hidden.iter().map(|(to, from)| (from.clone(), to.clone())).collect(),
         };
         for i in (0..self.tables.len()).rev() {
@@ -6010,14 +6008,12 @@ fn loaded(c: &Changes, by: &ByKey) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>
 async fn commit(app: &crate::app::App, s: &str) -> Result<(&'static str, Option<String>, Value)> {
     let none = || Ok(("COMMIT", Some(crate::rules::txn::NONE_OPEN.into()), j!({})));
     let Some(at) = crate::temp::sessions(&app.lake) else { return none() };
-    let looked = left_unasked(app).await;
     let Some(mut t) = take(&at, s) else {
         crate::statement::durably(app, None).await?; // (as below: what came before it in its script is written)
         settled(true);
         return none();
     };
     let mut after = After::of(&at, s, &mut t);
-    looked.inspect_err(|_| release_txn(&t))?;
     let out = send(app, t).await?;
     after.committed = out.0 == "COMMIT"; // (a failed transaction's is a ROLLBACK)
     if after.committed && after.owed.sets.is_some() {
@@ -6090,7 +6086,7 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
         true => BTreeMap::new(),
         false => Box::pin(crate::links::looked(&app.lake, t.tables.iter().map(|(n, c)| (n.as_str(), c.old.as_slice(), c.new.as_slice())).collect())).await.unwrap_or_default(),
     };
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), looked, shown: BTreeMap::new() };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), looked, unasked: t.waits.unasked, shown: BTreeMap::new() };
     let sent = sent_to_leader(app, c).await;
     if sent.as_ref().is_err_and(|e| !crate::log::unanswered(e)) {
         release_txn(&t); // (no answer came: its commit may still be under way there, so its locks wait for their lease)
@@ -6823,7 +6819,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         parents.retain(|p, _| !named_by(p, true) || named_by(p, false));
         crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
         // (and a COPY's into a table that names itself: a row was held by any row of its batch, one that a later row of its key replaces too)
-        let again = |l: &crate::rules::Link| l.held.defer != crate::table_record::Defer::Never || (loading && l.parent == *name);
+        let again = |l: &crate::rules::Link| c.unasked || l.held.defer != crate::table_record::Defer::Never || (loading && l.parent == *name);
         if rules.links.iter().any(|l| l.enforced && again(l)) {
             asked.insert(name.clone(), parents.clone());
         }
@@ -6845,6 +6841,9 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // the child, so the statement goes round again (40001). A COPY's rows that move a referenced UNIQUE's value ran no action: none of
     // their parents is in it)
     let_go.ran = let_go.parents().into_iter().filter(|p| !c.loads.contains_key(p) && !c.load_rows.contains_key(p)).collect();
+    if c.unasked {
+        let_go.none_ran();
+    }
     if let Some(turn) = turn.as_deref() {
         for child in let_go.children() {
             turn.wait_table(&child).await;
@@ -6858,9 +6857,9 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     let mut seen = lake.visible();
     Box::pin(let_go.check(lake, seen, &c.looked)).await?;
     // (a DEFERRABLE key's rows may never have been looked up, `Host::waits`: every such key's, whatever the transaction said of it,
-    // as nothing it kept says which did, invariant 564. The rows of this commit's own parents count, those it takes away don't: above)
+    // as nothing it kept says which did, invariant 564; and every key's, of one that switched keys off, `Commit::unasked`. The rows of this commit's own parents count, those it takes away don't: above)
     if !asked.is_empty() {
-        for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| (l.held.defer != crate::table_record::Defer::Never || l.parent == t) && !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
+        for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| (c.unasked || l.held.defer != crate::table_record::Defer::Never || l.parent == t) && !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
             let Some(mut all) = asked.remove(&child) else { continue };
             crate::rules::earliest(&mut all, parents);
             crate::change::read_at(&mut pending, &child, all);
