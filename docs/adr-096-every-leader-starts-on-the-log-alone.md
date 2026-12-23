@@ -20,7 +20,8 @@ ADR-094 gave a one-off writer a catalog it reads as a reader does, and a log it 
    `Catalog::tend` runs each second beside the leader's checkpoint and snapshot ticks. Once the store is open, the log writer lets its own state go, and until then a checkpoint writes nothing: the log holds every commit, and it is short. Writes wait while the store opens (about 2 s on a far bucket, once, where every start waited for it before); reads don't. An open that fails is tried again by the next write or the next second.
 4. **A node that is followed publishes the store's manifests to its followers**: `published()` is a receiver of the log writer's sender, which starts at 0 (a follower polls the bucket until the store says otherwise), and is handed to the whole store when it opens.
 5. **A start's first orphan sweep comes 30 s later** (`tier::sweep_later`): it lists the lake's folders, which each short program paid for beside its first statements.
-6. **A killed leader leaves no `left`**, so the next writer opens the store whole, as ADR-094 says. Nothing else changes for it.
+6. **What a short program waited for in turn goes side by side, or goes away.** Its row in `pondra.history` goes in beside the last look at the inbox (`history::hurry_writers`), not after it. A leader's block of row ids for rows of its own makes no commit: the counter moves in memory and goes in with the catalog's next write, whoever's (`Flush::own`, `Catalog::along`), so before or with every row that has one of its ids. A block another node asks for is still committed before it is answered, as that node may write files with it that a later leader records.
+7. **A killed leader leaves no `left`**, so the next writer opens the store whole, as ADR-094 says. Nothing else changes for it.
 
 ## What was weighed
 

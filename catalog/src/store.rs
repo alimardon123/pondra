@@ -2955,7 +2955,7 @@ impl Lake {
         Self::open_with(url, writer, streamed, poll, None, None, node).await
     }
 
-    /// The lake at `url` for a leader that lives for one statement: over the catalog's `view` it may go on from
+    /// The lake at `url` for a leader: over the catalog's `view` it may go on from
     /// (`kv::proven`), or with none as `open` opens it for a writer.
     pub async fn open_as(url: &str, view: Option<kv::View>, node: Arc<NodeState>) -> Result<Arc<Lake>> {
         Self::open_with(url, true, false, READER_POLL, None, view, node).await
@@ -3891,6 +3891,7 @@ pub struct Catalog {
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
     snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
+    along: Mutex<Option<(&'static str, Vec<u8>)>>, // leader: a record the next write takes with it (`along`)
     writes: Option<mpsc::UnboundedSender<Write>>, // leader: writes waiting to commit, in order
     unstarted: Mutex<Option<mpsc::UnboundedReceiver<Write>>>, // (until `Lake::open` starts `commits`)
     committed: AtomicU64,           // leader: the last committed write (what reads see)
@@ -4558,7 +4559,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5705,11 +5706,19 @@ impl Catalog {
         Ok(())
     }
 
+    /// Leader: `key`'s record goes in with the next write, whoever's, unless that write puts it too (a later value). For a
+    /// record that says nothing until something written after it does (`log::commit`: the row ids' counter), so that it costs
+    /// no write; lost with this process if none comes. One key at a time: a second replaces it.
+    pub fn along(&self, key: &'static str, value: Vec<u8>) { *self.along.lock().unwrap() = Some((key, value)); }
+
     /// A write, in its place in the order (`id`, the order's lock held, which it gives back): numbered, written, and sent on
     /// to commit. All of it, though its caller goes away meanwhile (invariant 531): left between the store's write and the
     /// rest, the store held a write that no catalog in memory was told of, this node's or a follower's, and the next write
     /// took its number.
     async fn ordered(&self, mut id: OwnedMutexGuard<u64>, writes: &mpsc::UnboundedSender<Write>, mut puts: Vec<(String, Bytes)>, deletes: Vec<String>, t1: Instant) -> Result<(Answer<()>, OwnedMutexGuard<u64>)> {
+        if let Some((key, value)) = self.along.lock().unwrap().take().filter(|(key, _)| !puts.iter().any(|(k, _)| k == key)) {
+            puts.push((key.to_string(), value.into()));
+        }
         // The commit number is the last put: the store takes the puts as they are, and the `Delta` keeps the same list.
         puts.push(("c".to_string(), Bytes::from(json(&*id))));
         let n: Option<u64> = puts.iter().find(|(k, _)| k == "n").map(|(_, v)| serde_json::from_slice(v)).transpose()?;

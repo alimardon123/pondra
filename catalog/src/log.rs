@@ -292,6 +292,10 @@ pub struct Flush {
     pub reserve: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block: bool,
+    /// With `block`: for rows this process stamps itself (`Sequencer::block`), which only its own later commits carry. No commit
+    /// of its own: the counter's move goes in with the catalog's next write (`Catalog::along`). Never sent.
+    #[serde(skip)]
+    pub own: bool,
     /// Row ids' blocks nobody takes: a branch's counters moved past its base's (`branch::refresh`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub blocks: u64,
@@ -618,13 +622,17 @@ fn reserved(o: Outcome) -> Result<Reserved> {
     }
 }
 
-/// `rows` new row ids for rows this process stamps (a new block from `to` when its own runs out).
+/// `rows` new row ids for rows this process stamps (a new block from `to` when its own runs out: a leader's own costs no
+/// commit, `Sequencer::block`).
 pub async fn ids(lake: &Lake, to: &To, rows: u64) -> Result<i64> {
     loop {
         if let Some(first) = lake.ids.take(rows) {
             return Ok(first);
         }
-        lake.ids.refill(to.block().await?);
+        lake.ids.refill(match to {
+            To::Local(seq) => seq.block().await?,
+            To::Leader(..) => to.block().await?,
+        });
     }
 }
 
@@ -1194,8 +1202,8 @@ impl Sequencer {
     /// A commit number of its own and its time, here (no block of ids: `block`).
     pub async fn number(&self) -> Result<Reserved> { reserved(self.submit(Flush { reserve: 1, ..Default::default() }).await?) }
 
-    /// `To::block`, here.
-    pub async fn block(&self) -> Result<u64> { Ok(reserved(self.submit(Flush { block: true, ..Default::default() }).await?)?.block) }
+    /// A block of row ids for rows this process stamps and commits itself: answered with no commit (`Flush::own`).
+    pub async fn block(&self) -> Result<u64> { Ok(reserved(self.submit(Flush { block: true, own: true, ..Default::default() }).await?)?.block) }
 
     /// Hold `tables`' appends while a DDL moves their entries (`ddl::still`): from now on a flush with
     /// rows for one goes back to its node, which sends it again, until the hold is dropped (a flush's rows derived for a held
@@ -1665,7 +1673,7 @@ impl Inline {
 /// Sequence a batch of flushes and write them as one catalog commit. Without waiting for it to
 /// be committed, the next batch can follow; acks go out once this one is.
 #[allow(clippy::too_many_arguments)]
-pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::sequencer::Held, held: &Held, written: &mut Written, batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
+pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers: &mut Producers, sequences: &mut crate::sequencer::Held, held: &Held, written: &mut Written, mut batch: Vec<(Flush, oneshot::Sender<Outcome>)>, ms: &Arc<Mutex<Vec<f64>>>, slot: tokio::sync::OwnedSemaphorePermit) -> Result<()> {
     let start = Instant::now();
     if crate::frozen::frozen(lake) {
         // (a backup takes no rows, blocks or sequences' values: only its runs write it, ADR-070)
@@ -1674,6 +1682,21 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             let _ = reply.send(Outcome::Refused(why.clone()));
         }
         return Ok(());
+    }
+    if batch.iter().any(|(f, _)| f.own) {
+        // (this process's own blocks, handed out here. A row that has one of their ids is in a later write of this catalog, which
+        // takes the counter's move along or comes after the one that did; no row has one if this process ends before that)
+        let (own, others): (Vec<_>, Vec<_>) = batch.into_iter().partition(|(f, _)| f.own);
+        for (_, reply) in own {
+            let taken = *block;
+            *block += 1;
+            lake.cat.along("b", json(block));
+            let _ = reply.send(Outcome::Acks(vec![Ack { block: taken, ..Default::default() }]));
+        }
+        if others.is_empty() {
+            return Ok(());
+        }
+        batch = others;
     }
     if batch.iter().all(|(f, _)| f.barrier()) {
         // (nothing to write: answered once the last commit before it is, whose ack comes after every one before it; its
@@ -2201,6 +2224,32 @@ mod tests {
     use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::Int32Type;
     use datafusion::arrow::ipc::writer::StreamWriter;
+
+    /// A process's own block of row ids costs no commit: the counter goes in with the catalog's next write, whoever's, so with or
+    /// before every row that has one of its ids. A block another node asks for is in before it is answered, and a block that no
+    /// write followed is the next leader's to give.
+    #[tokio::test]
+    async fn a_leaders_own_block_of_row_ids_goes_in_with_the_next_write() -> Result<()> {
+        let url = format!("memory://ids-{}", uuid::Uuid::new_v4().simple());
+        let open = || Lake::open(&url, true, false, crate::node_state::NodeState::unhosted());
+        let lake = open().await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let before = lake.cat.committed();
+        let first = seq.block().await?;
+        assert_eq!((seq.block().await?, lake.cat.committed(), lake.cat.get::<u64>("b").await?), (first + 1, before, None), "two blocks, no commit");
+        lake.cat.commit(vec![("x/any".into(), b"1".to_vec())], &[]).await?;
+        assert_eq!((lake.cat.committed(), lake.cat.get::<u64>("b").await?), (before + 1, Some(first + 2)), "in with a write that isn't the log's");
+        let own = seq.block().await?;
+        assert_eq!((To::Local(seq.clone()).block().await?, lake.cat.get::<u64>("b").await?), (own + 1, Some(own + 2)), "one asked for by another node is in");
+        assert_eq!(seq.block().await?, own + 2);
+        drop(seq);
+        lake.cat.close().await?;
+        let next = open().await?;
+        assert_eq!(Sequencer::start(next.clone(), None).await?.block().await?, own + 2, "no write followed it, so no row has an id of it");
+        next.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
 
     /// The log calls its commit hooks and names none (step 5 piece 6): this build's views are one, and two of one name
     /// stop the registry's build.
