@@ -734,25 +734,39 @@ mod tests {
         Ok(())
     }
 
-    /// What a writer on the log wrote is not in a view that skips the log, and a node reads it there all the same before it can follow
-    /// that writer (`Kv::logged`): the nodes' key. A writer that stops with a follower it never opened the store for opens it then.
+    /// What a writer on the log wrote is not in a view that skips the log. Such a view moves ahead to it (`Kv::ahead`), answers every read from
+    /// there, and goes on from the store once the store has as much. A writer that stops with a follower it never opened the store for opens it then.
     #[tokio::test]
-    async fn a_view_that_skips_the_log_is_told_what_the_log_holds() -> anyhow::Result<()> {
+    async fn a_view_that_skips_the_log_moves_ahead_to_it() -> anyhow::Result<()> {
         let store: Store = Arc::new(InMemory::new());
         leader(&store, &[("a", "1")]).await?;
         let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
-        durable_now(&*kv, kv.write(&puts(&[("key", "made")]), &[]).await?).await?;
+        durable_now(&*kv, kv.write(&puts(&[("c", "7"), ("key", "made")]), &[]).await?).await?;
         kv.tend().await?;
         kv.checkpoint().await?;
         assert!(kv.whole.get().is_none(), "on the log alone");
-        let r = slate::Reader::open(store.clone(), true, None, Duration::from_secs(3600)).await?;
+        let r = slate::Reader::open(store.clone(), true, None, Duration::from_millis(20)).await?;
         assert_eq!(r.get("key", false).await?, None, "the store's manifest doesn't have it");
-        assert_eq!(r.logged("key").await?, Some(Bytes::from_static(b"made")), "the log does");
-        assert_eq!(r.logged("none").await?, None);
-        r.close().await?;
+        r.ahead().await?;
+        assert_eq!(r.get("key", false).await?, Some(Bytes::from_static(b"made")), "the log does");
+        let all = kv.scan_whole(b"".to_vec()..vec![0xff]).await?;
+        assert_eq!((r.scan_whole(b"".to_vec()..vec![0xff]).await?, r.scan(b"".to_vec()..vec![0xff], false).await?), (all.clone(), all), "every read is of one view");
         assert!(!kv.crowded(), "nothing to fold");
         kv.followed();
         assert!(kv.crowded(), "a follower's view reads the store: folded by the next `tend`, or as this writer stops");
+        durable_now(&*kv, kv.write(&puts(&[("c", "8"), ("key", "again")]), &[]).await?).await?;
+        assert_eq!(r.get("key", false).await?, Some(Bytes::from_static(b"made")), "the view stays where it moved to");
+        kv.tend().await?;
+        for _ in 0..200 {
+            if r.ahead.lock().unwrap().is_none() {
+                break;
+            }
+            let key = r.get("key", false).await?;
+            assert!(key.as_deref() == Some(b"made") || key.as_deref() == Some(b"again"), "never back: {key:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!((r.get("key", false).await?, r.ahead.lock().unwrap().is_none()), (Some(Bytes::from_static(b"again")), true), "the store has it all now");
+        r.close().await?;
         kv.close().await?;
         Ok(())
     }

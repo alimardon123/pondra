@@ -5183,12 +5183,30 @@ impl Catalog {
     pub async fn from_view(&self, key: &str) -> Result<Option<Bytes>> {
         match self.kv.is_writer() {
             true => self.get_raw(key).await,
-            // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
-            false => Ok(match self.kv.get(key, false).await? {
-                None => self.kv.logged(key).await?,
-                found => found,
-            }),
+            false => match self.kv.get(key, false).await? {
+                // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
+                None => {
+                    self.kv.ahead().await?;
+                    Ok(self.kv.get(key, false).await?)
+                }
+                found => Ok(found),
+            },
         }
+    }
+
+    /// Non-leader: our own view moves to what the bucket holds now, the catalog's log too (`Kv::ahead`). A leader on the log has commits
+    /// from before its start there, which its stream doesn't bring: where the whole catalog is in memory here they are a gap like
+    /// any other, and the view passes it at once.
+    pub async fn ahead(&self) -> Result<()> {
+        self.kv.ahead().await?;
+        let view = self.view_now().await?;
+        {
+            let _o = self.overlay.lock().unwrap(); // (under the lock: see `apply`)
+            if self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 && self.streamed.load(Relaxed) < view {
+                self.gap.store(view, Relaxed);
+            }
+        }
+        self.look().await
     }
 
     pub async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {

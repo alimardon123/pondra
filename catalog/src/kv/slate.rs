@@ -240,6 +240,9 @@ pub(crate) struct Writer {
 /// A follower's view of the bucket: SlateDB's reader, which follows the manifest and never writes.
 pub(crate) struct Reader {
     r: DbReader,
+    /// The whole catalog at a commit the store's manifest doesn't have yet, read from its snapshot and its log (`Kv::ahead`), with
+    /// that commit: every read is answered from it until the manifest has the commit.
+    pub(super) ahead: Mutex<Option<(u64, Arc<dyn Kv>)>>,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
@@ -296,7 +299,17 @@ impl Reader {
         let (cache, blocks) = caches();
         let wal = WholeWal::over(store);
         let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
-        Ok(Reader { r, blocks, wal, tasks: tokio::runtime::Handle::current() })
+        Ok(Reader { r, ahead: Mutex::new(None), blocks, wal, tasks: tokio::runtime::Handle::current() })
+    }
+
+    /// What answers a read now, where that isn't the store's manifest (`ahead`).
+    async fn ahead_now(&self) -> Result<Option<Arc<dyn Kv>>, Error> {
+        let Some((c, all)) = self.ahead.lock().unwrap().clone() else { return Ok(None) };
+        if commit_of(self.r.get("c").await?)? < c {
+            return Ok(Some(all));
+        }
+        self.ahead.lock().unwrap().take_if(|(held, _)| *held <= c); // (the manifest has it all: its view goes on from here, and never back)
+        Ok(None)
     }
 }
 
@@ -402,22 +415,34 @@ impl crate::ledger::Charged for Writer {
 #[async_trait::async_trait]
 impl Kv for Reader {
     async fn get(&self, key: &str, _remote: bool) -> Result<Option<Bytes>, Error> {
-        Ok(self.r.get(key).await?)
-    }
-
-    async fn logged(&self, key: &str) -> Result<Option<Bytes>, Error> {
-        match super::snapshot::opened(&self.wal.store).await {
+        match self.ahead_now().await? {
             Some(all) => all.get(key, false).await,
-            None => Ok(None),
+            None => Ok(self.r.get(key).await?),
         }
     }
 
-    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
-        collect(self.r.scan(range).await?).await
+    async fn ahead(&self) -> Result<(), Error> {
+        let Some(all) = super::snapshot::opened(&self.wal.store).await else { return Ok(()) };
+        let c = commit_of(all.get("c", false).await?)?;
+        let mut ahead = self.ahead.lock().unwrap();
+        if ahead.as_ref().is_none_or(|(held, _)| *held < c) {
+            *ahead = Some((c, all));
+        }
+        Ok(())
+    }
+
+    async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
+        match self.ahead_now().await? {
+            Some(all) => all.scan(range, remote).await,
+            None => collect(self.r.scan(range).await?).await,
+        }
     }
 
     async fn scan_whole(&self, range: std::ops::Range<Vec<u8>>) -> Result<BTreeMap<String, Bytes>, Error> {
-        collect(self.r.scan_with_options(range, &whole()).await?).await
+        match self.ahead_now().await? {
+            Some(all) => all.scan(range, false).await,
+            None => collect(self.r.scan_with_options(range, &whole()).await?).await,
+        }
     }
 
     fn is_writer(&self) -> bool {
@@ -446,7 +471,8 @@ impl Kv for Reader {
 
 impl crate::ledger::Charged for Reader {
     fn held(&self) -> usize {
-        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held()
+        let ahead = self.ahead.lock().unwrap().as_ref().map_or(0, |(_, all)| all.held());
+        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held() + ahead
     }
 }
 
@@ -486,6 +512,9 @@ fn collector_of(local: bool, gc: Option<Duration>) -> GarbageCollectorOptions {
     let compacted = if local { every(s(10), s(60)) } else { GarbageCollectorOptions::default().compacted_options };
     GarbageCollectorOptions { wal_options: every(wal, wal_age), wal_fence_options: None, manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() }
 }
+
+/// The commit a catalog is at, by its key `c`: 0 with none.
+fn commit_of(c: Option<Bytes>) -> Result<u64, Error> { c.map_or(Ok(0), |c| serde_json::from_slice(&c).map_err(|e| Error::new(false, e))) }
 
 /// One batch for SlateDB: the puts, then the deletes (a key both put and deleted ends deleted, as `Kv::write` says).
 fn batch(puts: &[(String, Bytes)], deletes: &[String]) -> WriteBatch {
