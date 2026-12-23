@@ -286,7 +286,13 @@ statement ok
 INSERT INTO as_text SELECT 6, 2.50
 
 statement ok
-INSERT INTO as_text VALUES (7, true), (8, 1e-7::float8), (9, DATE '2024-01-05')
+INSERT INTO as_text VALUES (7, true)
+
+statement ok
+INSERT INTO as_text VALUES (8, 1e-7::float8)
+
+statement ok
+INSERT INTO as_text VALUES (9, DATE '2024-01-05')
 
 query IT
 SELECT id, x FROM as_text ORDER BY id
