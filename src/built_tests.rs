@@ -1417,6 +1417,12 @@ mod log {
         lake.cat.commit(vec![(table_key("f"), json(&filled))], &[]).await?;
         assert!(matches!(s.commit(pack(&lake, &[one_row("f", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the column came");
         assert!(matches!(s.commit(pack(&lake, &[one_row("f", "with", Some(vec!["c1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
+        // (an enforced FOREIGN KEY that came to name `k` since the rows were worked out: they are sent again, as a new column's are)
+        let mut kept = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        kept.kept_for = Some("fk1".into());
+        lake.cat.commit(vec![(table_key("k"), json(&kept))], &[]).await?;
+        assert!(matches!(s.commit(pack(&lake, &[one_row("k", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the key came");
+        assert!(matches!(s.commit(pack(&lake, &[one_row("k", "with", Some(vec!["fk1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
         let mut derived = one_row("t", "derived", Some(vec![]));
         derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
         // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so
@@ -1526,7 +1532,7 @@ mod log {
     /// A row of `t` from `producer` at `seq`, read as of `parents` (`Part::parents`): what a node's enforced keys say.
     fn child(producer: &str, seq: u64, parents: &[(&str, u64)]) -> Append {
         let parents = parents.iter().map(|(t, at)| (t.to_string(), *at)).collect();
-        Append { src: Src { producer: producer.into(), seq, prev: None, door: false, for_table: None, by: None }, rules: Some(Against { parents, ..Default::default() }), ..one_row("t", producer, None) }
+        Append { src: Src { producer: producer.into(), seq, prev: None, door: false, for_table: None, by: None, keys: None }, rules: Some(Against { parents, ..Default::default() }), ..one_row("t", producer, None) }
     }
 
     /// A checked flush of one row of `p` that lets go of `p`'s keys (`Flush::lets_go`): a new producer each call.
@@ -1622,6 +1628,78 @@ mod log {
         assert!(matches!(&answer, Outcome::Acks(a) if a[0].stale), "read at 48, before 50: stale");
         let answer = seq.submit(pack(&lake, &[child("f2", 1, &[("p", 49)])]).await?).await?;
         assert!(matches!(&answer, Outcome::Acks(a) if !a[0].stale), "read at 49: in");
+        done(lake, dir).await
+    }
+
+    /// A flush that looked in a child for rows that name a key it takes away (`Flush::children`) goes back when the child took a
+    /// row or a file since it looked: a loading door's row, or a checked one of the child (which `Flush::read` doesn't see).
+    #[tokio::test]
+    async fn a_flush_that_looked_in_a_child_goes_back_when_it_took_rows_since() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let mut f = pack(&lake, &[one_row("p", "p1", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), s.next - 1)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].behind), "t took nothing since it looked: in");
+        assert_eq!(mark(&lake, "p1").await, Some(1));
+        let at = s.next - 1;
+        let mut door = pack(&lake, &[one_row("t", "door", None)]).await?;
+        door.checked = false;
+        s.commit(door).await;
+        let mut f = pack(&lake, &[one_row("p", "p2", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), at)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if a[0].behind), "a loading door's row of t since: behind");
+        assert_eq!(mark(&lake, "p2").await, None);
+        let at = s.next - 1;
+        let mut t_row = pack(&lake, &[one_row("t", "t-checked", None)]).await?;
+        t_row.checked = true;
+        s.commit(t_row).await;
+        let mut f = pack(&lake, &[one_row("p", "p3", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), at)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if a[0].behind), "a checked row of t since: behind, as children says");
+        let mut f = pack(&lake, &[one_row("p", "p4", None)]).await?;
+        f.checked = true;
+        f.read = [("t".to_string(), at)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].behind), "the same read of t: in, a checked row is not in its read");
+        // (in one batch: a child's row before the look, then after it)
+        let at = s.next - 1;
+        let mut t_row = pack(&lake, &[one_row("t", "t-batch", None)]).await?;
+        t_row.checked = true;
+        let mut f = pack(&lake, &[one_row("p", "p5", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), at)].into();
+        let outs = s.commit_all(vec![t_row, f]).await;
+        assert!(matches!(&outs[1], Outcome::Acks(a) if a[0].behind), "a row of t before it in the batch: behind");
+        let now = s.next - 1;
+        let mut f = pack(&lake, &[one_row("p", "p6", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), now)].into();
+        let mut t_row = pack(&lake, &[one_row("t", "t-after", None)]).await?;
+        t_row.checked = true;
+        let outs = s.commit_all(vec![f, t_row]).await;
+        assert!(matches!(&outs[0], Outcome::Acks(a) if !a[0].behind), "read at the new number, before the row: in");
+        done(lake, dir).await
+    }
+
+    /// A flush whose children look is read at the number the sequencer started from: a number below its first commit's, less
+    /// one, is behind (`Flush::children`'s check is `Flush::read`'s); the one at it is in.
+    #[tokio::test]
+    async fn a_look_in_a_child_before_this_leaders_first_commit_goes_back() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        lake.cat.commit(vec![("n".into(), json(&50u64))], &[]).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let mut f = pack(&lake, &[one_row("p", "f1", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), 48)].into();
+        assert!(matches!(&seq.submit(f).await?, Outcome::Acks(a) if a[0].behind), "read at 48, before 50: behind");
+        let mut f = pack(&lake, &[one_row("p", "f2", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), 49)].into();
+        assert!(matches!(&seq.submit(f).await?, Outcome::Acks(a) if !a[0].behind), "read at 49: in");
         done(lake, dir).await
     }
 

@@ -968,6 +968,9 @@ tokio::task_local! {
     static BEGAN: Option<String>;
     /// Set by `kept_whole` around one statement's DDL: what can't be kept until COMMIT ends it, instead of running at once.
     static WHOLE: ();
+    /// Set by `narrow`: a statement run as a transaction of its own because its COMMIT must check it (`links::takes`), whose rows
+    /// are locked, or more of them are its leader's (`Wide`).
+    static NARROW: ();
 }
 
 /// A statement `kept_whole` ran can't be kept until COMMIT: nothing of it was done.
@@ -3432,6 +3435,10 @@ pub fn at_once<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> { AT
 /// Is the statement coming in one that runs at once (`at_once`)?
 fn once() -> bool { AT_ONCE.try_with(|_| ()).is_ok() }
 
+/// Runs `work` as a transaction of its own that its COMMIT checks (`links::takes`): a statement that takes a key from a table an
+/// enforced FOREIGN KEY names. Its rows are locked as any statement's, and more than the locks take are its leader's (`Wide`).
+pub async fn narrow<F: Future>(work: F) -> F::Output { NARROW.scope((), work).await }
+
 /// Does it read the lake without what the transaction made of its own (`AT_ONCE`)?
 fn unowned() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
 
@@ -4285,7 +4292,9 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     let taken = AtomicBool::new(false);
     // (more rows of a keyed table than are locked, sent with other statements and no BEGIN: held till their end, another writer's
     // change of one of them would refuse them all, where by itself it goes in at once. So it runs by itself: `apart`)
-    let most = (!meta.key.is_empty() && sent_together()).then_some(LOCK_MAX);
+    // (one `narrow` runs by itself has a leader to go to with more rows than are locked: `Wide` goes out to who ran it)
+    let narrow = NARROW.try_with(|_| ()).is_ok();
+    let most = (!meta.key.is_empty() && (narrow || sent_together())).then_some(LOCK_MAX);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, most, wait: lock_wait(), taken: &taken, scope };
     let inserts = insert.is_some();
     let writer = statement_writer(app, by, &name, &stored, stmt, inserts)?;
@@ -4310,7 +4319,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         }
         None => {
             let (changed, found) = match change(&l, &writer, &stored, stmt, snapshot, scope).await {
-                Err(e) if e.is::<crate::locks::Wide>() => {
+                Err(e) if !narrow && e.is::<crate::locks::Wide>() => { // (narrow: the error goes out, to the routing that sends it to its leader)
                     apart(app).await?;
                     return Ok(None);
                 }
@@ -4325,6 +4334,10 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     // (where its refusal can be taken and the transaction go on: one of a statement's own, or a pipeline's, ends with it, and is checked there)
     if stored.enforced() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
         Box::pin(unique_values(lake, &name, &stored, stmt, &old, &new)).await?;
+    }
+    // (an enforced FOREIGN KEY's parent: a row or key it takes away is refused here, as Postgres refuses it, so a SAVEPOINT can take it back)
+    if stored.kept_for.is_some() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
+        Box::pin(crate::links::after(lake, &name, &stored, &old, &new)).await?;
     }
     crate::returning::wrote(&old, &new).await?; // (before anything of it is kept: an item that fails on a row refuses it whole)
     kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
@@ -4453,6 +4466,10 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     }
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
+    // (a key came to name the table since this was routed: its leader's, which looks for the rows that name it)
+    if crate::links::takes(&stored, stmt) {
+        return Err(crate::locks::Wide.into());
+    }
     let meta = stored.logical_ref();
     // (a one-row upsert of one key is checked as `change::run` checks a MERGE: its view refused by that name, and what follows
     // the table asked once its rows are known, `change::run`'s order)
@@ -5112,6 +5129,10 @@ pub struct Commit {
     /// and before its locks go (`commit_here`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarted: BTreeMap<String, crate::seq::Sequence>,
+    /// What its node looked for already (`links::looked`): the enforced keys whose child has no row that names what this commit
+    /// takes from their parent, each with the commit read. Sent only where a table is named by one, which an older leader can't open.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub looked: BTreeMap<String, u64>,
     /// The name each table its CREATE TABLEs made under a hidden name has once committed, by the hidden one (`made_rows`): what its
     /// checks' findings are kept under (`pondra.rejects` shows a table's by its name).
     #[serde(skip)]
@@ -5189,6 +5210,7 @@ impl Commit {
             found: BTreeMap::new(),
             by: self.by.clone(),
             restarted: BTreeMap::new(),
+            looked: BTreeMap::new(),
             shown: hidden.iter().map(|(to, from)| (from.clone(), to.clone())).collect(),
         };
         for i in (0..self.tables.len()).rev() {
@@ -5366,7 +5388,12 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), shown: BTreeMap::new() };
+    // (a keyed COPY's rows replace others the leader alone looks up: it looks for all of it then)
+    let looked = match t.tables.values().any(|c| !c.loads.is_empty()) {
+        true => BTreeMap::new(),
+        false => Box::pin(crate::links::looked(&app.lake, t.tables.iter().map(|(n, c)| (n.clone(), c.old.clone(), c.new.clone())).collect())).await.unwrap_or_default(),
+    };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), looked, shown: BTreeMap::new() };
     let sent = sent_to_leader(app, c).await;
     if sent.as_ref().is_err_and(|e| !crate::log::unanswered(e)) {
         release_txn(&t); // (no answer came: its commit may still be under way there, so its locks wait for their lease)
@@ -5886,6 +5913,8 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             None => altered.push((a.name.clone(), Arc::new(m))),
         }
     }
+    // (the rows of the tables on either side of an enforced FOREIGN KEY, and the parents its rows name: `links`)
+    let (mut own, mut asks) = (crate::links::Own::new(), BTreeSet::new());
     let (mut pending, mut flown) = (vec![], crate::lake_lock::Flown::new());
     let (mut read, mut read_as) = (BTreeMap::new(), BTreeMap::new()); // (the tables a loading door may write a row of its own into: `log::Flush::read`, and each as its checks read it)
     for (i, (name, ..)) in c.tables.iter().enumerate() {
@@ -5947,6 +5976,13 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
                 old.extend(replaced_by(lake, name, &meta, b, lake.visible()).await?);
             }
         }
+        // (a keyed COPY's row that replaces one whose enforced UNIQUE a FOREIGN KEY names: views that take rows back have them in `old`)
+        let mut replaced = vec![];
+        if stored.kept_for.is_some() && stored.enforced() && !meta.taken_back {
+            for b in free.iter().filter(|b| b.num_rows() > 0) {
+                replaced.extend(replaced_by(lake, name, &meta, b, lake.visible()).await?);
+            }
+        }
         let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)
         if old.iter().any(|b| b.num_rows() > 0) || joined {
             match old.iter().any(|b| b.num_rows() > 0) {
@@ -5993,6 +6029,16 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             true => (false, new.into_iter().chain(free).collect()),
             false => (true, new),
         };
+        // (an enforced FOREIGN KEY's either side; not for a COMMIT sent again whose first is in, which its producers' marks answer)
+        if (stored.kept_for.is_some() || crate::links::holds(&stored)) && lake.cat.get::<u64>(&producer_key(&producer)).await?.unwrap_or(0) == 0 {
+            for l in rules.links.iter().filter(|l| l.enforced) {
+                asks.insert(l.parent.clone());
+                if let Some(turn) = turn.as_deref() {
+                    turn.wait_table(&crate::links::going(&l.parent)).await; // (a commit in flight that takes keys from it: what this one looks up again reads it landed)
+                }
+            }
+            own.insert(name.clone(), crate::links::as_kept(&stored, &[&old[..], &replaced[..]].concat(), &new)?);
+        }
         let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, crate::change::Looked::No, made_for.as_ref(), c.by.as_ref())).await?;
         // (its statements' checks' counts and rows left out, with its rows: on its own append, or on one of no rows that moves its
         // producer as its rows' would, when the checks left every row out)
@@ -6006,6 +6052,17 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         crate::change::read_at(&mut p, name, parents);
         pending.extend(p);
     }
+    // The keys it takes from tables that enforced FOREIGN KEYs name: refused while a row names one, in its turn, the commits in
+    // flight that write such a table landed first. Its flush says as of when it looked, and which tables let a key go (invariant 537).
+    let let_go = Box::pin(crate::links::LetGo::of(lake, own, &with)).await?;
+    if let Some(turn) = turn.as_deref() {
+        for child in let_go.children() {
+            turn.wait_table(&child).await;
+        }
+    }
+    let mut seen = lake.visible();
+    Box::pin(let_go.check(lake, seen, &c.looked)).await?;
+    flown.extend(let_go.parents().iter().map(|p| (crate::links::going(p), HashSet::new())));
     pending.extend(own_marks); // (the own tables' marks, I9t: above)
     let own_mark = match (own_mark, pending.first()) {
         (Some(p), Some(first)) if rows_alone => {
@@ -6071,7 +6128,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     done.queued = true; // (or about to be: `Locks`)
     let defined: Vec<(String, Arc<TableMeta>)> = defined.into_iter().chain(altered.iter().cloned()).collect();
-    let mut with = crate::change::With { defined, puts, deletes, swaps, read };
+    let mut with = crate::change::With { defined, puts, deletes, swaps, read, children: let_go.read(seen), lets_go: let_go.parents() };
     let flown = Arc::new(flown);
     let mut flight = None;
     let mut outcome = match turn {
@@ -6093,14 +6150,29 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // in (`log::Ack::behind`, invariant 558). The doors' next rows for its tables wait, those before it are in, and it is
     // checked against them: 40001 where one is a row of its own, and in next where none is. Still in flight, so the turns
     // after it that write a row of its own wait for it.
-    if crate::change::overtaken(&outcome) {
-        let _paused = seq.pause(&with.read.keys().cloned().collect::<Vec<_>>()).await?;
-        let now = lake.visible();
-        with.read.values_mut().for_each(|at| *at = now); // (it reads them again now, and says so: the pause goes with its asker)
-        for (name, stored) in &read_as {
-            conflicts(lake, name, &stored.logical_ref(), &c.reads.get(name).cloned().unwrap_or_default(), &flown[name]).await?;
+    // So it is where a child took a row since this looked for one that names a key it takes, and where a parent let a key go
+    // since its own rows looked: looked at again, the doors' next rows for those tables waiting.
+    for _ in 0..3 {
+        if crate::change::overtaken(&outcome) {
+            let _paused = seq.pause(&with.read.keys().cloned().chain(let_go.children()).collect::<Vec<_>>()).await?;
+            let now = lake.visible();
+            with.read.values_mut().for_each(|at| *at = now); // (it reads them again now, and says so: the pause goes with its asker)
+            for (name, stored) in &read_as {
+                conflicts(lake, name, &stored.logical_ref(), &c.reads.get(name).cloned().unwrap_or_default(), &flown[name]).await?;
+            }
+            Box::pin(let_go.check(lake, now, &let_go.marks(seen))).await?;
+            (seen, with.children) = (now, let_go.read(now));
+            outcome = crate::change::submit_with(lake, seq, &pending, &with).await?;
+        } else if crate::change::sent_back(&outcome) {
+            // (a parent let a key go since this one's rows looked: they look again, and the rows' parents are read as of now)
+            let _paused = seq.pause(&asks.iter().cloned().collect::<Vec<_>>()).await?;
+            for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own)).await? {
+                crate::change::read_at(&mut pending, &child, parents);
+            }
+            outcome = crate::change::submit_with(lake, seq, &pending, &with).await?;
+        } else {
+            break;
         }
-        outcome = crate::change::submit_with(lake, seq, &pending, &with).await?;
     }
     drop(flight);
     let duplicate = crate::change::landed(&outcome, || "could not serialize the transaction's commit: a table it writes changed as it committed. Run it again".into())?;

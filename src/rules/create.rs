@@ -302,6 +302,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         planned_expect: Default::default(),
         links: vec![],
         filled: None,
+        kept_for: None,
     })
 }
 

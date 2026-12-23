@@ -2157,7 +2157,7 @@ mod tests {
         let schema = Arc::new(Schema::new(fields));
         let t = crate::rules::Table {
             schema: schema.clone(), typed: schema, columns: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(column).to_vec(), key: vec!["id".into()], key_name: String::new(), key_checked: true,
-            unique: vec![], checks: vec![], expect: vec![], mapped: false, order: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(String::from).to_vec(), planned: Default::default(), planned_expect: Default::default(), links: vec![], filled: None,
+            unique: vec![], checks: vec![], expect: vec![], mapped: false, order: ["id", "amount", "big", "ms", "_deleted", "line", "amounts"].map(String::from).to_vec(), planned: Default::default(), planned_expect: Default::default(), links: vec![], filled: None, kept_for: None,
         };
         let rec = |key: Option<&str>, value: Option<&str>| Rec { key: key.map(|k| Bytes::from(k.to_string())), value: value.map(|v| Bytes::from(v.to_string())), ts: 0 };
         let decimal = r#"{"type": "bytes", "name": "org.apache.kafka.connect.data.Decimal", "parameters": {"scale": "18"}, "field": "amount"}"#;

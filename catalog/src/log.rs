@@ -354,6 +354,10 @@ pub struct Flush {
     /// The tables this flush takes keys away from. Never sent: a part that read a key of one of them, before, is sent back.
     #[serde(skip)]
     pub lets_go: Vec<String>,
+    /// The tables whose rows it looked in for one that names a key it takes away, each with the commit it read them as of: any row
+    /// or file one took since, whoever wrote it, sends it back (`Ack::behind`). Never sent.
+    #[serde(skip)]
+    pub children: BTreeMap<String, u64>,
     /// Made under `Sequencer::alone`'s hold by a keyed write's leader (`constraints::landed_alone`): a flush of its own, which a pause
     /// holds as it holds the others, but which that hold does not (it is its own). Never sent.
     #[serde(skip)]
@@ -425,7 +429,7 @@ pub struct Ack {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub met: bool, // a keyed write's rows that came after its keys were looked up (`Src::keys`): they were not written; look again, send again
     #[serde(skip)]
-    pub behind: bool, // a table it read took a door's rows since (`Flush::read`): its leader, who alone asks, reads it again
+    pub behind: bool, // a table it read took a door's rows since (`Flush::read`), or a table it looked in for rows that name a key it takes away took any since (`Flush::children`): its leader, who alone asks, reads it again
     #[serde(default)]
     pub row: u64, // where the rows start among the table's rows in `seg` (their `_ord`: `ord(seg, row)`)
     #[serde(default)]
@@ -765,7 +769,7 @@ impl Log {
                     Some(t) if crate::table_record::Table::same(t, &rules) => batch,
                     // (checks that keep or leave out a row changed: what they found is the old ones'; or a column came with a value for
                     // every row, which these lack. Sent again, they are shaped anew)
-                    Some(t) if t.expect != rules.expect || t.links != rules.links || t.filled != rules.filled => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks or columns changed while its rows were on their way. Send them again"))),
+                    Some(t) if t.expect != rules.expect || t.links != rules.links || t.filled != rules.filled || t.kept_for != rules.kept_for => return Err(crate::codes::coded("40001", format!("could not serialize the write into {table}: its checks or columns changed while its rows were on their way. Send them again"))),
                     // (rows nothing shaped, as a door and a streaming task shape theirs: what checks that keep or leave out a row find has no commit to go with here)
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
@@ -1941,8 +1945,10 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             continue;
         }
         // A change or a COMMIT that read a table which took a door's rows since goes back, to read it again: they may be of a row
-        // it writes, which its own would go over as if never written (`Flush::read`).
-        if f.read.iter().any(|(t, at)| at + 1 < written.since || loaded.contains(t) || written.loaded.get(t).is_some_and(|n| n > at)) {
+        // it writes, which its own would go over as if never written (`Flush::read`). So does one that looked in a child for rows
+        // that name a key it takes away, where a child took a row or a file since (`Flush::children`): a row it didn't see may name it.
+        let moved = |t: &String, at: &u64| at + 1 < written.since || touched.contains(t) || written.tables.get(t).is_some_and(|n| n > at);
+        if f.read.iter().any(|(t, at)| at + 1 < written.since || loaded.contains(t) || written.loaded.get(t).is_some_and(|n| n > at)) || f.children.iter().any(|(t, at)| moved(t, at)) {
             replies.push((reply, Outcome::Acks(vec![Ack { behind: true, ..Default::default() }])));
             continue;
         }

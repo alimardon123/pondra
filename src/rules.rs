@@ -717,6 +717,7 @@ mod tests {
             planned_expect: Default::default(),
             links: vec![],
             filled: None,
+            kept_for: None,
         }
     }
 

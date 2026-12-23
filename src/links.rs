@@ -1,0 +1,390 @@
+//! The parent's side of an enforced FOREIGN KEY: a row or a key that leaves a table looks for the rows that still name it, in
+//! every table with a key to it, and is refused while one does (23503, Postgres's words). The child's side is `rules::links`.
+//!
+//! A look is of a moment: what a child took since is for the sequencer to see (`Flush::children`, `Ack::behind`), as what a
+//! parent let go since a child looked is (`Flush::lets_go`, `Part::parents`). So of a child's row and the delete of its
+//! parent, whichever is ordered second is sent back and looks again (invariant 537).
+//!
+//! A parent's own DELETE by key costs one read of the child's key column narrowed to the key, and a COMMIT in place of one append:
+//! still one commit in the bucket. Clustered or keyed by that column, the child is read by the files that may hold the key, else
+//! that column of every file: Postgres's "index the referencing column". A child's INSERT costs nothing new.
+use crate::rules::{keys, Expected, Link, Table};
+use crate::store::{table_key, Lake, TableMeta};
+use crate::text::quoted;
+use crate::write::Stmt;
+use anyhow::{bail, Result};
+use datafusion::arrow::array::{Array, AsArray, BooleanArray, RecordBatch};
+use datafusion::arrow::compute::{concat_batches, filter_record_batch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::prelude::SessionContext;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// The rows one write takes away from each table and those it puts there (old, new), as the tables keep them (`as_kept`).
+pub(crate) type Own = BTreeMap<String, (Vec<RecordBatch>, Vec<RecordBatch>)>;
+
+/// An enforced key that names a parent: its child, and what a look for the parent's values there needs.
+pub(crate) struct Kept {
+    child: String,
+    meta: Arc<TableMeta>,
+    table: Arc<Table>,
+    link: Link,
+    near: bool, // (its columns compare as its parent's do, so the look may name the values: `change::narrowed`)
+}
+
+/// The keys a write takes away from tables that enforced keys name, and its own rows of the tables on either side.
+pub(crate) struct LetGo {
+    keys: Vec<(String, Kept, RecordBatch)>, // (the parent, the key, the values no row of the parent has after the write)
+    pub own: Own,
+}
+
+/// Does the table have an enforced key of its own to another? Its rows are then kept for the look of a COMMIT.
+pub(crate) fn holds(m: &TableMeta) -> bool { m.links().any(|c| c.enforced) }
+
+/// What a COMMIT in flight that takes keys from `parent` writes in `lake_lock::Flown` beside its tables: a name no table has,
+/// so a COMMIT with rows that name the parent waits for it, and no other does.
+pub(crate) fn going(parent: &str) -> String { format!("{parent}\u{1}") }
+
+/// Does `stmt`, autocommitted, take a key away from the keyed table `stored`, which an enforced key names? Then it runs as a
+/// transaction of its own, whose COMMIT looks for the rows that name it.
+pub(crate) fn takes(stored: &TableMeta, stmt: &Stmt) -> bool {
+    stored.kept_for.is_some() && (matches!(stmt, Stmt::Delete(..)) || crate::txn::sets_key(&stored.logical_ref(), stmt))
+}
+
+/// Table `name`'s entry as this statement reads it: its transaction's own, else the lake's.
+async fn entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
+    match crate::txn::own_in(lake, name) {
+        Some(own) => Ok(own),
+        None => lake.cat.meta(&table_key(name)).await,
+    }
+}
+
+/// The enforced keys that name `parent` (its entry `p`): each table's the catalog's records say, and its own to itself, which
+/// have no record. (The parent's own is last, so a key to itself is looked for after the rest.)
+async fn children(lake: &Lake, parent: &str, p: &Arc<TableMeta>) -> Result<Vec<Kept>> {
+    let (of, mut out) = (p.rules()?, vec![]);
+    let mut names = crate::ddl::linked(lake, parent).await?;
+    names.retain(|n| n != parent);
+    names.push(parent.to_string());
+    for child in names {
+        let Some(meta) = (if child == parent { Some(p.clone()) } else { entry(lake, &child).await? }) else { continue }; // (dropped since)
+        let table = meta.rules()?;
+        for link in table.links.iter().filter(|l| l.enforced && l.parent == parent) {
+            out.push(Kept { child: child.clone(), meta: meta.clone(), near: alike(&table, &of, link), table: table.clone(), link: link.clone() });
+        }
+    }
+    Ok(out)
+}
+
+/// Is each column of `l` of its parent column's own type, or both plain integers, or both plain text? Then a value of the parent
+/// is written in a condition on the child as it is (a DOUBLE's or a DECIMAL's is not: `=` compares those by another type).
+fn alike(child: &Table, parent: &Table, l: &Link) -> bool {
+    let of = |t: &Table, c: &str| Some((t.schema.field_with_name(c).ok()?.data_type().clone(), t.column(c)?.held.clone()));
+    let text = |t: &DataType, held: &Option<String>| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) && held.as_deref().is_none_or(|h| crate::column_types::named(h).is_none());
+    l.columns.iter().zip(&l.keys).all(|(c, k)| match (of(child, c.as_str()), of(parent, k.as_str())) {
+        (Some(a), Some(b)) => a == b || (a.0.is_integer() && b.0.is_integer()) || (text(&a.0, &a.1) && text(&b.0, &b.1)),
+        _ => false,
+    })
+}
+
+/// `b`'s rows but those marked `_deleted`.
+fn live(b: &RecordBatch) -> Result<RecordBatch> {
+    let Some(gone) = b.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()) else { return Ok(b.clone()) };
+    Ok(filter_record_batch(b, &BooleanArray::from((0..b.num_rows()).map(|i| !(gone.is_valid(i) && gone.value(i))).collect::<Vec<bool>>()))?)
+}
+
+/// The columns `on` (by SQL's names; `_row_id` too) of the live rows of `rows`, table `t`'s, as one batch, marked as the table
+/// holds them. A column a batch hasn't is an error, never a NULL, which would name nothing.
+fn columns_of(t: &Table, on: &[String], rows: &[RecordBatch]) -> Result<RecordBatch> {
+    let mut fields = vec![];
+    for c in on {
+        fields.push(match t.typed.field_with_name(c) {
+            Ok(f) => f.clone().with_nullable(true),
+            Err(_) if c == crate::text::ROW_ID => Field::new(c, DataType::Int64, true),
+            Err(_) => bail!("no column {c}"),
+        });
+    }
+    let (schema, mut out): (SchemaRef, _) = (Arc::new(Schema::new(fields)), vec![]);
+    for b in rows.iter().filter(|b| b.num_rows() > 0) {
+        if let Some(c) = on.iter().find(|c| b.column_by_name(c.as_str()).is_none()) {
+            bail!("no column {c}");
+        }
+        out.push(crate::rules::fit::conform(&live(b)?, &schema)?);
+    }
+    Ok(concat_batches(&schema, &out)?)
+}
+
+/// `b`'s rows with no NULL in them, each once: the keys they are, or name (MATCH SIMPLE: a key with a NULL names nothing).
+fn tuples(b: RecordBatch) -> Result<RecordBatch> {
+    let whole = BooleanArray::from((0..b.num_rows()).map(|i| b.columns().iter().all(|c| c.is_valid(i))).collect::<Vec<bool>>());
+    let b = filter_record_batch(&b, &whole)?;
+    let (columns, _) = crate::rules::links::distinct(b.columns().to_vec(), b.num_rows())?;
+    Ok(RecordBatch::try_new(b.schema(), columns)?)
+}
+
+/// The values of `on` that rows `old` of table `t` had and none of `new` has. None: none.
+fn let_go(t: &Table, on: &[String], old: &[RecordBatch], new: &[RecordBatch]) -> Result<Option<RecordBatch>> {
+    let had = tuples(columns_of(t, on, old)?)?;
+    let gone = filter_record_batch(&had, &keys::absent(&had, &columns_of(t, on, new)?, on)?)?;
+    Ok((gone.num_rows() > 0).then_some(gone))
+}
+
+/// A change's rows (`old` taken away or replaced, `new` put in) as table `meta` keeps them: of a keyed table's new rows each key's
+/// last (or by its SEQUENCE BY the greatest), and the old ones but those the table keeps over a new one that came late.
+pub(crate) fn as_kept(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
+    let (old, new) = (some(old), some(new));
+    if meta.key.is_empty() {
+        return Ok((old, new));
+    }
+    let Some(given) = crate::rules::concat_conformed(&new)? else { return Ok((old, new)) };
+    let (kept, back) = crate::change::kept_and_replaced(meta, &given, crate::rules::concat_conformed(&old)?.as_ref())?;
+    Ok((back.into_iter().collect(), vec![kept]))
+}
+
+/// The first row `sql` finds, as a DETAIL shows a key.
+async fn first(ctx: &SessionContext, sql: &str) -> Result<Option<String>> {
+    let found = crate::engine::sql(ctx, sql).await?.collect().await?;
+    Ok(found.iter().find(|b| b.num_rows() > 0).map(|b| keys::shown(b.columns(), 0)))
+}
+
+impl Kept {
+    /// What tells this key from every other: its id with its child's name, as a clone keeps its source's ids.
+    fn mark(&self) -> String { format!("{}:{}", self.child, self.link.rule.id) }
+
+    /// Its child's rows `t` that name a value `n` (the parent's names), as `=` compares them; and those values.
+    fn same(&self) -> String { self.link.columns.iter().zip(&self.link.keys).map(|(c, k)| format!("t.{} = n.{}", quoted(c), quoted(k))).collect::<Vec<_>>().join(" AND ") }
+    fn shows(&self) -> String { self.link.keys.iter().map(|k| format!("n.{}", quoted(k))).collect::<Vec<_>>().join(", ") }
+
+    /// The child's rows in the lake that the same write takes away or replaces, by what tells them: an append table's `_row_id`, a
+    /// keyed one's key. (A new row of a table with a SEQUENCE BY may lose to the one there: that one counts still.)
+    fn taken(&self, old: &[RecordBatch], new: &[RecordBatch]) -> Result<RecordBatch> {
+        let append = self.meta.key.is_empty();
+        let key = if append { vec![crate::text::ROW_ID.to_string()] } else { self.meta.sql_key() };
+        let rows = match append || self.meta.order.is_some() {
+            true => old.to_vec(),
+            false => [old, new].concat(),
+        };
+        columns_of(&self.table, &key, &rows)
+    }
+
+    /// A value of `keys` that one of `rows`, the child's, names.
+    async fn named_by(&self, lake: &Lake, keys: &RecordBatch, rows: &[RecordBatch]) -> Result<Option<String>> {
+        let mine = columns_of(&self.table, &self.link.columns, rows)?;
+        if mine.num_rows() == 0 {
+            return Ok(None);
+        }
+        let ctx = crate::query::for_printed(lake.session());
+        ctx.register_batch("__pondra_mine", mine)?;
+        ctx.register_batch("__pondra_keys", keys.clone())?;
+        first(&ctx, &format!("SELECT {} FROM __pondra_mine AS t JOIN __pondra_keys AS n ON {} LIMIT 1", self.shows(), self.same())).await
+    }
+
+    /// A value of `keys` that a row of the child as of commit `at` names, but for the rows the same write takes away (`own`). Every
+    /// row, granted or not (`every_row`); few keys are named in the read itself (`narrowed`), so a child clustered or keyed by the
+    /// column is read where they may be, not whole.
+    async fn referred(&self, lake: &Lake, keys: &RecordBatch, own: &Own, at: u64) -> Result<Option<String>> {
+        let near = match self.near {
+            true => crate::change::narrowed(&crate::rules::links::named(&self.link.columns, keys.columns().to_vec())?, &self.link.columns, "t"),
+            false => None,
+        };
+        let near = near.map(|n| format!(" AND {n}")).unwrap_or_default();
+        let taken = match own.get(&self.child) {
+            Some((old, new)) => Some(self.taken(old, new)?).filter(|b| b.num_rows() > 0),
+            None => None,
+        };
+        let less = taken.as_ref().map(|b| format!(" LEFT ANTI JOIN __pondra_own AS o ON {}", b.schema().fields().iter().map(|f| format!("o.{0} = t.{0}", quoted(f.name()))).collect::<Vec<_>>().join(" AND "))).unwrap_or_default();
+        let sql = format!("SELECT {} FROM {} AS t JOIN __pondra_keys AS n ON {}{near}{less} LIMIT 1", self.shows(), crate::text::sql_name(&self.child), self.same());
+        let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, at).await?); // (`near`'s texts, as `text::literal` writes them)
+        ctx.register_batch("__pondra_keys", keys.clone())?;
+        if let Some(b) = taken {
+            ctx.register_batch("__pondra_own", b)?;
+        }
+        first(&ctx, &sql).await
+    }
+
+    /// May a row of the child that came after commit `from`, to `at`, name one of `keys`, none of its rows as of `from` doing so? The
+    /// log says, unless files came since (a bulk write's, tiering's: `rows_at`). (The log first: an entry read after it is no older.)
+    async fn doubted(&self, lake: &Lake, keys: &RecordBatch, from: u64, at: u64) -> Result<bool> {
+        let since = crate::query::tail(lake, &self.child, from, Some(at), false).await?;
+        match lake.cat.meta(&table_key(&self.child)).await? {
+            Some(m) if m.rows_at <= from => Ok(self.named_by(lake, keys, &since).await?.is_some()),
+            _ => Ok(true),
+        }
+    }
+
+    /// The 23503 a parent's row gives while a row of the child names its key `shown`: Postgres's words, about the child.
+    fn still_referenced(&self, parent: &str, shown: &str) -> anyhow::Error {
+        let (p, c) = (crate::text::split(parent).1, crate::text::split(&self.child).1);
+        let e = crate::codes::Violation(format!("update or delete on table \"{p}\" violates foreign key constraint \"{0}\" on table \"{c}\": Key ({1})=({shown}) is still referenced from table \"{c}\"", self.link.rule.name, self.link.keys.join(", ")), "23503");
+        crate::codes::About::constraint(&self.child, &self.link.rule.name).on(e.into())
+    }
+}
+
+impl LetGo {
+    /// What `own` takes away from the tables that enforced keys name. `gone`: the tables the same write drops, whose keys go with them.
+    pub(crate) async fn of(lake: &Lake, own: Own, gone: &[String]) -> Result<LetGo> {
+        let mut keys = vec![];
+        for (name, (old, new)) in own.iter().filter(|(_, (old, _))| !old.is_empty()) {
+            let Some(p) = entry(lake, name).await?.filter(|p| p.kept_for.is_some()) else { continue };
+            let t = p.rules()?;
+            for k in children(lake, name, &p).await?.into_iter().filter(|k| !gone.contains(&k.child)) {
+                if let Some(values) = let_go(&t, &k.link.keys, old, new)? {
+                    keys.push((name.clone(), k, values));
+                }
+            }
+        }
+        Ok(LetGo { keys, own })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool { self.keys.is_empty() }
+
+    /// The tables it takes a key away from (`Flush::lets_go`), and those it looks in.
+    pub(crate) fn parents(&self) -> Vec<String> { self.keys.iter().map(|(p, ..)| p.clone()).collect::<BTreeSet<_>>().into_iter().collect() }
+    pub(crate) fn children(&self) -> Vec<String> { self.keys.iter().map(|(_, k, _)| k.child.clone()).collect::<BTreeSet<_>>().into_iter().collect() }
+
+    /// Having looked as of `at`: what its flush says of it (`Flush::children`), and what the next `check` starts from.
+    pub(crate) fn read(&self, at: u64) -> BTreeMap<String, u64> { self.children().into_iter().map(|c| (c, at)).collect() }
+    pub(crate) fn marks(&self, at: u64) -> BTreeMap<String, u64> { self.keys.iter().map(|(_, k, _)| (k.mark(), at)).collect() }
+
+    /// Refused (23503) while a row names a key it takes away: one of its own new rows, or one in the lake as of `at`. `from`: the
+    /// keys no row named as of a commit (`marks`, `looked`), of which only what came since is looked at.
+    pub(crate) async fn check(&self, lake: &Lake, at: u64, from: &BTreeMap<String, u64>) -> Result<()> {
+        for (parent, k, keys) in &self.keys {
+            let mut found = match self.own.get(&k.child) {
+                Some((_, new)) => k.named_by(lake, keys, new).await?,
+                None => None,
+            };
+            if found.is_none() {
+                let still = match from.get(&k.mark()) {
+                    Some(from) => k.doubted(lake, keys, *from, at).await?,
+                    None => true,
+                };
+                if still {
+                    found = k.referred(lake, keys, &self.own, at).await?;
+                }
+            }
+            if let Some(shown) = found {
+                return Err(k.still_referenced(parent, &shown));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A statement of an open transaction took rows `old` of table `name` (its entry `stored`) away and put `new` there: refused where
+/// Postgres refuses it, at the statement, so a SAVEPOINT can take that back. COMMIT looks again.
+pub(crate) async fn after(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
+    let let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[]).await?;
+    let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await
+}
+
+/// What a COMMIT's node finds before it sends it (`Commit::looked`), so that its leader, in its turn, reads only the log since: the
+/// keys that no row of a child names, each with the commit read. It refuses nothing: the leader looks for itself where this says
+/// nothing. A COMMIT that takes no row from a table a key names reads an entry it has at hand.
+pub(crate) async fn looked(lake: &Lake, rows: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>) -> Result<BTreeMap<String, u64>> {
+    let (mut own, mut lets) = (Own::new(), false);
+    for (name, old, _) in rows.iter().filter(|(_, old, _)| old.iter().any(|b| b.num_rows() > 0)) {
+        lets |= lake.cat.meta(&table_key(name)).await?.is_some_and(|m| m.kept_for.is_some());
+    }
+    if !lets {
+        return Ok(Default::default());
+    }
+    for (name, old, new) in rows {
+        if let Some(m) = lake.cat.meta(&table_key(&name)).await?.filter(|m| m.kept_for.is_some() || holds(m)) {
+            own.insert(name, as_kept(&m, &old, &new)?);
+        }
+    }
+    let (let_go, at, mut out) = (LetGo::of(lake, own, &[]).await?, lake.visible(), BTreeMap::new());
+    for (_, k, keys) in &let_go.keys {
+        if k.referred(lake, keys, &let_go.own, at).await?.is_none() {
+            out.insert(k.mark(), at);
+        }
+    }
+    Ok(out)
+}
+
+/// The rows `own` puts in tables with enforced keys, looked up again in their parents: they were sent back, as one let a key go
+/// since (`Ack::stale`). Refused as the first look refuses a row (23503); else, per table, the commit each parent was read as of.
+pub(crate) async fn again(lake: &Lake, own: &Own) -> Result<BTreeMap<String, BTreeMap<String, u64>>> {
+    let mut out = BTreeMap::new();
+    for (name, (_, new)) in own {
+        let Some(m) = entry(lake, name).await?.filter(|m| holds(m)) else { continue };
+        let (t, mut found) = (m.rules()?, Expected::default());
+        for l in t.links.iter().filter(|l| l.enforced) {
+            let mut asked = crate::rules::links::named(&l.keys, tuples(columns_of(&t, &l.columns, new)?)?.columns().to_vec())?;
+            // (a parent row the same write puts in holds its key)
+            if let (Some((_, theirs)), Some(p)) = (own.get(&l.parent), entry(lake, &l.parent).await?) {
+                asked = filter_record_batch(&asked, &keys::absent(&asked, &columns_of(&p.rules()?, &l.keys, theirs)?, &l.keys)?)?;
+            }
+            if asked.num_rows() == 0 {
+                continue;
+            }
+            let held = crate::rules::links::look(l, asked.clone(), &mut found, &crate::defaults::Node::of_node(lake)).await?;
+            if let Some(i) = (0..held.len()).find(|&i| !(held.is_valid(i) && held.value(i))) {
+                return Err(crate::rules::links::not_present(name, l, &keys::shown(asked.columns(), i)));
+            }
+        }
+        out.insert(name.clone(), found.parents);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::Int64Array;
+
+    /// A table of `cols` (Int64 each), keyed by `key`, as an entry is made.
+    fn table(cols: &[&str], key: &[&str]) -> Arc<TableMeta> {
+        let mut m = TableMeta::with_columns(cols.iter().map(|c| (c.to_string(), "Int64".to_string())).collect());
+        m.key = key.iter().map(|k| k.to_string()).collect();
+        Arc::new(m)
+    }
+
+    /// Rows of Int64 columns, each `Some` or NULL.
+    fn rows(cols: &[(&str, Vec<Option<i64>>)]) -> RecordBatch {
+        RecordBatch::try_from_iter(cols.iter().map(|(n, v)| (*n, Arc::new(Int64Array::from(v.clone())) as datafusion::arrow::array::ArrayRef))).unwrap()
+    }
+
+    /// A swap of two keys takes none away: each is still there, moved. A NULL in one of two key columns names nothing, so
+    /// taking that row away takes no key away; a key with no NULL is taken away.
+    #[test]
+    fn let_go_takes_away_only_the_keys_no_row_still_has() -> Result<()> {
+        let m = table(&["id", "v"], &["id"]);
+        let t = m.rules()?;
+        let on = ["id".to_string()];
+        let (a, b) = (rows(&[("id", vec![Some(1), Some(2)]), ("v", vec![Some(10), Some(20)])]), rows(&[("id", vec![Some(2), Some(1)]), ("v", vec![Some(20), Some(10)])]));
+        assert!(let_go(&t, &on, &[a.clone()], &[b])?.is_none(), "a swap lets nothing go");
+        let gone = let_go(&t, &on, &[a], &[])?.expect("2 is taken away");
+        assert_eq!(gone.num_rows(), 2);
+        let m = table(&["x", "y", "v"], &["x", "y"]);
+        let t = m.rules()?;
+        let on = ["x".to_string(), "y".to_string()];
+        let nul = rows(&[("x", vec![Some(1)]), ("y", vec![None]), ("v", vec![Some(0)])]);
+        assert!(let_go(&t, &on, &[nul], &[])?.is_none(), "a NULL in one column is no key");
+        Ok(())
+    }
+
+    /// A row marked `_deleted` was not a key any more to take away: its values are not among those the table had.
+    #[test]
+    fn let_go_ignores_a_deleted_row() -> Result<()> {
+        let m = table(&["id", "_deleted"], &["id"]);
+        let t = m.rules()?;
+        let on = ["id".to_string()];
+        let gone = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1])) as datafusion::arrow::array::ArrayRef), ("_deleted", Arc::new(BooleanArray::from(vec![true])))]).unwrap();
+        assert!(let_go(&t, &on, &[gone], &[])?.is_none());
+        Ok(())
+    }
+
+    /// A key given twice in one change is kept once, its last row: of the rows a keyed table keeps, one per key.
+    #[test]
+    fn as_kept_keeps_one_row_per_key() -> Result<()> {
+        let m = table(&["id", "v"], &["id"]);
+        let new = rows(&[("id", vec![Some(1), Some(1)]), ("v", vec![Some(1), Some(2)])]);
+        let (old_out, new_out) = as_kept(&m, &[], &[new])?;
+        assert!(old_out.is_empty());
+        assert_eq!(new_out.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        Ok(())
+    }
+}

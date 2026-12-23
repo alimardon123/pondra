@@ -15670,18 +15670,20 @@ mod tests {
                 assert_eq!(got.err().map(|e| crate::codes::of(&e).to_string()), goes.then(|| "40001".to_string()), "{job}");
             }
             assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_002}]), "the second bulk write alone");
-            // (a transaction's rows, checked as they were made and sent at its COMMIT)
+            // (a transaction's rows, checked as they were made and sent at its COMMIT: a COMMIT that looked before the key went is looked at
+            // again, and the parent still holds the key, so both go in)
             for goes in [true, false] {
-                for sql in ["BEGIN", "INSERT INTO c VALUES (50, 1)"] {
+                let row = format!("INSERT INTO c VALUES ({}, 1)", if goes { 50 } else { 51 });
+                for sql in ["BEGIN", row.as_str()] {
                     in_session(&app, "held-1", sql).await.unwrap();
                 }
                 if goes {
                     let_go("let-go-3").await;
                 }
                 let got = in_session(&app, "held-1", "COMMIT").await;
-                assert_eq!(got.err().map(|e| crate::codes::of(&e).to_string()), goes.then(|| "40001".to_string()), "a transaction");
+                assert_eq!(got.err().map(|e| crate::codes::of(&e).to_string()), None::<String>, "a transaction");
             }
-            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 2}]), "the second transaction alone");
+            assert_eq!(count("SELECT count(*) AS n FROM c").await, serde_json::json!([{"n": 3}]), "both transactions");
             // (a door's numbered batch: sent back it isn't in, so that sent again it is no duplicate, and a third time it is)
             let batch = RecordBatch::try_from_iter([("id", std::sync::Arc::new(Int64Array::from(vec![60])) as ArrayRef), ("pid", std::sync::Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
             let src = crate::log::Src { producer: "door-1".into(), seq: 1, prev: None, door: true, for_table: None, by: None, keys: None };
@@ -15700,6 +15702,268 @@ mod tests {
             }
             assert_eq!(answers, ["40001", "in", "in already"]);
             assert_eq!(count("SELECT count(*) AS n FROM a").await, serde_json::json!([{"n": 20_003}]));
+            marks.abort();
+        }
+        .await
+    }
+
+    /// `child`'s FOREIGN KEYs enforced by hand, and their parents' entries saying so, in one commit, as the statement that makes one will.
+    async fn enforce(app: &crate::app::App, child: &str) {
+        use crate::store::{json, table_key, TableMeta};
+        let mut m: TableMeta = app.lake.cat.get(&table_key(child)).await.unwrap().unwrap();
+        let mut puts = std::collections::BTreeMap::new();
+        for k in m.constraints.iter_mut().filter(|k| k.is_link()) {
+            (k.enforced, k.on) = (true, Some(crate::table_record::OnViolation::Fail));
+            let parent = k.references.as_ref().unwrap().0.clone();
+            if parent != child {
+                let mut p: TableMeta = app.lake.cat.get(&table_key(&parent)).await.unwrap().unwrap();
+                p.kept_for = Some(k.id.clone());
+                puts.insert(table_key(&parent), json(&p));
+            }
+        }
+        m.kept_for = m.links().find(|k| k.references.as_ref().is_some_and(|(p, _)| p == child)).map(|k| k.id.clone()).or(m.kept_for);
+        puts.insert(table_key(child), json(&m));
+        app.lake.cat.commit(puts.into_iter().collect(), &[]).await.unwrap();
+    }
+
+    /// A refusal's 23503, as Postgres words it (asserted to be one); its words are returned.
+    fn fk_words(e: &anyhow::Error) -> String {
+        assert_eq!(crate::codes::of(e), "23503", "{e:#}");
+        format!("{e:#}")
+    }
+
+    /// A statement a node writes, as its leader's doors send it: `job` names it, so a second send of it is a duplicate.
+    async fn node_write(app: &crate::app::App, node: &crate::auth::Principal, sql: &str, job: Option<&str>) -> anyhow::Result<serde_json::Value> {
+        crate::write::on_node(app, crate::write::parse(sql).unwrap(), job.map(str::to_string), node).await
+    }
+
+    /// A parent's row goes only when no child names it: Postgres's words, each statement that takes the key away refused alike, a
+    /// statement sent twice under one job a duplicate, and the statements that take no named key away in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parents_row_goes_only_when_no_child_names_it() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            run("INSERT INTO p VALUES (1, 1), (2, 2), (3, 3), (4, 4)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO c VALUES (1, 1)").await.unwrap();
+            enforce(&app, "c").await;
+            let e = run("DELETE FROM p WHERE id = 1").await.unwrap_err();
+            assert_eq!(fk_words(&e), r#"update or delete on table "p" violates foreign key constraint "c_pid_fkey" on table "c": Key (id)=(1) is still referenced from table "c""#);
+            assert_eq!(crate::codes::about(&e), Some(&crate::codes::About::constraint("c", "c_pid_fkey")));
+            for sql in ["DELETE FROM p", "UPDATE p SET id = 9 WHERE id = 1", "MERGE INTO p USING (SELECT 1 AS k) s ON p.id = s.k WHEN MATCHED THEN DELETE"] {
+                fk_words(&run(sql).await.unwrap_err());
+            }
+            fk_words(&run_sql(&app, &node, "DELETE FROM p WHERE id = 1 RETURNING id").await.unwrap_err());
+            for sql in ["DELETE FROM p WHERE id = 1", "UPDATE p SET id = 9 WHERE id = 1"] {
+                in_session(&app, "txn-1", "BEGIN").await.unwrap();
+                let first = in_session(&app, "txn-1", sql).await;
+                let got = match first { Err(e) => Err(e), Ok(()) => in_session(&app, "txn-1", "COMMIT").await };
+                fk_words(&got.unwrap_err());
+                let _ = in_session(&app, "txn-1", "ROLLBACK").await;
+            }
+            let job = Some("job-3");
+            assert!(node_write(&app, &node, "DELETE FROM p WHERE id = 3", job).await.unwrap().get("duplicate").is_none());
+            assert_eq!(node_write(&app, &node, "DELETE FROM p WHERE id = 3", job).await.unwrap()["duplicate"], true);
+            run("UPDATE p SET v = 5").await.unwrap();
+            run("INSERT INTO p VALUES (1, 6) ON CONFLICT (id) DO UPDATE SET v = 6").await.unwrap();
+            run("DELETE FROM c").await.unwrap();
+            run("DELETE FROM p WHERE id = 1").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM c LEFT ANTI JOIN p ON p.id = c.pid WHERE c.pid IS NOT NULL").await.unwrap(), "0");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Every shape of an enforced key holds its parent: an append parent named by a UNIQUE column, a keyed parent named by a UNIQUE
+    /// column (UPDATE of it), and a text key with a quote and a backslash in it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_shape_of_an_enforced_key_holds_its_parent() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE ap (id BIGINT UNIQUE, v BIGINT)").await.unwrap();
+            run("INSERT INTO ap VALUES (1, 1), (2, 2)").await.unwrap();
+            run("CREATE TABLE ca (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES ap (id) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO ca VALUES (1, 1)").await.unwrap();
+            enforce(&app, "ca").await;
+            fk_words(&run("DELETE FROM ap WHERE id = 1").await.unwrap_err());
+            fk_words(&run("UPDATE ap SET id = 9 WHERE id = 1").await.unwrap_err());
+            run("DELETE FROM ap WHERE id = 2").await.unwrap();
+
+            run("CREATE TABLE kp (id BIGINT PRIMARY KEY, u BIGINT UNIQUE)").await.unwrap();
+            run("INSERT INTO kp VALUES (1, 7), (2, 8)").await.unwrap();
+            run("CREATE TABLE kc (id BIGINT PRIMARY KEY, uu BIGINT REFERENCES kp (u) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO kc VALUES (1, 7)").await.unwrap();
+            enforce(&app, "kc").await;
+            fk_words(&run("UPDATE kp SET u = 9 WHERE id = 1").await.unwrap_err());
+            run("UPDATE kp SET id = 3 WHERE id = 2").await.unwrap(); // (the key's column is not set: nothing to look for)
+            run("UPDATE kp SET u = 9 WHERE id = 3").await.unwrap();
+
+            run("CREATE TABLE tp (id BIGINT PRIMARY KEY, t VARCHAR UNIQUE)").await.unwrap();
+            run(r"INSERT INTO tp VALUES (1, 'it''s a\b')").await.unwrap();
+            run("CREATE TABLE tc (id BIGINT PRIMARY KEY, tt VARCHAR REFERENCES tp (t) NOT ENFORCED)").await.unwrap();
+            run(r"INSERT INTO tc VALUES (1, 'it''s a\b')").await.unwrap();
+            enforce(&app, "tc").await;
+            fk_words(&run("DELETE FROM tp WHERE id = 1").await.unwrap_err());
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM ca LEFT ANTI JOIN ap ON ap.id = ca.pid").await.unwrap(), "0");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A table that names itself empties in one statement, and rows that name each other go together.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_that_names_itself_empties_in_one_statement() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, up BIGINT REFERENCES t (id) NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO t VALUES (1, 1), (2, 1), (3, 2)").await.unwrap();
+            enforce(&app, "t").await;
+            fk_words(&run("DELETE FROM t WHERE id = 1").await.unwrap_err());
+            run("DELETE FROM t").await.unwrap();
+            run("INSERT INTO t VALUES (1, 1), (2, 1), (3, 2)").await.unwrap();
+            run("UPDATE t SET id = id + 10, up = up + 10").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM t").await.unwrap(), "3");
+            run("DELETE FROM t").await.unwrap();
+            run("INSERT INTO t VALUES (1, 2), (2, 1)").await.unwrap();
+            run("DELETE FROM t").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM t").await.unwrap(), "0");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A parent of more rows than row locks are taken for is checked by its leader: refused with one child, gone without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn more_rows_than_locks_are_taken_for_are_checked_by_the_leader() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            let n = crate::locks::LOCK_MAX + 1;
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            node_write(&app, &node, &format!("INSERT INTO p SELECT range AS id FROM range({n})"), None).await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO c VALUES (1, 5)").await.unwrap();
+            enforce(&app, "c").await;
+            fk_words(&run("DELETE FROM p").await.unwrap_err());
+            run("DELETE FROM c").await.unwrap();
+            run("DELETE FROM p").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap(), "0");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A transaction's statement is refused where Postgres refuses it, at the statement, so a SAVEPOINT takes it back; a child deleted
+    /// with its parent in one transaction goes in; a child made in the transaction that deletes its parent is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_statement_is_refused_where_postgres_refuses_it() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2), (3)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap();
+            run("INSERT INTO c VALUES (1, 1), (2, 3)").await.unwrap();
+            enforce(&app, "c").await;
+            let s = "txn-5";
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "SAVEPOINT a").await.unwrap();
+            fk_words(&in_session(&app, s, "DELETE FROM p WHERE id = 1").await.unwrap_err());
+            in_session(&app, s, "ROLLBACK TO a").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap(), "3");
+
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "DELETE FROM c WHERE id = 2").await.unwrap();
+            in_session(&app, s, "DELETE FROM p WHERE id = 3").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO p VALUES (4)").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (4, 4)").await.unwrap();
+            fk_words(&in_session(&app, s, "DELETE FROM p WHERE id = 4").await.unwrap_err());
+            let _ = in_session(&app, s, "ROLLBACK").await;
+
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "DELETE FROM p WHERE id = 2").await.unwrap();
+            fk_words(&in_session(&app, s, "INSERT INTO c VALUES (5, 2)").await.unwrap_err());
+            let _ = in_session(&app, s, "ROLLBACK").await;
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap(), "3");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A COMMIT looks again at what came since it read: a child that came after the transaction deleted its parent is refused at the
+    /// COMMIT, a parent deleted after the transaction's child is refused there, and a parent put back before the COMMIT is no refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commit_looks_again_at_what_came_since() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2), (3), (4)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)").await.unwrap();
+            enforce(&app, "c").await;
+            in_session(&app, "a", "BEGIN").await.unwrap();
+            in_session(&app, "a", "DELETE FROM p WHERE id = 2").await.unwrap();
+            run("INSERT INTO c VALUES (5, 2)").await.unwrap();
+            fk_words(&in_session(&app, "a", "COMMIT").await.unwrap_err());
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p WHERE id = 2").await.unwrap(), "1", "the parent stays");
+
+            in_session(&app, "b", "BEGIN").await.unwrap();
+            in_session(&app, "b", "INSERT INTO c VALUES (6, 3)").await.unwrap();
+            run("DELETE FROM p WHERE id = 3").await.unwrap();
+            fk_words(&in_session(&app, "b", "COMMIT").await.unwrap_err());
+
+            in_session(&app, "d", "BEGIN").await.unwrap();
+            in_session(&app, "d", "INSERT INTO c VALUES (7, 4)").await.unwrap();
+            run("DELETE FROM p WHERE id = 4").await.unwrap();
+            run("INSERT INTO p VALUES (4)").await.unwrap(); // (put back before the COMMIT: the child names it)
+            in_session(&app, "d", "COMMIT").await.unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A child's write and its parent's delete raced key by key never both land: each answer is in, 23503 or 40001, and at the end
+    /// the children that were acknowledged are there, the parents acknowledged gone are gone, and no child names a parent that is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_childs_insert_and_its_parents_delete_never_both_land() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p SELECT range + 1 AS id FROM range(200)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p NOT ENFORCED)", None).await.unwrap();
+            enforce(&app, "c").await;
+            let (mut kids, mut gone) = (0i64, 0i64);
+            for k in 1..=200i64 {
+                let (child, parent) = (format!("INSERT INTO c VALUES ({k}, {k})"), format!("DELETE FROM p WHERE id = {k}"));
+                let (a, b) = tokio::join!(node_write(&app, &node, &child, None), node_write(&app, &node, &parent, None));
+                let code = |r: &anyhow::Result<serde_json::Value>| r.as_ref().err().map(|e| crate::codes::of(e).to_string());
+                let (ca, cb) = (code(&a), code(&b));
+                for got in [&ca, &cb].into_iter().flatten() {
+                    assert!(got == "23503" || got == "40001", "{k}: {got}");
+                }
+                assert!(!(ca.as_deref() == Some("23503") && cb.as_deref() == Some("23503")), "{k}: both refused");
+                assert!(!(a.is_ok() && b.is_ok()), "{k}: a child and its parent's delete both went in");
+                kids += a.is_ok() as i64;
+                gone += b.is_ok() as i64;
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM c").await.unwrap(), kids.to_string());
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p").await.unwrap(), (200 - gone).to_string());
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM c LEFT ANTI JOIN p ON p.id = c.pid").await.unwrap(), "0");
             marks.abort();
         }
         .await

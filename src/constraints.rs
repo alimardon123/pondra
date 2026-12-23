@@ -1071,13 +1071,21 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     }
     // (a keyed table views kept from each change follow: the rows of its batch's keys, which its rows replace and the views take
     // back, `change::appends`: keyed views B3. Looked up before the lock, brought up to it from the log since: `txn::replaced_since`)
-    let mut old = vec![];
-    if meta.taken_back && !meta.key.is_empty() && batch.num_rows() > 0 {
-        old = crate::txn::replaced_since(lake, table, &meta.logical_ref(), &batch, found).await?;
-        if old.iter().any(|b| b.num_rows() > 0) {
-            crate::views::can_follow(lake, table).await?;
-            if let Some(v) = crate::views::filling(lake, table).await? {
-                return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
+    // (and one whose enforced UNIQUE a FOREIGN KEY names: the values its rows take away are looked for below)
+    let keeps = meta.kept_for.is_some() && meta.enforced();
+    let (mut old, mut own) = (vec![], crate::links::Own::new());
+    if (meta.taken_back || keeps) && !meta.key.is_empty() && batch.num_rows() > 0 {
+        let replaced = crate::txn::replaced_since(lake, table, &meta.logical_ref(), &batch, found).await?;
+        if keeps {
+            own.insert(table.to_string(), crate::links::as_kept(&meta, &replaced, std::slice::from_ref(&batch))?);
+        }
+        if meta.taken_back {
+            old = replaced;
+            if old.iter().any(|b| b.num_rows() > 0) {
+                crate::views::can_follow(lake, table).await?;
+                if let Some(v) = crate::views::filling(lake, table).await? {
+                    return Err(crate::codes::coded("40001", format!("could not serialize access: materialized view {v} is still being filled from {table}'s rows: send them again once it is (in a moment)")));
+                }
             }
         }
     }
@@ -1090,23 +1098,38 @@ async fn append(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: Reco
     table_append.src = src;
     table_append.also = also; // (its checks' counts and rows left out: with its rows, out with them if a duplicate)
     table_append.rules = crate::log::Against::read_at(by.parents.clone()); // (as of which commits its node read them: `Part::parents`)
-    let answer = match crate::change::submit(lake, seq, &pending).await? {
+    // (the keys it takes from a table that enforced FOREIGN KEYs name: refused while a row names one; a child's rows that came
+    // since send it back to look again, as a flush's `children` says)
+    let let_go = crate::links::LetGo::of(lake, own, &[]).await?;
+    let seen = lake.visible();
+    let_go.check(lake, seen, &Default::default()).await?;
+    let with = |seen: u64| crate::change::With { children: let_go.read(seen), lets_go: let_go.parents(), ..Default::default() };
+    let mut outcome = crate::change::submit_with(lake, seq, &pending, &with(seen)).await?;
+    if crate::change::overtaken(&outcome) {
+        // (a child took rows since: looked for among them, the next ones waiting)
+        let _paused = seq.pause(&let_go.children()).await?;
+        let now = lake.visible();
+        let_go.check(lake, now, &let_go.marks(seen)).await?;
+        outcome = crate::change::submit_with(lake, seq, &pending, &with(now)).await?;
+    }
+    let answer = match outcome {
         Outcome::Acks(acks) => acks.first().copied(),
         Outcome::Retry(retried) => retried.iter().find(|(i, _)| *i == 0).map(|(_, a)| *a),
         Outcome::Refused(why) => bail!(why),
     };
     let ack = answer.ok_or_else(|| anyhow::anyhow!("no answer from the sequencer for {table}"))?;
     ensure!(!ack.gone, "no table {table}"); // (renamed or dropped as it was sent)
-    if ack.stale {
+    if ack.stale || ack.behind {
         return Err(crate::codes::coded("40001", crate::log::stale(table))); // (sent back: answered as written, its rows would be lost)
     }
     Ok(ack)
 }
 
 /// The SQLSTATEs a checked append's leader answers with: the errors `leader` raises (a duplicate, a
-/// CHECK, NOT NULL, an enum label, a table gone, a conflict). Any other code is read back from the
+/// CHECK, NOT NULL, an enum label, a table gone, a conflict, a parent's key a child names (23503), a feature refused by name
+/// (0A000)). Any other code is read back from the
 /// leader's words, as `codes::of` reads them there.
-const ANSWERS: [&str; 6] = ["23505", "23514", "23502", "22P02", "42P01", "40001"];
+const ANSWERS: [&str; 8] = ["23505", "23514", "23502", "22P02", "42P01", "40001", "23503", "0A000"];
 
 /// A checked append to the leader over HTTP (`/cluster/checked`). A refusal is the leader's own words
 /// with the SQLSTATE its `x-pondra-sqlstate` header carries (`server::E` writes it), so a client on

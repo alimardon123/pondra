@@ -2743,8 +2743,8 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
             OnViolation::Drop => {}
         }
     }
-    if !read.nothing() {
-        w.checked.add(read)?;
+    if !seen.nothing() {
+        w.checked.add(seen)?;
     }
     Ok(())
 }
@@ -4450,6 +4450,21 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     // locks make two nodes' INSERTs of one new key wait for each other (`txn::autocommit_as`).
     let keyed = meta.as_ref().is_some_and(|m| !m.key.is_empty());
     let key_insert = matches!(stmt, Stmt::Insert(..)) && stored.as_ref().is_some_and(|m| m.key_checked());
+    // (it takes a key from a table that an enforced FOREIGN KEY names: a transaction of its own, whose COMMIT looks for the rows that
+    // name it, `links`. More rows than row locks are taken for: its leader's, as below)
+    if keyed && stored.as_ref().is_some_and(|m| crate::links::takes(m, &stmt)) {
+        if named && sent(lake, &job).await? {
+            return Ok(j!({"duplicate": true})); // (in already, before a key named the table)
+        }
+        let sql = stmt.change_sql().context("no SQL for the change")?;
+        return match Box::pin(crate::txn::narrow(crate::txn::alone(app, &sql, stmt, named.then(|| job.clone()), files, by))).await {
+            Err(e) if e.is::<crate::locks::Wide>() && !crate::returning::asked() => {
+                let stmt = parse(&sql).context("not a write")?;
+                by_leader(app, stmt, sql, job, files, by).await
+            }
+            out => out,
+        };
+    }
     if (keyed && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) || key_insert {
         return match Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, crate::txn::Job { id: &job, named }, by))).await {
             // (more rows than row locks are taken for: its leader's, as an append table's. One whose RETURNING wants its rows

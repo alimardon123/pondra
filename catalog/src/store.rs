@@ -996,6 +996,11 @@ pub struct TableMeta {
     /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,
+    /// The id of the last enforced FOREIGN KEY made that names this table: a write that takes a row or a key of it away looks
+    /// for the rows that name it (`links`). The one thing asked of a table no key names. One of the ids a write's rows are held
+    /// to (`rule_ids`), so a write worked out before the key came is sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_for: Option<String>,
     /// Not the lake's: files outside it a query reads as a table (`ext.rs`). In the catalog, a table whose versions another
     /// table format keeps (I9: `CREATE TABLE … USING iceberg`): the format's current metadata, its `urls[0]`; such an entry
     /// has no files and no log rows of its own (`kept_by`).
@@ -1639,7 +1644,7 @@ impl TableMeta {
     pub fn links(&self) -> impl Iterator<Item = &crate::table_record::Constraint> { self.constraints.iter().filter(|c| c.is_link()) }
 
     /// The ids a write's rows are held to: EXPECT's, then each link's, then its last filled column's (`Table::rule_ids`).
-    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()) }
+    pub fn rule_ids(&self) -> impl Iterator<Item = &str> { self.expect.iter().map(|e| e.id.as_str()).chain(self.links().map(|c| c.id.as_str())).chain(self.filled.as_deref()).chain(self.kept_for.as_deref()) }
 
     /// What a row must be to be written at all, as one number: the CHECKs' conditions and the columns that are NOT NULL, which
     /// have no ids of their own (`rule_ids`). 0 with none.
@@ -1714,6 +1719,7 @@ impl TableMeta {
                 })
                 .collect(),
             filled: self.filled.clone(),
+            kept_for: self.kept_for.clone(),
         })
     }
 
@@ -7304,6 +7310,12 @@ pub(crate) mod tests {
         assert_eq!(t.unique, [("orders_code_key".to_string(), vec!["code".to_string()])]);
         assert_eq!(t.checks, [("orders_total_check".to_string(), "total >= 0".to_string())]);
         assert!(t.column("gone").is_none() && t.marker("_deleted") && !t.marker("total"));
+        // (the key an enforced FOREIGN KEY makes is the table's, and a table no key names has none)
+        let mut kept = with_rules();
+        kept.kept_for = Some("fk1".into());
+        assert_eq!(kept.to_rules()?.kept_for.as_deref(), Some("fk1"));
+        assert_eq!(t.kept_for, None);
+        assert!(!serde_json::to_string(&m)?.contains("kept_for"), "an entry without one writes none");
         for c in &t.columns {
             assert_eq!(l.fields().not_null.contains(&c.name), c.not_null, "{}", c.name);
             assert_eq!(l.fields().defaults.get(&c.name).cloned(), c.default, "{}", c.name);

@@ -3411,7 +3411,7 @@ pub(crate) async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collecti
 }
 
 /// The tables whose links name `name` (the `t/` keys of `reader_keys`).
-async fn linked(lake: &Lake, name: &str) -> Result<Vec<String>> {
+pub(crate) async fn linked(lake: &Lake, name: &str) -> Result<Vec<String>> {
     Ok(reader_keys(lake, name).await?.iter().filter_map(|k| k.strip_prefix("t/")).map(str::to_string).collect())
 }
 

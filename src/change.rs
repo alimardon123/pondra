@@ -1626,27 +1626,39 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 #[allow(clippy::too_many_arguments)]
 async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, read: Option<u64>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, looked: Looked, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
     let producer = format!("sql:{job}");
+    // (the keys it takes from a table that enforced FOREIGN KEYs name: refused while a row names one)
+    let own: crate::links::Own = match meta.kept_for.is_some() && old.iter().any(|b| b.num_rows() > 0) {
+        true => [(table.to_string(), crate::links::as_kept(meta, &old, &new)?)].into(),
+        false => crate::links::Own::new(),
+    };
     let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, looked, made_for, by).await?;
     carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;
     read_at(&mut pending, table, found.parents.clone());
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
-    let as_of = |at: Option<u64>| With { read: at.map(|at| (table.to_string(), at)).into_iter().collect(), ..Default::default() };
-    let mut outcome = submit_with(lake, seq, &pending, &as_of(read)).await?;
-    if let (true, Some(at)) = (overtaken(&outcome), read) {
+    let let_go = crate::links::LetGo::of(lake, own, &[]).await?;
+    let seen = lake.visible();
+    let_go.check(lake, seen, &Default::default()).await?;
+    let as_of = |at: Option<u64>, seen: u64| With { read: at.map(|at| (table.to_string(), at)).into_iter().collect(), children: let_go.read(seen), lets_go: let_go.parents(), ..Default::default() };
+    let mut outcome = submit_with(lake, seq, &pending, &as_of(read, seen)).await?;
+    if overtaken(&outcome) && (read.is_some() || !let_go.is_empty()) {
         // (the rows that came are of other keys nearly always, and the change stands as if made before them: written with the
-        // doors' next ones waiting, no longer than this look and its commit. A stop that waited for it stops it here)
+        // doors' next ones waiting, no longer than this look and its commit. A stop that waited for it stops it here. Or rows came
+        // into a child that a look for a key's rows reads from the log, which sends the change back to look again)
         crate::landing::goes_on().await;
-        let _paused = seq.pause(&[table.to_string()]).await?;
+        let _paused = seq.pause(&[vec![table.to_string()], let_go.children()].concat()).await?;
         let now = lake.visible();
-        let mine = pending.iter().filter(|a| a.table == table).map(|a| &a.batch);
-        if meta.key.is_empty() || crate::txn::written_since(lake, table, &meta.logical_ref(), at, mine).await? {
-            return Err(Overtaken(table.to_string()).into());
+        if let Some(at) = read {
+            let mine = pending.iter().filter(|a| a.table == table).map(|a| &a.batch);
+            if meta.key.is_empty() || crate::txn::written_since(lake, table, &meta.logical_ref(), at, mine).await? {
+                return Err(Overtaken(table.to_string()).into());
+            }
         }
-        outcome = submit_with(lake, seq, &pending, &as_of(Some(now))).await?;
+        let_go.check(lake, now, &let_go.marks(seen)).await?;
+        outcome = submit_with(lake, seq, &pending, &as_of(read.map(|_| now), now)).await?;
     }
-    if matches!(&outcome, Outcome::Acks(a) if a.iter().any(|a| a.stale)) {
+    if sent_back(&outcome) {
         return Err(Overtaken(table.to_string()).into()); // (a parent let a key go since the rows read it: `run_locked_body` works it out once more)
     }
     Ok(match landed(&outcome, || format!("could not serialize the change of {table}: the table changed as it was written. Run it again"))? {
@@ -1657,6 +1669,9 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 
 /// Did a loading door's rows come into a table this flush's checks read, so that none of it was written (`Flush::read`)?
 pub(crate) fn overtaken(outcome: &Outcome) -> bool { matches!(outcome, Outcome::Acks(acks) if acks.iter().any(|a| a.behind)) }
+
+/// Were its rows sent back, as a parent let a key go since they looked (`Ack::stale`)?
+pub(crate) fn sent_back(outcome: &Outcome) -> bool { matches!(outcome, Outcome::Acks(acks) if acks.iter().any(|a| a.stale)) }
 
 /// What the sequencer said of a change's flush, which it writes whole or not at all (`Flush::checked`): written now (false), or
 /// in already, by an earlier send of it (true). Else none of it was written, and it says so: a table it writes went, moved a
@@ -1688,6 +1703,10 @@ pub struct With {
     pub swaps: Vec<(String, String)>,
     /// The tables whose rows its checks read, and the commit they read each at (`Flush::read`).
     pub read: BTreeMap<String, u64>,
+    /// What it looked in for rows that name a key it takes away, and the tables it takes one from (`links`: `Flush::children`,
+    /// `Flush::lets_go`).
+    pub children: BTreeMap<String, u64>,
+    pub lets_go: Vec<String>,
 }
 
 /// `submit`, with what a transaction's commit writes beside its rows.
@@ -1712,9 +1731,9 @@ async fn queue_with_body(lake: &Lake, seq: &Sequencer, pending: &[Append], with:
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;
-    let With { defined, puts, deletes, swaps, read } = with;
+    let With { defined, puts, deletes, swaps, read, children, lets_go } = with;
     let flush = crate::log::pack_as(lake, pending, defined).await?;
-    seq.enqueue(crate::log::Flush { checked: true, defined: defined.clone(), puts: puts.clone(), deletes: deletes.clone(), swaps: swaps.clone(), read: read.clone(), hold, ..flush }).await
+    seq.enqueue(crate::log::Flush { checked: true, defined: defined.clone(), puts: puts.clone(), deletes: deletes.clone(), swaps: swaps.clone(), read: read.clone(), children: children.clone(), lets_go: lets_go.clone(), hold, ..flush }).await
 }
 
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):
@@ -1799,9 +1818,6 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     Ok((pending, (replaced, added, inserted)))
 }
 
-/// A change's appends (`pending`, as `appends` made them) with the rows its checks' findings make (`also`: `views::table_checked`),
-/// on its table's append, which commits them once (`Append::also`): an empty one under the change's producer (`producer`, seq
-/// 1) when every row was left out.
 /// The parents a leader's own rows of `table` read as of (`found.parents`): their append says so, as a node's rows do (`Part::parents`).
 pub(crate) fn read_at(pending: &mut [Append], table: &str, parents: BTreeMap<String, u64>) {
     if let Some(a) = pending.iter_mut().find(|a| a.table == table) {
@@ -1809,6 +1825,9 @@ pub(crate) fn read_at(pending: &mut [Append], table: &str, parents: BTreeMap<Str
     }
 }
 
+/// A change's appends (`pending`, as `appends` made them) with the rows its checks' findings make (`also`: `views::table_checked`),
+/// on its table's append, which commits them once (`Append::also`): an empty one under the change's producer (`producer`, seq
+/// 1) when every row was left out.
 pub(crate) fn carry(pending: &mut Vec<Append>, table: &str, meta: &TableMeta, producer: &str, also: Vec<(String, RecordBatch)>, by: Option<&crate::log::By>) -> Result<()> {
     if also.is_empty() {
         return Ok(());
