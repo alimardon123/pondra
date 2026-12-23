@@ -30,15 +30,16 @@ ADR-094 gave a one-off writer a catalog it reads as a reader does, and a log it 
 
 ## Consequences
 
-Measured against a simulated bucket with 197 ms a write and 100 ms a read, each program a new process, the lake left cleanly (`before` is main with ADR-094):
+Measured against a simulated bucket with 197 ms a write and 100 ms a read, each program a new process, the lake left cleanly (`Before` is the program before ADR-094 and this one):
 
 | | Before | Now |
 |---|---|---|
-| A server's start and its first read | 2.5 s, 56 requests | 0.9 to 1.0 s, 20 requests |
-| A server's start and its first INSERT | 2.5 to 2.9 s, 55 to 59 | 1.0 to 1.2 s, 21 to 24 |
-| The library in a program, first read | 2.4 to 3.0 s, 43 to 57 | 1.0 s, 21 to 23 |
-| The library in a program, one INSERT | 2.9 s, 58 | 1.1 s, 20 |
-| The library in a program, until it has ended | 5.3 to 6.9 s, 85 to 129 | 1.8 s, 26 to 28 |
-| `pondra sql`, one INSERT | 1.9 s, 25 | 1.3 s, 18 |
+| A server's start and its first read | 2.8 to 2.9 s, 71 to 75 requests | 0.9 to 1.0 s, 20 requests |
+| A server's start and its first INSERT | 3.1 to 3.3 s, 82 to 85 | 1.0 to 1.2 s, 21 to 24 |
+| A server's start, one read and its stop | 6.6 s, 134 to 138 | 1.8 to 2.0 s, @@SRV@@ |
+| The library in a program, first read | 2.3 to 2.5 s, 39 to 41 | 1.0 s, 21 to 23 |
+| The library in a program, one INSERT | 3.0 s, 62 to 65 | 1.1 s, 20 to 21 |
+| The library in a program, one INSERT and its end | 6.2 to 6.4 s, 121 to 123 | 1.8 s, 27 to 28 |
+| `pondra sql`, one INSERT | 4.6 to 4.7 s, 44 to 49 (ADR-094: 1.9 s, 25) | 1.3 s, 18 to 19 |
 
 A lake whose leader was killed starts as before. A node that a second one follows opens the store then, a few seconds after its start. The sim tests for this are `a_node_starts_on_the_log_of_a_lake_left_cleanly`, `a_node_that_is_followed_opens_the_store_and_its_followers_read_every_commit`, `a_node_that_started_light_and_was_killed_loses_nothing` and `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`.
