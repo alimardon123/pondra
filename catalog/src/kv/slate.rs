@@ -36,12 +36,18 @@ fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bo
     Box::pin(async move { Ok(Arc::new(Writer::open(store, &lake, cache_dir, local, node).await?) as Arc<dyn Kv>) })
 }
 
-fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+fn open_reader(store: Store, streamed: bool, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
     Box::pin(async move {
         // (a reader of one view, which never polls, reads the catalog's snapshot and the log after it: three requests, and
         // one a log file since, where SlateDB's open is about 25, mostly one after another)
         if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
             if let Some(kv) = super::snapshot::opened(&store).await {
+                return Ok(kv);
+            }
+        }
+        // (a reader that lives follows the log by itself, and asks the bucket for the next file only: `log_reader`)
+        if !streamed && poll < crate::store::READER_ONE_SNAPSHOT {
+            if let Some(kv) = log_reader::open(store.clone(), folder, cache_dir.clone(), poll).await {
                 return Ok(kv);
             }
         }
@@ -287,6 +293,7 @@ pub(crate) struct Writer {
 /// A follower's view of the bucket: SlateDB's reader, which follows the manifest and never writes.
 pub(crate) struct Reader {
     r: DbReader,
+    streamed: bool, // whether its view leaves the log out (`ahead` is for that only)
     /// The whole catalog at a commit the store's manifest doesn't have yet, read from its snapshot and its log (`Kv::ahead`), with
     /// that commit: every read is answered from it until the manifest has the commit.
     pub(super) ahead: Mutex<Option<(u64, Arc<dyn Kv>)>>,
@@ -346,7 +353,7 @@ impl Reader {
         let (cache, blocks) = caches();
         let wal = WholeWal::over(store);
         let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
-        Ok(Reader { r, ahead: Mutex::new(None), blocks, wal, tasks: tokio::runtime::Handle::current() })
+        Ok(Reader { r, streamed, ahead: Mutex::new(None), blocks, wal, tasks: tokio::runtime::Handle::current() })
     }
 
     /// What answers a read now, where that isn't the store's manifest (`ahead`).
@@ -469,6 +476,10 @@ impl Kv for Reader {
     }
 
     async fn ahead(&self) -> Result<(), Error> {
+        // (a view that reads the log has what the bucket has: nothing to move to)
+        if !self.streamed {
+            return Ok(());
+        }
         let Some(all) = super::snapshot::opened(&self.wal.store).await else { return Ok(()) };
         let c = commit_of(all.get("c", false).await?)?;
         let mut ahead = self.ahead.lock().unwrap();

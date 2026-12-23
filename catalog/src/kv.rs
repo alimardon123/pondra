@@ -35,7 +35,7 @@ pub(crate) const STORES: &[Backend] = &[
 pub(crate) struct Backend {
     pub name: &'static str,
     pub writer: fn(crate::store::Store, String, Option<std::path::PathBuf>, bool, Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
-    pub reader: fn(crate::store::Store, bool, Option<std::path::PathBuf>, std::time::Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
+    pub reader: fn(crate::store::Store, bool, bool, Option<std::path::PathBuf>, std::time::Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
     pub view: fn(crate::store::Store, Option<Listed>) -> BoxFuture<'static, Option<View>>,
     pub fenced: &'static str,
 }
@@ -120,9 +120,10 @@ pub(crate) async fn leader(view: Option<View>, store: crate::store::Store, lake:
     }
 }
 
-/// The catalog's store as a follower or a reader opens it.
-pub(crate) async fn reader(store: crate::store::Store, streamed: bool, cache_dir: Option<std::path::PathBuf>, poll: std::time::Duration) -> Result<Arc<dyn Kv>, Error> {
-    (backend(DEFAULT)?.reader)(store, streamed, cache_dir, poll).await
+/// The catalog's store as a follower or a reader opens it. `folder`: the lake is a folder (or served from another machine's), where
+/// a reader's look at the log costs nothing (`kv::slate::log_reader`).
+pub(crate) async fn reader(store: crate::store::Store, streamed: bool, folder: bool, cache_dir: Option<std::path::PathBuf>, poll: std::time::Duration) -> Result<Arc<dyn Kv>, Error> {
+    (backend(DEFAULT)?.reader)(store, streamed, folder, cache_dir, poll).await
 }
 
 /// Does `text` (an error's words, as a guest reads them in a node's answer) say a writer was fenced out: `FENCED`, or a

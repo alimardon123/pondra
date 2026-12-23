@@ -53,7 +53,7 @@ fn open_writer(store: Store, _: String, _: Option<std::path::PathBuf>, _: bool, 
     Box::pin(async move { Ok(Arc::new(Log::writer(store).await?) as Arc<dyn Kv>) })
 }
 
-fn open_reader(store: Store, _: bool, _: Option<std::path::PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+fn open_reader(store: Store, _: bool, _: bool, _: Option<std::path::PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
     Box::pin(async move { Ok(Arc::new(Log::reader(store, poll).await?) as Arc<dyn Kv>) })
 }
 

@@ -312,10 +312,17 @@ fn close_after(open: tokio::task::JoinHandle<anyhow::Result<Arc<store::Lake>>>) 
 }
 
 impl Beside {
-    fn start(dir: &str, guest: Option<Guest>, here: &Arc<crate::node_state::NodeState>) -> Beside {
-        Beside(matches!(guest, Some(Guest::Reads)).then(|| {
+    /// `reader`: a node that lives and only reads (no handover), which opens its lake here too, polled as a reader is
+    /// (`READER_POLL`): a guest that reads polls never, for its one statement (`READER_ONE_SNAPSHOT`).
+    fn start(dir: &str, guest: Option<Guest>, reader: bool, here: &Arc<crate::node_state::NodeState>) -> Beside {
+        let poll = match guest {
+            Some(Guest::Reads) => Some(store::READER_ONE_SNAPSHOT),
+            None if reader => Some(store::READER_POLL),
+            _ => None,
+        };
+        Beside(poll.map(|poll| {
             let (dir, here) = (dir.to_string(), here.clone());
-            crate::spawns::untracked(async move { store::Lake::open_polled(&dir, false, false, store::READER_ONE_SNAPSHOT, here).await })
+            crate::spawns::untracked(async move { store::Lake::open_polled(&dir, false, false, poll, here).await })
         }))
     }
 
@@ -415,9 +422,9 @@ impl Node {
         if guest == Some(Guest::Writes) && here.reaches.of(&dir).is_some_and(|r| r.read_only) {
             return Err(crate::write::read_only_refused(&dir));
         }
-        // (a guest that reads begins its lake's open here, beside the term look: the look and the open are each requests to
-        // the bucket, and the start waits for the later of them, not for both in turn)
-        let mut beside = Beside::start(&dir, guest, &here);
+        // (a guest that reads, or a node that lives and only reads, begins its lake's open here, beside the term look: the look and
+        // the open are each requests to the bucket, and the start waits for the later of them, not for both in turn)
+        let mut beside = Beside::start(&dir, guest, start.reader && handover.is_none(), &here);
         let found = handover.as_ref().is_some_and(|h| h.beside == crate::lifecycle::Beside::Follow);
         let (cluster, view) = match guest {
             None => cluster::Cluster::join(&store, &dir, &addr, start.reader, !store::served(&dir), serve_store, found, here.clone()).await?,
