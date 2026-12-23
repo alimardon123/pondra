@@ -17674,6 +17674,417 @@ mod tests {
         .await
     }
 
+    /// A DEFERRABLE key is kept and shown as it was said, in each form: CREATE TABLE, ADD CONSTRAINT and ADD COLUMN each keep
+    /// `condeferrable` and `condeferred`, and `pg_get_constraintdef` writes the clause back. SHOW CREATE TABLE makes the table again with
+    /// the same constraints, ids aside. INITIALLY DEFERRED without DEFERRABLE is 42601. ALTER CONSTRAINT takes effect from the next
+    /// transaction: a key that waits is put back to NOT DEFERRABLE under a new id, so an orphan kept before that is 40001 at COMMIT, and
+    /// one kept before a change to DEFERRABLE INITIALLY IMMEDIATE is 23503 at COMMIT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferrable_key_is_kept_and_shown() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2)").await.unwrap();
+            // (each form of a key that may wait: in CREATE TABLE, ADD CONSTRAINT and ADD COLUMN, and a plain one beside them)
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("CREATE TABLE d (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT kd REFERENCES p DEFERRABLE)").await.unwrap();
+            run("CREATE TABLE e (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT ke REFERENCES p)").await.unwrap();
+            run("CREATE TABLE r (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT kr REFERENCES p ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("CREATE TABLE a (id BIGINT PRIMARY KEY, pid BIGINT)").await.unwrap();
+            run("ALTER TABLE a ADD CONSTRAINT ka FOREIGN KEY (pid) REFERENCES p (id) DEFERRABLE INITIALLY DEFERRED").await.unwrap();
+            run("ALTER TABLE a ADD COLUMN qid BIGINT CONSTRAINT kq REFERENCES p DEFERRABLE INITIALLY DEFERRED").await.unwrap();
+            // (the catalog's flags and the clause each key's definition writes: `DEFERRABLE INITIALLY DEFERRED`, `DEFERRABLE`, nothing)
+            let told = run_sql(&app, &node, "SELECT conname, condeferrable, condeferred, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE contype = 'f' ORDER BY conname").await.unwrap();
+            let lines: Vec<&str> = told.lines().collect();
+            assert!(lines.iter().any(|l| l.starts_with("k true true ") && l.ends_with("DEFERRABLE INITIALLY DEFERRED")), "{told}");
+            assert!(lines.iter().any(|l| l.starts_with("kd true false ") && l.ends_with("DEFERRABLE")), "{told}");
+            assert!(lines.iter().any(|l| l.starts_with("ke false false ") && !l.contains("DEFERRABLE")), "{told}");
+            assert!(lines.iter().any(|l| l.starts_with("kr true true ") && l.contains("ON DELETE RESTRICT") && l.ends_with("DEFERRABLE INITIALLY DEFERRED")), "{told}");
+            assert!(lines.iter().any(|l| l.starts_with("ka true true ") && l.ends_with("DEFERRABLE INITIALLY DEFERRED")), "{told}");
+            assert!(lines.iter().any(|l| l.starts_with("kq true true ") && l.ends_with("DEFERRABLE INITIALLY DEFERRED")), "{told}");
+            // (SHOW CREATE TABLE makes c again: the same constraints, but for their ids, which are new)
+            let shown = run_sql(&app, &node, "SHOW CREATE TABLE c").await.unwrap();
+            assert!(shown.contains("DEFERRABLE INITIALLY DEFERRED"), "{shown}");
+            let before = kept_constraints(&app, "c").await;
+            run("DROP TABLE c").await.unwrap();
+            run_sql(&app, &node, &shown).await.unwrap_or_else(|e| panic!("{shown}: {e:#}"));
+            assert_eq!(kept_constraints(&app, "c").await, before, "the same entry, but for ids");
+            // (INITIALLY DEFERRED for a key that can't be deferred is 42601)
+            refused(run("CREATE TABLE z (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT kz REFERENCES p NOT DEFERRABLE INITIALLY DEFERRED)").await, "42601");
+
+            // (ALTER CONSTRAINT from the next transaction on: e's plain key waits for COMMIT, and its orphan is 23503 there)
+            run("ALTER TABLE e ALTER CONSTRAINT ke DEFERRABLE INITIALLY DEFERRED").await.unwrap();
+            in_session(&app, "ke-1", "BEGIN").await.unwrap();
+            in_session(&app, "ke-1", "INSERT INTO e VALUES (1, 9)").await.unwrap(); // (no p 9: it waits)
+            fk_words(&in_session(&app, "ke-1", "COMMIT").await.unwrap_err());
+            assert_eq!(count_of(&app, "e").await, "0", "the COMMIT took the whole transaction back");
+
+            // (a transaction keeps an orphan of c's key, which waits; another session makes the key NOT DEFERRABLE: COMMIT is 40001)
+            in_session(&app, "kc-1", "BEGIN").await.unwrap();
+            in_session(&app, "kc-1", "INSERT INTO c VALUES (10, 9)").await.unwrap();
+            run("ALTER TABLE c ALTER CONSTRAINT k NOT DEFERRABLE").await.unwrap();
+            refused(in_session(&app, "kc-1", "COMMIT").await, "40001");
+            assert_eq!(orphans(&app, "c", "pid", "p", "id").await, 0, "no orphan of k is kept");
+            // (NOT DEFERRABLE is checked at once: an orphan is 23503 at its statement)
+            refused(run("INSERT INTO c VALUES (12, 9)").await, "23503");
+            // (DEFERRABLE again from the next transaction: an orphan that waits is still looked at after the key is changed to IMMEDIATE)
+            run("ALTER TABLE c ALTER CONSTRAINT k DEFERRABLE INITIALLY DEFERRED").await.unwrap();
+            in_session(&app, "kc-2", "BEGIN").await.unwrap();
+            in_session(&app, "kc-2", "INSERT INTO c VALUES (11, 9)").await.unwrap();
+            run("ALTER TABLE c ALTER CONSTRAINT k DEFERRABLE INITIALLY IMMEDIATE").await.unwrap();
+            let words = fk_words(&in_session(&app, "kc-2", "COMMIT").await.unwrap_err());
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+            assert_eq!(orphans(&app, "c", "pid", "p", "id").await, 0, "no orphan of k is kept");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A DEFERRABLE INITIALLY DEFERRED key is looked at at COMMIT, on the rows the transaction kept as they are then. A child before its
+    /// parent, in one transaction, goes in; a child alone is 23503 at the COMMIT, which takes the whole transaction back, and the session
+    /// goes on; an orphan mended by UPDATE, or deleted, before the COMMIT goes in; a parent deleted and put back goes in, and so does one
+    /// deleted with its child; a parent deleted that a row still names is 23503 at the COMMIT, the parent's words.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferred_key_is_checked_at_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2), (3), (4), (5)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            let s = "dfr-2";
+            // (a child before its parent, in one transaction: the COMMIT looks at the rows as they are then, and both go in)
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (1, 6)").await.unwrap(); // (no p 6 yet: it waits for COMMIT)
+            in_session(&app, s, "INSERT INTO p VALUES (6)").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            assert_eq!(count_of(&app, "c").await, "1", "the child before its parent is in");
+
+            // (a child alone: the INSERT is in its transaction, the COMMIT is 23503 and takes it all back, and the session goes on)
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (2, 7)").await.unwrap();
+            let words = fk_words(&in_session(&app, s, "COMMIT").await.unwrap_err());
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+            assert_eq!(count_of(&app, "c").await, "1", "nothing of the transaction is there");
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap(); // (the session goes on: an empty transaction commits)
+
+            // (an orphan mended by UPDATE, and one deleted, before the COMMIT: both go in)
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (3, 8)").await.unwrap();
+            in_session(&app, s, "UPDATE c SET pid = 1 WHERE id = 3").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (4, 9)").await.unwrap();
+            in_session(&app, s, "DELETE FROM c WHERE id = 4").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+
+            // (a parent deleted and put back: nothing of it is left to check. c 5 names p 2, so the DELETE is looked at only as the net change)
+            run("INSERT INTO c VALUES (5, 2)").await.unwrap();
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "DELETE FROM p WHERE id = 2").await.unwrap();
+            in_session(&app, s, "INSERT INTO p VALUES (2)").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+
+            // (a parent deleted with the child that names it, both in one transaction: both go, and nothing is an orphan)
+            run("INSERT INTO c VALUES (6, 3)").await.unwrap();
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "DELETE FROM p WHERE id = 3").await.unwrap();
+            in_session(&app, s, "DELETE FROM c WHERE id = 6").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+
+            // (a parent deleted that c 7 still names: the DELETE is in its transaction, and the COMMIT is 23503 about the parent)
+            run("INSERT INTO c VALUES (7, 4)").await.unwrap();
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "DELETE FROM p WHERE id = 4").await.unwrap();
+            let words = fk_words(&in_session(&app, s, "COMMIT").await.unwrap_err());
+            assert!(words.contains(r#"update or delete on table "p" violates foreign key constraint "k" on table "c""#), "{words}");
+            assert_eq!(count_of(&app, "p").await, "5", "the parent deleted in the refused transaction is there");
+            assert_eq!(count_of(&app, "c").await, "4", "1, 3, 5 and 7 are the children there");
+            assert_eq!(orphans(&app, "c", "pid", "p", "id").await, 0, "no child names a parent that is gone");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A DEFERRABLE INITIALLY DEFERRED key waits the same in every kind of transaction: REPEATABLE READ, two tables that name each other,
+    /// statements sent as one text with no BEGIN, and a key dropped beside an orphan. Autocommitted, an orphan is 23503 at once. The
+    /// other keys are not deferred: a DEFERRABLE key that is not, a plain one, and a RESTRICT one, are all refused at their statement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferred_key_waits_in_every_kind_of_transaction() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2), (3)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("CREATE TABLE d (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT kd REFERENCES p DEFERRABLE)").await.unwrap();
+            run("CREATE TABLE e (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT ke REFERENCES p)").await.unwrap();
+            run("CREATE TABLE r (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT kr REFERENCES p ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("INSERT INTO r VALUES (1, 1)").await.unwrap();
+            let s = "dfr-3";
+            // (REPEATABLE READ: a child before its parent goes in; an orphan alone is 23503 at its COMMIT)
+            in_session(&app, s, "BEGIN ISOLATION LEVEL REPEATABLE READ").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (1, 4)").await.unwrap();
+            in_session(&app, s, "INSERT INTO p VALUES (4)").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            in_session(&app, s, "BEGIN ISOLATION LEVEL REPEATABLE READ").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (2, 5)").await.unwrap();
+            let words = fk_words(&in_session(&app, s, "COMMIT").await.unwrap_err());
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+
+            // (two tables that name each other, their second key ADDed; both filled in one transaction, and both go in)
+            run("CREATE TABLE x (id BIGINT PRIMARY KEY, yid BIGINT)").await.unwrap();
+            run("CREATE TABLE y (id BIGINT PRIMARY KEY, xid BIGINT CONSTRAINT ky REFERENCES x DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("ALTER TABLE x ADD CONSTRAINT kx FOREIGN KEY (yid) REFERENCES y (id) DEFERRABLE INITIALLY DEFERRED").await.unwrap();
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "INSERT INTO x VALUES (1, 1)").await.unwrap(); // (y 1 is not there yet: it waits)
+            in_session(&app, s, "INSERT INTO y VALUES (1, 1)").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            assert_eq!((count_of(&app, "x").await, count_of(&app, "y").await), ("1".to_string(), "1".to_string()), "both tables' rows are in");
+
+            // (sent as one text with no BEGIN, the child first: held together, so the parent is there at the COMMIT, and both go in)
+            in_session(&app, s, "INSERT INTO c VALUES (10, 6); INSERT INTO p VALUES (6)").await.unwrap();
+            assert_eq!(count_of(&app, "c").await, "2", "1 and 10: the two of the text are in, and 2 was refused");
+            // (autocommitted, each alone: an orphan is 23503 at once, its statement)
+            let words = fk_words(&run("INSERT INTO c VALUES (11, 7)").await.unwrap_err());
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+
+            // (the other keys are not deferred: an orphan of d or e, a child before its parent in a transaction, is 23503 at its statement)
+            for (child, key) in [("d", "kd"), ("e", "ke")] {
+                in_session(&app, s, "BEGIN").await.unwrap();
+                let words = fk_words(&in_session(&app, s, &format!("INSERT INTO {child} VALUES (1, 9)")).await.unwrap_err());
+                assert!(words.contains(&format!(r#"insert or update on table "{child}" violates foreign key constraint "{key}""#)), "{words}");
+                in_session(&app, s, "ROLLBACK").await.unwrap();
+            }
+            // (a RESTRICT key that is deferred still refuses its parent's DELETE at the statement: RESTRICT never waits)
+            in_session(&app, s, "BEGIN").await.unwrap();
+            let words = fk_words(&in_session(&app, s, "DELETE FROM p WHERE id = 1").await.unwrap_err());
+            assert!(words.contains(r#"update or delete on table "p" violates foreign key constraint "kr" on table "r""#), "{words}");
+            in_session(&app, s, "ROLLBACK").await.unwrap();
+
+            // (a key dropped beside an orphan: the orphan is in, as no key names it any more)
+            in_session(&app, s, "BEGIN").await.unwrap();
+            in_session(&app, s, "ALTER TABLE c DROP CONSTRAINT k").await.unwrap();
+            in_session(&app, s, "INSERT INTO c VALUES (12, 8)").await.unwrap();
+            in_session(&app, s, "COMMIT").await.unwrap();
+            assert_eq!(count_of(&app, "c").await, "3", "1, 10 and 12 are in c");
+            assert_eq!(count_of(&app, "p").await, "5", "no parent was deleted: 1, 2, 3, 4 and 6");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// What a deferred key owes COMMIT is what the transaction kept, whatever the savepoints and SET CONSTRAINTS did since: an orphan a
+    /// SAVEPOINT takes back is owed nothing (COMMIT goes in), but an orphan whose parent a SAVEPOINT takes back is still owed (23503). A
+    /// SET CONSTRAINTS IMMEDIATE that a ROLLBACK TO takes back makes the key wait again, one that a RELEASE keeps makes it immediate, and
+    /// IMMEDIATE then DEFERRED leaves it waiting. A parent another session deletes before COMMIT is refused by the child's COMMIT (23503),
+    /// and sixty rounds of such a COMMIT beside such a DELETE leave no orphan and never both go in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_deferred_key_owes_outlives_savepoints_and_races() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            // (an orphan made after a SAVEPOINT, and taken back by ROLLBACK TO it: nothing is owed at COMMIT)
+            in_session(&app, "w1", "BEGIN").await.unwrap();
+            in_session(&app, "w1", "SAVEPOINT s").await.unwrap();
+            in_session(&app, "w1", "INSERT INTO c VALUES (1, 9)").await.unwrap(); // (waits: the key is deferred)
+            in_session(&app, "w1", "ROLLBACK TO s").await.unwrap();
+            in_session(&app, "w1", "COMMIT").await.unwrap();
+            assert_eq!(orphans(&app, "c", "pid", "p", "id").await, 0, "the orphan went back with its savepoint");
+            // (an orphan kept, then a SAVEPOINT in which its parent is made and taken back: the orphan is still owed)
+            in_session(&app, "w2", "BEGIN").await.unwrap();
+            in_session(&app, "w2", "INSERT INTO c VALUES (2, 9)").await.unwrap();
+            in_session(&app, "w2", "SAVEPOINT s").await.unwrap();
+            in_session(&app, "w2", "INSERT INTO p VALUES (9)").await.unwrap();
+            in_session(&app, "w2", "ROLLBACK TO s").await.unwrap();
+            let words = refused(in_session(&app, "w2", "COMMIT").await, "23503");
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+            assert_eq!(count_of(&app, "p").await, "2", "the parent went back with its savepoint");
+            assert_eq!(count_of(&app, "c").await, "0", "and the failed COMMIT kept nothing of the transaction");
+            // (SET CONSTRAINTS IMMEDIATE in a savepoint that ROLLBACK TO takes back: the key waits again, so the orphan goes in and COMMIT refuses it)
+            in_session(&app, "w3", "BEGIN").await.unwrap();
+            in_session(&app, "w3", "SAVEPOINT s").await.unwrap();
+            in_session(&app, "w3", "SET CONSTRAINTS k IMMEDIATE").await.unwrap();
+            in_session(&app, "w3", "ROLLBACK TO s").await.unwrap();
+            in_session(&app, "w3", "INSERT INTO c VALUES (3, 9)").await.unwrap(); // (no statement check: the key waits again)
+            refused(in_session(&app, "w3", "COMMIT").await, "23503");
+            // (the same SET CONSTRAINTS kept by RELEASE: the key is immediate, so the orphan is refused at its statement)
+            in_session(&app, "w4", "BEGIN").await.unwrap();
+            in_session(&app, "w4", "SAVEPOINT s").await.unwrap();
+            in_session(&app, "w4", "SET CONSTRAINTS k IMMEDIATE").await.unwrap();
+            in_session(&app, "w4", "RELEASE s").await.unwrap();
+            fk_words(&in_session(&app, "w4", "INSERT INTO c VALUES (4, 9)").await.unwrap_err());
+            in_session(&app, "w4", "ROLLBACK").await.unwrap();
+            // (IMMEDIATE, then DEFERRED again: the orphan after both is owed to COMMIT, which refuses it)
+            in_session(&app, "w5", "BEGIN").await.unwrap();
+            in_session(&app, "w5", "SET CONSTRAINTS k IMMEDIATE").await.unwrap();
+            in_session(&app, "w5", "SET CONSTRAINTS k DEFERRED").await.unwrap();
+            in_session(&app, "w5", "INSERT INTO c VALUES (5, 9)").await.unwrap();
+            let words = refused(in_session(&app, "w5", "COMMIT").await, "23503");
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+            // (the parent there as the child goes in, another session deletes it before COMMIT: the DELETE is taken, and COMMIT refuses the child)
+            in_session(&app, "w6", "BEGIN").await.unwrap();
+            in_session(&app, "w6", "INSERT INTO c VALUES (6, 1)").await.unwrap();
+            run("DELETE FROM p WHERE id = 1").await.unwrap();
+            let words = refused(in_session(&app, "w6", "COMMIT").await, "23503");
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+            assert_eq!(count_of(&app, "p").await, "1", "the parent went");
+            assert_eq!(count_of(&app, "c").await, "0", "and the child did not");
+            // (sixty rounds: a COMMIT of a transaction's child beside another session's DELETE of its parent, never both in, no orphan left)
+            for r in 0..60 {
+                let (p, c, s) = (format!("rp{r}"), format!("rc{r}"), format!("rs{r}"));
+                node_write(&app, &node, &format!("CREATE TABLE {p} (id BIGINT PRIMARY KEY)"), None).await.unwrap();
+                node_write(&app, &node, &format!("INSERT INTO {p} VALUES (1), (2)"), None).await.unwrap();
+                node_write(&app, &node, &format!("CREATE TABLE {c} (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES {p} DEFERRABLE INITIALLY DEFERRED)"), None).await.unwrap();
+                in_session(&app, &s, "BEGIN").await.unwrap();
+                in_session(&app, &s, &format!("INSERT INTO {c} VALUES (1, 1)")).await.unwrap();
+                let del = format!("DELETE FROM {p} WHERE id = 1"); // (bound first: the join borrows it)
+                let (commit, deleted) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &del, None));
+                assert!(!(commit.is_ok() && deleted.is_ok()), "round {r}: a COMMIT and a DELETE of its parent both went in");
+                for code in [code_of(&commit), code_of(&deleted)].into_iter().flatten() {
+                    assert!(code == "23503" || code == "40001", "round {r}: refused {code}, not a foreign key's or a stale answer's");
+                }
+                assert_eq!(orphans(&app, &c, "pid", &p, "id").await, 0, "round {r}: an orphan is left");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// SET CONSTRAINTS IMMEDIATE looks at what waits now, as a statement would have. An orphan it finds is refused (23503), and every
+    /// statement after that is 25P02 until ROLLBACK. A parent put in first passes, and the orphan after it is refused at its own statement.
+    /// A parent a committed row names, deleted in the transaction, is refused about the parent. SET CONSTRAINTS kd DEFERRED makes only
+    /// d's key wait, and ALL DEFERRED then k IMMEDIATE checks k alone, so d's orphan still waits for COMMIT. As one text with no BEGIN, a
+    /// deferred child and the parent it names both land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_constraints_immediate_looks_at_what_waits() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("CREATE TABLE d (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT kd REFERENCES p DEFERRABLE)").await.unwrap(); // (DEFERRABLE, initially immediate)
+            run("CREATE TABLE e (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT ke REFERENCES p)").await.unwrap(); // (plain: immediate, never deferred)
+            // (an orphan, then SET CONSTRAINTS ALL IMMEDIATE: refused; the statement after it is 25P02 until ROLLBACK)
+            in_session(&app, "i1", "BEGIN").await.unwrap();
+            in_session(&app, "i1", "INSERT INTO c VALUES (1, 9)").await.unwrap();
+            let words = fk_words(&in_session(&app, "i1", "SET CONSTRAINTS ALL IMMEDIATE").await.unwrap_err());
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+            refused(in_session(&app, "i1", "INSERT INTO e VALUES (1, 1)").await, "25P02");
+            in_session(&app, "i1", "ROLLBACK").await.unwrap();
+            assert_eq!(count_of(&app, "c").await, "0", "ROLLBACK: the orphan went");
+            // (its parent put in first: the SET passes, and the next orphan is refused at its own statement)
+            in_session(&app, "i2", "BEGIN").await.unwrap();
+            in_session(&app, "i2", "INSERT INTO p VALUES (9)").await.unwrap();
+            in_session(&app, "i2", "INSERT INTO c VALUES (2, 9)").await.unwrap();
+            in_session(&app, "i2", "SET CONSTRAINTS ALL IMMEDIATE").await.unwrap();
+            fk_words(&in_session(&app, "i2", "INSERT INTO c VALUES (3, 8)").await.unwrap_err());
+            in_session(&app, "i2", "ROLLBACK").await.unwrap();
+            assert_eq!(count_of(&app, "p").await, "2", "ROLLBACK: the parent went too");
+            // (ALL DEFERRED, a d orphan, then k IMMEDIATE: only k is checked, so the SET passes, and COMMIT still refuses d's orphan)
+            in_session(&app, "i3", "BEGIN").await.unwrap();
+            in_session(&app, "i3", "SET CONSTRAINTS ALL DEFERRED").await.unwrap();
+            in_session(&app, "i3", "INSERT INTO d VALUES (1, 9)").await.unwrap();
+            in_session(&app, "i3", "SET CONSTRAINTS k IMMEDIATE").await.unwrap();
+            let words = refused(in_session(&app, "i3", "COMMIT").await, "23503");
+            assert!(words.contains(r#"insert or update on table "d" violates foreign key constraint "kd""#), "{words}");
+            // (SET CONSTRAINTS kd DEFERRED: d's key waits, so its orphan goes in and COMMIT refuses it; e's plain key is checked at its statement)
+            in_session(&app, "i4", "BEGIN").await.unwrap();
+            in_session(&app, "i4", "SET CONSTRAINTS kd DEFERRED").await.unwrap();
+            in_session(&app, "i4", "INSERT INTO d VALUES (2, 9)").await.unwrap();
+            let words = refused(in_session(&app, "i4", "COMMIT").await, "23503");
+            assert!(words.contains(r#"insert or update on table "d" violates foreign key constraint "kd""#), "{words}");
+            in_session(&app, "i5", "BEGIN").await.unwrap();
+            in_session(&app, "i5", "SET CONSTRAINTS kd DEFERRED").await.unwrap();
+            let words = fk_words(&in_session(&app, "i5", "INSERT INTO e VALUES (2, 9)").await.unwrap_err());
+            assert!(words.contains(r#"insert or update on table "e" violates foreign key constraint "ke""#), "{words}");
+            in_session(&app, "i5", "ROLLBACK").await.unwrap();
+            // (one text with no BEGIN: a d row that waits, and the parent the text puts in after it: both are in at its COMMIT)
+            in_session(&app, "i6", "SET CONSTRAINTS ALL DEFERRED; INSERT INTO d VALUES (5, 7); INSERT INTO p VALUES (7)").await.unwrap();
+            assert_eq!(count_of(&app, "d").await, "1", "the script's child is in");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM p WHERE id = 7").await.unwrap(), "1", "and its parent");
+            // (a committed child of parent 1, the parent deleted in a transaction: SET CONSTRAINTS ALL IMMEDIATE refuses it about the parent)
+            run("INSERT INTO c VALUES (1, 1)").await.unwrap();
+            in_session(&app, "i7", "BEGIN").await.unwrap();
+            in_session(&app, "i7", "DELETE FROM p WHERE id = 1").await.unwrap();
+            let words = refused(in_session(&app, "i7", "SET CONSTRAINTS ALL IMMEDIATE").await, "23503");
+            assert!(words.contains(r#"update or delete on table "p" violates foreign key constraint "k" on table "c""#), "{words}");
+            in_session(&app, "i7", "ROLLBACK").await.unwrap();
+            assert_eq!(count_of(&app, "p").await, "3", "ROLLBACK: the parent is back (with 7, the script's)");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A deferred key's action runs at its statement, not at COMMIT. In one BEGIN, a DELETE of a parent takes its ON DELETE CASCADE children
+    /// at once, and an INSERT of a child that names the parent gone is taken at its statement; COMMIT then refuses it (23503, not 40001), and
+    /// nothing of the transaction is there. The same holds for ON DELETE SET NULL. A NO ACTION key on another child of the parent, whose row
+    /// still names it, takes the DELETE and COMMIT refuses it (23503); with that row deleted before COMMIT, the transaction goes in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deferred_keys_actions_run_at_their_statement() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("INSERT INTO c VALUES (1, 1), (2, 1), (3, 2)").await.unwrap();
+            // (CASCADE: the DELETE takes the two children of 1 inside the transaction, and the child put in naming 1 is refused at COMMIT)
+            in_session(&app, "a1", "BEGIN").await.unwrap();
+            in_session(&app, "a1", "DELETE FROM p WHERE id = 1").await.unwrap();
+            assert_eq!(in_session_rows(&app, "a1", "SELECT id FROM c ORDER BY id").await.unwrap(), "3", "its children went at once, inside the transaction");
+            in_session(&app, "a1", "INSERT INTO c VALUES (4, 1)").await.unwrap(); // (taken at its statement: the key waits)
+            let words = refused(in_session(&app, "a1", "COMMIT").await, "23503");
+            assert!(words.contains(r#"insert or update on table "c" violates foreign key constraint "k""#), "{words}");
+            assert_eq!(count_of(&app, "p").await, "2", "nothing of the transaction is there: the parent is back");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM c ORDER BY id").await.unwrap(), "1\n2\n3", "and its children, as they were");
+            // (SET NULL: the same, on a parent and a child of its own)
+            run("CREATE TABLE q (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO q VALUES (1)").await.unwrap();
+            run("CREATE TABLE sn (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES q ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("INSERT INTO sn VALUES (1, 1), (2, 1)").await.unwrap();
+            in_session(&app, "a2", "BEGIN").await.unwrap();
+            in_session(&app, "a2", "DELETE FROM q WHERE id = 1").await.unwrap();
+            assert_eq!(in_session_rows(&app, "a2", "SELECT count(*) AS n FROM sn WHERE pid IS NULL").await.unwrap(), "2", "both children set NULL at once, inside the transaction");
+            in_session(&app, "a2", "INSERT INTO sn VALUES (3, 1)").await.unwrap(); // (taken at its statement: the key waits)
+            let words = refused(in_session(&app, "a2", "COMMIT").await, "23503");
+            assert!(words.contains(r#"insert or update on table "sn" violates foreign key constraint "k""#), "{words}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM sn WHERE pid = 1").await.unwrap(), "2", "the children are as they were");
+            assert_eq!(count_of(&app, "q").await, "1", "and the parent is there");
+            // (NO ACTION on another child of p, whose row names 1: the DELETE is taken, and COMMIT refuses the parent)
+            run("CREATE TABLE na (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT kn REFERENCES p DEFERRABLE INITIALLY DEFERRED)").await.unwrap();
+            run("INSERT INTO na VALUES (1, 1)").await.unwrap();
+            in_session(&app, "a3", "BEGIN").await.unwrap();
+            in_session(&app, "a3", "DELETE FROM p WHERE id = 1").await.unwrap();
+            let words = refused(in_session(&app, "a3", "COMMIT").await, "23503");
+            assert!(words.contains(r#"update or delete on table "p" violates foreign key constraint "kn" on table "na""#), "{words}");
+            assert_eq!(count_of(&app, "p").await, "2", "the parent is back");
+            assert_eq!(count_of(&app, "c").await, "3", "and its cascade children, as they were");
+            // (the row that names 1 deleted before COMMIT: the transaction goes in, its cascade and all)
+            in_session(&app, "a4", "BEGIN").await.unwrap();
+            in_session(&app, "a4", "DELETE FROM p WHERE id = 1").await.unwrap();
+            in_session(&app, "a4", "DELETE FROM na WHERE id = 1").await.unwrap();
+            in_session(&app, "a4", "COMMIT").await.unwrap();
+            assert_eq!(count_of(&app, "p").await, "1", "the parent went");
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM c ORDER BY id").await.unwrap(), "3", "its cascade children went with it");
+            assert_eq!(count_of(&app, "na").await, "0", "and the row that named it");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A plain INSERT that names a parent's key, at once with the delete of that parent's key made for its round, 100 times: each
     /// INSERT goes in, none is sent back. (A COPY's chunk waits for the same ack, `Writer::queue`'s.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -22238,8 +22649,10 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
-    /// SET CONSTRAINTS, as Postgres 16 answers it over constraints none of which is DEFERRABLE: IMMEDIATE is done already, DEFERRED
-    /// by name is refused, and so is a name none has. ALL DEFERRED says nothing, as Postgres does.
+    /// SET CONSTRAINTS, as Postgres 16 answers it: IMMEDIATE is done already over a constraint that isn't DEFERRABLE, DEFERRED by name is
+    /// refused there, and so is a name none has. ALL DEFERRED says nothing, as Postgres does. Over a DEFERRABLE key it is taken, named
+    /// bare or with its schema, and set as a statement sets it; a refused statement changes nothing; outside a transaction it is warned
+    /// of (25P01) and keeps nothing, so the next statement is checked at once.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn set_constraints_says_what_is_true_of_each() {
@@ -22247,9 +22660,14 @@ mod tests {
         let door = door(&app);
         let (mut client, _) = Client::open(&door, &[("user", "ann")]).await;
         client.ask(r#"CREATE TABLE t (a INT, CONSTRAINT positive CHECK (a > 0), CONSTRAINT "One" UNIQUE (a))"#).await;
+        client.ask("CREATE TABLE p (id BIGINT PRIMARY KEY)").await;
+        client.ask("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p DEFERRABLE INITIALLY DEFERRED)").await;
         let outside = "N 25P01 SET CONSTRAINTS can only be used in transaction blocks";
         assert_eq!(client.ask("SET CONSTRAINTS ALL IMMEDIATE").await, [outside, "C SET CONSTRAINTS", "Z I"]);
         assert_eq!(client.ask("SET CONSTRAINTS ALL DEFERRED").await, [outside, "C SET CONSTRAINTS", "Z I"]);
+        // (outside a transaction a deferrable key is warned of and set for nothing: the next orphan is refused where it stands)
+        assert_eq!(client.ask("SET CONSTRAINTS k DEFERRED").await, [outside, "C SET CONSTRAINTS", "Z I"]);
+        assert!(client.ask("INSERT INTO c VALUES (1, 9)").await[0].starts_with("E 23503 "), "nothing kept outside a transaction");
         client.ask("BEGIN").await;
         for sql in ["SET CONSTRAINTS ALL IMMEDIATE", r#"set constraints positive, public."One" immediate;"#] {
             assert_eq!(client.ask(sql).await, ["C SET CONSTRAINTS", "Z T"], "{sql}");
@@ -22258,6 +22676,11 @@ mod tests {
         assert_eq!(client.ask("SET CONSTRAINTS ALL DEFERRED").await, ["C SET CONSTRAINTS", "Z T"], "no notice: Postgres says nothing");
         client.ask("CREATE TABLE own (a INT, CONSTRAINT its_own UNIQUE (a))").await;
         assert_eq!(client.ask("SET CONSTRAINTS its_own IMMEDIATE").await, ["C SET CONSTRAINTS", "Z T"], "a table of its transaction");
+        // (a deferrable key is set bare, schema-qualified, either way; a statement naming a deferrable key and a CHECK is taken as far as the CHECK)
+        for sql in ["SET CONSTRAINTS k DEFERRED", "set constraints public.k immediate", "SET CONSTRAINTS k, positive IMMEDIATE"] {
+            assert_eq!(client.ask(sql).await, ["C SET CONSTRAINTS", "Z T"], "{sql}");
+            assert!(client.prepared(sql).await.iter().any(|m| m == "C SET CONSTRAINTS"), "{sql}, prepared");
+        }
         client.ask("ROLLBACK").await;
         for (sql, refused) in [
             ("SET CONSTRAINTS nope IMMEDIATE", r#"E 42704 constraint "nope" does not exist"#),
@@ -22265,6 +22688,7 @@ mod tests {
             ("SET CONSTRAINTS one IMMEDIATE", r#"E 42704 constraint "one" does not exist"#),
             ("SET CONSTRAINTS its_own IMMEDIATE", r#"E 42704 constraint "its_own" does not exist"#),
             (r#"SET CONSTRAINTS "One" DEFERRED"#, r#"E 42809 constraint "One" is not deferrable"#),
+            ("SET CONSTRAINTS k, positive DEFERRED", r#"E 42809 constraint "positive" is not deferrable"#),
             ("SET CONSTRAINTS nosuch.positive IMMEDIATE", r#"E 3F000 schema "nosuch" does not exist"#),
             ("SET CONSTRAINTS ALL", "E 42601 "),
             ("SET CONSTRAINTS ALL, positive IMMEDIATE", "E 42601 "),
@@ -22274,8 +22698,90 @@ mod tests {
             assert!(said[0].starts_with(refused), "{sql}: {said:?}");
             client.ask("ROLLBACK").await;
         }
+        // (a refused SET CONSTRAINTS changes nothing: k was set IMMEDIATE before it, so an orphan is still refused where it stands)
+        client.ask("BEGIN").await;
+        client.ask("SET CONSTRAINTS k IMMEDIATE").await;
+        client.ask("SAVEPOINT s").await;
+        assert!(client.ask("SET CONSTRAINTS k, positive DEFERRED").await[0].starts_with("E 42809 "), "refused");
+        client.ask("ROLLBACK TO s").await;
+        assert!(client.ask("INSERT INTO c VALUES (1, 9)").await[0].starts_with("E 23503 "), "k is still IMMEDIATE");
+        client.ask("ROLLBACK").await;
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// Django's own statements, as its migrations send them, run at the Postgres door whichever way they come: a simple query, or a
+    /// prepared statement each by itself. A key a migration adds DEFERRABLE INITIALLY DEFERRED is taken as deferred; a SET CONSTRAINTS
+    /// of it IMMEDIATE runs with the ALTER that adds its column (one text, as a simple query takes it, or one statement each prepared);
+    /// and a transaction whose child row comes before its parent's, with a SAVEPOINT and SET CONSTRAINTS in it, is undone whole by its ROLLBACK.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn djangos_own_statements_run() {
+        async {
+            let (app, marks) = lake_app().await;
+            let door = door(&app);
+            let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+            // (one statement, sent as a simple query or prepared: its answer must carry no error)
+            async fn send(c: &mut Client, prepared: bool, sql: &str) -> Vec<String> {
+                let told = if prepared { c.prepared(sql).await } else { c.ask(sql).await };
+                assert!(!told.iter().any(|m| m.starts_with("E ")), "{sql}, prepared {prepared}: {told:?}");
+                told
+            }
+            for (way, prepared) in [("app", false), ("pre", true)] {
+                // (each way has its own tables and names, so the two runs cannot see each other's)
+                let (a, b) = (format!("{way}_a"), format!("{way}_b"));
+                let key = format!("{b}_a_id_1_fk_{a}_id");
+                for sql in [
+                    "BEGIN".to_string(),
+                    format!(r#"CREATE TABLE "{a}" ("id" bigint NOT NULL PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY, "n" integer NOT NULL)"#),
+                    format!(r#"CREATE TABLE "{b}" ("id" bigint NOT NULL PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY, "a_id" bigint NOT NULL)"#),
+                    format!(r#"ALTER TABLE "{b}" ADD CONSTRAINT "{key}" FOREIGN KEY ("a_id") REFERENCES "{a}" ("id") DEFERRABLE INITIALLY DEFERRED"#),
+                    format!(r#"CREATE INDEX "{b}_a_id_1" ON "{b}" ("a_id")"#),
+                    "COMMIT".to_string(),
+                ] {
+                    send(&mut c, prepared, &sql).await;
+                }
+                // (the key is kept as deferrable and deferred: what Django's migration asked for)
+                assert_eq!(c.value(&format!("SELECT condeferrable, condeferred FROM pg_constraint WHERE conname = '{key}'")).await, "t|t");
+                // (a column with its own key, added in a migration: alone, then in a transaction of its own)
+                for (k, col, in_txn) in [(format!("{way}_o_fk"), format!("{way}_o_id"), false), (format!("{way}_o_fk2"), format!("{way}_o_id2"), true)] {
+                    let add = format!(r#"ALTER TABLE "{b}" ADD COLUMN "{col}" bigint NULL CONSTRAINT "{k}" REFERENCES "{a}"("id") DEFERRABLE INITIALLY DEFERRED"#);
+                    let set = format!(r#"SET CONSTRAINTS "{k}" IMMEDIATE"#);
+                    if in_txn {
+                        send(&mut c, prepared, "BEGIN").await;
+                    }
+                    let parts = if prepared { vec![add, set] } else { vec![format!("{add}; {set}")] };
+                    for sql in parts {
+                        send(&mut c, prepared, &sql).await;
+                    }
+                    if in_txn {
+                        send(&mut c, prepared, "COMMIT").await;
+                    }
+                }
+                // (the first key is set immediate and dropped, as a migration's own last step)
+                let set = format!(r#"SET CONSTRAINTS "{way}_o_fk" IMMEDIATE"#);
+                let unlink = format!(r#"ALTER TABLE "{b}" DROP CONSTRAINT "{way}_o_fk""#);
+                let parts = if prepared { vec![set, unlink] } else { vec![format!("{set}; {unlink}")] };
+                for sql in parts {
+                    send(&mut c, prepared, &sql).await;
+                }
+                assert_eq!(c.value(&format!("SELECT count(*) FROM pg_constraint WHERE conname = '{way}_o_fk'")).await, "0", "dropped");
+                // (the rows, child first: its parent's row comes after it in the transaction, SET CONSTRAINTS both ways, then ROLLBACK undoes all)
+                send(&mut c, prepared, "BEGIN").await;
+                send(&mut c, prepared, "SAVEPOINT s").await;
+                send(&mut c, prepared, &format!(r#"INSERT INTO "{b}" ("a_id") VALUES (1)"#)).await;
+                send(&mut c, prepared, &format!(r#"INSERT INTO "{a}" ("id", "n") VALUES (1, 5)"#)).await;
+                send(&mut c, prepared, "SET CONSTRAINTS ALL IMMEDIATE").await;
+                send(&mut c, prepared, "SET CONSTRAINTS ALL DEFERRED").await;
+                send(&mut c, prepared, "ROLLBACK TO s").await;
+                send(&mut c, prepared, "ROLLBACK").await;
+                assert_eq!(c.value(&format!(r#"SELECT count(*) FROM "{b}""#)).await, "0", "{way}: the child's row is rolled back");
+                assert_eq!(c.value(&format!(r#"SELECT count(*) FROM "{a}""#)).await, "0", "{way}: the parent's row is rolled back");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
     }
 
     /// A name no setting has is refused everywhere one is named (42704), and one with a dot is a setting of the client's own,

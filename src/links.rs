@@ -411,8 +411,9 @@ impl LetGo {
             if let Some(shown) = found {
                 return Err(match *acts {
                     // (its own row, put in after the action ran, under a key that waits for COMMIT: run again, it would break it again)
-                    true if !(mine && self.ran.contains(parent)) => k.unrun(parent, self.ran.contains(parent)),
-                    _ => k.still_referenced(parent, &shown),
+                    true if mine && self.ran.contains(parent) => crate::rules::links::not_present(&k.child, &k.link, &shown),
+                    true => k.unrun(parent, self.ran.contains(parent)),
+                    false => k.still_referenced(parent, &shown),
                 });
             }
         }

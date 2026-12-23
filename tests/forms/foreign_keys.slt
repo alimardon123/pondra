@@ -425,3 +425,113 @@ DROP TABLE ftx_c
 
 statement ok
 DROP TABLE ftx_p
+
+# A DEFERRABLE key that is INITIALLY DEFERRED waits for COMMIT inside a transaction: a child put in before its parent is fine when both are in
+# by COMMIT, and a child still naming a missing parent is refused at COMMIT (23503), not at its INSERT. Outside a transaction it is checked
+# at once, and a delete of a named parent in a transaction is refused at COMMIT too.
+statement ok
+CREATE TABLE fd_p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE fd_c (id INT PRIMARY KEY, p INT CONSTRAINT fd_c_p REFERENCES fd_p (id) DEFERRABLE INITIALLY DEFERRED)
+
+statement ok
+CREATE TABLE fd_n (id INT PRIMARY KEY, p INT REFERENCES fd_p (id))
+
+statement ok
+INSERT INTO fd_p VALUES (1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fd_c VALUES (1, 2)
+
+statement ok
+INSERT INTO fd_p VALUES (2)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM fd_c
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fd_c VALUES (2, 9)
+
+statement error 23503
+COMMIT
+
+query I
+SELECT count(*) FROM fd_c
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO fd_c VALUES (3, 9)
+
+statement ok
+UPDATE fd_c SET p = 1 WHERE id = 3
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM fd_c
+----
+2
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM fd_p WHERE id = 2
+
+statement error 23503
+COMMIT
+
+query I
+SELECT count(*) FROM fd_p
+----
+2
+
+statement error 23503
+INSERT INTO fd_c VALUES (4, 9)
+
+statement ok
+BEGIN
+
+statement error 23503
+INSERT INTO fd_n VALUES (5, 9)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+SET CONSTRAINTS fd_c_p IMMEDIATE
+
+statement error 23503
+INSERT INTO fd_c VALUES (6, 9)
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE fd_c
+
+statement ok
+DROP TABLE fd_n
+
+statement ok
+DROP TABLE fd_p

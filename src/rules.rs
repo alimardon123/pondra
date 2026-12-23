@@ -924,6 +924,34 @@ mod tests {
 
     fn late(held: Vec<i64>, then: Option<Vec<i64>>) -> Late { Late { inner: parents(held), then, at: std::sync::atomic::AtomicU64::new(5) } }
 
+    /// A host whose links all wait for their transaction's COMMIT (`Host::waits`). Its parents hold nothing, and it counts how often they
+    /// are asked.
+    struct Waiting { base: SessionContext, asked: std::sync::Mutex<usize> }
+
+    impl Host for Waiting {
+        fn base(&self) -> &SessionContext { &self.base }
+
+        async fn values(&self, _expr: &str, _n: usize, _t: &DataType) -> Result<ArrayRef> { anyhow::bail!("no DEFAULTs in this test") }
+
+        async fn held(&self, _parent: &str, _keys: &[String], values: RecordBatch) -> Result<BooleanArray> {
+            *self.asked.lock().unwrap() += 1;
+            Ok(BooleanArray::from(vec![false; values.num_rows()]))
+        }
+
+        fn waits(&self, _name: &str, _link: &Link) -> bool { true }
+    }
+
+    /// A waiting key is not asked at the statement: the rows naming a missing parent are kept with no 23503, no parent is said to be
+    /// read (`found.parents` is empty, so nothing is read as of a commit), and COMMIT looks at them instead (`links::again`).
+    #[tokio::test]
+    async fn a_waiting_link_is_neither_asked_nor_refused_at_the_statement() {
+        let host = Waiting { base: SessionContext::new(), asked: Default::default() };
+        let (kept, found) = decided(&enforced(OnViolation::Fail), "s.t", child_rows(), &host).await.unwrap();
+        assert_eq!(kept.num_rows(), 5, "the 9 names no parent here, and is kept for COMMIT to look at");
+        assert_eq!(*host.asked.lock().unwrap(), 0, "held is never asked");
+        assert!(found.parents.is_empty(), "no parent is said to be read");
+    }
+
     /// `t`'s FOREIGN KEY, enforced: its rows say as of which commit the parent was read.
     fn enforced(on: OnViolation) -> Table {
         let mut t = linked(on);
