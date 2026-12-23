@@ -72,7 +72,7 @@ const FOLD_ROWS: u64 = 4_000_000;
 ///
 /// `lock`: the lake's, when the caller doesn't hold it (a tier step's). Then the fold runs outside it and takes it only to land
 /// (`Fold::land`), as a merge does (`maintain`), so no write waits for one. A table whose entry changed meanwhile in what the
-/// fold read (`folds_as`: an ALTER, a TRUNCATE, another's fold) is folded again there and then, under the lock.
+/// fold read (`folds_as`: an ALTER, another's fold) is folded again there and then, under the lock.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 pub fn tier_table<'a>(lake: &'a Lake, table: &'a str, hwm: u64, nodes: &'a [String], me: &'a str, lock: Option<&'a crate::lake_lock::LakeLock>) -> futures::future::BoxFuture<'a, Result<(u64, bool)>> {
     Box::pin(tier_table_body(lake, table, hwm, nodes, me, lock))
@@ -3276,8 +3276,8 @@ mod tests {
     #[test]
     fn a_fold_lands_beside_a_merge_and_a_purge_and_no_other_change() {
         let (mut base, mut keyed, mut shown) = (TableMeta::default(), TableMeta::default(), TableMeta::default());
-        [&mut base, &mut keyed, &mut shown].map(|m| m.tiered = 7);
-        [&mut keyed, &mut shown].map(|m| m.key = vec!["id".into()]);
+        [&mut base, &mut keyed, &mut shown].into_iter().for_each(|m| m.tiered = 7);
+        [&mut keyed, &mut shown].into_iter().for_each(|m| m.key = vec!["id".into()]);
         shown.publish = vec!["delta".into()];
         let fits = |a: &TableMeta, change: &dyn Fn(&mut TableMeta)| {
             let mut b = a.clone();

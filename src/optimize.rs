@@ -1988,9 +1988,9 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(post, Arc::new(crate::keys_below::KeysBelow::default())); // (just before: the joins' dynamic filters come down to it)
     #[cfg(feature = "lake")]
     rules.insert(rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len()), looked(Arc::new(crate::idle_keys::IdleKeys))); // (after `KeysBelow`, before the filters come down: a join whose build keys filter nothing gets a filter that holds nothing)
-    rules.insert(post, looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (as they do to a scan asked to look their keys up)
     rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
     rules.insert(post, Arc::new(SetsGrouped)); // (before `Reuse`: it compares the uses with their sets grouped)
+    rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules
 }
 

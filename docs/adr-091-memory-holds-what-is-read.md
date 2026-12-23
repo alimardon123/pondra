@@ -24,13 +24,12 @@ items in the log cost each of the view's small changes 0.9 s and 650 MB, for fou
 3. **Rows are dropped before their numbers are made wide** (`unread.rs`). A filter right above a scan runs as one step with it: its
    conditions read their own columns first, one after another, and the other columns are made wide for the rows left alone. The plan
    says what it said.
-4. **A scan looks a join's keys up itself, on the numbers as they are held** (`kept_keys.rs`). Once a join has built its small side,
-   the filter it shows its big side is worked out once for each value the key may hold, as a bit, and each row's key is looked up there
-   before anything else of it is read. Only where that pays: a key of whole numbers with eight rows or more a value, a small side of a
-   quarter of the values or fewer. A filter that keeps more than half is let go, and a scan's batch that loses no row is handed up as it
-   is, never copied. A key of more values than that (an order's number among the line items) is asked of the join's filter by each row's
-   own, where the join is expected to keep a row in sixteen or fewer: the lookup the join would do, done before the row's other
-   numbers are made wide.
+4. **A scan looks a join's keys up itself, on the numbers as they are held** (`kept_keys.rs`). A join reads its small side whole
+   before a row of the big one. As it does, it sets a bit for each key that side has, among the values the big side's key may hold
+   (known from the held column's ranges), and the scan looks each row's key up there before anything else of the row is read. Only
+   where that pays: a long scan's key of whole numbers, four values a row or fewer, and a join expected to keep a quarter of the rows
+   or fewer, or whose small side has an eighth of the values or fewer. A lookup that keeps more than half is let go, and a scan's
+   batch that loses no row is handed up as it is, never copied.
 5. **The planner is told the wide size.** What a side of a join takes in memory is what it takes once read, so plans don't change.
 6. **A log too big to keep whole is read in the columns the scan asks for** (`query::tail_bounded`), and those are what is kept of it.
    The other columns' bytes are passed over, not unpacked. A log that fits is kept whole, as it was: one copy for every query.
@@ -56,6 +55,9 @@ MEASURED
 - **Exceptions beside a batch that is nearly all decimals** (ALP, as DuckDB and Parquet have it). One odd value leaves its 8,192 rows
   wide here; no table we measured has them.
 - **Narrow only when the cache is full.** Two forms of each column, and the first is slower to read as well as bigger.
+- **Asking the join's own filter for each value, or by each row's key** (DataFusion's dynamic filter; what this did first). For each
+  value, it pays only where a key has many rows a value; by each row's key it hashes and looks up as the join does, and cost TPC-H q5
+  what it saved.
 - **Handing the narrow numbers to the query** (Arrow's Decimal32 and Decimal64, dictionaries). Every operator and function would have
   to take them. A filter and a join's keys, which drop most rows of the longest scans, read them held; the rest reads them wide.
 - **A keyed state for each join of a view**, as Feldera keeps (dbsp's indexed batches). It is one more copy of the rows a view, in memory or on

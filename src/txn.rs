@@ -4697,7 +4697,7 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
 }
 
 /// Did a commit after `at` write a row of keyed `table` (`meta`, in SQL's names) whose key one of `rows` has (a change's, as they
-/// are appended)? Asked under the lake's lock, which tiering takes: the log still holds them.
+/// are appended)? Asked under the lake's lock, which `tier::expire` takes: the log still holds them.
 pub(crate) async fn written_since(lake: &Lake, table: &str, meta: &TableMeta, at: u64, rows: impl Iterator<Item = &RecordBatch>) -> Result<bool> {
     let mut since: HashSet<Vec<String>> = HashSet::new();
     for b in crate::query::tail(lake, table, at, None, true).await? {

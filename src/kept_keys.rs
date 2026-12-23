@@ -1,47 +1,38 @@
 //! A scan of columns held in memory drops the rows whose key a join above it hasn't, before anything else of them is read.
-//! A hash join tells its probe side the keys its build side has (DataFusion's dynamic filter), and a scan of hot columns
-//! only skipped batches by them (`hot::HotSource`): each row's columns were made wide (`narrow`) and handed up for the join
-//! to look its key up and drop it. TPC-H q17 reads the 6 million line items of 204 parts among 200,000 twice so, at 2.8 ns
-//! a key looked up beside what making four columns wide takes; a view that joins a big table does at each small change of
-//! a table it joins.
+//! A hash join reads its build side whole before a row of the other, and then hashes and looks up each row of that: at
+//! about 6 ns a row, beside the 2 it takes to make the row's narrow columns wide (`narrow`), for rows most of which it
+//! drops. TPC-H q17 reads 6 million line items so for 204 parts among 200,000, q5 for a year's orders of one region; a view
+//! that joins a big table does at each small change of a table it joins.
 //!
-//! The filter of a join on one column of whole numbers says yes or no by the column's value alone, and a table's keys are
-//! mostly dense, so the scan works it out once for each value the column may hold (`KeptKeys`): a bit a value, and a row's
-//! key, packed as it is held, is looked up in them for under a nanosecond. The bits are made once the join is built, by
-//! whichever partitions come to read (`PARTS_A_BATCH` before each batch, so none waits for another and none holds its
-//! thread long); till they are, rows go up as they did.
+//! A table's keys are mostly whole numbers and dense, so the scan keeps a bit for each value its key may hold (`KeptKeys`).
+//! The join's build side sets the bits of the keys it has as the join reads it (`Tells`), and once it is read, each row's
+//! key, packed as it is held, is looked up in them for under a nanosecond. Till then rows go up as they did.
 //!
-//! It is for a join that drops most rows of a scan far longer than its key's range, and nothing is to get slower by it. So
-//! `KeysInScan`, planning, asks it of a scan only where a value has `ROWS` rows or more, which makes the bits an eighth of
-//! a lookup a row at most, and where the build side is expected to have a `FEW`th of the values or fewer: a join's filter
-//! costs its making, and only one that a scan asked for is made (`HotSource::apply_expressions`). A filter that keeps more
-//! than `KEPT` of the values, or of the rows once `TRIAL` are looked up, is let go. The rows a filter above the scan has
-//! dropped already are never looked up (`unread::Sifts`).
+//! It is for a join that drops most rows of a long scan, and nothing is to get slower by it. So `KeysInScan`, planning,
+//! asks it of a scan of `LONG` rows or more, where a value for every quarter of a row is all the key may hold (`WIDE`: half
+//! a byte a row), and where the join is expected to keep one row in `FEW` or its build side to have one value in `RARE`.
+//! Setting a bit takes a tenth of what the join takes to put the row into its table. A lookup that keeps more than `KEPT`
+//! of the rows is let go after `TRIAL` of them, and one whose bits the query's memory has no room for isn't begun. The
+//! rows a filter above the scan has dropped already are never looked up (`unread::Sifts`).
 //!
-//! Where a key's values are too many for that (an order's number, among the line items), the scan asks the filter of each
-//! row's own key instead (`Way::Rows`). That lookup is the join's, made before it, so it costs nothing but for the rows it
-//! keeps, which the join looks up again; and the other columns of the rows it drops are never made wide. TPC-H q5 keeps a
-//! line item in 33 so. It is asked where the join is expected to keep a row in `HARDLY` or fewer and the scan reads another
-//! column held narrow, and let go at a fourth of `KEPT`: a lookup in a big join's table takes longer than widening a number.
-//!
-//! No row a join would keep is dropped, since the filter is the join's own; an error in working it out (a key that is an
-//! expression, for a value no row has) lets it go, and one that would come out another way for the same value (`random()`)
-//! is never asked for. Only a join that builds one table is asked (`CollectLeft`): its probe side is read once that is
-//! built. The plan's text is as it was. A recursive query's step is reset before its first run too, and a join that is
-//! makes no filter (`keys_below`), so its scans are told nothing; any other plan run again joins the rows it did.
-use crate::in_turn::{trues, Kept, Term};
-use crate::narrow::{wide, Base};
+//! No row the join would keep is dropped: the bits are its own keys', a NULL has none (a join where NULLs meet isn't
+//! asked, nor a NOT IN's, which a NULL alone empties), and only a key that is the scan's column as it is counts. Only a
+//! join that builds one table is asked (`CollectLeft`): its probe side is read once that is built. The plan's text is as
+//! it was (`shown`). A plan run again from the start, as a recursive query's step is each round, tells and looks up nothing.
+use crate::in_turn::Kept;
+use crate::narrow::Base;
+use crate::optimize::rows;
+use crate::shown::{Runs, ShownExec};
 use crate::unread::{Cell, Unread};
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, RecordBatch, UInt16Array};
+use datafusion::arrow::array::{Array, ArrayRef, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{JoinType, Result};
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_expr::DynamicFilterTracking;
-use datafusion::physical_expr_common::physical_expr::{is_volatile, snapshot_physical_expr};
+use datafusion::common::{JoinType, NullEquality, Result};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::buffer::BufferExec;
@@ -49,265 +40,146 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
-use std::cell::OnceCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, SendableRecordBatchStream};
+use futures::StreamExt;
+use std::cell::{OnceCell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, OnceLock};
-
-/// The rows a scan has for each value its key may hold, at least.
-const ROWS: usize = 8;
-
-/// The values a key may hold for each row the join's build side is expected to have, at least.
-const FEW: usize = 4;
-
-/// The rows of its probe side for each a join is expected to keep, at least, for a lookup by each row's own key.
-const HARDLY: usize = 16;
+use std::task::Poll;
 
 /// The rows of a scan it is asked of, at least: fewer take no time.
-const LONG: usize = 1 << 17;
+pub(crate) const LONG: usize = 1 << 17;
 
-/// The rows that are to be looked up for each value its bits are made of, at least, past the filters under the join.
-const LEFT: usize = 2;
+/// The values its key may hold for each row of the scan, at most.
+const WIDE: usize = 4;
 
-/// The values a filter is worked out for in one go (whole words of bits).
-const PART: usize = 8192;
+/// The rows of its probe side for each a join is expected to keep, at least.
+const FEW: usize = 4;
 
-/// The parts of them a partition works out before each batch it reads, while some are left, at most: about a millisecond. One
-/// at first, then as many as are done already, so a query that ends after a few batches (a LIMIT's) has made few of them.
-const PARTS_A_BATCH: usize = 32;
+/// Or the values the key may hold for each row the join's build side is expected to have, at least.
+const RARE: usize = 8;
 
-/// The rows looked up before a filter is judged by them.
+/// The rows looked up before a lookup is judged by them.
 const TRIAL: u64 = 1 << 15;
 
-/// The share of the values, or of the rows looked up, that, kept, makes a filter not worth its lookups.
+/// The share of the rows looked up that, kept, makes them not worth looking up.
 const KEPT: f64 = 0.5;
 
-/// How a scan looks a join's keys up (the module's doc).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Way {
-    /// In a bit for each value the key may hold.
-    Bits,
-    /// In the join's filter, by each row's own.
-    Rows,
-}
+/// Whether a column's type is one whose keys are looked up.
+pub(crate) fn told(of: &DataType) -> bool { matches!(of, DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Date32) }
 
-/// A whole-number column of a scan, and the values it holds: `span` of them from `least` on.
-#[derive(Clone, Debug)]
-pub(crate) struct Values {
-    pub column: usize, // (its place in the scan's schema)
-    pub of: DataType,
-    pub least: i64,
-    pub span: usize,
-    pub way: Way,
-}
-
-/// What planning expects of a join that asks scans to look its keys up: worked out once one may, for it reads the statistics of
-/// every step below.
-pub(crate) struct Asks<'a> {
-    join: &'a Arc<dyn ExecutionPlan>,
-    build: OnceCell<Option<usize>>,
-    kept: OnceCell<bool>,
-}
-
-impl<'a> Asks<'a> {
-    fn of(join: &'a Arc<dyn ExecutionPlan>) -> Asks<'a> { Asks { join, build: OnceCell::new(), kept: OnceCell::new() } }
-
-    /// The rows of its build side.
-    fn build(&self) -> Option<usize> { *self.build.get_or_init(|| crate::optimize::rows(self.join.children()[0])) }
-
-    /// Whether it keeps a row of its probe side in `HARDLY`, or fewer.
-    fn hardly(&self) -> bool {
-        let rows = |p| crate::optimize::rows(p);
-        *self.kept.get_or_init(|| rows(self.join).zip(rows(self.join.children()[1])).is_some_and(|(kept, of)| kept.saturating_mul(HARDLY) <= of))
-    }
-}
-
-impl Values {
-    /// Whether a column's type is one a filter is worked out for.
-    pub fn told(of: &DataType) -> bool { matches!(of, DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::Date32) }
-
-    /// How looking a join's keys up pays (the module's doc) in a scan of `rows` rows, `under` the filter right above it, if
-    /// any, that reads other columns held narrow, or none (`beside`); None where it doesn't.
-    pub fn way(&self, rows: usize, under: Option<&Arc<dyn ExecutionPlan>>, beside: bool, join: &Asks) -> Option<Way> {
-        if rows < LONG {
-            return None;
+/// `$do` of the numbers of `$held`, an array's data, as they are held; `$or` where they are no whole numbers.
+macro_rules! numbers {
+    ($held:expr, |$n:ident| $do:expr, $or:expr) => {
+        match $held.data_type() {
+            DataType::UInt8 => { let $n = $held.buffer::<u8>(0); $do }
+            DataType::UInt16 => { let $n = $held.buffer::<u16>(0); $do }
+            DataType::UInt32 => { let $n = $held.buffer::<u32>(0); $do }
+            DataType::Int16 => { let $n = $held.buffer::<i16>(0); $do }
+            DataType::Int32 | DataType::Date32 => { let $n = $held.buffer::<i32>(0); $do }
+            DataType::Int64 => { let $n = $held.buffer::<i64>(0); $do }
+            _ => $or,
         }
-        let left = || under.and_then(crate::optimize::rows).unwrap_or(rows);
-        if self.span.saturating_mul(ROWS) <= rows && join.build().is_some_and(|b| b.saturating_mul(FEW) <= self.span) && self.span.saturating_mul(LEFT) <= left() {
-            return Some(Way::Bits);
-        }
-        (beside && join.hardly()).then_some(Way::Rows)
-    }
+    };
 }
 
-/// A join's filter over a scan's key as a bit for each value the key may hold (the module's doc), which the scan's
-/// partitions share.
+/// The keys a join's build side has, as a scan of its probe side looks them up (the module's doc): a bit for each of the
+/// `span` values its `column` may hold, from `least` on. The scan's partitions share it.
 #[derive(Debug)]
 pub(crate) struct KeptKeys {
-    pub values: Values,
-    filter: Arc<dyn PhysicalExpr>, // (of the key alone)
-    made: OnceLock<Option<Bits>>, // (None: it can't be worked out)
+    pub column: usize, // (its place in the scan's schema)
+    least: i64,
+    span: usize,
+    bits: OnceLock<Option<Bits>>, // (made as the join begins to read; None: no room)
+    whole: AtomicBool,            // (every key is in them)
+    off: AtomicBool,
     looked: AtomicU64,
     kept: AtomicU64,
-    off: AtomicBool,
 }
 
-/// The filter, and its bits as they are made (`Way::Rows`: none).
+/// The bits, and the room they take of the query's memory.
 #[derive(Debug)]
 struct Bits {
-    filter: Arc<dyn PhysicalExpr>, // (as the join left it, over `key`)
-    key: SchemaRef,
     words: Box<[AtomicU64]>,
-    parts: usize,
-    begun: AtomicUsize, // (the parts some partition took, and those done)
-    done: AtomicUsize,
-    set: AtomicUsize,
+    _room: MemoryReservation,
 }
 
 impl KeptKeys {
-    pub fn new(values: Values, filter: Arc<dyn PhysicalExpr>) -> KeptKeys {
-        KeptKeys { values, filter, made: OnceLock::new(), looked: AtomicU64::new(0), kept: AtomicU64::new(0), off: AtomicBool::new(false) }
+    fn new(column: usize, least: i64, span: usize) -> KeptKeys {
+        KeptKeys { column, least, span, bits: OnceLock::new(), whole: AtomicBool::new(false), off: AtomicBool::new(false), looked: AtomicU64::new(0), kept: AtomicU64::new(0) }
     }
 
-    /// The filter once all its bits are made: None until then, or once it is let go.
-    fn bits(&self) -> Option<&Bits> {
-        if self.off.load(Relaxed) {
-            return None;
-        }
-        if self.made.get().is_none() && !matches!(DynamicFilterTracking::classify(&self.filter), DynamicFilterTracking::AllComplete) {
-            return None; // (its join isn't built)
-        }
-        let Some(bits) = self.made.get_or_init(|| Bits::new(&self.filter, &self.values).unwrap_or(None)) else { return self.let_go() };
-        let parts = bits.parts;
-        if bits.done.load(Acquire) < parts {
-            for _ in 0..(bits.begun.load(Relaxed) + 1).min(PARTS_A_BATCH) {
-                let part = bits.begun.fetch_add(1, Relaxed);
-                if part >= parts {
-                    break;
+    /// The bits, none set before the first key; None where the query has no room for them.
+    fn begun(&self, ctx: &TaskContext) -> Option<&Bits> {
+        let made = self.bits.get_or_init(|| {
+            let words = self.span.div_ceil(64);
+            let room = MemoryConsumer::new("KeysInScan").register(ctx.memory_pool());
+            room.try_grow(words * 8).ok()?;
+            Some(Bits { words: (0..words).map(|_| AtomicU64::new(0)).collect(), _room: room })
+        });
+        made.as_ref()
+    }
+
+    /// Sets the bits of `keys`, some of the build side's; whether it could.
+    fn told(&self, keys: &ArrayRef, bits: &Bits) -> bool {
+        let held = keys.to_data();
+        let nulls = held.nulls();
+        numbers!(held, |all| {
+            for (i, &key) in all[..keys.len()].iter().enumerate() {
+                let at = i64::from(key).wrapping_sub(self.least) as usize;
+                let Some(word) = bits.words.get(at / 64) else { continue }; // (a key no row has)
+                let bit = 1 << (at % 64);
+                if word.load(Relaxed) & bit == 0 && nulls.is_none_or(|n| n.is_valid(i)) {
+                    word.fetch_or(bit, Relaxed); // (seen by who reads them through `whole`)
                 }
-                let Ok(set) = bits.make(part, &self.values) else { return self.let_go() };
-                bits.set.fetch_add(set, Relaxed);
-                bits.done.fetch_add(1, Release);
             }
-            if bits.done.load(Acquire) < parts {
-                return None;
-            }
-            if bits.set.load(Relaxed) as f64 > KEPT * self.values.span as f64 {
-                return self.let_go();
-            }
-        }
-        Some(bits)
+            true
+        }, false)
     }
 
-    fn let_go<T>(&self) -> Option<T> {
-        self.off.store(true, Relaxed);
-        None
-    }
+    fn let_go(&self) { self.off.store(true, Relaxed) }
 
     /// The rows of `kept`, of a batch of `rows`, whose key the join may have.
     fn cut(&self, key: &Cell, rows: usize, kept: Kept) -> Kept {
-        let Some(bits) = self.bits() else { return kept };
+        if self.off.load(Relaxed) || !self.whole.load(Acquire) {
+            return kept;
+        }
+        let Some(Some(bits)) = self.bits.get() else { return kept };
+        let less = match key.from {
+            Base::Itself => self.least,
+            Base::Least(least) => self.least.wrapping_sub(least as i64),
+            Base::Counts { .. } => return kept, // (no whole number)
+        };
         let kept = match kept {
-            Kept::Some(mask) if self.values.way == Way::Rows => Kept::At(mask.set_indices().map(|i| i as u32).collect()),
-            Kept::Some(mask) => Kept::of(mask),
+            Kept::Some(mask) => Kept::of(mask), // (a few are looked up alone)
             kept => kept,
         };
         let looked = kept.count(rows) as u64;
-        let (kept, most) = match self.values.way {
-            Way::Bits => (self.among(bits, key, rows, kept), KEPT),
-            Way::Rows => match bits.asked(key, &kept) {
-                Ok(kept) => (kept, KEPT / 4.0),
-                Err(_) => {
-                    self.off.store(true, Relaxed);
-                    return kept;
-                }
-            },
-        };
+        let held = key.array.to_data();
+        let kept = numbers!(held, |all| among(&all[..rows], less, &bits.words, held.nulls(), kept), return kept);
         let looked = self.looked.fetch_add(looked, Relaxed) + looked;
         let left = kept.count(rows) as u64;
         let left = self.kept.fetch_add(left, Relaxed) + left;
-        if looked >= TRIAL && left as f64 > most * looked as f64 {
-            self.off.store(true, Relaxed);
+        if looked >= TRIAL && left as f64 > KEPT * looked as f64 {
+            self.let_go();
         }
         kept
-    }
-
-    /// The rows of `kept` whose key has its bit.
-    fn among(&self, bits: &Bits, key: &Cell, rows: usize, kept: Kept) -> Kept {
-        let less = match key.from {
-            Base::Itself => self.values.least,
-            Base::Least(least) => self.values.least.wrapping_sub(least as i64),
-            Base::Counts { .. } => return kept, // (no whole number)
-        };
-        let held = key.array.to_data();
-        macro_rules! among { ($held:ty) => { among(&held.buffer::<$held>(0)[..rows], less, &bits.words, held.nulls(), kept) }; }
-        match held.data_type() {
-            DataType::UInt8 => among!(u8),
-            DataType::UInt16 => among!(u16),
-            DataType::UInt32 => among!(u32),
-            DataType::Int16 => among!(i16),
-            DataType::Int32 | DataType::Date32 => among!(i32),
-            DataType::Int64 => among!(i64),
-            _ => kept,
-        }
-    }
-}
-
-impl Bits {
-    /// None for a filter that keeps a NULL key, as one of a join whose NULLs meet may: a NULL has no bit.
-    fn new(filter: &Arc<dyn PhysicalExpr>, values: &Values) -> Result<Option<Bits>> {
-        let filter = Term::new(snapshot_physical_expr(filter.clone())?)?.narrow;
-        let key = Arc::new(Schema::new(vec![Field::new("key", values.of.clone(), true)]));
-        let span = if values.way == Way::Bits { values.span } else { 0 };
-        let words = (0..span.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
-        let bits = Bits { filter, key, words, parts: span.div_ceil(PART), begun: AtomicUsize::new(0), done: AtomicUsize::new(0), set: AtomicUsize::new(0) };
-        Ok(if bits.trues(new_null_array(&values.of, 1))?.value(0) { None } else { Some(bits) })
-    }
-
-    /// Which of `keys` the filter keeps.
-    fn trues(&self, keys: ArrayRef) -> Result<BooleanBuffer> {
-        let rows = keys.len();
-        trues(self.filter.evaluate(&RecordBatch::try_new(self.key.clone(), vec![keys])?)?, rows)
-    }
-
-    /// The rows of `kept` whose own key the filter keeps.
-    fn asked(&self, key: &Cell, kept: &Kept) -> Result<Kept> {
-        let mut key = key.clone();
-        Ok(match kept {
-            Kept::All => Kept::of(self.trues(key.read(None)?)?),
-            Kept::At(at) => Kept::At(self.trues(key.read(Some(at))?)?.set_indices().map(|i| at.value(i)).collect()),
-            Kept::Some(mask) => Kept::of(mask & &self.trues(key.read(None)?)?),
-        })
-    }
-
-    /// Makes the bits of one part of the values; how many are set.
-    fn make(&self, part: usize, values: &Values) -> Result<usize> {
-        let from = part * PART;
-        let rows = PART.min(values.span - from);
-        let far: ArrayRef = Arc::new(UInt16Array::from_iter_values(0..rows as u16));
-        let keys = wide(&far, &values.of, Base::Least(i128::from(values.least) + from as i128))?;
-        let set = self.trues(keys)?;
-        for (word, bits) in self.words[from / 64..].iter().zip(set.bit_chunks().iter_padded()).take(rows.div_ceil(64)) {
-            word.store(bits, Relaxed); // (seen by who reads them through `done`)
-        }
-        if rows % 64 != 0 {
-            self.words[(from + rows) / 64].fetch_or(u64::MAX << (rows % 64), Relaxed); // (past the values: such a key goes up)
-        }
-        Ok(set.count_set_bits())
     }
 }
 
 /// The rows of `kept` whose key, `held` less `less`, has its bit. (A null's slot holds any number.)
-fn among<T: ArrowNativeType + Into<i64>>(held: &[T], less: i64, bits: &[AtomicU64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
+fn among<T: Copy + Into<i64>>(held: &[T], less: i64, bits: &[AtomicU64], nulls: Option<&NullBuffer>, kept: Kept) -> Kept {
     let has = |i: usize| {
         let at = Into::<i64>::into(held[i]).wrapping_sub(less) as usize;
         bits.get(at / 64).is_none_or(|word| word.load(Relaxed) >> (at % 64) & 1 == 1)
     };
     let all = match kept {
-        Kept::At(at) => return Kept::At(at.values().iter().copied().filter(|&i| has(i as usize) && nulls.is_none_or(|n| n.is_valid(i as usize))).collect()),
+        Kept::At(at) => return Kept::At(at.values().iter().copied().filter(|&i| has(i as usize) && nulls.is_none_or(|n| n.is_valid(i as usize))).collect::<UInt32Array>()),
         Kept::Some(some) => Some(some),
         Kept::All => None,
     };
@@ -327,9 +199,88 @@ impl Lookups {
     pub fn cut(&self, b: &Unread, kept: Kept) -> Kept { self.0.iter().fold(kept, |kept, (c, keys)| keys.cut(&b.cells[*c], b.rows, kept)) }
 }
 
-/// Asks the scans of a join's probe side to look its keys up (the module's doc). It runs just before DataFusion's
-/// `FilterPushdown(Post)`, whose filters come down to them. As `keys_below::KeysBelow`, not on a spread query's slices as
-/// they are planned, and on each step's own plan as it runs.
+/// A join's build side, which sets the bits of its keys for the scans that look them up as the join reads it.
+#[derive(Debug)]
+struct Tells {
+    build: Arc<dyn ExecutionPlan>,
+    key: Arc<dyn PhysicalExpr>,
+    to: Vec<Arc<KeptKeys>>,
+}
+
+impl Runs for Tells {
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        Ok(Some(Arc::new(Tells { build: plan.clone(), key: self.key.clone(), to: self.to.clone() })))
+    }
+
+    /// (Its rows may be others now, and the bits are of those it had.)
+    fn reset(&self, _: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        self.to.iter().for_each(|keys| keys.let_go());
+        Ok(None)
+    }
+
+    fn execute(&self, build: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let mut rows = build.execute(partition, ctx.clone())?;
+        if build.output_partitioning().partition_count() != 1 {
+            return Ok(rows); // (no join that is asked reads it in parts: this one's end is not every key's)
+        }
+        let to: Vec<_> = self.to.iter().filter(|keys| keys.begun(&ctx).is_some()).cloned().collect();
+        let key = self.key.clone();
+        let schema = rows.schema();
+        let told = futures::stream::poll_fn(move |cx| {
+            let got = std::task::ready!(rows.poll_next_unpin(cx));
+            match &got {
+                Some(Ok(b)) => {
+                    let read = key.evaluate(b).and_then(|k| k.into_array(b.num_rows()));
+                    for keys in &to {
+                        let bits = keys.bits.get().and_then(Option::as_ref);
+                        if !read.as_ref().ok().zip(bits).is_some_and(|(read, bits)| keys.told(read, bits)) {
+                            keys.let_go(); // (an error is the join's own to say)
+                        }
+                    }
+                }
+                Some(Err(_)) => to.iter().for_each(|keys| keys.let_go()),
+                None => to.iter().for_each(|keys| keys.whole.store(true, Release)),
+            }
+            Poll::Ready(got)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, told)))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> { self.build.metrics() }
+}
+
+/// A join planning may have scans look the keys of up, and those that do. What is expected of it is worked out once a scan
+/// may, for it reads the statistics of every step below.
+pub(crate) struct Asks<'a> {
+    join: &'a Arc<dyn ExecutionPlan>,
+    build: OnceCell<Option<usize>>,
+    few: OnceCell<bool>,
+    to: RefCell<Vec<Arc<KeptKeys>>>,
+}
+
+impl<'a> Asks<'a> {
+    fn of(join: &'a Arc<dyn ExecutionPlan>) -> Asks<'a> { Asks { join, build: OnceCell::new(), few: OnceCell::new(), to: RefCell::default() } }
+
+    /// Its keys, for a scan of `rows` rows to look up by its `column`, which holds one of `span` values from `least` on; None
+    /// where it doesn't pay (the module's doc).
+    pub fn keys(&self, column: usize, least: i64, span: usize, scanned: usize) -> Option<Arc<KeptKeys>> {
+        if scanned < LONG || span > scanned.saturating_mul(WIDE) {
+            return None;
+        }
+        let [build, probe] = self.join.children()[..] else { return None };
+        let rare = || self.build.get_or_init(|| rows(build)).is_some_and(|b| b.saturating_mul(RARE) <= span);
+        let few = || *self.few.get_or_init(|| rows(self.join).zip(rows(probe)).is_some_and(|(kept, of)| kept.saturating_mul(FEW) <= of));
+        (rare() || few()).then(|| {
+            let keys = Arc::new(KeptKeys::new(column, least, span));
+            self.to.borrow_mut().push(keys.clone());
+            keys
+        })
+    }
+}
+
+/// Has the scans of a join's probe side look its keys up (the module's doc). The last of the rules: it goes by where the
+/// joins, their filters and their scans are. As `keys_below::KeysBelow`, not on a spread query's slices as they are
+/// planned, and on each step's own plan as it runs.
 #[derive(Debug, Default)]
 pub struct KeysInScan {
     step: bool,
@@ -345,21 +296,25 @@ impl crate::optimize::PhysicalLooks for KeysInScan {
     }
 }
 
+/// Whether `j` keeps no row of its probe side whose key its build side hasn't, and reads that first, whole.
+fn asks(j: &HashJoinExec) -> bool {
+    *j.partition_mode() == PartitionMode::CollectLeft && j.join_type().on_lr_is_preserved().1 && j.null_equality() == NullEquality::NullEqualsNothing && !j.null_aware
+}
+
 impl PhysicalOptimizerRule for KeysInScan {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         if !config.optimizer.enable_join_dynamic_filter_pushdown || !self.step && crate::optimize::spread(&plan)? {
             return Ok(plan);
         }
         plan.transform_up(|p| {
-            // (one that keeps each row of its probe side makes no filter for it: a filter that comes down is another step's)
-            let asks = |j: &&HashJoinExec| *j.partition_mode() == PartitionMode::CollectLeft && j.join_type().on_lr_is_preserved().1;
-            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(asks) else { return Ok(Transformed::no(p)) };
-            let [(_, key)] = j.on() else { return Ok(Transformed::no(p)) };
-            let Some(column) = only(key).map(|c| c.index()) else { return Ok(Transformed::no(p)) };
-            match asked(j.right(), column, &Asks::of(&p), None)? {
-                Some(probe) => Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![j.left().clone(), probe])?)),
-                None => Ok(Transformed::no(p)),
-            }
+            let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| asks(j)) else { return Ok(Transformed::no(p)) };
+            let [(key, probed)] = j.on() else { return Ok(Transformed::no(p)) };
+            let Some(column) = column(probed) else { return Ok(Transformed::no(p)) };
+            let join = Asks::of(&p);
+            let Some(probe) = asked(j.right(), column, &join)? else { return Ok(Transformed::no(p)) };
+            let build = j.left().clone();
+            let tells = Tells { build: build.clone(), key: key.clone(), to: join.to.take() };
+            Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![ShownExec::over(build, Some(Arc::new(tells))), probe])?))
         })
         .data()
     }
@@ -369,43 +324,44 @@ impl PhysicalOptimizerRule for KeysInScan {
     fn schema_check(&self) -> bool { true }
 }
 
-/// The one column whose value alone says what `e` is. (`k + random()` is another each time it is worked out.)
-pub(crate) fn only(e: &Arc<dyn PhysicalExpr>) -> Option<Column> {
-    let columns = collect_columns(e);
-    (columns.len() == 1 && !is_volatile(e)).then(|| columns.into_iter().next()).flatten()
+/// The column whose numbers are what `e` is, made longer at most.
+fn column(e: &Arc<dyn PhysicalExpr>) -> Option<usize> {
+    let e = match e.downcast_ref::<CastExpr>() {
+        Some(c) if *c.cast_type() == DataType::Int64 => c.expr(),
+        _ => e,
+    };
+    e.downcast_ref::<Column>().map(|c| c.index())
 }
 
-/// `plan` with the scans its `column` comes from asked to look up the keys of `join`; None where none is, or where a step
-/// between counts its rows (a LIMIT's). `under`: the last filter between. (Which rows go is the filter's say, that
-/// DataFusion pushes down as it will: this only tells where one is wanted.)
-fn asked<'p>(plan: &'p Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut under: Option<&'p Arc<dyn ExecutionPlan>>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(scan) = crate::unread::asked(plan, column, join, under) {
+/// `plan` with the scans its `column` comes from looking up the keys of `join`; None where none does, or where a step between
+/// counts its rows (a LIMIT's).
+fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(scan) = crate::unread::asked(plan, at, join) {
         return Ok(Some(scan));
     }
     if plan.fetch().is_some() {
         return Ok(None);
     }
     let below = if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
-        p.expr().get(column).and_then(|e| only(&e.expr)).map(|c| c.index())
+        p.expr().get(at).and_then(|e| column(&e.expr))
     } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
-        under = Some(plan);
-        f.projection().as_ref().map_or(Some(column), |p| p.get(column).copied())
+        f.projection().as_ref().map_or(Some(at), |p| p.get(at).copied())
     } else if let Some(a) = plan.downcast_ref::<AggregateExec>().filter(|a| a.group_expr().is_single() && a.limit_options().is_none()) {
-        a.group_expr().expr().get(column).and_then(|(e, _)| only(e)).map(|c| c.index())
+        a.group_expr().expr().get(at).and_then(|(e, _)| column(e))
     } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
         // (from its probe side alone: the build side is read before the join above has its keys, or without need)
-        let at = j.projection.as_ref().map_or(Some(column), |p| p.get(column).copied());
+        let at = j.projection.as_ref().map_or(Some(at), |p| p.get(at).copied());
         let probe = match j.join_type() {
             JoinType::Inner => at.and_then(|at| at.checked_sub(j.left().schema().fields().len())),
             JoinType::RightSemi => at,
             _ => None,
         };
         let Some(probe) = probe else { return Ok(None) };
-        let Some(right) = asked(j.right(), probe, join, under)? else { return Ok(None) };
+        let Some(right) = asked(j.right(), probe, join)? else { return Ok(None) };
         return Ok(Some(replace_children_if_necessary(plan.clone(), vec![j.left().clone(), right])?));
     } else if plan.is::<BufferExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<RepartitionExec>() || plan.is::<UnionExec>()
         || plan.is::<crate::spmd::ShareExec>() || plan.is::<crate::keys_below::KeysExec>() {
-        Some(column)
+        Some(at)
     } else {
         None
     };
@@ -413,7 +369,7 @@ fn asked<'p>(plan: &'p Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut u
     let mut any = false;
     let mut inputs = vec![];
     for c in plan.children() {
-        let scan = asked(c, below, join, under)?;
+        let scan = asked(c, below, join)?;
         any |= scan.is_some();
         inputs.push(scan.unwrap_or_else(|| c.clone()));
     }
@@ -424,18 +380,13 @@ fn asked<'p>(plan: &'p Arc<dyn ExecutionPlan>, column: usize, join: &Asks, mut u
 mod tests {
     use super::*;
     use crate::unread::tests::{held, ran, rows_of, session_of};
-    use datafusion::arrow::array::{Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array, UInt32Array};
+    use datafusion::arrow::array::{Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch};
     use datafusion::arrow::compute::cast;
-    use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{binary, col, lit, DynamicFilterPhysicalExpr};
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::displayable;
-    use datafusion::prelude::SessionContext;
-
-    /// Every part of the bits made, as batches enough do. (Few values are done with the first.)
-    fn ready(keys: KeptKeys) -> KeptKeys {
-        while keys.bits().is_none() && !keys.off.load(Relaxed) {}
-        keys
-    }
+    use datafusion::prelude::{SessionConfig, SessionContext};
 
     fn picked(kept: Kept, rows: usize) -> Vec<u32> {
         match kept {
@@ -445,18 +396,19 @@ mod tests {
         }
     }
 
-    /// A join's filter on a key of type `of`, and what the join will say in it, by `rule` of the key.
-    fn filter(of: &DataType, rule: impl Fn(Arc<dyn PhysicalExpr>, &Schema) -> Arc<dyn PhysicalExpr>) -> (Arc<DynamicFilterPhysicalExpr>, Arc<dyn PhysicalExpr>) {
-        let schema = Schema::new(vec![Field::new("k", of.clone(), true)]);
-        let k = datafusion::physical_expr::expressions::cast(col("k", &schema).unwrap(), &schema, DataType::Int64).unwrap();
-        let of_join = Arc::new(DynamicFilterPhysicalExpr::new(vec![col("k", &schema).unwrap()], lit(true)));
-        (of_join.clone(), rule(k, &schema))
+    /// `keys` told as a build side of two batches is, the second still to come (`whole`: read to its end).
+    fn tell(keys: &KeptKeys, build: &ArrayRef, whole: bool) {
+        let bits = keys.begun(&TaskContext::default()).unwrap();
+        let half = build.len() / 2;
+        assert!(keys.told(&build.slice(0, half), bits));
+        if whole {
+            assert!(keys.told(&build.slice(half, build.len() - half), bits));
+            keys.whole.store(true, Release);
+        }
     }
 
-    fn math(a: Arc<dyn PhysicalExpr>, op: Operator, n: i64, schema: &Schema) -> Arc<dyn PhysicalExpr> { binary(a, op, lit(n), schema).unwrap() }
-
     /// Of each type, held in one, two, four bytes or as it is, with NULLs or none, whole or some rows of it: the rows left are
-    /// those whose key the join has. Until it is built, all are.
+    /// those whose key the join has. Until its build side is read, all are.
     #[test]
     fn the_rows_left_are_those_whose_key_the_join_has() {
         let ints = |least: i64, step: i64, nulls: bool| Int64Array::from_iter((0..5000i64).map(|i| (!nulls || i % 11 != 0).then_some(least + i * 7919 % 4999 * step)));
@@ -467,90 +419,59 @@ mod tests {
                 if of == DataType::Int16 && least + step * 5000 > 32_000 || of == DataType::Int16 && least < -30_000 {
                     continue;
                 }
+                let typed = |wide: &Int64Array| match of {
+                    DataType::Date32 => cast(&cast(wide, &DataType::Int32).unwrap(), &DataType::Date32).unwrap(),
+                    _ => cast(wide, &of).unwrap(),
+                };
                 for nulls in [true, false] {
                     let wide = ints(least, step, nulls);
-                    let key = held(match of {
-                        DataType::Date32 => cast(&cast(&wide, &DataType::Int32).unwrap(), &DataType::Date32).unwrap(),
-                        _ => cast(&wide, &of).unwrap(),
-                    });
-                    let (join, rule) = filter(&of, |k, s| math(math(k, Operator::Modulo, 5, s), Operator::Eq, 0, s));
-                    let keys = KeptKeys::new(Values { column: 0, of: of.clone(), least, span: (step * 4998 + 1) as usize, way: Way::Bits }, join.clone());
-                    assert_eq!(picked(keys.cut(&key, 5000, Kept::All), 5000).len(), 5000, "its join isn't built");
-                    join.update(rule).unwrap();
-                    join.mark_complete();
-                    let keys = ready(keys);
-                    let known = least + step * 3000;
-                    let part = ready(KeptKeys::new(Values { column: 0, of: of.clone(), least, span: (known - least + 1) as usize, way: Way::Bits }, join.clone()));
-                    let up: Vec<u32> = (0..5000).filter(|&i| wide.is_valid(i as usize) && (wide.value(i as usize) % 5 == 0 || wide.value(i as usize) > known)).collect();
-                    assert_eq!(picked(part.cut(&key, 5000, Kept::All), 5000), up, "{of}: keys past the values known go up");
-                    let has = |i: &u32| wide.is_valid(*i as usize) && wide.value(*i as usize) % 5 == 0;
-                    let by_row = KeptKeys::new(Values { column: 0, of: of.clone(), least, span: 1, way: Way::Rows }, join.clone());
+                    let key = held(typed(&wide));
+                    // (one in five of the values, a NULL among them, and two no row has, below them all and past them)
+                    let of_join = |i: i64| i % 5 == 0;
+                    let near = |n: i64| if of == DataType::Int64 { n } else { n.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) };
+                    let build = (0..5000i64).filter(|&i| of_join(i)).map(|i| Some(least + i * step)).chain([None, Some(near(least - 70)), Some(near(least + step * 5000 + 900))]);
+                    let build = typed(&Int64Array::from_iter(build.filter(|n| n.is_none_or(|n| of == DataType::Int64 || i32::try_from(n).is_ok()))));
+                    let has = |i: &u32| wide.is_valid(*i as usize) && (step == 0 || of_join((wide.value(*i as usize) - least) / step));
+                    let span = (step * 4998 + 1) as usize;
+                    let keys = KeptKeys::new(0, least, span);
+                    tell(&keys, &build, false);
+                    assert_eq!(picked(keys.cut(&key, 5000, Kept::All), 5000).len(), 5000, "its join is still reading them");
+                    let keys = KeptKeys::new(0, least, span);
+                    tell(&keys, &build, true);
                     for kept in [|_: &BooleanBuffer, _: &UInt32Array| Kept::All, |s: &BooleanBuffer, _: &UInt32Array| Kept::Some(s.clone()), |_: &BooleanBuffer, f: &UInt32Array| Kept::At(f.clone())] {
                         let expected: Vec<u32> = picked(kept(&some, &few), 5000).into_iter().filter(has).collect();
-                        for keys in [&keys, &by_row] {
-                            assert_eq!(picked(keys.cut(&key, 5000, kept(&some, &few)), 5000), expected, "{of} from {least} by {step}, held as {}, {:?}", key.array.data_type(), keys.values.way);
-                        }
+                        assert_eq!(picked(keys.cut(&key, 5000, kept(&some, &few)), 5000), expected, "{of} from {least} by {step}, held as {}", key.array.data_type());
                     }
+                    // (a key past the values known goes up, whatever the join has)
+                    let part = KeptKeys::new(0, least, (step * 3000 + 1) as usize);
+                    tell(&part, &build, true);
+                    let known = least + (step as usize * 3000 + 1).next_multiple_of(64) as i64;
+                    let up: Vec<u32> = (0..5000).filter(|i| has(i) || wide.is_valid(*i as usize) && wide.value(*i as usize) >= known).collect();
+                    assert_eq!(picked(part.cut(&key, 5000, Kept::All), 5000), up, "{of} from {least} by {step}");
                 }
             }
         }
     }
 
-    /// A filter that keeps most of the values or of the rows, that can't be worked out for a value no row has, or that keeps a
-    /// NULL, is let go: every row goes up, as before.
+    /// Keys most rows have are let go once enough rows are looked up, keys of another kind of number at once, and bits the
+    /// query's memory has no room for are never made: every row goes up, as before.
     #[test]
-    fn a_filter_not_worth_it_or_not_told_by_the_value_is_let_go() {
+    fn a_lookup_not_worth_it_is_let_go() {
         let key = held(Arc::new(Int32Array::from_iter_values((0..8192).map(|i| i % 1000 * 2))));
-        let by = |way: Way, rule: &dyn Fn(Arc<dyn PhysicalExpr>, &Schema) -> Arc<dyn PhysicalExpr>, times: usize| {
-            let (join, rule) = filter(&DataType::Int32, rule);
-            join.update(rule).unwrap();
-            join.mark_complete();
-            let keys = KeptKeys::new(Values { column: 0, of: DataType::Int32, least: 0, span: 1999, way }, join);
+        let left = |build: i32, times: usize| {
+            let keys = KeptKeys::new(0, 0, 1999);
+            tell(&keys, &(Arc::new(Int32Array::from_iter_values(0..build)) as ArrayRef), true);
             (0..times).map(|_| keys.cut(&key, 8192, Kept::All).count(8192)).last().unwrap()
         };
-        let left = |rule: &dyn Fn(Arc<dyn PhysicalExpr>, &Schema) -> Arc<dyn PhysicalExpr>, times: usize| by(Way::Bits, rule, times);
-        assert_eq!(left(&|k, s| math(k, Operator::Lt, 1500, s), 1), 8192, "three values in four");
-        assert_eq!(left(&|k, s| math(k, Operator::Lt, 200, s), 9), (0..8192).filter(|i| i % 1000 < 100).count(), "one in ten");
-        // (half the values, the even ones, and every row has one)
-        let even = |k: Arc<dyn PhysicalExpr>, s: &Schema| math(math(k, Operator::Modulo, 4, s), Operator::NotEq, 1, s);
-        assert_eq!(left(&|k, s| binary(even(k.clone(), s), Operator::And, math(math(k, Operator::Modulo, 4, s), Operator::NotEq, 3, s), s).unwrap(), 5), 8192, "every row");
-        let fails = |k: Arc<dyn PhysicalExpr>, s: &Schema| math(binary(lit(1000i64), Operator::Divide, math(k, Operator::Minus, 7, s), s).unwrap(), Operator::Gt, 100, s);
-        assert_eq!(left(&fails, 1), 8192, "7 is no row's, and 1000 / 0 fails");
-        let null = |k: Arc<dyn PhysicalExpr>, s: &Schema| binary(math(k.clone(), Operator::Eq, 4, s), Operator::Or, datafusion::physical_expr::expressions::is_null(k).unwrap(), s).unwrap();
-        assert_eq!(left(&null, 1), 8192, "a NULL key is kept");
-        // (each row's own key: a third of the rows is too many, a tenth is not, no value but a row's is worked out, and one that fails lets it go)
         let few = (0..8192).filter(|i| i % 1000 < 100).count();
-        assert_eq!((by(Way::Rows, &|k, s| math(k, Operator::Lt, 200, s), 9), by(Way::Rows, &null, 1)), (few, 8192));
-        assert_eq!(by(Way::Rows, &|k, s| math(k, Operator::Lt, 667, s), 9), 8192, "one in three: more than an eighth");
-        assert_eq!(by(Way::Rows, &fails, 1), (0..8192).filter(|i| (1..10).contains(&(i % 1000 * 2 - 7))).count(), "1000 over it, less 7, is over 100");
-        let fails = |k: Arc<dyn PhysicalExpr>, s: &Schema| math(binary(lit(1000i64), Operator::Divide, math(k, Operator::Minus, 8, s), s).unwrap(), Operator::Gt, 100, s);
-        assert_eq!(by(Way::Rows, &fails, 1), 8192, "8 is a row's");
-    }
-
-    /// Of keys of many values, a few parts are worked out before each batch, more each time, and every row goes up till all are.
-    /// One that fails lets the filter go, however far it is.
-    #[test]
-    fn many_values_are_worked_out_a_few_at_a_time() {
-        let wide = Int64Array::from_iter_values((0..5000).map(|i| 50 + i * 7919 % 4999 * 120));
-        let key = held(Arc::new(wide.clone()));
-        let of = |rule: &dyn Fn(Arc<dyn PhysicalExpr>, &Schema) -> Arc<dyn PhysicalExpr>| {
-            let (join, rule) = filter(&DataType::Int64, rule);
-            join.update(rule).unwrap();
-            join.mark_complete();
-            KeptKeys::new(Values { column: 0, of: DataType::Int64, least: 100, span: 600_000, way: Way::Bits }, join) // (50 is below them)
-        };
-        let keys = of(&|k, s| math(math(k, Operator::Modulo, 1000, s), Operator::Eq, 50, s));
-        let mut calls = 1;
-        while keys.cut(&key, 5000, Kept::All).count(5000) == 5000 {
-            assert_eq!(keys.made.get().unwrap().as_ref().unwrap().begun.load(Relaxed), (1 << calls) - 1, "as many again each time");
-            calls += 1;
-        }
-        assert_eq!(calls, 7, "74 parts");
-        let up: Vec<u32> = (0..5000).filter(|&i| wide.value(i as usize) % 1000 == 50).collect();
-        assert_eq!(picked(keys.cut(&key, 5000, Kept::All), 5000), up);
-        let fails = of(&|k, s| math(binary(lit(1000i64), Operator::Divide, math(k, Operator::Minus, 500_001, s), s).unwrap(), Operator::Gt, 100, s));
-        assert!((0..9).all(|_| fails.cut(&key, 5000, Kept::All).count(5000) == 5000));
-        assert!(fails.off.load(Relaxed));
+        assert_eq!((left(200, 1), left(200, 9)), (few, few), "one in ten");
+        assert_eq!((left(1500, 4), left(1500, 5)), ((0..8192).filter(|i| i % 1000 < 750).count(), 8192), "three in four");
+        let keys = KeptKeys::new(0, 0, 1999);
+        let bits = keys.begun(&TaskContext::default()).unwrap();
+        assert!(!keys.told(&(Arc::new(Decimal128Array::from_iter_values([4])) as ArrayRef), bits));
+        let small = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(GreedyMemoryPool::new(200))).build_arc().unwrap();
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), small).task_ctx();
+        assert!(KeptKeys::new(0, 0, 1999).begun(&ctx).is_none() && KeptKeys::new(0, 0, 1500).begun(&ctx).is_some(), "256 bytes, and 192");
     }
 
     /// 160,000 rows: `k` one of 4,000 keys (every third number from 10 on) or NULL, `s` one of 100, `i` counts them, `o` every
@@ -606,7 +527,7 @@ mod tests {
             ("SELECT dim.name, count(*), sum(p) FROM t JOIN dim ON t.k = dim.k GROUP BY dim.name", true),
             ("SELECT i, p FROM t WHERE k IN (SELECT k FROM dim WHERE name < 20)", true),
             ("SELECT i, p FROM t WHERE k IN (SELECT k + 1000000 FROM dim)", true), // (no key of its)
-            ("SELECT i, p FROM (SELECT k - 1 AS j, i, p FROM t) x JOIN dim ON dim.k = x.j + 1", true), // (a key worked out)
+            ("SELECT i, p FROM (SELECT k - 1 AS j, i, p FROM t) x JOIN dim ON dim.k = x.j + 1", false), // (a key worked out)
             ("SELECT i, p FROM (SELECT k + CAST(random() * 0 AS BIGINT) AS j, i, p FROM t) x JOIN dim ON dim.k = x.j", false), // (each time anew)
             ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t LIMIT 1000000) x JOIN dim USING (k)", false), // (it counts its rows)
             ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) JOIN all_k ON all_k.k = t.k", true),
@@ -616,10 +537,11 @@ mod tests {
             // (a scan under a filter, or under the keys' own step, counts the rows it read, not those it hands up)
             ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t WHERE i % 2 = 0) x JOIN dim USING (k)", false),
             ("SELECT t.i, t.p FROM t JOIN dim USING (k) JOIN far ON far.s = t.s", true),
-            // (a key of as many values as rows: each row's own is looked up)
+            // (a key of as many values as rows)
             ("SELECT t.k, t.p, few_i.name FROM t JOIN few_i USING (i)", true),
             ("SELECT t.p, few_i.name FROM t JOIN few_i USING (i) JOIN dim USING (k)", true),
-            ("SELECT count(*) FROM t JOIN few_i USING (i)", false), // (nothing else to read)
+            ("SELECT count(*) FROM t JOIN few_i USING (i)", true),
+            ("SELECT t.i, t.p, d.name FROM t JOIN (SELECT CAST(k AS SMALLINT) AS k, name FROM dim) d ON d.k = t.k", true), // (its key made longer)
             ("SELECT dim.name, x.n FROM dim JOIN (SELECT k, count(p) AS n, max(i) AS i FROM t GROUP BY k) x USING (k)", false),
             ("SELECT t.i, t.p, dim.name FROM t LEFT JOIN dim USING (k)", false),
             ("SELECT count(*), min(i), min(p) FROM t WHERE k NOT IN (SELECT k FROM dim WHERE k IS NOT NULL)", false),

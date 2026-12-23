@@ -136,9 +136,9 @@ fn holds(_: &Arc<dyn ExecutionPlan>) -> bool { false }
 /// `plan` as a scan of hot columns that looks up the keys of a join with its `column` (`kept_keys`); None for another step,
 /// or where it doesn't pay.
 #[cfg(feature = "lake")]
-pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks, under: Option<&Arc<dyn ExecutionPlan>>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::asked(plan, column, join, under) }
+pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::asked(plan, column, join) }
 #[cfg(not(feature = "lake"))]
-pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Asks, _: Option<&Arc<dyn ExecutionPlan>>) -> Option<Arc<dyn ExecutionPlan>> { None }
+pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Asks) -> Option<Arc<dyn ExecutionPlan>> { None }
 
 /// A plan's batches, some or all of their columns unread.
 pub(crate) type Rows = Pin<Box<dyn Stream<Item = Result<Unread>> + Send>>;

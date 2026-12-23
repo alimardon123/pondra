@@ -12482,10 +12482,12 @@ mod tests {
             put("altered", altered).await;
             lake.cat.commit(vec![], &[crate::store::table_key("dropped")]).await.unwrap();
             let folded = objects("altered").await;
+            // (and a row changed again whose version before is in the fold on its way: a point write waits for no lock)
+            run_sql(&app, &node, "UPDATE keyed SET v = 21 WHERE id = 2").await.unwrap();
             drop(held);
             first.await.unwrap().expect("a table dropped meanwhile fails no step");
             let named = |m: &crate::store::TableMeta| m.files.iter().flat_map(|f| std::iter::once(f.path.clone()).chain(f.delete_files().cloned())).chain(m.garbage.iter().chain(&m.garbage_deletes).map(|(p, _)| p.clone())).collect::<std::collections::BTreeSet<_>>();
-            for (t, want) in [("plain", "0 1 2 0"), ("altered", "1 2"), ("keyed", "1:1 2:20 3:30"), ("shown", "1:1 2:20 3:30"), ("purged", "1:1 2:20")] {
+            for (t, want) in [("plain", "0 1 2 0"), ("altered", "1 2"), ("keyed", "1:1 2:21 3:30"), ("shown", "1:1 2:20 3:30"), ("purged", "1:1 2:20")] {
                 let m = meta(t).await.unwrap();
                 let read = match m.key.is_empty() && t != "purged" {
                     true => format!("SELECT string_agg(id::text, ' ') FROM (SELECT id FROM {t} ORDER BY id) AS s"),
@@ -12497,7 +12499,7 @@ mod tests {
                 let mut read: Vec<&str> = read.split(' ').collect();
                 read.sort();
                 assert_eq!(read, want, "{t}: each row once");
-                assert!(crate::tier::waiting(&lake, m.tiered, None, |n| Some(if n == t { m.tiered } else { u64::MAX })).await.unwrap().is_empty(), "{t}: nothing left in the log");
+                assert_eq!(crate::tier::waiting(&lake, m.tiered, None, |n| Some(if n == t { m.tiered } else { u64::MAX })).await.unwrap().is_empty(), t != "keyed", "{t}: nothing left in the log but the newest change");
                 assert_eq!(objects(t).await.into_iter().collect::<std::collections::BTreeSet<_>>(), named(&m), "{t}: every file is the table's");
             }
             let now = meta("plain").await.unwrap();
