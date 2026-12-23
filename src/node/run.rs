@@ -3672,6 +3672,7 @@ mod tests {
         assert_eq!(second.sql("SELECT pg_advisory_lock(11)").await, [""]);
         first.send(&[query("SELECT pg_advisory_lock(11)")]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(second.sql("SELECT pg_try_advisory_lock(10)").await, ["f"], "a try closes no loop: it waits for nothing");
         assert_eq!(refused(&second.ask(&[query("SELECT pg_advisory_lock(10)")]).await).as_deref(), Some("40P01"));
         assert_eq!(second.sql("SELECT pg_advisory_unlock(11)").await, ["t"]);
         assert!(first.heard('Z').await.contains("C SELECT 1"));
@@ -3690,6 +3691,13 @@ mod tests {
         second.sql("ROLLBACK").await;
         assert!(first.heard('Z').await.contains("C SELECT 1"));
         first.sql("COMMIT").await;
+        // (a table with no key is changed under the lake's lock, which the holder's COMMIT needs too: a wait there would hang both)
+        first.sql("CREATE TABLE adv_plain (n BIGINT)").await;
+        first.sql("INSERT INTO adv_plain VALUES (1)").await;
+        for call in ["pg_advisory_xact_lock(13) IS NOT NULL", "pg_try_advisory_lock(13)"] {
+            assert_eq!(refused(&first.ask(&[query(&format!("UPDATE adv_plain SET n = 2 WHERE {call}"))]).await).as_deref(), Some("0A000"), "{call}");
+        }
+        assert_eq!(second.sql("SELECT pg_try_advisory_lock(13)").await, ["t"], "none was taken");
         first.close();
     }
 
