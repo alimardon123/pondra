@@ -10,7 +10,7 @@ use crate::store::*;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use datafusion::arrow::array::{Array, ArrayRef};
+use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::FieldRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
@@ -60,42 +60,114 @@ impl LogPass {
     }
 }
 
-/// Tier one table's log up to segment `hwm`, at most ~4M rows at a time (bounded memory; the
-/// caller repeats). The leader only decides and commits: the data work (reading the log and
-/// files, writing Parquet) is dealt out to the live `nodes` as jobs, SPMD style. Returns the
-/// rows tiered and whether it's done. A keyed table's log is folded no further than where a
-/// view still to be filled from it reads its rows (`views::fill_end`). An append table's tombstones (`{t}$deleted`) go first:
-/// its callers tier them up to `hwm` before it (`all_to_files`, `App::tier_one`), so its files never hold a row changed by
-/// one no file says, and its entry can tell that changes wait for a purge (`unpurged`, `TableMeta::torn`).
-pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me: &str) -> Result<(u64, bool)> {
-    const MAX_ROWS: u64 = 4_000_000;
-    let Some(mut meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok((0, true)) };
-    if hwm <= meta.tiered {
-        return Ok((0, true));
+/// Rows a fold takes of a table's log at most: its memory is bounded, and its caller repeats.
+const FOLD_ROWS: u64 = 4_000_000;
+
+/// Tier one table's log up to segment `hwm`, at most `FOLD_ROWS` at a time (the caller repeats). The leader only decides
+/// and commits: the data work (reading the log and files, writing Parquet) is dealt out to the live `nodes` as jobs, SPMD
+/// style. Returns the rows tiered and whether it's done.
+/// An append table's tombstones (`{t}$deleted`) go first: its callers tier them up to `hwm` before it (`all_to_files`,
+/// `App::tier_one`), so its files never hold a row changed by one no file says, and its entry can tell that changes wait for a
+/// purge (`unpurged`, `TableMeta::torn`).
+///
+/// `lock`: the lake's, when the caller doesn't hold it (a tier step's). Then the fold runs outside it and takes it only to land
+/// (`Fold::land`), as a merge does (`maintain`), so no write waits for one. A table whose entry changed meanwhile in what the
+/// fold read (`folds_as`: an ALTER, another's fold) is folded again there and then, under the lock.
+/// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
+pub fn tier_table<'a>(lake: &'a Lake, table: &'a str, hwm: u64, nodes: &'a [String], me: &'a str, lock: Option<&'a crate::lake_lock::LakeLock>) -> futures::future::BoxFuture<'a, Result<(u64, bool)>> {
+    Box::pin(tier_table_body(lake, table, hwm, nodes, me, lock))
+}
+
+/// `tier_table`'s body, as its box polls it.
+async fn tier_table_body(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me: &str, lock: Option<&crate::lake_lock::LakeLock>) -> Result<(u64, bool)> {
+    let entry = || async { lake.cat.get::<TableMeta>(&table_key(table)).await };
+    let mut _held = None;
+    if let Some(lock) = lock {
+        let Some(meta) = entry().await? else { return Ok((0, true)) };
+        let folded = fold(lake, table, &meta, hwm, nodes, me).await; // (outside the lock)
+        if matches!(folded, Ok(None)) {
+            return Ok((0, true));
+        }
+        let guard = lock.lock().await;
+        let tiering = match lake.to.get() { Some(crate::log::To::Local(seq)) => Some(seq.tiering()), _ => None };
+        _held = Some((guard, tiering)); // (writers paused by backpressure stay paused: `log::Pace`)
+        let now = entry().await?;
+        let fits = now.as_ref().and_then(folds_as).is_some_and(|now| Some(now) == folds_as(&meta));
+        match (folded, now) {
+            (Ok(Some(f)), Some(m)) if fits => return f.land(lake, table, m).await,
+            (Err(e), _) if fits => return Err(e),
+            (Ok(Some(f)), _) => delete_all(lake, f.written).await,
+            _ => {} // (it failed on a table that changed under it: dropped, say)
+        }
     }
-    let hwm = match meta.key.is_empty() {
+    let Some(meta) = entry().await? else { return Ok((0, true)) };
+    match fold(lake, table, &meta, hwm, nodes, me).await? {
+        Some(f) => f.land(lake, table, meta).await,
+        None => Ok((0, true)),
+    }
+}
+
+/// What a fold reads a table's entry as: all of it but what others write there beside a fold (a merge's swap, a purge, a
+/// bulk write's files, a commit's stamps), so a field added to the entry counts until it is named here. Its mark (`tiered`)
+/// is in it: a fold lands on the mark it started from. A keyed table's files are ordered by commit, so one whose files took
+/// rows meanwhile (`rows_at`) doesn't fit, nor does one whose older versions are positions once any of its files changed.
+fn folds_as(m: &TableMeta) -> Option<serde_json::Value> {
+    const OTHERS: [&str; 18] = [
+        "sealed", "garbage", "garbage_deletes", "replaced", "versions", "purges", "torn", "sketch", "struct_ids", "struct_ids_after", "fed", // (its files' upkeep, and what fed its columns)
+        "at", "stamped", "moments", "logged", "moved", "took", "named", // (`stamps`)
+    ];
+    let mut entry = serde_json::to_value(m).ok()?;
+    let fields = entry.as_object_mut()?;
+    OTHERS.iter().for_each(|f| drop(fields.remove(*f)));
+    if !shadowing(m) {
+        fields.remove("files");
+    }
+    if m.key.is_empty() {
+        fields.remove("rows_at");
+    }
+    Some(entry)
+}
+
+/// A table's log rows written as new files (`fold`), for its entry to take (`land`).
+struct Fold {
+    files: Vec<DataFile>,
+    history: Vec<DataFile>, // the versions a keyed table's fold let go, while its past is kept
+    older: Option<Vec<DataFile>>, // where older versions are positions (`shadow`): its files before, with those of the rows these replace
+    past_from: Option<(u64, u64)>,
+    shadows: bool,
+    upto: u64,            // the last segment folded
+    rows: u64,            // the log's rows in it
+    written: Vec<String>, // every object it wrote: what goes when it can't land
+}
+
+/// `table`'s log rows after its mark and up to segment `hwm` as new files, `meta` its entry, left as it is: what to land
+/// (`Fold`), or None when it has none. A keyed table's log is folded no further than where a view still to be filled from it
+/// reads its rows (`views::fill_end`).
+async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[String], me: &str) -> Result<Option<Fold>> {
+    let hwm = match meta.key.is_empty() || hwm <= meta.tiered {
         true => hwm, // (an append table's rows keep their own versions in its files: a filling reads those up to its end)
         false => crate::views::fill_end(lake, table).await?.map_or(hwm, |(_, end)| hwm.min(end)),
     };
     if hwm <= meta.tiered {
-        return Ok((0, true));
+        return Ok(None);
     }
-    let (mut segs, mut n, mut first_ms) = (vec![], 0, None); // (segment, this table's rows in it), up to MAX_ROWS
+    let (mut segs, mut n, mut first_ms) = (vec![], 0, None); // (segment, this table's rows in it), up to FOLD_ROWS
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
         first_ms.get_or_insert(seg.ts_ms);
         let rows = seg.parts.get(table).map_or(0, |p| p.iter().map(|p| p.2).sum());
         segs.push((key[2..].parse::<u64>()?, rows));
         n += rows;
-        if n >= MAX_ROWS {
+        if n >= FOLD_ROWS {
             break;
         }
     }
     if n == 0 {
-        return Ok((0, true)); // nothing new for this table (`expire` moves its mark along)
+        return Ok(None); // nothing new for this table (`expire` moves its mark along)
     }
     // The log's rows as new files, one range of segments per node. Keyed tables keep one row per
     // key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
+    let mut meta = meta.clone(); // (as it will be once this landed)
     // A keyed table's past (I2): kept while `PONDRA_KEYED_PAST` is on, nobody else reads the table and it has no ttl, in a
     // lake at `format::HISTORY`, which it moves to here, or stays below while a node of a release before runs (that node's
     // leader would take the history files for the table's own: 11-30 audit H1). Otherwise it keeps none, and says so. A
@@ -124,26 +196,52 @@ pub async fn tier_table(lake: &Lake, table: &str, hwm: u64, nodes: &[String], me
             (from, done) = (seg, acc);
         }
     }
-    let (history, mut files): (Vec<DataFile>, Vec<DataFile>) = deal(lake, jobs, nodes, me).await?.into_iter().partition(|f| f.until > 0);
-    meta.versions.extend(history);
-    let_go_history(&mut meta, crate::log::now_ms());
-    let rows = files.iter().map(|f| f.rows).sum();
-    crate::sketch::add(&mut meta, &mut files);
+    let (history, files): (Vec<DataFile>, Vec<DataFile>) = deal(lake, jobs, nodes, me).await?.into_iter().partition(|f| f.until > 0);
     let one = meta.files.windows(2).all(|w| w[0].ord == w[1].ord); // (one generation, or none: nothing shadowed yet)
     meta.shadows = shadowing(&meta) && (meta.shadows || one);
-    let new: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    let (new, before): (Vec<String>, std::collections::HashSet<String>) = (files.iter().map(|f| f.path.clone()).collect(), meta.files.iter().flat_map(paths).collect());
     meta.files.extend(files);
-    (meta.tiered, meta.rows_at) = (upto, upto);
     shadow(lake, table, &mut meta, &new, true).await?;
-    // (Counted off before the commit is awaited: a round that fails on another table drops this
-    // future while it waits, the commit lands all the same, and a count taken off after it was
-    // never taken off, so the log looked forever undrained. Fewer counted is only a gauge's lag.)
-    lake.backlog.fetch_sub(n.min(lake.backlog.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
-    if unpurged(lake, table, &meta).await? {
-        meta.torn.get_or_insert(0); // (this write's: `stamps::stamp` gives it the commit)
+    let written = meta.files.iter().chain(&history).flat_map(paths).filter(|p| !before.contains(p)).collect();
+    let (files, older): (Vec<DataFile>, Vec<DataFile>) = meta.files.into_iter().partition(|f| new.contains(&f.path));
+    Ok(Some(Fold { files, history, older: meta.shadows.then_some(older), past_from: meta.past_from, shadows: meta.shadows, upto, rows: n, written }))
+}
+
+impl Fold {
+    /// Into `meta`, `table`'s entry as it is under the lake's lock, and committed: the rows its files took, and whether that
+    /// was all its log had.
+    async fn land(mut self, lake: &Lake, table: &str, mut meta: TableMeta) -> Result<(u64, bool)> {
+        meta.past_from = self.past_from;
+        meta.versions.extend(self.history);
+        let_go_history(&mut meta, crate::log::now_ms());
+        crate::sketch::add(&mut meta, &mut self.files);
+        meta.shadows = self.shadows;
+        if let Some(older) = self.older {
+            meta.files = older;
+        }
+        let rows = self.files.iter().map(|f| f.rows).sum();
+        meta.files.extend(self.files);
+        // (its rows may be older than those a bulk write put there meanwhile: on from that one, never back, `TableMeta::rows_at`)
+        (meta.tiered, meta.rows_at) = (self.upto, self.upto.max(meta.rows_at + 1));
+        // (Counted off before the commit is awaited: a round that fails on another table drops this
+        // future while it waits, the commit lands all the same, and a count taken off after it was
+        // never taken off, so the log looked forever undrained. Fewer counted is only a gauge's lag.)
+        lake.backlog.fetch_sub(self.rows.min(lake.backlog.load(Relaxed)), Relaxed);
+        if unpurged(lake, table, &meta).await? {
+            meta.torn.get_or_insert(0); // (this write's: `stamps::stamp` gives it the commit)
+        }
+        lake.cat.commit(vec![(table_key(table), json(&meta))], &[]).await?;
+        Ok((rows, self.rows < FOLD_ROWS))
     }
-    lake.cat.commit(vec![(table_key(table), json(&meta))], &[]).await?;
-    Ok((rows, n < MAX_ROWS))
+}
+
+/// The objects a file is: its own, and its delete files.
+fn paths(f: &DataFile) -> Vec<String> { std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect() }
+
+/// Deletes objects no table names, 16 at a time, and lets go of their columns in memory: what work that can't land wrote.
+async fn delete_all(lake: &Lake, objects: Vec<String>) {
+    crate::hot::of(lake).forget(&objects.iter().map(|p| (p.clone(), 0)).collect::<Vec<_>>());
+    futures::stream::iter(objects).for_each_concurrent(16, |p| async move { lake.delete(&p).await }).await
 }
 
 /// Every row of `table`'s log up to `upto` in its files, as a statement that moves its entry or another engine's
@@ -159,7 +257,7 @@ pub async fn all_to_files(lake: &Lake, table: &str, upto: u64, nodes: &[String],
     }
     // (its tombstones first: `tier_table`)
     for t in [&crate::sys::deleted(table), table] {
-        while !tier_table(lake, t, upto, nodes, me).await?.1 {}
+        while !tier_table(lake, t, upto, nodes, me, None).await?.1 {}
     }
     Ok(())
 }
@@ -302,8 +400,7 @@ impl Swap {
 
     /// Deletes the files it wrote, which no table names: its merge is done again by a later round.
     async fn let_go(self, lake: &Lake) {
-        let written = self.came.iter().chain(&self.history).flat_map(|f| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>());
-        futures::stream::iter(written).for_each_concurrent(16, |p| async move { lake.delete(&p).await }).await;
+        delete_all(lake, self.came.iter().chain(&self.history).flat_map(paths).collect()).await
     }
 }
 
@@ -635,6 +732,15 @@ pub async fn unpurged(lake: &Lake, table: &str, meta: &TableMeta) -> Result<bool
     Ok(lake.cat.meta(&table_key(&crate::sys::deleted(table))).await?.is_some_and(|d| meta.purged() < d.tiered))
 }
 
+/// A door asks for `table` whole: its purges run every round for a while (`ASKED_MS`).
+pub fn ask(lake: &Lake, table: &str) -> Result<()> {
+    let rounds = lake.state::<Rounds>()?;
+    let (mut asked, now) = (rounds.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner), crate::log::now_ms());
+    asked.retain(|_, at| now < *at + ASKED_MS);
+    asked.insert(table.to_string(), now);
+    Ok(())
+}
+
 /// Leader, under the lake's lock: table `table`'s entry once no changed row waits in its files, as a door asks for it that
 /// hands them to other engines (`App::whole`): purged now, and every round for a while after (`Rounds::asked`), so the next
 /// asks find it so. While it merges, a table whose files are whole without the changes that wait is given as it is, only
@@ -644,12 +750,7 @@ pub async fn whole(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_
     if meta.torn.is_none() && !unpurged(lake, table, &meta).await? {
         return Ok(Some(meta));
     }
-    let rounds = lake.state::<Rounds>()?;
-    {
-        let (mut asked, now) = (rounds.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner), crate::log::now_ms());
-        asked.retain(|_, at| now < *at + ASKED_MS);
-        asked.insert(table.to_string(), now);
-    }
+    ask(lake, table)?;
     if meta.torn.is_none() && being_merged(lake)?.contains(table) {
         return Ok(Some(meta));
     }
@@ -1058,7 +1159,6 @@ fn deal<'a>(lake: &'a Lake, jobs: Vec<Job>, nodes: &'a [String], me: &'a str) ->
 /// `deal`'s body, as its box polls it.
 async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> Result<Vec<DataFile>> {
     let rounds = lake.state::<Rounds>()?;
-    let paths = |f: &DataFile| std::iter::once(f.path.clone()).chain(f.delete_files().cloned()).collect::<Vec<_>>();
     // (a `Positions` job hands its files back with a delete file more: never theirs to delete)
     let given: std::collections::HashSet<String> = jobs.iter().flat_map(|j| match &j.kind {
         Kind::Merge { files } | Kind::Squash { files } | Kind::Positions { files, .. } | Kind::History { files, .. } => files.iter().flat_map(paths).collect(),
@@ -1080,8 +1180,7 @@ async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> R
     let (written, failed): (Vec<_>, Vec<_>) = futures::future::join_all(runs).await.into_iter().partition(|r| r.is_ok());
     let written: Vec<DataFile> = written.into_iter().flat_map(Result::unwrap).collect();
     if let Some(Err(e)) = failed.into_iter().next() {
-        let new = written.iter().flat_map(paths).filter(|p| !given.contains(p));
-        futures::stream::iter(new).for_each_concurrent(16, |p| async move { lake.delete(&p).await }).await;
+        delete_all(lake, written.iter().flat_map(paths).filter(|p| !given.contains(p)).collect()).await;
         return Err(e);
     }
     Ok(written)
@@ -2155,7 +2254,7 @@ use crate::answer::storable;
 pub async fn write_file(lake: &Lake, table: &str, batches: &[RecordBatch], keys: &[String]) -> Result<Option<DataFile>> {
     let Some(first) = batches.iter().find(|b| b.num_rows() > 0) else { return Ok(None) };
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    let hot = crate::hot::of(lake).columns(meta.as_ref().map_or(table, |m| m.folder(table)), &first.schema());
+    let hot = crate::hot::of(lake).keeping(lake, meta.as_ref().map_or(table, |m| m.folder(table)), &first.schema());
     let mut file = Encoding::new(meta.as_ref(), first, keys, hot)?;
     let batches = batches.to_vec();
     let file = blocking(move || {
@@ -2181,15 +2280,9 @@ pub(crate) const FILE_BYTES: usize = 128 << 20;
 /// one put.
 const SEND_FROM: usize = 16 << 20;
 
-/// Most of a file's hot columns kept while it is written (`Encoding::keep`): a bulk INSERT's partitions
-/// write their files at once, and these copies sit outside the cache's budget until the file is put.
-/// A bigger file is read from Parquet as before, and loaded for its next reads.
-const HOT_KEEP: usize = 64 << 20;
-
 /// A Parquet file being written a batch at a time (`write` on a blocking thread), with what its
 /// entry will say of it. It holds the file's encoded bytes, never its rows, and the hot columns the
-/// table is held with: `hot` (each one's batch column index and the type it is held as) and `kept`
-/// (each one's arrays so far), which `put` hands to `hot::Hot::put`.
+/// table is held with (`hot`), which the cache holds once the file is put.
 struct Encoding {
     w: Box<dyn crate::file_formats::TableWriter>,
     format: &'static dyn crate::file_formats::TableFileFormat, // what it is written in (a file's name ends in its ending)
@@ -2198,25 +2291,19 @@ struct Encoding {
     sys: bool,
     seen: crate::manifest::Seen, // (its columns' min and max: an append table's files and a keyed table's both)
     sketches: Option<crate::sketch::Sketches>, // (an append table's: a keyed file's would count a key's old versions too)
-    hot: Vec<(usize, FieldRef)>,
-    kept: Vec<Vec<ArrayRef>>,
-    kept_bytes: usize,
+    hot: Option<crate::hot::Keeping>,
     sending: Option<crate::store::Sending>, // (a file past `SEND_FROM`: on its way as it is encoded, `send`)
 }
 
 impl Encoding {
-    /// A file of rows like `first`'s (it isn't written yet). `hot` are the table's columns held here
-    /// (`hot::Hot::columns`): a file whose rows lack one of them keeps none, and `load` reads it later.
-    fn new(meta: Option<&TableMeta>, first: &RecordBatch, keys: &[String], hot: Vec<FieldRef>) -> Result<Self> {
+    /// A file of rows like `first`'s (it isn't written yet), and what it keeps of them for the cache (`hot::Hot::keeping`).
+    fn new(meta: Option<&TableMeta>, first: &RecordBatch, keys: &[String], hot: Option<crate::hot::Keeping>) -> Result<Self> {
         let ids = field_ids(meta, &storable(&first.slice(0, 0))?.schema());
         let seen = crate::manifest::Seen::new(first.schema());
         let sketches = meta.is_none_or(|m| m.key.is_empty()).then(|| crate::sketch::Sketches::new(&first.schema()));
         let schema = first.schema();
-        let at = |f: FieldRef| Some((schema.index_of(f.name()).ok()?, f));
-        let hot: Vec<(usize, FieldRef)> = hot.into_iter().map(at).collect::<Option<_>>().unwrap_or_default();
-        let kept = vec![vec![]; hot.len()];
         let format = meta.map_or(Ok(crate::file_formats::default()), |m| crate::file_formats::table(&m.file_format))?;
-        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, kept, kept_bytes: 0, sending: None })
+        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, sending: None })
     }
 
     fn write(&mut self, b: &RecordBatch) -> Result<()> {
@@ -2224,27 +2311,12 @@ impl Encoding {
         if let Some(sketches) = &mut self.sketches {
             sketches.add(b);
         }
-        self.keep(b);
+        if self.hot.as_mut().is_some_and(|hot| !hot.keep(b)) {
+            self.hot = None; // (the file is read from Parquet, then loaded)
+        }
         self.w.write(&storable(b)?.with_schema(self.ids.clone())?)?;
         self.rows += b.num_rows();
         Ok(())
-    }
-
-    /// Keeps the batch's hot columns as the table holds them: the table's types, not `storable`'s text
-    /// for intervals. Past `HOT_KEEP`, or when a cast fails, none are kept (the file is read from Parquet).
-    fn keep(&mut self, b: &RecordBatch) {
-        let cols: Option<Vec<ArrayRef>> = self.hot.iter().map(|(i, f)| datafusion::arrow::compute::cast(b.column(*i), f.data_type()).ok()).collect();
-        let bytes: usize = cols.iter().flatten().map(|c| c.get_array_memory_size()).sum();
-        match cols {
-            Some(cols) if self.kept_bytes + bytes <= HOT_KEEP => {
-                self.kept_bytes += bytes;
-                self.kept.iter_mut().zip(cols).for_each(|(k, c)| k.push(c));
-            }
-            _ => {
-                self.hot.clear();
-                self.kept.clear();
-            }
-        }
     }
 
     /// Its size so far, encoded.
@@ -2281,8 +2353,7 @@ impl Encoding {
     /// The file finished and put in the table's folder, and its hot columns held there (a table whose
     /// columns are in memory reads the new file from memory at once).
     async fn put(mut self, lake: &Lake, table: &str, meta: Option<&TableMeta>) -> Result<DataFile> {
-        let hot: Vec<FieldRef> = self.hot.iter().map(|(_, f)| f.clone()).collect();
-        let kept = std::mem::take(&mut self.kept);
+        let hot = self.hot.take();
         let typed = crate::format::typed(lake).await?;
         let sending = self.sending.take();
         let path = sending.as_ref().map_or_else(|| self.path(table, meta), |s| s.path().to_string());
@@ -2296,10 +2367,9 @@ impl Encoding {
             }
         };
         maybe_crash("after_parquet_put", &lake.node);
-        if !hot.is_empty() {
-            let cache = crate::hot::of(lake);
-            let (room, held) = (cache.room_for(lake), path.clone());
-            blocking(move || Ok(cache.put(&held, &hot, kept, room))).await?;
+        if let Some(hot) = hot {
+            let (room, at) = (crate::hot::of(lake).room_for(lake), path.clone());
+            blocking(move || Ok(hot.put(&at, room))).await?;
         }
         Ok(DataFile { path, bytes, ..file })
     }
@@ -2406,7 +2476,7 @@ async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut str
             Some(file) => file,
             None => {
                 // (a file's hot columns are the table's held ones when it is opened)
-                let hot = crate::hot::of(lake).columns(meta.map_or(table, |m| m.folder(table)), &b.schema());
+                let hot = crate::hot::of(lake).keeping(lake, meta.map_or(table, |m| m.folder(table)), &b.schema());
                 Encoding::new(meta, &b, keys, hot)?
             }
         };
@@ -2638,9 +2708,9 @@ mod tests {
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         };
         let batches: Vec<RecordBatch> = [0, 300_000, 600_000].into_iter().map(batch).collect();
-        let mut file = Encoding::new(None, &batches[0], &["i".to_string()], vec![]).unwrap();
+        let mut file = Encoding::new(None, &batches[0], &["i".to_string()], None).unwrap();
         batches.iter().try_for_each(|b| file.write(b)).unwrap();
-        let typed = Encoding::new(None, &batches[0], &["i".to_string()], vec![]).unwrap();
+        let typed = Encoding::new(None, &batches[0], &["i".to_string()], None).unwrap();
         let (_, typed) = batches.iter().try_fold(typed, |mut t, b| t.write(b).map(|_| t)).and_then(|t| t.finish(true)).unwrap();
         let (buf, entry) = file.finish(false).unwrap();
         let groups = SerializedFileReader::new(bytes::Bytes::from(buf)).unwrap().metadata().num_row_groups();
@@ -2962,6 +3032,26 @@ mod tests {
         Ok(())
     }
 
+    /// A table whose columns are in memory keeps each file it writes there, however big the batches its rows are cut from:
+    /// a million rows in slices of 8,192, each of which holds the whole batch's buffers.
+    #[tokio::test]
+    async fn a_file_written_of_a_big_batchs_slices_is_in_memory_at_once() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let dir = std::env::temp_dir().join(format!("pondra-kept-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(0..1 << 20)) as ArrayRef])?;
+        let slices: Vec<RecordBatch> = (0..batch.num_rows()).step_by(8192).map(|at| batch.slice(at, 8192)).collect();
+        let hot = crate::hot::of(&lake);
+        let cold = write_file(&lake, "t", &slices, &[]).await?.unwrap();
+        assert!(!hot.has(&cold.path), "a table nobody read");
+        hot.held(&cold.path, "id", vec![batch.column(0).clone()]);
+        let next = write_file(&lake, "t", &slices, &[]).await?.unwrap();
+        assert!(hot.has(&next.path));
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     /// A streamed write's batches go to its files in order, each file put once it holds `max_rows`, while the next batch
     /// is worked out as one is encoded. A stream that fails is the write's error, once the encode under way is done: the
     /// file it was filling is never put, and those put before it, in no version, are deleted (`Putting`). Streams written
@@ -3178,6 +3268,32 @@ mod tests {
         Ok(())
     }
 
+
+    /// A fold lands on an entry that is as it read it (`folds_as`), whatever a merge, a purge, a bulk write or a commit's
+    /// stamps wrote there meanwhile; a change to anything else, or to its mark, has it folded again. A keyed table's
+    /// doesn't land beside rows committed to its files meanwhile, nor one whose older versions are positions beside any
+    /// change of its files.
+    #[test]
+    fn a_fold_lands_beside_a_merge_and_a_purge_and_no_other_change() {
+        let (mut base, mut keyed, mut shown) = (TableMeta::default(), TableMeta::default(), TableMeta::default());
+        [&mut base, &mut keyed, &mut shown].into_iter().for_each(|m| m.tiered = 7);
+        [&mut keyed, &mut shown].into_iter().for_each(|m| m.key = vec!["id".into()]);
+        shown.publish = vec!["delta".into()];
+        let fits = |a: &TableMeta, change: &dyn Fn(&mut TableMeta)| {
+            let mut b = a.clone();
+            change(&mut b);
+            folds_as(a).is_some() && folds_as(a) == folds_as(&b)
+        };
+        let file = |m: &mut TableMeta| m.files.push(DataFile::default());
+        let bulk = |m: &mut TableMeta| { m.files.push(DataFile::default()); m.rows_at = 9; };
+        let purged = |m: &mut TableMeta| { m.purges.push((8, 1)); m.garbage.push(("x".into(), 1)); };
+        let stamped = |m: &mut TableMeta| { m.at = 9; m.moments.push((9, 1)); };
+        assert!([&base, &keyed, &shown].iter().all(|m| fits(m, &purged) && fits(m, &stamped)));
+        assert_eq!([&base, &keyed, &shown].map(|m| fits(m, &file)), [true, true, false], "a merge's files");
+        assert_eq!([&base, &keyed, &shown].map(|m| fits(m, &bulk)), [true, false, false], "a bulk write's");
+        let others: [&dyn Fn(&mut TableMeta); 6] = [&|m| m.tiered = 8, &|m| m.cluster = vec!["id".into()], &|m| m.resets = true, &|m| m.publish = vec!["iceberg".into()], &|m| m.name_since = Some(8), &|m| m.ttl = Some(("at".into(), 5))];
+        assert!(others.iter().all(|c| !fits(&base, c) && !fits(&keyed, c)), "anything else");
+    }
 
     /// A round's merge runs outside the lake's lock and takes it only to swap its files in (`maintain`, R1b): it merges
     /// while the lock is held elsewhere (a commit's); a file tiered meanwhile stays beside its output; and a merge whose

@@ -270,7 +270,7 @@ pub struct Reads {
     pub(crate) floor: Option<u64>,
     #[serde(with = "pairs")]
     pub(crate) keys: HashMap<Vec<String>, u64>,
-    /// The table whose rows its statements took away (`keep`): refused as 40001 at COMMIT when another has its name by then
+    /// The table whose rows its statements took away (`keep`), or chose a MERGE's new rows by: refused as 40001 at COMMIT when another has its name by then
     /// (`write_changes`: a CREATE OR REPLACE, a DROP and a CREATE, a swap by RENAME), whose rows they never read. Sent by a
     /// follower only where its leader knows it, as `Commit::by` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,7 +427,7 @@ pub struct Dropped {
 
 impl Dropped {
     fn of(name: &str, meta: &TableMeta, purge: bool) -> Self {
-        Dropped { name: name.to_string(), purge, made: meta.made, marks: meta.marks.clone(), folder: meta.folder(name).to_string() }
+        Dropped { name: name.to_string(), purge, made: meta.made, marks: meta.whose(), folder: meta.folder(name).to_string() }
     }
 
     /// Is `meta` the table the DROP read?
@@ -634,7 +634,7 @@ pub struct Read {
 }
 
 impl Read {
-    fn of(name: &str, meta: &TableMeta) -> Self { Read { made: meta.made, marks: meta.marks.clone(), folder: meta.folder(name).to_string(), order: meta.order_placed() } }
+    fn of(name: &str, meta: &TableMeta) -> Self { Read { made: meta.made, marks: meta.whose(), folder: meta.folder(name).to_string(), order: meta.order_placed() } }
 
     /// Is `meta` the table read, with its columns in the order read?
     fn is(&self, name: &str, meta: &TableMeta) -> bool { self.names(name, meta) && meta.order_placed() == self.order }
@@ -2572,7 +2572,11 @@ pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Op
         Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::RenameTable { name: r.from.clone(), to: to.clone(), stays: staying.contains(&r.from), binding: r.binding }))).await?;
         crate::write::seen_there(&app.lake, Some(table_key(&to))).await; // (a follower reads it renamed before what follows)
         match swap {
-            true => renamed.push((was, Renamed { from: to, ..r })),
+            true => {
+                // (the table as this rename left it: it took the name `to` just now, `TableMeta::held`)
+                let read = Read::of(&to, &app.lake.cat.get::<TableMeta>(&table_key(&to)).await?.ok_or_else(|| moved_away(&r))?);
+                renamed.push((was, Renamed { from: to, read, ..r }));
+            }
             false => drop(with_txn(|t| {
                 t.ran(|k| k.renamed.retain(|x| x.from != was));
                 t.staged.iter_mut().filter(|s| s.name == was).for_each(|s| s.drop = None); // (a staged CREATE TABLE's: named now)
@@ -3077,7 +3081,8 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     let locking = rc && !stored.enforced();
     let taken = AtomicBool::new(false);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, wait: lock_wait(), taken: &taken, scope };
-    let writer = statement_writer(app, by, &name, &stored, stmt, insert.is_some())?;
+    let inserts = insert.is_some();
+    let writer = statement_writer(app, by, &name, &stored, stmt, inserts)?;
     let (old, new, at, keys) = match insert {
         Some(query) => {
             let (rows, at, keys) = insert_rows(&l, &writer, &query, snapshot, files).await?;
@@ -3104,7 +3109,14 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     };
     crate::returning::wrote(&old, &new).await?;
     let out = tally(&old, &new);
+    let chose = !inserts && new.iter().any(|b| b.num_rows() > 0) && own_in(lake, &name).is_none();
     keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
+    if chose {
+        // (a MERGE that only inserts chose its rows by the table's too, so they go into no other that takes its name: `Reads::of`)
+        with_txn(|t| {
+            t.reads.entry(name.clone()).or_default().of.get_or_insert_with(|| Read::of(&name, &stored));
+        });
+    }
     Ok(Some(out))
 }
 
@@ -3181,7 +3193,7 @@ enum Tried {
 /// its keys were looked up (`Src::keys`): rows that came in after it meet the write (`Tried::Met`).
 async fn land(writer: &crate::writer::Writer, stored: &Arc<TableMeta>, rows: crate::rules::Shaped, job: Job<'_>, hold: &mut Hold, out: Value, keys: Option<crate::log::Looked>) -> Result<Tried> {
     pause_for_tests().await;
-    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: stored.marks.clone(), by: None, keys };
+    let src = crate::log::Src { producer: format!("sql:{}", job.id), seq: 1, prev: None, door: false, for_table: stored.whose(), by: None, keys };
     hold.sending(); // (from here its locks go with its answer, not before: the next writer must see this append)
     let sent = async { writer.queue(rows, src).await?.ack.await };
     match sent.await {
@@ -3268,7 +3280,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
 /// keys (`Tried::Met`). Over `LOCK_MAX` keys no lock is taken, so such rows are sent again, each time with the keys looked up
 /// again (`written_since`). Met the first time, they are sent again as they are; met again, they are sent `alone`: their leader
 /// looks the keys up and lands the rows itself, under the table's land hold and without the lake's lock (`constraints::landed_alone`,
-/// invariant 561), so a tiering pass holding that lock delays nothing. Met more than four times, the statement goes to its leader
+/// invariant 561), so what holds that lock (a tiering pass that is behind, a COMMIT) delays nothing. Met more than four times, the statement goes to its leader
 /// (`locks::Wide`).
 #[allow(clippy::too_many_arguments)]
 async fn insert_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: &str, taken: &AtomicBool, hold: &mut Hold, by: &crate::auth::Principal, alone: bool) -> Result<Tried> {
@@ -4747,7 +4759,7 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
 }
 
 /// Did a commit after `at` write a row of keyed `table` (`meta`, in SQL's names) whose key one of `rows` has (a change's, as they
-/// are appended)? Asked under the lake's lock, which tiering takes: the log still holds them. Without it, `log_since` is asked after.
+/// are appended)? Asked under the lake's lock, which `tier::expire` takes: the log still holds them. Without it, `log_since` is asked after.
 pub(crate) async fn written_since(lake: &Lake, table: &str, meta: &TableMeta, at: u64, rows: impl Iterator<Item = &RecordBatch>) -> Result<bool> {
     let tail = crate::query::tail(lake, table, at, None, true).await?;
     let came = tail.iter().map(|b| key_columns(b, &meta.key)).collect::<Result<Vec<_>>>()?;

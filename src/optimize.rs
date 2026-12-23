@@ -1983,7 +1983,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(at + 3, Arc::new(RecursiveBuilds)); // (before the exchanges: EnforceDistribution adds the coalesce a CollectLeft build needs)
     let end = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
     rules.insert(end, looked(Arc::new(crate::in_turn::Turns))); // (last: the filters are where they will run)
-    rules.insert(end, Arc::new(crate::or_ranges::RangesOnce)); // (just before: a range's comparisons are plain conditions)
+    rules.insert(end, looked(Arc::new(crate::unread::Sifts))); // (just before: those right above a scan held narrow run as one step with it)
+    rules.insert(end, Arc::new(crate::or_ranges::RangesOnce)); // (before both: a range's comparisons are plain conditions)
     // (the hot columns are the node's)
     #[cfg(feature = "lake")]
     rules.insert(end, Arc::new(crate::hot::TopFirst)); // (after DataFusion's own sort pushdown)
@@ -2012,6 +2013,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len()), looked(Arc::new(crate::idle_keys::IdleKeys))); // (after `KeysBelow`, before the filters come down: a join whose build keys filter nothing gets a filter that holds nothing)
     rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
     rules.insert(post, Arc::new(SetsGrouped)); // (before `Reuse`: it compares the uses with their sets grouped)
+    rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules
 }
 
@@ -2532,7 +2534,7 @@ fn partitioned(j: &HashJoinExec) -> Result<Arc<dyn ExecutionPlan>> {
 }
 
 /// The rows DataFusion expects of `p`.
-fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+pub(crate) fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied())
 }

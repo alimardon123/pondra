@@ -177,6 +177,9 @@ mod optimize;
 mod or_ranges;
 mod shown;
 mod in_turn;
+mod unread;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the hot columns are the lake's; what reads them, `unread`, is every build's)
+mod narrow;
 mod few_groups;
 mod nans;
 mod one_report;
@@ -191,6 +194,8 @@ mod pg_regex; // (Postgres's regex escapes the regex crate refuses, as its patte
 mod wrap_order;
 mod held;
 mod keys_below;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
+mod kept_keys;
 mod same_names;
 mod apart;
 mod late_rows;

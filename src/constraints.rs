@@ -863,8 +863,8 @@ async fn lands_alone(lake: &Lake, table: &str, src: &Src) -> Result<bool> {
 
 /// A keyed write's rows, landed by the leader alone (`Looked::alone`): the keys are looked up again as of the commit they were
 /// last looked up at, and the rows are written only if no commit since wrote one of them. Under a hold of the table's appends
-/// (`Sequencer::land`), so no other row of the table comes in meanwhile, and without the lake's lock, which a tiering pass
-/// holds for seconds: a big INSERT waits for no one. The sequencer refuses what its producer sent as stale, a duplicate or a
+/// (`Sequencer::land`), so no other row of the table comes in meanwhile, and without the lake's lock, which a tiering pass that is
+/// behind holds through its folds: a big INSERT waits for no one. The sequencer refuses what its producer sent as stale, a duplicate or a
 /// move, as it does an unchecked flush. A DDL holding the table sends it back: it is tried again, after a pause that doubles.
 async fn landed_alone(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: RecordBatch, also: Vec<(String, RecordBatch)>, by: &WorkedBy) -> Result<Ack> {
     let mut waits: u32 = 0;
