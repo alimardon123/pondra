@@ -243,7 +243,7 @@ fn in_parts(q: &Query) -> Option<Vec<String>> {
                 before.cte_tables.push(cte);
             }
             None => {
-                let (reads, name) = (print(&cte).contains('$'), crate::text::print_name(&cte.alias.name));
+                let (reads, name) = (print(&cte).contains('$'), print(&cte.alias.name));
                 before.cte_tables.push(cte);
                 if reads {
                     texts.push(format!("{} SELECT * FROM {name}", print(&before)));
