@@ -295,7 +295,13 @@ impl crate::ledger::Charged for Reader {
 
 impl Written for WriteHandle {
     fn durable(&self) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(async move { guarded(self.await_durable()).await })
+        Box::pin(async move {
+            match guarded(self.await_durable()).await {
+                // (awaited on the store's own runtime: ended, this too is polled for the last time)
+                Err(_) if ended(&tokio::runtime::Handle::current()).await => Err(stopped_unclosed()),
+                r => r,
+            }
+        })
     }
 }
 
@@ -329,7 +335,7 @@ async fn ended(tasks: &tokio::runtime::Handle) -> bool {
 
 /// The error of a store whose tasks ended with no close (`guarded`, `ended`): not a closed one, which is a fence.
 fn stopped_unclosed() -> Error {
-    Error::new(false, "the catalog's store stopped without being closed (the runtime its tasks ran on ended)")
+    Error::gone("the catalog's store stopped without being closed (the runtime its tasks ran on ended)")
 }
 
 fn whole() -> ScanOptions {
@@ -940,7 +946,7 @@ mod tests {
         here.block_on(async move {
             let wrote = tokio::time::timeout(Duration::from_secs(10), w.write(&[("after".into(), Bytes::from_static(b"v"))], &[])).await.expect("an answer, not a wait");
             let e = wrote.err().expect("refused");
-            assert!(!e.closed() && e.to_string().contains("stopped without being closed"), "{e}");
+            assert!(!e.closed() && e.is_gone() && e.to_string().contains("stopped without being closed"), "{e}");
             // (12-10 audit L9: its close answers too, with the same error, where SlateDB's close waited for its gone tasks forever)
             let closed = tokio::time::timeout(Duration::from_secs(10), w.close()).await.expect("an answer, not a wait");
             let e = closed.err().expect("refused");
