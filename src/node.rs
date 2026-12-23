@@ -14882,7 +14882,7 @@ mod tests {
                 seen.push(entry().await);
             }
             run("UPDATE a SET v = 0 WHERE id = 1").await;
-            let me = app.lake.node.clone();
+            let me = app.members.me().to_string();
             crate::tier::tier_table(&app.lake, "a", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
             assert!(seen[0].marks == seen[2].marks && seen[0].whose() != seen[2].whose(), "{:?}", seen.iter().map(|m| m.whose()).collect::<Vec<_>>());
             assert_eq!(entry().await.whose(), seen[2].whose());
@@ -14903,6 +14903,47 @@ mod tests {
                 assert_eq!(run(t).await, "50 1", "{t}");
             }
             marks.abort();
+        }
+        .await
+    }
+
+    /// A transaction's rows, as an autocommitted change's (invariant 552): those it worked out from a table go into no other that
+    /// has its name at COMMIT, nor into it when it lost the name and got it back meanwhile, a MERGE's that only inserts too. Its
+    /// own renames, done at once for a write after them, are no loss of a name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_rows_go_into_no_table_that_took_its_name() {
+        async {
+            let (app, marks) = lake_app().await;
+            let run = async |session: &'static str, sql: &str| Box::pin(in_session_rows(&app, session, sql)).await;
+            let merge = "MERGE INTO a USING (SELECT 5 AS id) s ON a.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'm')";
+            let swap = "ALTER TABLE a SWAP WITH b";
+            for (key, first, swaps) in [("", merge, 1), (" PRIMARY KEY", merge, 1), ("", "UPDATE a SET w = 'u'", 1), (" PRIMARY KEY", "UPDATE a SET w = 'u'", 2), ("", merge, 2)] {
+                for sql in ["DROP TABLE IF EXISTS a", "DROP TABLE IF EXISTS b"] {
+                    run("s2", sql).await.unwrap();
+                }
+                for (t, id) in [("a", 1), ("b", 5)] {
+                    for sql in [format!("CREATE TABLE {t} (id BIGINT{key}, w TEXT)"), format!("INSERT INTO {t} VALUES ({id}, '{t}')")] {
+                        run("s2", &sql).await.unwrap();
+                    }
+                }
+                run("s1", "BEGIN").await.unwrap();
+                run("s1", first).await.unwrap();
+                for _ in 0..swaps {
+                    run("s2", swap).await.unwrap();
+                }
+                let e = run("s1", "COMMIT").await.expect_err(&format!("{key}: {first}, {swaps} swaps"));
+                assert_eq!(crate::codes::of(&e), "40001", "{key}: {first}, {swaps} swaps: {e:#}");
+                assert_eq!(run("s2", "SELECT (SELECT count(*) FROM a) || ' ' || (SELECT count(*) FROM b)").await.unwrap(), "1 1", "{key}: {first}");
+            }
+            for sql in ["DROP TABLE a", "DROP TABLE b", "CREATE TABLE a (n INT)", "INSERT INTO a VALUES (1)", "CREATE TABLE b (n INT)", "INSERT INTO b VALUES (2)", "BEGIN"] {
+                run("s1", sql).await.unwrap();
+            }
+            for sql in ["ALTER TABLE a RENAME TO t", "ALTER TABLE b RENAME TO a", "ALTER TABLE t RENAME TO b", "INSERT INTO a VALUES (9)", "COMMIT"] {
+                run("s1", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            assert_eq!(run("s2", "SELECT (SELECT sum(n) FROM a) || ' ' || (SELECT sum(n) FROM b)").await.unwrap(), "11 1", "each name reads the table that has it now");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         }
         .await
     }
