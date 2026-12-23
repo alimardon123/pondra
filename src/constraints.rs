@@ -849,9 +849,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     ensure!(!crate::sys::hidden(table) && lake.cat.get::<crate::views::View>(&crate::views::view_key(table)).await?.is_none(), "{table} is a view's: a constraint is on a table");
     let change = match change {
         Change::AddRule(mut e) => {
-            if e.name.is_empty() {
-                e.name = crate::rules::check_name(table.rsplit('.').next().unwrap_or(table), &e.check, e.on, &|n| taken(table, &m, n)); // (M1)
-            }
+            e.name = rule_name(table, &m, &e); // (M1)
             ensure!(!taken(table, &m, &e.name), name_taken(table, &e.name, false));
             match e.on {
                 crate::rules::OnViolation::Fail => Change::AddCheck(e.name, e.check),
@@ -885,7 +883,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let out = match change {
         Change::Add(mut c, if_not_exists) => {
             if if_not_exists && taken(table, &m, &c.name) {
-                return Ok(serde_json::json!({"table": table, "constraint": c.name, "exists": true, "notice": format!("relation \"{}\" already exists, skipping", c.name)}));
+                return Ok(there_already(table, &c.name));
             }
             ensure!(!taken(table, &m, &c.name), name_taken(table, &c.name, c.is_checked_unique() && index_named(table, &m, &c.name)));
             ensure!(c.kind != Kind::PrimaryKey || (m.key.is_empty() && !m.constraints.iter().any(|k| k.kind == Kind::PrimaryKey)), "multiple primary keys for table \"{table}\" are not allowed");
@@ -959,10 +957,6 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         }
         Change::AddRule(_) => unreachable!("an AddRule is an AddCheck or added above"),
         Change::AddCheck(name, cond) => {
-            if let Some(e) = crate::rules::not_a_row_rule(&cond) {
-                return Err(e.context(format!("CONSTRAINT {name}")));
-            }
-            ensure!(!taken(table, &m, &name), name_taken(table, &name, false));
             return added_check(lake, table, m, name, cond).await;
         }
         Change::Rename { name, to } => {
@@ -1164,15 +1158,23 @@ pub(crate) async fn broken(lake: &Lake, table: &str, from: &str, rule: &Rule, at
 }
 
 /// `rule` made to the table's entry `m` in memory, which the caller writes: a NOT NULL sets its column, a CHECK is added, a constraint
-/// is put in with its columns as the lake names them (`stored_of`). Nothing is looked at here (`broken`).
+/// is put in with its columns as the lake names them (`stored_of`). A name taken is refused, and a CHECK that isn't of one row; no row
+/// is looked at here (`broken`).
 pub(crate) fn ruled(table: &str, m: &mut TableMeta, rule: &Rule) -> Result<()> {
     match rule {
         Rule::NotNull(column) => {
             let stored = crate::defaults::column_of(table, m, column)?;
             m.set_not_null(&stored, true);
         }
-        Rule::Check(name, cond) => m.checks.push((name.clone(), cond.clone())),
+        Rule::Check(name, cond) => {
+            if let Some(e) = crate::rules::not_a_row_rule(cond) {
+                return Err(e.context(format!("CONSTRAINT {name}")));
+            }
+            ensure!(!taken(table, m, name), name_taken(table, name, false));
+            m.checks.push((name.clone(), cond.clone()));
+        }
         Rule::Key(c) => {
+            ensure!(!taken(table, m, &c.name), name_taken(table, &c.name, c.is_checked_unique() && index_named(table, m, &c.name)));
             let columns = stored_of(table, m, &c.columns)?;
             m.constraints.push(Constraint { columns, ..c.clone() });
         }
@@ -1251,6 +1253,19 @@ pub(crate) fn taken(table: &str, m: &TableMeta, n: &str) -> bool {
     is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n)
 }
 
+/// The name of `e`, a rule an ALTER adds to `table` (its entry `m`): its own, or the one a check given none gets (`rules::check_name`).
+pub(crate) fn rule_name(table: &str, m: &TableMeta, e: &crate::rules::Expect) -> String {
+    match e.name.is_empty() {
+        true => crate::rules::check_name(table.rsplit('.').next().unwrap_or(table), &e.check, e.on, &|n| taken(table, m, n)),
+        false => e.name.clone(),
+    }
+}
+
+/// What an ADD … IF NOT EXISTS (`CREATE UNIQUE INDEX IF NOT EXISTS`) answers where `table` has one of the name.
+pub(crate) fn there_already(table: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({"table": table, "constraint": name, "exists": true, "notice": format!("relation \"{name}\" already exists, skipping")})
+}
+
 /// A plain CHECK given no name (an `AddRule` that fails a write), named on the node that runs the ALTER, from its catalog
 /// (`rules::check_name`), as the `AddCheck` every leader reads, one from before step 9 too. A name taken meanwhile is the
 /// leader's to refuse (`apply`); an attached lake's table is named by its own leader.
@@ -1274,7 +1289,7 @@ pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
     let check = e.check.clone();
     let (None, name) = crate::ddl::resolve(lake, table).await? else { return Ok(()) };
     let Some(m) = lake.cat.get::<TableMeta>(&crate::store::table_key(&name)).await? else { return Ok(()) };
-    let named = crate::rules::check_name(name.rsplit('.').next().unwrap_or(&name), &check, crate::rules::OnViolation::Fail, &|n| taken(&name, &m, n));
+    let named = rule_name(&name, &m, e);
     *change = Change::AddCheck(named, check);
     Ok(())
 }

@@ -1917,8 +1917,8 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
     Ok(())
 }
 
-/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
-/// a constraint, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
+/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (ADD PRIMARY
+/// KEY, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
 /// run. Each has its notice. A key refused so takes the column added for it along (`added_for`).
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;

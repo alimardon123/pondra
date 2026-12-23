@@ -137,10 +137,14 @@ pub fn ddl_pending(name: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("{name} has writes pending in this transaction: DDL on it would change the shape they were written against. COMMIT first, then run the DDL"))
 }
 
-/// ADD COLUMN with a DEFAULT on a table this transaction has written (0A000): the DEFAULT would fill the rows it wrote. What passes in its
-/// place, in the transaction: ADD COLUMN c type, then UPDATE t SET c = e, then SET DEFAULT e, and SET NOT NULL (each kept until COMMIT).
+/// ADD COLUMN with a DEFAULT on a table this transaction has written (0A000): the rows it wrote would need the value too.
 pub fn fill_pending(name: &str, column: &str) -> anyhow::Error {
-    crate::codes::coded("0A000", format!("{name} has writes pending in this transaction: ADD COLUMN {column} with a DEFAULT would fill the rows they wrote. Instead run ADD COLUMN {column} type; UPDATE {name} SET {column} = e; ALTER COLUMN {column} SET DEFAULT e; and SET NOT NULL, which pass here, or COMMIT first"))
+    crate::codes::coded("0A000", format!("{name} has writes pending in this transaction, whose rows ADD COLUMN {column} with a DEFAULT would have to fill. In the same transaction, run ADD COLUMN {column} without it, UPDATE {name} SET {column} = …, then ALTER COLUMN {column} SET DEFAULT … and SET NOT NULL; or COMMIT first"))
+}
+
+/// DDL that runs at once in a transaction that adds a constraint to `name` which the rows there break until its COMMIT (0A000).
+pub fn rule_pending(name: &str) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("this DDL runs at once, and before it the constraints this transaction adds to {name}, which rows of {name} break until the COMMIT that changes them: run it after COMMIT"))
 }
 
 /// The notice for a transaction's write to `table`, a table it renamed (`txn::renamed_first`): what it ran at once first (`ran`,

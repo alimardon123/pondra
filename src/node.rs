@@ -17172,7 +17172,8 @@ mod tests {
 
     /// A CHECK a transaction adds after its writes is in no entry until COMMIT, and a row another session writes meanwhile is not held
     /// to it: COMMIT looks at the rows again where one came since its look, and refuses (23514) with nothing of the transaction in. The
-    /// rule's entry is not in the table then. Sixty rounds of the same race: a COMMIT that went in never has a bad row beside it.
+    /// rule's entry is not in the table then. Then rounds of the same race, for each rule: a COMMIT that went in never has a bad row
+    /// beside it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_check_kept_until_commit_meets_a_row_that_came_since() {
         async {
@@ -17190,21 +17191,21 @@ mod tests {
             assert!(m.checks.is_empty(), "the CHECK is in no entry after a refused COMMIT");
             assert_eq!(in_session_rows(&app, "ck-chk", "SELECT count(*) FROM t").await.unwrap(), "2", "only the rows before the COMMIT");
 
-            // (sixty rounds: a COMMIT with a bad row racing it, each of them in or refused, never both)
-            for r in 0..60u64 {
+            // (each rule: what it adds, a row that breaks it, by itself or beside the transaction's own, and its code)
+            let rules = [("ADD CONSTRAINT pos CHECK (c > 0)", "-1", "23514"), ("ALTER COLUMN c SET NOT NULL", "NULL", "23502"), ("ADD CONSTRAINT once UNIQUE (c)", "2", "23505")];
+            for r in 0..60usize {
+                let (adds, breaks, code) = rules[r % rules.len()];
                 let (t, s) = (format!("ckr{r}"), format!("cks{r}"));
-                node_write(&app, &node, &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, c BIGINT)"), None).await.unwrap();
+                let key = if r % 2 == 0 { " PRIMARY KEY" } else { "" };
+                node_write(&app, &node, &format!("CREATE TABLE {t} (id BIGINT{key}, c BIGINT)"), None).await.unwrap();
                 node_write(&app, &node, &format!("INSERT INTO {t} VALUES (1, 1)"), None).await.unwrap();
                 in_session(&app, &s, "BEGIN").await.unwrap();
                 in_session(&app, &s, &format!("INSERT INTO {t} VALUES (2, 2)")).await.unwrap();
-                in_session(&app, &s, &format!("ALTER TABLE {t} ADD CONSTRAINT pos CHECK (c > 0)")).await.unwrap();
-                let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &format!("INSERT INTO {t} VALUES (3, -1)"), None));
-                assert!(!(commit.is_ok() && bad.is_ok()), "round {r}: a COMMIT that went in and a bad row that went in both");
-                for code in [code_of(&commit), code_of(&bad)].into_iter().flatten() {
-                    assert!(code == "23514" || code == "40001", "round {r}: refused {code}");
-                }
-                if commit.is_ok() {
-                    assert_eq!(in_session_rows(&app, "ck-chk", &format!("SELECT count(*) FROM {t} WHERE c < 0")).await.unwrap(), "0", "round {r}: a COMMIT that went in leaves no bad row");
+                in_session(&app, &s, &format!("ALTER TABLE {t} {adds}")).await.unwrap();
+                let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &format!("INSERT INTO {t} VALUES (3, {breaks})"), None));
+                assert!(!(commit.is_ok() && bad.is_ok()), "round {r}, {adds}: a COMMIT that went in and a row that breaks its rule");
+                for said in [code_of(&commit), code_of(&bad)].into_iter().flatten() {
+                    assert!(said == code || said == "40001", "round {r}, {adds}: refused {said}");
                 }
             }
             marks.abort();
@@ -17273,17 +17274,14 @@ mod tests {
         .await
     }
 
-    /// The rules of a table the transaction made and wrote (`Made`) are looked at against its own rows when they are added, and a table
-    /// that was there and not written keeps the old at-once behaviour: a SET NOT NULL with no writes pending runs at once, and ROLLBACK
-    /// keeps it (a NULL written after is refused).
+    /// The rules of a table the transaction made and wrote are looked at against its own rows, and one of a table it hasn't written is
+    /// kept too: nobody else meets it before COMMIT, and ROLLBACK forgets it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_made_table_is_looked_at_and_an_unwritten_one_runs_at_once() {
+    async fn a_rule_is_kept_for_a_table_made_here_and_for_one_not_written() {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &'static str| node_write(&app, &node, sql, None);
-            run("CREATE TABLE p (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
-            run("INSERT INTO p VALUES (1, 1)").await.unwrap();
             let s = "mt-1";
             in_session(&app, s, "BEGIN").await.unwrap();
             in_session(&app, s, "CREATE TABLE m (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
@@ -17296,18 +17294,97 @@ mod tests {
             in_session(&app, s, "COMMIT").await.unwrap();
             refused(run("INSERT INTO m VALUES (2, NULL)").await, "23502");
 
-            // (p was not written: its SET NOT NULL runs at once, and ROLLBACK keeps it)
-            in_session(&app, "mt-2", "BEGIN").await.unwrap();
-            in_session(&app, "mt-2", "ALTER TABLE p ALTER COLUMN c SET NOT NULL").await.unwrap();
-            in_session(&app, "mt-2", "ROLLBACK").await.unwrap();
-            refused(run("INSERT INTO p VALUES (2, NULL)").await, "23502");
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            run("INSERT INTO p VALUES (1, 1)").await.unwrap();
+            for (i, end) in ["ROLLBACK", "COMMIT"].into_iter().enumerate() {
+                in_session(&app, s, "BEGIN").await.unwrap();
+                in_session(&app, s, "ALTER TABLE p ALTER COLUMN c SET NOT NULL").await.unwrap();
+                in_session(&app, s, "ALTER TABLE p ADD CHECK (c < 100)").await.unwrap(); // (named as any check given no name)
+                in_session(&app, s, "CREATE UNIQUE INDEX p_c ON p (c)").await.unwrap();
+                in_session(&app, s, "CREATE UNIQUE INDEX IF NOT EXISTS p_c ON p (c)").await.unwrap(); // (a notice)
+                in_session(&app, s, end).await.unwrap();
+                let taken = i == 0;
+                assert_eq!(run("INSERT INTO p VALUES (2, NULL)").await.is_ok(), taken, "{end}: NOT NULL");
+                assert_eq!(run("INSERT INTO p VALUES (3, 100)").await.is_ok(), taken, "{end}: the CHECK");
+                assert_eq!(run("INSERT INTO p VALUES (4, 1)").await.is_ok(), taken, "{end}: the unique index");
+                run("DELETE FROM p WHERE id > 1").await.unwrap();
+            }
+            let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("p")).await.unwrap().unwrap();
+            assert_eq!(m.checks.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["p_c_check"]);
             marks.abort();
         }
         .await
     }
 
-    /// The actions of one ALTER TABLE are kept as one: `ADD COLUMN d, ADD UNIQUE (c)` where two rows the lake has share a `c` is refused
-    /// (23505), and the column d the first action added is not there after it, as in Postgres.
+    /// What a migration sends: a column added, filled, set NOT NULL and made UNIQUE, in one transaction. A rule it added and dropped
+    /// again is in no entry, and one the table had is off at COMMIT and not before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_column_is_added_filled_and_given_its_rules_in_one_transaction() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE a (id BIGINT PRIMARY KEY, c BIGINT, CONSTRAINT small CHECK (c < 10))").await.unwrap();
+            run("INSERT INTO a VALUES (1, 1), (2, 2)").await.unwrap();
+            let s = "mig-1";
+            for sql in [
+                "BEGIN",
+                "ALTER TABLE a ADD COLUMN d BIGINT",
+                "UPDATE a SET d = id * 10",
+                "ALTER TABLE a ALTER COLUMN d SET NOT NULL",
+                "ALTER TABLE a ADD CONSTRAINT d_once UNIQUE (d)",
+                "ALTER TABLE a ADD CONSTRAINT gone CHECK (d > 0)",
+                "ALTER TABLE a DROP CONSTRAINT gone",
+                "ALTER TABLE a DROP CONSTRAINT small",
+                "ALTER TABLE a RENAME COLUMN d TO e",
+                "INSERT INTO a VALUES (3, 30, -30)",
+            ] {
+                in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(run("INSERT INTO a VALUES (4, 40)").await, "23514"); // (the table's own CHECK, until the COMMIT)
+            in_session(&app, s, "COMMIT").await.unwrap();
+            run("INSERT INTO a VALUES (4, 40, 40)").await.unwrap();
+            refused(run("INSERT INTO a VALUES (5, 5, 40)").await, "23505");
+            refused(run("INSERT INTO a VALUES (5, 5, NULL)").await, "23502");
+            let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("a")).await.unwrap().unwrap();
+            assert!(m.checks.is_empty(), "{:?}", m.checks);
+            marks.abort();
+        }
+        .await
+    }
+
+    /// DDL that can't be kept runs at once, and the ALTERs kept so far before it: a UNIQUE before the FOREIGN KEY of another table that
+    /// names it, whichever table was altered first. A rule whose rows only the transaction mended is refused before any of it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rules_kept_run_before_ddl_that_runs_at_once_or_nothing_does() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            run("CREATE TABLE par (id BIGINT PRIMARY KEY, code BIGINT)").await.unwrap();
+            run("CREATE TABLE kid (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
+            run("INSERT INTO par VALUES (1, 7)").await.unwrap();
+            run("INSERT INTO kid VALUES (1, NULL)").await.unwrap();
+            let s = "ao-1";
+            for sql in ["BEGIN", "ALTER TABLE kid ADD COLUMN x BIGINT", "ALTER TABLE par ADD UNIQUE (code)", "ALTER TABLE kid ADD FOREIGN KEY (x) REFERENCES par (code)", "CREATE VIEW v AS SELECT code FROM par", "COMMIT"] {
+                in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(run("INSERT INTO kid VALUES (2, 1, 8)").await, "23503");
+            run("INSERT INTO kid VALUES (2, 1, 7)").await.unwrap();
+            for sql in ["BEGIN", "ALTER TABLE par ADD COLUMN note TEXT", "UPDATE kid SET c = 0 WHERE c IS NULL", "ALTER TABLE kid ALTER COLUMN c SET NOT NULL"] {
+                in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(in_session(&app, s, "CREATE VIEW w AS SELECT c FROM kid").await, "0A000");
+            in_session(&app, s, "ROLLBACK").await.unwrap();
+            let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("par")).await.unwrap().unwrap();
+            assert!(m.stored("note").is_none(), "nothing of the transaction ran");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The actions of one ALTER TABLE are kept as one, in a transaction and in none: `ADD COLUMN d, ADD UNIQUE (c)` where two rows
+    /// share a `c` is refused (23505), and the table has no column d.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_statement_of_two_actions_leaves_no_column_when_one_is_refused() {
         async {
@@ -17317,13 +17394,17 @@ mod tests {
             run("CREATE TABLE w (id BIGINT PRIMARY KEY, c BIGINT)").await.unwrap();
             run("INSERT INTO w VALUES (1, 1), (2, 1)").await.unwrap();
             let s = "two-1";
+            let both = "ALTER TABLE w ADD COLUMN d BIGINT, ADD UNIQUE (c)";
+            refused(in_session(&app, s, both).await, "23505");
             in_session(&app, s, "BEGIN").await.unwrap();
             in_session(&app, s, "INSERT INTO w VALUES (3, 3)").await.unwrap();
             in_session(&app, s, "SAVEPOINT a").await.unwrap();
-            refused(in_session(&app, s, "ALTER TABLE w ADD COLUMN d BIGINT, ADD UNIQUE (c)").await, "23505");
+            refused(in_session(&app, s, both).await, "23505");
             in_session(&app, s, "ROLLBACK TO a").await.unwrap();
-            refused(in_session(&app, s, "SELECT d FROM w").await, "42703");
             in_session(&app, s, "COMMIT").await.unwrap();
+            let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("w")).await.unwrap().unwrap();
+            assert!(m.stored("d").is_none(), "the first action's column");
+            assert_eq!(in_session_rows(&app, s, "SELECT count(*) FROM w").await.unwrap(), "3");
             marks.abort();
         }
         .await
