@@ -366,7 +366,10 @@ statement ok
 CREATE TABLE nets (id INT, ips INET[])
 
 statement ok
-INSERT INTO nets VALUES (1, '{10.0.0.1,10.0.0.2}'), (2, ARRAY['::1'::inet]), (3, NULL)
+INSERT INTO nets VALUES (1, '{10.0.0.1,10.0.0.2}'), (3, NULL)
+
+statement ok
+INSERT INTO nets VALUES (2, ARRAY['::1'::inet])
 
 query ITTI
 SELECT id, ips, ips[1], cardinality(ips) FROM nets ORDER BY id
