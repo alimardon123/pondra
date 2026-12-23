@@ -4329,6 +4329,10 @@ mod tests {
         assert_eq!(types("UPDATE users SET score = $1 WHERE id = $2").await?, ["$1:Float64", "$2:Int64"]);
         assert_eq!(types("DELETE FROM users WHERE name = $1").await?, ["$1:Utf8View"]);
         assert_eq!(types("SELECT name FROM users WHERE id = $1").await?, ["$1:Int64"], "a query's, as before");
+        // (beside a list `||` takes a list, as Prisma's `push` and Postgres have it; array_append an item)
+        for (sql, of) in [("array[1, 2] || $1", "List(Int64)"), ("$1 || array[1, 2]", "List(Int64)"), ("array_append(array[1, 2], $1)", "Int64")] {
+            assert_eq!(types(&format!("SELECT {sql} FROM users")).await?, [format!("$1:{of}")], "{sql}");
+        }
         // (what it costs a statement no client gave types for: node-postgres's every query, pgbench's -M extended)
         for sql in ["UPDATE users SET score = score + $1 WHERE id = $2", "SELECT score FROM users WHERE id = $1"] {
             let started = std::time::Instant::now();
