@@ -132,9 +132,12 @@ impl Top {
     /// Each key's first n rows of `rows`, their rank column (if shown) counted again. Newest first by commit: each key's
     /// first row as `rows` has them (`rows` put them newest first).
     fn first(&self, schema: &SchemaRef, rows: &RecordBatch) -> Result<RecordBatch> {
-        // (the key and order columns with -0.0 as 0.0, as the query sorts them (`pondra_zero_key`): the rows taken keep theirs; a
-        // key's columns as `=` has them, a jsonb's zeros cut: `spelled`)
-        let col = |c: &str| -> Result<ArrayRef> { Ok(crate::order_keys::zeroed(rows.column(schema.index_of(c)?))) };
+        // (the order columns by their keys, as the query sorts them (`sql_order::order_key`: 9 before 18 in a jsonb, 36 hours after
+        // a day), and a key's as `=` has them, a jsonb's zeros cut (`spelled`): the rows taken keep their own values)
+        let col = |c: &str| -> Result<ArrayRef> {
+            let i = schema.index_of(c)?;
+            Ok(crate::sql_order::order_key(schema.field(i), rows.column(i))?)
+        };
         if self.commit.is_some() {
             let keys = RowConverter::new(self.by.iter().map(|c| Ok(SortField::new(schema.field_with_name(c)?.data_type().clone()))).collect::<Result<Vec<_>>>()?)?;
             let k = keys.convert_columns(&self.by.iter().map(|c| spelled(schema, rows, c)).collect::<Result<Vec<_>>>()?)?;

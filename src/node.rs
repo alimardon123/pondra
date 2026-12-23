@@ -1748,6 +1748,36 @@ mod tests {
         .await
     }
 
+    /// A kept view of first rows puts them in its query's order as rows are added: a jsonb by its value (100 before 18, which its
+    /// text puts first), an interval by its length (36 hours past a day, which its fields put first).
+    #[tokio::test]
+    async fn a_kept_views_first_rows_come_in_its_querys_order() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, k BIGINT, doc JSONB, took INTERVAL)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t VALUES (1, 1, '9.5', '1 day'), (2, 1, '100', '2 hours'), (3, 2, '3', '30 minutes')").await.unwrap();
+            let views = [
+                ("a", "SELECT id, doc FROM t ORDER BY doc DESC LIMIT 2"),
+                ("b", "SELECT id, took FROM t ORDER BY took DESC LIMIT 1"),
+                ("c", "SELECT k, id, doc FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY doc DESC) AS r FROM t) WHERE r = 1"),
+                ("d", "SELECT k, id, took, r FROM (SELECT *, rank() OVER (PARTITION BY k ORDER BY took DESC) AS r FROM t) WHERE r <= 2"),
+            ];
+            for (name, sql) in views {
+                run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
+            }
+            for write in ["INSERT INTO t VALUES (4, 1, '18', '36 hours'), (5, 2, '20', '45 minutes')", "INSERT INTO t VALUES (6, 1, '101', '35 hours'), (7, 2, '4', '2700 seconds')"] {
+                run_sql(&app, &node, write).await.unwrap();
+                for (name, sql) in views {
+                    run_sql(&app, &node, &format!("REFRESH MATERIALIZED VIEW {name}")).await.unwrap();
+                    let of = |rows: &str| format!("SELECT * FROM {rows} ORDER BY id");
+                    assert_eq!(run_sql(&app, &node, &of(name)).await.unwrap(), run_sql(&app, &node, &of(&format!("({sql}) AS q"))).await.unwrap(), "{write}: {sql}");
+                }
+            }
+        }
+        .await
+    }
+
     /// A statement its client sends again with its job, when the first sending didn't end as done: a plain CREATE MATERIALIZED
     /// VIEW that a row refused left nothing, no mark either, so it is refused again and, the row mended, made; and a TRUNCATE …
     /// RESTART IDENTITY that did its work leaves the ids given since.

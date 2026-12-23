@@ -159,7 +159,7 @@ impl ScalarUDFImpl for OfJsonb {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let once = matches!(args.args[0], ColumnarValue::Scalar(_));
-        let of = |texts: &ArrayRef| if self.orders { keys(&as_text(texts)?) } else { sames(&as_text(texts)?) };
+        let of = |texts: &ArrayRef| if self.orders { keys(texts) } else { sames(&as_text(texts)?) };
         let x = args.args[0].to_array(1)?;
         let made = match x.as_list_opt::<i32>() {
             // (a list of them, whose items have no mark)
@@ -173,8 +173,9 @@ impl ScalarUDFImpl for OfJsonb {
     }
 }
 
-fn keys(texts: &ArrayRef) -> Result<ArrayRef> {
-    let (mut out, mut key) = (BinaryBuilder::new(), vec![]);
+/// Each of `texts`, a jsonb's, as the bytes whose plain order is jsonb's, NULL for NULL.
+pub(crate) fn keys(texts: &ArrayRef) -> Result<ArrayRef> {
+    let (texts, mut out, mut key) = (&as_text(texts)?, BinaryBuilder::new(), vec![]);
     for i in 0..texts.len() {
         if texts.is_null(i) {
             out.append_null();
