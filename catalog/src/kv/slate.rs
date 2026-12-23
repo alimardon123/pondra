@@ -203,8 +203,8 @@ impl Kv for Writer {
         guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
     }
 
-    fn logged(&self) -> u64 {
-        self.wal.last().unwrap_or(0)
+    fn unfolded(&self) -> u64 {
+        self.wal.last().map_or(0, |last| last.saturating_sub(self.db.manifest().replay_after_wal_id()))
     }
 
     fn crowded(&self) -> bool {
