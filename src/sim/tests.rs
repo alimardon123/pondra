@@ -1819,7 +1819,7 @@ async fn a_task_graph_through_a_leader_stop_writes_each_row_once() {
         assert!(started.is_ok(), "seed {seed}: EXECUTE TASK froot on member 2 was refused: {started:?}\n{}", c.met());
         c.faults(0).stop_at("after_commit", 0.5); // (each commit member 1 makes while the graph runs may stop it there)
         let found = std::cell::Cell::new(None);
-        c.until("a member that is up leads and has freport ok", Duration::from_secs(120), || async {
+        let ended = c.until("a member that is up leads and has freport ok", Duration::from_secs(120), || async {
             for m in 0..3 {
                 if !c.up(m) || c.role(m).await.as_deref() != Some("leader") {
                     continue;
@@ -1832,8 +1832,14 @@ async fn a_task_graph_through_a_leader_stop_writes_each_row_once() {
             }
             false
         })
-        .await
-        .unwrap();
+        .await;
+        if let Err(e) = ended {
+            for m in (0..3).filter(|m| c.up(*m)) {
+                let (runs, flog) = (c.sql(m, "SELECT * FROM pondra.runs").await, c.sql(m, "SELECT * FROM flog").await);
+                eprintln!("member {}, {:?}: runs {runs:?}; flog {flog:?}", m + 1, c.role(m).await);
+            }
+            panic!("seed {seed}: {e}\n{}", c.met());
+        }
         let lead = found.get().unwrap_or_else(|| panic!("seed {seed}: no leader found\n{}", c.met()));
         let flog = c.sql(lead, "SELECT task, v FROM flog ORDER BY task").await.unwrap();
         let ran = || async { c.sql(lead, "SELECT id, status FROM pondra.runs WHERE routine IN ('froot', 'fload', 'freport') ORDER BY id").await.map(|r| rows(&r).iter().map(|r| format!("{} {}", r["id"], r["status"])).collect::<Vec<_>>()) };
@@ -2908,6 +2914,7 @@ async fn a_spread_statement_has_one_now() {
         c.sql(0, "CREATE TABLE made (k BIGINT, at TIMESTAMPTZ)").await.unwrap();
         c.sql(0, "ALTER TABLE made ALTER COLUMN at SET DEFAULT now()").await.unwrap();
         for (i, q) in ["SELECT k, now() FROM t", "SELECT k % 500, now() FROM t GROUP BY 1", "(k) SELECT k FROM t", "(k) SELECT k % 500 FROM t GROUP BY 1"].into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(1)).await; // (a statement takes no time here: each a `now()` of its own)
             answered(&c, "/sql?spread=1", &format!("INSERT INTO made {q}")).await;
             let times = c.sql(0, "SELECT count(DISTINCT at) AS n FROM made").await.unwrap();
             assert_eq!(rows(&times)[0]["n"], i + 1, "seed {seed}: {q}");
