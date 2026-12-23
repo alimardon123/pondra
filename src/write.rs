@@ -272,7 +272,12 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             bail!("{c}: an enum column holds text (a column of the table, of type VARCHAR)");
         }
         let holds = |t: &str| crate::column_types::stored(t).map_or_else(|| "Utf8".to_string(), |s| crate::answer::type_name(&s)); // (INET: its bytes)
-        if let Some((c, t)) = sql_types.iter().find(|(c, t)| !crate::rules::typed::held(t) || !columns.iter().any(|(n, ty)| n == *c && *ty == holds(t))) {
+        // (a moment's column is planned as its plain type: a TIMESTAMP's or a TIMESTAMPTZ's Arrow type, a TIME's Time64)
+        let moment = |t: &str, ty: &str| crate::type_names::places(t).is_some_and(|(word, _)| ty.starts_with(if word == "time" { "Time64(" } else { "Timestamp(" }));
+        if let Some((c, t)) = sql_types.iter().find(|(c, t)| !crate::rules::typed::held(t) || !columns.iter().any(|(n, ty)| n == *c && (moment(t, ty) || *ty == holds(t)))) {
+            if crate::type_names::places(t).is_some() {
+                bail!("{c} {t}: a TIMESTAMP(p), TIMESTAMPTZ(p) or TIME(p) column is a column of the table of its plain type, and its values are rounded to p digits");
+            }
             bail!("{c} {t}: a uuid, JSON or VARCHAR(n) column holds text, an INET its address and a FILE its parts (a column of the table, of type {})", holds(t));
         }
         for (c, expr) in &defaults {
@@ -1935,7 +1940,12 @@ async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<Stri
         Err(_) => None,
     };
     let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
-    let sql_type = if enumerated.is_some() || held.is_some() { "VARCHAR" } else { sql_type }; // (an enum, a uuid or a VARCHAR(n) column holds text)
+    let plain = held.as_deref().and_then(crate::rules::create::plain_moment).map(|t| t.to_string()); // (a moment's column: its plain type, rounded to its places)
+    let sql_type = match &plain {
+        Some(t) => t.as_str(),
+        None if enumerated.is_some() || held.is_some() => "VARCHAR", // (an enum, a uuid or a VARCHAR(n) column holds text)
+        None => sql_type,
+    };
     ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
     let planned = match held.as_deref().and_then(crate::column_types::stored) {
         Some(s) => crate::answer::type_name(&s), // (INET: its bytes)

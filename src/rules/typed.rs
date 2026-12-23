@@ -2,7 +2,8 @@
 //! way, lower case with hyphens; a json value as written, once it parses; a jsonb value as jsonb writes it (keys sorted and
 //! once), so `=`, `GROUP BY` and `DISTINCT` compare as Postgres does; a `varchar(n)` value at most `n` characters, one longer
 //! only by trailing spaces cut to `n`, as Postgres stores it (so the length the Postgres port sends, `pg::field_type`, holds
-//! for every value). An enum column takes only its labels, and each refusal carries Postgres's SQLSTATE (22P02, 22001, 54001).
+//! for every value). A TIMESTAMP(p), TIMESTAMPTZ(p) or TIME(p) value is rounded to its p digits as it is written, as Postgres
+//! rounds it (`rounded`). An enum column takes only its labels, and each refusal carries Postgres's SQLSTATE (22P02, 22001, 54001).
 use crate::pg_casts::{quoted, uuid_of};
 use crate::pg_json::json_refusal;
 use crate::rules::{Column, Table};
@@ -16,9 +17,10 @@ pub fn length(t: &str) -> Option<usize> {
     t.strip_prefix("varchar(")?.strip_suffix(')')?.parse().ok()
 }
 
-/// A type a column keeps as text and checks (`Column::held`): a column type's (`column_types`: `uuid`, `json`, `jsonb`)
-/// or `varchar(n)`.
-pub fn held(t: &str) -> bool { crate::column_types::named(t).is_some() || length(t).is_some() }
+/// A type a column keeps as text and checks (`Column::held`): a column type's (`column_types`: `uuid`, `json`, `jsonb`),
+/// `varchar(n)`, or a moment's places (`timestamp(3)`, `timestamptz(2)`, `time(2)`: `type_names::places`, whose values are
+/// rounded, not checked).
+pub fn held(t: &str) -> bool { crate::column_types::named(t).is_some() || length(t).is_some() || crate::type_names::places(t).is_some() }
 
 /// `v` is longer than `n` characters, but for trailing spaces (Postgres takes those, and cuts them: `cut`).
 fn too_long(v: &str, n: usize) -> bool {
@@ -87,9 +89,10 @@ pub fn spelled(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBa
 /// columns) is kept in one spelling too, its numbers' last zeros cut (`jsonb_order::same`), so the texts keys are matched
 /// by (the log's, files' and locks') agree with `=`: `{"a": 1.0}` is kept as `{"a": 1}`.
 pub fn as_held(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBatch> {
-    if !t.columns.iter().any(|c| c.held.as_deref().is_some_and(|h| h == "jsonb" || length(h).is_some())) {
+    if !t.columns.iter().any(|c| c.held.as_deref().is_some_and(|h| h == "jsonb" || length(h).is_some() || crate::type_names::rounded_to(h).is_some())) {
         return Ok(rows);
     }
+    let rows = rounded(t, rows, sql_names)?;
     let mut cols = rows.columns().to_vec();
     let mut changed = false;
     for (column, n) in t.columns.iter().filter_map(|c| Some((c, c.held.as_deref().and_then(length)?))) {
@@ -134,6 +137,26 @@ pub fn as_held(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBa
         }
         cols[i] = datafusion::arrow::compute::cast(&written?, c.data_type())?;
         changed = true;
+    }
+    match changed {
+        true => Ok(RecordBatch::try_new(rows.schema(), cols)?),
+        false => Ok(rows),
+    }
+}
+
+/// `rows` with each moment column's values (`Column::held`: `timestamp(p)`, `timestamptz(p)`, `time(p)`) rounded to its p digits
+/// as Postgres rounds a value written into one (`interval_math::in_places`: half up for a TIME, never to 24:00:00). A column
+/// with a value off its places is rounded, and nothing else is copied: `rows` comes back as it went in when no value is off.
+/// Two values that round to one are one key, so keys are rounded before they are looked up or locked (`change`, `txn`).
+pub fn rounded(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBatch> {
+    let mut cols = rows.columns().to_vec();
+    let mut changed = false;
+    for (column, places) in t.columns.iter().filter_map(|c| Some((c, crate::type_names::rounded_to(c.held.as_deref()?)?))) {
+        let Some(i) = rows.schema().index_of(in_rows(column, sql_names)).ok() else { continue };
+        if let Some(kept) = crate::interval_math::in_places_if_off(&cols[i], places)? {
+            cols[i] = kept;
+            changed = true;
+        }
     }
     match changed {
         true => Ok(RecordBatch::try_new(rows.schema(), cols)?),
@@ -189,8 +212,8 @@ pub fn check(t: &Table, rows: &RecordBatch, sql_names: bool, marker: &dyn Fn(usi
     for column in &t.columns {
         let Some(h) = column.held.as_deref() else { continue };
         let Some(c) = rows.column_by_name(in_rows(column, sql_names)) else { continue };
-        if !held(h) || c.null_count() == c.len() || crate::column_types::stored(h).is_some() {
-            continue; // (a type a newer release keeps: its own nodes check it; INET's values were read from text, `fit`)
+        if !held(h) || c.null_count() == c.len() || crate::column_types::stored(h).is_some() || crate::type_names::places(h).is_some() {
+            continue; // (a type a newer release keeps: its own nodes check it; INET's values were read from text, `fit`; a moment's are rounded)
         }
         let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
         let text = text.as_string::<i32>();
@@ -229,6 +252,43 @@ mod tests {
         let schema = Schema::new(vec![Field::new("j", DataType::Utf8, true), Field::new("k", DataType::Utf8, true)]);
         let cols: Vec<ArrayRef> = vec![Arc::new(StringArray::from(j)) as ArrayRef, Arc::new(StringArray::from(k)) as ArrayRef];
         RecordBatch::try_new(Arc::new(schema), cols).unwrap()
+    }
+
+    /// A moment column rounds to its places as Postgres rounds it (a timestamp, a timestamptz and a TIME), a value on its
+    /// places and a column without places are left as they are, the arrays themselves.
+    #[test]
+    fn as_held_rounds_a_moment_to_its_places_and_keeps_one_on_its_places() {
+        use datafusion::arrow::array::{Time64NanosecondArray, TimestampMicrosecondArray};
+        use datafusion::arrow::datatypes::{Int64Type, TimeUnit};
+        let t = table(vec![column("a", Some("timestamp(3)")), column("b", Some("timestamptz(2)")), column("c", Some("time(2)")), column("d", None)]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("b", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
+            Field::new("c", DataType::Time64(TimeUnit::Nanosecond), true),
+            Field::new("d", DataType::Utf8, true),
+        ]));
+        let base = 946_684_800_000_000i64; // (2000-01-01 in microseconds)
+        let hms = |s: i64, ns: i64| (s * 1_000_000_000) + ns; // (a time of day, from its seconds past midnight)
+        let at = |v: Vec<Option<i64>>| Arc::new(TimestampMicrosecondArray::from(v)) as ArrayRef;
+        let zoned = |v: Vec<Option<i64>>| Arc::new(TimestampMicrosecondArray::from(v).with_timezone("UTC")) as ArrayRef;
+        let time = |v: Vec<Option<i64>>| Arc::new(Time64NanosecondArray::from(v)) as ArrayRef;
+        let rows = RecordBatch::try_new(schema.clone(), vec![
+            at(vec![Some(base + 12_123_500), None]),
+            zoned(vec![Some(base + 12_125_000), None]),
+            time(vec![Some(hms(36_672, 125_000_000)), None]),
+            Arc::new(StringArray::from(vec![Some("x"), None])) as ArrayRef,
+        ])
+        .unwrap();
+        let ints = |a: &ArrayRef| datafusion::arrow::compute::cast(a, &DataType::Int64).unwrap().as_primitive::<Int64Type>().iter().collect::<Vec<_>>();
+        let out = as_held(&t, rows.clone(), true).unwrap();
+        assert_eq!(ints(out.column(0)), vec![Some(base + 12_124_000), None], "12.1235 is 12.124 in 3 digits");
+        assert_eq!(ints(out.column(1)), vec![Some(base + 12_130_000), None], "12.125 is 12.13 in 2 digits, half up");
+        assert_eq!(ints(out.column(2)), vec![Some(hms(36_672, 130_000_000)), None], "a TIME rounds half up");
+        assert!(Arc::ptr_eq(out.column(3), rows.column(3)), "a column without places is left as it is");
+        check(&t, &out, true, &|_| false).unwrap();
+        let on = RecordBatch::try_new(schema, vec![at(vec![Some(base + 12_124_000)]), zoned(vec![Some(base + 12_130_000)]), time(vec![Some(hms(36_672, 130_000_000))]), Arc::new(StringArray::from(vec![Some("y")])) as ArrayRef]).unwrap();
+        let kept = as_held(&t, on.clone(), true).unwrap();
+        assert!((0..3).all(|i| Arc::ptr_eq(kept.column(i), on.column(i))), "values on their places: the same arrays");
     }
 
     #[test]

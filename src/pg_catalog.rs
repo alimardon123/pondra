@@ -737,8 +737,8 @@ fn table_columns(l: &TableMeta, read: &mut HashMap<String, DataType>) -> Vec<(St
     }).collect()
 }
 
-/// The columns whose type their Arrow type doesn't say: a uuid, JSON, JSONB, INET, FILE or VARCHAR(n) column (`types.rs`), as
-/// Postgres types them. Enum columns are the lake's own (`lakes`).
+/// The columns whose type their Arrow type doesn't say: a uuid, JSON, JSONB, INET, FILE, VARCHAR(n) or moment (`TIMESTAMP(p)`,
+/// `TIMESTAMPTZ(p)`, `TIME(p)`: its digits as its typmod) column (`types.rs`), as Postgres types them. Enum columns are the lake's own (`lakes`).
 fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ {
     l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.held.as_deref()?))).filter_map(|(c, t)| match t {
         "uuid" => Some((c, (UUID, -1))),
@@ -746,7 +746,12 @@ fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ 
         "jsonb" => Some((c, (JSONB, -1))),
         "inet" => Some((c, (crate::type_names::INET, -1))),
         "file" => Some((c, (JSONB, -1))), // (a FILE is a jsonb at the Postgres door: `pg::field_type`)
-        t => crate::rules::typed::length(t).map(|n| (c, (1043, n as i32 + 4))),
+        t => match (crate::type_names::places(t), crate::rules::typed::length(t)) {
+            (Some(("timestamp", p)), _) => Some((c, (1114, p as i32))),
+            (Some(("timestamptz", p)), _) => Some((c, (1184, p as i32))),
+            (Some((_, p)), _) => Some((c, (1083, p as i32))),
+            (None, n) => n.map(|n| (c, (1043, n as i32 + 4))),
+        },
     })
 }
 
@@ -1835,7 +1840,8 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     DataType::Decimal128(p, s_) | DataType::Decimal256(p, s_) => (Some(*p as i32), Some(*s_ as i32), Some(10)),
                     _ => (None, None, None),
                 };
-                let datetime = if matches!(typ, 1082) { Some(0) } else if matches!(typ, 1083 | 1114 | 1184) { Some(6) } else { None };
+                // (a moment's digits: its typmod, or 6 for the plain type, which holds a moment's six digits)
+                let datetime = if matches!(typ, 1082) { Some(0) } else if matches!(typ, 1083 | 1114 | 1184) { Some(if typmod >= 0 { typmod } else { 6 }) } else { None };
                 let (udt_schema, udt) = match enumed {
                     Some(e) => (e.schema.as_str(), e.name.as_str()),
                     None => ("pg_catalog", udt.as_str()),

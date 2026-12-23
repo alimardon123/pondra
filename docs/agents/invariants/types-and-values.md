@@ -30,7 +30,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `TableMeta::sql_types`: `varchar(n)` by stored name, as a uuid is kept; ADD COLUMN and `LIKE`
    keep it): `defaults::check` refuses a longer value with Postgres's 22001, but for trailing
    spaces, cut to n as Postgres cuts them (`rules::typed::as_held`), so the Postgres port's typmod n + 4
-   holds for every value (`pg::typmod`; a named enum column goes as its type's oid). A length only grows (`ALTER
+   holds for every value (`pg::typmod`; a named enum column goes as its type's oid). A moment held as its places (`timestamp(p)`, `timestamptz(p)`, `time(p)`, p 0 to 6; `type_names::places`) has each value rounded (`type_names::rounded_to`: a timestamp of 6 is as its storage) to p digits as it is written (`rules::typed::rounded`, in `as_held`; `interval_math::in_places`, half up for a TIME and never to 24:00:00), at every door, before its keys are looked up or locked (MERGE's key lookup is skipped for such a key: `change::compared_as_keys`). Its storage is the plain type's; 6 digits is the plain type, held as nothing. A length only grows (`ALTER
    COLUMN … TYPE VARCHAR(m)`, m ≥ n, or to text, which drops it); a column holding text never takes
    one (42804), since its rows were never checked, and `CREATE OR ALTER TABLE` refuses that before it
    changes anything (`types::grows`). `CHAR(n)` is still plain text. `harness.py ddlgaps`:

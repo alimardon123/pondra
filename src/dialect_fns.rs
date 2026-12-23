@@ -122,7 +122,7 @@ pub const NAMES: &[&str] = &[
     "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname",
     "n_unique", "weighted_avg", "wavg", "xor", "zeroifnull", "dayofweek", "weekday", "array_intersect", "dayofyear",
     "days_in_month", "make_timestamptz", "current_localtime", "localtime", "get_current_time", "current_localtimestamp", "localtimestamp",
-    "current_timestamp",
+    "current_timestamp", "current_time",
     "get_current_timestamp", "transaction_timestamp", "statement_timestamp", "ago", "add", "subtract", "multiply", "fdiv",
     "fmod", "hive_partition_component", "from_hex", "bin", "encode", "decode", "generate_subscripts",
     "map_contains_value", "map_contains_entry", "array_construct", "array_fill", "array_size",
@@ -231,9 +231,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("timezone", 2) => format!("pondra_at_time_zone({}, {})", t[1], t[0]),
         ("current_localtime" | "localtime" | "get_current_time", 0) => "current_time()".into(),
         ("current_localtimestamp" | "localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
-        // (Postgres's digits past the second)
-        ("localtimestamp", 1) if digits(t[0].as_str()) => format!("CAST(now() AS TIMESTAMP({}))", t[0]),
-        ("current_timestamp", 1) if digits(t[0].as_str()) => format!("CAST(now() AS TIMESTAMP({}) WITH TIME ZONE)", t[0]),
+        // (Postgres's digits past the second: rounded to them as Postgres rounds a moment, not cut, `meant::ROUNDED`; a TIME too)
+        ("localtimestamp", 1) if digits(t[0].as_str()) => format!("{}(CAST(now() AS TIMESTAMP(6)), {})", crate::meant::ROUNDED, t[0]),
+        ("current_timestamp", 1) if digits(t[0].as_str()) => format!("{}(CAST(now() AS TIMESTAMP(6) WITH TIME ZONE), {})", crate::meant::ROUNDED, t[0]),
+        ("current_time" | "localtime", 1) if digits(t[0].as_str()) => format!("{}(current_time(), {})", crate::meant::ROUNDED, t[0]),
         // (`now()` is the statement's start here, so it is Postgres's statement_timestamp() exactly)
         ("get_current_timestamp" | "transaction_timestamp" | "statement_timestamp", 0) => "now()".into(),
         ("ago", 1) => format!("(now() - CAST({} AS INTERVAL))", t[0]),
@@ -2008,7 +2009,10 @@ mod tests {
         assert_eq!(said("current_localtimestamp()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("getdate()").unwrap(), "CAST(now() AS TIMESTAMP(6))");
         assert_eq!(said("localtimestamp").unwrap(), "CAST(now() AS TIMESTAMP(6))");
-        assert_eq!(said("current_timestamp(3)").unwrap(), "CAST(now() AS TIMESTAMP(3) WITH TIME ZONE)");
+        assert_eq!(said("current_timestamp(3)").unwrap(), "pondra_in_places(CAST(now() AS TIMESTAMP(6) WITH TIME ZONE), 3)");
+        assert_eq!(said("localtimestamp(0)").unwrap(), "pondra_in_places(CAST(now() AS TIMESTAMP(6)), 0)", "rounded, not cut: 09.55 is 10");
+        assert_eq!(said("current_time(0)").unwrap(), "pondra_in_places(current_time(), 0)");
+        assert_eq!(said("localtime(2)").unwrap(), "pondra_in_places(current_time(), 2)");
         assert_eq!(said("current_timestamp(7)"), None); // (more digits than a TIMESTAMPTZ holds)
         assert_eq!(said("statement_timestamp()").unwrap(), "now()");
         // (each name of the clock's is one that makes an answer move, `app::moves`, where it stands as written: `t AT (…)`)

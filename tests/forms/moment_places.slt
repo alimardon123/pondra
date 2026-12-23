@@ -1,0 +1,153 @@
+# A column of TIMESTAMP(p), TIMESTAMPTZ(p) or TIME(p) keeps p digits past the second: each value is rounded to them as it is
+# written, as Postgres 16 rounds it (the answers are Postgres 16's, checked: its `datetime_precision` and `atttypmod` are the
+# digits, its `format_type` the words). Its storage is the plain type's (`mp_` names).
+
+statement ok
+CREATE TABLE mp_tp (a timestamp(3), b timestamptz(2), c time(2), d timestamp(0), e timestamp, f timestamp(6))
+
+statement ok
+INSERT INTO mp_tp VALUES ('2024-01-01 10:11:12.1235', '2024-01-01 10:11:12.125+00', '10:11:12.999', '2024-01-01 10:11:12.5', '2024-01-01 10:11:12.1235', '2024-01-01 10:11:12.1235')
+
+query TTTTTT
+SELECT CAST(a AS VARCHAR), CAST(b AS VARCHAR), CAST(c AS VARCHAR), CAST(d AS VARCHAR), CAST(e AS VARCHAR), CAST(f AS VARCHAR) FROM mp_tp
+----
+2024-01-01 10:11:12.124 2024-01-01 10:11:12.13+00 10:11:13 2024-01-01 10:11:13 2024-01-01 10:11:12.1235 2024-01-01 10:11:12.1235
+
+# The catalog's words: information_schema's digits, and the typmod and format_type a client reads (`e` says no digits and `f`
+# says six: Rails writes the second, and its schema dump tells them apart)
+query TI
+SELECT column_name, datetime_precision FROM information_schema.columns WHERE table_name = 'mp_tp' ORDER BY ordinal_position
+----
+a 3
+b 2
+c 2
+d 0
+e 6
+f 6
+
+query TI
+SELECT a.attname, a.atttypmod FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'mp_tp' AND a.attnum BETWEEN 1 AND 6 ORDER BY a.attnum
+----
+a 3
+b 2
+c 2
+d 0
+e -1
+f 6
+
+query T
+SELECT format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'mp_tp' AND a.attnum BETWEEN 1 AND 6 ORDER BY a.attnum
+----
+timestamp(3) without time zone
+timestamp(2) with time zone
+time(2) without time zone
+timestamp(0) without time zone
+timestamp without time zone
+timestamp(6) without time zone
+
+# A write that moves a moment past its places: the new value is rounded too (12.5 is 13, 13.6 is 14)
+query T
+UPDATE mp_tp SET d = d + INTERVAL '0.6 seconds' RETURNING d
+----
+2024-01-01 10:11:14
+
+# INSERT … SELECT: the source's microseconds are rounded into each column's places
+statement ok
+CREATE TABLE mp_src (x TIMESTAMP, y TIME)
+
+statement ok
+INSERT INTO mp_src VALUES ('2024-01-01 10:11:12.4567', '10:11:12.4567')
+
+statement ok
+CREATE TABLE mp_copy (a timestamp(3), d timestamp(0), c time(2))
+
+statement ok
+INSERT INTO mp_copy (a, d, c) SELECT x, x, y FROM mp_src
+
+query TTT
+SELECT CAST(a AS VARCHAR), CAST(d AS VARCHAR), CAST(c AS VARCHAR) FROM mp_copy
+----
+2024-01-01 10:11:12.457 2024-01-01 10:11:12 10:11:12.46
+
+# A PRIMARY KEY of TIMESTAMP(0): a second value that rounds to the first is the same key (23505), and ON CONFLICT takes it
+statement ok
+CREATE TABLE mp_key (k TIMESTAMP(0) PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO mp_key VALUES ('2024-01-01 10:11:12', 1)
+
+statement error 23505
+INSERT INTO mp_key VALUES ('2024-01-01 10:11:12.4', 2)
+
+statement ok
+INSERT INTO mp_key VALUES ('2024-01-01 10:11:12.4', 3) ON CONFLICT DO NOTHING
+
+query I
+SELECT v FROM mp_key
+----
+1
+
+# A MERGE whose insert rounds onto an existing key is refused as the plain INSERT is: its key is looked up once rounded
+statement error 23505
+MERGE INTO mp_key USING (SELECT TIMESTAMP '2024-01-01 10:11:12.4' AS k, 4 AS v) AS s ON mp_key.k = s.k WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+
+query I
+SELECT v FROM mp_key
+----
+1
+
+# ADD COLUMN with places, and CREATE TABLE … (LIKE …) keeps them
+statement ok
+ALTER TABLE mp_key ADD COLUMN c TIMESTAMP(3)
+
+statement ok
+UPDATE mp_key SET c = '2024-01-01 10:11:12.1235'
+
+query T
+SELECT CAST(c AS VARCHAR) FROM mp_key
+----
+2024-01-01 10:11:12.124
+
+statement ok
+CREATE TABLE mp_like (LIKE mp_tp)
+
+query I
+SELECT datetime_precision FROM information_schema.columns WHERE table_name = 'mp_like' AND column_name = 'a'
+----
+3
+
+# A TEMP table holds its places as a lake table does
+statement ok
+CREATE TEMP TABLE mp_tmp (a TIMESTAMP(3), c TIME(2))
+
+statement ok
+INSERT INTO mp_tmp VALUES ('2024-01-01 10:11:12.1235', '10:11:12.999')
+
+query TT
+SELECT CAST(a AS VARCHAR), CAST(c AS VARCHAR) FROM mp_tmp
+----
+2024-01-01 10:11:12.124 10:11:13
+
+# A TIME never rounds to 24:00:00 (Postgres's own value for it, which no column here holds)
+query T
+INSERT INTO mp_copy (c) VALUES ('23:59:59.999') RETURNING CAST(c AS VARCHAR)
+----
+23:59:59.990
+
+# DuckDB's TIMESTAMP_MS is a timestamp of 3 digits
+statement ok
+CREATE TABLE mp_ms (a TIMESTAMP_MS)
+
+statement ok
+INSERT INTO mp_ms VALUES ('2024-01-01 10:11:12.0005')
+
+query T
+SELECT CAST(a AS VARCHAR) FROM mp_ms
+----
+2024-01-01 10:11:12.001
+
+# localtimestamp, localtime and the current_ ones take digits, and round to them
+query BB
+SELECT localtimestamp(0) = date_trunc('second', localtimestamp(0)), extract(microseconds FROM localtime(0))::BIGINT % 1000000 = 0
+----
+true true
