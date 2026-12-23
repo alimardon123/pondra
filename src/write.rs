@@ -4426,6 +4426,15 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     if let Stmt::AddKey(..) | Stmt::AddFilled(..) = &stmt {
         return Box::pin(rewritten_on_node(app, &stmt, &job, by)).await; // (the table made again, keyed, or with a value in each row)
     }
+    // (a key that names the table says what its change does to the rows there: a transaction of its own, which holds those too, whatever
+    // the table's kind. Before `changes`, `narrow` and `autocommit`: the leader's changes run no action, `links::acts`)
+    if Box::pin(crate::links::acts(lake, &stmt)).await? {
+        if named && sent(lake, &job).await? {
+            return Ok(j!({"duplicate": true})); // (in already, before a key named the table)
+        }
+        let sql = stmt.change_sql().context("no SQL for the change")?;
+        return Box::pin(crate::txn::alone(app, &sql, stmt, named.then(|| job.clone()), files, by)).await;
+    }
     // UPDATE and DELETE of an append table, and MERGE: the leader's (of the table's lake), from
     // one snapshot (`change.rs`). Another leader is sent what it can't read (ADR-028).
     if let Some(sql) = changes(lake, &stmt, &by.scope).await? {
@@ -4490,15 +4499,6 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
             }
             out => out,
         };
-    }
-    // (a key that names the table says what its change does to the rows there: a transaction of its own, which holds those too, whatever
-    // the table's kind. Here, not in `changes`: the autocommit below and the leader's changes run no action, `links::acts`)
-    if Box::pin(crate::links::acts(lake, &stmt)).await? {
-        if named && sent(lake, &job).await? {
-            return Ok(j!({"duplicate": true})); // (in already, before a key named the table)
-        }
-        let sql = stmt.change_sql().context("no SQL for the change")?;
-        return Box::pin(crate::txn::alone(app, &sql, stmt, named.then(|| job.clone()), files, by)).await;
     }
     if (keyed && matches!(stmt, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))) || key_insert {
         return match Box::pin(crate::change::FILES.scope(files, crate::txn::autocommit(app, &stmt, crate::txn::Job { id: &job, named }, by))).await {
