@@ -1,9 +1,11 @@
 {
  "collect_set:0": "rows [[[2, 1]]] against [[[1, 2]]]",
+ "listagg:4": "rows [[\"ab\"]] against [[\"ba\"]]: no ORDER BY, so Spark promises no order of a DISTINCT's values; ours go from the least to the greatest, as Postgres's do",
  "make_dt_interval:0": "rows [[\"1 days 12 hours 30 mins 1.001001 secs\"]] against [[\"INTERVAL '1 12:30:01.001001' DAY TO SECOND\"]]",
  "make_dt_interval:1": "rows [[\"2 days 0 hours 0 mins 0.000000 secs\"]] against [[\"INTERVAL '2 00:00:00' DAY TO SECOND\"]]",
  "mode:1": "rows [[\"10 mons\"]] against [[\"INTERVAL '10' MONTH\"]]",
  "mode:3": "rows [[-10]] against [[0]]",
+ "string_agg:4": "rows [[\"ab\"]] against [[\"ba\"]]: no ORDER BY, so Spark promises no order of a DISTINCT's values; ours go from the least to the greatest, as Postgres's do",
  "try_add:5": "rows [[\"3 years\"]] against [[\"INTERVAL '3' YEAR\"]]",
  "try_subtract:5": "rows [[\"1 year\"]] against [[\"INTERVAL '1' YEAR\"]]"
 }

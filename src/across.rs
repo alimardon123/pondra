@@ -13,6 +13,7 @@
 //! one key by their views' key facts (`Definition::links`). `pondra.bus_matrix()` lists the same links, so the matrix can't
 //! disagree with what a join is allowed.
 
+use pondra_base::sorts::Sorts;
 use crate::codes::coded;
 use crate::measure_views::Definition;
 use crate::measures;
@@ -521,7 +522,7 @@ fn unnamed(e: &Expr) -> String {
 /// From the same links a drill-across joins on (`Definition::links`). `seen`: the views the asker may read.
 pub(crate) fn matrix(views: &HashMap<String, Arc<Definition>>, seen: &dyn Fn(&str) -> bool) -> String {
     let mut rows: Vec<(&String, &Arc<Definition>)> = views.iter().filter(|(n, _)| seen(n)).collect();
-    rows.sort_by(|a, b| a.0.cmp(b.0));
+    rows.order_by(|a, b| a.0.cmp(b.0));
     let keys: BTreeSet<&str> = rows.iter().flat_map(|(_, d)| d.links.iter().map(|(_, k)| k.as_str())).collect();
     let table = |k: &str| k.rsplit_once('.').map_or(k, |(t, _)| t).to_string();
     let column = |k: &str| match keys.iter().filter(|x| table(x) == table(k)).count() {

@@ -491,6 +491,7 @@ fn under_filter(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Executio
 
 /// The conditions `e` checks a row by: its comparisons, IN lists and other tests, under its ANDs, ORs and NOTs.
 fn conditions(e: &Arc<dyn PhysicalExpr>) -> usize {
+    let e = crate::undecided::tried(e);
     if let Some(b) = e.downcast_ref::<BinaryExpr>() {
         if matches!(b.op(), Operator::And | Operator::Or) {
             return conditions(b.left()) + conditions(b.right());

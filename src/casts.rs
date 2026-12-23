@@ -916,14 +916,12 @@ impl AnalyzerRule for TextCasts {
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         // (a session in UTC keeps Arrow's cast: a zoned timestamp's clock is UTC's already; another zone's is `zones`' clock)
         let wall = wall_on(config).then(|| crate::zones::udf(config));
-        let mut retyped = false; // (a step's columns are of another type or mark by now, so the steps above it are typed again)
-        crate::optimize::plans_told(plan, &mut |plan| {
-            let plan = if retyped { reschema(plan)? } else { plan };
+        crate::optimize::plans_typed(plan, &mut |plan| {
             // (most plans cast nothing to text: their inputs' schemas aren't merged for nothing)
             if !wants(self, &plan, config) {
                 return Ok(Transformed::no(plan));
             }
-            let (schema, before) = (plan_schema(&plan)?, plan.schema().clone());
+            let schema = plan_schema(&plan)?;
             let read = crate::optimize::named_exprs(plan, &mut |e| {
                 crate::optimize::expr_up(e, &mut |e| {
                     let e = match &wall {
@@ -933,12 +931,7 @@ impl AnalyzerRule for TextCasts {
                     self.0.iter().try_fold(e.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema)))
                 })
             })?;
-            if !read.transformed {
-                return Ok(read);
-            }
-            let read = read.map_data(reschema)?;
-            retyped |= *read.data.schema() != before;
-            Ok(read)
+            if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
         .data()
     }
@@ -1255,6 +1248,45 @@ pub fn zoned(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, to: &Data
         };
         Ok(into(&(Arc::new(TimestampMicrosecondArray::from(micros)) as ArrayRef), to)?)
     })())
+}
+
+/// Does a cast from `from` to `to` hold every value it is given, so it fails on none: an integer to a wider one (or a signed
+/// one wider than an unsigned), to a float64 or to a decimal with room for its digits; a float to a float64; a decimal
+/// to one with as many digits before the point and after; text to text with longer offsets; a dictionary to its values.
+pub(crate) fn widens(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    // (an integer: signed, its bytes, its decimal digits)
+    let int = |t: &DataType| match t {
+        Int8 => Some((true, 1u8, 3i16)),
+        Int16 => Some((true, 2, 5)),
+        Int32 => Some((true, 4, 10)),
+        Int64 => Some((true, 8, 19)),
+        UInt8 => Some((false, 1, 3)),
+        UInt16 => Some((false, 2, 5)),
+        UInt32 => Some((false, 4, 10)),
+        UInt64 => Some((false, 8, 20)),
+        _ => None,
+    };
+    let decimal = |t: &DataType| match t {
+        Decimal128(p, s) | Decimal256(p, s) => Some((*p as i16, *s as i16)),
+        _ => None,
+    };
+    if from == to || from == &Null {
+        return true;
+    }
+    match (from, to) {
+        (Dictionary(_, values), to) => values.as_ref() == to,
+        (Float16 | Float32, Float64) => true,
+        (Utf8, LargeUtf8 | Utf8View) | (LargeUtf8 | Utf8View, LargeUtf8 | Utf8View) => true,
+        (Date32, Date64) => true,
+        _ => match (int(from), int(to), decimal(from), decimal(to)) {
+            (Some((fs, fb, _)), Some((ts, tb, _)), ..) => (fs == ts && tb >= fb) || (!fs && ts && tb > fb),
+            (Some(_), None, _, None) => to == &Float64,
+            (Some((_, _, digits)), _, _, Some((p, s))) => p - s >= digits,
+            (None, _, Some((p1, s1)), Some((p2, s2))) => s2 >= s1 && p2 - s2 >= p1 - s1,
+            _ => false,
+        },
+    }
 }
 
 #[cfg(test)]

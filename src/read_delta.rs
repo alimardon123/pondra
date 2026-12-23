@@ -6,6 +6,7 @@
 //! never read wrongly.
 //! In the core over `reach::Reach`, so a page reads a lake's published Delta tables too; a node's `TableMeta` is made
 //! from what it finds (`ext::table_meta`).
+use pondra_base::sorts::Sorts;
 use crate::data_file::DataFile;
 use crate::ext::Found;
 use crate::ledger::ByteLru;
@@ -272,7 +273,7 @@ pub fn table<'a>(root: &str, protocol: &Value, metadata: &Value, adds: impl Iter
     let (columns, partitions, mapped) = schema(root, metadata)?;
     let types: HashMap<&str, DataType> = columns.iter().map(|(p, _, t)| (p.as_str(), t.clone())).collect();
     let mut files: Vec<DataFile> = adds.map(|add| file(root, add, &partitions, &types)).collect::<Result<_>>()?;
-    files.sort_by(|a, b| a.path.cmp(&b.path)); // (every node lists them in one order)
+    files.order_by(|a, b| a.path.cmp(&b.path)); // (every node lists them in one order)
     let physical = if mapped { physical_types(metadata)? } else { HashMap::new() }; // (a struct's fields as its files name them)
     let files_type = |p: &String, t: &DataType| crate::answer::type_name(physical.get(p).unwrap_or(t));
     Ok(Found {

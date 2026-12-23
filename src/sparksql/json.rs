@@ -16,6 +16,7 @@
 //! The options: `timestampFormat` (a timestamp's pattern, Java's letters), `timeZone` (the zone of a timestamp that names
 //! none), `allowNumericLeadingZeros` (`01` is read as 1), `allowUnquotedFieldNames` (`{a:1}` is read as `{"a":1}`) and
 //! `dateFormat` (a date's pattern, `yyyy-MM-dd` where none is given); any other is refused by name.
+use pondra_base::sorts::Sorts;
 use super::csv::java;
 use super::xml::{options_type, pairs_of, signature, text, timestamp_text, typed_null, Ddl};
 use datafusion::arrow::array::timezone::Tz;
@@ -531,7 +532,7 @@ fn infer(v: &Value) -> Ty {
         Value::Array(xs) => Ty::Array(Box::new(xs.iter().map(infer).fold(Ty::Null, merge))),
         Value::Object(m) => {
             let mut fields: Vec<(String, Ty)> = m.iter().map(|(k, x)| (k.clone(), infer(x))).collect();
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            fields.order_by(|a, b| a.0.cmp(&b.0));
             Ty::Struct(fields)
         }
     }
@@ -554,7 +555,7 @@ fn merge(a: Ty, b: Ty) -> Ty {
                     None => x.push((name, t)),
                 }
             }
-            x.sort_by(|a, b| a.0.cmp(&b.0));
+            x.order_by(|a, b| a.0.cmp(&b.0));
             Ty::Struct(x)
         }
         (a, b) if a == b => a,

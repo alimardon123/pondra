@@ -4,6 +4,7 @@
 //! statements the core still reads by hand, so an extension's statement needs no edit anywhere else. Step 8's pipeline
 //! dispatches every statement from here: PR 8 moves the core's families in (`core_statements.rs`,
 //! l6/step8-pr8-plan.md).
+use pondra_base::sorts::Sorts;
 use crate::registry::{Registry, Section};
 use crate::store::Lake;
 use crate::words::Words;
@@ -287,7 +288,7 @@ pub(crate) fn rows(r: &Registry) -> Vec<Value> {
         serde_json::json!({"statement": words(e.words), "extension": e.extension, "about": null, "right": null, "needs": null, "refused": e.said(), "example": example, "code": e.code})
     });
     let mut out: Vec<Value> = taken.chain(refused).collect();
-    out.sort_by(|a, b| a["statement"].as_str().cmp(&b["statement"].as_str()));
+    out.order_by(|a, b| a["statement"].as_str().cmp(&b["statement"].as_str()));
     out
 }
 

@@ -129,9 +129,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    fails, two types in a column, a session's own settings) is planned. Only how the batch is made changes,
    never where it goes. `cargo test --lib literals` compares both paths value by value.
 403. **A lateral over a function's rows is one unnest pass** (`lateral.rs`): `FROM t, f(t.x)`, `CROSS JOIN
-   LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other lateral stays DataFusion's. A
-   function's rows over an outer query's column are refused by name, never left to the physical planner.
-   `harness.py lateral`.
+   LATERAL`, `LEFT JOIN LATERAL … ON true` padded with NULL. Any other subquery that reads the outer row, a
+   LATERAL's too, is DataFusion's where it joins one right (`correlated::stock`), and else is written to run
+   once for all of the outer rows (`correlated.rs`, `pushed.rs`). Outer rows it reads twice must be the same
+   each time (`steady.rs`), or it is refused. `harness.py lateral`, `tests/forms/correlated.slt`.
 415. **A number with an exponent is a whole decimal, and what a query is said to give is what it gives**
    (`optimize::WholeLiterals`, `query::run_schema`). DataFusion types `1e15` as a decimal of negative scale:
    Arrow's cast to a float divides by `10^scale` (`CAST(1e15 AS DOUBLE)` was `9.999999999999999e14`) and
@@ -297,13 +298,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
    so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
-486. **A query wrapped whole answers in its own order** (`wrap_order.rs`, L2's doors' `AT` wrap). `SELECT * FROM (q) AS s`
-   or `SELECT * FROM (q) AT (…) AS s`, with nothing else around it, says q's ORDER BY again outside (a selected key by its
-   column, a position as it is, another key selected under `__pondra_order_N` and left out by `* EXCLUDE`), because
-   DataFusion drops a derived table's ORDER BY without a LIMIT. q keeps its own, so its LIMIT takes the same rows. Left as
-   it is where that can't be said outside (DISTINCT or a set operation with a key it doesn't select, a key naming one of
-   q's aliases inside an expression, WITH FILL, renamed columns). A front tree pass after the expander (a view named
-   alone), before `past_names`. `cargo test --lib wrap_order`
+486. **A subquery's ORDER BY holds for what reads its rows in turn** (`kept_order.rs`). DataFusion's planner drops it
+   (`enable_subquery_sort_elimination`, off in `optimize::config`), and nothing below asks for an order nobody said. `kept`
+   reads each statement's and each view's plan as it is made (`engine::planned_in`): the statement's own answer through
+   projections, filters and aliases keeps its sort, and so do a LIMIT's rows; `array_agg`, `string_agg`, `first`, `row_number()
+   OVER ()`, `lag`, a `DISTINCT ON` that say no order of their own are given the subquery's keys (`carried`: one it doesn't
+   select under `__pondra_order_N`); every other sort is dropped, as before. A new aggregate that takes its rows in turn goes
+   in `IN_TURN`. A DISTINCT one that says no order gives its values from the least to the greatest, as Postgres's (`ordered_aggs::DistinctSorted`
+   sorts the list once it is made: an ORDER BY in the call would sort every row). `cargo test --lib kept_order::`,
+   `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN

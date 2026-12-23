@@ -240,8 +240,7 @@ The alias of `jsonb_array_elements` is each element itself, so `WHERE item ->> '
 
 `LEFT JOIN LATERAL … ON true` keeps a row when the call gives none, for every set function here, with
 NULL in its columns. That includes `jsonb_array_elements`, `jsonb_each` and `jsonb_to_recordset`.
-A set function over a column of an outer query, in a subquery or `EXISTS`, isn't taken yet and is refused by name: join it in
-that query's `FROM` instead (`FROM t, jsonb_array_elements(t.doc) AS e`), then filter or group there.
+A set function takes a column of an outer query too: `(SELECT count(*) FROM jsonb_array_elements(t.doc))`, or an `EXISTS`.
 
 The functions below read the same documents. Each takes the document, then a path:
 
@@ -585,8 +584,8 @@ read it and move it.
 
 | Function | Returns |
 |---|---|
-| `nextval('s')` | the next value of sequence `s`, and moves the sequence on |
-| `currval('s')` | the value this session's last `nextval('s')` gave. It is an error (`55000`) before that session's first `nextval`, and outside a session |
+| `nextval('s')` | the next value of sequence `s`, and moves the sequence on. Each call a row writes takes a value of its own: `SELECT nextval('s'), nextval('s')` gives two |
+| `currval('s')` | the value this session's last `nextval('s')` gave: after a `nextval('s')` of the same row, that row's. It is an error (`55000`) before that session's first `nextval`, and outside a session |
 | `setval('s', n)` | `n`, and the next value becomes the one after `n`. `setval('s', n, false)` returns `n` too, and the next value is `n` |
 
 A session is a Postgres connection, or a client that sends an `x-pondra-session` header (of 8 to

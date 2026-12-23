@@ -6,6 +6,7 @@
 //! project (or the environment) names and the database's name (`/db/prod`, `pondra serve --lakes`).
 //! A token comes from `--token`, `PONDRA_TOKEN`, or `pondra login`'s (`~/.pondra/login.json`).
 
+use pondra_base::sorts::Sorts;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -508,7 +509,7 @@ fn servers(toml: &Toml) -> Vec<String> {
 fn sign_in_dbs(toml: &Toml, base: &str) -> Vec<String> {
     let on_server = |e: &&String| e.as_str() != "dev" && !addressed(toml, e) && server_of(toml, e).as_deref() == Some(base);
     let mut envs: Vec<&String> = toml.env.keys().filter(on_server).collect();
-    envs.sort_by_key(|e| clone_of(toml, e).is_some());
+    envs.order_by_key(|e| clone_of(toml, e).is_some());
     let mut dbs: Vec<String> = envs.into_iter().map(|e| database(e)).collect();
     if dbs.is_empty() {
         dbs.push("prod".into());
