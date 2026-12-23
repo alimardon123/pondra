@@ -17740,7 +17740,7 @@ mod tests {
             let as_is = || async {
                 let mut all: Vec<String> = crate::apply::current(&app.lake).await.unwrap().into_values().map(|c| c.sql).collect();
                 for v in ["pv", "mv", "mw", "top", "seen", "alone", "each", "pondra.shares"] {
-                    all.push(run_sql(&app, &node, &format!("SELECT * FROM {v} ORDER BY 1, 2")).await.unwrap());
+                    all.push(run_sql(&app, &node, &format!("SELECT * FROM {v} ORDER BY 1, 2, {}", if v == "pondra.shares" { 3 } else { 1 })).await.unwrap());
                 }
                 all.push(run_sql(&app, &node, "SELECT name, comment FROM pondra.objects WHERE comment IS NOT NULL ORDER BY name").await.unwrap());
                 all.push(run_sql(&app, &node, "SELECT object, name, comment FROM pondra.parts WHERE comment IS NOT NULL ORDER BY 1, 2").await.unwrap());
