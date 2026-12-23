@@ -2,7 +2,8 @@
 //! text quotes it whatever it is (PHP's PDO: `LIMIT '10' OFFSET '0'`), and Postgres and DuckDB read a quoted literal as the type
 //! its place wants. DataFusion refuses these. Two halves: `Quoted`, an analyzer rule for a LIMIT's or OFFSET's text and a window
 //! call's offset (`lag`, `lead`, `nth_value`), before type coercion; and `written`, which rewrites the arguments of the calls
-//! `CALLS` names once the planner has refused a statement (`engine`'s `planned_in`).
+//! `CALLS` names once the planner has refused a statement (`engine`'s `planned_in`). `substr`'s places are written before it is
+//! planned (`positions`), as the planner refuses none of them.
 
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{Result, ScalarValue};
@@ -211,6 +212,35 @@ impl VisitorMut for Quotes {
             e => form(e),
         };
         ControlFlow::Continue(())
+    }
+}
+
+/// Whether `sql` may hold a `substr` with a quoted place (`positions`), asked of every statement.
+pub(crate) fn may_quote_position(sql: &str) -> bool { sql.contains('\'') && crate::text::has_word_ci(sql, &["substr"]) }
+
+/// `stmt` with each quoted place of a `substr` written as the whole number it is, before the statement is planned: the parser reads
+/// `substr(s, '2')` as `substring(s, '2')`, whose text is Postgres's pattern (`engine`'s `plan_substring`), so no refusal tells of
+/// it. A text that is no whole number is refused as Postgres refuses it (22P02).
+pub(crate) fn positions(stmt: &mut Statement) -> Result<()> {
+    struct Positions;
+    impl VisitorMut for Positions {
+        type Break = datafusion::common::DataFusionError;
+        fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<Self::Break> {
+            let ast::Expr::Substring { substring_from: from, substring_for: to, shorthand: true, .. } = e else { return ControlFlow::Continue(()) };
+            for place in [from, to].into_iter().flatten() {
+                if let Some(n) = quoted(place).map(|text| integer_of(text, "integer")) {
+                    match n {
+                        Ok(n) => **place = signed(n < 0, n.unsigned_abs().to_string()),
+                        Err(refused) => return ControlFlow::Break(refused),
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    match crate::untyped::tree(stmt).map(|tree| crate::walk::visit_mut(tree, &mut Positions)) {
+        Some(ControlFlow::Break(refused)) => Err(refused),
+        _ => Ok(()),
     }
 }
 

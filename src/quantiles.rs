@@ -215,7 +215,9 @@ fn between(all: &ArrayRef, a: usize, b: usize, f: f64) -> Result<ScalarValue> {
         t @ (DataType::Timestamp(..) | DataType::Time64(_)) => {
             let number = |i: usize| Ok::<i64, DataFusionError>(cast(&all.slice(i, 1), &DataType::Int64)?.as_primitive::<Int64Type>().value(0));
             let (x, y) = (number(a)?, number(b)?);
-            let at = Int64Array::from(vec![lerp_whole(x, y, f)?]);
+            // (a TIME has no digit past the microsecond, though its type counts nanoseconds)
+            let per = if matches!(t, DataType::Time64(TimeUnit::Nanosecond)) { 1_000 } else { 1 };
+            let at = Int64Array::from(vec![lerp_whole(x / per, y / per, f)? * per]);
             ScalarValue::try_from_array(&cast(&at, t)?, 0)
         }
         t => internal_err!("percentile_cont between values of {t}"),
@@ -385,13 +387,14 @@ fn ours(median: bool, types: &[DataType]) -> bool {
     }
 }
 
-/// The type a value takes here: an interval is MonthDayNano, a date a microsecond timestamp, a time a microsecond time, a timestamp
+/// The type a value takes here: an interval is MonthDayNano, a date a microsecond timestamp, a time a nanosecond time as every
+/// TIME of a session is (`between` answers its whole microseconds), a timestamp
 /// as it is (a nanosecond one keeps its nanoseconds), a number (or NULL) a DOUBLE. None for any other type.
 fn value_type(t: &DataType) -> Option<DataType> {
     Some(match t {
         DataType::Interval(_) => DataType::Interval(IntervalUnit::MonthDayNano),
         DataType::Date32 | DataType::Date64 => DataType::Timestamp(TimeUnit::Microsecond, None),
-        DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Microsecond),
+        DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Nanosecond),
         DataType::Timestamp(..) => t.clone(),
         DataType::Null => DataType::Float64,
         t if t.is_numeric() => DataType::Float64,
@@ -1116,9 +1119,9 @@ mod tests {
         assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not 1.5"), "{e}");
         assert_eq!(crate::codes::of(&anyhow::Error::new(e)), "22003");
         let e = refusal("SELECT quantile_disc(x, [0.5, 2]) FROM (VALUES (1), (2)) AS t(x)").await;
-        assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not 2"), "{e}");
+        assert!(e.to_string().contains("quantile_disc's percentile is a number from 0 to 1: not 2"), "{e}");
         let e = refusal("SELECT quantile_disc(x, x) FROM (VALUES (1), (2)) AS t(x)").await;
-        assert!(e.to_string().contains("percentile_disc's percentile is a number from 0 to 1: not a literal number"), "{e}");
+        assert!(e.to_string().contains("quantile_disc's percentile is a number from 0 to 1: not a literal number"), "{e}");
     }
 
     /// percentile_cont of a list of fractions, as Postgres 16 answers it: each fraction interpolated, a NULL where it is NULL,

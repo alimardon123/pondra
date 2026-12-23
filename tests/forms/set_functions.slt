@@ -430,3 +430,24 @@ query I
 SELECT floor(generate_series(1, 3)) ORDER BY 1 DESC LIMIT 1
 ----
 3
+
+# two calls of one function in one SELECT list, each named by its own text where the planner would name them alike: both answered
+query TT
+SELECT trim(both 'x' from s), btrim(s, 'x') FROM (VALUES ('xax')) t(s)
+----
+a a
+
+query TT
+SELECT substr(s, 1, 2), substring(s, 1, 2) FROM (VALUES ('abc')) t(s)
+----
+ab ab
+
+query TT
+SELECT substr(s, 1, 2), substring(s from 1 for 2) FROM (VALUES ('abc')) t(s)
+----
+ab ab
+
+query TT
+SELECT substr(s, 1, 2) || 'a', substring(s, 1, 2) || 'a' FROM (VALUES ('abc')) t(s)
+----
+aba aba

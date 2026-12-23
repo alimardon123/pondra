@@ -6450,7 +6450,7 @@ mod tests {
             (zoned, "VALUES (TIMESTAMP '2024-01-01'), ('2024-01-01 00:00:00+05'), (DATE '2024-01-02')", &["2024-01-01 00:00:00+00", "2023-12-31 19:00:00+00", "2024-01-02 00:00:00+00"]),
             (DataType::Timestamp(Microsecond, None), "VALUES (DATE '2024-01-01'), ('2024-01-01 10:00'), ('2024-01-02 11:00+05')", &["2024-01-01 00:00:00", "2024-01-01 10:00:00", "2024-01-02 11:00:00"]),
             (DataType::Date32, "VALUES (DATE '2024-01-01'), ('2024-01-02'), (TIMESTAMP '2024-01-03 10:00')", &["2024-01-01", "2024-01-02", "2024-01-03"]),
-            (DataType::Boolean, "VALUES (now() = now()), ('f'), (NULL)", &["true", "false", "NULL"]),
+            (DataType::Boolean, "VALUES (now() = now()), ('f'), (NULL)", &["t", "f", "NULL"]),
             (DataType::Time64(Microsecond), "VALUES (TIME '10:30'), ('11:00')", &["10:30:00", "11:00:00"]),
             (DataType::Interval(IntervalUnit::MonthDayNano), "VALUES (INTERVAL '1 day'), ('2 days 03:04')", &["1 day", "2 days 03:04:00"]),
             (list.clone(), "VALUES (ARRAY[1, 2]), ('{3,4}')", &["[1, 2]", "[3, 4]"]),

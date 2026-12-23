@@ -584,7 +584,7 @@ struct Substrings;
 impl ExprPlanner for Substrings {
     // (Postgres reads `substring(x FROM p)` with a text p as a regular expression: its first group's match, else the whole
     // match, NULL where none, whatever p looks like: `substring('foo2bar' FROM '2')` is '2'. DuckDB reads a text p that is
-    // a whole number as a position, so this is not DuckDB's answer. `substr` is a function of its own and keeps its position)
+    // a whole number as a position, so this is not DuckDB's answer. A `substr`'s quoted place is a number by now: `quoted_numbers::positions`)
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
         if let [x, pattern] = args.as_slice() {
             if crate::pg_regex::text_of(pattern).is_some() {
@@ -879,6 +879,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::short_lists::wanted(sql)) {
             crate::short_lists::made(stmt);
+        }
+        if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
+            crate::quoted_numbers::positions(stmt)?;
         }
         Ok(stmt)
     };

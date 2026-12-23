@@ -338,6 +338,15 @@ SELECT substring('foo2bar' FROM '2'), substr('abcd', '2'), CAST(substring('abcd'
 ----
 2 bcd NULL
 
+# (its three arguments too, and a text that is no whole number is refused; one read from a column is no quoted number)
+query TTT
+SELECT substr('abcd', '2', '2'), substr('abcd', 2, ' 2 '), substr(s, '-1', '4') FROM (VALUES ('abcd')) t(s)
+----
+bc bc ab
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT substr('abcd', 'a')
+
 # two columns of one name after a quoted number is written as a number: both answered, each named abs
 query II
 SELECT abs('2'), abs(2)

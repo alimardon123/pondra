@@ -240,7 +240,7 @@ mod tests {
             ("SELECT ARRAY(SELECT generate_series(1, 3))", "SELECT ARRAY(SELECT unnest(generate_series(1, 3)) AS generate_series)"),
             ("SELECT concat('a', generate_series(1, 3))", "SELECT concat('a', unnest(generate_series(1, 3)))"),
             ("SELECT format('a%s', generate_series(1, 3))", "SELECT format('a%s', unnest(generate_series(1, 3)))"),
-            ("SELECT length(generate_series(1, 3)::text)", "SELECT length(unnest(generate_series(1, 3))::text)"),
+            ("SELECT length(generate_series(1, 3)::text)", "SELECT length(unnest(generate_series(1, 3))::TEXT)"),
             ("SELECT repeat('a', generate_series(1, 3))", "SELECT repeat('a', unnest(generate_series(1, 3)))"),
             ("SELECT floor(generate_series(1, 3))", "SELECT FLOOR(unnest(generate_series(1, 3)))"),
         ] {

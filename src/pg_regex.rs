@@ -218,7 +218,8 @@ mod tests {
             (r"SELECT substring('xab' from '(?:x)(a)')", "a"),
             (r"SELECT substring(NULL from '(a)')", "NULL"),
             (r"SELECT string_agg(coalesce(substring(x from '(\d+)'), '-'), ',' ORDER BY i) FROM (VALUES (1, 'a12'), (2, 'b'), (3, NULL), (4, 'c3')) AS t(i, x)", "12,-,-,3"),
-            (r"SELECT substring('abc' from '2')", "bc"),
+            (r"SELECT substring('abc' from '2')", "NULL"), // (a pattern, whatever it looks like)
+            (r"SELECT substr('abc', '2')", "bc"),
             (r"SELECT substring('Thomas' from 2 for 3)", "hom"),
         ];
         for (sql, want) in cases {

@@ -115,13 +115,20 @@ CREATE FUNCTION cnt(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) $$
 statement ok
 CREATE FUNCTION bumped(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT sum(x) + 1 $$
 
-query IIIII
-SELECT oa.k, oa.v, peak(oa.v), cnt(oa.v), bumped(oa.v) FROM oa ORDER BY 1, 2
+# (DuckDB's names of a total too, which the front writes out)
+statement ok
+CREATE FUNCTION usual(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT mode(x) $$
+
+statement ok
+CREATE FUNCTION tens(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT count_if(x >= 10) $$
+
+query IIIIIII
+SELECT oa.k, oa.v, peak(oa.v), cnt(oa.v), bumped(oa.v), usual(oa.v), tens(oa.v) FROM oa ORDER BY 1, 2
 ----
-1 10 10 1 11
-1 20 20 1 21
-2 5 5 1 6
-3 NULL NULL 1 NULL
+1 10 10 1 11 10 1
+1 20 20 1 21 20 1
+2 5 5 1 6 5 0
+3 NULL NULL 1 NULL NULL 0
 
 statement ok
 DROP FUNCTION peak
@@ -131,6 +138,12 @@ DROP FUNCTION cnt
 
 statement ok
 DROP FUNCTION bumped
+
+statement ok
+DROP FUNCTION usual
+
+statement ok
+DROP FUNCTION tens
 
 statement ok
 DROP TABLE ob

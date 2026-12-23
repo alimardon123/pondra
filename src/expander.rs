@@ -702,10 +702,13 @@ pub(crate) fn scalar_body(body: &str) -> Result<Expr> {
     Ok(Expr::Subquery(Box::new(q)))
 }
 
-/// Whether `e` calls an aggregate or a window function, anywhere in it.
+/// Whether `e` calls an aggregate or a window function, anywhere in it, by the engine's names: a call the front writes out
+/// (`mode(x)`, `count_if(x)`) is read as it will be written.
 fn totals(e: &Expr) -> bool {
+    let mut e = e.clone();
+    crate::friendly::calls_written(&mut e);
     let mut found = false;
-    let _ = crate::walk::visit_expressions(e, |x| {
+    let _ = crate::walk::visit_expressions(&e, |x| {
         found |= matches!(x, Expr::Function(f) if f.over.is_some() || crate::engine::own_aggregate(&crate::text::object(&f.name)));
         ControlFlow::<()>::Continue(())
     });
@@ -1419,6 +1422,9 @@ mod tests {
             ("SELECT sum(x) + 1", false),
             ("SELECT count(*)", false),
             ("SELECT mode(x)", false),
+            ("SELECT count_if(x > 1) + 1", false),
+            ("SELECT arg_max(x, y)", false),
+            ("SELECT length(split(x, ','))", true),
             ("SELECT row_number() OVER () + x", false),
             ("SELECT x FROM t", false),
         ] {

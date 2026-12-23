@@ -2111,18 +2111,41 @@ pub(crate) fn distinct_aliases(s: &mut Select) {
     }
 }
 
+/// Each item of a SELECT list that is no column, after the first such, named by its own text (in quotes, `_1`, `_2`… where the
+/// list has that name already): two calls of one function (`trim(both 'x' from s)` beside `btrim(s, 'x')`) plan to one name,
+/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`).
+fn texts_apart(s: &mut Select) {
+    let mut taken: HashSet<String> = s.projection.iter().filter_map(|i| item_name(i).map(|(n, _)| n)).collect();
+    let mut first = true;
+    for item in s.projection.iter_mut() {
+        if item_name(item).is_some() {
+            continue;
+        }
+        let SelectItem::UnnamedExpr(expr) = item else { continue };
+        let text = crate::text::print(&*expr);
+        if std::mem::replace(&mut first, false) {
+            taken.insert(text); // (the first keeps the name the planner gives it, and no later one takes that text)
+            continue;
+        }
+        let fresh = std::iter::once(text.clone()).chain((1..).map(|k| format!("{text}_{k}"))).find(|n| !taken.contains(n)).expect("a free name");
+        taken.insert(fresh.clone());
+        *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('"', fresh) };
+    }
+}
+
 /// Did the planner refuse a statement (`said`) that `distinct_aliases` may have it take: one whose list names a column twice, a
 /// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
 pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
 
-/// Each list of `stmt`, which the planner refused (`alike`), with its names apart (`distinct_aliases`), a name read that two
-/// items have refused first, as `rewrite` does it for those given with AS. Whether any was named again.
+/// Each list of `stmt`, which the planner refused (`alike`), with its names apart (`distinct_aliases`, `texts_apart`), a name read
+/// that two items have refused first, as `rewrite` does it for those given with AS. Whether any was named again.
 pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
     struct Apart;
     impl VisitorMut for Apart {
         type Break = ();
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
             distinct_aliases(s);
+            texts_apart(s);
             ControlFlow::Continue(())
         }
     }
@@ -3680,6 +3703,15 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// `e` with its calls as the front writes them for the engine (`expression`). One it refuses is left as it stands: the front
+/// refuses the statement that has it.
+pub(crate) fn calls_written(e: &mut Expr) {
+    let _ = crate::walk::visit_expressions_mut(e, |x| {
+        let _ = expression(x);
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// One expression's own forms.
