@@ -5,8 +5,8 @@
 //! which isn't the written one: it said "Divide by zero" (12-22).
 //!
 //! `in_turn` finds each AND and OR with a part that may fail (`may_fail`), as `checked.rs` reads a plan's expressions. Each such
-//! part of an AND is an `Undecided` in its place, so that a filter still works its conditions out one after another
-//! (`in_turn.rs`); an OR's are one. It works its part out as before, and only where that fails, each of the AND's or OR's parts
+//! part of a condition's own AND is an `Undecided` in its place, so that a filter still works its conditions out one after
+//! another (`in_turn.rs`); an OR's are one, and so are those of an AND inside another. It works its part out as before, and only where that fails, each of the AND's or OR's parts
 //! on the rows the others leave undecided, whichever order they come in: a part that fails there too waits for the ones after
 //! it. So a query that answered costs what it did. Where only the rows count that the condition is true on (a filter, a CASE's
 //! WHEN), a NULL settles an AND as a false does.
@@ -28,12 +28,15 @@ use std::sync::Arc;
 
 type Exprs = Vec<Arc<dyn PhysicalExpr>>;
 
-/// The most parts of an AND that are each an `Undecided` of its own: each holds the others too, and more are one.
+/// The most parts of an AND that are each an `Undecided` of its own: each holds the others too, and more are one. (An AND inside
+/// a part has one: with two at each level, `a::int > 1 OR (a::int = 1 AND (b::int > 2 OR (…)))` doubled with each column.)
 const EACH: usize = 4;
 
 /// `e`, over `schema`'s rows, with each AND and OR in it that has a part which may fail written so that its parts fail on no row
 /// the others settle. `keeps`: only the rows it is true on count (the module's doc).
-pub(crate) fn in_turn(e: Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+pub(crate) fn in_turn(e: Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> { written(e, schema, keeps, EACH) }
+
+fn written(e: Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool, each: usize) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     if !may_fail(&e, schema) {
         return Ok(Transformed::no(e)); // (most conditions)
     }
@@ -43,13 +46,13 @@ pub(crate) fn in_turn(e: Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) ->
         let mut at = 0;
         return e.map_children(|c| {
             at += 1;
-            in_turn(c, schema, at < whens && at % 2 == 1)
+            written(c, schema, at < whens && at % 2 == 1, 1)
         });
     };
     // (a volatile part is drawn once a row, so it stays as it is, and settles none for the others)
     let parts: Vec<(Arc<dyn PhysicalExpr>, bool, bool)> = parts(&e, op).into_iter().map(|p| {
         let (fails, drawn) = (may_fail(&p, schema), is_volatile(&p));
-        Ok((in_turn(p, schema, keeps).data()?, fails && !drawn, drawn))
+        Ok((written(p, schema, keeps, 1).data()?, fails && !drawn, drawn))
     }).collect::<Result<_>>()?;
     let failing = parts.iter().filter(|(_, fails, _)| *fails).count();
     if failing == 0 || parts.iter().filter(|(.., drawn)| !drawn).count() < 2 {
@@ -57,7 +60,7 @@ pub(crate) fn in_turn(e: Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) ->
     }
     let settling = |but: Option<usize>| parts.iter().enumerate().filter(|(i, (_, fails, drawn))| !drawn && but.map_or(!fails, |but| *i != but)).map(|(_, (p, ..))| Arc::clone(p)).collect::<Exprs>();
     let undecided = |parts: Exprs, beside: Exprs| Arc::new(Undecided::new(op, parts, beside, keeps)) as Arc<dyn PhysicalExpr>;
-    let told = match op == Operator::And && failing <= EACH {
+    let told = match op == Operator::And && failing <= each {
         true => parts.iter().enumerate().map(|(i, (p, fails, _))| if *fails { undecided(vec![Arc::clone(p)], settling(Some(i))) } else { Arc::clone(p) }).collect(),
         false => {
             let failing = parts.iter().filter(|(_, fails, _)| *fails).map(|(p, ..)| Arc::clone(p)).collect();
@@ -140,13 +143,16 @@ struct Undecided {
     beside: Exprs,
     keeps: bool,
     whole: Arc<dyn PhysicalExpr>, // (`parts`, joined: what is tried first)
+    turns: Exprs,                 // (all of them as they're tried one by one: those with an `Undecided` inside last, which cost the most)
     failed: AtomicBool,           // (a batch's rows had one fail, so the next batch's aren't tried together)
 }
 
 impl Undecided {
     fn new(op: Operator, parts: Exprs, beside: Exprs, keeps: bool) -> Undecided {
         let whole = all(parts.clone(), op);
-        Undecided { op, parts, beside, keeps, whole, failed: AtomicBool::new(false) }
+        let mut turns: Exprs = beside.iter().chain(&parts).cloned().collect();
+        turns.sort_by_key(|p| p.exists(|e| Ok(e.is::<Undecided>())).unwrap_or(true));
+        Undecided { op, parts, beside, keeps, whole, turns, failed: AtomicBool::new(false) }
     }
 
     /// Each part on the rows that no other settles, and what the rows settled by `beside` have too: `op`'s own of both.
@@ -154,14 +160,22 @@ impl Undecided {
         let settles = self.op == Operator::Or; // (a true settles an OR, a false an AND)
         let rows = batch.num_rows();
         let mut answer = BooleanArray::from(vec![!settles; rows]);
-        let mut left: Vec<&Arc<dyn PhysicalExpr>> = self.beside.iter().chain(&self.parts).collect();
+        // (each with the rows that were open when it failed: it's tried again once the others have settled one of them)
+        let mut left: Vec<(&Arc<dyn PhysicalExpr>, usize)> = self.turns.iter().map(|p| (p, usize::MAX)).collect();
+        let mut refused = None;
         while !left.is_empty() {
-            let (mut later, mut refused) = (vec![], None);
-            for part in &left {
+            let (mut later, mut tried) = (vec![], false);
+            for (part, failed) in left {
                 let open: BooleanArray = answer.iter().map(|a| Some(a != Some(settles))).collect();
-                if open.true_count() == 0 {
+                let rows_open = open.true_count();
+                if rows_open == 0 {
                     return Ok(ColumnarValue::Array(Arc::new(answer)));
                 }
+                if rows_open == failed {
+                    later.push((part, failed));
+                    continue;
+                }
+                tried = true;
                 let said = part.evaluate_selection(batch, &open).and_then(|v| match self.keeps {
                     true => Ok(BooleanArray::new(trues(v, rows)?, None)),
                     false => Ok(as_boolean_array(&v.into_array(rows)?)?.clone()),
@@ -170,14 +184,15 @@ impl Undecided {
                     Ok(said) => answer = if settles { or_kleene(&answer, &said)? } else { and_kleene(&answer, &said)? },
                     Err(e) => {
                         refused.get_or_insert(e);
-                        later.push(*part);
+                        later.push((part, rows_open));
                     }
                 }
             }
-            match refused {
-                Some(e) if later.len() == left.len() => return Err(e), // (no part settled a row more)
-                _ => left = later,
+            match refused.take() {
+                Some(e) if !tried => return Err(e),
+                e => refused = e,
             }
+            left = later;
         }
         Ok(ColumnarValue::Array(Arc::new(answer)))
     }
@@ -310,6 +325,32 @@ mod tests {
         }
         let any = all(std::iter::once(op(d(), Operator::Eq, lit(0_i64))).chain((0..10_000).map(|i| op(over(i), Operator::Eq, lit(false)))).collect(), Operator::Or);
         assert_eq!(said(&in_turn(any, &schema, false).unwrap().data, &rows).unwrap(), vec![Some(false), Some(true), Some(false), Some(true), None]);
+    }
+
+    /// A page's filter over columns that are cast, each inside the one before (`a > 1 OR (a = 1 AND (b > 2 OR (…)))`): each level
+    /// adds a few parts, and isn't worked out twice as often as the one around it.
+    #[test]
+    fn a_part_in_a_part_adds_to_it() {
+        let rows = rows();
+        let schema = rows.schema();
+        let over = |of: Operator, n: i64| op(op(lit(10_i64), Operator::Divide, col("d", &schema).unwrap()), of, lit(n)); // (10 / d > n)
+        let nest = |levels: i64| (0..levels).fold(over(Operator::Gt, 6), |inner, i| op(over(Operator::Gt, 100 + i), Operator::Or, op(over(Operator::Lt, 100 + i), Operator::And, inner)));
+        let parts = |e: &Arc<dyn PhysicalExpr>| {
+            let mut parts = 0;
+            e.apply(|_| {
+                parts += 1;
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            parts
+        };
+        let ours = |levels: i64| in_turn(nest(levels), &schema, false).unwrap().data;
+        assert!(parts(&ours(8)) < 3 * parts(&ours(4)), "{} and {}", parts(&ours(4)), parts(&ours(8)));
+        let deep = in_turn(op(nest(40), Operator::And, op(col("d", &schema).unwrap(), Operator::NotEq, lit(0_i64))), &schema, false).unwrap().data;
+        assert_eq!(said(&deep, &rows).unwrap(), vec![Some(false), Some(false), Some(true), Some(false), None]);
+        for _ in ["first", "second"] {
+            assert!(said(&ours(40), &rows).unwrap_err().to_string().contains("ivide by zero"));
+        }
     }
 
     /// What answers on every row is left as the optimizer wrote it: a scan skips files by it.

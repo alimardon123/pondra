@@ -394,6 +394,30 @@ other than `=` where nothing tells those rows apart when they are read again: th
 whose `ORDER BY` leaves ties, or hold a `sum` of `DOUBLE`s with no key beside it. A key at the end of that `ORDER BY`, or a
 `GROUP BY` column in the list, settles it.
 
+### A subquery's ORDER BY
+
+An `ORDER BY` in a subquery holds for what reads its rows in turn, as in Postgres and DuckDB: `array_agg(x)`, `string_agg`,
+`json_agg`, `first`, `last`, `row_number() OVER ()`, `lag(x) OVER ()`, a `LIMIT`, an `unnest`, a `UNION ALL`'s branches, a
+`DISTINCT ON`, `INSERT … SELECT`, and the query itself where it has no `ORDER BY` of its own. An order the call or the query
+gives (`array_agg(x ORDER BY y)`) comes first. A join gives its rows in no told order, so say one after it.
+
+```sql
+CREATE TABLE scores (name TEXT, points BIGINT);
+INSERT INTO scores VALUES ('ana', 7), ('bo', 9), ('cy', 8);
+SELECT string_agg(name, ', ') AS ranked FROM (SELECT name FROM scores ORDER BY points DESC) s;
+```
+
+```text
+ranked
+bo, cy, ana
+```
+
+### Conditions that guard one another
+
+A part of a condition that would fail is worked out only on the rows the other parts leave open, whichever is written
+first: `WHERE d <> 0 AND 10 / d > 4`, `WHERE s ~ '^[0-9]+$' AND s::INT > 10`, `d = 0 OR 10 / d > 4`. It fails where nothing
+else settles the row.
+
 ### A table's past
 
 `t AT (VERSION => n | TIMESTAMP => '…' | OFFSET => -seconds)` reads an append table as it was,
