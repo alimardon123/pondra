@@ -141,7 +141,7 @@ fn expr(f: &Field, t: &DataType) -> Result<Expr> {
     })
 }
 
-/// `pondra_bucket(n, c)`: Iceberg's bucket of `c`, with `n` an Int64 literal (what the SQL text's `16` planned as).
+/// `pondra_bucket(n, c)`: Iceberg's bucket of `c`, `n` an Int64 as a number in SQL is.
 fn bucket(n: u32, c: Expr) -> Expr {
     ScalarUDF::new_from_impl(Bucket { signature: Signature::any(2, Volatility::Immutable) }).call(vec![lit(n as i64), c])
 }
@@ -153,7 +153,7 @@ fn truncate(c: Expr, w: Expr) -> Expr {
 }
 
 /// A width as a literal of a decimal column's type (precision `p`, scale `s`). The width is the unscaled value, so it has
-/// to fit `p` digits: a wider one was an error of the CAST the SQL text made.
+/// to fit `p` digits, as in a CAST of it.
 fn width_at(w: u32, p: u8, s: i8) -> Result<Expr> {
     ensure!((w as i128) < 10i128.pow(p as u32), "truncate({w}) is wider than DECIMAL({p}, {s})");
     Ok(Expr::Literal(ScalarValue::Decimal128(Some(w as i128), p, s), None))
@@ -176,15 +176,15 @@ pub fn values(part: &str, n: usize) -> Vec<String> {
 }
 
 /// A partitioned table's rows, one group per part (`day(ts)`: the day, `col`: the value).
-pub async fn split(spec: &str, batches: Vec<RecordBatch>) -> Result<Vec<(String, Vec<RecordBatch>)>> {
+pub fn split(spec: &str, batches: Vec<RecordBatch>) -> Result<Vec<(String, Vec<RecordBatch>)>> {
     let Some(first) = batches.first() else { return Ok(vec![]) };
     let spec = Spec::parse(spec)?;
     let all = concat_batches(&first.schema(), &batches)?;
     group(&spec, &all, &field_values(&spec, &all)?)
 }
 
-/// Each field's value over `all`, one array of its rows. The expression is coerced to its columns' types as a planned
-/// query coerces it, then evaluated on the batch: no SQL, and no session.
+/// Each field's value over `all`, one array of its rows: its expression, coerced to its column's type as a query's is and
+/// evaluated on the batch. No SQL and no session: a query here would build DataFusion's SQL planner once more in this crate.
 fn field_values(spec: &Spec, all: &RecordBatch) -> Result<Vec<ArrayRef>> {
     let df = DFSchema::try_from(all.schema().as_ref().clone())?;
     let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::new(df.clone())).build());
@@ -363,17 +363,17 @@ mod tests {
     }
 
     /// A one-field spec's part is its value as lakes written before name it; several are escaped and joined.
-    #[tokio::test]
-    async fn splits_by_every_field() {
+    #[test]
+    fn splits_by_every_field() {
         use datafusion::arrow::datatypes::{Field as F, Schema};
         let schema = Arc::new(Schema::new(vec![F::new("id", DataType::Int64, true), F::new("s", DataType::Utf8, true)]));
         let b = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![Some(1), Some(-1), Some(12), None])), Arc::new(StringArray::from(vec!["a/b", "a%c", "ab", "x"]))]).unwrap();
-        let parts = |spec: &'static str| { let b = b.clone(); async move { split(spec, vec![b]).await.unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>() } };
-        assert_eq!(parts("id").await, [("-1".into(), 1), ("1".into(), 1), ("12".into(), 1), ("null".into(), 1)]);
-        assert_eq!(parts("truncate(10, id), truncate(1, s)").await, [("-10/a".into(), 1), ("0/a".into(), 1), ("10/a".into(), 1), ("null/x".into(), 1)]);
-        assert_eq!(parts("s").await, [("a%c".into(), 1), ("a/b".into(), 1), ("ab".into(), 1), ("x".into(), 1)]);
-        assert_eq!(parts("s, id").await[..2], [("a%25c/-1".into(), 1), ("a%2Fb/1".into(), 1)]);
-        let p = parts("bucket(4, id)").await;
+        let parts = |spec: &str| split(spec, vec![b.clone()]).unwrap().into_iter().map(|(p, r)| (p, r[0].num_rows())).collect::<Vec<_>>();
+        assert_eq!(parts("id"), [("-1".into(), 1), ("1".into(), 1), ("12".into(), 1), ("null".into(), 1)]);
+        assert_eq!(parts("truncate(10, id), truncate(1, s)"), [("-10/a".into(), 1), ("0/a".into(), 1), ("10/a".into(), 1), ("null/x".into(), 1)]);
+        assert_eq!(parts("s"), [("a%c".into(), 1), ("a/b".into(), 1), ("ab".into(), 1), ("x".into(), 1)]);
+        assert_eq!(parts("s, id")[..2], [("a%25c/-1".into(), 1), ("a%2Fb/1".into(), 1)]);
+        let p = parts("bucket(4, id)");
         assert_eq!(p.iter().map(|(_, n)| n).sum::<usize>(), 4);
         assert!(p.iter().all(|(b, _)| b == "null" || b.parse::<i32>().is_ok_and(|b| (0..4).contains(&b))));
     }
@@ -398,7 +398,7 @@ mod tests {
         }
     }
 
-    /// Today's SQL text of a field over a table of its column of type `t`: the old way, kept here to compare against.
+    /// A field over a table of its column of type `t` as the SQL that names it (`expr` builds what this plans to).
     fn expr_sql(f: &Field, t: &DataType) -> String {
         let c = format!("\"{}\"", f.column.replace('"', "\"\""));
         match (&f.transform, t) {
@@ -417,7 +417,7 @@ mod tests {
         }
     }
 
-    /// `spec`'s field values over `all` the old way: the SQL text planned and run in a session of its own.
+    /// `spec`'s field values over `all`, by that SQL, planned and run in a session of its own.
     async fn by_sql(spec: &Spec, all: &RecordBatch) -> Result<Vec<ArrayRef>> {
         let ctx = datafusion::prelude::SessionContext::new();
         ctx.register_udf(ScalarUDF::new_from_impl(Bucket { signature: Signature::any(2, Volatility::Immutable) }));
@@ -449,8 +449,8 @@ mod tests {
         }
     }
 
-    /// The types the brief names, each with every transform `Spec::check` lets it take (widths 1, 7, 50; buckets 1, 16):
-    /// the parts and their rows from `split` equal the old way's, and so do the values' types and their values.
+    /// Each type a partition may be of, with every transform `Spec::check` lets it take: the parts and their rows, the values and
+    /// their types are those of the SQL that names them, and a width its decimal can't hold is refused by both.
     #[tokio::test]
     async fn a_part_is_what_the_sql_named() {
         use datafusion::arrow::datatypes::{Field as ArrowField, Schema, TimeUnit};
@@ -467,8 +467,9 @@ mod tests {
         ];
         let candidates = [
             Transform::Identity, Transform::Time("year"), Transform::Time("month"), Transform::Time("day"), Transform::Time("hour"),
-            Transform::Bucket(1), Transform::Bucket(16), Transform::Truncate(1), Transform::Truncate(7), Transform::Truncate(50),
+            Transform::Bucket(1), Transform::Bucket(16), Transform::Truncate(1), Transform::Truncate(7), Transform::Truncate(50), Transform::Truncate(1_000_000),
         ];
+        let mut refused = vec![];
         for t in types {
             let name = format!("{t:?}");
             let all = RecordBatch::try_new(Arc::new(Schema::new(vec![ArrowField::new("c", t.clone(), true)])), vec![sample(&t)]).unwrap();
@@ -478,7 +479,7 @@ mod tests {
                     continue;
                 }
                 let text = text_of(&spec.fields[0]);
-                let new = split(&text, vec![all.clone()]).await;
+                let new = split(&text, vec![all.clone()]);
                 let old = by_sql(&spec, &all).await.and_then(|v| group(&spec, &all, &v));
                 match (new, old) {
                     (Ok(new), Ok(old)) => {
@@ -489,10 +490,11 @@ mod tests {
                         let scalars = |a: &ArrayRef| (0..a.len()).map(|r| ScalarValue::try_from_array(a, r).unwrap()).collect::<Vec<_>>();
                         assert_eq!(scalars(&nv[0]), scalars(&ov[0]), "{text} over {name}: the values");
                     }
-                    (Err(_), Err(_)) => {} // (both refuse)
+                    (Err(_), Err(_)) => refused.push(format!("{text} over {name}")),
                     (new, old) => panic!("{text} over {name}: new {:?}, old {:?}", new.map(|_| ()), old.map(|_| ())),
                 }
             }
         }
+        assert_eq!(refused, ["truncate(1000000, c) over Decimal128(5, 3)"]);
     }
 }
