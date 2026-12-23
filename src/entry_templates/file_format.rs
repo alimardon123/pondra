@@ -32,6 +32,7 @@ impl TableFileFormat for TemplateFormat {
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> { PARQUET.select(file, rows) }
     fn take(&self) -> Option<&dyn Take> { PARQUET.take() }
     fn filtering(&self, scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { PARQUET.filtering(scan) }
+    fn keeping(&self, scan: &DataSourceExec, at: usize, keep: &dyn Fn(Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>>) -> Option<Arc<dyn ExecutionPlan>> { PARQUET.keeping(scan, at, keep) }
     fn applies(&self, filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool { PARQUET.applies(filter, schema) }
     fn blocks(&self) -> Option<&dyn Blocks> { PARQUET.blocks() }
     fn columns(&self) -> Option<&dyn Columns> { PARQUET.columns() }

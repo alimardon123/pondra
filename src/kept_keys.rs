@@ -23,15 +23,20 @@ use crate::in_turn::Kept;
 use crate::narrow::Base;
 use crate::optimize::rows;
 use crate::shown::{Runs, ShownExec};
+use crate::undecided::may_fail;
 use crate::unread::{Cell, Unread};
-use datafusion::arrow::array::{Array, ArrayRef, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{JoinType, NullEquality, Result};
+use datafusion::common::{ColumnStatistics, JoinType, NullEquality, Result, ScalarValue};
+use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
@@ -43,6 +48,7 @@ use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, SendableRecordBatchStream};
@@ -357,10 +363,62 @@ fn column(e: &Arc<dyn PhysicalExpr>) -> Option<usize> {
     e.downcast_ref::<Column>().map(|c| c.index())
 }
 
+/// Whether the joins above may have a row's key: what a scan of files asks before it decodes the row's other columns.
+#[derive(Debug, Clone)]
+struct MayHave {
+    key: Arc<dyn PhysicalExpr>,
+    keys: Arc<KeptKeys>,
+}
+
+impl PartialEq for MayHave {
+    fn eq(&self, o: &MayHave) -> bool { self.key.eq(&o.key) && Arc::ptr_eq(&self.keys, &o.keys) }
+}
+
+impl Eq for MayHave {}
+
+impl std::hash::Hash for MayHave {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) { self.key.hash(h) }
+}
+
+impl std::fmt::Display for MayHave {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} in keys", self.key) }
+}
+
+impl PhysicalExpr for MayHave {
+    fn data_type(&self, _: &Schema) -> Result<DataType> { Ok(DataType::Boolean) }
+    fn nullable(&self, _: &Schema) -> Result<bool> { Ok(false) }
+    fn evaluate(&self, b: &RecordBatch) -> Result<ColumnarValue> {
+        let array = self.key.evaluate(b)?.into_array(b.num_rows())?;
+        let kept = self.keys.cut(&Cell { of: array.data_type().clone(), array, from: Base::Itself }, b.num_rows(), Kept::All);
+        Ok(match kept.mask(b.num_rows()) {
+            Some(mask) => ColumnarValue::Array(Arc::new(BooleanArray::new(mask, None))),
+            None => ColumnarValue::Scalar(ScalarValue::from(true)),
+        })
+    }
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> { vec![&self.key] }
+    fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn PhysicalExpr>>) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(MayHave { key: children.remove(0), keys: self.keys.clone() }))
+    }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self}") }
+}
+
+/// `plan` as a scan of files that looks up the keys of `join` with its `column`; None for another step, or where it doesn't pay.
+/// (Its files' footers say how many rows it has, and its key's least and greatest value: a key past those goes up.)
+fn read(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some(scan) = plan.downcast_ref::<DataSourceExec>().filter(|s| s.fetch().is_none() && s.data_source().is::<FileScanConfig>()) else { return Ok(None) };
+    let known = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new())?;
+    let whole = |n: &Precision<ScalarValue>| n.get_value().filter(|n| told(&n.data_type())).and_then(|n| n.cast_to(&DataType::Int64).ok()).and_then(|n| i64::try_from(n).ok());
+    let of = |c: &ColumnStatistics| Some((whole(&c.min_value)?, whole(&c.max_value)?));
+    let (Some(rows), Some((least, most))) = (known.num_rows.get_value(), known.column_statistics.get(column).and_then(of)) else { return Ok(None) };
+    let Some(span) = most.checked_sub(least).and_then(|n| usize::try_from(n).ok()?.checked_add(1)) else { return Ok(None) };
+    let keep = |key: Arc<dyn PhysicalExpr>| Some(Arc::new(MayHave { key, keys: join.keys(column, least, span, *rows)? }) as Arc<dyn PhysicalExpr>);
+    Ok(crate::file_formats::all().find_map(|f| f.keeping(scan, column, &keep)))
+}
+
 /// `plan` with the scans its `column` comes from looking up the keys of `join`; None where none does, or where a step between
 /// counts its rows (a LIMIT's).
 fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(scan) = crate::unread::asked(plan, at, join) {
+    if let Some(scan) = crate::unread::asked(plan, at, join).map_or_else(|| read(plan, at, join), |s| Ok(Some(s)))? {
         return Ok(Some(scan));
     }
     if plan.fetch().is_some() {
@@ -369,7 +427,9 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
     let below = if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
         p.expr().get(at).and_then(|e| column(&e.expr))
     } else if let Some(f) = plan.downcast_ref::<FilterExec>() {
-        f.projection().as_ref().map_or(Some(at), |p| p.get(at).copied())
+        // (what a filter says of a row by failing on it isn't to be hidden: one right above a narrow scan asks it first, `unread`)
+        let first = !crate::unread::holds(f.input()) && may_fail(f.predicate(), &f.input().schema());
+        f.projection().as_ref().map_or(Some(at), |p| p.get(at).copied()).filter(|_| !first)
     } else if let Some(a) = plan.downcast_ref::<AggregateExec>().filter(|a| a.group_expr().is_single() && a.limit_options().is_none()) {
         a.group_expr().expr().get(at).and_then(|(e, _)| column(e))
     } else if let Some(j) = plan.downcast_ref::<HashJoinExec>() {
@@ -404,11 +464,14 @@ fn asked(plan: &Arc<dyn ExecutionPlan>, at: usize, join: &Asks) -> Result<Option
 mod tests {
     use super::*;
     use crate::unread::tests::{held, ran, rows_of, session_of};
-    use datafusion::arrow::array::{Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch};
+    use datafusion::arrow::array::{Date32Array, Decimal128Array, Int16Array, Int32Array, Int64Array};
     use datafusion::arrow::compute::cast;
-    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::datatypes::Field;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::object_store::{memory::InMemory, ObjectStoreExt};
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::parquet::file::properties::WriterProperties;
     use datafusion::physical_plan::displayable;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -516,8 +579,8 @@ mod tests {
 
     /// 160,000 rows: `k` one of 4,000 keys (every third number from 10 on) or NULL, `s` one of 100, `i` counts them, `o` every
     /// sixteenth of them, `p` a price; and a `dim` of 60 keys of `k`, a NULL among them, `far` of 9 of `s`, `all_k` of every key,
-    /// `few_o` of 60 of `o`, `few_i` of 60 of `i`.
-    fn session(asked: bool) -> SessionContext {
+    /// `few_o` of 60 of `o`, `few_i` of 60 of `i`. `t` is held in memory, or in a Parquet file of 30,000 rows a group.
+    async fn session(asked: bool, file: bool) -> SessionContext {
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, true),
             Field::new("s", DataType::Int32, false),
@@ -538,6 +601,16 @@ mod tests {
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         }).collect();
         let ctx = session_of(&batches, if asked { "" } else { "keys_in_scan" });
+        if file {
+            let groups = WriterProperties::builder().set_max_row_group_row_count(Some(30_000)).build();
+            let mut w = ArrowWriter::try_new(vec![], schema, Some(groups)).unwrap();
+            batches.iter().for_each(|b| w.write(b).unwrap());
+            let store = InMemory::new();
+            store.put(&"t.parquet".into(), w.into_inner().unwrap().into()).await.unwrap();
+            ctx.register_object_store(&"memory://t".try_into().unwrap(), Arc::new(store));
+            ctx.deregister_table("t").unwrap();
+            ctx.register_parquet("t", "memory://t/t.parquet", Default::default()).await.unwrap();
+        }
         let table = |name: &str, columns: Vec<(&str, ArrayRef)>| ctx.register_batch(name, RecordBatch::try_from_iter(columns).unwrap()).unwrap();
         table("dim", vec![
             ("k", Arc::new(Int64Array::from_iter((0..60).map(|n| (n != 9).then_some(key(n * 61)))))),
@@ -560,74 +633,80 @@ mod tests {
     /// of them where the join keeps a row whose key it hasn't or is no such join.
     #[tokio::test]
     async fn a_scan_that_looks_a_joins_keys_up_gives_the_join_its_rows() {
-        let (with, without) = (session(true), session(false));
-        let mut wrong = vec![];
-        for (sql, few) in [
-            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k)", true),
-            ("SELECT dim.name, count(*), sum(p) FROM t JOIN dim ON t.k = dim.k GROUP BY dim.name", true),
-            ("SELECT i, p FROM t WHERE k IN (SELECT k FROM dim WHERE name < 20)", true),
-            ("SELECT i, p FROM t WHERE k IN (SELECT k + 1000000 FROM dim)", true), // (no key of its)
-            ("SELECT i, p FROM (SELECT k - 1 AS j, i, p FROM t) x JOIN dim ON dim.k = x.j + 1", false), // (a key worked out)
-            ("SELECT i, p FROM (SELECT k + CAST(random() * 0 AS BIGINT) AS j, i, p FROM t) x JOIN dim ON dim.k = x.j", false), // (each time anew)
-            ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t LIMIT 1000000) x JOIN dim USING (k)", false), // (it counts its rows)
-            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) JOIN all_k ON all_k.k = t.k", true),
-            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) JOIN (SELECT k + 183 AS k FROM dim) d ON d.k = t.k", true),
-            ("SELECT t.k, t.i, dim.name FROM t JOIN dim USING (k) ORDER BY t.k, t.i LIMIT 10", true),
-            ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t) x JOIN dim USING (k)", true),
-            // (a scan under a filter, or under the keys' own step, counts the rows it read, not those it hands up)
-            ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t WHERE i % 2 = 0) x JOIN dim USING (k)", false),
-            ("SELECT t.i, t.p FROM t JOIN dim USING (k) JOIN far ON far.s = t.s", true),
-            // (a key of as many values as rows)
-            ("SELECT t.k, t.p, few_i.name FROM t JOIN few_i USING (i)", true),
-            ("SELECT t.p, few_i.name FROM t JOIN few_i USING (i) JOIN dim USING (k)", true),
-            ("SELECT count(*) FROM t JOIN few_i USING (i)", true),
-            ("SELECT t.i, t.p, d.name FROM t JOIN (SELECT CAST(k AS SMALLINT) AS k, name FROM dim) d ON d.k = t.k", true), // (its key made longer)
-            ("SELECT dim.name, x.n FROM dim JOIN (SELECT k, count(p) AS n, max(i) AS i FROM t GROUP BY k) x USING (k)", false),
-            ("SELECT t.i, t.p, dim.name FROM t LEFT JOIN dim USING (k)", false),
-            ("SELECT count(*), min(i), min(p) FROM t WHERE k NOT IN (SELECT k FROM dim WHERE k IS NOT NULL)", false),
-            ("SELECT count(*), min(i), min(p) FROM t WHERE NOT EXISTS (SELECT 1 FROM dim WHERE dim.k = t.k)", false),
-            ("SELECT t.i, t.p, dim.name FROM t JOIN dim ON t.k IS NOT DISTINCT FROM dim.k", false), // (a NULL key meets a NULL)
-            ("SELECT count(*), sum(p) FROM t JOIN all_k USING (k)", false), // (every key)
-            ("WITH RECURSIVE r(id) AS (SELECT CAST(13 AS BIGINT) UNION ALL SELECT t.i + 13 FROM r JOIN t ON t.k = r.id WHERE t.p < 3 AND r.id < 2000) SELECT * FROM r", false),
-        ] {
-            let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);
-            let text = |p: &Arc<dyn ExecutionPlan>| displayable(p.as_ref()).indent(true).to_string();
-            assert_eq!(text(&plan), text(&was), "{sql}");
-            assert_eq!(rows, expected, "{sql}");
-            if read(&was) < 100_000 && !sql.contains("RECURSIVE") || (read(&plan) * 4 < read(&was)) != few {
-                wrong.push(format!("{sql}: {} of {}, few is {few}\n{}", read(&plan), read(&was), text(&plan)));
+        for file in [false, true] {
+            let (with, without) = (session(true, file).await, session(false, file).await);
+            let mut wrong = vec![];
+            for (sql, few) in [
+                ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k)", true),
+                ("SELECT dim.name, count(*), sum(p) FROM t JOIN dim ON t.k = dim.k GROUP BY dim.name", true),
+                ("SELECT i, p FROM t WHERE k IN (SELECT k FROM dim WHERE name < 20)", true),
+                ("SELECT i, p FROM t WHERE k IN (SELECT k + 1000000 FROM dim)", true), // (no key of its)
+                ("SELECT i, p FROM (SELECT k - 1 AS j, i, p FROM t) x JOIN dim ON dim.k = x.j + 1", false), // (a key worked out)
+                ("SELECT i, p FROM (SELECT k + CAST(random() * 0 AS BIGINT) AS j, i, p FROM t) x JOIN dim ON dim.k = x.j", false), // (each time anew)
+                ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t LIMIT 1000000) x JOIN dim USING (k)", false), // (it counts its rows)
+                ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) JOIN all_k ON all_k.k = t.k", true),
+                ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) JOIN (SELECT k + 183 AS k FROM dim) d ON d.k = t.k", true),
+                ("SELECT t.k, t.i, dim.name FROM t JOIN dim USING (k) ORDER BY t.k, t.i LIMIT 10", true),
+                ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t) x JOIN dim USING (k)", true),
+                // (a scan under a filter, or under the keys' own step, counts the rows it read, not those it hands up)
+                ("SELECT x.i, x.p, dim.name FROM (SELECT * FROM t UNION ALL SELECT * FROM t WHERE i % 2 = 0) x JOIN dim USING (k)", false),
+                ("SELECT t.i, t.p FROM t JOIN dim USING (k) JOIN far ON far.s = t.s", true),
+                // (a key of as many values as rows)
+                ("SELECT t.k, t.p, few_i.name FROM t JOIN few_i USING (i)", true),
+                ("SELECT t.p, few_i.name FROM t JOIN few_i USING (i) JOIN dim USING (k)", true),
+                ("SELECT count(*) FROM t JOIN few_i USING (i)", true),
+                ("SELECT t.i, t.p, d.name FROM t JOIN (SELECT CAST(k AS SMALLINT) AS k, name FROM dim) d ON d.k = t.k", true), // (its key made longer)
+                ("SELECT dim.name, x.n FROM dim JOIN (SELECT k, count(p) AS n, max(i) AS i FROM t GROUP BY k) x USING (k)", false),
+                ("SELECT t.i, t.p, dim.name FROM t LEFT JOIN dim USING (k)", false),
+                ("SELECT count(*), min(i), min(p) FROM t WHERE k NOT IN (SELECT k FROM dim WHERE k IS NOT NULL)", false),
+                ("SELECT count(*), min(i), min(p) FROM t WHERE NOT EXISTS (SELECT 1 FROM dim WHERE dim.k = t.k)", false),
+                ("SELECT t.i, t.p, dim.name FROM t JOIN dim ON t.k IS NOT DISTINCT FROM dim.k", false), // (a NULL key meets a NULL)
+                ("SELECT count(*), sum(p) FROM t JOIN all_k USING (k)", false), // (every key)
+                ("WITH RECURSIVE r(id) AS (SELECT CAST(13 AS BIGINT) UNION ALL SELECT t.i + 13 FROM r JOIN t ON t.k = r.id WHERE t.p < 3 AND r.id < 2000) SELECT * FROM r", false),
+            ] {
+                let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);
+                let text = |p: &Arc<dyn ExecutionPlan>| displayable(p.as_ref()).indent(true).to_string();
+                assert_eq!(text(&plan), text(&was), "{sql}");
+                assert_eq!(rows, expected, "{sql}");
+                if read(&was) < 100_000 && !sql.contains("RECURSIVE") || (read(&plan) * 4 < read(&was)) != few {
+                    wrong.push(format!("{sql}: {} of {}, few is {few}\n{}", read(&plan), read(&was), text(&plan)));
+                }
+                if !sql.contains("RECURSIVE") {
+                    let again = datafusion::physical_plan::execution_plan::reset_plan_states(plan).unwrap();
+                    assert_eq!(rows_of(&with, again).await, expected, "{sql}, run again");
+                }
             }
-            if !sql.contains("RECURSIVE") {
-                let again = datafusion::physical_plan::execution_plan::reset_plan_states(plan).unwrap();
-                assert_eq!(rows_of(&with, again).await, expected, "{sql}, run again");
-            }
+            assert!(wrong.is_empty(), "in a file: {file}\n{}", wrong.join("\n"));
         }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A top-N over the column a join asks for skips the batches its bound rules out, as it did: its filter is not the join's.
     #[tokio::test]
     async fn a_top_n_over_a_column_looked_up_skips_its_batches_still() {
-        let (with, without) = (session(true), session(false));
-        let sql = "SELECT t.o, t.i FROM t JOIN few_o USING (o) ORDER BY t.o, t.i LIMIT 10";
-        let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);
-        assert_eq!(rows, expected);
-        assert!(read(&was) < 100_000 && read(&plan) <= read(&was), "{} of {}", read(&plan), read(&was));
+        for file in [false, true] {
+            let (with, without) = (session(true, file).await, session(false, file).await);
+            let sql = "SELECT t.o, t.i FROM t JOIN few_o USING (o) ORDER BY t.o, t.i LIMIT 10";
+            let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);
+            assert_eq!(rows, expected);
+            assert!(read(&was) < 100_000 && read(&plan) <= read(&was), "{} of {}", read(&plan), read(&was));
+        }
     }
 
     /// Which joins ask: not one that stops at a LIMIT's rows, for which the scan would read on till it has a batch of them, nor
     /// one that puts out its build side's rows, unless that has few of the values.
     #[tokio::test]
     async fn a_join_that_stops_early_or_keeps_its_build_side_asks_nothing() {
-        let ctx = session(true);
-        for (sql, asks) in [
-            ("SELECT t.i, t.p FROM t JOIN few_i USING (i)", true),
-            ("SELECT t.i, t.p FROM t JOIN few_i USING (i) LIMIT 2", false),
-            ("SELECT k FROM all_k WHERE EXISTS (SELECT 1 FROM t WHERE t.k = all_k.k AND t.p > all_k.k)", false),
-            ("SELECT k FROM dim WHERE EXISTS (SELECT 1 FROM t WHERE t.k = dim.k AND t.p > dim.name)", true),
-        ] {
-            let (plan, _) = ran(&ctx, sql).await;
-            assert_eq!(format!("{plan:?}").contains("Tells {"), asks, "{sql}\n{}", displayable(plan.as_ref()).indent(true));
+        for file in [false, true] {
+            let ctx = session(true, file).await;
+            for (sql, asks) in [
+                ("SELECT t.i, t.p FROM t JOIN few_i USING (i)", true),
+                ("SELECT t.i, t.p FROM t JOIN few_i USING (i) LIMIT 2", false),
+                ("SELECT k FROM all_k WHERE EXISTS (SELECT 1 FROM t WHERE t.k = all_k.k AND t.p > all_k.k)", false),
+                ("SELECT k FROM dim WHERE EXISTS (SELECT 1 FROM t WHERE t.k = dim.k AND t.p > dim.name)", true),
+            ] {
+                let (plan, _) = ran(&ctx, sql).await;
+                assert_eq!(format!("{plan:?}").contains("Tells {"), asks, "{sql}\n{}", displayable(plan.as_ref()).indent(true));
+            }
         }
     }
 
@@ -635,31 +714,35 @@ mod tests {
     /// of many terms the join's keys come first, looked up a row at a time: `keys_below`.)
     #[tokio::test]
     async fn a_filter_over_the_scan_and_its_lookup_both_cut_it() {
-        let (with, without) = (session(true), session(false));
-        for (sql, less) in [
-            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p <= 80 AND t.i >= 1500 AND 158000 > t.i AND t.s <> 4", 4),
-            ("SELECT t.i, t.k, dim.name FROM t JOIN dim USING (k) WHERE t.k > 100 AND t.k <= 9000", 4), // (the key's own column)
-            ("SELECT t.i, t.p FROM t JOIN dim USING (k) WHERE t.p > 5 AND t.s + 1 <> 4", 4),
-            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p > 5 AND t.s <> 4", 4),
-            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p < 1", 4),
-            ("SELECT dim.name, count(*) FROM t JOIN dim USING (k) WHERE (p < 1 OR p > 80) AND (s < 4 OR s > 9) AND i <> 5 AND i <> 7 AND i <> 9 GROUP BY 1", 1),
-        ] {
-            let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);
-            assert_eq!(rows, expected, "{sql}");
-            fn kept(p: &Arc<dyn ExecutionPlan>) -> usize {
-                let here = if p.name() == "FilterExec" { p.metrics().and_then(|m| m.output_rows()).unwrap_or(0) } else { 0 };
-                here + p.children().into_iter().map(kept).sum::<usize>()
+        for file in [false, true] {
+            let (with, without) = (session(true, file).await, session(false, file).await);
+            for (sql, less) in [
+                ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p <= 80 AND t.i >= 1500 AND 158000 > t.i AND t.s <> 4", 4),
+                ("SELECT t.i, t.k, dim.name FROM t JOIN dim USING (k) WHERE t.k > 100 AND t.k <= 9000", 4), // (the key's own column)
+                ("SELECT t.i, t.p FROM t JOIN dim USING (k) WHERE t.p > 5 AND t.s + 1 <> 4", 4),
+                ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p > 5 AND t.s <> 4", 4),
+                ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p < 1", 4),
+                ("SELECT dim.name, count(*) FROM t JOIN dim USING (k) WHERE (p < 1 OR p > 80) AND (s < 4 OR s > 9) AND i <> 5 AND i <> 7 AND i <> 9 GROUP BY 1", 1),
+            ] {
+                let ((plan, rows), (was, expected)) = (ran(&with, sql).await, ran(&without, sql).await);
+                assert_eq!(rows, expected, "{sql}");
+                fn kept(p: &Arc<dyn ExecutionPlan>) -> usize {
+                    let here = if p.name() == "FilterExec" { p.metrics().and_then(|m| m.output_rows()).unwrap_or(0) } else { 0 };
+                    here + p.children().into_iter().map(kept).sum::<usize>()
+                }
+                assert!(kept(&plan) * less <= kept(&was) && kept(&plan) < 20_000, "{sql}: {} of {}\n{}", kept(&plan), kept(&was), displayable(plan.as_ref()).indent(true));
             }
-            assert!(kept(&plan) * less <= kept(&was) && kept(&plan) < 20_000, "{sql}: {} of {}\n{}", kept(&plan), kept(&was), displayable(plan.as_ref()).indent(true));
         }
     }
 
     /// A row a filter fails on fails the query though the join has no such key: a filter that may is worked out first.
     #[tokio::test]
     async fn a_filter_that_may_fail_is_never_hidden_by_a_lookup() {
-        for asked in [true, false] {
-            let failed = session(asked).sql("SELECT t.i, dim.name FROM t JOIN dim USING (k) WHERE 100 / (t.i - 90003) > 0").await.unwrap().collect().await;
-            assert!(failed.unwrap_err().to_string().contains("ivide by zero"), "asked: {asked}");
+        for file in [false, true] {
+            for asked in [true, false] {
+                let failed = session(asked, file).await.sql("SELECT t.i, dim.name FROM t JOIN dim USING (k) WHERE 100 / (t.i - 90003) > 0").await.unwrap().collect().await;
+                assert!(failed.unwrap_err().to_string().contains("ivide by zero"), "asked: {asked}");
+            }
         }
     }
 }

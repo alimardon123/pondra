@@ -16,7 +16,7 @@
 //! `Turns` has each filter of two or more conditions run with `InTurn` for its predicate, last of the physical rules,
 //! where the filters are where they will run. To everything that looks at a plan it stays the filter it was (`shown`).
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, Schema};
@@ -60,6 +60,20 @@ impl Kept {
         match mask.count_set_bits() * 5 <= mask.len() {
             true => Kept::At(mask.set_indices().map(|i| i as u32).collect()),
             false => Kept::Some(mask),
+        }
+    }
+
+    /// They, of a batch of `rows`, as a bit a row; None for all.
+    pub(crate) fn mask(self, rows: usize) -> Option<BooleanBuffer> {
+        match self {
+            Kept::All => None,
+            Kept::Some(mask) => Some(mask),
+            Kept::At(at) => {
+                let mut mask = BooleanBufferBuilder::new(rows);
+                mask.append_n(rows, false);
+                at.values().iter().for_each(|&i| mask.set_bit(i as usize, true));
+                Some(mask.finish())
+            }
         }
     }
 

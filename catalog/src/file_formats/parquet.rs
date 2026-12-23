@@ -9,7 +9,7 @@ use datafusion::parquet::file::statistics::Statistics;
 use futures::TryStreamExt;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetRowSelection};
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::parquet::file::metadata::PageIndexPolicy;
@@ -22,11 +22,12 @@ use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
-use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
+use datafusion::logical_expr::ColumnarValue;
+use datafusion::physical_expr::{conjunction, split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::Arc;
 use anyhow::Result;
 use datafusion::arrow::array::Array;
-use datafusion::arrow::datatypes::{ArrowNativeType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::parquet::arrow::ArrowWriter;
@@ -63,6 +64,19 @@ impl TableFileFormat for Parquet {
         let parquet = parquet.clone().with_pushdown_filters(true).with_reorder_filters(true);
         Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(parquet)).build()))
     }
+    /// (The keys' conditions come first, the newest before the others: DataFusion's reader asks them in turn, each of the rows
+    /// the ones before kept. A filter it only read statistics by stays one: `Skips`.)
+    fn keeping(&self, scan: &DataSourceExec, at: usize, keep: &dyn Fn(Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>>) -> Option<Arc<dyn ExecutionPlan>> {
+        let (config, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
+        let column = parquet.projection()?.expr_iter().nth(at)?;
+        let asked = parquet.table_parquet_options().global.pushdown_filters;
+        let rest = match parquet.filter() {
+            Some(filter) if !asked => Some(Arc::new(Skips::by(filter, config.file_schema())?) as Arc<dyn PhysicalExpr>),
+            filter => filter,
+        };
+        let parquet = parquet.clone().with_pushdown_filters(true).with_predicate(conjunction(std::iter::once(keep(column)?).chain(rest)));
+        Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(parquet)).build()))
+    }
     /// (DataFusion's reader takes a condition that reads a list when it asks something of a list or whether anything is NULL
     /// (`asks`), going by the table's schema. A file answers part of a condition first: with no column `extra`, `tags[1] > 5
     /// OR extra IS NOT NULL` is `tags[1] > 5` there, which it no longer takes, and leaves out without a word.)
@@ -73,6 +87,37 @@ impl TableFileFormat for Parquet {
     fn columns(&self) -> Option<&dyn Columns> { Some(self) }
     fn numbers(&self) -> bool { true }
     fn ranges(&self) -> bool { true }
+}
+
+/// A scan's filter that only passes over what the files' statistics rule out, in a scan that asks others of its rows
+/// (`keeping`). It is true of every row, and DataFusion's reader decodes nothing to ask it: a condition with
+/// `file_row_index()` in it, as this one shows beside its filter, is none it can ask of a file's columns.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Skips([Arc<dyn PhysicalExpr>; 2]);
+
+impl Skips {
+    fn by(filter: Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<Skips> {
+        let place = ScalarFunctionExpr::try_new(datafusion::functions::core::file_row_index(), vec![], schema, Arc::default()).ok()?;
+        Some(Skips([filter, Arc::new(place)]))
+    }
+}
+
+impl std::fmt::Display for Skips {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{}", self.0[0]) }
+}
+
+impl PhysicalExpr for Skips {
+    fn data_type(&self, _: &Schema) -> datafusion::error::Result<DataType> { Ok(DataType::Boolean) }
+    fn nullable(&self, _: &Schema) -> datafusion::error::Result<bool> { Ok(false) }
+    fn evaluate(&self, _: &RecordBatch) -> datafusion::error::Result<ColumnarValue> { Ok(ColumnarValue::Scalar(ScalarValue::from(true))) }
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> { self.0.iter().collect() }
+    fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn PhysicalExpr>>) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
+        let Ok(children) = children.try_into() else { return datafusion::common::internal_err!("Skips has two children") };
+        Ok(Arc::new(Skips(children)))
+    }
+    /// (what the statistics are read by)
+    fn snapshot(&self) -> datafusion::error::Result<Option<Arc<dyn PhysicalExpr>>> { Ok(Some(self.0[0].clone())) }
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0[0].fmt_sql(f) }
 }
 
 /// Does `e` ask what DataFusion's reader reads a list for (its `supports_list_predicates`)?

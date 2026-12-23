@@ -48,6 +48,11 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// `scan`, if it is this format's, filtering its rows as it decodes them (a filter's columns first, the others only
     /// for the rows it keeps), when it doesn't already: what a wide scan is read with (`optimize::late`). None: as it is.
     fn filtering(&self, _scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { None }
+    /// `scan`, if it is this format's, reading only the rows that `keep` says yes of: it is given its column `at`, as the
+    /// files' readers know it, and asked before a row's other columns are decoded. What the scan's filter passed over by the
+    /// files' statistics it passes over still, and works out on no more rows than it did. None: a join above drops the rows
+    /// itself (`kept_keys.rs`).
+    fn keeping(&self, _scan: &DataSourceExec, _at: usize, _keep: &dyn Fn(Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>>) -> Option<Arc<dyn ExecutionPlan>> { None }
     /// Is `filter`, over a scan's rows, one that `filtering` applies in every file, or leaves whole to the plan?
     fn applies(&self, _filter: &Arc<dyn PhysicalExpr>, _schema: &Schema) -> bool { true }
     /// Its files read a block at a time by their own index, if it can (`Blocks`): what a key lookup reads. None: a lookup

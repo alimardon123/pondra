@@ -150,9 +150,9 @@ fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<(Batche
 
 /// Whether `plan` is a scan of columns held narrow.
 #[cfg(feature = "lake")]
-fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { crate::hot::narrow(plan) }
+pub(crate) fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { crate::hot::narrow(plan) }
 #[cfg(not(feature = "lake"))]
-fn holds(_: &Arc<dyn ExecutionPlan>) -> bool { false }
+pub(crate) fn holds(_: &Arc<dyn ExecutionPlan>) -> bool { false }
 
 /// `plan` as a scan of hot columns that looks up the keys of a join with its `column` (`kept_keys`); None for another step,
 /// or where it doesn't pay.
