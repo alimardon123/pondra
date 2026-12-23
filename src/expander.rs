@@ -312,8 +312,9 @@ fn own_values(s: &Statement) -> usize {
 ///   EXCLUDE takes out, `SELECT id, * EXCLUDE (id)`, isn't again);
 /// - a scalar subquery DataFusion would name as another item (it names one by its column: two of
 ///   `count(*)`, `max(q)` beside `(SELECT max(q) FROM t)`), and an expression written again
-///   (`q + 1, q + 1`, or but for a cast: `q * 2, q::DOUBLE * 2`), are named as written, as DuckDB
-///   names them (`sum(c), sum(c::DOUBLE)` too, whose aggregates `casts_apart` tells apart).
+///   (`q + 1, q + 1`, or but for a cast or a subquery: `q * 2, q::DOUBLE * 2`, `EXISTS (…), EXISTS (…)`),
+///   are named as written, as DuckDB names them (`sum(c), sum(c::DOUBLE)` too, whose aggregates
+///   `casts_apart` tells apart, and the keys of `GROUP BY ts, ts::date`, `keys_apart`).
 ///
 /// (A column the ORDER BY names qualified, `ORDER BY o.ts`, is one more of the SELECT's: DataFusion
 /// adds it, so a cast of `ts` is then named as written too.)
@@ -325,11 +326,21 @@ fn output_names(q: &mut ast::Query) -> bool {
         }).collect(),
         _ => vec![],
     };
-    select_names(&mut q.body, &sorted) | casts_apart(q)
+    // (the keys first: `grouping(ts::date)` then says the key as the GROUP BY has it)
+    select_names(&mut q.body, &sorted) | keys_apart(q) | casts_apart(q)
 }
 
-/// A call's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
-/// DOUBLE) * 2` is named as `c * 2` is) and the brackets around it, lower-cased, unquoted.
+/// Whether `e` casts a value: DataFusion names it as the value.
+fn is_cast(e: &Expr) -> bool { matches!(e, Expr::Cast { .. } | Expr::TypedString(_)) }
+
+/// Whether `e` reads a subquery, which DataFusion names `(<subquery>)` whatever it reads.
+fn is_subquery(e: &Expr) -> bool { matches!(e, Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }) }
+
+/// Whether any part of `e` is as `f` says.
+fn any_part(e: &Expr, f: fn(&Expr) -> bool) -> bool { crate::walk::visit_expressions(e, |x| if f(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break() }
+
+/// An expression's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
+/// DOUBLE) * 2` is named as `c * 2` is), its subqueries' own texts and the brackets around it, lower-cased, unquoted.
 fn said(e: &Expr) -> String {
     let mut at = e;
     while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = at {
@@ -337,9 +348,15 @@ fn said(e: &Expr) -> String {
     }
     let mut e = at.clone();
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
-        if let Expr::Cast { expr, .. } = x {
-            *x = (**expr).clone();
-        }
+        let not = |negated: &bool| if *negated { "not " } else { "" };
+        *x = match x {
+            Expr::Cast { expr, .. } => (**expr).clone(),
+            Expr::TypedString(t) => Expr::Value(t.value.clone()),
+            Expr::Subquery(_) => Expr::Identifier(ast::Ident::new("(<subquery>)")),
+            Expr::InSubquery { expr, negated, .. } => Expr::Identifier(ast::Ident::new(format!("{expr} {}in (<subquery>)", not(negated)))),
+            Expr::Exists { negated, .. } => Expr::Identifier(ast::Ident::new(format!("{}exists (<subquery>)", not(negated)))),
+            _ => return ControlFlow::<()>::Continue(()),
+        };
         ControlFlow::<()>::Continue(())
     });
     e.to_string().to_lowercase().replace('"', "")
@@ -348,20 +365,11 @@ fn said(e: &Expr) -> String {
 /// A name's qualifiers (`t.`), left out where names are compared (`max(q)` is named `max(t.q)`).
 static QUALIFIER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"\b[a-z_][a-z0-9_]*\.").expect("a regex"));
 
-/// Calls of a SELECT that differ only by a cast, told apart; true if any was. DataFusion names a cast
-/// as what it casts, so `sum(c)` and `sum(c::DOUBLE)`, or `min(ts)` and `min(ts::DATE)`, are both
-/// `sum(t.c)` or `min(t.ts)`, and an aggregate (or a window) refuses two columns of one name, which
-/// DuckDB and Postgres both answer. So each later form's arguments that cast a column are wrapped in
-/// `coalesce(…)`, once for the second form, twice for the third: a coalesce of one argument is that
-/// argument, and the planner takes it out again (`coalesce`'s `simplify`), so only the name differs.
-/// Every place that calls a form (the SELECT's items, HAVING, QUALIFY, ORDER BY) is wrapped alike, so
-/// they still name one aggregate, and an item wrapped that had no name is named as written; a
-/// subquery's calls are its own.
-fn casts_apart(q: &mut ast::Query) -> bool {
-    // (each call of this query, not of its subqueries, after its arguments: so `round(sum(c::DOUBLE))`
-    // is met after its `sum`, in both walks)
-    struct Calls<F>(usize, F);
-    impl<F: FnMut(&mut ast::Function)> VisitorMut for Calls<F> {
+/// Each expression of this query's own level (its SELECT's items, GROUP BY, HAVING, QUALIFY and ORDER BY; a subquery's are its
+/// own), after its parts: so `round(sum(c::DOUBLE))` is met after its `sum`, in every walk alike.
+fn level(q: &mut ast::Query, each: impl FnMut(&mut Expr)) {
+    struct Level<F>(usize, F);
+    impl<F: FnMut(&mut Expr)> VisitorMut for Level<F> {
         type Break = ();
         fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
             self.0 += 1;
@@ -372,29 +380,117 @@ fn casts_apart(q: &mut ast::Query) -> bool {
             ControlFlow::Continue(())
         }
         fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-            if let (0, Expr::Function(f)) = (self.0, e) {
-                (self.1)(f);
+            if self.0 == 0 {
+                (self.1)(e);
             }
             ControlFlow::Continue(())
         }
     }
-    fn calls(q: &mut ast::Query, each: impl FnMut(&mut ast::Function)) {
-        let ast::Query { body, order_by, .. } = q;
-        let ast::SetExpr::Select(s) = body.as_mut() else { return };
-        let mut walk = Calls(0, each);
-        for item in &mut s.projection {
-            if let ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } = item {
-                let _ = crate::walk::visit_mut(e, &mut walk);
-            }
-        }
-        for e in s.having.iter_mut().chain(s.qualify.iter_mut()) {
+    let ast::Query { body, order_by, .. } = q;
+    let ast::SetExpr::Select(s) = body.as_mut() else { return };
+    let mut walk = Level(0, each);
+    for item in &mut s.projection {
+        if let ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } = item {
             let _ = crate::walk::visit_mut(e, &mut walk);
         }
-        if let Some(ast::OrderBy { kind: ast::OrderByKind::Expressions(all), .. }) = order_by {
-            for o in all {
-                let _ = crate::walk::visit_mut(&mut o.expr, &mut walk);
+    }
+    if let ast::GroupByExpr::Expressions(all, _) = &mut s.group_by {
+        for e in all {
+            let _ = crate::walk::visit_mut(e, &mut walk);
+        }
+    }
+    for e in s.having.iter_mut().chain(s.qualify.iter_mut()) {
+        let _ = crate::walk::visit_mut(e, &mut walk);
+    }
+    if let Some(ast::OrderBy { kind: ast::OrderByKind::Expressions(all), .. }) = order_by {
+        for o in all {
+            let _ = crate::walk::visit_mut(&mut o.expr, &mut walk);
+        }
+    }
+}
+
+/// `e` in `n` calls of `coalesce`, which the planner takes out again: another name for the same value.
+fn wrapped(e: &Expr, n: usize) -> Expr { (0..n).fold(e.clone(), |e, _| crate::text::function("coalesce", vec![e])) }
+
+/// `change` made to a query's level, and each item it changed that had no name named as it was written.
+fn renamed(q: &mut ast::Query, change: impl FnOnce(&mut ast::Query)) {
+    let items = |q: &ast::Query| match &*q.body {
+        ast::SetExpr::Select(s) => s.projection.iter().map(|i| i.to_string()).collect(),
+        _ => vec![],
+    };
+    let written: Vec<String> = items(q);
+    change(q);
+    let ast::SetExpr::Select(s) = q.body.as_mut() else { return };
+    for (item, written) in s.projection.iter_mut().zip(written) {
+        if let ast::SelectItem::UnnamedExpr(e) = item {
+            if e.to_string() != written {
+                *item = ast::SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::with_quote('"', written) };
             }
         }
+    }
+}
+
+/// Keys of a GROUP BY that differ only by a cast (`ts, ts::date`), told apart; true if any was. DataFusion refuses them as two
+/// keys of one name. As `casts_apart` does with a call's arguments, each later key that casts is wrapped in `coalesce(…)`
+/// wherever the query's level says it. A key may be an item, by its place (`GROUP BY 1`) or its alias.
+fn keys_apart(q: &mut ast::Query) -> bool {
+    let ast::SetExpr::Select(s) = q.body.as_ref() else { return false };
+    let ast::GroupByExpr::Expressions(all, _) = &s.group_by else { return false };
+    let mut keys: Vec<&Expr> = vec![];
+    for e in all {
+        match e {
+            Expr::Rollup(sets) | Expr::Cube(sets) | Expr::GroupingSets(sets) => keys.extend(sets.iter().flatten()),
+            Expr::Tuple(all) => keys.extend(all),
+            e => keys.push(e),
+        }
+    }
+    if keys.len() < 2 {
+        return false;
+    }
+    let item = |e: &Expr| s.projection.iter().enumerate().find_map(|(i, item)| match (e, item) {
+        (Expr::Value(v), ast::SelectItem::UnnamedExpr(x) | ast::SelectItem::ExprWithAlias { expr: x, .. }) => (v.value.to_string() == (i + 1).to_string()).then_some(x),
+        (Expr::Identifier(n), ast::SelectItem::ExprWithAlias { expr, alias }) => (n.value.eq_ignore_ascii_case(&alias.value)).then_some(expr),
+        _ => None,
+    });
+    let keys: Vec<&Expr> = keys.into_iter().map(|e| item(e).unwrap_or(e)).collect();
+    if !keys.iter().any(|e| any_part(e, is_cast)) {
+        return false;
+    }
+    let text = |e: &Expr| QUALIFIER.replace_all(&e.to_string().to_lowercase(), "").into_owned();
+    let mut forms: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    for e in keys {
+        let (written, all) = (text(e), forms.entry(QUALIFIER.replace_all(&said(e), "").into_owned()).or_default());
+        if !all.iter().any(|(w, _)| *w == written) {
+            all.push((written, any_part(e, is_cast)));
+        }
+    }
+    let times = later(forms);
+    if times.is_empty() {
+        return false;
+    }
+    renamed(q, |q| level(q, |e| {
+        if let Some(n) = times.get(&text(e)) {
+            *e = wrapped(e, *n);
+        }
+    }));
+    true
+}
+
+/// How many times each form of one name is wrapped: the forms without a cast name themselves.
+fn later<T: std::hash::Hash + Eq>(forms: HashMap<T, Vec<(T, bool)>>) -> HashMap<T, usize> {
+    forms.into_values().filter(|all| all.len() > 1).flat_map(|all| all.into_iter().filter(|(_, cast)| *cast).enumerate().map(|(i, (w, _))| (w, i + 1))).collect()
+}
+
+/// Calls of a SELECT that differ only by a cast, told apart; true if any was. DataFusion names a cast
+/// as what it casts, so `sum(c)` and `sum(c::DOUBLE)`, or `min(ts)` and `min(ts::DATE)`, are both
+/// `sum(t.c)` or `min(t.ts)`, and an aggregate (or a window) refuses two columns of one name, which
+/// DuckDB and Postgres both answer. So each later form's arguments that cast a column are wrapped in
+/// `coalesce(…)`, once for the second form, twice for the third: a coalesce of one argument is that
+/// argument, and the planner takes it out again (`coalesce`'s `simplify`), so only the name differs.
+/// Every place that calls a form (`level`) is wrapped alike, so they still name one aggregate.
+fn casts_apart(q: &mut ast::Query) -> bool {
+    fn calls(q: &mut ast::Query, mut each: impl FnMut(&mut ast::Function)) {
+        level(q, |e| if let Expr::Function(f) = e { each(f) });
     }
     // (an argument that casts a column: a cast of a value alone may be one a function needs as written)
     fn casts(a: &FunctionArg) -> bool {
@@ -427,40 +523,22 @@ fn casts_apart(q: &mut ast::Query) -> bool {
             all.push((written, *cast));
         }
     }
-    // (how many times each later form's casts are wrapped: the forms without a cast name themselves)
-    let times: HashMap<&str, usize> = forms.into_values().filter(|all| all.len() > 1)
-        .flat_map(|all| all.into_iter().filter(|(_, cast)| *cast).enumerate().map(|(i, (w, _))| (w, i + 1)))
-        .collect();
+    let times = later(forms);
     if times.is_empty() {
         return false;
     }
     let mut n = 0;
     let times: Vec<usize> = met.iter().map(|(w, ..)| times.get(w.as_str()).copied().unwrap_or(0)).collect();
-    let items = |q: &ast::Query| match &*q.body {
-        ast::SetExpr::Select(s) => s.projection.iter().map(|i| i.to_string()).collect(),
-        _ => vec![],
-    };
-    let written: Vec<String> = items(q);
-    calls(q, |f| {
+    renamed(q, |q| calls(q, |f| {
         if let FunctionArguments::List(l) = &mut f.args {
             for a in l.args.iter_mut().filter(|a| casts(a)) {
                 if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a {
-                    *e = (0..times[n]).fold(e.clone(), |e, _| crate::text::function("coalesce", vec![e]));
+                    *e = wrapped(e, times[n]);
                 }
             }
         }
         n += 1;
-    });
-    // (an item whose calls were wrapped, and that had no name, is named as written)
-    if let ast::SetExpr::Select(s) = q.body.as_mut() {
-        for (item, written) in s.projection.iter_mut().zip(written) {
-            if let ast::SelectItem::UnnamedExpr(e) = item {
-                if e.to_string() != written {
-                    *item = ast::SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::with_quote('"', written) };
-                }
-            }
-        }
-    }
+    }));
     true
 }
 
@@ -556,7 +634,7 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
                 // `count(*)` and `t.a + t.b` as they are written)
                 let unlike = key.0 || crate::walk::visit_expressions(e, |x| match x {
                     Expr::Value(v) if v.value != ast::Value::Null => ControlFlow::Break(()),
-                    Expr::Cast { .. } => ControlFlow::Break(()),
+                    x if is_cast(x) || is_subquery(x) => ControlFlow::Break(()),
                     _ => ControlFlow::Continue(()),
                 }).is_break();
                 let written = e.to_string();
