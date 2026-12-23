@@ -74,6 +74,8 @@ enum TableSpec {
         #[serde(default)]
         made_by: Option<String>, // the job of the CREATE TABLE that sends it (`made_by_job`); none: sent again freely
         #[serde(default)]
+        fills: bool, // its statement's rows follow under the same job (a CREATE TABLE … AS): `made_by_job`
+        #[serde(default)]
         shown: Option<Vec<String>>, // an existing table's columns in SQL's order, SQL's names (`ADD COLUMN … AFTER b`): `TableMeta::set_order`
         #[serde(default)]
         file_format: Option<String>, // what its new files are written in: 'parquet', the default, or another format this build has
@@ -115,9 +117,14 @@ pub(crate) fn already(name: &str) -> anyhow::Error {
 
 /// A table's definition, marked with the job of the CREATE TABLE that sends it: a `CREATE TABLE … AS SELECT` (or a
 /// plain one) sends its definition under its own job only, so another statement's is refused while the table is there.
-pub(crate) fn made_by_job(spec: String, job: &str) -> Result<String> {
+/// `fills`: the statement is a `CREATE TABLE … AS SELECT`, whose rows follow under that job (`table_def_as_body` refuses
+/// to make the table again once they are in).
+pub(crate) fn made_by_job(spec: String, job: &str, fills: bool) -> Result<String> {
     let mut spec: Value = serde_json::from_str(&spec)?; // (create_spec's: always an object)
     spec["made_by"] = job.into();
+    if fills {
+        spec["fills"] = true.into();
+    }
     Ok(spec.to_string())
 }
 
@@ -201,9 +208,9 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             kept_refusal(name, f, &parsed, lake).await?; // (every door's spec: SQL's CREATE asked it already, the HTTP door's hasn't)
         }
     }
-    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered) = match parsed {
-        TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, None, None, vec![], None, None),
-        TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, shown, file_format, off, table_format, registered),
+    let (columns, key, merge, publish, cluster, ttl, partition, order, not_null, mut defaults, properties, checks, mut expect, retention, identity, mut constraints, enums, sql_types, made_by, fills, shown, file_format, off, table_format, registered) = match parsed {
+        TableSpec::Columns(c) => (c, vec![], BTreeMap::new(), None, None, None, None, None, vec![], BTreeMap::new(), None, vec![], vec![], None, BTreeMap::new(), vec![], BTreeMap::new(), BTreeMap::new(), None, false, None, None, vec![], None, None),
+        TableSpec::Full { columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, fills, shown, file_format, off, table_format, registered } => (columns, key, merge, publish, cluster_by, ttl, partition_by, order_by, not_null, defaults, properties, checks, expect, retention, identity, constraints, enums, sql_types, made_by, fills, shown, file_format, off, table_format, registered),
     };
     let by_job = made_by.is_some();
     let table_format = table_format.filter(|f| f != "pondra"); // (I9c: the format another than Pondra's that keeps the table; the spec is parsed once)
@@ -296,6 +303,10 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         // (A new table reads the log from now on: a table of this name dropped earlier left rows
         // in segments that aren't expired yet.)
         None => {
+            // (a CREATE TABLE … AS whose rows are in already, in a table let go since: this one would stay empty)
+            if let Some(job) = made_by.as_deref().filter(|_| fills) {
+                ensure!(!wrote(lake, job).await?, rows_let_go(name));
+            }
             crate::ddl::unclaimed(lake, owner).await?;
             // (its FOREIGN KEYs' parents found, and each link its id, before anything is made for it: `constraints::link_to`)
             let mut own = TableMeta::with_columns(columns.clone());
@@ -1863,7 +1874,7 @@ pub(crate) async fn column_added(lake: &Lake, name: &str, m: &mut TableMeta, col
 }
 
 /// Whether a table holds a row now, as the node reads it.
-async fn holds_rows(lake: &Lake, name: &str) -> Result<bool> {
+pub(crate) async fn holds_rows(lake: &Lake, name: &str) -> Result<bool> {
     let sql = format!("SELECT 1 FROM {} LIMIT 1", sql_name(name));
     let ctx = crate::query::session_for(lake, &sql, "", Some(lake.visible()), &crate::auth::Principal::node().scope).await?;
     Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?.iter().any(|b| b.num_rows() > 0))
@@ -2874,7 +2885,7 @@ async fn new_table(lake: &Lake, name: &str) -> Result<String> {
 /// The steps of a CREATE TABLE with a query, or OR REPLACE: `run` sends each statement where its door sends it (a node's
 /// writer, or `pondra sql`'s leader), so both doors take the same steps. `armed` hears the name of the table a stopped
 /// statement must drop (a node's memory watch: `Undo`).
-async fn create_as<F>(run: F, lake: &Lake, c: &ast::CreateTable, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope, alone: Option<(&crate::app::App, &crate::auth::Principal)>) -> Result<Value>
+pub(crate) async fn create_as<F>(run: F, lake: &Lake, c: &ast::CreateTable, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope, alone: Option<(&crate::app::App, &crate::auth::Principal)>) -> Result<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
@@ -2887,7 +2898,8 @@ where
 }
 
 /// CREATE TABLE (with a query): the table, with the query's columns, then its rows. A step that fails or stops drops the table
-/// it made (`undo_made`): nothing lands, so the table goes too.
+/// it made (`undo_made`): nothing lands, so the table goes too. Unless another try of the statement filled it meanwhile, which
+/// the leader knows and a node doesn't (`ddl::undo_leaves`): then it stays, and this try is a duplicate.
 async fn ctas<F>(run: &F, lake: &Lake, c: &ast::CreateTable, name: &str, job: &str, files: bool, armed: &mut (dyn FnMut(&str) + Send), scope: &crate::rights::Scope, alone: Option<(&crate::app::App, &crate::auth::Principal)>) -> Result<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
@@ -2903,7 +2915,7 @@ where
     })
     .await;
     let (spec, planned) = spec?;
-    let spec = made_by_job(spec, job)?; // (the table is this statement's: its `made_by`)
+    let spec = made_by_job(spec, job, c.query.is_some())?; // (the table is this statement's: its `made_by`, and its rows follow)
     crate::query::mark("CREATE TABLE … AS: its columns");
     let defined = match alone.zip(planned) {
         Some(((app, by, q), ctx)) => match Box::pin(in_one_commit(app, name, &spec, &q, job, ctx, by, reserved.transpose()?)).await {
@@ -2919,14 +2931,12 @@ where
     }
     armed(name);
     let Some(q) = &c.query else { return defined };
-    let made = defined.is_ok_and(|d| d["duplicate"] != true); // (by this try, not one before it)
-    let out = match run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await {
-        // (its rows went into a table an earlier try made and dropped: that try's answer was lost, `undo_made`)
-        Ok(v) if made && v["duplicate"] == true => Err(rows_let_go(name)),
-        out => out,
-    };
-    match out {
-        Err(e) if !undo_made(run, name, job).await => Err(crate::log::stands(e, &format!("the table {name} it made may be there still, without its rows: DROP TABLE {name} before running it again"))),
+    match run(Stmt::Insert(name.to_string(), crate::text::print(&**q))).await {
+        Err(e) => match undo_made(run, name, job).await {
+            Some(kept) if kept["duplicate"] == true => Ok(j!({"duplicate": true})), // (another try's rows are in it: the statement is done)
+            Some(_) => Err(e),
+            None => Err(crate::log::stands(e, &format!("the table {name} it made may be there still, without its rows: DROP TABLE {name} before running it again"))),
+        },
         out => out,
     }
 }
@@ -3016,19 +3026,19 @@ fn asks(stmt: &Stmt) -> crate::table_formats::Ability {
     }
 }
 
-/// A statement sent again under its job, whose rows an earlier try wrote into a table that is gone since: the job's mark
-/// answers its INSERT as done, and the table it made again would stay empty.
+/// A CREATE TABLE … AS sent again under its job, whose rows an earlier try wrote into a table that is gone since: nothing is
+/// made, since a table made again would stay empty, and the statement must run again under a new job.
 pub(crate) fn rows_let_go(name: &str) -> anyhow::Error {
     anyhow::anyhow!("{name}: this statement's rows were written before, into a table that was let go, so they can't be written again: run the statement again with a new job")
 }
 
 /// Drops the table a statement made under `name` after it failed or stopped: purged, as `made_drop` says (never another
-/// statement's table). The statement's own error stays its answer. False: the drop didn't answer.
-pub(crate) async fn undo_made<F>(run: &F, name: &str, job: &str) -> bool
+/// statement's table). The leader's answer (`ddl::undo_leaves`'s for a table it leaves); None: it didn't answer.
+pub(crate) async fn undo_made<F>(run: &F, name: &str, job: &str) -> Option<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
-    run(made_drop(name, job)).await.inspect_err(|e| eprintln!("left {name} as it is: the drop after its CREATE TABLE … AS failed didn't answer: {e:#}")).is_ok()
+    run(made_drop(name, job)).await.inspect_err(|e| eprintln!("left {name} as it is: the drop after its CREATE TABLE … AS failed didn't answer: {e:#}")).ok()
 }
 
 /// `create_as` on a node: each of its statements runs here, as the caller (`on_node_as`). A request stopped before its steps
@@ -3318,9 +3328,9 @@ async fn seen_from(other: &Lake, key: &str, seq: u64) {
 }
 
 /// The drop after a `CREATE TABLE … AS SELECT`'s INSERT failed or stopped: the table `job` made under `name`, purged. The
-/// leader decides which table that is (`ddl::drop_table`, under the lake's lock): this node may not see the table yet, and
-/// another statement's table under the name (its `made_by` isn't `job`: a race, or a drop and a new table through another
-/// statement) is that statement's rows, which it leaves.
+/// leader decides which table that is (`ddl::drop_table`, under the lake's lock): this node may not see the table yet, another
+/// statement's table under the name (its `made_by` isn't `job`: a race, or a drop and a new table through another statement)
+/// is that statement's rows, which it leaves, and so is one another try of the same job filled (`ddl::undo_leaves`).
 fn made_drop(name: &str, job: &str) -> Stmt {
     Stmt::Ddl(vec![crate::ddl::Ddl::DropTable { name: name.into(), if_exists: true, purge: true, made_by: Some(job.into()) }])
 }
@@ -3641,7 +3651,7 @@ fn marks_of(stmt: &Stmt, job: &str) -> Option<Vec<String>> {
     if !client_named(job) || crate::copy::load_of(job).is_some() {
         return None;
     }
-    let made = || format!("ddl:{job}:table");
+    let made = || made_mark(job);
     let rows = || rows_marks(job);
     Some(match stmt {
         Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) if crate::sys::staged_for(&stmt.table()).is_none() => rows().into(),
@@ -3651,21 +3661,21 @@ fn marks_of(stmt: &Stmt, job: &str) -> Option<Vec<String>> {
     })
 }
 
+/// The mark left for a CREATE TABLE or an ALTER of `job` whose own writes leave none.
+fn made_mark(job: &str) -> String { format!("ddl:{job}:table") }
+
 /// The marks a statement's rows leave under `job`: a change's, and its files'.
 fn rows_marks(job: &str) -> [String; 2] { [format!("sql:{job}"), format!("job:{job}")] }
 
-/// The mark that `job`'s CREATE TABLE … AS was undone though its rows were in (their answer was lost).
-fn undone_mark(job: &str) -> String { format!("ddl:{job}:undone") }
-
-/// What the undo of the table `job` made commits beside its drop (`ddl::drop_table`): `undone_mark`, where its rows are marked
-/// as in. Its statement sent again isn't taken for one that ran, with no table there (`run_once`): it is refused (`rows_let_go`).
-pub(crate) async fn undone(lake: &Lake, job: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    for m in rows_marks(job) {
+/// Did a CREATE TABLE … AS of `job` run (the marks `marks_of` gives one)? Then no table is made for its rows again (`table_def`),
+/// and the one they are in isn't undone (`ddl::undo_leaves`).
+pub(crate) async fn wrote(lake: &Lake, job: &str) -> Result<bool> {
+    for m in std::iter::once(made_mark(job)).chain(rows_marks(job)) {
         if lake.cat.get::<u64>(&producer_key(&m)).await?.unwrap_or(0) > 0 {
-            return Ok(crate::log::own_mark(&undone_mark(job), crate::log::now_ms()));
+            return Ok(true);
         }
     }
-    Ok(vec![])
+    Ok(false)
 }
 
 /// `run_here`, unless one of `marks` (`marks_of`) says the statement ran before: then its answer is a duplicate's.
@@ -3674,9 +3684,6 @@ async fn run_once(app: &crate::app::App, stmt: Stmt, marks: &[String], job: Opti
     let lake = other.clone().unwrap_or_else(|| app.lake.arc());
     if lake.cat.meta(&table_key(&table)).await?.is_some_and(|m| m.kept_by().is_some()) {
         return run_here(app, stmt, job, files, by).await; // (another format's: its snapshot holds the job, rows or none, and a duplicate's answer names it)
-    }
-    if matches!(stmt, Stmt::Create(_)) && lake.cat.get::<u64>(&producer_key(&undone_mark(job.as_deref().unwrap_or_default()))).await?.is_some() {
-        return run_here(app, stmt, job, files, by).await;
     }
     for m in marks {
         if lake.cat.get::<u64>(&producer_key(m)).await?.unwrap_or(0) > 0 {
@@ -3841,7 +3848,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     let stmt = stmt.on(table.clone());
     match &stmt {
         Stmt::Create(c) => {
-            let spec = made_by_job(create_spec(c, lake, files, &by.scope).await?, &job)?; // (a plain CREATE TABLE is its statement's too)
+            let spec = made_by_job(create_spec(c, lake, files, &by.scope).await?, &job, false)?; // (a plain CREATE TABLE is its statement's too)
             return raced(c.if_not_exists, &object(&c.name), Box::pin(define(app, &table, &spec)).await);
         }
         Stmt::Define(_, spec) => return Box::pin(define(app, &table, spec)).await,
@@ -4792,7 +4799,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
     }
     let open = |ctx: SessionContext| if files { crate::engine::with_files(ctx) } else { ctx };
     match stmt {
-        Stmt::Create(c) => return Ok(Some(Request::Table(table.into(), made_by_job(create_spec(c, query, files, scope).await?, job)?))),
+        Stmt::Create(c) => return Ok(Some(Request::Table(table.into(), made_by_job(create_spec(c, query, files, scope).await?, job, false)?))),
         Stmt::Define(_, spec) => return Ok(Some(Request::Table(table.into(), spec.clone()))),
         Stmt::Ddl(d) => return Ok(Some(Request::Ddl(d.first().cloned().ok_or_else(|| anyhow::anyhow!("nothing to do"))?, Some(job.into())))),
         _ => {}
