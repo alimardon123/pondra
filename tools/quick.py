@@ -14,7 +14,8 @@ smaller frames.
 
 Every worktree is built in one place, a tree beside its target (`PONDRA_QUICK_DIR`, ~/.cache/pondra-quick; ~10 GB): only
 files that differ are written there, so what one worktree built the next one starts from, no file has to be touched, and the
-worktree may be edited while it builds. One build at a time: the compiler takes up to 11.5 GB.
+worktree may be edited while it builds. One call at a time, its tests included (some read the sources): the compiler takes up
+to 11.5 GB.
 """
 import argparse, fcntl, glob, json, os, shutil, subprocess, sys, tempfile, time
 
@@ -79,6 +80,17 @@ def built(crate):
     return program
 
 
+def run(program, where, names, more):
+    """Runs the tests whose names hold one of `names` (all, for none), and leaves with their answer."""
+    # (a statement nested thousands deep takes more stack unoptimised than the 8 MB a test's thread has: `.cargo/config.toml`)
+    env = {"PONDRA_SIM_SEEDS": "1", **os.environ, "RUST_MIN_STACK": str(64 << 20)}
+    tests = subprocess.run([program, "--list"], env=env, check=True, capture_output=True, text=True).stdout.splitlines()
+    for name in names:
+        if not any(name in t for t in tests):
+            sys.exit(f"no test's name holds {name}: nothing was run")  # (the test program itself says "ok, 0 passed")
+    sys.exit(subprocess.run([program, *names, *more], cwd=where, env=env).returncode)
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("names", nargs="*")
@@ -88,22 +100,19 @@ def main():
     a = a.parse_args(ours)
     os.makedirs(AT, exist_ok=True)
     with open(os.path.join(AT, "lock"), "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another call builds or tests: waiting for it", file=sys.stderr)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         sync(git(os.getcwd(), "rev-parse", "--show-toplevel"))
         if free_gb() < MOST_GB:
             print(f"only {free_gb():.1f} GB of memory is free: the build may take {MOST_GB}, and the kernel stops what is too much", file=sys.stderr)
         began = time.monotonic()
         program = built(f"pondra-{a.crate}" if a.crate else "pondra")
         print(f"built in {time.monotonic() - began:.0f} s: {program}", file=sys.stderr)
-        if not (a.names or a.all):
-            return
-    # (a statement nested thousands deep takes more stack unoptimised than the 8 MB a test's thread has: `.cargo/config.toml`)
-    env = {"PONDRA_SIM_SEEDS": "1", **os.environ, "RUST_MIN_STACK": str(64 << 20)}
-    tests = subprocess.run([program, "--list"], env=env, check=True, capture_output=True, text=True).stdout.splitlines()
-    for name in a.names:
-        if not any(name in t for t in tests):
-            sys.exit(f"no test's name holds {name}: nothing was run")  # (the test program itself says "ok, 0 passed")
-    sys.exit(subprocess.run([program, *a.names, *theirs], cwd=os.path.join(TREE, a.crate or ""), env=env).returncode)
+        if a.names or a.all or theirs:
+            run(program, os.path.join(TREE, a.crate or ""), a.names, theirs)
 
 
 if __name__ == "__main__":
