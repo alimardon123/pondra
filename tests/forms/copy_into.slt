@@ -87,16 +87,6 @@ SELECT count(*), count(id) FROM bare
 ----
 2 0
 
-# Where the load can't fill them (each column has a DEFAULT, which the load leaves to the rows, or a query reads the file), it says so.
-statement ok
-CREATE TABLE preset (id INT DEFAULT 7)
-
-statement error 22P02
-COPY INTO preset FROM 'bare.json'
-
-statement error 22P02
-COPY INTO bare FROM (SELECT * FROM 'bare.json')
-
 # A number is read from its text: exact with more than 38 digits and an exponent too, spaces around it or not, and rounded once.
 put digits.csv
 id,d

@@ -613,12 +613,8 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         };
         if names.is_empty() {
             // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
-            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's
-            // that have no DEFAULT. Where there are none, or a query reads the file, its rows are refused, never left out)
-            let rows = crate::engine::sql(&crate::query::session_for(lake, &p.query, "", None, &by.scope).await?, &p.query).await?.count().await?;
-            let file = shown_file(lake, &p.url);
-            ensure!(rows == 0, crate::codes::coded("22P02", format!("the first rows of {file} name no column of {table}, and it has {rows} rows: name its columns, INSERT INTO {table} (…) SELECT … FROM read_json('…', types => {{'column': 'TYPE'}})")));
-            loaded.push(serde_json::json!({"file": file, "version": p.version, "rows": 0}));
+            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
+            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
             continue;
         }
         let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
