@@ -4834,7 +4834,10 @@ pub(crate) async fn ddl_led(app: &crate::app::App, d: crate::ddl::Ddl, by: &crat
     }
     let (app, by) = (app.clone(), by.clone());
     let node = app.lake.node.clone();
-    node.tasks.spawn_as(crate::auth::caller(), Box::pin(async move { ddl_here(&app.lake, &*leads(&app)?, &app.lock, d, &by, None).await })).await?
+    node.tasks.spawn_as(crate::auth::caller(), Box::pin(async move {
+        let seq = leads(&app)?;
+        app.keeping(ddl_here(&app.lake, &seq, &app.lock, d, &by, None)).await // (it waits for the new views' first runs: a guest's turns)
+    })).await?
 }
 
 /// A statement's DDL carried out once per job: a resend with the job the mark `once_mark` names finds it, and answers as a
