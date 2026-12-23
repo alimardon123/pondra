@@ -693,7 +693,7 @@ impl Backend {
     /// Closes `portal`, or passes the next of its rows, unsent, and counts them, as `cmd` asks (`names_portal`).
     async fn by_name(&self, client: &mut Client, cmd: crate::cursors::Cmd, portal: &Portal<Prepared>) -> PgWireResult<Response> {
         use crate::cursors::Cmd;
-        if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session)) {
+        if let Some(e) = self.sessions.as_ref().and_then(|at| crate::txn::stops_a_portal(at, &self.session, true)) {
             return Err(self.err()(e)); // (it reaches no statement's gate, as one read in part doesn't: `executed`)
         }
         let Cmd::Move { rows, .. } = cmd else {
