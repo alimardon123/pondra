@@ -111,7 +111,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "59.3.0"
-source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -285,9 +285,9 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "59.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10fab8d4563491417ba801fab29d205104d20d4bdf37bda6cd1cf425cff598cd"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
+ "built-once",
  "serde_core",
  "serde_json",
 ]
@@ -570,6 +570,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "built-once"
+version = "0.1.0"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -759,7 +769,7 @@ dependencies = [
 [[package]]
 name = "crc-fast"
 version = "1.10.0"
-source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "digest 0.10.7",
  "spin",
@@ -978,11 +988,12 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "arrow",
  "arrow-ipc",
  "arrow-schema",
+ "built-once",
  "chrono",
  "foldhash 0.2.0",
  "half",
@@ -1178,11 +1189,12 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "arrow",
  "arrow-schema",
  "async-trait",
+ "built-once",
  "chrono",
  "datafusion-common",
  "datafusion-doc",
@@ -1555,7 +1567,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.1.0"
-source = "git+https://github.com/alimardon123/pondra?rev=164ba8005e22121124ebb70ee75ea5c69c6b873b#164ba8005e22121124ebb70ee75ea5c69c6b873b"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
  "arrow",
  "bigdecimal",
@@ -4005,9 +4017,9 @@ checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 [[package]]
 name = "sqlparser"
 version = "0.62.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c6d1b651dc4edf07eead2a0c6c78016ce971bc2c10da5266861b13f25e7cec"
+source = "git+https://github.com/alimardon123/pondra?rev=f3c2e097726a10b40c2da7322937803a0b261ce0#f3c2e097726a10b40c2da7322937803a0b261ce0"
 dependencies = [
+ "built-once",
  "log",
  "sqlparser_derive",
 ]
