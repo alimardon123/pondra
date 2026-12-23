@@ -101,13 +101,8 @@ impl Unled {
         }
     }
 
-    /// Before a file of the log goes out.
-    pub(crate) async fn before_a_file(&self) -> Result<()> {
-        if self.began.age() >= FRESH {
-            self.lead().await?;
-        }
-        Ok(())
-    }
+    /// Before a file of the log goes out: may it? Not where the look is old and no term is claimed any more (`over`).
+    pub(crate) async fn before_a_file(&self) -> Result<bool> { Ok(self.began.age() < FRESH || self.lead().await?) }
 
     /// The bucket has taken a file. An answer too late to be believed sends the statement back to run again: its job says whether it is in.
     pub(crate) async fn after_a_file(&self) {

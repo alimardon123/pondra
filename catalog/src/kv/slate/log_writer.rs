@@ -162,7 +162,10 @@ impl ObjectStore for Staged {
         match lake_file(self.first, at) {
             Some((lake_at, id)) => {
                 if let Some(unled) = &self.unled {
-                    unled.before_a_file().await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })?;
+                    // (no claim is made any more, so the number may be another's by now: refused as one that is)
+                    if !unled.before_a_file().await.map_err(|e| object_store::Error::Generic { store: "catalog", source: e.into() })? {
+                        return Err(object_store::Error::AlreadyExists { path: lake_at.to_string(), source: "this writer looked at the lake too long ago".into() });
+                    }
                 }
                 self.put.trying(id);
                 let put = self.lake.put_opts(&lake_at, body, opts).await?;
