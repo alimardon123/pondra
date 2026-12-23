@@ -6671,6 +6671,92 @@ mod tests {
         .await
     }
 
+    /// COMMIT checks a key's and a UNIQUE's values under the names the lake has: a column a transaction renamed is still its old name
+    /// in the lake until COMMIT, so the new rows are looked for by that name (`constraints::kept`, `held`, `holders`). Each case of the
+    /// fault goes in, and a row that breaks the key is still refused: a renamed UNIQUE column, with an UPDATE that keeps its value;
+    /// a UNIQUE of two columns with one renamed, both ways; a table with no key; and a table dropped and made again under the same
+    /// name, whose old rows don't count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renamed_columns_keys_are_looked_for_under_the_names_the_lake_has() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            // (a transaction's statements in session `rn`; the first refusal rolls it back and is the answer)
+            let txn = |sqls: Vec<String>| {
+                let app = app.clone();
+                async move {
+                    let mut done: anyhow::Result<()> = Ok(());
+                    for sql in &sqls {
+                        if let Err(e) = in_session(&app, "rn", sql).await {
+                            done = Err(e);
+                            break;
+                        }
+                    }
+                    if done.is_err() {
+                        let _ = in_session(&app, "rn", "ROLLBACK").await;
+                    }
+                    done
+                }
+            };
+
+            // a UNIQUE column renamed: a row it adds goes in, an UPDATE that keeps the value goes in, and a row with a value there is 23505
+            run("CREATE TABLE t (id BIGINT, a BIGINT UNIQUE)".into()).await;
+            run("INSERT INTO t VALUES (1, 10)".into()).await;
+            txn(vec!["BEGIN".into(), "ALTER TABLE t RENAME COLUMN a TO b".into(), "INSERT INTO t (id, b) VALUES (2, 20)".into(), "COMMIT".into()]).await.unwrap();
+            let e = txn(vec!["BEGIN".into(), "ALTER TABLE t RENAME COLUMN b TO c".into(), "INSERT INTO t (id, c) VALUES (3, 10)".into(), "COMMIT".into()]).await.expect_err("a value the table holds");
+            assert_eq!(crate::codes::of(&e), "23505", "{e:#}");
+            txn(vec!["BEGIN".into(), "ALTER TABLE t RENAME COLUMN c TO d".into(), "UPDATE t SET d = 10 WHERE id = 1".into(), "COMMIT".into()]).await.unwrap();
+            assert_eq!(run("SELECT count(*) FROM t".into()).await, "2");
+            assert_eq!(run("SELECT d FROM t WHERE id = 1".into()).await, "10");
+
+            // a PRIMARY KEY that is a DATE, renamed: a new key goes in, and one the table holds is refused
+            run("CREATE TABLE d (k DATE PRIMARY KEY, v INT)".into()).await;
+            run("INSERT INTO d VALUES (DATE '2024-01-01', 1)".into()).await;
+            txn(vec!["BEGIN".into(), "ALTER TABLE d RENAME COLUMN k TO k2".into(), "INSERT INTO d (k2, v) VALUES (DATE '2024-01-02', 2)".into(), "COMMIT".into()]).await.unwrap();
+            let e = txn(vec!["BEGIN".into(), "ALTER TABLE d RENAME COLUMN k2 TO k3".into(), "INSERT INTO d (k3, v) VALUES (DATE '2024-01-01', 3)".into(), "COMMIT".into()]).await.expect_err("a key the table holds");
+            assert_eq!(crate::codes::of(&e), "23505", "{e:#}");
+            assert_eq!(run("SELECT count(*) FROM d".into()).await, "2");
+
+            // a BIGINT PRIMARY KEY renamed, with over 1000 new rows (past the one-by-one lookups: one query over them)
+            run("CREATE TABLE b (id BIGINT PRIMARY KEY, v INT)".into()).await;
+            let rows = |from: i64, to: i64| (from..=to).map(|i| format!("({i}, 1)")).collect::<Vec<_>>().join(", ");
+            run(format!("INSERT INTO b VALUES {}", rows(1, 1500))).await;
+            txn(vec!["BEGIN".into(), "ALTER TABLE b RENAME COLUMN id TO k".into(), format!("INSERT INTO b (k, v) VALUES {}", rows(1501, 2600)), "COMMIT".into()]).await.unwrap();
+            assert_eq!(run("SELECT count(*) FROM b".into()).await, "2600");
+
+            // a UNIQUE of two columns with one renamed, renamed either way: a pair the table holds is 23505, a new pair goes in
+            for (table, rename, cols, fresh, clash) in [("m1", "x TO x2", "x2, y", "2, 1", "1, 1"), ("m2", "y TO y2", "x, y2", "1, 2", "1, 1")] {
+                run(format!("CREATE TABLE {table} (id BIGINT, x BIGINT, y BIGINT, UNIQUE (x, y))")).await;
+                run(format!("INSERT INTO {table} VALUES (1, 1, 1)")).await;
+                let e = txn(vec!["BEGIN".into(), format!("ALTER TABLE {table} RENAME COLUMN {rename}"), format!("INSERT INTO {table} (id, {cols}) VALUES (2, {clash})"), "COMMIT".into()]).await.expect_err("the pair is held");
+                assert_eq!(crate::codes::of(&e), "23505", "{table}: {e:#}");
+                txn(vec!["BEGIN".into(), format!("ALTER TABLE {table} RENAME COLUMN {rename}"), format!("INSERT INTO {table} (id, {cols}) VALUES (2, {fresh})"), "COMMIT".into()]).await.unwrap();
+                assert_eq!(run(format!("SELECT count(*) FROM {table}")).await, "2", "{table}");
+            }
+
+            // a table with no key: a renamed column of it goes in, and its UNIQUE still refuses a value it holds
+            run("CREATE TABLE q (id BIGINT, a BIGINT)".into()).await;
+            run("INSERT INTO q VALUES (1, 1)".into()).await;
+            txn(vec!["BEGIN".into(), "ALTER TABLE q RENAME COLUMN a TO b".into(), "INSERT INTO q (id, b) VALUES (2, 2)".into(), "COMMIT".into()]).await.unwrap();
+            run("CREATE TABLE nk (id BIGINT, a BIGINT UNIQUE)".into()).await;
+            run("INSERT INTO nk VALUES (1, 10)".into()).await;
+            let e = txn(vec!["BEGIN".into(), "ALTER TABLE nk RENAME COLUMN a TO b".into(), "INSERT INTO nk (id, b) VALUES (2, 10)".into(), "COMMIT".into()]).await.expect_err("a value the table holds");
+            assert_eq!(crate::codes::of(&e), "23505", "{e:#}");
+
+            // a table dropped and made again under the same name, with the same UNIQUE: the old table's rows don't count
+            run("CREATE TABLE r (id BIGINT, a BIGINT UNIQUE)".into()).await;
+            run("INSERT INTO r VALUES (1, 5)".into()).await;
+            txn(vec!["BEGIN".into(), "DROP TABLE r".into(), "CREATE TABLE r (id BIGINT, a BIGINT UNIQUE)".into(), "ALTER TABLE r RENAME COLUMN a TO b".into(), "INSERT INTO r (id, b) VALUES (2, 5)".into(), "COMMIT".into()]).await.unwrap();
+            assert_eq!(run("SELECT count(*) FROM r".into()).await, "1");
+            marks.abort();
+        }
+        .await
+    }
+
     /// An ALTER that writes its table again is refused for a row that came while it copied, though the log let that row's
     /// segment go meanwhile (a minute after its rows are in files, which a big table's copy outlasts), and not for a table nobody
     /// wrote (`replace::written_since`, invariant 535).
