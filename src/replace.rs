@@ -263,7 +263,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
     let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?;
     // (its sets' marks are the staged table's own, `log::mark_name`: the lake's would answer them as written before, once a
     // try before this one filled a staged table that was let go, and the table would lose their rows)
-    let marks = lake.cat.get::<TableMeta>(&table_key(to)).await?.and_then(|m| m.marks);
+    let whose = lake.cat.get::<TableMeta>(&table_key(to)).await?.and_then(|m| m.whose());
     let given: Vec<String> = writer.rules().order.iter().filter(|c| *c != "_deleted").cloned().collect();
     let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
     let sql = format!("SELECT {} FROM {}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
@@ -286,7 +286,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, at: u64, job: &s
         }
         let batch = datafusion::arrow::compute::concat_batches(&schema, &std::mem::take(&mut set))?;
         (bytes, seq, rows) = (0, seq + 1, rows + batch.num_rows() as u64);
-        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: true, for_table: marks.clone(), by: None };
+        let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: true, for_table: whose.clone(), by: None };
         let ack = writer.put(crate::rules::Rows::Named(batch, crate::rules::left_out(writer.rules(), &given)), src).await?.ack.await?;
         if ack.duplicate {
             return Err(earlier_try(from)); // (an older leader keeps the lake's mark: this set isn't in `to`)
