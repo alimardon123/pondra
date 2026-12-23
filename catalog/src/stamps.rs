@@ -79,7 +79,6 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: 
     }
     // (whole again: torn before, and not now. Its torn versions' stamps move to this commit, below)
     let whole = old.and_then(|o| o.torn).filter(|_| new.torn.is_none());
-    let cut = new.torn.or(whole).unwrap_or(c); // (a torn version's moment goes where the torn ones begin: `note`)
     new.at = c;
     let mut from = old.map_or(0, |o| o.stamped); // (the first version told: `TableMeta::stamped`)
     let mut changed = from == 0;
@@ -163,7 +162,12 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: 
     changed |= new.named.iter().any(|n| n.c == 0); // (an engine's commit names a version, `name`)
     new.stamped = from;
     new.moments.retain(|(m, _)| *m >= from);
-    let noted = note(new, changed || from == c, c, n, now, cut);
+    if let Some(t) = whole {
+        // (the torn versions' times are the table's own to show until now, `table_metrics`; no other engine was told of one)
+        new.moments.retain(|(m, _)| *m < t);
+        new.logged.retain(|(m, _)| *m < t);
+    }
+    let noted = note(new, changed || from == c, c, n, now);
     if changed {
         new.moved.retain(|m| *m != c);
         new.took.retain(|m| *m != c);
@@ -185,13 +189,12 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: 
 }
 
 /// Keep commit `c`'s time and place in the log (`n`) when it changed the files, as one of the newest `MOMENTS`; whether
-/// it did. `cut`: the commit the torn versions begin at (`stamp`), whose moments go: the whole ones stay, and at most the
-/// newest torn one is kept.
-fn note(new: &mut TableMeta, changed: bool, c: u64, n: u64, now: u64, cut: u64) -> bool {
+/// it did.
+fn note(new: &mut TableMeta, changed: bool, c: u64, n: u64, now: u64) -> bool {
     if changed {
-        new.moments.retain(|(m, _)| *m < cut);
+        new.moments.retain(|(m, _)| *m < c);
         new.moments.push((c, now));
-        new.logged.retain(|(m, _)| *m < cut);
+        new.logged.retain(|(m, _)| *m < c);
         new.logged.push((c, n));
         let over = new.moments.len().saturating_sub(MOMENTS);
         new.moments.drain(..over);
@@ -270,7 +273,7 @@ mod tests {
     }
 
     /// A table whose changes are torn (`TableMeta::torn`) until a purge: the whole version W stays told, the torn versions
-    /// only the newest, and the purge that makes the files whole again tells a version of its own, at which the table's
+    /// until the purge that makes the files whole again, which tells a version of its own in their place, at which the table's
     /// rows are its own (`since` P), and which took rows out (`operation` overwrite).
     #[test]
     fn a_torn_table_tells_its_whole_version_and_its_purge_tells_its_own() {
@@ -295,7 +298,7 @@ mod tests {
             m.files.push(file("merged"));
         });
         assert_eq!(m.torn, Some(6));
-        assert_eq!(moments(&m), [5, 7], "the torn version is the newest one told: T2 replaces T1");
+        assert_eq!(moments(&m), [5, 6, 7], "each write shown while the table is torn");
         write(&mut m, 8, &|m: &mut TableMeta| { // (the purge: position deletes on the merged file, whole again)
             m.torn = None;
             m.files[0].deletes.push(crate::scan::Delete::Positions { path: "d".into(), file: "merged".into(), rows: 1, bytes: 1 });

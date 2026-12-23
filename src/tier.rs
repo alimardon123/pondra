@@ -654,7 +654,10 @@ pub async fn whole(lake: &Lake, table: &str, nodes: &[String], me: &str, retain_
         return Ok(Some(meta));
     }
     anyhow::ensure!(!crate::backup::frozen(lake), crate::codes::coded("0A000", format!("{table} holds changed rows still in its files, and a backup's tables never change: read it with Pondra, or CHECKPOINT the lake before it is backed up")));
-    all_to_files(lake, &crate::sys::deleted(table), meta.tiered, nodes, me).await?; // (a table tiered before its tombstones, by a node from before)
+    // (both to the later mark of the two: tombstones folded further than their rows would leave changes waiting after the
+    // purge, and the next ask would come here again; a node from before folded a table's rows first)
+    let mark = lake.cat.get::<TableMeta>(&table_key(&crate::sys::deleted(table))).await?.map_or(0, |d| d.tiered);
+    all_to_files(lake, table, meta.tiered.max(mark), nodes, me).await?;
     purge(lake, table, nodes, me, retain_ms, true).await?;
     lake.cat.get::<TableMeta>(&table_key(table)).await
 }

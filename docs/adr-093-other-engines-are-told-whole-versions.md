@@ -25,8 +25,8 @@ snapshots.
 2. **Tombstones go first.** Whoever folds a table's log folds its `{t}$deleted` to the same commit before it
    (`tier::all_to_files`, `App::tier_one`), so the files never hold a change that no file tells of.
 3. **Torn versions are told to nobody.** When a purge makes a table whole again, what its torn versions changed counts as
-   changed by the purge's commit, and their moments go. The history other engines list is the whole versions, and a snapshot
-   among them reads as it always did.
+   changed by the purge's commit, and their moments go (until then `table_metrics` shows them, as the table's own writes). The
+   history other engines list is the whole versions, and a snapshot among them reads as it always did.
 4. **A door asks for a whole version** (`App::whole`): the entry in this node's catalog where nothing waits, which costs one look
    at a second key; else the leader purges the table under the lake's lock and answers its entry (`Request::Whole`,
    `tier::whole`). A table asked for in the last 10 minutes is purged every round, as a published one is, so the next loads find
