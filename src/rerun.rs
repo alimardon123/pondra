@@ -3392,7 +3392,7 @@ async fn touched_in(lake: &Lake, v: &View, ctx: &SessionContext, plan: &LogicalP
 /// The keys commits (done, now] touched in a GROUP BY over joins kept by key (J8 piece 2, F3): its tables' changes taken
 /// a table a step (`Steps`: those that moved, in `follows`' order, its source first). A step reads the tables before it
 /// exactly as of `now`, those after it as of `done` (`query::session_as_of`, F1), and its own as its rows gone and added
-/// (`moved_rows`, one `MemTable`, F3 item 6). Its keys are its lowest GROUP BY's (`Keyed::low_by`) over the rows of the
+/// (`moved_rows`, one table, `fresh::changed`, F3 item 6). Its keys are its lowest GROUP BY's (`Keyed::low_by`) over the rows of the
 /// join under it (`Keyed::low`) that its change gives or takes away (`step_keys`). None where the join rule can't take
 /// a step: the run works every key out. A table that can't be read so refuses (40001, `or_whole`). Read in `scope`, the
 /// run's: `steps_in`, `moved_of`, then `stepped` (`by_steps` calls the three, between its picks; the tests call this).
@@ -3446,7 +3446,7 @@ async fn stepped(lake: &Lake, v: &View, done: u64, now: u64, steps: &Steps, move
             (Some((a, spans)), Some(b)) if a != b => meets(c, a, b, spans),
             _ => vec![],
         }).collect();
-        let changed: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(datafusion::datasource::MemTable::try_new(schema.clone(), vec![rows])?);
+        let changed = crate::fresh::changed(schema.clone(), rows);
         for ((o, _, o_was, o_is), near) in read.iter().zip(&beside) {
             let _ = ctx.deregister_table(table_ref(o));
             ctx.register_table(table_ref(o), match steps.read(i, o) {
@@ -3692,7 +3692,7 @@ async fn change(lake: &Lake, source: &str, after: u64, upto: u64, scope: &crate:
 
 /// What a GROUP BY over joins reads of one of its tables as a step's change (J8 piece 2, F2): the rows commits (done,
 /// now] added to it and those they took away, in its SQL columns (`TableMeta::sql_columns`), as a run puts them in one
-/// `MemTable` (F3 item 6).
+/// table (`fresh::changed`, F3 item 6).
 pub(crate) struct Moved {
     pub(crate) added: Vec<RecordBatch>,
     pub(crate) gone: Vec<RecordBatch>,
@@ -4220,7 +4220,7 @@ impl Steps {
 /// and `table` read as `changed` (its change), made by the join rule to give the rows the change adds or takes away
 /// (`rules_of_change::delta`; `was` and `is`, `table` as it was and as it is, for an outer join's NULL-padded rows), and
 /// `by` over them, each once. None when the rule can't (`table` read on both sides of a join): the caller works every
-/// group out. `changed` is the very provider `plan` scans, a `MemTable`: `delta` finds its scan by that pointer, and a
+/// group out. `changed` is the very provider `plan` scans (`fresh::changed`): `delta` finds its scan by that pointer, and a
 /// `ViewTable` is inlined, so no scan would hold it. Its rows are read as `collected` reads them (`frame_rows`).
 pub(crate) async fn step_keys(node: &crate::node_state::NodeState, state: datafusion::execution::SessionState, plan: LogicalPlan, by: &[Expr], table: &str, changed: &Arc<dyn datafusion::catalog::TableProvider>, was: &Arc<dyn datafusion::catalog::TableProvider>, is: &Arc<dyn datafusion::catalog::TableProvider>) -> Result<Option<Vec<RecordBatch>>> {
     let Some(plan) = crate::rules_of_change::delta(plan, table, changed, was, is)? else {
@@ -4378,7 +4378,7 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             if rows.is_empty() {
                 continue; // (a table read as it was, written by none of these rows: a row view's source, always listed)
             }
-            let written: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(MemTable::try_new(schema.clone(), vec![rows])?);
+            let written = crate::fresh::changed(schema.clone(), rows);
             let (state, plan) = with(as_of(i, written.clone())).await?.into_parts();
             let Some(found) = step_keys(&lake.node, state, plan, &by, &w.table, &written, &view(was), &view(kept)).await? else {
                 plain = false; // (its rows meet themselves: every group, below)

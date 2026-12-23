@@ -227,7 +227,7 @@ fn over_one_table(d: &Definition, m: &Model) -> Option<Over> {
     qualifiers.extend(alias.as_ref().map(|a| crate::text::ident(&a.name)));
     let source = match &d.select.selection {
         None => full,
-        Some(w) => format!("SELECT * FROM {full}{} WHERE {}", alias.as_ref().map_or(String::new(), |a| format!(" AS {}", crate::text::print_name(&a.name))), crate::text::print(&plain(w, &qualifiers))),
+        Some(w) => format!("SELECT * FROM {full}{} WHERE {}", alias.as_ref().map_or(String::new(), |a| format!(" AS {}", a.name)), crate::text::print(&plain(w, &qualifiers))),
     };
     Some(Over { source, qualifiers })
 }
@@ -616,8 +616,6 @@ fn from_source(source: &str) -> std::result::Result<String, String> {
     let no = || "its source is neither a table's name nor one query that only reads".to_string();
     if let Ok(mut p) = Parser::new(&GenericDialect {}).try_with_sql(source) {
         if let (Ok(name), Token::EOF) = (p.parse_object_name(false), p.peek_token().token) {
-            // (each part as `print` writes a name: sqlparser's own print of one holding `""` or `\"` reads back as another)
-            let name = name.0.iter().map(|p| p.as_ident().map_or_else(|| p.to_string(), crate::text::print_name)).collect::<Vec<_>>().join(".");
             return Ok(format!("{name} AS source"));
         }
     }

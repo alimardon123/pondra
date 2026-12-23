@@ -136,12 +136,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    was planned at create: a task made after `ALTER COLUMN b FIRST` wrote each value into the other column (H5); what
    read the table before a move reads it by name since (`ddl::keep_readers`). `cargo test --lib
    friendly::tests::a_call_written`; `harness.py friendly`, `movereaders`
-495. **A tree printed back to SQL reads back as the same tree** (`text::print`): what writes a parsed statement, an
-   expression or a relation back as text for a later parse (a statement sent to the leader, a relation's key, a rewrite)
-   prints it through `text::print`, never through sqlparser's `Display` alone, which writes a string's value as it holds
-   it (`'O''Neil'` as `'O'Neil'`: 12-15, 12-18 and 12-19 audit Highs). One rule per string kind (`own`): a kind that
-   sqlparser's generic dialect reads back as itself is kept, with its quotes doubled; any other is written as a plain
-   `'…'`; a quoted relation part keeps its quote. Every text is read in the generic dialect, since a session's other dialect is refused (`set::language_named`), so a value a print writes reads back as it was written, and a placeholder is one in every text. Quoted names are printed by `own_ident`: in expressions, select and table aliases, CTE names, and a CTE or a name printed alone (`print_cte`, `print_name`); `print`'s doc lists the names it doesn't reach. `cargo test --lib text::`, `change::tests::a_relation_key_reads_back_as_the_relation`. `tools/prints_check.py` counts the direct prints left (`--baseline` in CI; a new one fails there).
+495. **A tree's text reads back as the same tree** (`text::sql`, `text::print`, `to_string()`): what writes a parsed statement, an
+   expression or a relation back as text for a later parse (a statement sent to the leader, a relation's key, a rewrite) writes its
+   `to_string()`. Our copy of sqlparser (docs/adr-102) writes each tree so that it reads back as the same tree in the generic dialect:
+   a string holding its quote is written with the quote doubled, one whose own quotes would end it early as a plain `'…'`, a quoted
+   name with its quotes doubled, an operator before an operator with a space (`- -3`, `~ ~5`), a set of one in its own parentheses (`ROLLUP ((a) || 'x')`)
+   (12-15, 12-18 and 12-19 audit Highs: `'O''Neil'` as `'O'Neil'`). A statement or a name is never put together from unprinted
+   parts. Every text is read in the generic dialect, since a session's other dialect
+   is refused (`set::language_named`), so a value a print writes reads back as it was written, and a placeholder is one in every
+   text. `cargo test --lib text::`, `ast::value::tests` (the copy's own), `change::tests::a_relation_key_reads_back_as_the_relation`.
 536. **A session is in one database, and only a `USE` leaves it**, as Postgres's is in the one it connected to: a schema alone in
    `search_path`, or a path of nothing, is that database's, however it is set (`SET`, `SET LOCAL`, `SET SCHEMA`, `set_config`, a
    startup's `options`). The database is kept beside the settings (`set::DATABASE`), so what undoes a `SET` (a ROLLBACK, RESET,

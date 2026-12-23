@@ -2,6 +2,7 @@
 //! block caches, and the upkeep (the compactor and the garbage collector) that runs beside the writer once the node
 //! serves. The only file that names SlateDB; `kv.rs` says what the catalog needs of any store.
 use super::snapshot::Changes;
+pub(super) use super::{wal_path, WAL};
 use super::{Error, Kv, Written};
 use crate::store::Store;
 use bytes::Bytes;
@@ -40,19 +41,13 @@ fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: D
         // (a reader of one view, which never polls, reads the catalog's snapshot and the log after it: three requests, and
         // one a log file since, where SlateDB's open is about 25, mostly one after another)
         if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
-            if let Some(kv) = super::snapshot::opened(&store, |mark| log_after(store.clone(), mark)).await {
+            if let Some(kv) = super::snapshot::opened(&store).await {
                 return Ok(kv);
             }
         }
         Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>)
     })
 }
-
-/// The catalog's WAL: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
-pub(super) const WAL: &str = "catalog/wal";
-
-/// The path of WAL file `id`: `catalog/wal/{id:020}.sst`.
-pub(super) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
 
 /// The number of a WAL file, if `at` is one of the catalog's, by its name and its place.
 pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {
@@ -104,16 +99,46 @@ pub const LOG_FILES: usize = 64;
 /// How many WAL files `log_after` reads at once.
 const LOG_IN_FLIGHT: usize = 32;
 
+/// The most files of the log that one listing shows (S3's page): a log longer than that is listed again, past the mark.
+const PAGE: usize = 1000;
+
+/// The catalog's log files as they were listed beside its snapshots (`log_files`), for `log_after`.
+pub struct Files {
+    found: Vec<object_store::ObjectMeta>,
+    told: Option<super::Listed>,
+}
+
+impl Files {
+    /// Is a commit after `mark` among them?
+    pub(super) fn go_on(&self, mark: u64) -> bool { self.found.iter().any(|m| m.size > 0 && wal_id(&m.location).is_some_and(|id| id > mark)) }
+}
+
+/// Lists the catalog's log beside its snapshots, so that a reader waits for both at once. `told` is sent to by `log_after`, so once both are
+/// in (`kv::view_then`): a snapshot listed later than the log may hold more than the log's listing shows.
+pub async fn log_files(store: &Store, told: Option<super::Listed>) -> Result<Files, Error> {
+    use futures::{StreamExt, TryStreamExt};
+    let found = store.list(Some(&object_store::path::Path::from(WAL))).take(PAGE).try_collect().await.map_err(|e| Error::new(false, e))?;
+    Ok(Files { found, told })
+}
+
 /// What the catalog's log changed after WAL file `mark`, in order: each file a flush or a writer's open made, from the file
 /// after `mark` on, read whole (`WholeWal`). None when the log cannot be laid over the snapshot: a file after `mark` is
 /// missing (SlateDB's collector takes the log's files before the newest manifest's replay point and keeps the one at it,
 /// so a file it took after `mark` shows as a hole here), there are more than `LOG_FILES` files or more than `WHOLE_KEPT` bytes of them, or an
-/// entry is a merge (the catalog writes none). Errors when a file cannot be read (one collected meanwhile).
-pub fn log_after(store: Store, mark: u64) -> BoxFuture<'static, Result<Option<Log>, Error>> {
+/// entry is a merge (the catalog writes none). Errors when a file cannot be read (one collected meanwhile). A log listed just before
+/// a snapshot was may lack files the snapshot holds: nothing is after the mark then, and the snapshot is newer than the listing.
+pub fn log_after(store: Store, files: Files, mark: u64) -> BoxFuture<'static, Result<Option<Log>, Error>> {
     Box::pin(async move {
         use futures::{StreamExt, TryStreamExt};
         use object_store::ObjectStoreExt;
-        let listed: Vec<object_store::ObjectMeta> = store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(LOG_FILES + 1).try_collect().await.map_err(|e| Error::new(false, e))?;
+        let Files { found, told } = files;
+        let listed: Vec<object_store::ObjectMeta> = match found.len() < PAGE {
+            true => found.into_iter().filter(|m| wal_id(&m.location).is_none_or(|id| id > mark)).collect(),
+            false => store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(LOG_FILES + 1).try_collect().await.map_err(|e| Error::new(false, e))?,
+        };
+        if let Some(told) = told {
+            let _ = told.send(()); // (nobody waits any more: as well)
+        }
         // (a file's id is in its name; anything else in the folder means the log is not what it should be)
         let mut files = Vec::with_capacity(listed.len());
         for m in &listed {
@@ -205,6 +230,9 @@ pub(crate) struct Writer {
 /// A follower's view of the bucket: SlateDB's reader, which follows the manifest and never writes.
 pub(crate) struct Reader {
     r: DbReader,
+    /// The whole catalog at a commit the store's manifest doesn't have yet, read from its snapshot and its log (`Kv::ahead`), with
+    /// that commit: every read is answered from it until the manifest has the commit.
+    pub(super) ahead: Mutex<Option<(u64, Arc<dyn Kv>)>>,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
@@ -261,7 +289,17 @@ impl Reader {
         let (cache, blocks) = caches();
         let wal = WholeWal::over(store);
         let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
-        Ok(Reader { r, blocks, wal, tasks: tokio::runtime::Handle::current() })
+        Ok(Reader { r, ahead: Mutex::new(None), blocks, wal, tasks: tokio::runtime::Handle::current() })
+    }
+
+    /// What answers a read now, where that isn't the store's manifest (`ahead`).
+    async fn ahead_now(&self) -> Result<Option<Arc<dyn Kv>>, Error> {
+        let Some((c, all)) = self.ahead.lock().unwrap().clone() else { return Ok(None) };
+        if commit_of(self.r.get("c").await?)? < c {
+            return Ok(Some(all));
+        }
+        self.ahead.lock().unwrap().take_if(|(held, _)| *held <= c); // (the manifest has it all: its view goes on from here, and never back)
+        Ok(None)
     }
 }
 
@@ -367,23 +405,34 @@ impl crate::ledger::Charged for Writer {
 #[async_trait::async_trait]
 impl Kv for Reader {
     async fn get(&self, key: &str, _remote: bool) -> Result<Option<Bytes>, Error> {
-        Ok(self.r.get(key).await?)
-    }
-
-    async fn logged(&self, key: &str) -> Result<Option<Bytes>, Error> {
-        let store = &self.wal.store;
-        match super::snapshot::opened(store, |mark| log_after(store.clone(), mark)).await {
+        match self.ahead_now().await? {
             Some(all) => all.get(key, false).await,
-            None => Ok(None),
+            None => Ok(self.r.get(key).await?),
         }
     }
 
-    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
-        collect(self.r.scan(range).await?).await
+    async fn ahead(&self) -> Result<(), Error> {
+        let Some(all) = super::snapshot::opened(&self.wal.store).await else { return Ok(()) };
+        let c = commit_of(all.get("c", false).await?)?;
+        let mut ahead = self.ahead.lock().unwrap();
+        if ahead.as_ref().is_none_or(|(held, _)| *held < c) {
+            *ahead = Some((c, all));
+        }
+        Ok(())
+    }
+
+    async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error> {
+        match self.ahead_now().await? {
+            Some(all) => all.scan(range, remote).await,
+            None => collect(self.r.scan(range).await?).await,
+        }
     }
 
     async fn scan_whole(&self, range: std::ops::Range<Vec<u8>>) -> Result<BTreeMap<String, Bytes>, Error> {
-        collect(self.r.scan_with_options(range, &whole()).await?).await
+        match self.ahead_now().await? {
+            Some(all) => all.scan(range, false).await,
+            None => collect(self.r.scan_with_options(range, &whole()).await?).await,
+        }
     }
 
     fn is_writer(&self) -> bool {
@@ -412,7 +461,8 @@ impl Kv for Reader {
 
 impl crate::ledger::Charged for Reader {
     fn held(&self) -> usize {
-        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held()
+        let ahead = self.ahead.lock().unwrap().as_ref().map_or(0, |(_, all)| all.held());
+        self.blocks.iter().map(Blocks::weighted_size).sum::<usize>() + self.wal.held() + ahead
     }
 }
 
@@ -439,13 +489,22 @@ impl Written for WriteHandle {
 /// could ever clear it. (A follower reads the files of a manifest it polled a second ago at most: `store::FOLLOWER_POLL`.)
 /// Never a writer's fence (an empty WAL file): it keeps a leader that was cut off, and comes back, from writing that
 /// number again (ADR-094). SlateDB's own setting only counts them, for a LIST each time.
-pub(super) fn collector(local: bool) -> GarbageCollectorOptions {
+/// On a bucket a WAL file is never collected before it is a minute old, whatever `PONDRA_GC_SECS` says: a one-off writer with
+/// no term counts on that minute (ADR-098). The interval is as set.
+pub(super) fn collector(local: bool) -> GarbageCollectorOptions { collector_of(local, crate::env::secs_given("PONDRA_GC_SECS")) }
+
+/// `collector`, given the setting (`PONDRA_GC_SECS`) as it is read.
+fn collector_of(local: bool, gc: Option<Duration>) -> GarbageCollectorOptions {
     let every = |interval: Duration, min_age: Duration| Some(GarbageCollectorDirectoryOptions { interval: Some(interval), min_age, dry_run: false });
-    let (gc, s) = (crate::env::secs_given("PONDRA_GC_SECS"), Duration::from_secs);
+    let s = Duration::from_secs;
     let (wal, secs) = (gc.unwrap_or(s(if local { 5 } else { 60 })), gc.unwrap_or(s(60)));
+    let wal_age = if local { wal } else { wal.max(s(60)) };
     let compacted = if local { every(s(10), s(60)) } else { GarbageCollectorOptions::default().compacted_options };
-    GarbageCollectorOptions { wal_options: every(wal, wal), wal_fence_options: None, manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() }
+    GarbageCollectorOptions { wal_options: every(wal, wal_age), wal_fence_options: None, manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() }
 }
+
+/// The commit a catalog is at, by its key `c`: 0 with none.
+fn commit_of(c: Option<Bytes>) -> Result<u64, Error> { c.map_or(Ok(0), |c| serde_json::from_slice(&c).map_err(|e| Error::new(false, e))) }
 
 /// One batch for SlateDB: the puts, then the deletes (a key both put and deleted ends deleted, as `Kv::write` says).
 fn batch(puts: &[(String, Bytes)], deletes: &[String]) -> WriteBatch {
@@ -475,10 +534,12 @@ fn flush_soon(db: Db, node: &crate::node_state::NodeState) {
 
 /// The staged database (`Staging`), over `store`, the store that holds its files: the clock as `Writer::open` has it, and
 /// no compactor, collector or cache, as a one-off writer never runs them. Its manifest is polled only hourly: nothing else
-/// writes the catalog while a one-off writer holds the lake. Its WAL is written as `Writer`'s is: at
-/// once when someone waits for a write (`Kv::hurry`), and a second after the last where nobody does (`LOG_EVERY`).
+/// writes the catalog while a one-off writer holds the lake. Its WAL is written only when asked to flush (`Staging::hurry`,
+/// `flush`) or at its close, not every millisecond: whoever waits for a write asks (`Kv::hurry`), and what was written until
+/// then goes in one file, so a statement's commits are one file of the log (ADR-098, point 3). (A leader whose commits its
+/// followers' copies acknowledge, where nothing waits, opens the whole store within a second: `LogWriter::tend`.)
 pub(super) async fn staged(store: Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<Staging, Error> {
-    let settings = Settings { flush_interval: Some(LOG_EVERY), manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
+    let settings = Settings { flush_interval: None, manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
     let db = Db::builder("catalog", store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache_disabled().build().await?;
     Ok(Staging { db, tasks: tokio::runtime::Handle::current() })
 }
@@ -1366,5 +1427,20 @@ mod tests {
         assert_eq!(open_under(&cache), 0, "closed, the catalogs hold none of the cache's files (open while reading: {held:?})");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    /// On a bucket a WAL file is kept a minute, whatever the setting says, and the interval is as set; a local folder keeps
+    /// what the setting says, as it did (`collector_of`).
+    #[test]
+    fn a_bucket_keeps_a_wal_file_a_minute_at_least() {
+        let wal = |local, gc| {
+            let o = collector_of(local, gc).wal_options.expect("a WAL collector");
+            (o.interval, o.min_age)
+        };
+        assert_eq!(wal(false, None), (Some(Duration::from_secs(60)), Duration::from_secs(60)), "a bucket's default");
+        assert_eq!(wal(false, Some(Duration::from_secs(5))), (Some(Duration::from_secs(5)), Duration::from_secs(60)), "a short setting: the interval, not the age");
+        assert_eq!(wal(false, Some(Duration::from_secs(300))), (Some(Duration::from_secs(300)), Duration::from_secs(300)), "a long one is kept as set");
+        assert_eq!(wal(true, None), (Some(Duration::from_secs(5)), Duration::from_secs(5)), "a local folder's default");
+        assert_eq!(wal(true, Some(Duration::from_secs(2))), (Some(Duration::from_secs(2)), Duration::from_secs(2)), "a local folder: as set");
     }
 }

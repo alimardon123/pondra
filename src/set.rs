@@ -145,8 +145,8 @@ async fn lock(lake: &Lake, l: &ast::Lock, scope: &crate::rights::Scope) -> Resul
 }
 
 /// `SET CONSTRAINTS ALL | name [, …] DEFERRED | IMMEDIATE`, which sqlparser doesn't read: the constraints it names (none: ALL), and
-/// whether it defers them. Django sends ALL IMMEDIATE, then ALL DEFERRED, to have what waits checked now: nothing waits here. None:
-/// another statement.
+/// whether it defers them. Django sends ALL IMMEDIATE, then ALL DEFERRED, to have what waits checked now: `txn::constraints_set`
+/// does that (`links::now`). None: another statement.
 fn constraints(sql: &str) -> Result<Option<(Vec<ast::ObjectName>, bool)>> {
     if !crate::text::begins(&crate::text::first_words(sql, 2), &["SET", "CONSTRAINTS"]) {
         return Ok(None);
@@ -282,8 +282,6 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
     if let Some((names, deferred)) = constraints(sql)? {
         if crate::temp::here().is_none_or(|n| crate::txn::lone(&n)) {
             crate::routines::heard(crate::answer::Notice { code: "25P01", ..crate::answer::Notice::warning("SET CONSTRAINTS can only be used in transaction blocks") });
-        } else if deferred && names.is_empty() {
-            crate::routines::heard(crate::answer::Notice::notice("SET CONSTRAINTS ALL DEFERRED: no constraint here is DEFERRABLE, so each is checked at its statement, as before"));
         }
         return Ok(Done::Constraints { names, deferred });
     }

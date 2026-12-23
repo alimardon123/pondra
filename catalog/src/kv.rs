@@ -18,6 +18,12 @@ pub mod snapshot;
 
 pub mod remote;
 
+/// A node's catalog's log: a file per flush of commits, and one per writer's open (its fence, which shuts out the writer before).
+pub(crate) const WAL: &str = "catalog/wal";
+
+/// The path of the log's file `id`: `catalog/wal/{id:020}.sst`.
+pub(crate) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
+
 /// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
 /// in `DEFAULT`'s. Another store is a file of `kv/` that implements `Kv`, and a line here: nothing else in the catalog
 /// names a store (l1-wip/catalog-plan.md, piece 1b).
@@ -36,7 +42,7 @@ pub(crate) struct Backend {
     pub name: &'static str,
     pub writer: fn(crate::store::Store, String, Option<std::path::PathBuf>, bool, Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
     pub reader: fn(crate::store::Store, bool, Option<std::path::PathBuf>, std::time::Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>,
-    pub view: fn(crate::store::Store) -> BoxFuture<'static, Option<View>>,
+    pub view: fn(crate::store::Store, Option<Listed>) -> BoxFuture<'static, Option<View>>,
     pub fenced: &'static str,
 }
 
@@ -48,24 +54,48 @@ pub type View = Box<dyn Viewed>;
 pub trait Viewed: Send {
     /// The number of the log's last file in it.
     fn last(&self) -> u64;
+    /// The log's files after its newest snapshot: each is read again by every reader until a newer one is written.
+    fn behind(&self) -> u64;
+    /// The writer of the log's next file has the store's upkeep to do (`Kv::crowded`).
+    fn due(&self) -> bool;
+    /// Whoever opens it leads term `term`.
+    fn led(&mut self, term: u64);
+    /// Whoever opens it takes no term: `by` says when a file of its may go out (ADR-098).
+    fn unled(&mut self, by: Arc<crate::unled::Unled>);
     /// The store as a leader opens it, over this view of it.
     fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>>;
 }
 
-/// The catalog as it stands in `store`. None where that can't be had: whoever leads opens the store whole then.
-pub async fn view(store: &crate::store::Store) -> Option<View> { (backend(DEFAULT).ok()?.view)(store.clone()).await }
+/// Told once the snapshots and the log's files are listed (`view_then`).
+pub(crate) type Listed = tokio::sync::oneshot::Sender<()>;
 
-/// The view a new leader may go on from without opening the store (ADR-094, point 2): one that ends at `left`, where the
+/// The catalog as it stands in `store`. None where that can't be had: whoever leads opens the store whole then.
+pub async fn view(store: &crate::store::Store) -> Option<View> { (backend(DEFAULT).ok()?.view)(store.clone(), None).await }
+
+/// `view`, with `then` begun once the snapshots and the log's files are listed, beside the reading of them: what `then` finds is newer
+/// than every file in the view (ADR-098, point 1). None for either that can't be had.
+pub async fn view_then<T>(store: &crate::store::Store, then: impl std::future::Future<Output = T>) -> (Option<View>, Option<T>) {
+    let Ok(backend) = backend(DEFAULT) else { return (None, None) };
+    let (listed, heard) = tokio::sync::oneshot::channel();
+    let then = async {
+        heard.await.ok()?;
+        Some(then.await)
+    };
+    futures::join!((backend.view)(store.clone(), Some(listed)), then)
+}
+
+/// The view a new leader may go on from without opening the store (ADR-094, point 2): one that ends at `left` or after it, where the
 /// leader before said its log ends, so no write of that term or of one before can come after it (`terms::log_left_at`, read
 /// once our claim is in). A view read before that leader's last commit landed is read again, now that we lead. None: the
 /// leader before didn't say (it was killed, or is of an older release), so it may still write, and the store is opened
 /// whole, which shuts it out.
 pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store::Store) -> Option<View> {
     let (seen, left) = (seen?, left?);
-    if seen.last() == left {
+    // (files after `left` are of writers that took no term, each whole: ADR-098, point 7)
+    if seen.last() >= left {
         return Some(seen);
     }
-    view(store).await.filter(|v| v.last() == left)
+    view(store).await.filter(|v| v.last() >= left)
 }
 
 /// Claims term `before + 1` for `addr` (empty for a one-off writer), and reads the catalog as it stands beside the claim
@@ -75,7 +105,11 @@ pub async fn proven(seen: Option<View>, left: Option<u64>, store: &crate::store:
 pub async fn claimed(store: &crate::store::Store, before: u64, addr: &str, node: crate::node_state::At<'_>) -> anyhow::Result<Option<(crate::terms::Term, Option<View>)>> {
     let (claim, seen) = futures::join!(crate::terms::claim_beside(store, before + 1, addr, node, crate::terms::log_left_at(store, before)), view(store));
     let Some((term, left)) = claim? else { return Ok(None) };
-    Ok(Some((term, proven(seen, left, store).await)))
+    let mut view = proven(seen, left, store).await;
+    if let Some(view) = &mut view {
+        view.led(term.n);
+    }
+    Ok(Some((term, view)))
 }
 
 /// The store a lake's catalog is kept in: the first `STORES` names ("slatedb" on a node, "log" on a page).
@@ -125,9 +159,10 @@ pub trait Kv: crate::ledger::Charged {
     /// A key's value. `remote`: only what the bucket holds (a writer's memtable left out, as `DurabilityLevel::Remote`; a
     /// store whose every write is in the bucket once it returns reads the same either way).
     async fn get(&self, key: &str, remote: bool) -> Result<Option<Bytes>, Error>;
-    /// A key's value as the bucket has it now, the store's log too, for a reader whose view leaves the log out (`reader`'s `streamed`):
-    /// what a node needs before its leader's stream opens. None: any other store, whose view has the log.
-    async fn logged(&self, _key: &str) -> Result<Option<Bytes>, Error> { Ok(None) }
+    /// For a reader whose view leaves the store's log out (`reader`'s `streamed`): its view moves to what the bucket holds now, the log
+    /// too, and answers from there until the store's own files say as much. What a node asks for when it can't wait for its leader to
+    /// fold the log. Nothing for any other store, whose view has the log, or where the log can't be read so (`log_after`).
+    async fn ahead(&self) -> Result<(), Error> { Ok(()) }
     /// The keys in `range`, in order, with their values; `remote` as for `get`.
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error>;
     /// The keys in `range` as `scan` reads them, for a read of most of the store at once (a node's catalog in memory as
@@ -209,7 +244,7 @@ impl Error {
     }
 
     /// A newer writer fenced this one out: it is closed, and says so in `FENCED`'s words.
-    pub(crate) fn fenced(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+    pub fn fenced(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Error { closed: true, fenced: true, gone: false, source: source.into() }
     }
 

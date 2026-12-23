@@ -566,22 +566,19 @@ mod parsed {
         assert_eq!(crate::codes::words(&located("SELEC 1", failed("SELEC 1"))), crate::codes::words(&failed("SELEC 1")), "in the same words");
     }
 
-    /// A minus before a minus (`- -k`) is printed `-(-k)`, not `--k`, a comment to the line's end, by every tree a text
+    /// A minus before a minus (`- -k`) is printed with its space, not `--k`, a comment to the line's end, by every tree a text
     /// parses to (the statements the core keeps as text: `write::tests::a_minus_before_a_minus_is_kept_as_it_means`).
     #[test]
     fn a_minus_before_a_minus_prints_as_it_means() {
         let one = |sql: &str| generic(sql).unwrap().remove(0);
         let q = one("SELECT - -k AS m, - - -1 AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
-        assert_eq!(q.to_string(), "SELECT -(-k) AS m, -(-(-1)) AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
+        assert_eq!(q.to_string(), "SELECT - -k AS m, - - -1 AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
         assert!(reads_back(&q));
         assert_eq!(generic(&q.to_string()).unwrap(), [q.clone()], "the print parses to the tree");
         let plain = "SELECT -1 AS p, -k AS r, 2 - -k AS o FROM t WHERE x > -3";
         assert_eq!(generic(plain), Parser::parse_sql(&GenericDialect {}, plain), "no minus before a minus: sqlparser's own tree");
-        // (sqlparser's own tree prints the comment: what the check holds a query to)
-        let raw = Parser::parse_sql(&GenericDialect {}, "SELECT 1 AS id, - -k AS m FROM t").unwrap();
-        assert!(raw[0].to_string().contains("--k") && !reads_back(&raw[0]), "{}", raw[0]);
         // (the fallback dialect's hooks: a list comprehension is read as array_transform)
-        assert_eq!(read("SELECT [- -x FOR x IN [1, 2]] AS l").unwrap()[0].to_string(), "SELECT array_transform(([1, 2]), x -> (-(-x))) AS l");
+        assert_eq!(read("SELECT [- -x FOR x IN [1, 2]] AS l").unwrap()[0].to_string(), "SELECT array_transform(([1, 2]), x -> (- -x)) AS l");
     }
 }
 
@@ -994,7 +991,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None, keys: None }), placed: None, rules: None, held: None }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None, keys: None }), placed: None, rules: None, held: None, parents: Default::default() }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -1040,13 +1037,13 @@ mod log {
     /// A table with a FOREIGN KEY checked on writes (`on` set), as an ALTER TABLE … ADD CONSTRAINT leaves it, whose rule is `id`.
     fn linked(id: &str) -> TableMeta {
         let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, index: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into() });
+        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, index: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into(), held: Default::default() });
         m
     }
 
     /// An append of one row of column `a` into `table`, from `producer`, checked against the rules of these ids (`Part::rules`).
     fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
-        let rules = ids.map(|ids| crate::log::Against { ids, held: 0 });
+        let rules = ids.map(|ids| crate::log::Against { ids, held: 0, parents: Default::default() });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
         Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
@@ -1118,6 +1115,28 @@ mod log {
         for (at, tables) in [(n[0], vec!["t", "u"]), (n[2], vec!["t"]), (n[3], vec!["t", "u"]), (n[5], vec!["u"])] {
             assert_eq!(segment(&lake, at).await?.parts.into_keys().collect::<Vec<_>>(), tables);
         }
+        done(lake, dir).await
+    }
+
+    /// A flush of a commit that makes table `c` (`Flush::defined`) is what a later flush of the same commit checks its rows of `c`
+    /// against: the catalog has no `c` until the commit writes it, so `log::commit` reads the made entry (its `made`, Part 0 of piece 4).
+    /// Rows checked against rules `c` doesn't have are stale and not in; rows checked against the made rule are in. A table made in an
+    /// earlier commit alone is read from the catalog as before.
+    #[tokio::test]
+    async fn a_flush_of_a_commit_checks_against_the_table_an_earlier_flush_of_it_made() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let made = Flush { defined: vec![("c".into(), Arc::new(linked("k1")))], ..Default::default() };
+        let stale = pack(&lake, &[one_row("c", "old", Some(vec![]))]).await?;
+        let answers = s.commit_all(vec![made, stale]).await;
+        assert!(matches!(&answers[1], Outcome::Acks(a) if a[0].stale && !a[0].gone), "checked against no rule of the table the flush before made: stale, not gone");
+        assert_eq!(mark(&lake, "old").await, None, "the stale rows are not in");
+        // (the same with the rule the made table has: in, in the same commit)
+        let made = Flush { defined: vec![("d".into(), Arc::new(linked("k2")))], ..Default::default() };
+        let fresh_rows = pack(&lake, &[one_row("d", "fresh", Some(vec!["k2".into()]))]).await?;
+        let answers = s.commit_all(vec![made, fresh_rows]).await;
+        assert!(matches!(&answers[1], Outcome::Acks(a) if !a[0].stale && !a[0].gone), "checked against the made table's rule: in");
+        assert_eq!(mark(&lake, "fresh").await, Some(1), "in once");
         done(lake, dir).await
     }
 
@@ -1419,6 +1438,12 @@ mod log {
         lake.cat.commit(vec![(table_key("f"), json(&filled))], &[]).await?;
         assert!(matches!(s.commit(pack(&lake, &[one_row("f", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the column came");
         assert!(matches!(s.commit(pack(&lake, &[one_row("f", "with", Some(vec!["c1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
+        // (an enforced FOREIGN KEY that came to name `k` since the rows were worked out: they are sent again, as a new column's are)
+        let mut kept = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        kept.kept_for = Some("fk1".into());
+        lake.cat.commit(vec![(table_key("k"), json(&kept))], &[]).await?;
+        assert!(matches!(s.commit(pack(&lake, &[one_row("k", "without", Some(vec![]))]).await?).await, Outcome::Acks(a) if a[0].stale), "shaped before the key came");
+        assert!(matches!(s.commit(pack(&lake, &[one_row("k", "with", Some(vec!["fk1".into()]))]).await?).await, Outcome::Acks(a) if !a[0].stale), "shaped with it");
         let mut derived = one_row("t", "derived", Some(vec![]));
         derived.also = vec![("pondra$expectations".into(), RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([2])) as ArrayRef)]).unwrap())]; // (a view's rows: `views::EXPECTED`)
         // (step 0 sends a flush whose derived part no view owes back to be packed again, before step 2 looks at the rows: so
@@ -1517,6 +1542,202 @@ mod log {
         done(lake, dir).await
     }
 
+    /// Tables `t` and `p` of one column `a`, as a CREATE TABLE leaves them.
+    async fn two_tables(lake: &Lake) -> Result<()> {
+        for t in ["t", "p"] {
+            lake.cat.commit(vec![(table_key(t), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        }
+        Ok(())
+    }
+
+    /// A row of `t` from `producer` at `seq`, read as of `parents` (`Part::parents`): what a node's enforced keys say.
+    fn child(producer: &str, seq: u64, parents: &[(&str, u64)]) -> Append {
+        let parents = parents.iter().map(|(t, at)| (t.to_string(), *at)).collect();
+        Append { src: Src { producer: producer.into(), seq, prev: None, door: false, for_table: None, by: None, keys: None }, rules: Some(Against { parents, ..Default::default() }), ..one_row("t", producer, None) }
+    }
+
+    /// A checked flush of one row of `p` that lets go of `p`'s keys (`Flush::lets_go`): a new producer each call.
+    async fn lets_go(lake: &Lake, producer: &str) -> Result<Flush> {
+        Ok(Flush { checked: true, lets_go: vec!["p".into()], ..pack(lake, &[one_row("p", producer, None)]).await? })
+    }
+
+    /// A part whose parent `p` let a key go since its rows read it (as of `at`) is stale; the same rows read later are in, and
+    /// one already in is a duplicate, whatever `p` let go since.
+    #[tokio::test]
+    async fn a_part_whose_parent_let_a_key_go_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        assert!(matches!(s.commit(pack(&lake, &[child("c0", 1, &[("p", 0)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "nothing let go: in");
+        let n = acked(&s.commit(lets_go(&lake, "x1").await?).await);
+        assert!(matches!(s.commit(pack(&lake, &[child("c1", 1, &[("p", n - 1)])]).await?).await, Outcome::Acks(a) if a[0].stale), "read before the key went: stale");
+        assert_eq!(mark(&lake, "c1").await, None, "its mark is not taken");
+        assert!(matches!(s.commit(pack(&lake, &[child("c1", 1, &[("p", n)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "read after it: in");
+        assert_eq!(mark(&lake, "c1").await, Some(1));
+        let before = s.next - 1;
+        let answers = s.commit_all(vec![pack(&lake, &[child("c2", 1, &[("p", before)])]).await?, lets_go(&lake, "x2").await?]).await;
+        assert!(matches!(&answers[0], Outcome::Acks(a) if !a[0].stale), "before the flush that lets go, in one commit: in");
+        let before = s.next - 1;
+        let answers = s.commit_all(vec![lets_go(&lake, "x3").await?, pack(&lake, &[child("c3", 1, &[("p", before)])]).await?]).await;
+        assert!(matches!(&answers[1], Outcome::Acks(a) if a[0].stale), "after the flush that lets go, in one commit: stale");
+        let two = pack(&lake, &[child("c4", 1, &[("p", n - 1)]), child("c5", 1, &[])]).await?;
+        assert!(matches!(s.commit(two).await, Outcome::Acks(a) if a[0].stale && !a[1].stale), "two parts, one lost: that one alone is stale");
+        assert_eq!(mark(&lake, "c5").await, Some(1), "the other is in");
+        assert!(matches!(s.commit(pack(&lake, &[child("", 1, &[("p", n - 1)])]).await?).await, Outcome::Acks(a) if a[0].stale), "no producer's name: stale too");
+        done(lake, dir).await
+    }
+
+    /// A part already in is a duplicate, not stale, whatever its parent let go since.
+    #[tokio::test]
+    async fn a_part_already_in_is_a_duplicate_whatever_its_parent_let_go() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let before = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("d1", 1, &[("p", before)])]).await?).await, Outcome::Acks(a) if !a[0].stale && !a[0].duplicate));
+        s.commit(lets_go(&lake, "x1").await?).await;
+        let answer = s.commit(pack(&lake, &[child("d1", 1, &[("p", before)])]).await?).await;
+        assert!(matches!(&answer, Outcome::Acks(a) if a[0].duplicate && !a[0].stale), "duplicate, not stale");
+        done(lake, dir).await
+    }
+
+    /// A leader's own checked flush goes back, when its parent let a key go since it read it; one that lets go itself and
+    /// carries a child read before it is in, since a flush doesn't send itself back.
+    #[tokio::test]
+    async fn a_leaders_own_flush_goes_back_when_a_parent_let_a_key_go() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let before = s.next - 1;
+        s.commit(lets_go(&lake, "x1").await?).await;
+        let mut f = pack(&lake, &[child("e1", 1, &[("p", before)])]).await?;
+        f.checked = true;
+        let answer = s.commit(f).await;
+        assert!(matches!(&answer, Outcome::Acks(a) if a[0].stale), "lost: stale");
+        assert_eq!(mark(&lake, "e1").await, None, "no mark");
+        let before = s.next - 1;
+        let mut g = pack(&lake, &[child("e3", 1, &[("p", before)])]).await?;
+        g.checked = true;
+        g.lets_go = vec!["p".into()];
+        assert!(matches!(s.commit(g).await, Outcome::Acks(a) if !a[0].stale), "lets go and carries a child read before it: in");
+        done(lake, dir).await
+    }
+
+    /// A part that looked under a table's old name is stale: what its new name lets go is not known to it. Again, read after
+    /// the rename, it is in.
+    #[tokio::test]
+    async fn a_part_that_looked_under_a_parents_old_name_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        tables_renamed(&lake, [("p".into(), "q".into())]);
+        let before = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r1", 1, &[("p", before)])]).await?).await, Outcome::Acks(a) if a[0].stale), "under the old name: stale");
+        let after = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r2", 1, &[("p", after)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "again, at the new number: in");
+        done(lake, dir).await
+    }
+
+    /// A part that read a table before a key named it is stale: the leader may hold a read from before the key let its rows go.
+    #[tokio::test]
+    async fn a_part_that_read_a_table_before_a_key_named_it_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let_go(&lake, &["p".into()]);
+        let before = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r1", 1, &[("p", before)])]).await?).await, Outcome::Acks(a) if a[0].stale), "read before the key: stale");
+        let after = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r2", 1, &[("p", after)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "read after it: in");
+        done(lake, dir).await
+    }
+
+    /// A part read before this leader's first commit is stale: what the leader holds from before may have let a key go.
+    #[tokio::test]
+    async fn a_part_read_before_this_leaders_first_commit_goes_back() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        lake.cat.commit(vec![("n".into(), json(&50u64))], &[]).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let answer = seq.submit(pack(&lake, &[child("f1", 1, &[("p", 48)])]).await?).await?;
+        assert!(matches!(&answer, Outcome::Acks(a) if a[0].stale), "read at 48, before 50: stale");
+        let answer = seq.submit(pack(&lake, &[child("f2", 1, &[("p", 49)])]).await?).await?;
+        assert!(matches!(&answer, Outcome::Acks(a) if !a[0].stale), "read at 49: in");
+        done(lake, dir).await
+    }
+
+    /// A flush that looked in a child for rows that name a key it takes away (`Flush::children`) goes back when the child took a
+    /// row or a file since it looked: a loading door's row, or a checked one of the child (which `Flush::read` doesn't see).
+    #[tokio::test]
+    async fn a_flush_that_looked_in_a_child_goes_back_when_it_took_rows_since() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let mut f = pack(&lake, &[one_row("p", "p1", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), s.next - 1)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].behind), "t took nothing since it looked: in");
+        assert_eq!(mark(&lake, "p1").await, Some(1));
+        let at = s.next - 1;
+        let mut door = pack(&lake, &[one_row("t", "door", None)]).await?;
+        door.checked = false;
+        s.commit(door).await;
+        let mut f = pack(&lake, &[one_row("p", "p2", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), at)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if a[0].behind), "a loading door's row of t since: behind");
+        assert_eq!(mark(&lake, "p2").await, None);
+        let at = s.next - 1;
+        let mut t_row = pack(&lake, &[one_row("t", "t-checked", None)]).await?;
+        t_row.checked = true;
+        s.commit(t_row).await;
+        let mut f = pack(&lake, &[one_row("p", "p3", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), at)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if a[0].behind), "a checked row of t since: behind, as children says");
+        let mut f = pack(&lake, &[one_row("p", "p4", None)]).await?;
+        f.checked = true;
+        f.read = [("t".to_string(), at)].into();
+        assert!(matches!(s.commit(f).await, Outcome::Acks(a) if !a[0].behind), "the same read of t: in, a checked row is not in its read");
+        // (in one batch: a child's row before the look, then after it)
+        let at = s.next - 1;
+        let mut t_row = pack(&lake, &[one_row("t", "t-batch", None)]).await?;
+        t_row.checked = true;
+        let mut f = pack(&lake, &[one_row("p", "p5", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), at)].into();
+        let outs = s.commit_all(vec![t_row, f]).await;
+        assert!(matches!(&outs[1], Outcome::Acks(a) if a[0].behind), "a row of t before it in the batch: behind");
+        let now = s.next - 1;
+        let mut f = pack(&lake, &[one_row("p", "p6", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), now)].into();
+        let mut t_row = pack(&lake, &[one_row("t", "t-after", None)]).await?;
+        t_row.checked = true;
+        let outs = s.commit_all(vec![f, t_row]).await;
+        assert!(matches!(&outs[0], Outcome::Acks(a) if !a[0].behind), "read at the new number, before the row: in");
+        done(lake, dir).await
+    }
+
+    /// A flush whose children look is read at the number the sequencer started from: a number below its first commit's, less
+    /// one, is behind (`Flush::children`'s check is `Flush::read`'s); the one at it is in.
+    #[tokio::test]
+    async fn a_look_in_a_child_before_this_leaders_first_commit_goes_back() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        lake.cat.commit(vec![("n".into(), json(&50u64))], &[]).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let mut f = pack(&lake, &[one_row("p", "f1", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), 48)].into();
+        assert!(matches!(&seq.submit(f).await?, Outcome::Acks(a) if a[0].behind), "read at 48, before 50: behind");
+        let mut f = pack(&lake, &[one_row("p", "f2", None)]).await?;
+        f.checked = true;
+        f.children = [("t".to_string(), 49)].into();
+        assert!(matches!(&seq.submit(f).await?, Outcome::Acks(a) if !a[0].behind), "read at 49: in");
+        done(lake, dir).await
+    }
+
     /// A mark goes at its window's end (its commit plus `kept_ms`), and only then: its key is what says when.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mark_goes_once_its_window_is_up() -> Result<()> {
@@ -1544,7 +1765,7 @@ mod log {
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
             let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None, keys: None };
-            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None }], ..Default::default() }
+            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None, parents: Default::default() }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
         for rounds in 0..2 {
@@ -2420,7 +2641,7 @@ mod store {
         assert!(writer.cat.snapshot(7).await?, "the leader's first");
         assert!(!writer.cat.snapshot(7).await?, "nothing changed since");
         let store = writer.store.clone();
-        let opened = || crate::kv::snapshot::opened(&store, |mark| crate::kv::slate::log_after(store.clone(), mark));
+        let opened = || crate::kv::snapshot::opened(&store);
         let all = || b"".to_vec()..vec![0xff];
         let whole = writer.cat.kv.scan_whole(all()).await?;
         assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));

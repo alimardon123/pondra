@@ -608,7 +608,7 @@ impl Upsert {
         let own: &[String] = if on.is_empty() { &meta.key } else { on };
         let mut sets: Vec<Vec<String>> = Some(own.to_vec()).filter(|c| !c.is_empty()).into_iter().collect();
         if on.is_empty() && self.update.is_none() {
-            sets.extend(meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::table_record::Kind::Unique).map(|c| c.columns.clone()));
+            sets.extend(meta.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| c.columns.clone()));
         }
         ensure!(!sets.is_empty() || self.update.is_none(), "INSERT … ON CONFLICT: name the columns a conflict is on (ON CONFLICT (id) …), or give {target} a PRIMARY KEY");
         Ok(sets)
@@ -1096,10 +1096,9 @@ async fn select(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, Stri
     select_as(lake, meta, Some(set).filter(|s| !s.is_empty()), None, rest, upto, &q(table.rsplit('.').next().unwrap_or(table)), scope, most).await
 }
 
-/// One query of a change: target rows (old versions: `a`'s columns), and their new versions
-/// (`set`) or new rows (`insert`: values for the table's columns). `most`: as `rows_of` says.
-#[allow(clippy::too_many_arguments)]
-async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+/// The text of one query of a change: target rows (old versions: `a`'s columns), and their new versions (`set`) or new rows
+/// (`insert`: values for the table's columns), from `rest`.
+fn chosen(meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, a: &str) -> String {
     let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
     let mut items = vec![];
     if insert.is_none() {
@@ -1117,24 +1116,62 @@ async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)
     if let Some(values) = insert {
         items.extend(cols.iter().zip(values).map(|(c, v)| format!("({}) AS {}", crate::rules::rows::value(meta, c, v), q(&format!("__n_{c}")))));
     }
-    let sql = format!("SELECT {} {rest}", items.join(", "));
+    format!("SELECT {} {rest}", items.join(", "))
+}
+
+/// One query of a change: target rows (old versions: `a`'s columns), and their new versions
+/// (`set`) or new rows (`insert`: values for the table's columns). `most`: as `rows_of` says.
+#[allow(clippy::too_many_arguments)]
+async fn select_as(lake: &Lake, meta: &TableMeta, set: Option<&[(String, String)]>, insert: Option<&[String]>, rest: &str, upto: u64, a: &str, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let sql = chosen(meta, set, insert, rest, a);
     let ctx = session(lake, &sql, upto, scope).await?;
-    let planned = crate::engine::sql(&ctx, &crate::asof::as_of(&sql)?).await?;
+    read_rows(&ctx, &sql, meta, (set.is_some(), insert.is_some()), most, None).await
+}
+
+/// A change read more than the room it was given (`named_rows`); its caller says it in its own words.
+#[derive(Debug)]
+pub(crate) struct Full;
+
+impl std::fmt::Display for Full {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a change read more than the room it was given") }
+}
+
+impl std::error::Error for Full {}
+
+/// The rows of a query `sql` (as `chosen` wrote it) in `ctx`, as old and new versions. `most`: as `rows_of` says; `room`: the most
+/// bytes they may take in memory (`named_rows`: a cascade's rows wait in its transaction, so a cascade stops at the room it has).
+#[allow(clippy::too_many_arguments)]
+async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &TableMeta, (set, insert): (bool, bool), most: Option<usize>, room: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let planned = crate::engine::sql(ctx, &crate::asof::as_of(sql)?).await?;
     draws_apart(planned.logical_plan())?;
-    let (mut found, mut batches, mut rows) = (planned.execute_stream().await?, vec![], 0);
+    let (mut found, mut batches, mut rows, mut held) = (planned.execute_stream().await?, vec![], 0, 0usize);
     while let Some(b) = found.next().await {
         batches.push(b?);
         rows += batches.last().map_or(0, RecordBatch::num_rows);
+        held += batches.last().map_or(0, RecordBatch::get_array_memory_size);
         if most.is_some_and(|most| rows > most) {
             return Err(crate::locks::Wide.into()); // (its query stops here, however many more rows it would find)
+        }
+        if room.is_some_and(|room| held > room) {
+            return Err(Full.into());
         }
     }
     let Some(first) = batches.first() else { return Ok((vec![], vec![])) };
     let all = concat_batches(&first.schema(), &batches)?;
-    let all = crate::zones::given(all, crate::write::zone_of(&ctx).as_deref())?; // (a SET's text for a TIMESTAMPTZ, in the session's zone)
-    let old = if insert.is_none() { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
-    let new = if set.is_some() || insert.is_some() { vec![part(&all, meta, "__n_", insert.is_none())?] } else { vec![] };
+    let all = crate::zones::given(all, crate::write::zone_of(ctx).as_deref())?; // (a SET's text for a TIMESTAMPTZ, in the session's zone)
+    let old = if !insert { vec![part(&all, meta, "__o_", true)?] } else { vec![] };
+    let new = if set || insert { vec![part(&all, meta, "__n_", !insert)?] } else { vec![] };
     Ok((old, new))
+}
+
+/// The rows of `table` that name one of `keys` (`on`: the join of its rows `t` to them, `n`), and with `set` their new versions, as of
+/// `upto`: what an action of a FOREIGN KEY changes (`links::follow`). Every row, granted or not: the table's owner said the action.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
+    let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
+    ctx.register_batch("__pondra_keys", keys.clone())?;
+    read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await
 }
 
 /// The table's columns from the query's `prefix` ones, cast to their types as every write casts them
@@ -1623,24 +1660,40 @@ async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[Stri
 #[allow(clippy::too_many_arguments)]
 async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>, read: Option<u64>, (old, new): (Vec<RecordBatch>, Vec<RecordBatch>), job: &str, plain: bool, looked: Looked, (found, made_for): (Expected, Option<&Arc<crate::rules::Table>>), by: Option<&crate::log::By>) -> Result<Value> {
     let producer = format!("sql:{job}");
+    // (the keys it takes from a table that enforced FOREIGN KEYs name: refused while a row names one)
+    let own: crate::links::Own = match meta.kept_for.is_some() && old.iter().any(|b| b.num_rows() > 0) {
+        true => [(table.to_string(), crate::links::as_kept(meta, &old, &new)?)].into(),
+        false => crate::links::Own::new(),
+    };
     let (mut pending, (replaced, added, inserted)) = appends(lake, seq, table, meta, old, new, &producer, plain, looked, made_for, by).await?;
     carry(&mut pending, table, meta, &producer, crate::views::table_checked(meta, table, &producer, &found)?, by)?;
+    read_at(&mut pending, table, found.parents.clone());
     if pending.is_empty() {
         return Ok(j!({"rows": 0}));
     }
-    let as_of = |at: Option<u64>| With { read: at.map(|at| (table.to_string(), at)).into_iter().collect(), ..Default::default() };
-    let mut outcome = submit_with(lake, seq, &pending, &as_of(read)).await?;
-    if let (true, Some(at)) = (overtaken(&outcome), read) {
+    let let_go = crate::links::LetGo::of(lake, own, &[], &Default::default()).await?;
+    let seen = lake.visible();
+    let_go.check(lake, seen, &Default::default()).await?;
+    let as_of = |at: Option<u64>, seen: u64| With { read: at.map(|at| (table.to_string(), at)).into_iter().collect(), children: let_go.read(seen), lets_go: let_go.parents(), ..Default::default() };
+    let mut outcome = submit_with(lake, seq, &pending, &as_of(read, seen)).await?;
+    if overtaken(&outcome) && (read.is_some() || !let_go.is_empty()) {
         // (the rows that came are of other keys nearly always, and the change stands as if made before them: written with the
-        // doors' next ones waiting, no longer than this look and its commit. A stop that waited for it stops it here)
+        // doors' next ones waiting, no longer than this look and its commit. A stop that waited for it stops it here. Or rows came
+        // into a child that a look for a key's rows reads from the log, which sends the change back to look again)
         crate::landing::goes_on().await;
-        let _paused = seq.pause(&[table.to_string()]).await?;
+        let _paused = seq.pause(&[vec![table.to_string()], let_go.children()].concat()).await?;
         let now = lake.visible();
-        let mine = pending.iter().filter(|a| a.table == table).map(|a| &a.batch);
-        if meta.key.is_empty() || crate::txn::written_since(lake, table, &meta.logical_ref(), at, mine).await? {
-            return Err(Overtaken(table.to_string()).into());
+        if let Some(at) = read {
+            let mine = pending.iter().filter(|a| a.table == table).map(|a| &a.batch);
+            if meta.key.is_empty() || crate::txn::written_since(lake, table, &meta.logical_ref(), at, mine).await? {
+                return Err(Overtaken(table.to_string()).into());
+            }
         }
-        outcome = submit_with(lake, seq, &pending, &as_of(Some(now))).await?;
+        let_go.check(lake, now, &let_go.marks(seen)).await?;
+        outcome = submit_with(lake, seq, &pending, &as_of(read.map(|_| now), now)).await?;
+    }
+    if sent_back(&outcome) {
+        return Err(Overtaken(table.to_string()).into()); // (a parent let a key go since the rows read it: `run_locked_body` works it out once more)
     }
     Ok(match landed(&outcome, || format!("could not serialize the change of {table}: the table changed as it was written. Run it again"))? {
         false => j!({"rows": replaced + inserted, "updated": added - inserted, "deleted": replaced + inserted - added, "inserted": inserted}),
@@ -1650,6 +1703,9 @@ async fn commit(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<TableMeta>
 
 /// Did a loading door's rows come into a table this flush's checks read, so that none of it was written (`Flush::read`)?
 pub(crate) fn overtaken(outcome: &Outcome) -> bool { matches!(outcome, Outcome::Acks(acks) if acks.iter().any(|a| a.behind)) }
+
+/// Were its rows sent back, as a parent let a key go since they looked (`Ack::stale`)?
+pub(crate) fn sent_back(outcome: &Outcome) -> bool { matches!(outcome, Outcome::Acks(acks) if acks.iter().any(|a| a.stale)) }
 
 /// What the sequencer said of a change's flush, which it writes whole or not at all (`Flush::checked`): written now (false), or
 /// in already, by an earlier send of it (true). Else none of it was written, and it says so: a table it writes went, moved a
@@ -1681,6 +1737,10 @@ pub struct With {
     pub swaps: Vec<(String, String)>,
     /// The tables whose rows its checks read, and the commit they read each at (`Flush::read`).
     pub read: BTreeMap<String, u64>,
+    /// What it looked in for rows that name a key it takes away, and the tables it takes one from (`links`: `Flush::children`,
+    /// `Flush::lets_go`).
+    pub children: BTreeMap<String, u64>,
+    pub lets_go: Vec<String>,
 }
 
 /// `submit`, with what a transaction's commit writes beside its rows.
@@ -1705,9 +1765,9 @@ async fn queue_with_body(lake: &Lake, seq: &Sequencer, pending: &[Append], with:
     // (its rows met the UNIQUE constraints: `appends`. A write to a table GROUP BY views join holds their sources' appends
     // before it is packed, M18b2)
     let hold = crate::views::holding(lake, seq, pending).await?;
-    let With { defined, puts, deletes, swaps, read } = with;
+    let With { defined, puts, deletes, swaps, read, children, lets_go } = with;
     let flush = crate::log::pack_as(lake, pending, defined).await?;
-    seq.enqueue(crate::log::Flush { checked: true, defined: defined.clone(), puts: puts.clone(), deletes: deletes.clone(), swaps: swaps.clone(), read: read.clone(), hold, ..flush }).await
+    seq.enqueue(crate::log::Flush { checked: true, defined: defined.clone(), puts: puts.clone(), deletes: deletes.clone(), swaps: swaps.clone(), read: read.clone(), children: children.clone(), lets_go: lets_go.clone(), hold, ..flush }).await
 }
 
 /// A change of `table` as appends, stamped (producer `{producer}` and `{producer}:deleted`, seq 1):
@@ -1790,6 +1850,13 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
         a.followed = Some(std::iter::once(Ok((table.to_string(), kept))).chain(back.map(|b| Ok((sys::deleted(table), as_deleted(&b)?)))).collect::<Result<_>>()?);
     }
     Ok((pending, (replaced, added, inserted)))
+}
+
+/// The parents a leader's own rows of `table` read as of (`found.parents`): their append says so, as a node's rows do (`Part::parents`).
+pub(crate) fn read_at(pending: &mut [Append], table: &str, parents: BTreeMap<String, u64>) {
+    if let Some(a) = pending.iter_mut().find(|a| a.table == table) {
+        a.rules = crate::log::Against::read_at(parents);
+    }
 }
 
 /// A change's appends (`pending`, as `appends` made them) with the rows its checks' findings make (`also`: `views::table_checked`),
@@ -2328,7 +2395,7 @@ mod tests {
         let key = crate::store::table_key("s");
         let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
         let references = Some(("s".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into() }];
+        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into(), held: Default::default() }];
         lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await.unwrap();
         let meta = Arc::new(lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap());
         let rules = meta.rules().unwrap();
@@ -2478,7 +2545,7 @@ mod tests {
     fn a_conflicts_constraint_is_the_columns_it_is_on() {
         use crate::table_record::{Constraint, Kind};
         let mut k = table(&["id"], &["id", "v", "w"]);
-        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new() };
+        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new(), held: Default::default() };
         k.constraints = vec![named("One V", Kind::Unique, false), named("v_idx", Kind::Unique, true), named("up", Kind::ForeignKey, false)];
         k.checks = vec![("small".into(), "w < 9".into())];
         let on = |k: &TableMeta, name: &str| {

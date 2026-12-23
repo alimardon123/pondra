@@ -3911,7 +3911,8 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
     let rows = |n: u64| Size { rows: n, ..Default::default() };
     Some(match plan {
         LogicalPlan::TableScan(s) => {
-            let stats = datafusion::datasource::source_as_provider(&s.source).ok()?.statistics()?;
+            let table = datafusion::datasource::source_as_provider(&s.source).ok()?;
+            let stats = table.statistics()?;
             // `column_statistics` covers the table's own schema, not the columns this scan reads.
             let columns = || s.source.schema().fields().iter().zip(&stats.column_statistics).map(|(f, c)| (f.name().clone(), c)).collect::<Vec<_>>();
             let distinct = columns().into_iter().filter_map(|(f, c)| Some((f, *c.distinct_count.get_value()? as u64))).collect();
@@ -3936,7 +3937,18 @@ fn size(plan: &LogicalPlan) -> Option<Size> {
         LogicalPlan::Aggregate(a) => groups(&size(&a.input)?),
         LogicalPlan::Distinct(datafusion::logical_expr::Distinct::All(input)) => groups(&size(input)?),
         LogicalPlan::Distinct(datafusion::logical_expr::Distinct::On(d)) => groups(&size(&d.input)?),
-        LogicalPlan::Union(u) => rows(u.inputs.iter().map(|i| Some(size(i)?.rows)).sum::<Option<u64>>()?),
+        // (each column's values: those of each input, by place, an input that can't tell counting a value a row. A table with one
+        // changed row beside it still has its 25 nations)
+        LogicalPlan::Union(u) => {
+            let parts = u.inputs.iter().map(|i| Some((i.schema(), size(i)?))).collect::<Option<Vec<_>>>()?;
+            let values = |at: usize| {
+                let of = |(schema, s): &(&datafusion::common::DFSchemaRef, Size)| s.distinct.get(schema.field(at).name()).copied();
+                parts.iter().any(|p| of(p).is_some()).then(|| parts.iter().map(|p| of(p).unwrap_or(p.1.rows)).sum::<u64>())
+            };
+            let distinct = u.schema.fields().iter().enumerate().filter_map(|(at, f)| Some((f.name().clone(), values(at)?))).collect();
+            let all = rows(parts.iter().map(|(_, s)| s.rows).sum());
+            Size { distinct, ..all.clone() }.cut(all.rows)
+        }
         LogicalPlan::Join(j) if matches!(j.join_type, JoinType::LeftSemi | JoinType::RightSemi) => {
             let (kept, set) = if j.join_type == JoinType::LeftSemi { (size(&j.left)?, size(&j.right)?) } else { (size(&j.right)?, size(&j.left)?) };
             kept.cut(kept.rows.min(set.rows)) // (a set of keys keeps at most a row for each, of a table with one row a key)

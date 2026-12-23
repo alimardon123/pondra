@@ -296,7 +296,8 @@ class Train:
         train's, and it waits for main's next run. A job that fails in the train alone is the train's, judged now.
         Main's next run comes with a landing, and none comes while the train waits, so a red run of main's older than
         the cut is started again, once: green, the train is judged; red again, main needs a fix of its own (`mend`)."""
-        runs = self.runs()
+        # (not the night's, which builds macOS and Windows alone and tests nothing the train did)
+        runs = [r for r in self.runs() if r["event"] != "schedule"]
         ran = next((r for r in runs if self.ours(r) and r["head_branch"] == "main" and r["status"] == "completed"
                     and r["conclusion"] not in ("cancelled", "skipped")), None)
         if ran is None or not set(failed) <= set(self.failed_jobs(ran["id"])):

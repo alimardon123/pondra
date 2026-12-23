@@ -58,7 +58,7 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 **label**, inside a type: one value an enum type allows. Other products call it enum value.
 
-**link**, inside a table, view, materialized view: FOREIGN KEY … NOT ENFORCED: a fact that one table's rows name another's. Other products call it foreign key, relationship, reference.
+**link**, inside a table, view, materialized view: FOREIGN KEY: one table's rows name another's, held as Postgres holds it, or only counted when said NOT ENFORCED (a view's is a fact). Other products call it foreign key, relationship, reference.
 
 **measure**, inside a view: an aggregate a view keeps, worked out at each query's own grain: MEASURE(m). Other products call it metric, KPI, semantic model, calculated measure.
 

@@ -15,6 +15,7 @@ use super::{Column, Table};
 // ---------------------------------------------------------------- constraints (`constraints.rs`)
 
 pub use crate::table_record::{Constraint, Kind};
+use crate::table_record::{Action, Defer, Held};
 
 
 /// Does `c` declare a FOREIGN KEY, a column's or the table's?
@@ -64,7 +65,7 @@ fn constraints_beside(c: &ast::CreateTable, table: &str, links: &[(String, crate
     // (one named here goes past the FOREIGN KEYs' given names too)
     let written: HashSet<String> = out.iter().filter(|(named, k)| *named && k.kind == Kind::ForeignKey).map(|(_, k)| k.name.clone()).collect();
     for (named, k) in out.iter_mut() {
-        let index = an_index(k);
+        let index = k.is_checked_unique();
         match (*named, names.get(&k.name)) {
             (true, Some(other)) => return Err(name_taken(table, &k.name, index && *other)),
             (true, None) => {}
@@ -75,11 +76,8 @@ fn constraints_beside(c: &ast::CreateTable, table: &str, links: &[(String, crate
     Ok(out.into_iter().map(|(_, k)| k).collect())
 }
 
-/// Is `k` an index in Postgres, as a table's key is, whose name is a relation's: an enforced UNIQUE.
-pub fn an_index(k: &Constraint) -> bool { k.enforced && k.kind == Kind::Unique }
-
 /// Why a constraint of `table` can't be named `name`, which another of its constraints has, in Postgres's words. `indexes`: both
-/// are an index there (`an_index`, a key).
+/// are an index there (`is_checked_unique`, a key).
 pub fn name_taken(table: &str, name: &str, indexes: bool) -> anyhow::Error {
     match indexes {
         true => crate::codes::coded("42P07", format!("relation \"{name}\" already exists")),
@@ -114,27 +112,26 @@ fn unique(name: Option<String>, columns: Vec<String>, u: &ast::UniqueConstraint,
         return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default; write plain UNIQUE"));
     }
     deferred(&u.characteristics)?;
-    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, index: false, id: String::new() })
+    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, index: false, id: String::new(), held: Default::default() })
 }
 
 /// A FOREIGN KEY as its statement says it. Said NOT ENFORCED, it is a link on a table (`links` Some: checked on each write,
-/// Keep unless its ON VIOLATION says otherwise: `said`) and a fact on a view (`links` None).
+/// Keep unless its ON VIOLATION says otherwise: `said`) and a fact on a view (`links` None). Not said so, it is a table's
+/// enforced key, how it is held in `held`.
 fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstraint, table: &str, links: Option<&[(String, crate::rules::OnViolation)]>) -> Result<Constraint> {
     use crate::codes::coded;
     let refs = format!("REFERENCES {}", f.foreign_table);
-    if !informational(&f.characteristics) {
-        // (a feature not taken yet, not a fault: SQLSTATE 0A000, as the other "not taken" refusals)
-        let words = match links {
-            Some(_) => "a FOREIGN KEY is taken NOT ENFORCED: say so, and each write's new rows are checked against it (counted; ON VIOLATION DROP ROW leaves such a row out, ON VIOLATION FAIL refuses its write)",
-            None => "a view's FOREIGN KEY is a fact: say NOT ENFORCED",
-        };
-        return Err(coded("0A000", format!("{} {refs}: {words}", columns.join(", "))));
+    let told = informational(&f.characteristics); // (said NOT ENFORCED)
+    if links.is_none() && !told {
+        return Err(coded("0A000", format!("{} {refs}: a view's FOREIGN KEY is a fact: write NOT ENFORCED", columns.join(", "))));
     }
-    deferred(&f.characteristics)?;
-    // (nothing cascades from a key Pondra doesn't enforce; Postgres takes these and never runs them: L6's rule 2)
-    for (when, action) in [("DELETE", &f.on_delete), ("UPDATE", &f.on_update)] {
-        if let Some(a) = action.as_ref().filter(|a| !matches!(a, ast::ReferentialAction::NoAction | ast::ReferentialAction::Restrict)) {
-            return Err(coded("0A000", format!("ON {when} {a}: nothing cascades from a key Pondra doesn't enforce; write ON {when} NO ACTION, or leave it out")));
+    if told {
+        deferred(&f.characteristics)?;
+        // (nothing cascades from a key Pondra doesn't enforce; Postgres takes these and never runs them: L6's rule 2)
+        for (when, action) in [("DELETE", &f.on_delete), ("UPDATE", &f.on_update)] {
+            if let Some(a) = action.as_ref().filter(|a| !matches!(a, ast::ReferentialAction::NoAction | ast::ReferentialAction::Restrict)) {
+                return Err(coded("0A000", format!("ON {when} {a}: nothing cascades from a key Pondra doesn't enforce; write ON {when} NO ACTION, or leave it out")));
+            }
         }
     }
     if matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Partial)) {
@@ -142,9 +139,39 @@ fn foreign(name: Option<String>, columns: Vec<String>, f: &ast::ForeignKeyConstr
     }
     let full = matches!(f.match_kind, Some(ast::ConstraintReferenceMatchKind::Full)); // (L6's rule 3)
     // (its ON VIOLATION by the name its text gives, before any default name is made: another FOREIGN KEY's can't take it, D2)
-    let on = links.map(|l| said(name.as_deref(), l));
     let to = (crate::text::object(&f.foreign_table), f.referred_columns.iter().map(crate::text::ident).collect());
-    Ok(Constraint { on, full, ..fact(name, Kind::ForeignKey, columns, Some(to), table) })
+    if told {
+        let on = links.map(|l| said(name.as_deref(), l));
+        return Ok(Constraint { on, full, ..fact(name, Kind::ForeignKey, columns, Some(to), table) });
+    }
+    let held = Held { on_delete: action_of(f.on_delete.as_ref()), on_update: action_of(f.on_update.as_ref()), defer: defer_of(&f.characteristics)?, unproven: false };
+    Ok(Constraint { enforced: true, on: Some(crate::rules::OnViolation::Fail), full, held, ..fact(name, Kind::ForeignKey, columns, Some(to), table) })
+}
+
+/// What a FOREIGN KEY's ON DELETE or ON UPDATE says a parent's change does (none said: NO ACTION, as Postgres).
+fn action_of(a: Option<&ast::ReferentialAction>) -> Action {
+    match a {
+        Some(ast::ReferentialAction::Restrict) => Action::Restrict,
+        Some(ast::ReferentialAction::Cascade) => Action::Cascade,
+        Some(ast::ReferentialAction::SetNull) => Action::SetNull,
+        Some(ast::ReferentialAction::SetDefault) => Action::SetDefault,
+        _ => Action::NoAction,
+    }
+}
+
+/// When an enforced FOREIGN KEY is checked, as its characteristics say: INITIALLY DEFERRED (which needs DEFERRABLE, and
+/// makes it so), DEFERRABLE alone (checked at each statement unless said deferred), or neither (checked at each statement).
+fn defer_of(c: &Option<ast::ConstraintCharacteristics>) -> Result<Defer> {
+    let (deferrable, initially) = match c {
+        Some(c) => (c.deferrable, c.initially.as_ref()),
+        None => (None, None),
+    };
+    match (deferrable, initially) {
+        (Some(false), Some(ast::DeferrableInitial::Deferred)) => Err(crate::codes::coded("42601", "constraint declared INITIALLY DEFERRED must be DEFERRABLE")),
+        (_, Some(ast::DeferrableInitial::Deferred)) => Ok(Defer::Deferred),
+        (Some(true), _) => Ok(Defer::Immediate),
+        _ => Ok(Defer::Never),
+    }
 }
 
 /// What the FOREIGN KEY named `name` (as its text names it) does with a row that breaks it: what its ON VIOLATION said
@@ -161,10 +188,10 @@ fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Opti
         Kind::PrimaryKey => format!("{table}_pkey"),
         _ => fk_name(table, &columns),
     });
-    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, index: false, id: String::new() }
+    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default() }
 }
 
-/// Refuses a constraint said DEFERRABLE, a key too: none is, which `SET CONSTRAINTS` goes by.
+/// Refuses a constraint said DEFERRABLE, a key too: only a FOREIGN KEY Pondra enforces is, which `SET CONSTRAINTS` goes by.
 pub(crate) fn deferred(c: &Option<ast::ConstraintCharacteristics>) -> Result<()> {
     match c {
         Some(c) if c.deferrable == Some(true) => Err(crate::codes::coded("0A000", "DEFERRABLE: a constraint is checked at each statement; leave it out, as it is by default")),
@@ -199,6 +226,10 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
     if !d.expect.is_empty() {
         // (a page's table: its writes don't yet carry what such checks find, so nothing would count or keep their rows)
         return Err(crate::codes::coded("0A000", format!("{}: EXPECT and ON VIOLATION DROP ROW checks are a node's table's for now", c.name)));
+    }
+    if let Some(k) = d.constraints.iter().find(|k| k.is_held_link()) {
+        // (its writes look in no other table)
+        return Err(crate::codes::coded("0A000", format!("{}: a FOREIGN KEY Pondra enforces is a node's table's for now: write it on a node, or write NOT ENFORCED, which keeps {} as a fact", c.name, k.name)));
     }
     if let Some(k) = d.constraints.iter().find(|k| matches!(k.on, Some(crate::rules::OnViolation::Drop | crate::rules::OnViolation::Fail))) {
         // (a page's writes check no link: `links` stays empty below; NOT ENFORCED alone is a fact a page takes)
@@ -252,7 +283,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         key: d.key.clone(),
         key_name: d.key_name.clone(),
         key_checked: d.keyed(),
-        unique: d.constraints.iter().filter(|c| c.enforced && c.kind == Kind::Unique).map(|c| (c.name.clone(), c.columns.clone())).collect(),
+        unique: d.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| (c.name.clone(), c.columns.clone())).collect(),
         checks: d.checks.clone(),
         expect: vec![], // (refused above while a temporary table's writes don't carry what they find)
         mapped: false,
@@ -260,6 +291,7 @@ pub fn table_of(c: &ast::CreateTable, schema: &datafusion::arrow::datatypes::Sch
         planned_expect: Default::default(),
         links: vec![],
         filled: None,
+        kept_for: None,
     })
 }
 
@@ -1019,6 +1051,27 @@ fn added_alone(w: &Words, table: &str, mut k: usize) -> Result<Option<Listed>> {
     Ok(None)
 }
 
+/// A FOREIGN KEY's column list after SET NULL or SET DEFAULT (`ON DELETE SET NULL (a)`), which sqlparser doesn't read (42601): refused
+/// by name, as Pondra has no list on a key's action yet. Postgres takes one after ON DELETE only; the rest is left out, and every
+/// column of the key is set.
+fn refused_column_lists(sql: &str) -> Result<()> {
+    use datafusion::sql::sqlparser::tokenizer::Token;
+    let Some(w) = Words::of(sql) else { return Ok(()) };
+    for k in 0..w.len() {
+        let action = w.word(k + 3);
+        if w.word(k) != "ON" || w.word(k + 2) != "SET" || !matches!(action.as_str(), "NULL" | "DEFAULT") || !w.is(k + 4, Token::LParen) {
+            continue;
+        }
+        let set = format!("SET {action}");
+        match w.word(k + 1).as_str() {
+            "DELETE" => return Err(crate::codes::coded("0A000", format!("ON DELETE {set} (…): a list of columns isn't taken yet: leave it out, and every column of the key is set"))),
+            "UPDATE" => return Err(crate::codes::coded("0A000", format!("a column list with {set} is only supported for ON DELETE actions"))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A CREATE TABLE's or an ALTER TABLE … ADD's checks that keep (`EXPECT (…)`) or leave out (`CHECK (…) ON VIOLATION DROP
 /// ROW`) a row, which sqlparser doesn't read: taken out of the text, from the table's list or a column's definition, and
 /// given back (`Listed`). None for every other statement, at the cost of a look at its head and one case-blind scan of its
@@ -1027,7 +1080,12 @@ pub fn listed(sql: &str) -> Result<Option<Listed>> {
     use crate::rules::{Expect, OnViolation};
     use datafusion::sql::sqlparser::tokenizer::Token;
     let head = crate::text::first_word(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
-    if !(head.eq_ignore_ascii_case("create") || head.eq_ignore_ascii_case("alter")) || !(crate::text::contains_ci(sql, "expect") || crate::text::contains_ci(sql, "violation")) {
+    let creates = head.eq_ignore_ascii_case("create") || head.eq_ignore_ascii_case("alter");
+    // (a column list after a FOREIGN KEY's SET NULL or SET DEFAULT is read as words here, before the early return: sqlparser doesn't read it)
+    if creates && crate::text::contains_ci(sql, "references") {
+        refused_column_lists(sql)?;
+    }
+    if !creates || !(crate::text::contains_ci(sql, "expect") || crate::text::contains_ci(sql, "violation")) {
         return Ok(None);
     }
     let Some(w) = Words::of(sql) else { return Ok(None) };
@@ -1319,9 +1377,8 @@ mod tests {
     }
 
     /// Statements the node refuses, each with the SQLSTATE and the words its refusal has.
-    const REFUSED: [(&str, &str, &str); 33] = [
+    const REFUSED: [(&str, &str, &str); 32] = [
         ("CREATE TABLE t (a INT) ON COMMIT DELETE ROWS", "42P16", "ON COMMIT can only be used on temporary tables"),
-        ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x))", "0A000", "a FOREIGN KEY is taken NOT ENFORCED"),
         ("CREATE TABLE t (a INT GENERATED ALWAYS AS (a * 2) STORED)", "0A000", "generated columns come after 1.0"),
         ("CREATE TABLE t (a INT, UNIQUE (a) DEFERRABLE)", "0A000", "DEFERRABLE: a constraint is checked at each statement"),
         ("CREATE TABLE t (a INT, UNIQUE NULLS NOT DISTINCT (a))", "0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet"),
@@ -1637,7 +1694,7 @@ mod tests {
     }
 
     /// `ALTER TABLE t ADD … FOREIGN KEY … NOT ENFORCED ON VIOLATION …` is the change itself, its ON VIOLATION on the one
-    /// constraint it adds; without one it is a link that keeps its rows; ON DELETE CASCADE is refused (0A000).
+    /// constraint it adds; without one it is a link that keeps its rows; ON DELETE CASCADE is refused (0A000) only as NOT ENFORCED.
     #[test]
     fn an_alter_adds_a_link_as_its_words_say() {
         use crate::constraints::Change;
@@ -1650,7 +1707,7 @@ mod tests {
         let (_, c) = change("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED");
         assert!(matches!(c, Change::Add(k, false) if k.name == "t_c_fkey" && k.on == Some(Keep)));
         let Some(Stmt::Refused(code, _)) = crate::write::parse("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) ON DELETE CASCADE NOT ENFORCED") else { panic!("refused") };
-        assert_eq!(code, "0A000");
+        assert_eq!(code, "0A000"); // (NOT ENFORCED: nothing cascades, whatever the action)
         let e = listed("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL, ADD COLUMN b INT").unwrap_err();
         assert!(format!("{e:#}").contains("one change"), "{e:#}");
     }
@@ -1660,7 +1717,7 @@ mod tests {
     #[test]
     fn a_links_clause_is_written_back_and_read_again() {
         use crate::rules::OnViolation::{Drop, Fail, Keep};
-        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, index: false, id: "x".into() };
+        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, index: false, id: "x".into(), held: Default::default() };
         let k = link(Some(Drop));
         assert_eq!(k.sql(&crate::objects::ident), "CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED ON VIOLATION DROP ROW");
         assert_eq!(k.def(&crate::objects::ident), "FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED");
@@ -1670,6 +1727,87 @@ mod tests {
             let read = declared(&create(&format!("CREATE TABLE t (shop INT, {written})"))).unwrap().constraints;
             assert_eq!(read, [Constraint { id: String::new(), on: on.or(Some(Keep)), ..k }], "{written}");
         }
+    }
+
+    /// An enforced FOREIGN KEY is read into `held` by `foreign` itself: each action on each side,
+    /// each way of saying when it is checked, MATCH FULL and all of them; `sql` writes it back and it reads the same again.
+    #[test]
+    fn an_enforced_key_is_read_into_held_and_read_again() {
+        use crate::table_record::{Action::*, Defer, Held};
+        let held = |on_delete, on_update, defer| Held { on_delete, on_update, defer, unproven: false };
+        let cases = [
+            ("", false, held(NoAction, NoAction, Defer::Never)),
+            ("ON DELETE NO ACTION", false, held(NoAction, NoAction, Defer::Never)),
+            ("ON DELETE RESTRICT", false, held(Restrict, NoAction, Defer::Never)),
+            ("ON DELETE CASCADE", false, held(Cascade, NoAction, Defer::Never)),
+            ("ON DELETE SET NULL", false, held(SetNull, NoAction, Defer::Never)),
+            ("ON DELETE SET DEFAULT", false, held(SetDefault, NoAction, Defer::Never)),
+            ("ON UPDATE RESTRICT", false, held(NoAction, Restrict, Defer::Never)),
+            ("ON UPDATE CASCADE", false, held(NoAction, Cascade, Defer::Never)),
+            ("ON UPDATE SET NULL", false, held(NoAction, SetNull, Defer::Never)),
+            ("ON UPDATE SET DEFAULT", false, held(NoAction, SetDefault, Defer::Never)),
+            ("DEFERRABLE", false, held(NoAction, NoAction, Defer::Immediate)),
+            ("DEFERRABLE INITIALLY IMMEDIATE", false, held(NoAction, NoAction, Defer::Immediate)),
+            ("INITIALLY IMMEDIATE", false, held(NoAction, NoAction, Defer::Never)),
+            ("NOT DEFERRABLE", false, held(NoAction, NoAction, Defer::Never)),
+            ("INITIALLY DEFERRED", false, held(NoAction, NoAction, Defer::Deferred)),
+            ("DEFERRABLE INITIALLY DEFERRED", false, held(NoAction, NoAction, Defer::Deferred)),
+            ("MATCH FULL", true, held(NoAction, NoAction, Defer::Never)),
+            ("MATCH FULL ON DELETE CASCADE ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED", true, held(Cascade, SetNull, Defer::Deferred)),
+        ];
+        for (tail, full, want) in cases {
+            let k = enforced_key(&format!("CREATE TABLE t (a INT, b INT, FOREIGN KEY (a, b) REFERENCES s (x, y) {tail})")).unwrap_or_else(|e| panic!("{tail}: {e:#}"));
+            assert_eq!((k.enforced, k.full, k.held), (true, full, want), "{tail}");
+            let written = k.sql(&crate::objects::ident);
+            let again = enforced_key(&format!("CREATE TABLE t (a INT, b INT, {written})")).unwrap_or_else(|e| panic!("{written}: {e:#}"));
+            assert_eq!(again, k, "{written}");
+        }
+        let both = enforced_key("CREATE TABLE t (a INT, b INT, FOREIGN KEY (a, b) REFERENCES s (x, y) INITIALLY DEFERRED NOT DEFERRABLE)");
+        assert_eq!(crate::codes::of(&both.err().expect("INITIALLY DEFERRED and NOT DEFERRABLE is refused")), "42601");
+    }
+
+    /// A FOREIGN KEY's column list after SET NULL or SET DEFAULT, which sqlparser doesn't read, is refused by name (0A000) before the
+    /// text is read for its checks: after ON DELETE with Postgres's words for a list, after ON UPDATE with Postgres's for SET NULL.
+    #[test]
+    fn a_column_list_after_an_action_is_refused_by_name() {
+        for (sql, words) in [
+            ("CREATE TABLE t (c INT REFERENCES p (id) ON DELETE SET NULL (c))", "ON DELETE SET NULL (…): a list of columns isn't taken yet"),
+            ("ALTER TABLE t ADD FOREIGN KEY (c) REFERENCES p (id) ON DELETE SET DEFAULT (c)", "ON DELETE SET DEFAULT (…): a list of columns isn't taken yet"),
+            ("CREATE TABLE t (c INT REFERENCES p (id) ON UPDATE SET NULL (c))", "a column list with SET NULL is only supported for ON DELETE actions"),
+        ] {
+            let e = listed(sql).unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+            assert!(crate::codes::words(&e).contains(words), "{sql}: {}", crate::codes::words(&e));
+        }
+    }
+
+    /// The enforced FOREIGN KEY a one-key `CREATE TABLE` says, as `foreign` reads it (no parent is looked for here).
+    fn enforced_key(sql: &str) -> Result<Constraint> {
+        let c = create(sql);
+        let ast::TableConstraint::ForeignKey(f) = &c.constraints[0] else { bail!("{sql}: not a FOREIGN KEY") };
+        foreign(None, vec!["a".into(), "b".into()], f, "t", Some(&[]))
+    }
+
+    /// A table's spec posted as JSON is held as its statement is: a FOREIGN KEY it says Pondra enforces, DEFERRABLE too, is made
+    /// with the `held` it says, and its entry says what `link_to` gives it. The key names its own table, so no sequencer is asked.
+    #[tokio::test]
+    async fn a_specs_enforced_foreign_key_is_held_as_its_statements_is() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-create-enforced-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let c = create("CREATE TABLE t (a INT PRIMARY KEY, b INT REFERENCES t (a) NOT ENFORCED)");
+        let spec = crate::write::create_spec(&c, &lake, false, &crate::auth::Principal::node().scope).await?;
+        let mut enforced: serde_json::Value = serde_json::from_str(&spec)?;
+        let mut key: Constraint = serde_json::from_value(enforced["constraints"][0].clone())?;
+        key.enforced = true;
+        key.held.defer = crate::table_record::Defer::Immediate;
+        enforced["constraints"][0] = serde_json::to_value(&key)?;
+        crate::write::create_table(&lake, "t", &enforced.to_string()).await?;
+        let made = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await?.expect("made");
+        let fk = made.constraints.iter().find(|k| k.kind == Kind::ForeignKey).expect("the key");
+        assert_eq!((fk.on, fk.held.defer, fk.held.unproven, made.kept_for.as_deref()), (Some(crate::rules::OnViolation::Fail), crate::table_record::Defer::Immediate, false, Some(fk.id.as_str())));
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(dir).ok();
+        Ok(())
     }
 
     /// MATCH FULL is taken: said, it is written back by `def` and `sql` (MATCH FULL after the key list, the parent quoted part
@@ -1697,11 +1835,15 @@ mod tests {
     /// A page takes a bare NOT ENFORCED FOREIGN KEY as a fact and keeps no link, and refuses one that checks its writes (0A000).
     #[test]
     fn a_page_takes_a_bare_link_and_refuses_one_that_checks() {
-        for sql in ["CREATE TABLE t (a INT, CONSTRAINT k FOREIGN KEY (a) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL)", "CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED ON VIOLATION DROP ROW)"] {
+        for (sql, words) in [
+            ("CREATE TABLE t (a INT, CONSTRAINT k FOREIGN KEY (a) REFERENCES p (id) NOT ENFORCED ON VIOLATION FAIL)", "a FOREIGN KEY's ON VIOLATION is a node's table's for now"),
+            ("CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED ON VIOLATION DROP ROW)", "a FOREIGN KEY's ON VIOLATION is a node's table's for now"),
+            ("CREATE TABLE t (a INT REFERENCES p (id))", "a FOREIGN KEY Pondra enforces is a node's table's for now"),
+        ] {
             let c = create(sql);
             let Err(e) = table_of(&c, &text_schema(&c), &|_| None) else { panic!("a page takes {sql}") };
             assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
-            assert!(crate::codes::words(&e).contains("a FOREIGN KEY's ON VIOLATION is a node's table's for now"), "{sql}: {e:#}");
+            assert!(crate::codes::words(&e).contains(words), "{sql}: {e:#}");
         }
         let c = create("CREATE TABLE t (a INT REFERENCES p (id) NOT ENFORCED)");
         assert!(table_of(&c, &text_schema(&c), &|_| None).unwrap().links.is_empty());

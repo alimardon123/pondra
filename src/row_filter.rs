@@ -112,8 +112,7 @@ pub fn kept(text: &str) -> Result<String> { Ok(crate::text::print(&parsed(text)?
 /// not upgraded yet read and sent.
 pub fn same(a: Option<&str>, b: Option<&str>) -> bool { a == b || a.zip(b).is_some_and(|(a, b)| kept(a).ok().zip(kept(b).ok()).is_some_and(|(a, b)| a == b)) }
 
-/// One condition, and nothing after it: names unquoted in lower case (as SQL reads them), a minus before a minus
-/// printed as one (`parsed::signed`: `- -1`'s print, `--1`, reads back as a comment), and its operators in parentheses where
+/// One condition, and nothing after it: names unquoted in lower case (as SQL reads them), and its operators in parentheses where
 /// Pondra's own SQL, which reads its print, would group them otherwise (`grouping::printable`).
 fn parsed(text: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
