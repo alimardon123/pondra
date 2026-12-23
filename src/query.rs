@@ -352,9 +352,13 @@ impl Tail {
         Some(t)
     }
 
-    /// The tail as it is kept at `most` bytes: its oldest pieces that fit, its rows gone first (they are the newest, and
-    /// `through` is then the last piece's). None when no piece is left.
+    /// The tail as it is kept in `most` bytes: whole where it fits, else its oldest pieces that do, so a log past the room
+    /// costs a read of what is past it alone. Its rows go first: they are the newest, and `through` is then the last piece's.
+    /// None when no piece is left.
     fn cut(mut self, most: usize) -> Option<Tail> {
+        if self.bytes <= most {
+            return Some(self);
+        }
         self.rows.clear();
         self.bounds.clear();
         self.ends.clear();
@@ -468,15 +472,22 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
 /// Keeps `t` as its table's tail of its form, in the cache `c` (with its total bytes). A newer
 /// mark wins over what is kept for the form. Nothing is kept while any form of the table has a
 /// newer mark: a slice read at an older one, as its coordinator saw it, keeps none, whichever
-/// form it reads. A kept tail drops the other forms' tails of the table at an older mark. Past
-/// `TAILS` the table's oldest forms go until it fits alone, then the least recently used tables' tails. The cache is by
+/// form it reads. A kept tail drops the other forms' tails of the table at an older mark, but for the
+/// pieces they hold past the new one (`Tail::within`). Past `TAILS` the table's oldest forms go until it fits alone, then the least recently used tables' tails. The cache is by
 /// table, so a keep looks at its table's few forms, under the lock, not at every table's twice.
 fn keep(c: &mut Tails, table: &str, t: Arc<Tail>) {
     if c.get(table).is_some_and(|forms| forms.iter().any(|o| o.of.0 > t.of.0 || (o.of == t.of && t.through <= o.through))) {
         return;
     }
     let mut forms = c.pop(table).unwrap_or_default();
-    forms.retain(|o| o.of.1 != t.of.1 && o.of.0 >= t.of.0); // (its form's tail it replaces; another form's at an older mark)
+    // (its form's tail it replaces; another form's at an older mark goes, or goes on with its pieces past the new one)
+    forms.retain_mut(|o| {
+        if o.of.1 != t.of.1 && o.of.0 < t.of.0 {
+            let Some(on) = (!o.pieces.is_empty()).then(|| o.within(t.of.0, None)).flatten().filter(|on| !on.pieces.is_empty()) else { return false };
+            *o = Arc::new(on);
+        }
+        o.of.1 != t.of.1
+    });
     if t.bytes <= c.most() {
         forms.push(t); // (one past the whole bound is not kept, and pushes nothing out: the tails it replaces go, the rest stay)
     }
@@ -5026,6 +5037,22 @@ mod tail_pieces {
         let t = three().cut(2 * one).expect("two pieces fit");
         assert_eq!((lasts(&t), t.through), (vec![2, 5], 5));
         assert!(three().cut(0).is_none(), "no piece fits");
+        let mut t = three();
+        t.add(vec![(9, vec![batch(3)])], &schema()).unwrap();
+        let t = t.cut(1 << 20).expect("all of it fits");
+        assert_eq!((lasts(&t), t.rows.len(), t.ends.clone()), (vec![2, 5, 8], 1, vec![(9, 3)]), "the few rows after the pieces stay too");
+    }
+
+    #[test]
+    fn another_forms_pieces_past_a_newer_mark_go_on() {
+        let form = |name: &str| (false, false, vec![Field::new(name, DataType::Int64, false)].into());
+        let mut kept = super::tails();
+        super::keep(&mut kept, "t", Arc::new(Tail { of: (0, form("a")), ..three() }));
+        super::keep(&mut kept, "t", Arc::new(Tail { of: (5, form("b")), ..tail(vec![], 9) }));
+        let forms = kept.peek("t").unwrap();
+        assert_eq!(forms.iter().map(|t| (t.of.0, t.through, lasts(t))).collect::<Vec<_>>(), vec![(5, 8, vec![8]), (5, 9, vec![])]);
+        super::keep(&mut kept, "t", Arc::new(Tail { of: (7, form("b")), ..tail(vec![], 9) }));
+        assert_eq!(kept.peek("t").unwrap().len(), 1, "a mark inside its last piece leaves the other form none");
     }
 
     #[test]
