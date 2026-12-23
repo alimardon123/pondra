@@ -2321,6 +2321,54 @@ async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
     }
 }
 
+/// A program that leads (it makes a table) falls asleep before its first file, while a one-off writer that looked at the lake before that
+/// claim takes the log's next number. A node then leads: it folds that file into the store, and its collector deletes it, so the number is free
+/// again. The sleeper's file, sent as it wakes, would be below all that anybody reads: its statement runs again instead. The table and the row are both there.
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number() {
+    for (seed, trips) in seeds().into_iter().flat_map(|s| (0..6u32).map(move |trips| (s, trips))) {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        let terms = || async { c.bucket().paths("lake/cluster/term/").await.len() };
+        let (before, sleeper, early) = (terms().await, c.guest_faults(1), c.guest_faults(2));
+        let last = c.bucket().paths("lake/catalog/wal/").await.iter().filter_map(|p| number_of(p)).max().unwrap();
+        let next = format!("lake/catalog/wal/{:020}.sst", last + 1);
+        sleeper.far(TRIP);
+        early.far(TRIP); // (its calls listed: `Faults::trips`)
+        let began = crate::clock::now();
+        let others = async {
+            c.until("the early one looks whether the next term is free", Duration::from_secs(20), || async { early.trips(began).iter().any(|t| t.contains("cluster/term/0")) }).await?;
+            tokio::time::sleep(TRIP * 2).await; // (its look is whole)
+            early.freeze();
+            c.until("the sleeper claims", Duration::from_secs(20), || async { terms().await > before }).await?;
+            tokio::time::sleep(TRIP * trips).await; // (so much further on: each of its next steps in turn)
+            sleeper.freeze();
+            early.thaw();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            c.start(0).await?;
+            tokio::time::sleep(Duration::from_secs(70)).await; // (past the collector's minute)
+            c.sql(0, "CHECKPOINT").await?;
+            let gone = || async { !c.bucket().paths("lake/catalog/wal/").await.contains(&next) };
+            c.until("the early one's file is folded and deleted", Duration::from_secs(300), gone).await?;
+            sleeper.thaw();
+            anyhow::Ok(())
+        };
+        let making = async {
+            c.until("the early one has begun its look", Duration::from_secs(20), || async { !early.trips(began).is_empty() }).await?;
+            tokio::time::sleep(TRIP * 2).await; // (its claim comes after that look)
+            c.guest(1, "CREATE TABLE s (id BIGINT)", "slept").await
+        };
+        let (made, wrote, others) = tokio::join!(making, c.guest(2, "INSERT INTO t VALUES (1)", "one"), others);
+        others.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the others: {e:#}\n{}", c.met()));
+        made.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the sleeper: {e:#}\n{}", c.met()));
+        wrote.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: the early one: {e:#}\n{}", c.met()));
+        for (sql, rows) in [("SELECT id FROM t ORDER BY id", vec![1]), ("SELECT id FROM s ORDER BY id", vec![])] {
+            let all = c.sql(0, sql).await.unwrap_or_else(|e| panic!("seed {seed}, {trips} trips on: {sql}: {e:#}\n{}", c.met()));
+            assert_eq!(ids_of(&all), rows, "seed {seed}, {trips} trips on: {sql}\n{}", c.met());
+        }
+    }
+}
+
 /// Two one-off writes at the same moment, and one while a node starts: each row is in the table exactly once.
 #[tokio::test(start_paused = true)]
 async fn one_off_writes_at_the_same_moment_each_land_once() {
