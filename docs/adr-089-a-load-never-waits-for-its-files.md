@@ -23,8 +23,8 @@ appends take no lock.
    merge's swapped files, a purge's marks, a bulk write's files, a commit's stamps (`tier::folds_as`). A new field counts until somebody
    adds it to that list. Where anything else changed (an ALTER, a table dropped and made again, another's fold), the files are deleted
    and the table is folded again at once, under the lock, so a table that changes all the time is still tiered.
-3. **What other engines read stays one step.** A published table whose changed rows are due to leave its files folds under the lock,
-   in one hold with that purge and the publish. Otherwise an engine could read an UPDATE's new row beside the old one.
+3. **What other engines read stays one step.** Between a table's fold and its purge its files hold an UPDATE's new row beside the old
+   one. That entry is torn (ADR-093), so no door hands it out and nothing publishes it: the purge and the publish follow in one hold.
 4. **A loader can still not run away from tiering.** Past `--backlog` rows in the log the round takes the lock for its folds, as it did.
    The sequencer's pause can't hold back a write that has the lock, and before this the round's own hold did it by accident.
 5. **A fold's file is in memory as soon as it is written, whatever its size** (`hot::Keeping`), when the table's columns are. A written

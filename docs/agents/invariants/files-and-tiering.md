@@ -184,10 +184,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    outside it, and it is taken to land them: on the entry the fold read (`tier::folds_as`: all of it but what a merge, a purge, a
    bulk write or a commit's stamps write there meanwhile), else the files are deleted and the table is folded again there, under the
    lock. Held for a fold, it made every write that takes it wait 1.5 to 2.5 s a million rows: a COMMIT, an UPDATE, an append to a table
-   with a UNIQUE or one that a view joins. Three things follow. A published table whose purge is due folds under the lock still, in one
-   hold with its purge and the publish: another engine would read an UPDATE's row beside the one it replaced. A table's
-   `rows_at` moves on with each fold and never back, though a bulk write's newer rows landed meanwhile: a REPEATABLE READ
-   snapshot tells by it that the files hold rows it must not see. And past `--backlog` the folds take the lock as they did
+   with a UNIQUE or one that a view joins. Three things follow. Between a table's fold and its purge its entry is torn, and other
+   engines are not told of it (560). A table's `rows_at` moves on with each fold and never back, though a bulk write's newer rows
+   landed meanwhile: a REPEATABLE READ snapshot tells by it that the files hold rows it must not see. And past `--backlog` the folds take the lock as they did
    (`Sequencer::behind`): what holds back the writes that take it, whom the sequencer's pause lets by (283). One tier step at a
    time (`App::folding`). `cargo test --lib a_fold_runs_outside a_fold_lands_beside`, `harness.py backpressure`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps

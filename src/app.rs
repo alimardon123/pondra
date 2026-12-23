@@ -55,11 +55,10 @@ pub struct Parts {
     pub folding: Arc<tokio::sync::Mutex<()>>, // held by a tier step, whose folds run outside the lake's lock: one step at a time (`App::tier_step`)
 }
 
-/// What a tier step has to do (`App::due`): the tables it folds outside the lake's lock, those it folds under it with their purge
-/// (`held`), each after its tombstones where the log holds some (their table, first), and those it purges.
+/// What a tier step has to do (`App::due`): the tables it folds, each after its tombstones where the log holds some (their
+/// table, first), and those it purges.
 struct Due {
-    outside: Vec<(Option<String>, String)>,
-    held: Vec<(Option<String>, String)>,
+    folds: Vec<(Option<String>, String)>,
     purges: Vec<String>,
 }
 
@@ -708,12 +707,13 @@ impl App {
     /// rows in the log (0: all of them) tiered, the changed rows of those whose purge is due out of their files, and what
     /// changed published for other engines (which see a row about 30 ms after its ack: freshness.py). The folds run outside
     /// the lake's lock, taken only to land each (`tier::tier_table`), so no write waits for one, but past `--backlog`, when
-    /// every write is to (`log::Pace`); then the purges and the publish under one hold of it, with the fold of a published
-    /// table whose purge is due: no engine reads a row beside the one it replaced. One step at a time (`folding`). `leave`: a table being merged (`tier::being_merged`) is left to
-    /// the next step where this one would let its merge go: not purged, and not folded where its folds shadow its older files
-    /// or its purge is due (the paced `tiering` kind's). Without it (`tier_all`, the backlog kind) none is left out, and a
-    /// merge it lets go goes again. A backup tends its clones' pins instead (`backup::tend`). Returns the rows tiered, and how
-    /// long the tiering and purges took and then the publish, for the slow lines.
+    /// every write is to (`log::Pace`); then the purges and the publish under one hold of it (a table between its fold and its
+    /// purge is torn, and no other engine is told of it: `TableMeta::torn`). One step at a time (`folding`). `leave`: a table
+    /// being merged (`tier::being_merged`) is left to the next step where this one would let its merge go: not purged, and not
+    /// folded where its folds shadow its older files or its purge is due (the paced `tiering` kind's). Without it (`tier_all`,
+    /// the backlog kind) none is left out, and a merge it lets go goes again. A backup tends its clones' pins instead
+    /// (`backup::tend`). Returns the rows tiered, and how long the tiering and purges took and then the publish, for the slow
+    /// lines.
     async fn tier_step(&self, min_rows: u64, leave: bool, failed: &mut Vec<String>) -> anyhow::Result<(u64, Duration, Duration)> {
         if crate::backup::frozen(&self.lake) {
             return crate::backup::tend(&self.lake).await.map(|_| (0, Duration::ZERO, Duration::ZERO)); // (its tables never change: only its clones' pins are kept)
@@ -722,22 +722,22 @@ impl App {
         let start = crate::clock::Instant::now();
         let (hwm, nodes) = (*self.lake.hwm.borrow(), &self.workers());
         let mut first = self.due(min_rows, leave, hwm, &[]).await?;
-        if first.outside.is_empty() && first.held.is_empty() && first.purges.is_empty() {
+        if first.folds.is_empty() && first.purges.is_empty() {
             return Ok((0, Duration::ZERO, Duration::ZERO)); // (the pressure check, most of the time: the lock isn't taken for nothing)
         }
         if self.seq.as_ref().is_some_and(|s| s.behind(&self.lake)) {
-            first.outside.clear(); // (tiering is behind its writers: they wait for its folds, under the lock: `log::Pace`)
+            first.folds.clear(); // (tiering is behind its writers: they wait for its folds, under the lock: `log::Pace`)
         }
         // Up to 4 tables at once: on object storage each round is a few storage round trips, so tables side by side finish in
         // the time of one (memory stays bounded: `tier::FOLD_ROWS` a job). Each table's work is its own: one that fails (rows
         // its files can't hold, say) is named once the step is done, and stops no other table's.
-        let folds: Vec<_> = first.outside.iter().map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, Some(&self.lock)).await) }).collect();
+        let folds: Vec<_> = first.folds.iter().map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, Some(&self.lock)).await) }).collect();
         let mut rows: u64 = each(folds, failed).await.iter().sum();
         let _upkeep = self.upkeep().await;
-        let folded: Vec<String> = first.outside.into_iter().map(|(_, t)| t).collect();
+        let folded: Vec<String> = first.folds.into_iter().map(|(_, t)| t).collect();
         let due = self.due(min_rows, leave, hwm, &folded).await?; // (as of those folds, and of the merges that swapped or were let go: read under the lock)
-        // (those not folded above too: tiering is behind, or a purge that was due is no more)
-        let held: Vec<_> = due.held.iter().chain(due.outside.iter().filter(|(_, t)| !folded.contains(t))).map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, None).await) }).collect();
+        // (those not folded above: tiering is behind)
+        let held: Vec<_> = due.folds.iter().filter(|(_, t)| !folded.contains(t)).map(|(olds, t)| async move { (t, self.tier_one(olds.as_deref(), t, hwm, nodes, None).await) }).collect();
         rows += each(held, failed).await.iter().sum::<u64>();
         // Changed rows out of the files (published tables: before they are published).
         let purge: Vec<_> = due.purges.iter().map(|t| async move { (t, crate::tier::purge(&self.lake, t, nodes, self.members.me(), self.retain_ms, false).await) }).collect();
@@ -780,8 +780,7 @@ impl App {
         let with: std::collections::HashSet<String> = busy.iter().filter_map(|t| olds(t)).collect();
         busy.retain(|t| !with.contains(t)); // (tombstones that go with their table)
         let purges: Vec<String> = purges.into_iter().filter(|t| !being.contains(t) || (!leave && (busy.contains(t) || folded.contains(t)))).collect();
-        let (held, outside) = busy.into_iter().map(|t| (olds(&t), t)).partition(|(_, t)| purges.contains(t) && tables.get(t).is_some_and(|b| b.published));
-        Ok(Due { outside, held, purges })
+        Ok(Due { folds: busy.into_iter().map(|t| (olds(&t), t)).collect(), purges })
     }
 
     /// The compaction step (`tier_all`'s second): the tables whose briefs, brought up to date (`tier::refresh`: a tier

@@ -1562,9 +1562,6 @@ pub struct Brief {
     /// once the second is `retain_ms` old (`settles`: the second's time), and `{t}$deleted`'s files the first covered go
     /// once the table's retention has passed since it (`kept_until`), its past then kept from them on.
     pub changed: bool,
-    /// Other engines read its files as they are published (`TableMeta::publish`): its fold and its purge go in one hold of the
-    /// lake's lock, so none of them sees a row beside the one it replaced.
-    pub published: bool,
     pub purged: u64,
     pub settles: Option<u64>,
     pub kept_until: Option<u64>,
@@ -1601,7 +1598,6 @@ impl Brief {
             untidy: m.files.len() >= 8 || heavy || unchecked(m) || history_untidy(m) || soon(m, crate::log::now_ms()),
             shadows: m.shadows,
             changed: m.changed && m.key.is_empty(),
-            published: !m.publish.is_empty(),
             purged: m.purged(),
             settles: m.purges.get(1).map(|p| p.1),
             kept_until: m.purges.first().map(|p| p.1 + m.retention_secs.map_or(crate::ddl::KEEP_MS, |s| s * 1000)),
