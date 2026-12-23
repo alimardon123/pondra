@@ -1,14 +1,13 @@
 //! UNIQUE, PRIMARY KEY and FOREIGN KEY as a table declares them (ADR-057). A UNIQUE constraint is
 //! kept: every write to its table is checked on the leader, under the lake's lock, against the
 //! rows the table holds then, so two writers can never both add one value. Said NOT ENFORCED, a
-//! UNIQUE and a PRIMARY KEY (which then makes no key: the table takes rows as they come) said NOT
-//! ENFORCED are facts about the data, kept for the tools that read them (`pg_constraint`,
-//! `information_schema`, `SHOW CREATE`), never checked. A FOREIGN KEY said NOT ENFORCED is a link (step 9
-//! T4): each write's new rows are checked against its parent (`rules::links`): counted, left out (ON
-//! VIOLATION DROP ROW) or refused (ON VIOLATION FAIL); its parent is found when it is made (`link_to`).
-//! A FOREIGN KEY is a link: each write's new rows are checked against its parent (`rules::links`). Said NOT ENFORCED it is counted,
-//! left out (ON VIOLATION DROP ROW) or refused (ON VIOLATION FAIL) at that write alone. Not said so, Pondra enforces it: its rows are
-//! refused, and so is a change that takes away a parent's key one of them names (`links`).
+//! UNIQUE and a PRIMARY KEY (which then makes no key: the table takes rows as they come) are facts
+//! about the data, kept for the tools that read them (`pg_constraint`, `information_schema`, `SHOW
+//! CREATE`), never checked. A FOREIGN KEY is a link: each write's new rows are checked against its
+//! parent (`rules::links`), which is found when it is made (`link_to`). Said NOT ENFORCED, they are
+//! counted, left out (ON VIOLATION DROP ROW) or refused (ON VIOLATION FAIL) at that write alone. Not
+//! said so, Pondra enforces it (ADR-100): its rows are refused, and so is a change that takes away a
+//! parent's key one of them names (`links`).
 //!
 //! Every loading door (appends, Flight, `COPY`, Kafka) takes such a table's rows the same way: `queue`
 //! sends them to the leader, which checks them under the lake's lock and commits them as one change
@@ -447,6 +446,16 @@ pub(crate) async fn links_format(lake: &Lake, enforced: bool) -> Result<()> {
     }
 }
 
+/// The type of its own that column `n` (SQL's name) of `m` is held as, beside its Arrow type: a column type's name (uuid, jsonb), or an
+/// enum's. None: a plain type's, a VARCHAR(n)'s too.
+fn own_type<'a>(m: &'a TableMeta, n: &str) -> Option<&'a str> {
+    let col = m.list().columns.iter().find(|c| !c.dropped && c.name == n)?;
+    match &col.labels {
+        Some(e) => Some(e.of.as_deref().unwrap_or("enum")),
+        None => col.held.as_deref().and_then(crate::column_types::named).map(|t| t.name),
+    }
+}
+
 /// A table's FOREIGN KEY checked on writes (`on` set: `rules::create::constraints_of`) made a link on the leader, before it
 /// is kept: its parent found by its lake name (`ddl::resolve`, invariant 49), the parent's PRIMARY KEY taken where no
 /// columns are named, and checked as Postgres checks it (L6's rules 4 and 5); an id given where it has none (as
@@ -514,8 +523,14 @@ pub(crate) async fn link_to(lake: &Lake, table: &str, own: &TableMeta, c: &mut C
     for (a, b) in c.columns.iter().zip(&keys) {
         let (ta, tb) = (type_of(&*child, a.as_str()), type_of(&*p, b.as_str()));
         let (da, db) = (crate::answer::dtype(&ta)?, crate::answer::dtype(&tb)?);
-        if !(da == db || crate::casts::widens(&da, &db) || crate::casts::widens(&db, &da)) {
-            return Err(coded("42804", format!("foreign key constraint \"{}\" cannot be implemented: Key columns \"{a}\" of the referencing table and \"{b}\" of the referenced table are of incompatible types: {} and {}.", c.name, crate::type_names::named(&ta), crate::type_names::named(&tb))));
+        // (an enforced key's columns are of one type of their own too: a uuid's or an enum's text is never TEXT's, as in Postgres)
+        let (ka, kb) = (own_type(&child, a), own_type(&p, b));
+        if !(da == db || crate::casts::widens(&da, &db) || crate::casts::widens(&db, &da)) || (enforced && ka != kb) {
+            let shown = |own: Option<&str>, t: &str| own.map_or_else(|| crate::type_names::named(t).to_string(), str::to_string);
+            return Err(coded("42804", format!("foreign key constraint \"{}\" cannot be implemented: Key columns \"{a}\" of the referencing table and \"{b}\" of the referenced table are of incompatible types: {} and {}.", c.name, shown(ka, &ta), shown(kb, &tb))));
+        }
+        if enforced && ka == Some("jsonb") {
+            return Err(coded("0A000", format!("{a} is JSONB, whose equal values have many spellings, so a FOREIGN KEY on it isn't enforced yet: write NOT ENFORCED")));
         }
     }
     if enforced {

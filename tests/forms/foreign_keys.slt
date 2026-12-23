@@ -535,3 +535,62 @@ DROP TABLE fd_n
 
 statement ok
 DROP TABLE fd_p
+
+# a key's columns are of one type of their own: a uuid's or an enum's text is never TEXT's, two enums differ, and JSONB makes no key yet
+statement ok
+CREATE TYPE ft_mood AS ENUM ('a', 'b')
+
+statement ok
+CREATE TYPE ft_other AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE ft_u (id UUID PRIMARY KEY)
+
+statement ok
+CREATE TABLE ft_e (id ft_mood PRIMARY KEY)
+
+statement ok
+CREATE TABLE ft_j (id JSONB UNIQUE)
+
+statement error 42804
+CREATE TABLE ft_c (p TEXT REFERENCES ft_u)
+
+statement error 42804
+CREATE TABLE ft_c (p TEXT REFERENCES ft_e)
+
+statement error 42804
+CREATE TABLE ft_c (p ft_other REFERENCES ft_e)
+
+statement error 0A000
+CREATE TABLE ft_c (p JSONB REFERENCES ft_j (id))
+
+statement ok
+CREATE TABLE ft_c (p UUID REFERENCES ft_u, q ft_mood REFERENCES ft_e)
+
+statement ok
+INSERT INTO ft_u VALUES ('00000000-0000-0000-0000-00000000000a')
+
+# (a uuid's other spelling is the same key)
+statement ok
+INSERT INTO ft_c (p) VALUES ('{00000000-0000-0000-0000-00000000000A}')
+
+statement error 23503
+INSERT INTO ft_c (q) VALUES ('b')
+
+statement ok
+DROP TABLE ft_c
+
+statement ok
+DROP TABLE ft_u
+
+statement ok
+DROP TABLE ft_e
+
+statement ok
+DROP TABLE ft_j
+
+statement ok
+DROP TYPE ft_mood
+
+statement ok
+DROP TYPE ft_other

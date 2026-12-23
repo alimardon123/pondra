@@ -126,9 +126,12 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
 - **An index on the child's column doesn't speed a parent's delete**; its layout does.
 - `MATCH FULL`'s half `NULL` is refused at the statement though its key waits. A `UNIQUE` or a `PRIMARY KEY` is never DEFERRABLE.
 - An `ALTER TABLE` or a `TRUNCATE` with checks still waiting is taken (55006 in Postgres); the COMMIT checks what is there then.
-- A `date` and a `timestamp`, or two time zones' kinds, don't make a key together (42804).
+- A `date` and a `timestamp`, two time zones' kinds, or two `NUMERIC`s of other sizes don't make a key together (42804), and a `JSONB`
+  column makes none yet (0A000: equal values have many spellings).
+- Rows a transaction puts in before it adds a `NOT VALID` key to their table are looked at in its COMMIT, and refuse it.
 - A child's key that is also what its own children name, both `ON UPDATE CASCADE` round a circle, is refused where it is made.
 - Pondra's `40001` can come from a race that Postgres would have waited out: run the transaction again.
+  A child's `INSERT` that keeps losing to deletes of its parent's other rows is looked up again a few times, then gets one too.
 
 ## Left
 
@@ -146,7 +149,12 @@ lakehouse can do both better: one join for a statement's rows, whatever their nu
 - **A table with no foreign key pays nothing**: its writes look at an empty list and a `None` in the entry they have in hand.
 - **One with a key** pays a key lookup for a child's `INSERT`; one join for a bulk write; nothing for a parent's `INSERT` or an
   `UPDATE` of its other columns; one read of the child's column a key for a parent's `DELETE`; one anti-join for `ADD`.
-- A parent that loses keys all the time sends back the child writes in flight at that moment, each for one more lookup.
+- A parent that loses keys all the time sends back the child writes in flight at that moment, each for one more lookup: what let a key
+  go is kept a table, not a key. By key is the next step if a real load meets it.
+- **What holds the lake's lock while it reads a child**: a plain `ADD` for its anti-join (on a big child, `NOT VALID` and then
+  `VALIDATE`, which looks outside the lock), and a delete of over 10,000 parent rows or from a parent without a primary key, for its
+  scan of the child.
+- A node of an older version that joins just as a lake's first key is made may write for about a second as if there were none.
 - No plan may take a foreign key as a fact (leave a join out, say): `NOT VALID` can leave orphans.
 - No node is asked more, nothing depends on one more, and only the sequencer orders writes, as before (principle 6).
 
