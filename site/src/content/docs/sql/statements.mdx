@@ -313,7 +313,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `upper('straße')` | `'STRAßE'`: `ß` has no capital of its own | `'STRAẞE'`, the capital `ẞ` | Postgres's. Each letter maps on its own in all three (`lower('İ')` is `'i'`); Spark SQL's door keeps Java's `'STRASSE'` |
 | `CAST('on' AS BOOLEAN)`, `CAST(' true ' AS BOOLEAN)` | true | refused | true, Postgres's |
 | `sign(x)` | a `DOUBLE` (a `NUMERIC` for one) | a `TINYINT` | Postgres's: `sign(-2.5) / 2` is `-0.5`, where a `TINYINT` divided as a whole number gave `0` |
-| `regexp_matches('abc', '(b)')` | a set of rows: each match's groups, `{b}` | `true` | Postgres's; `regexp_like(s, re)` says whether a text matches, and in a `COLUMNS(c -> …)` it is DuckDB's |
+| `regexp_matches('abc', '(b)')` | a set of rows: each match's groups, `{b}` | `true` | Postgres's; `regexp_like(s, re)` says whether a text matches, and in a lambda (`COLUMNS(c -> …)`, `list_filter(l, x -> …)`) it is DuckDB's |
 | `concat(ARRAY[1, 2], NULL, ARRAY[3])` | `'{1,2}{3}'`: each argument's text | `[1, 2, 3]` | Postgres's; `list_concat` and `\|\|` join lists |
 | `json_object('{a,1,b,2}')`, `json_object(keys, values)` of two arrays | `{"a" : "1", "b" : "2"}` | refused | Postgres's; `json_object('a', 1)` is DuckDB's `{"a":1}` |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |

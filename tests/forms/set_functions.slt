@@ -1,5 +1,5 @@
 # Postgres's string_to_table and regexp_split_to_table, a row for each part of a text, and regexp_matches, one for each match,
-# in a select's list and in a FROM (`dialect_fns::call`, `pg_functions::from_calls`), each answer Postgres 16's.
+# in a select's list and in a FROM (rows of `pg_json_sets::SETS`), each answer Postgres 16's.
 
 query T rowsort
 SELECT string_to_table('a,b,c', ',')
@@ -161,16 +161,90 @@ SELECT regexp_matches('a', 'a', 'z')
 statement error 2201B
 SELECT regexp_matches('a', '(')
 
-# In a COLUMNS lambda it is DuckDB's: whether the name matches
+# In a lambda it is DuckDB's: whether the name, or the item, matches
 query II
 SELECT COLUMNS(c -> regexp_matches(c, '^a')) FROM (SELECT 1 AS ab, 2 AS ba, 3 AS ac) AS t
 ----
 1 3
 
 query I
+SELECT min(COLUMNS(c -> length(c) = 2 AND regexp_matches(c, '^a'))) FROM (SELECT 1 AS ab, 2 AS ba, 3 AS abc) AS t
+----
+1
+
+query T
+SELECT array_to_string(list_filter(['ab', 'c', 'ba'], x -> regexp_matches(x, 'a')), ',')
+----
+ab,ba
+
+query I
 SELECT COLUMNS(c -> regexp_full_match(c, 'b.')) FROM (SELECT 1 AS ab, 2 AS ba, 3 AS bcd) AS t
 ----
 2
+
+# In an array of a query, which is how Postgres's own queries read one group of each match
+query T
+SELECT array_to_string(ARRAY(SELECT (regexp_matches('a1b2', '(\d)', 'g'))[1]), ',')
+----
+1,2
+
+query T
+SELECT array_to_string(ARRAY(SELECT string_to_table('b,a', ',') ORDER BY 1), ',')
+----
+a,b
+
+query T
+SELECT array_to_string(ARRAY(SELECT x FROM regexp_split_to_table('b a', ' ') AS x ORDER BY x), ',')
+----
+a,b
+
+# Counted by its items, under a name, a place or the call itself
+query TI
+SELECT string_to_table('a,b,a', ',') AS part, count(*) AS n GROUP BY part ORDER BY part
+----
+a 2
+b 1
+
+query TI
+SELECT upper(regexp_split_to_table('a,b,a', ',')) AS part, count(*) AS n GROUP BY 1 ORDER BY 1
+----
+A 2
+B 1
+
+query TI
+SELECT string_to_table(s, ',') AS part, count(*) AS n FROM parts GROUP BY string_to_table(s, ',') ORDER BY part
+----
+a 1
+b 1
+c 1
+
+# Where Postgres takes no set it is refused in its words; a condition on a pattern is regexp_like's
+statement error 0A000
+SELECT id FROM parts WHERE regexp_matches(s, 'a') IS NOT NULL
+
+query I
+SELECT id FROM parts WHERE regexp_like(s, 'a')
+----
+1
+
+statement error 0A000
+SELECT CASE WHEN id = 1 THEN regexp_matches(s, 'a') END FROM parts
+
+statement error 0A000
+SELECT coalesce(string_to_table(s, ','), 'none') FROM parts
+
+statement error 0A000
+SELECT count(regexp_split_to_table(s, ',')) FROM parts
+
+# Called with another count of arguments, it is no function
+statement error 42883
+SELECT string_to_table('a,b')
+
+statement error 42883
+SELECT * FROM regexp_matches('a')
+
+statement error 42883
+SELECT regexp_split_to_table('a', 'b', 'i', 'c')
 
 # Deep inside a query as alone: under CTEs, on either side of a join, in a subquery's condition, and as MERGE's source
 query ITT

@@ -156,7 +156,7 @@ pub(crate) async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mu
             true => crate::pg_trace::columns_named(host, s).await,
             false => None,
         };
-        read |= crate::pg_json_sets::sets(s, columns.as_ref())?; // (set-returning JSON functions: rows of a document, before the casts they may read)
+        read |= crate::pg_json_sets::sets(s, columns.as_ref())?; // (set-returning functions: a document's rows, or a text's parts, before the casts they may read)
         read |= crate::pg_trace::rewrite(host, s).await?; // (strings read as uuids, pg_typeof, JSON makers' arguments)
     }
     for s in stmts.iter_mut() {
@@ -488,7 +488,7 @@ pub(crate) fn placed_read() -> bool { PLACED_READ.try_with(|r| r.any()).unwrap_o
 pub(crate) fn own_value_reads(name: &str, uuid: bool) -> bool { PLACED_READ.try_with(|r| r.reads(name, uuid)).unwrap_or(false) }
 
 /// Every set function a FROM call may be of, each once: those `lateral::functions` writes over a column, those `from_calls`
-/// writes, and JSON's (`pg_json_sets`). The pass's words and the text's look for a set function are both made of it.
+/// writes, and JSON's and a text's (`pg_json_sets`). The pass's words and the text's look for a set function are both made of it.
 fn set_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = vec![];
     for n in crate::lateral::SET_FUNCTIONS.iter().chain(crate::pg_functions::FROM_CALLS).copied().chain(crate::pg_json_sets::set_names()) {
@@ -545,7 +545,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
         return true;
     }
     // (a set function, `set_names`: one in a FROM that reads a column is LATERAL's, `lateral::functions`; JSON's give a
-    // document's rows, `pg_json_sets::sets`; Postgres's `pg_options_to_table` and `pg_partition_tree` are the FROM calls
+    // document's rows and a text's its parts, `pg_json_sets::sets`; Postgres's `pg_options_to_table` and `pg_partition_tree` are the FROM calls
     // `from_calls` writes)
     static SET_FUNCTION: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", set_names().join("|"))).expect("a regex"));
     if SET_FUNCTION.is_match(code) || makes_json(code) {

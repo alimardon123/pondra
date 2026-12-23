@@ -543,14 +543,14 @@ impl TableFunctionImpl for PartitionTree {
     }
 }
 
-/// The set functions of Postgres's that `from_calls` writes (JSON's are `pg_json_sets`'): the one list of them.
-pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_subscripts", "pg_options_to_table", "pg_partition_tree", "string_to_table", "regexp_split_to_table", "regexp_matches"];
+/// The set functions of Postgres's that `from_calls` writes (JSON's and a text's are `pg_json_sets`'): the one list of them.
+pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_subscripts", "pg_options_to_table", "pg_partition_tree"];
 
-/// Whether a function of Postgres's set (a JSON set function, or one of the FROM calls `from_calls` writes) is named `n`.
+/// Whether a function of Postgres's set (one of `pg_json_sets`', or of the FROM calls `from_calls` writes) is named `n`.
 fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
 
 /// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
-/// in place (before the passes that read bare names and `UNNEST`). Six steps, each for a call of one of Postgres's set
+/// in place (before the passes that read bare names and `UNNEST`). Five steps, each for a call of one of Postgres's set
 /// functions, in a FROM item, the LATERAL form too:
 /// 1. `pg_catalog.f(…)` is `f(…)`: DataFusion reads the first name part as the function's, so a schema is refused.
 /// 2. `unnest(…)` with plain arguments is sqlparser's own `UNNEST`: a function named `unnest` is a table function DataFusion
@@ -560,10 +560,9 @@ fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_C
 ///    columns side by side (named `option_name` and `option_value` unless the alias names its columns); `WITH ORDINALITY`
 ///    numbers its rows as it numbers unnest's lists (`lateral::functions`), in a column named `ordinality`.
 /// 5. `generate_subscripts(x, 1)` is the places of `x`'s elements (`subscripts`).
-/// 6. `string_to_table(…)`, `regexp_split_to_table(…)` and `regexp_matches(…)` are an `UNNEST` of the list each is the items of
-///    (one in a select's list: `dialect_fns::call`).
 ///
-/// Another argument count stays as written. Whether anything changed.
+/// Another argument count stays as written. A lambda's `regexp_matches` is no set (`friendly::lambda_matches`), which
+/// `pg_json_sets`, next, would read it as. Whether anything changed.
 pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
     struct FromCalls {
         changed: bool,
@@ -576,6 +575,11 @@ pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
                 *f = new;
                 self.changed = true;
             }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
+            self.changed |= crate::friendly::lambda_matches(e);
             ControlFlow::Continue(())
         }
     }
@@ -608,18 +612,12 @@ pub(crate) fn subscripts(f: &ast::TableFactor, vector: impl Fn(&ast::Expr) -> bo
         true => vec![number("0"), ast::Expr::BinaryOp { left: Box::new(count), op: ast::BinaryOperator::Minus, right: Box::new(number("1")) }],
         false => vec![number("1"), count],
     };
-    let array_exprs = vec![crate::text::function("generate_series", places)];
-    Some(ast::TableFactor::UNNEST { alias: Some(one_column(alias.clone(), "generate_subscripts")), array_exprs, with_offset: false, with_offset_alias: None, with_ordinality })
-}
-
-/// The alias of a set function of one column in a FROM, which names its column too, as Postgres names it: `alias`, or the
-/// function's own name (`called`) where it has none.
-fn one_column(alias: Option<ast::TableAlias>, called: &str) -> ast::TableAlias {
-    let mut alias = alias.unwrap_or(ast::TableAlias { explicit: true, name: ast::Ident::new(called), columns: vec![], at: None });
+    let mut alias = alias.clone().unwrap_or(ast::TableAlias { explicit: true, name: ast::Ident::new("generate_subscripts"), columns: vec![], at: None });
     if alias.columns.is_empty() {
         alias.columns = vec![ast::TableAliasColumnDef { name: alias.name.clone(), data_type: None }];
     }
-    alias
+    let array_exprs = vec![crate::text::function("generate_series", places)];
+    Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs, with_offset: false, with_offset_alias: None, with_ordinality })
 }
 
 /// The FROM item `f` becomes under `from_calls`, when one of its steps applies.
@@ -678,17 +676,6 @@ fn rewritten(f: &ast::TableFactor) -> Option<ast::TableFactor> {
             };
             return Some(ast::TableFactor::UNNEST { alias: Some(alias), array_exprs: vec![option("name"), option("value")], with_offset: false, with_offset_alias: None, with_ordinality });
         }
-    }
-    // (6. a text's parts, or a pattern's matches, as UNNEST of their list)
-    let list = match called.as_str() {
-        "string_to_table" => Some("string_to_array"),
-        "regexp_split_to_table" => Some("regexp_split_to_array"),
-        "regexp_matches" => Some("pondra_regexp_matches"),
-        _ => None,
-    };
-    if let (Some(list), Some(args)) = (list, &plain) {
-        let array_exprs = vec![crate::text::function(list, args.clone())];
-        return Some(ast::TableFactor::UNNEST { alias: Some(one_column(alias, &called)), array_exprs, with_offset: false, with_offset_alias: None, with_ordinality });
     }
     if !changed {
         return None;
@@ -818,12 +805,15 @@ mod tests {
         assert!(changed && s.contains("LEFT JOIN UNNEST(pondra_options(t.opts, 'name'), pondra_options(t.opts, 'value')) AS o (option_name, option_value) ON true"), "{s}");
         let (s, changed) = from_sql("SELECT * FROM pg_options_to_table(ARRAY['a=1']) WITH ORDINALITY");
         assert!(changed && s.contains("pondra_options(ARRAY['a=1'], 'value')) WITH ORDINALITY AS pg_options_to_table (option_name, option_value)"), "{s}");
-        let (s, changed) = from_sql("SELECT * FROM string_to_table('a,b', ',')");
-        assert!(changed && s.contains("FROM UNNEST(string_to_array('a,b', ',')) AS string_to_table (string_to_table)"), "{s}");
-        let (s, changed) = from_sql("SELECT * FROM t, LATERAL regexp_split_to_table(t.s, 'x', 'i') WITH ORDINALITY AS m(x, n)");
-        assert!(changed && s.contains("UNNEST(regexp_split_to_array(t.s, 'x', 'i')) WITH ORDINALITY AS m (x, n)"), "{s}");
-        let (s, changed) = from_sql("SELECT m[1] FROM t, pg_catalog.regexp_matches(t.s, '(a)', 'g') AS m");
-        assert!(changed && s.contains("UNNEST(pondra_regexp_matches(t.s, '(a)', 'g')) AS m (m)"), "{s}");
+        assert_eq!(from_sql("SELECT m[1] FROM t, pg_catalog.regexp_matches(t.s, '(a)', 'g') AS m"), ("SELECT m[1] FROM t, regexp_matches(t.s, '(a)', 'g') AS m".to_string(), true));
+    }
+
+    /// In a lambda, DuckDB's, `regexp_matches` is DuckDB's: a condition. Its body takes the ANDs after it, which come beside it.
+    #[test]
+    fn a_lambdas_regexp_matches_is_a_condition() {
+        assert_eq!(from_sql("SELECT min(COLUMNS(c -> regexp_matches(c, 'a') AND NOT regexp_matches(c, 'b'))) FROM t").0, "SELECT min(COLUMNS(c -> regexp_like(c, 'a') AND NOT regexp_like(c, 'b'))) FROM t");
+        assert_eq!(from_sql("SELECT regexp_matches(s, 'a'), list_filter(l, x -> regexp_matches(x, s)) FROM t").0, "SELECT regexp_matches(s, 'a'), list_filter(l, x -> regexp_like(x, s)) FROM t");
+        assert!(!from_sql("SELECT upper(regexp_matches(s, 'a')), doc -> 'a' FROM t").1);
     }
 
     #[tokio::test]

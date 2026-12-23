@@ -1,8 +1,10 @@
 //! Postgres's functions that expand a JSON document into rows (round 35, brief D1): `json_array_elements` and its
 //! `_text`, `json_each` and its `_text`, `json_object_keys`, `json_to_recordset` and `json_to_record`, and their jsonb
-//! forms. Each is a list function here (`pondra_<name>`) that reads a document once and answers its rows. Where SQL
-//! comes in (`sets`), a call in a SELECT list becomes `unnest` of that list, a call in a FROM a derived table of its
-//! rows, and each place Postgres refuses a call is refused by Postgres's words and SQLSTATE before anything changes.
+//! forms. Each is a list function here (`pondra_<name>`) that reads a document once and answers its rows. With them are
+//! the ones that expand a text (`string_to_table`, `regexp_split_to_table`, `regexp_matches`), each the items of a list
+//! another module's function answers. Where SQL comes in (`sets`), a call in a SELECT list becomes `unnest` of that list,
+//! a call in a FROM a derived table of its rows, and each place Postgres refuses a call is refused by Postgres's words and
+//! SQLSTATE before anything changes.
 use crate::codes::coded;
 use crate::pg_functions::function;
 use crate::pg_json::{answer, json_refusal, kind, opened, skip, JSON_SPACE};
@@ -32,9 +34,11 @@ enum How {
     EachText,
     ToRecordset,
     ToRecord,
+    /// The items of the list a function of another module answers (of a text and its pattern: no JSON), as they are.
+    Items,
 }
 
-/// One of Postgres's set-returning JSON functions: `name` as SQL calls it, `list` the function that answers its rows
+/// One of Postgres's set-returning functions: `name` as SQL calls it, `list` the function that answers its rows
 /// here, and whether it is a jsonb one (its values come out as jsonb prints them).
 struct Set {
     name: &'static str,
@@ -43,7 +47,7 @@ struct Set {
     jsonb: bool,
 }
 
-static SETS: [Set; 14] = [
+static SETS: [Set; 17] = [
     Set { name: "json_array_elements", list: "pondra_json_array_elements", how: How::Elements, jsonb: false },
     Set { name: "jsonb_array_elements", list: "pondra_jsonb_array_elements", how: How::Elements, jsonb: true },
     Set { name: "json_array_elements_text", list: "pondra_json_array_elements_text", how: How::ElementsText, jsonb: false },
@@ -58,13 +62,16 @@ static SETS: [Set; 14] = [
     Set { name: "jsonb_to_recordset", list: "pondra_jsonb_to_recordset", how: How::ToRecordset, jsonb: true },
     Set { name: "json_to_record", list: "pondra_json_to_record", how: How::ToRecord, jsonb: false },
     Set { name: "jsonb_to_record", list: "pondra_jsonb_to_record", how: How::ToRecord, jsonb: true },
+    Set { name: "string_to_table", list: "string_to_array", how: How::Items, jsonb: false },
+    Set { name: "regexp_split_to_table", list: "regexp_split_to_array", how: How::Items, jsonb: false },
+    Set { name: "regexp_matches", list: "pondra_regexp_matches", how: How::Items, jsonb: false },
 ];
 
-/// Registers the list functions, and makes `json_object_keys` the set-returning function: DataFusion's JSON library
+/// Registers the JSON list functions, and makes `json_object_keys` the set-returning function: DataFusion's JSON library
 /// answers it as a list, which is `json_keys` here (DuckDB's name for it, with the same arguments). `pg_json::register`
 /// calls this after the library's functions are in.
 pub fn register(ctx: &SessionContext) {
-    for set in SETS.iter() {
+    for set in SETS.iter().filter(|set| set.how != How::Items) {
         ctx.register_udf(set.udf());
     }
     // The library's scalar json_object_keys is DuckDB's json_keys, and Postgres's json_object_keys is the set-returning
@@ -99,6 +106,7 @@ impl Set {
         match self.how {
             How::Elements | How::ElementsText | How::ToRecordset => found == "array",
             How::ObjectKeys | How::Each | How::EachText | How::ToRecord => found == "object",
+            How::Items => false,
         }
     }
 
@@ -150,6 +158,7 @@ impl Set {
             }
             How::ToRecord => Ok(vec![answer(doc.trim_matches(JSON_SPACE), false, self.jsonb)?]),
             How::Each | How::EachText => unreachable!("pairs_of answers the _each functions"),
+            How::Items => unreachable!("another module's function answers the list"),
         }
     }
 
@@ -221,7 +230,7 @@ fn refused(set: &Set, found: &str) -> anyhow::Error {
         (How::Elements | How::ElementsText, false) => format!("cannot call {name} on a scalar"),
         (How::Elements | How::ElementsText, true) if found == "object" => "cannot extract elements from an object".to_string(),
         (How::Elements | How::ElementsText, true) => "cannot extract elements from a scalar".to_string(),
-        (How::ObjectKeys, _) | (How::ToRecordset, false) => format!("cannot call {name} on {}", article(found)),
+        (How::ObjectKeys | How::Items, _) | (How::ToRecordset, false) => format!("cannot call {name} on {}", article(found)),
         (How::Each | How::EachText, false) if found == "array" => "cannot deconstruct an array as an object".to_string(),
         (How::Each | How::EachText, false) => "cannot deconstruct a scalar".to_string(),
         (How::Each | How::EachText, true) => format!("cannot call {name} on a non-object"),
@@ -276,30 +285,48 @@ fn members(doc: &str, jsonb: bool) -> Option<Vec<(String, &str)>> {
 /// The set call `e` is, if it is one (a window call is not).
 fn set_of_expr(e: &Expr) -> Option<&'static Set> {
     match e {
-        Expr::Function(f) if f.over.is_none() => set_of(&f.name),
+        Expr::Function(f) if f.over.is_none() => set_of(&f.name, args_of(f)),
         _ => None,
     }
 }
 
-/// The set a function name is, by its one part, in any letter case.
-fn set_of(name: &ast::ObjectName) -> Option<&'static Set> {
-    let [ast::ObjectNamePart::Identifier(ident)] = name.0.as_slice() else { return None };
-    SETS.iter().find(|set| set.name.eq_ignore_ascii_case(&ident.value))
+fn args_of(f: &ast::Function) -> &[FunctionArg] {
+    match &f.args {
+        ast::FunctionArguments::List(list) => &list.args,
+        _ => &[],
+    }
 }
 
-/// Whether `name` is one of the set-returning JSON functions: a FROM item of that name is a call, not a relation.
+/// The set a call is, by its name's one part, in any letter case. A text's takes the two or three plain arguments its list
+/// function does: called otherwise it is none, so the refusal has the name as written, not the list function's.
+fn set_of(name: &ast::ObjectName, args: &[FunctionArg]) -> Option<&'static Set> {
+    let [ast::ObjectNamePart::Identifier(ident)] = name.0.as_slice() else { return None };
+    let set = SETS.iter().find(|set| set.name.eq_ignore_ascii_case(&ident.value))?;
+    let plain = || args.iter().all(|arg| matches!(arg, FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(_))));
+    (set.how != How::Items || (matches!(args.len(), 2 | 3) && plain())).then_some(set)
+}
+
+/// The set a FROM item calls, with its arguments, its alias, and whether WITH ORDINALITY numbers its rows.
+fn from_call(factor: &TableFactor) -> Option<(&'static Set, &Vec<FunctionArg>, Option<&TableAlias>, bool)> {
+    let (name, args, alias, ordinality) = match factor {
+        TableFactor::Table { name, args: Some(args), alias, with_ordinality, .. } => (name, &args.args, alias, *with_ordinality),
+        TableFactor::Function { name, args, alias, with_ordinality, .. } => (name, args, alias, *with_ordinality),
+        _ => return None,
+    };
+    Some((set_of(name, args)?, args, alias.as_ref(), ordinality))
+}
+
+/// Whether `name` is one of these set-returning functions: a FROM item of that name is a call, not a relation.
 pub fn is_set_name(name: &str) -> bool { SETS.iter().any(|set| set.name.eq_ignore_ascii_case(name)) }
 
-/// The set-returning JSON functions' names.
+/// These set-returning functions' names.
 pub(crate) fn set_names() -> impl Iterator<Item = &'static str> { SETS.iter().map(|set| set.name) }
 
 /// The set call `e` is with its arguments, if it is one.
 fn call_of(e: &Expr) -> Option<(&'static Set, Vec<Expr>)> {
     let set = set_of_expr(e)?;
     let Expr::Function(f) = e else { return None };
-    let ast::FunctionArguments::List(list) = &f.args else { return Some((set, vec![])) };
-    let args = list
-        .args
+    let args = args_of(f)
         .iter()
         .filter_map(|arg| match arg {
             FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e)) => Some(e.clone()),
@@ -349,17 +376,29 @@ fn look(node: &impl ast::Visit, wanted: impl Fn(&Expr) -> bool) -> Option<String
 
 fn is_set(e: &Expr) -> bool { set_of_expr(e).is_some() }
 
+/// A JSON document's call: a text's items are grouped by as they are, a document's aren't yet.
+fn is_json_set(e: &Expr) -> bool { set_of_expr(e).is_some_and(|set| set.how != How::Items) }
+
 /// Refuses a set-returning call anywhere in `node`, where Postgres refuses them: `word` names the clause.
 fn refuse(node: &impl ast::Visit, word: &str) -> anyhow::Result<()> {
     match look(node, is_set) {
-        Some(_) => Err(coded("0A000", format!("set-returning functions are not allowed in {word}"))),
+        Some(call) => Err(misplaced(&format!("set-returning functions are not allowed in {word}"), &call)),
         None => Ok(()),
     }
 }
 
-/// Refuses a call in a clause Postgres takes calls in and this engine doesn't yet, naming the call and the clause.
-fn later(node: &impl ast::Visit, word: &str) -> anyhow::Result<()> {
-    match look(node, is_set) {
+/// Postgres's refusal of `call` where it stands. DuckDB's `regexp_matches` is a condition, so its refusal says what one is here.
+fn misplaced(message: &str, call: &str) -> anyhow::Error {
+    let hint = match call.to_lowercase().starts_with("regexp_matches") {
+        true => "\nHINT:  Use regexp_like(string, pattern) to say whether a text matches.",
+        false => "",
+    };
+    coded("0A000", format!("{message}{hint}"))
+}
+
+/// Refuses a call (one `wanted` names) in a clause Postgres takes calls in and this engine doesn't yet, naming the call and the clause.
+fn later(node: &impl ast::Visit, word: &str, wanted: fn(&Expr) -> bool) -> anyhow::Result<()> {
+    match look(node, wanted) {
         Some(call) => Err(coded("0A000", format!("{call} in {word} isn't taken yet: call it in a subquery's SELECT list, then {word} its column"))),
         None => Ok(()),
     }
@@ -451,7 +490,7 @@ impl Scan {
 
     fn query(&mut self, q: &Query) -> anyhow::Result<()> {
         if let Some(order) = &q.order_by {
-            later(order, "ORDER BY")?;
+            later(order, "ORDER BY", is_set)?;
         }
         let (limit, offset) = match &q.limit_clause {
             Some(LimitClause::LimitOffset { limit, offset, .. }) => (limit.as_ref(), offset.as_ref().map(|o| &o.value)),
@@ -466,7 +505,7 @@ impl Scan {
         }
         if let SetExpr::Values(values) = q.body.as_ref() {
             match std::ptr::from_ref(q) as usize == self.insert_source {
-                true => later(values, "VALUES")?,
+                true => later(values, "VALUES", is_set)?,
                 false => refuse(values, "VALUES")?,
             }
         }
@@ -477,7 +516,7 @@ impl Scan {
         if let Some(e) = &s.selection {
             refuse(e, "WHERE")?;
         }
-        later(&s.group_by, "GROUP BY")?;
+        later(&s.group_by, "GROUP BY", is_json_set)?;
         if let Some(e) = &s.having {
             refuse(e, "HAVING")?;
         }
@@ -504,16 +543,12 @@ impl Scan {
     }
 
     fn factor(&mut self, factor: &TableFactor) -> anyhow::Result<()> {
-        let (name, alias, with_ordinality) = match factor {
-            TableFactor::Table { name, args: Some(_), alias, with_ordinality, .. } | TableFactor::Function { name, alias, with_ordinality, .. } => (name, alias, *with_ordinality),
-            _ => return Ok(()),
-        };
-        let Some(set) = set_of(name) else { return Ok(()) };
+        let Some((set, _, alias, with_ordinality)) = from_call(factor) else { return Ok(()) };
         self.found = true;
         if set.records() {
-            record_columns(alias.as_ref())?;
+            record_columns(alias)?;
             // Postgres 16 takes WITH ORDINALITY over a record's columns only in ROWS FROM(), which isn't here.
-            if with_ordinality && alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+            if with_ordinality && alias.is_some_and(|a| !a.columns.is_empty()) {
                 return Err(coded("42601", "WITH ORDINALITY cannot be used with a column definition list"));
             }
         }
@@ -524,13 +559,13 @@ impl Scan {
     fn expr(&mut self, e: &Expr) -> anyhow::Result<()> {
         if let Expr::Function(f) = e {
             if let Some(over) = &f.over {
-                later(over, "window definitions")?;
+                later(over, "window definitions", is_set)?;
             }
         }
         if let Some(set) = set_of_expr(e) {
             self.found = true;
             if let Some(Some(message)) = self.within.last().copied() {
-                return Err(coded("0A000", message));
+                return Err(misplaced(message, set.name));
             }
             if set.records() {
                 return Err(coded("0A000", format!("could not determine row type for result of {}", set.name))); // (Postgres's own words, which its door answers exactly: Postgres gives the fix, a column list in FROM, as a HINT)
@@ -573,11 +608,7 @@ impl ast::VisitorMut for Rewrite {
 
 impl Rewrite {
     fn table(&mut self, factor: &mut TableFactor) {
-        let made = match &*factor {
-            TableFactor::Table { name, args: Some(args), alias, with_ordinality, .. } => set_of(name).map(|set| derived(set, &args.args, alias.as_ref(), reads(&args.args), *with_ordinality)),
-            TableFactor::Function { name, args, alias, with_ordinality, .. } => set_of(name).map(|set| derived(set, args, alias.as_ref(), reads(args), *with_ordinality)),
-            _ => None,
-        };
+        let made = from_call(factor).map(|(set, args, alias, ordinality)| derived(set, args, alias, reads(args), ordinality));
         match made {
             Some(Ok(table)) => *factor = table,
             Some(Err(e)) => {
@@ -594,7 +625,7 @@ impl Rewrite {
 fn reads(args: &Vec<FunctionArg>) -> bool { look(args, is_column).is_some() }
 
 /// A FROM call as the derived table of its rows, with the names Postgres gives them: `value` for the elements, the
-/// alias's name for the keys (or the function's), `key` and `value` for each member, and a record's columns named by
+/// alias's name for the keys and a text's items (or the function's), `key` and `value` for each member, and a record's columns named by
 /// the alias's column definitions. The derived table takes the alias, and its column list when a non-record has one.
 /// `reads`: the arguments read a column, so the table is LATERAL (the rows are made from each row of the FROM before it).
 /// `ordinality`: WITH ORDINALITY, so the table's last column is each row's position in the list (named `ordinality`; the
@@ -614,7 +645,7 @@ fn derived(set: &Set, args: &[FunctionArg], alias: Option<&TableAlias>, reads: b
     let body = match set.how {
         How::Elements => format!("SELECT {} AS value{here}{from}", as_json(set, &format!("unnest({elems})"))),
         How::ElementsText => format!("SELECT unnest({elems}) AS value{here}{from}"),
-        How::ObjectKeys => format!("SELECT unnest({elems}) AS {name}{here}{from}"),
+        How::ObjectKeys | How::Items => format!("SELECT unnest({elems}) AS {name}{here}{from}"),
         How::Each | How::EachText => {
             let value = match set.how {
                 How::Each => as_json(set, "get_field(s, 'value')"),
@@ -681,15 +712,11 @@ fn parse(sql: &str) -> anyhow::Result<Box<Query>> {
 /// rows are a column called `value`, so a bare use of the name in its SELECT is `name.value`. An alias with a column list
 /// renames that column, so it has no such name (a bare use stays as it is).
 fn value_alias(factor: &TableFactor) -> Option<String> {
-    let (name, alias, ordinality) = match factor {
-        TableFactor::Table { name, args: Some(_), alias, with_ordinality, .. } | TableFactor::Function { name, alias, with_ordinality, .. } => (name, alias, *with_ordinality),
-        _ => return None,
-    };
+    let (set, _, alias, ordinality) = from_call(factor)?;
     // Under WITH ORDINALITY the bare name is the whole row (value and ordinality), as Postgres has it: not a value.
-    if ordinality {
+    if ordinality || !matches!(set.how, How::Elements | How::ElementsText) {
         return None;
     }
-    let set = set_of(name).filter(|set| matches!(set.how, How::Elements | How::ElementsText))?;
     match alias {
         None => Some(set.name.to_string()),
         Some(alias) if alias.columns.is_empty() => Some(fold(&alias.name)),
@@ -705,13 +732,12 @@ fn from_items(s: &Select) -> impl Iterator<Item = &TableFactor> {
     s.from.iter().flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|join| &join.relation)))
 }
 
-/// Whether a FROM item's columns are unknown here: a derived table, or anything but a table or view and a JSON call. Such
+/// Whether a FROM item's columns are unknown here: a derived table, or anything but a table or view and one of these calls. Such
 /// an item may have a column of any name.
 fn unknown_columns(factor: &TableFactor) -> bool {
     match factor {
         TableFactor::Table { args: None, .. } => false,
-        TableFactor::Table { name, .. } | TableFactor::Function { name, .. } => !is_set_name(&name.to_string()),
-        _ => true,
+        _ => from_call(factor).is_none(),
     }
 }
 
@@ -953,6 +979,28 @@ mod tests {
         assert!(each.contains(") AS e (k, v)"), "{each}"); // (sqlparser prints a column list after a space)
         let text = rewritten("SELECT * FROM json_each_text('{}')").unwrap();
         assert!(text.contains("get_field(s, 'value') AS value") && text.contains(") AS json_each_text"), "{text}");
+    }
+
+    /// A text's sets are the items of their lists: in a SELECT list, in a FROM under the names Postgres gives them, in a
+    /// GROUP BY, and refused where Postgres refuses them, `regexp_matches` with what a condition is here.
+    #[test]
+    fn a_texts_sets_are_their_lists_items() {
+        let listed = rewritten("SELECT (regexp_matches(s, '(a)', 'g'))[1], STRING_TO_TABLE(s, ',') FROM t").unwrap();
+        assert!(listed.contains("(unnest(pondra_regexp_matches(s, '(a)', 'g')))[1]") && listed.contains("unnest(string_to_array(s, ','))"), "{listed}");
+        let part = rewritten("SELECT * FROM string_to_table('a,b', ',') AS part").unwrap();
+        assert!(part.contains("FROM (SELECT unnest(string_to_array('a,b', ',')) AS part) AS part"), "{part}");
+        let numbered = rewritten("SELECT * FROM t, LATERAL regexp_split_to_table(t.s, 'x', 'i') WITH ORDINALITY AS m(x, n)").unwrap();
+        assert!(numbered.contains("LATERAL (SELECT unnest(l) AS m, ") && numbered.contains("(SELECT regexp_split_to_array(t.s, 'x', 'i') AS l) AS __l) AS m (x, n)"), "{numbered}");
+        let grouped = rewritten("SELECT count(*) FROM t GROUP BY string_to_table(s, ',')").unwrap();
+        assert!(grouped.contains("GROUP BY unnest(string_to_array(s, ','))"), "{grouped}");
+        // (called otherwise it is no set: refused later, by the name it was called by)
+        for sql in ["SELECT string_to_table(s) FROM t", "SELECT * FROM regexp_matches('a')", "SELECT regexp_matches(string => s, pattern => 'a') FROM t"] {
+            assert_eq!(rewritten(sql).unwrap(), sql);
+        }
+        assert!(refusal("SELECT 1 FROM t WHERE regexp_matches(s, 'a')").contains("not allowed in WHERE\nHINT:  Use regexp_like"));
+        assert!(refusal("SELECT CASE WHEN regexp_matches(s, 'a') THEN 1 END FROM t").contains("not allowed in CASE\nHINT:  Use regexp_like"));
+        assert!(refusal("SELECT count(string_to_table(s, ',')) FROM t").ends_with("cannot contain set-returning function calls"));
+        assert!(refusal("SELECT 1 FROM t ORDER BY string_to_table(s, ',')").contains("in ORDER BY isn't taken yet"));
     }
 
     #[test]

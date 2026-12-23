@@ -422,7 +422,7 @@ async fn traced<H: Host + ?Sized>(host: &H, name: &str, known: &mut Known, depth
 
 /// The lower-case names of the columns of the relations `stmt` names, for `pg_json_sets::sets`. None when a relation's
 /// columns aren't known here (a CTE, a file, a table function), or when a FROM item names no relation at all (a CTE, or a
-/// call of another kind): either may have a column of any name. A JSON call in a FROM is a call, not a relation, and is
+/// call of another kind): either may have a column of any name. A call of `pg_json_sets`' in a FROM is a call, not a relation, and is
 /// left out. A derived table's own columns are handled where it is in scope, by `pg_json_sets`' scopes.
 pub(crate) async fn columns_named<H: Host + ?Sized>(host: &H, stmt: &Statement) -> Option<HashSet<String>> {
     if !names_its_columns(stmt) {
