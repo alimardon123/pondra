@@ -893,7 +893,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             let (name, before) = (c.name.clone(), restore.take().unwrap_or_else(|| m.clone()));
             // (the link an ALTER made enforced, as it was: what a refusal or a cancelled ALTER puts back, `unnamed_or`)
             let back = before.constraints.iter().find(|k| k.name == name).cloned();
-            ruled(table, &mut m, &Rule::Unique(c.clone()))?;
+            ruled(table, &mut m, &Rule::Key(c.clone()))?;
             if let (true, Some(k)) = (c.is_held_link(), m.constraints.last_mut()) {
                 k.held.unproven = true; // (until its rows are looked at, below: a leader that dies meanwhile leaves a NOT VALID key, never one that says what it isn't)
             }
@@ -945,7 +945,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if c.enforced {
                 // (it goes if two rows already there share a value: every row, granted or not, `broken`)
                 let from = crate::write::sql_name(table);
-                let look = broken(lake, table, &from, &Rule::Unique(c.clone()), lake.visible(), &[]);
+                let look = broken(lake, table, &from, &Rule::Key(c.clone()), lake.visible(), &[]);
                 return match kept_while(lake, table, (&before, &m), unnamed_or(&name, back), vec![], look, Option::is_none).await? {
                     None => Ok(serde_json::json!({"table": table, "constraint": name})),
                     Some(refused) => Err(refused),
@@ -1116,13 +1116,13 @@ async fn planned_kept<T>(lake: &Lake, table: &str, entries: (&TableMeta, &TableM
     kept_while(lake, table, entries, off, vec![], look, holds).await
 }
 
-/// A rule every row of a table must keep, in SQL's names: a column that is NOT NULL, a CHECK, or a UNIQUE (`Unique` takes any
-/// constraint of the entry, a FOREIGN KEY's too, which `ruled` puts in the same place).
+/// A rule every row of a table must keep, in SQL's names: a column that is NOT NULL, a CHECK (its name and condition), or a UNIQUE.
+/// (`ruled` puts any other constraint, a FOREIGN KEY too, in the entry as a `Key`; `broken` asks a UNIQUE alone.)
 #[derive(Clone)]
 pub(crate) enum Rule {
     NotNull(String),
     Check(String, String),
-    Unique(Constraint),
+    Key(Constraint),
 }
 
 /// The one SELECT that finds the rows of `from` (the table, or a subquery of its rows called by its short name: a CHECK may say `t.c`)
@@ -1131,7 +1131,7 @@ fn asked(from: &str, rule: &Rule) -> String {
     match rule {
         Rule::NotNull(column) => format!("SELECT count(*) AS n FROM {from} WHERE \"{}\" IS NULL", column.replace('"', "\"\"")),
         Rule::Check(_, cond) => format!("SELECT count(*) AS n FROM {from} WHERE NOT ({cond})"),
-        Rule::Unique(c) => {
+        Rule::Key(c) => {
             let cols = c.columns.iter().map(|k| quoted(k)).collect::<Vec<_>>().join(", ");
             let given = c.columns.iter().map(|k| format!("{} IS NOT NULL", quoted(k))).collect::<Vec<_>>().join(" AND ");
             format!("SELECT {cols} FROM {from} WHERE {given} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1")
@@ -1158,7 +1158,7 @@ pub(crate) async fn broken(lake: &Lake, table: &str, from: &str, rule: &Rule, at
                 Some(About::constraint(table, name).on(e.into()))
             }
         },
-        Rule::Unique(c) => found.iter().find(|b| b.num_rows() > 0).map(|b| duplicated(table, &c.name, &c.columns, shown(b.columns(), 0))),
+        Rule::Key(c) => found.iter().find(|b| b.num_rows() > 0).map(|b| duplicated(table, &c.name, &c.columns, shown(b.columns(), 0))),
     })
 }
 
@@ -1171,7 +1171,7 @@ pub(crate) fn ruled(table: &str, m: &mut TableMeta, rule: &Rule) -> Result<()> {
             m.set_not_null(&stored, true);
         }
         Rule::Check(name, cond) => m.checks.push((name.clone(), cond.clone())),
-        Rule::Unique(c) => {
+        Rule::Key(c) => {
             let columns = stored_of(table, m, &c.columns)?;
             m.constraints.push(Constraint { columns, ..c.clone() });
         }

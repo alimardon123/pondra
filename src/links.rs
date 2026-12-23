@@ -751,21 +751,17 @@ pub(crate) async fn keyed(lake: &Lake, keys: &mut [Made], renames: &[(&str, &str
     Ok(())
 }
 
-/// One side of a key, as a SELECT of `k0, k1, …` (the key's values): the rows of `name` now (`now`, the lake's entry, None for a
-/// table made here) that the commit leaves (`then` says the key's columns `cols`, SQL names in `then`; `own` the rows it takes away
-/// and puts), with `gone` anti-joined on the key. A column `now` hasn't (one the commit added) is NULL with `full`, else no row there
-/// names anything. None: the side has no row that names a value. Its batches (`__pondra_gone_{tag}`, `__pondra_new_{tag}`) are returned to register.
-/// The lake's side of a key, as `side_of` joins it: the rows of `now` (the lake's entry, None for a table made here) that the commit
-/// leaves, as a SELECT of `k0, k1, …` (the key's values, `cols` as `then` names them), with `gone` (the rows the commit takes away,
-/// as `own` has them) anti-joined on the key. A column `now` hasn't is a NULL of its type with `full` (a CHECK may call a function
-/// of it), else no row there names anything: None. Its batch (`__pondra_gone_{tag}`) is returned to register.
+/// The rows of `name` in the lake now (`now`, its entry, None for a table made here) that the commit leaves, as a SELECT of `k0, k1, …`,
+/// the columns `cols` (SQL names in `then`, the entry the commit writes): without those it takes away (`own`'s old ones, anti-joined). A
+/// column `now` hasn't, one the commit added, is a NULL of its type with `full`; else no row there is of use: None, as for no table.
+/// The batch it reads (`__pondra_gone_{tag}`) is returned to register.
 pub(crate) fn there(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
     let table = then.rules()?;
     let stored = cols.iter().map(|c| then.stored(c).map(str::to_string).with_context(|| format!("no column {c}"))).collect::<Result<Vec<String>>>()?;
     let Some(now) = now else { return Ok(None) };
     let sel: Option<Vec<String>> = stored.iter().enumerate().map(|(i, s)| match now.live().any(|(x, _, _)| x == s.as_str()) {
         true => Some(format!("t.{} AS k{i}", quoted(now.name_of(s)))),
-        false => full.then(|| format!("arrow_cast(NULL, '{}') AS k{i}", then.col(s).map_or("", |c| c.sql_type()))), // (typed as the entry has the column)
+        false => full.then(|| format!("arrow_cast(NULL, '{}') AS k{i}", then.col(s).map_or("", |c| c.sql_type()))), // (typed: a CHECK may call a function of it)
     }).collect();
     let Some(sel) = sel else { return Ok(None) };
     // (the rows the commit takes away, by the key they had: what tells them is `then`'s, as `own` has them)
@@ -784,8 +780,8 @@ pub(crate) fn there(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, 
     Ok(Some((format!("SELECT {} FROM {} AS t{anti}", sel.join(", "), crate::text::sql_name(name)), batches)))
 }
 
-/// One side of a key (`there`, then the rows the commit puts there, `own`'s new ones, as a SELECT of `k0, k1, …`). None: the side has
-/// no row that names a value. Its batches (`__pondra_gone_{tag}`, `__pondra_new_{tag}`) are returned to register.
+/// One side of a key once the commit is in: the rows it leaves (`there`), then those it puts there (`own`'s new ones), as one SELECT of
+/// `k0, k1, …`, the key's values. None: the side has no row that names a value. Its batches (`__pondra_gone_{tag}`, `__pondra_new_{tag}`) are returned to register.
 fn side_of(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
     let (mut parts, mut batches) = (vec![], vec![]);
     if let Some((sql, b)) = there(name, now, then, cols, full, own, tag)? {
