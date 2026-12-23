@@ -1617,6 +1617,20 @@ mod log {
         done(lake, dir).await
     }
 
+    /// A part that read a table before a key named it is stale: the leader may hold a read from before the key let its rows go.
+    #[tokio::test]
+    async fn a_part_that_read_a_table_before_a_key_named_it_is_stale() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        two_tables(&lake).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let_go(&lake, &["p".into()]);
+        let before = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r1", 1, &[("p", before)])]).await?).await, Outcome::Acks(a) if a[0].stale), "read before the key: stale");
+        let after = s.next - 1;
+        assert!(matches!(s.commit(pack(&lake, &[child("r2", 1, &[("p", after)])]).await?).await, Outcome::Acks(a) if !a[0].stale), "read after it: in");
+        done(lake, dir).await
+    }
+
     /// A part read before this leader's first commit is stale: what the leader holds from before may have let a key go.
     #[tokio::test]
     async fn a_part_read_before_this_leaders_first_commit_goes_back() -> Result<()> {

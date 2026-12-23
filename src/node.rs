@@ -16081,6 +16081,533 @@ mod tests {
         .await
     }
 
+    /// A refusal's code, asserted (`crate::codes::of`); its words are returned, for a test to read them.
+    fn refused<T: std::fmt::Debug>(result: anyhow::Result<T>, code: &str) -> String {
+        let e = result.expect_err("refused");
+        assert_eq!(crate::codes::of(&e), code, "{e:#}");
+        format!("{e:#}")
+    }
+
+    /// Child rows of `child` (through its column `column`) that name a key no row of `parent` holds: 0 wherever a key is kept.
+    async fn orphans(app: &crate::app::App, child: &str, column: &str, parent: &str, key: &str) -> i64 {
+        let sql = format!("SELECT count(*) AS n FROM {child} LEFT ANTI JOIN {parent} ON {parent}.{key} = {child}.{column} WHERE {child}.{column} IS NOT NULL");
+        run_sql(app, &crate::auth::Principal::node(), &sql).await.unwrap().parse().unwrap()
+    }
+
+    /// The id of `child`'s first key: the id its parent's `kept_for` names while the key is kept.
+    async fn key_id(app: &crate::app::App, child: &str) -> String {
+        let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key(child)).await.unwrap().unwrap();
+        m.links().next().expect("a key").id.clone()
+    }
+
+    /// A parent's `kept_for`: the id of the key it keeps, None when no enforced key names it.
+    async fn kept_for(app: &crate::app::App, parent: &str) -> Option<String> {
+        let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key(parent)).await.unwrap().unwrap();
+        m.kept_for
+    }
+
+    /// A door's `Src` for a test's batch: its producer and sequence number (the sequencer's duplicate check reads them).
+    fn door_src(producer: &str) -> crate::log::Src {
+        crate::log::Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }
+    }
+
+    /// Rows of `table`, counted as SQL counts them (the text of the one answer).
+    async fn count_of(app: &crate::app::App, table: &str) -> String {
+        run_sql(app, &crate::auth::Principal::node(), &format!("SELECT count(*) AS n FROM {table}")).await.unwrap()
+    }
+
+    /// A plain REFERENCES is a key Pondra enforces, from its words: each form of a child takes its rows, refuses an orphan and a
+    /// delete of a row it names (23503). The first enforced key moves the lake to the format that keeps them, a NOT ENFORCED one
+    /// leaves the format where it was, and the parent says which key it keeps. An ADD over a row that breaks the key is refused and
+    /// makes nothing. (Postgres's SHOW CREATE TABLE replay and pg_get_constraintdef are not checked here.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_references_is_enforced_from_its_words() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY, u TEXT UNIQUE, v BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p VALUES (1, 'a', 1), (2, 'b', 2)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE q (x BIGINT, y BIGINT, PRIMARY KEY (x, y))", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO q VALUES (1, 2)", None).await.unwrap();
+            // (a NOT ENFORCED key keeps the lake's format where it was)
+            node_write(&app, &node, "CREATE TABLE n0 (pid BIGINT REFERENCES p NOT ENFORCED)", None).await.unwrap();
+            assert!(crate::format::of(&app.lake.cat).await.unwrap().format < crate::format::ENFORCED, "a NOT ENFORCED key keeps the format");
+            // (each child: its DDL, a row that holds, an orphan, and a delete of the parent's row it names)
+            let forms = [
+                ("c1", "p", "CREATE TABLE c1 (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p)", "INSERT INTO c1 VALUES (1, 1)", "INSERT INTO c1 VALUES (2, 9)", "DELETE FROM p WHERE id = 1"),
+                ("c2", "p", "CREATE TABLE c2 (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p (id) ON DELETE NO ACTION ON UPDATE RESTRICT)", "INSERT INTO c2 VALUES (1, 2)", "INSERT INTO c2 VALUES (2, 9)", "DELETE FROM p WHERE id = 2"),
+                ("c3", "p", "CREATE TABLE c3 (id BIGINT PRIMARY KEY, pt TEXT, FOREIGN KEY (pt) REFERENCES p (u))", "INSERT INTO c3 VALUES (1, 'a')", "INSERT INTO c3 VALUES (2, 'z')", "DELETE FROM p WHERE u = 'a'"),
+                ("c4", "q", "CREATE TABLE c4 (a BIGINT, b BIGINT, CONSTRAINT k4 FOREIGN KEY (a, b) REFERENCES q (x, y) MATCH FULL)", "INSERT INTO c4 VALUES (1, 2)", "INSERT INTO c4 VALUES (1, 3)", "DELETE FROM q WHERE x = 1"),
+                ("c5", "c5", "CREATE TABLE c5 (id BIGINT PRIMARY KEY, up BIGINT REFERENCES c5 (id))", "INSERT INTO c5 VALUES (1, 1), (3, 1)", "INSERT INTO c5 VALUES (2, 9)", "DELETE FROM c5 WHERE id = 1"),
+            ];
+            for (child, parent, ddl, held, orphan, delete) in forms {
+                node_write(&app, &node, ddl, None).await.unwrap_or_else(|e| panic!("{ddl}: {e:#}"));
+                assert_eq!(kept_for(&app, parent).await, Some(key_id(&app, child).await), "{child}: the parent keeps this key");
+                node_write(&app, &node, held, None).await.unwrap_or_else(|e| panic!("{held}: {e:#}"));
+                refused(node_write(&app, &node, orphan, None).await, "23503");
+                refused(node_write(&app, &node, delete, None).await, "23503");
+            }
+            // (a key by ALTER over a child that holds a row naming a key there: made, enforced)
+            node_write(&app, &node, "CREATE TABLE c6 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO c6 VALUES (1, 1)", None).await.unwrap();
+            node_write(&app, &node, "ALTER TABLE c6 ADD CONSTRAINT k6 FOREIGN KEY (pid) REFERENCES p (id)", None).await.unwrap();
+            assert_eq!(kept_for(&app, "p").await, Some(key_id(&app, "c6").await), "the ALTER's key is the one kept");
+            refused(node_write(&app, &node, "INSERT INTO c6 VALUES (2, 9)", None).await, "23503");
+            refused(node_write(&app, &node, "DELETE FROM p WHERE id = 1", None).await, "23503");
+            assert!(crate::format::of(&app.lake.cat).await.unwrap().format >= crate::format::ENFORCED, "an enforced key moves the lake to the format that keeps it");
+            // (an ADD over a row that breaks the key is refused, and makes nothing: no constraint, `kept_for` as it was)
+            node_write(&app, &node, "CREATE TABLE c7 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO c7 VALUES (1, 9)", None).await.unwrap();
+            let words = refused(node_write(&app, &node, "ALTER TABLE c7 ADD CONSTRAINT k7 FOREIGN KEY (pid) REFERENCES p (id)", None).await, "23503");
+            assert!(words.contains(r#"1 row already there has a key no row of "p" holds (delete or fix them first, or add it NOT ENFORCED, which counts them)"#), "{words}");
+            assert!(kept_for(&app, "p").await.is_some(), "a refused ADD leaves the parent marked for the keys before it");
+            let c7 = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c7")).await.unwrap().unwrap();
+            assert!(c7.constraints.iter().all(|k| k.name != "k7"), "a refused ADD makes no constraint");
+            // (a target that only says NOT ENFORCED is no key to name: 42704 with no columns, 42830 with the column)
+            node_write(&app, &node, "CREATE TABLE nk (id BIGINT, PRIMARY KEY (id) NOT ENFORCED)", None).await.unwrap();
+            refused(node_write(&app, &node, "CREATE TABLE kid1 (pid BIGINT REFERENCES nk)", None).await, "42704");
+            refused(node_write(&app, &node, "CREATE TABLE kid2 (pid BIGINT REFERENCES nk (id))", None).await, "42830");
+            // (a temporary table names no lake's table in an enforced key, nor a lake's table a temporary one: Postgres's 42P16. One
+            // temporary table to another, or to itself, isn't held yet)
+            in_session(&app, "tmp", "CREATE TEMP TABLE tp (id BIGINT PRIMARY KEY)").await.unwrap();
+            for (sql, code) in [
+                ("CREATE TEMP TABLE t1 (pid BIGINT REFERENCES p)", "42P16"),
+                ("CREATE TEMP TABLE t1 (pid BIGINT REFERENCES tp)", "0A000"),
+                ("CREATE TEMP TABLE t1 (id BIGINT PRIMARY KEY, up BIGINT REFERENCES t1)", "0A000"),
+                ("CREATE TABLE t1 (pid BIGINT REFERENCES tp)", "42P16"),
+            ] {
+                refused(in_session(&app, "tmp", sql).await, code);
+            }
+            // (COPY: a Parquet file whose rows name a key that holds, and one that doesn't; made by a twelve-layer query)
+            let dir = std::env::temp_dir().join(format!("pondra-fk3b~{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            node_write(&app, &node, "CREATE TABLE cc (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p)", None).await.unwrap();
+            let ctes = (2..=12).map(|i| format!("a{i} AS (SELECT * FROM a{})", i - 1)).collect::<Vec<_>>().join(", ");
+            let to = |name: &str, id: i64, pid: i64| format!("COPY (WITH a1 AS (SELECT {id} AS id, {pid} AS pid), {ctes} SELECT id, pid FROM a12) TO '{}/{name}.parquet'", dir.display());
+            crate::ext::scope(true, run_sql(&app, &node, &to("good", 7, 1))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &to("bad", 8, 9))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY cc FROM '{}/good.parquet'", dir.display()))).await.unwrap();
+            refused(crate::ext::scope(true, run_sql(&app, &node, &format!("COPY cc FROM '{}/bad.parquet'", dir.display()))).await, "23503");
+            assert_eq!(count_of(&app, "cc").await, "1", "the good file's row, and no other");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Each way rows enter a child or leave a parent (invariant 539's list, one at a time): refused by name, or checked (23503),
+    /// alone and in a transaction of its own, with the tables holding what they held and no orphan after each refusal. What is safe
+    /// still runs after them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_way_rows_enter_a_child_or_leave_a_parent_is_checked_or_refused() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE p (id BIGINT PRIMARY KEY, u BIGINT UNIQUE, ts TIMESTAMP)",
+                "INSERT INTO p VALUES (1, 1, '2026-01-01 00:00:00'), (2, 2, '2026-01-02 00:00:00')",
+                "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p, pu BIGINT REFERENCES p (u))",
+                "INSERT INTO c VALUES (1, 1, 1)",
+                "CREATE TABLE p2 CLONE p",
+                "CREATE TABLE c2 CLONE c",
+            ] {
+                node_write(&app, &node, sql, None).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (the state every case must leave as it is: p holds 2 rows, c 1, and no child names a missing key)
+            let settled = |app: crate::app::App| async move {
+                assert_eq!(format!("{} {}", count_of(&app, "p").await, count_of(&app, "c").await), "2 1", "p and c hold what they held");
+                assert_eq!(orphans(&app, "c", "pid", "p", "id").await, 0, "no orphan by pid");
+                assert_eq!(orphans(&app, "c", "pu", "p", "u").await, 0, "no orphan by pu");
+            };
+            // (into the child: a key's value it can't find)
+            let into_c = [
+                "INSERT INTO c VALUES (2, 9, 9)",
+                "INSERT INTO c SELECT 3, 9, 9",
+                "INSERT INTO c VALUES (1, 9, 9) ON CONFLICT (id) DO UPDATE SET pid = 9, pu = 9",
+                "UPDATE c SET pid = 9, pu = 9 WHERE id = 1",
+                "MERGE INTO c USING (SELECT 5 AS id) s ON c.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (5, 9, 9)",
+            ];
+            for (i, sql) in into_c.iter().enumerate() {
+                refused(node_write(&app, &node, sql, None).await, "23503");
+                settled(app.clone()).await;
+                refused(one_txn(&app, &format!("in-c-{i}"), sql).await, "23503");
+                settled(app.clone()).await;
+            }
+            // (out of the parent: a row a child names)
+            let out_of_p = [
+                "DELETE FROM p WHERE id = 1",
+                "DELETE FROM p",
+                "DELETE FROM p USING (SELECT 1 AS k) s WHERE p.id = s.k",
+                "UPDATE p SET id = 9 WHERE id = 1",
+                "UPDATE p SET u = 9 WHERE id = 1",
+                "MERGE INTO p USING (SELECT 1 AS k) s ON p.id = s.k WHEN MATCHED THEN DELETE",
+            ];
+            for (i, sql) in out_of_p.iter().enumerate() {
+                refused(node_write(&app, &node, sql, None).await, "23503");
+                settled(app.clone()).await;
+                refused(one_txn(&app, &format!("out-p-{i}"), sql).await, "23503");
+                settled(app.clone()).await;
+            }
+            // (refused by name: a marked row, a TRUNCATE, a TTL, swaps and replaces, each with no child's rows moving)
+            for sql in [
+                "INSERT INTO p (id, _deleted) VALUES (1, true)",
+                "TRUNCATE p",
+                "ALTER TABLE p SET (ttl = 'ts:3600')",
+                "ALTER TABLE p SWAP WITH p2",
+                "ALTER TABLE c SWAP WITH c2",
+                "CREATE OR REPLACE TABLE p (id BIGINT PRIMARY KEY)",
+                "CREATE OR REPLACE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT, pu BIGINT)",
+                "CREATE OR REPLACE TABLE cn (pid BIGINT REFERENCES p)",
+            ] {
+                refused(node_write(&app, &node, sql, None).await, "0A000");
+                settled(app.clone()).await;
+            }
+            // (DROP and ALTER of a parent's named column or key: 2BP01)
+            for sql in ["DROP TABLE p", "ALTER TABLE p DROP COLUMN u", "ALTER TABLE p ALTER COLUMN u TYPE TEXT", "ALTER TABLE p DROP CONSTRAINT p_u_key"] {
+                refused(node_write(&app, &node, sql, None).await, "2BP01");
+                settled(app.clone()).await;
+            }
+            // (a door's marker into the parent: refused by name; a door's row into the child: 23503)
+            let p_door = crate::writer::Writer::open_load(&app, node.clone(), "p").await.map_err(anyhow::Error::from).unwrap();
+            let (marker, _) = p_door.read_sent(br#"{"id": 1, "u": 1, "_deleted": true}"#, false).unwrap();
+            refused(p_door.shape(crate::rules::Rows::Named(marker.clone(), crate::rules::LeftOut::None)).await.map(|_| ()).map_err(anyhow::Error::from), "0A000");
+            let c_door = crate::writer::Writer::open_load(&app, node.clone(), "c").await.map_err(anyhow::Error::from).unwrap();
+            let (row, _) = c_door.read_sent(br#"{"id": 7, "pid": 9, "pu": 9}"#, false).unwrap();
+            let sent = match c_door.put(crate::rules::Rows::Named(row, crate::rules::LeftOut::None), door_src("door-c")).await {
+                Ok(q) => q.ack.await.map(|_| ()),
+                Err(e) => Err(anyhow::Error::from(e)),
+            };
+            refused(sent, "23503");
+            settled(app.clone()).await;
+            // (another engine's upsert and file commit take a parent's rows out: refused by name)
+            let lake = app.lake.clone();
+            refused(crate::adopt::upserts(&lake, app.seq.as_ref().expect("the leader's sequencer"), "p", marker.clone(), "another-engine-p").await.map(|_| ()), "0A000");
+            drop(crate::ddl::still(&lake, &["p".to_string()]).await.unwrap());
+            app.tier_all(0).await.unwrap();
+            let p_meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("p")).await.unwrap().unwrap();
+            let path = p_meta.files.first().expect("p's rows in a file").path.clone();
+            let out = crate::adopt::FileCommit { table: "p".into(), job: "another-engine-p".into(), removed: vec![path], ..Default::default() };
+            {
+                let _held = app.lock.lock().await; // (a file commit is the leader's, under the lake's lock)
+                refused(crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[out]).await.map(|_| ()), "0A000");
+            }
+            settled(app.clone()).await;
+            // (a REFRESH of a branch: each entry refused by name)
+            for name in ["p", "c"] {
+                let m: crate::store::TableMeta = lake.cat.get(&crate::store::table_key(name)).await.unwrap().unwrap();
+                refused(crate::links::in_no_key(&lake, name, &m, "refreshed").await, "0A000");
+            }
+            settled(app.clone()).await;
+            // (what is safe still runs: a clone of the child, renames there and back, a column added, and the parent's named row still refused)
+            node_write(&app, &node, "CREATE TABLE c3 CLONE c", None).await.unwrap();
+            for sql in ["ALTER TABLE c RENAME TO c9", "ALTER TABLE c9 RENAME TO c", "ALTER TABLE p RENAME TO p9", "ALTER TABLE p9 RENAME TO p", "ALTER TABLE c ADD COLUMN n BIGINT DEFAULT 1"] {
+                node_write(&app, &node, sql, None).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(node_write(&app, &node, "DELETE FROM p WHERE id = 1", None).await, "23503");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A key made while its parent loses rows leaves no orphan: each race of a parent's DELETE with a key made to a child (an ALTER,
+    /// or a CREATE and an INSERT) answers ok, 23503 or 40001, never both ok, and a key kept has no orphan. A transaction that read a
+    /// parent's row before its DELETE, and inserted its child after the key was made, is refused at COMMIT.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_made_while_its_parent_loses_rows_leaves_no_orphan() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p SELECT range + 1 AS id FROM range(200)", None).await.unwrap();
+            for i in 1..=60i64 {
+                node_write(&app, &node, &format!("CREATE TABLE c{i} (id BIGINT, pid BIGINT)"), None).await.unwrap();
+                node_write(&app, &node, &format!("INSERT INTO c{i} VALUES (1, {i})"), None).await.unwrap();
+                let delete = async { node_write(&app, &node, &format!("DELETE FROM p WHERE id = {i}"), None).await.map(|_| ()) };
+                // (even rounds: the key by ALTER; odd rounds: a new child that takes the key at CREATE and a row at INSERT)
+                let key = async {
+                    if i % 2 == 0 {
+                        node_write(&app, &node, &format!("ALTER TABLE c{i} ADD FOREIGN KEY (pid) REFERENCES p"), None).await.map(|_| ())
+                    } else {
+                        match node_write(&app, &node, &format!("CREATE TABLE d{i} (pid BIGINT REFERENCES p)"), None).await {
+                            Ok(_) => node_write(&app, &node, &format!("INSERT INTO d{i} VALUES ({i})"), None).await.map(|_| ()),
+                            Err(e) => Err(e),
+                        }
+                    }
+                };
+                let (dr, kr) = tokio::join!(delete, key);
+                for got in [&dr, &kr] {
+                    if let Err(e) = got {
+                        let code = crate::codes::of(e);
+                        assert!(code == "23503" || code == "40001", "round {i}: {code}: {e:#}");
+                    }
+                }
+                assert!(!(dr.is_ok() && kr.is_ok()), "round {i}: the parent's delete and the key both went in");
+                if kr.is_ok() {
+                    let t = if i % 2 == 0 { format!("c{i}") } else { format!("d{i}") };
+                    assert_eq!(orphans(&app, &t, "pid", "p", "id").await, 0, "round {i}: a key kept has an orphan");
+                }
+            }
+            // (a transaction that read key 100, the parent's row deleted and the key made in the meantime, then inserted its child: at COMMIT refused)
+            node_write(&app, &node, "CREATE TABLE c100 (id BIGINT, pid BIGINT)", None).await.unwrap();
+            in_session(&app, "rr", "BEGIN ISOLATION LEVEL REPEATABLE READ").await.unwrap();
+            in_session_rows(&app, "rr", "SELECT * FROM p").await.unwrap();
+            node_write(&app, &node, "DELETE FROM p WHERE id = 100", None).await.unwrap();
+            node_write(&app, &node, "ALTER TABLE c100 ADD FOREIGN KEY (pid) REFERENCES p", None).await.unwrap();
+            let ins = in_session(&app, "rr", "INSERT INTO c100 VALUES (1, 100)").await;
+            let end = match ins {
+                Ok(()) => in_session(&app, "rr", "COMMIT").await,
+                Err(e) => {
+                    let _ = in_session(&app, "rr", "ROLLBACK").await;
+                    Err(e)
+                }
+            };
+            let code = crate::codes::of(&end.expect_err("refused at COMMIT"));
+            assert!(code == "40001" || code == "23503", "repeatable read: {code}");
+            assert_eq!(orphans(&app, "c100", "pid", "p", "id").await, 0, "no orphan in c100 (without `log::let_go` it goes in)");
+            // (the same with READ COMMITTED, the INSERT made before the key)
+            node_write(&app, &node, "CREATE TABLE c200 (id BIGINT, pid BIGINT)", None).await.unwrap();
+            in_session(&app, "rc", "BEGIN ISOLATION LEVEL READ COMMITTED").await.unwrap();
+            in_session(&app, "rc", "INSERT INTO c200 VALUES (1, 200)").await.unwrap();
+            node_write(&app, &node, "DELETE FROM p WHERE id = 200", None).await.unwrap();
+            node_write(&app, &node, "ALTER TABLE c200 ADD FOREIGN KEY (pid) REFERENCES p", None).await.unwrap();
+            let end = in_session(&app, "rc", "COMMIT").await;
+            let code = crate::codes::of(&end.expect_err("refused at COMMIT"));
+            assert!(code == "40001" || code == "23503", "read committed: {code}");
+            assert_eq!(orphans(&app, "c200", "pid", "p", "id").await, 0, "no orphan in c200");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Two children of one parent (`a{t}` and `b{t}`, each a plain REFERENCES): the parent's `kept_for` names a key while one is left,
+    /// and is None after the last goes, however the key goes (a DROP, a column, a table, in a transaction or not).
+    async fn two_children_of(app: &crate::app::App, t: &str) {
+        let node = crate::auth::Principal::node();
+        node_write(app, &node, &format!("CREATE TABLE p{t} (id BIGINT PRIMARY KEY)"), None).await.unwrap();
+        node_write(app, &node, &format!("INSERT INTO p{t} VALUES (1)"), None).await.unwrap();
+        for c in ["a", "b"] {
+            node_write(app, &node, &format!("CREATE TABLE {c}{t} (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p{t})"), None).await.unwrap();
+        }
+    }
+
+    /// A key taken off lets its parent go: `kept_for` stays while one key is left and is None after the last goes, by each of: DROP
+    /// CONSTRAINT, DROP TABLE, DROP COLUMN (alone and in a transaction), and an ADD refused by its rows (which keeps the mark as it
+    /// was); then a marker goes in through the door. A second key made while the first stays changes `kept_for`'s id, and a door's
+    /// batch shaped before it is 40001.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_taken_off_lets_its_parent_go() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            // (1: DROP CONSTRAINT)
+            two_children_of(&app, "1").await;
+            assert!(kept_for(&app, "p1").await.is_some(), "a key made");
+            node_write(&app, &node, "ALTER TABLE a1 DROP CONSTRAINT a1_pid_fkey", None).await.unwrap();
+            assert!(kept_for(&app, "p1").await.is_some(), "one key left: still kept");
+            node_write(&app, &node, "ALTER TABLE b1 DROP CONSTRAINT b1_pid_fkey", None).await.unwrap();
+            assert_eq!(kept_for(&app, "p1").await, None, "the last key gone: the parent goes");
+            // (2: DROP TABLE of the child, then a marker through the door: a parent no key names takes one)
+            two_children_of(&app, "2").await;
+            node_write(&app, &node, "DROP TABLE a2", None).await.unwrap();
+            assert!(kept_for(&app, "p2").await.is_some(), "one key left: still kept");
+            node_write(&app, &node, "DROP TABLE b2", None).await.unwrap();
+            assert_eq!(kept_for(&app, "p2").await, None, "the last key gone: the parent goes");
+            let w = crate::writer::Writer::open_load(&app, node.clone(), "p2").await.map_err(anyhow::Error::from).unwrap();
+            let (b, _) = w.read_sent(br#"{"id": 5, "_deleted": true}"#, false).unwrap();
+            let q = w.put(crate::rules::Rows::Named(b, crate::rules::LeftOut::None), door_src("marker-p2")).await.map_err(anyhow::Error::from).unwrap();
+            q.ack.await.unwrap();
+            // (3: DROP COLUMN, then the same in a transaction)
+            two_children_of(&app, "3").await;
+            node_write(&app, &node, "ALTER TABLE a3 DROP COLUMN pid", None).await.unwrap();
+            assert!(kept_for(&app, "p3").await.is_some(), "one key left: still kept");
+            node_write(&app, &node, "ALTER TABLE b3 DROP COLUMN pid", None).await.unwrap();
+            assert_eq!(kept_for(&app, "p3").await, None, "the last column gone: the parent goes");
+            two_children_of(&app, "4").await;
+            one_txn(&app, "s4a", "ALTER TABLE a4 DROP COLUMN pid").await.unwrap();
+            assert!(kept_for(&app, "p4").await.is_some(), "one key left: still kept");
+            one_txn(&app, "s4b", "ALTER TABLE b4 DROP COLUMN pid").await.unwrap();
+            assert_eq!(kept_for(&app, "p4").await, None, "the last column gone in a transaction: the parent goes");
+            // (5: DROP TABLE in a transaction)
+            two_children_of(&app, "5").await;
+            one_txn(&app, "s5a", "DROP TABLE a5").await.unwrap();
+            one_txn(&app, "s5b", "DROP TABLE b5").await.unwrap();
+            assert_eq!(kept_for(&app, "p5").await, None, "the last table gone in a transaction: the parent goes");
+            // (6: an ADD refused by its rows keeps the mark as it was)
+            two_children_of(&app, "6").await;
+            node_write(&app, &node, "CREATE TABLE e6 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO e6 VALUES (1, 9)", None).await.unwrap();
+            refused(node_write(&app, &node, "ALTER TABLE e6 ADD CONSTRAINT k6 FOREIGN KEY (pid) REFERENCES p6 (id)", None).await, "23503");
+            assert!(kept_for(&app, "p6").await.is_some(), "two keys are left");
+            for (c, left) in [("a", true), ("b", false)] {
+                node_write(&app, &node, &format!("DROP TABLE {c}6"), None).await.unwrap();
+                assert_eq!(kept_for(&app, "p6").await.is_some(), left, "{c}6");
+            }
+            refused(node_write(&app, &node, "ALTER TABLE e6 ADD CONSTRAINT k6 FOREIGN KEY (pid) REFERENCES p6 (id)", None).await, "23503");
+            assert_eq!(kept_for(&app, "p6").await, None, "a refused ADD leaves no mark of its own");
+            // (7: a second key made while the first stays changes `kept_for`'s id; a batch shaped before it is 40001)
+            node_write(&app, &node, "CREATE TABLE p7 (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p7 VALUES (1)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE a7 (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p7)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE c7 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
+            let first = kept_for(&app, "p7").await;
+            let door = crate::writer::Writer::open_load(&app, node.clone(), "p7").await.map_err(anyhow::Error::from).unwrap();
+            let (b, _) = door.read_sent(br#"{"id": 7}"#, false).unwrap();
+            let shaped = door.shape(crate::rules::Rows::Named(b, crate::rules::LeftOut::None)).await.map_err(anyhow::Error::from).unwrap();
+            node_write(&app, &node, "ALTER TABLE c7 ADD FOREIGN KEY (pid) REFERENCES p7", None).await.unwrap();
+            let second = kept_for(&app, "p7").await;
+            assert!(second.is_some() && second != first, "a second key changes the id kept");
+            assert_eq!(second, Some(key_id(&app, "c7").await), "the second key is the one kept");
+            let sent = match door.queue(shaped, door_src("door-p7")).await {
+                Ok(q) => q.ack.await.map(|_| ()),
+                Err(e) => Err(anyhow::Error::from(e)),
+            };
+            refused(sent, "40001");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// `TRUNCATE` of a parent: refused by Postgres's words while a child names it, the child taken with it (`TRUNCATE p, c`,
+    /// `TRUNCATE c, p`, `TRUNCATE p CASCADE`) alone and in a transaction, a table that names itself goes alone, a user who doesn't
+    /// know the child isn't told its name, and a statement sent twice under one job is a duplicate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncate_of_a_parent_takes_its_children_or_is_refused() {
+        use crate::users::{Access, Grant, On};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p)", None).await.unwrap(); // (empty)
+            node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
+            const WORDS: &str = r#"cannot truncate a table referenced in a foreign key constraint: table "c" references "p" (truncate table "c" at the same time, or use TRUNCATE ... CASCADE)"#;
+            assert_eq!(refused(node_write(&app, &node, "TRUNCATE p", None).await, "0A000"), WORDS);
+            assert_eq!(refused(one_txn(&app, "tr-refused", "TRUNCATE p").await, "0A000"), WORDS);
+            assert_eq!(refused(node_write(&app, &node, "TRUNCATE p RESTRICT", None).await, "0A000"), WORDS);
+            // (taken with the child, alone and in a transaction; p refilled before each)
+            for (i, sql) in ["TRUNCATE p, c", "TRUNCATE c, p", "TRUNCATE p CASCADE"].iter().enumerate() {
+                node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
+                node_write(&app, &node, sql, None).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
+                one_txn(&app, &format!("tr-{i}"), sql).await.unwrap_or_else(|e| panic!("{sql} in a transaction: {e:#}"));
+            }
+            // (a table that names itself goes alone)
+            node_write(&app, &node, "CREATE TABLE s (id BIGINT PRIMARY KEY, up BIGINT REFERENCES s)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO s VALUES (1, 1)", None).await.unwrap();
+            node_write(&app, &node, "TRUNCATE s", None).await.unwrap();
+            // (a user who may delete from p and knows nothing of c: the refusal names no child)
+            node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
+            let ann = crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: "delete".into(), on: On::Table("p".into()), columns: vec![], rows: None }]))), ..crate::auth::Principal::of(crate::auth::Role::Write) }.asking();
+            let e = crate::write::on_node(&app, crate::write::parse("TRUNCATE p").unwrap(), None, &ann).await.expect_err("refused");
+            let words = format!("{e:#}");
+            assert!(!words.contains("\"c\"") && !words.contains("c_pid_fkey"), "{words}");
+            // (a statement sent twice under one job is a duplicate)
+            node_write(&app, &node, "CREATE TABLE plain (id BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "TRUNCATE plain", Some("tj")).await.unwrap();
+            assert_eq!(node_write(&app, &node, "TRUNCATE plain", Some("tj")).await.unwrap(), serde_json::json!({"duplicate": true}));
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An enforced key in a transaction is refused by its statement and nothing is left after ROLLBACK; sent together (one text, no
+    /// BEGIN) a parent and its child are made, enforced; a RENAME of a child, or of its key's column, in a transaction is refused,
+    /// and sent together with an INSERT it is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enforced_key_in_a_transaction_is_refused_and_sent_together_is_made() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            in_session(&app, "tx", "BEGIN").await.unwrap();
+            in_session(&app, "tx", "CREATE TABLE a (id BIGINT PRIMARY KEY)").await.unwrap();
+            let e = in_session(&app, "tx", "CREATE TABLE b (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES a)").await.expect_err("refused");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            assert!(format!("{e:#}").contains("a FOREIGN KEY Pondra enforces"), "{e:#}");
+            in_session(&app, "tx", "ROLLBACK").await.unwrap();
+            assert!(run_sql(&app, &node, "SELECT count(*) AS n FROM a").await.is_err(), "after ROLLBACK, a is not there");
+            node_write(&app, &node, "CREATE TABLE a2 (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE b2 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
+            in_session(&app, "tx2", "BEGIN").await.unwrap();
+            let e = in_session(&app, "tx2", "ALTER TABLE b2 ADD CONSTRAINT k2 FOREIGN KEY (pid) REFERENCES a2 (id)").await.expect_err("refused");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            in_session(&app, "tx2", "ROLLBACK").await.unwrap();
+            // (sent together, with no BEGIN: made, and enforced)
+            run_sql(&app, &node, "CREATE TABLE a3 (id BIGINT PRIMARY KEY); CREATE TABLE b3 (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES a3); INSERT INTO a3 VALUES (1); INSERT INTO b3 VALUES (1, 1)").await.unwrap();
+            refused(node_write(&app, &node, "DELETE FROM a3 WHERE id = 1", None).await, "23503");
+            // (a RENAME of a child, and of its key's column, in a transaction: refused)
+            node_write(&app, &node, "CREATE TABLE a4 (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE c4 (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES a4)", None).await.unwrap();
+            in_session(&app, "tx4", "BEGIN").await.unwrap();
+            let e = in_session(&app, "tx4", "ALTER TABLE c4 RENAME TO c4x").await.expect_err("refused");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            in_session(&app, "tx4", "ROLLBACK").await.unwrap();
+            in_session(&app, "tx5", "BEGIN").await.unwrap();
+            let e = in_session(&app, "tx5", "ALTER TABLE c4 RENAME COLUMN pid TO pid2").await.expect_err("refused");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            in_session(&app, "tx5", "ROLLBACK").await.unwrap();
+            // (sent together with an INSERT: done)
+            node_write(&app, &node, "INSERT INTO a4 VALUES (1)", None).await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE c4 RENAME TO c9; INSERT INTO c9 VALUES (5, 1)").await.unwrap();
+            assert_eq!(count_of(&app, "c9").await, "1", "the rename and the insert both went in");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A child dropped and undropped: its keys come back NOT ENFORCED (with ON VIOLATION FAIL), so its parent's delete goes through
+    /// while it is dropped and the child's key is enforced again only once its rows are mended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_undropped_child_is_not_enforced() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO c VALUES (1, 1)", None).await.unwrap();
+            node_write(&app, &node, "DROP TABLE c", None).await.unwrap();
+            node_write(&app, &node, "DELETE FROM p WHERE id = 1", None).await.unwrap();
+            node_write(&app, &node, "UNDROP TABLE c", None).await.unwrap();
+            let c = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("c")).await.unwrap().unwrap();
+            let k = c.links().next().expect("the key came back");
+            assert!(!k.enforced, "the key comes back NOT ENFORCED");
+            assert_eq!(k.on, Some(crate::table_record::OnViolation::Fail), "ON VIOLATION FAIL");
+            // (DROP and ADD of it is refused by its orphan until the row is mended)
+            node_write(&app, &node, "ALTER TABLE c DROP CONSTRAINT c_pid_fkey", None).await.unwrap();
+            refused(node_write(&app, &node, "ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id)", None).await, "23503");
+            node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
+            node_write(&app, &node, "ALTER TABLE c ADD CONSTRAINT c_pid_fkey FOREIGN KEY (pid) REFERENCES p (id)", None).await.unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A key asks its maker for what it may read and delete: SELECT on the parent (a key reads all of it) and DELETE on it too (a
+    /// key can refuse deletes), else refused (42501) with `may delete all of it`. A maker who may delete from the parent and knows
+    /// nothing of the child is refused by 23503 whose words name no child.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_asks_its_maker_and_tells_each_what_they_may_read() {
+        use crate::users::{Access, Grant, On};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p VALUES (1)", None).await.unwrap();
+            let who = |privs: &[&str]| {
+                let grants = privs.iter().map(|p| Grant { privilege: (*p).into(), on: On::Table("p".into()), columns: vec![], rows: None }).collect();
+                crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants))), ..crate::auth::Principal::of(crate::auth::Role::Write) }.asking()
+            };
+            let make = "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p)";
+            let words = refused(crate::write::on_node(&app, crate::write::parse(make).unwrap(), None, &who(&["select"])).await, "42501");
+            assert!(words.contains("may delete all of it"), "{words}");
+            crate::write::on_node(&app, crate::write::parse(make).unwrap(), None, &who(&["select", "delete"])).await.unwrap();
+            assert_eq!(kept_for(&app, "p").await, Some(key_id(&app, "c").await), "made with DELETE too");
+            node_write(&app, &node, "INSERT INTO c VALUES (1, 1)", None).await.unwrap();
+            let words = refused(crate::write::on_node(&app, crate::write::parse("DELETE FROM p WHERE id = 1").unwrap(), None, &who(&["delete"])).await, "23503");
+            assert!(!words.contains("\"c\"") && !words.contains("c_pid_fkey"), "{words}");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A table whose rows its leader checks (an enforced UNIQUE): a row a node checked before a link was added (rule ids
     /// `Some(vec![])`) is refused 40001 by the leader's checked append and never lands; a row checked against the table's rules
     /// now commits.

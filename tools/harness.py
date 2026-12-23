@@ -24562,7 +24562,7 @@ def constraints():
     checks["the loading doors take a table's rows, checked: an append on every node and COPY FROM STDIN add a new id and email (the rows are there); the same email again is refused by name (23505)"] = \
         all(a[0] == 200 for a in appended) and copied is None and copy_dup == "23505" and \
         all(d[1] == "23505" for d in appended_dup) and new_ids == [700, 701, 702]
-    # NOT ENFORCED: facts; a reference must say so, and is counted (its rows kept)
+    # NOT ENFORCED: facts; a reference said so is counted (its rows kept), a plain one is enforced (its test is below)
     q("CREATE TABLE orders (id INT PRIMARY KEY NOT ENFORCED, user_id INT REFERENCES users (id) NOT ENFORCED, code TEXT UNIQUE NOT ENFORCED)")
     q("INSERT INTO orders VALUES (1, 1, 'x'), (1, 99, 'x')")
     facts = rows("orders")
@@ -24575,7 +24575,7 @@ def constraints():
     info["full"] = [mixed, rows("marks")]
     checks["MATCH FULL: a key part NULL refused (23503, Postgres's words); a held key and an all-NULL one taken"] = \
         mixed[1] == "23503" and "MATCH FULL does not allow mixing of null and nonnull key values" in mixed[2] and [r[0] for r in rows("marks")] == [1, 2]
-    no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id))", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
+    no = [err(x) for x in ("CREATE TABLE bad1 (a INT REFERENCES users (id) ON DELETE CASCADE)", "CREATE TABLE bad2 (a INT, UNIQUE NULLS NOT DISTINCT (a))",
                            "CREATE TABLE bad3 (a INT UNIQUE DEFERRABLE)", "CREATE TABLE bad4 (a INT PRIMARY KEY, b INT, PRIMARY KEY (b) NOT ENFORCED)",
                            "CREATE TABLE bad6 (a INT, UNIQUE (b))", "CREATE TABLE bad7 (a INT PRIMARY KEY, b INT PRIMARY KEY)",
                            "CREATE TABLE bad8 (a INT, PRIMARY KEY (a), PRIMARY KEY (a))")]
@@ -24583,7 +24583,7 @@ def constraints():
     no.append(err("CREATE TABLE bad9 (a INT, ts TIMESTAMP) WITH (order_by = 'ts')", ports[2]))  # (the leader's refusal, through a follower)
     q("CREATE TEMP TABLE fine (a INT UNIQUE NOT ENFORCED)", hh=temp)
     info["facts"] = [facts, no]
-    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a reference, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
+    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a reference with CASCADE, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
         facts == [[1, 1, "x"], [1, 99, "x"]] and all(no[i][:2] == (501, "0A000") for i in (0, 1, 2, 7)) and \
         all(no[i][:2] == (400, "42P16") for i in (3, 5, 6, 8)) and no[4][:2] == (404, "42703")
     # ALTER TABLE … ADD | DROP CONSTRAINT
@@ -31020,6 +31020,25 @@ def references():
     checks["a link added over rows already there: with FAIL it is refused 23503 naming the rows; without FAIL it is added, with a notice that the rows break it"] = \
         "23503" in late_fail and "2 rows already there" in late_fail and late_plain == "" and \
         any("2 rows already there break it" in n for n in notes)
+    # an enforced FOREIGN KEY: each door's orphan is refused and its held row lands; the parent's rows go only when none names them
+    q("CREATE TABLE h (id BIGINT, pid BIGINT, CONSTRAINT h_p FOREIGN KEY (pid) REFERENCES p)")
+    h_refused, h_held = {}, {}
+    for k, (name, go) in enumerate(doors.items()):
+        base = 100 * (k + 1)
+        h_refused[name] = refusal(lambda: go("h", [(base + 3, 1), (base + 4, 9)], 0))
+        h_held[name] = refusal(lambda: go("h", [(base + 5, 1)], 1))
+    q("INSERT INTO p VALUES (4, 'd')")
+    let = {"DELETE": lambda: ca.execute("DELETE FROM p WHERE id = 1"), "DELETE, follower": lambda: cb.execute("DELETE FROM p WHERE id = 1"),
+           "UPDATE": lambda: cb.execute("UPDATE p SET id = 11 WHERE id = 1"), "COMMIT": lambda: txn(cb, ["DELETE FROM p WHERE id = 1"]),
+           "TRUNCATE": lambda: ca.execute("TRUNCATE p"), "a delete marker": lambda: call(port, "POST", "/append/p?producer=gone&seq=1", b'{"id": 4, "_deleted": true}\n')}
+    let = {name: refusal(f) for name, f in let.items()}
+    freed = refusal(lambda: cb.execute("DELETE FROM p WHERE id = 4"))
+    info["h"] = {"refused": h_refused, "held": h_held, "let": let, "freed": freed}
+    checks["an enforced FOREIGN KEY: every door's orphan is refused whole and its held row lands; the parent's named row stays (23503 by DELETE on either node, a key UPDATE and a COMMIT; TRUNCATE and a door's delete marker 0A000), and one no row names goes"] = \
+        all("23503" in h_refused[n] or 'violates foreign key constraint "h_p"' in h_refused[n] or (n.startswith("Kafka") and "INVALID_RECORD" in h_refused[n]) for n in doors) \
+        and all(h_held[n] == "" for n in doors) and all(let[n].startswith("23503") for n in ("DELETE", "DELETE, follower", "UPDATE", "COMMIT")) \
+        and let["TRUNCATE"].startswith("0A000") and "a row marked _deleted takes its key away" in let["a delete marker"] and freed == "" and \
+        q("SELECT count(*) AS n FROM h") == [{"n": doors_n}] and q("SELECT count(*) AS n FROM p WHERE id IN (1, 4)") == [{"n": 1}]
     # restart: kill both nodes, start them on the same lake: the counts are kept
     before_restart = (counts("c"), counts("d"))
     ca.close(); cb.close()
@@ -31050,7 +31069,7 @@ def references():
     checks["the parent: DROP TABLE is refused 2BP01 while a link names it; RENAME TO and RENAME COLUMN carry the links (a new orphan counts, a held row doesn't); DROP ... CASCADE succeeds, keeps c, d and f with their rows, drops the links, and a write of pid 9 into f lands"] = \
         drop_p.startswith("2BP01") and renamed_orphan == base_keep + 1 and renamed_held == renamed_orphan and \
         column_orphan == renamed_held + 1 and column_held == column_orphan and cascade == "" and rows_before == rows_after and \
-        not ({"keep_p", "drop_p", "fail_p"} & links) and write_after == ""
+        not ({"keep_p", "drop_p", "fail_p", "h_p"} & links) and write_after == ""
     # what a link costs: a COPY of 1,000,000 rows, and 300 one-row INSERTs, with and without a link (best of two)
     q("CREATE TABLE p2 (id BIGINT PRIMARY KEY, name TEXT)")
     q("INSERT INTO p2 VALUES (1, 'a'), (2, 'b')")

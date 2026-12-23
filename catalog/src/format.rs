@@ -90,7 +90,9 @@ use std::time::Duration;
 /// `approx_percentile_combine`), which a node from before can't plan, and refuses at each change (`QUANTILES`).
 /// 36: a session's time zone on each slice of its query, and its settings on a change a follower sends its leader (ADR-086):
 /// a node from before plans the slice, and a change that names its author, in UTC without a word (`ZONES`).
-pub const FORMAT: u32 = ZONES;
+/// 37: a FOREIGN KEY Pondra enforces (`constraints::links_format`): a node from before says of no row it writes when it read the parent, and
+/// takes a parent's row without asking its children (`ENFORCED`).
+pub const FORMAT: u32 = ENFORCED;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -272,6 +274,12 @@ pub const QUANTILES: u32 = 35;
 /// which builds of main had before either was said. A lake moves to it by itself, as to `AUTHORS`, and a new lake starts there.
 /// (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's ZONES and tools/forms_check.py's FIRST.)
 pub const ZONES: u32 = 36;
+
+/// The format whose tables hold FOREIGN KEYs that Pondra enforces (`TableMeta::kept_for`, `Part::parents`, `Flush::lets_go`): a node
+/// from before drops the parent's mark when it writes the entry again, and writes either side with no word to the other. A lake moves
+/// to it only by `require`, at the first such key (`constraints::links_format`). (Main's FORMAT + 1 when it rides: renumbered with
+/// FORMAT and tools/upgrade_check.py if main moved first.)
+pub const ENFORCED: u32 = 37;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

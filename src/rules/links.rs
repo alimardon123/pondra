@@ -1,4 +1,6 @@
-//! A table's FOREIGN KEYs, checked on each write's rows (step 9 T4). A FOREIGN KEY is written NOT ENFORCED in the table's
+//! A table's FOREIGN KEYs, checked on each write's rows (step 9 T4). A FOREIGN KEY is a link: each write's new rows are checked
+//! against its parent, whether it is said NOT ENFORCED (counted or left out, as its clause says) or not (Pondra enforces it: refused, with
+//! the parent's side in `links.rs`). A FOREIGN KEY written NOT ENFORCED in the table's
 //! definition and checked here when a link is set (`TableMeta::to_rules` makes `Table::links` from the constraints that have
 //! `on`): a row whose key no parent row holds is counted, left out or refused, as its clause says; a row with a NULL in any
 //! key column passes (MATCH SIMPLE, Postgres's default); a MATCH FULL link (`Link::full`) breaks on a row whose key is part

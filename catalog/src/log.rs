@@ -1390,6 +1390,10 @@ pub fn forget_producers(lake: &Lake, names: impl IntoIterator<Item = String>) { 
 /// (`renamed`).
 pub fn tables_renamed(lake: &Lake, pairs: impl IntoIterator<Item = (String, String)>) { lake.log.renamed.lock().unwrap().extend(pairs); }
 
+/// Each of `tables` let a key go now, as the sequencer's next commit marks it (`Written::let_go`): a row that names one, worked out
+/// from a read before now, is sent back. Said as an enforced key to it is made: what went before had nothing to say so.
+pub fn let_go(lake: &Lake, tables: &[String]) { tables_renamed(lake, tables.iter().map(|t| (t.clone(), t.clone()))) }
+
 /// The family of expiry keys: `g/{due, 20 digits}/{producer}` → the seq that mark stood at when its
 /// commit kept it. Due its window (`store::kept_ms`), the mark goes if its producer's seq is still that
 /// one (`Producers::settle`).

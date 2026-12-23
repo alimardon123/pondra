@@ -107,7 +107,8 @@ the row, as a load does, and `MERGE` does the same jobs and more. Two rows of on
 `TRUNCATE t` deletes every row and keeps the table, its columns and its options. To remove the table
 too, use `DROP TABLE`. `TRUNCATE a, b` empties several tables in one commit: all of them or none, as in
 Postgres. `TRUNCATE t CASCADE` empties the tables that reference `t` by a `FOREIGN KEY` too, and those that
-reference them; without `CASCADE`, or with `RESTRICT`, they keep their rows, where Postgres refuses. `TRUNCATE t RESTART IDENTITY`
+reference them. Without `CASCADE`, or with `RESTRICT`, `TRUNCATE t` of a table an enforced key names is refused, as in Postgres (`TRUNCATE t, c` empties both);
+the rows that name it by one said `NOT ENFORCED` stay. `TRUNCATE t RESTART IDENTITY`
 starts the ids of an identity column again too, in a commit after the one that takes the rows. In a transaction, its own rows
 are numbered from the start at once, and everyone's once it commits; a `ROLLBACK` leaves the ids as they were. Another transaction's
 `TRUNCATE t RESTART IDENTITY` waits for its end, as in Postgres, but no other write does: a row another session inserts
@@ -652,7 +653,7 @@ A `FOREIGN KEY` between tables the transaction makes belongs to it too, written 
 by `ALTER TABLE … ADD CONSTRAINT`, so two tables may each reference the other. The rows the transaction writes
 are checked against it at once, `COMMIT` writes it with the tables, and `ROLLBACK`, or a `ROLLBACK TO` before
 it, leaves none. A `CREATE TABLE … AS` takes no `FOREIGN KEY` to a table its transaction made or renamed
-(`0A000`): add it with the next statement. As outside a transaction, the key says `NOT ENFORCED`:
+(`0A000`): add it with the next statement. Inside a transaction the key says `NOT ENFORCED`, for now: an enforced one is refused there (`0A000`), and sent in one text without `BEGIN` the same tables are made with it enforced. The example:
 
 ```sql
 BEGIN;

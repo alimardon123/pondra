@@ -472,6 +472,10 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
                 // (the rows its files took out would be read back to take theirs back: not yet)
                 return Err(crate::codes::coded("0A000", format!("{} keeps whole-table rules' running totals, which another engine's delete or rewrite of its files would leave wrong: change its rows through Pondra (DELETE, UPDATE)", c.table)));
             }
+            if (!c.removed.is_empty() || !c.deleted.is_empty()) && meta.kept_for.is_some() {
+                // (the rows that name the ones its files take out are looked for by the leader's own writes only)
+                return Err(crate::codes::coded("0A000", format!("a FOREIGN KEY that Pondra enforces names {}, and another engine's delete or rewrite of its files looks for no row that names it: change its rows through Pondra (DELETE, UPDATE)", c.table)));
+            }
             if meta.looked_up && (!c.added.is_empty() || !c.removed.is_empty() || !c.deleted.is_empty()) {
                 crate::views::can_follow_joined(lake, &c.table).await?; // (as a door's rows into a table views join: `constraints::append`)
                 if let Some(v) = crate::views::filling(lake, &c.table).await? {
@@ -551,8 +555,8 @@ pub async fn upserts(lake: &Lake, seq: &crate::log::Sequencer, table: &str, rows
             return Err(crate::codes::coded("0A000", format!("GROUP BY views join {table}: another engine's change to it doesn't reach them yet")));
         }
         crate::views::not_taken_back(lake, table, &m).await?; // (nor views that take back the rows it replaces: B3)
-        if !m.expect.is_empty() || m.links().next().is_some() {
-            return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach another engine's change to a keyed table yet")));
+        if !m.expect.is_empty() || m.links().next().is_some() || m.kept_for.is_some() {
+            return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks, and those of a FOREIGN KEY that names it, don't reach another engine's change to a keyed table yet")));
         }
     }
     let first = loop {

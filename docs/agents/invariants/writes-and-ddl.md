@@ -357,6 +357,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
    it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
    `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.
+537. **No commit leaves a child row whose enforced key no parent row holds** (`Part::parents`, `Written::let_go`, `Flush::children`, `links`): each side says up to which commit it read the other, and the sequencer, which orders every flush, sends back the one whose other side moved. A key is made with its parents' appends held, and marks them (`links::marked`).
+   `cargo test --lib a_childs_insert_and_its_parents_delete_never_both_land`, `a_flush_that_looked_in_a_child_goes_back`, `a_key_made_while_its_parent_loses_rows`.
+539. **Every way rows enter a child or leave a parent is checked, or refused by name, and one list in the tests names them** (`TableMeta::kept_for`, `links::in_no_key`, `rules::checked`): the doors, SQL's writes, TTL, swaps, replaces, clones, UNDROP, a branch's REFRESH, other engines. A new way joins the list.
+   `cargo test --lib every_way_rows_enter_a_child_or_leave_a_parent`.
 561. **A keyed write's keys are looked up again when rows came in after they were** (`log::Looked`, `Src::keys`, `Ack::met`,
    `log::met`, `txn::insert_as`, `txn::Tried::Met`): an autocommitted INSERT, UPDATE or MERGE says the commit its keys were looked
    up as of; the leader refuses its rows, unwritten, when a row of the table came after that commit (one under a key lock meets only

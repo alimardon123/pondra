@@ -279,6 +279,14 @@ where
         return Ok(j!({"table": name, "duplicate": true})); // (a retry: the replace this job sent went through)
     }
     replaceable(lake, name).await?; // (refused before any query runs)
+    if let New::Create(c, _) = &new {
+        if crate::links::enforced_in(c) {
+            return Err(crate::codes::coded("0A000", format!("CREATE OR REPLACE TABLE {name}: a FOREIGN KEY Pondra enforces isn't taken there yet: ALTER TABLE {name} ADD it after, or say NOT ENFORCED")));
+        }
+        if let Some(m) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
+            crate::links::in_no_key(lake, name, &m, "replaced").await?; // (before its query runs; the leader asks again: `replace`)
+        }
+    }
     let staged = crate::sys::staged(name, job);
     let fills = matches!(&new, New::Create(c, _) if c.query.is_some()); // (a CREATE OR REPLACE … AS: its rows follow under the job)
     let (spec, rewrite) = match new {
@@ -524,6 +532,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let new_del = lake.cat.get::<TableMeta>(&table_key(&staged_deleted)).await?;
     let new = lake.cat.get::<TableMeta>(&table_key(staged)).await?.ok_or_else(|| anyhow::anyhow!("no table {staged}"))?;
     links_kept(lake, name, old.as_ref(), &new).await?;
+    if let (true, Some(m)) = (rewrite.is_none_or(|r| r.anew), &old) {
+        crate::links::in_no_key(lake, name, m, "replaced").await?;
+    }
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {
@@ -577,6 +588,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             m.set_about(column, about.clone()); // (a rewrite's columns are stored under their names in SQL)
         }
         if let (Some(r), Some(old)) = (rewrite, &old) {
+            m.kept_for = old.kept_for.clone(); // (the keys that name the table name it still: a rewrite copies the rows of a table that hasn't changed)
             m.about = old.about.clone(); // (what the table itself means, likewise)
             m.filled = r.filled.clone().or_else(|| old.filled.clone()); // (rows on their way without the column go back: `TableMeta::filled`)
         }

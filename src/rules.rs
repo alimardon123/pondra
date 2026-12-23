@@ -330,6 +330,10 @@ fn written() -> bool { WRITTEN.try_with(|_| ()).is_ok() }
 /// on each batch, and what a log or a commit runs again on rows already shaped. Rows that break nothing come back as they
 /// were, with the same arrays.
 pub fn checked(t: &Table, name: &str, rows: RecordBatch, sql_names: bool, base: &SessionContext) -> Result<RecordBatch> {
+    // (every door's rows and SQL's new ones come here; a DELETE's own markers don't: they are looked at as rows that go, `links`)
+    if t.kept_for.is_some() && rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).is_some_and(|d| d.true_count() > 0) {
+        return Err(crate::codes::coded("0A000", format!("{name}: a row marked _deleted takes its key away, and a FOREIGN KEY that Pondra enforces names this table: DELETE FROM {name} looks for the rows that name it (or make the key NOT ENFORCED)")));
+    }
     let rows = typed::as_held(t, rows, sql_names)?;
     checks(t, name, &rows, sql_names, base)?;
     Ok(rows)
@@ -1398,6 +1402,21 @@ mod tests {
         assert_eq!(j.iter().collect::<Vec<_>>(), vec![Some(r#"{"a": 1, "b": 2}"#), Some(r#"{"a": 1, "b": 2}"#)]);
         let deleted = out.rows().column_by_name("_deleted").unwrap().as_boolean();
         assert_eq!(deleted.iter().collect::<Vec<_>>(), vec![Some(false), Some(true)]);
+    }
+
+    /// A marked row takes its key away, so no table a FOREIGN KEY names takes one in: the rows that name the key are what a
+    /// DELETE looks for, and a marker would hide them. A table with no key of its own says nothing of who names it, and an
+    /// unmarked or NULL marker is a row that stays.
+    #[test]
+    fn a_marked_row_goes_into_no_table_a_key_names() {
+        let named = Table { kept_for: Some("k".into()), ..keyed() };
+        let rows = |marks: ArrayRef| batch(vec![("id", ints(&[Some(1)])), ("v", ints(&[Some(2)])), ("_deleted", marks)]);
+        let err = checked(&named, "s.t", rows(bools(&[true])), true, &SessionContext::new()).err().expect("a marked row into a named table");
+        assert_eq!(crate::codes::of(&err), "0A000", "{err:#}");
+        checked(&named, "s.t", rows(bools(&[false])), true, &SessionContext::new()).unwrap();
+        let null: ArrayRef = Arc::new(datafusion::arrow::array::BooleanArray::from(vec![None::<bool>]));
+        checked(&named, "s.t", rows(null), true, &SessionContext::new()).unwrap();
+        checked(&keyed(), "s.t", rows(bools(&[true])), true, &SessionContext::new()).unwrap();
     }
 
     #[cfg(feature = "lake")]

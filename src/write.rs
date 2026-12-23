@@ -309,7 +309,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             crate::ddl::unclaimed(lake, owner).await?;
             // (its FOREIGN KEYs' parents found, and each link its id, before anything is made for it: `constraints::link_to`)
             let mut own = TableMeta::with_columns(columns.clone());
-            (own.key, own.constraints) = (key.clone(), constraints.clone());
+            (own.key, own.constraints, own.ttl, own.merge) = (key.clone(), constraints.clone(), ttl.clone(), merge.clone());
             for c in constraints.iter_mut() {
                 crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
                 // (a transaction's table names itself by its hidden name, so its link follows each name it is given: `ddl::follow`)
@@ -318,7 +318,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 }
             }
             if constraints.iter().any(|c| c.on.is_some()) {
-                crate::constraints::links_format(lake).await?; // (an older node would write past them)
+                crate::constraints::links_format(lake, constraints.iter().any(|c| c.kind == crate::table_record::Kind::ForeignKey && c.enforced)).await?; // (an older node would write past them)
             }
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
@@ -387,6 +387,9 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
                 crate::ddl::publishes_alone(lake, name, m.folder(name), &[name]).await?;
             }
             let (recluster, rettl, reorder) = (cluster.as_ref().is_some_and(|c| *c != l.cluster), ttl.is_some() && ttl != l.ttl, order.is_some() && order != l.order);
+            if rettl && m.kept_for.is_some() {
+                return Err(crate::codes::coded("0A000", format!("{name}: a TTL takes rows away without asking who names them, and a FOREIGN KEY that Pondra enforces names this table: DELETE FROM {name} the old rows, or make the key NOT ENFORCED")));
+            }
             let reprop = properties.as_ref().is_some_and(|p| *p != m.properties);
             let reretain = retention.is_some() && retention != m.retention_secs;
             let renamed = !key_name.is_empty() && !m.key.is_empty() && key_name != m.key_name; // (CREATE OR ALTER TABLE gives its key a name)
@@ -502,6 +505,13 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         let rules = meta.to_rules()?;
         let found: Vec<crate::rules::Expect> = meta.expect.iter().cloned().chain(rules.links.iter().map(|l| l.rule.clone())).collect();
         puts.extend(crate::views::checked_tables(lake, &found, meta.retention_secs, Some(&rules.schema)).await?);
+    }
+    // (the tables its enforced FOREIGN KEYs name say so in this commit, their appends held to its end: `links::marked`)
+    let mut _held = None;
+    if fresh {
+        let (more, held) = Box::pin(crate::links::marked(lake, name, &mut meta, None)).await?;
+        puts.extend(more);
+        _held = held;
     }
     puts.push((table_key(name), json(&meta)));
     if let Some((path, bytes)) = &copy {
@@ -1191,10 +1201,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 None => Stmt::Delete(relation(&t.first()?.relation)?, where_(&d.selection)),
             }
         }
-        Statement::Truncate(t) => match &t.table_names[..] {
-            [one] if Emptied::of(&t) == Emptied::default() => Stmt::Delete(object(&one.name), None), // (every row, as a DELETE: views and the change feed follow)
-            many => Stmt::Truncate(many.iter().map(|n| object(&n.name)).collect(), Emptied::of(&t)), // (pgbench -i's: `truncate_each`)
-        },
+        // (every row of each, as its DELETE: `truncate_each`, which sends one table alone as its DELETE)
+        Statement::Truncate(t) => Stmt::Truncate(t.table_names.iter().map(|n| object(&n.name)).collect(), Emptied::of(&t)),
         Statement::CreateSchema { schema_name: ast::SchemaName::Simple(n) | ast::SchemaName::NamedAuthorization(n, _), if_not_exists, with, .. } => {
             // (`WITH (default_table_format = …, default_file_format = …)`: the schema's defaults for a new table (`set::format_default`))
             let defaults = with.iter().flatten().map(|o| match o {
@@ -1487,8 +1495,11 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         // (asked here too: a leader from before would take the definition without them, and its writes past them)
         crate::format::require(from, crate::rules::whole::format(&d.expect), "a table's EXPECT or ON VIOLATION DROP ROW checks").await?;
     }
+    for k in d.constraints.iter().filter(|_| !c.temporary) {
+        crate::links::permanent(k)?;
+    }
     if !c.temporary && d.constraints.iter().any(|k| k.on.is_some()) {
-        crate::constraints::links_format(from).await?; // (asked here too: a leader from before would keep them unchecked)
+        crate::constraints::links_format(from, d.constraints.iter().any(|c| c.kind == crate::table_record::Kind::ForeignKey && c.enforced)).await?; // (asked here too: a leader from before would keep them unchecked)
     }
     if let Some(f) = table_format {
         spec["table_format"] = f.into();
@@ -3556,7 +3567,8 @@ struct OwnWrite {
 }
 
 /// An INSERT into a table this lake keeps in another format (I9d: `CREATE TABLE … USING iceberg`), or its TRUNCATE: a DELETE with
-/// no WHERE, which a one-table TRUNCATE is parsed to (`Stmt::Delete(t, None)`). None for any other statement or table. An
+/// no WHERE. The parser keeps a TRUNCATE as `Stmt::Truncate`; `truncate_each` sends a one-table TRUNCATE on as this DELETE
+/// (`Stmt::Delete(t, None)`), so it reaches here too. None for any other statement or table. An
 /// UPDATE, a DELETE with a WHERE and a MERGE of an own table are refused here by name (what isn't taken yet, L12).
 async fn own_target(app: &crate::app::App, stmt: &Stmt) -> Result<Option<OwnWrite>> {
     let (t, names, query) = match stmt {
@@ -3903,6 +3915,7 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
     if tables.is_empty() {
         return Ok(j!({"rows": 0}));
     }
+    crate::links::truncatable(&app.lake, &tables, &by.scope).await?; // (a parent's rows go only with the children that name it: Postgres's refusal)
     let counters = if how.restart { counters(&app.lake, &tables).await? } else { vec![] };
     let all = || async {
         let mut rows = 0;
@@ -3913,7 +3926,7 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
     };
     if crate::txn::open() && !crate::txn::sent_together() {
         crate::txn::restarts(app, &counters).await?;
-        let out = all().await?;
+        let out = crate::txn::emptied(all()).await?;
         crate::txn::restart(&app.lake, counters).await?;
         return Ok(out);
     }
@@ -5964,15 +5977,16 @@ mod section {
         Ok(())
     }
 
-    /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`); one table's is its DELETE of every row,
-    /// but where it says more than its table (`Emptied`).
+    /// `TRUNCATE a, b` (pgbench -i's) names each table, in its order (`truncate_each`). Every TRUNCATE parses to `Stmt::Truncate`,
+    /// whatever its tables; `shown` writes its tables and words (`Emptied`). Only `truncate_each` sends one table alone on as
+    /// its DELETE of every row.
     #[test]
     fn truncate_names_each_table() {
         assert_eq!(shown(&super::parse("TRUNCATE a, b, c")), r#"truncate ["a", "b", "c"]"#);
-        assert_eq!(shown(&super::parse("TRUNCATE TABLE a")), "delete a None");
-        assert_eq!(shown(&super::parse("TRUNCATE a CONTINUE IDENTITY")), "delete a None");
+        assert_eq!(shown(&super::parse("TRUNCATE TABLE a")), r#"truncate ["a"]"#);
+        assert_eq!(shown(&super::parse("TRUNCATE a CONTINUE IDENTITY")), r#"truncate ["a"]"#);
         assert_eq!(shown(&super::parse("TRUNCATE a RESTART IDENTITY")), r#"truncate ["a"] restart"#); // (and its identity column starts again)
-        assert_eq!(shown(&super::parse("TRUNCATE a RESTRICT")), "delete a None");
+        assert_eq!(shown(&super::parse("TRUNCATE a RESTRICT")), r#"truncate ["a"]"#);
         assert_eq!(shown(&super::parse("TRUNCATE TABLE IF EXISTS a, b CASCADE")), r#"truncate ["a", "b"] cascade quiet"#);
     }
 

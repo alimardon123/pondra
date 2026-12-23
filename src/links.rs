@@ -1,4 +1,5 @@
-//! The parent's side of an enforced FOREIGN KEY: a row or a key that leaves a table looks for the rows that still name it, in
+//! The parent's side of an enforced FOREIGN KEY, and what makes, takes off or can't stand beside such a key: a row or a key that
+//! leaves a table looks for the rows that still name it, in
 //! every table with a key to it, and is refused while one does (23503, Postgres's words). The child's side is `rules::links`.
 //!
 //! A look is of a moment: what a child took since is for the sequencer to see (`Flush::children`, `Ack::behind`), as what a
@@ -8,7 +9,11 @@
 //! A parent's own DELETE by key costs one read of the child's key column narrowed to the key, and a COMMIT in place of one append:
 //! still one commit in the bucket. Clustered or keyed by that column, the child is read by the files that may hold the key, else
 //! that column of every file: Postgres's "index the referencing column". A child's INSERT costs nothing new.
+use crate::codes::coded;
+use crate::ddl::Ddl;
 use crate::rules::{keys, Expected, Link, Table};
+use crate::store::json;
+use crate::table_record::{Constraint, Kind};
 use crate::store::{table_key, Lake, TableMeta};
 use crate::text::quoted;
 use crate::write::Stmt;
@@ -217,7 +222,7 @@ impl Kept {
     fn still_referenced(&self, parent: &str, shown: &str) -> anyhow::Error {
         let (p, c) = (crate::text::split(parent).1, crate::text::split(&self.child).1);
         let e = crate::codes::Violation(format!("update or delete on table \"{p}\" violates foreign key constraint \"{0}\" on table \"{c}\": Key ({1})=({shown}) is still referenced from table \"{c}\"", self.link.rule.name, self.link.keys.join(", ")), "23503");
-        crate::codes::About::constraint(&self.child, &self.link.rule.name).on(e.into())
+        crate::codes::About { parent: Some(parent.into()), ..crate::codes::About::constraint(&self.child, &self.link.rule.name) }.on(e.into())
     }
 }
 
@@ -284,7 +289,7 @@ pub(crate) async fn after(lake: &Lake, name: &str, stored: &TableMeta, old: &[Re
 /// nothing. A COMMIT that takes no row from a table a key names reads an entry it has at hand.
 pub(crate) async fn looked(lake: &Lake, rows: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>) -> Result<BTreeMap<String, u64>> {
     let (mut own, mut lets) = (Own::new(), false);
-    for (name, old, _) in rows.iter().filter(|(_, old, _)| old.iter().any(|b| b.num_rows() > 0)) {
+    for (name, ..) in rows.iter().filter(|(_, old, _)| old.iter().any(|b| b.num_rows() > 0)) {
         lets |= lake.cat.meta(&table_key(name)).await?.is_some_and(|m| m.kept_for.is_some());
     }
     if !lets {
@@ -329,6 +334,148 @@ pub(crate) async fn again(lake: &Lake, own: &Own) -> Result<BTreeMap<String, BTr
         out.insert(name.clone(), found.parents);
     }
     Ok(out)
+}
+
+/// Does `stmt` make an enforced FOREIGN KEY: a CREATE TABLE that says one, or an ALTER TABLE that adds one?
+pub(crate) fn enforces(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Create(c) => !c.temporary && enforced_in(c),
+        Stmt::Ddl(ds) => ds.iter().any(|d| {
+            let mut d = d;
+            while let Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } = d { d = &**then; } // (IF EXISTS wraps it)
+            match d {
+                Ddl::Constraint { change: crate::constraints::Change::Add(k, _), .. } => k.kind == Kind::ForeignKey && k.enforced,
+                Ddl::Object(crate::objects::Op::OrAlterTable { sql, .. }) => crate::write::parse(sql).is_some_and(|made| enforces(&made)),
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// `enforces`, of a CREATE TABLE's own words (one whose constraints don't read is left to its own refusal, later).
+pub(crate) fn enforced_in(c: &datafusion::sql::sqlparser::ast::CreateTable) -> bool {
+    let read = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, &crate::text::object(&c.name), &links));
+    read.is_ok_and(|all| all.iter().any(|k| k.kind == Kind::ForeignKey && k.enforced))
+}
+
+/// A lake's table may name no session's temporary table in an enforced key: its rows are gone with the session (42P16, Postgres's words).
+pub(crate) fn permanent(k: &Constraint) -> Result<()> {
+    match k.references.as_ref().filter(|_| k.kind == Kind::ForeignKey && k.enforced) {
+        Some((parent, _)) if crate::temp::made(parent).is_some() => Err(coded("42P16", "constraints on permanent tables may reference only permanent tables")),
+        _ => Ok(()),
+    }
+}
+
+/// May an enforced key of `child` name `parent` (its entry `p`)? Not a table whose rows go by themselves or are another object's: a
+/// TTL takes rows away as files are merged, and a materialized view's or a topic's table is written past the look for its children.
+pub(crate) async fn may_be_named(lake: &Lake, child: &str, parent: &str, p: &TableMeta) -> Result<()> {
+    let short = crate::text::split(parent).1;
+    if parent != child {
+        crate::ddl::table_only(lake, parent, "referenced").await.map_err(|e| coded("42809", format!("referenced relation \"{short}\" is not a table: {e:#}")))?;
+    }
+    if p.ttl.is_some() {
+        return Err(coded("0A000", format!("{short}'s TTL takes its rows away without asking who names them: say NOT ENFORCED, or ALTER TABLE {short} RESET (ttl) first")));
+    }
+    Ok(())
+}
+
+/// What an enforced key just put on table `child` (its entry `m`, not kept yet; `id`: that key's, None: every one it has) needs of the
+/// tables it names: the puts for the commit that keeps it, which say that a key names them (`TableMeta::kept_for`), and the hold of
+/// their appends, dropped once that commit is in. Leader, under the lake's whole lock.
+///
+/// A row of a parent on its way without having looked for children is in before the hold is answered, or sent again after it, when it
+/// meets `kept_for`. A parent's row that went before the key did, unmarked, is in no look as of a commit before it: the parent is
+/// marked as letting a key go now, so a transaction that read it earlier looks again (`Part::parents`).
+pub(crate) async fn marked(lake: &Lake, child: &str, m: &mut TableMeta, id: Option<&str>) -> Result<(Vec<(String, Vec<u8>)>, Option<crate::log::Hold>)> {
+    let mut named: BTreeMap<String, String> = m.links().filter(|c| c.enforced && id.is_none_or(|i| i == c.id)).filter_map(|c| Some((c.references.as_ref()?.0.clone(), c.id.clone()))).collect();
+    if let Some(id) = named.remove(child) {
+        m.kept_for = Some(id);
+    }
+    if named.is_empty() {
+        return Ok((vec![], None));
+    }
+    let Some(crate::log::To::Local(seq)) = lake.to.get() else { bail!("a FOREIGN KEY is made by the leader") };
+    let parents: Vec<String> = named.keys().cloned().collect();
+    let hold = seq.hold(&parents).await?;
+    crate::log::let_go(lake, &parents);
+    seq.block().await?; // (a commit, which takes the marks)
+    let mut puts = vec![];
+    for (parent, id) in named {
+        let mut p = lake.cat.get::<TableMeta>(&table_key(&parent)).await?.ok_or_else(|| coded("42P01", format!("relation \"{parent}\" does not exist")))?;
+        p.kept_for = Some(id);
+        puts.push((table_key(&parent), json(&p)));
+    }
+    Ok((puts, Some(hold)))
+}
+
+/// Leader, under the lake's whole lock, the commit in that took off or dropped the enforced keys table entry `was` had: each table they
+/// named that no enforced key names any more says so, and takes a door's delete markers again. (Its failure is told, not returned: a
+/// mark that stays refuses those markers until the next key to the table goes, and lets nothing in.)
+pub(crate) async fn let_off(lake: &Lake, was: &TableMeta) {
+    if holds(was) {
+        crate::write::landed("telling the tables its FOREIGN KEYs named", let_off_in(lake, was).await);
+    }
+}
+
+async fn let_off_in(lake: &Lake, was: &TableMeta) -> Result<()> {
+    let parents: BTreeSet<&String> = was.links().filter(|c| c.enforced).filter_map(|c| c.references.as_ref()).map(|(p, _)| p).collect();
+    for parent in parents {
+        let Some(mut p) = lake.cat.get::<TableMeta>(&table_key(parent)).await?.filter(|p| p.kept_for.is_some()) else { continue };
+        if children(lake, parent, &Arc::new(p.clone())).await?.is_empty() {
+            p.kept_for = None;
+            lake.cat.commit(vec![(table_key(parent), json(&p))], &[]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `what` ("swapped", "replaced") puts other rows under table `name` (its entry `m`) at once, and nothing looks at them: refused while
+/// it has an enforced key, or one names it.
+pub(crate) async fn in_no_key(lake: &Lake, name: &str, m: &TableMeta, what: &str) -> Result<()> {
+    let mut found = m.links().find(|c| c.enforced).map(|c| (c.name.clone(), name.to_string()));
+    if found.is_none() && m.kept_for.is_some() {
+        found = children(lake, name, &Arc::new(m.clone())).await?.into_iter().next().map(|k| (k.link.rule.name, k.child));
+    }
+    let Some((constraint, table)) = found else { return Ok(()) };
+    Err(coded("0A000", format!("{name} can't be {what} while {} is enforced: ALTER TABLE {table} DROP CONSTRAINT {constraint}, and ADD it again after", crate::ddl::link_label(&constraint, &table))))
+}
+
+/// The enforced keys that name table `name` (its entry `m`) by what its UNIQUE constraint `unique` alone keeps, as a refusal names
+/// them: it can't go while there are any.
+pub(crate) async fn rest_on(lake: &Lake, name: &str, m: &TableMeta, unique: &str) -> Result<Vec<String>> {
+    if m.kept_for.is_none() {
+        return Ok(vec![]);
+    }
+    let kept = children(lake, name, &Arc::new(m.clone())).await?;
+    let l = m.logical_ref();
+    let same = |a: &[String], keys: &[String]| a.len() == keys.len() && a.iter().all(|c| keys.contains(c));
+    let others = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.name != unique && c.is_checked_unique() && same(&c.columns, keys));
+    Ok(kept.iter().filter(|k| !others(k.link.keys.as_slice())).map(|k| crate::ddl::link_label(&k.link.rule.name, &k.child)).collect())
+}
+
+/// Is `column` (SQL's name) one that an enforced key of table `name` (its entry `m`) has, or names in the table itself?
+pub(crate) fn keyed_on(m: &TableMeta, name: &str, column: &str) -> bool {
+    let has = |list: &[String]| list.iter().any(|c| c == column);
+    m.logical_ref().links().filter(|c| c.enforced).any(|c| has(c.columns.as_slice()) || c.references.as_ref().is_some_and(|(p, keys)| p == name && has(keys.as_slice())))
+}
+
+/// `TRUNCATE` of `tables` (as SQL names them) without a table whose enforced key names one is refused, whatever rows that holds, as
+/// Postgres refuses it. The child is named to one who knows it is there.
+pub(crate) async fn truncatable(lake: &Lake, tables: &[String], scope: &crate::rights::Scope) -> Result<()> {
+    let own = |t: &String| crate::temp::own(&Stmt::Delete(t.clone(), None));
+    let ours: Vec<String> = tables.iter().filter(|t| !own(*t)).filter_map(|t| crate::ddl::local(lake, t)).collect();
+    for parent in &ours {
+        let Some(p) = entry(lake, parent).await?.filter(|p| p.kept_for.is_some()) else { continue };
+        let Some(k) = children(lake, parent, &p).await?.into_iter().find(|k| !ours.contains(&k.child)) else { continue };
+        let (short, child) = (crate::text::split(parent).1, crate::text::split(&k.child).1);
+        let why = match scope.knows(&k.child) {
+            true => format!("table \"{child}\" references \"{short}\" (truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE)"),
+            false => format!("another table references \"{short}\""),
+        };
+        return Err(coded("0A000", format!("cannot truncate a table referenced in a foreign key constraint: {why}")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

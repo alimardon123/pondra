@@ -1,0 +1,100 @@
+# A FOREIGN KEY Pondra enforces is checked on every source of rows: a plain INSERT from twelve CTE layers, from a subquery four
+# deep, from either side of a join, a MERGE, an UPDATE whose value is a scalar subquery, and a DELETE of a parent's rows over the
+# twelve layers. A key that is there lets the row in; a key that isn't is refused whole (23503), and the count is what it was.
+statement ok
+CREATE TABLE fk_p (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO fk_p VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)
+
+statement ok
+CREATE TABLE fk_c (id INT PRIMARY KEY, p INT REFERENCES fk_p (id))
+
+statement ok
+INSERT INTO fk_c VALUES (1, 1)
+
+# an INSERT from twelve CTE layers: key 2 is there, key 9 isn't
+statement ok
+INSERT INTO fk_c WITH a1 AS (SELECT 10 AS id, 2 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12
+
+statement error 23503
+INSERT INTO fk_c WITH a1 AS (SELECT 11 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12
+
+# an INSERT from a subquery four deep
+statement ok
+INSERT INTO fk_c SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT 12 AS id, 3 AS p) s1) s2) s3) s4
+
+statement error 23503
+INSERT INTO fk_c SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT 13 AS id, 9 AS p) s1) s2) s3) s4
+
+# an INSERT from the left side of a join (the CTE layers), then from the right side
+statement ok
+INSERT INTO fk_c WITH a1 AS (SELECT 14 AS id, 4 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT a12.id, a12.p FROM a12 JOIN (SELECT 1 AS k) y ON y.k = 1
+
+statement error 23503
+INSERT INTO fk_c WITH a1 AS (SELECT 15 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT a12.id, a12.p FROM a12 JOIN (SELECT 1 AS k) y ON y.k = 1
+
+statement ok
+INSERT INTO fk_c SELECT y.id, y.p FROM (SELECT 1 AS k) x JOIN (WITH a1 AS (SELECT 16 AS id, 5 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) y ON x.k = 1
+
+statement error 23503
+INSERT INTO fk_c SELECT y.id, y.p FROM (SELECT 1 AS k) x JOIN (WITH a1 AS (SELECT 17 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) y ON x.k = 1
+
+# a MERGE whose source is the twelve layers
+statement ok
+MERGE INTO fk_c t USING (WITH a1 AS (SELECT 18 AS id, 4 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.p)
+
+statement error 23503
+MERGE INTO fk_c t USING (WITH a1 AS (SELECT 19 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT * FROM a12) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.p)
+
+# an UPDATE whose value is a scalar subquery over the twelve layers: key 3 is there, key 9 isn't
+statement ok
+UPDATE fk_c SET p = (WITH a1 AS (SELECT 1 AS id, 3 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT p FROM a12) WHERE id = 1
+
+statement error 23503
+UPDATE fk_c SET p = (WITH a1 AS (SELECT 1 AS id, 9 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT p FROM a12) WHERE id = 1
+
+query II rowsort
+SELECT id, p FROM fk_c
+----
+1 3
+10 2
+12 3
+14 4
+16 5
+18 4
+
+# a DELETE of a parent's rows over the twelve layers: row 1 is named by no child now, so it goes; row 5 is named by child 16
+statement ok
+DELETE FROM fk_p WHERE id IN (WITH a1 AS (SELECT 1 AS id, 0 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT id FROM a12)
+
+statement error 23503
+DELETE FROM fk_p WHERE id IN (WITH a1 AS (SELECT 5 AS id, 0 AS p), a2 AS (SELECT * FROM a1), a3 AS (SELECT * FROM a2), a4 AS (SELECT * FROM a3), a5 AS (SELECT * FROM a4), a6 AS (SELECT * FROM a5), a7 AS (SELECT * FROM a6), a8 AS (SELECT * FROM a7), a9 AS (SELECT * FROM a8), a10 AS (SELECT * FROM a9), a11 AS (SELECT * FROM a10), a12 AS (SELECT * FROM a11) SELECT id FROM a12)
+
+query I
+SELECT count(*) FROM fk_c
+----
+6
+
+query I
+SELECT count(*) FROM fk_p
+----
+4
+
+# TRUNCATE of a parent without its child is refused as Postgres refuses it; both together are taken
+statement error 0A000
+TRUNCATE fk_p
+
+statement ok
+TRUNCATE fk_c, fk_p
+
+query I
+SELECT count(*) FROM fk_p
+----
+0
+
+statement ok
+DROP TABLE fk_c
+
+statement ok
+DROP TABLE fk_p
