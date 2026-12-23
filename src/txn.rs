@@ -603,6 +603,10 @@ struct Kept {
 fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
 
 impl Kept {
+    /// The lake's name now for the table this transaction calls `name`: a hidden one, for a table it made. It stays while the
+    /// transaction renames the table, so what is kept for COMMIT names tables by it.
+    fn lake_name(&self, name: &str) -> String { self.renamed.iter().find(|r| r.to == name).map_or_else(|| name.to_string(), |r| r.from.clone()) }
+
     /// Entry `m` of `r`, a table it made under a hidden name or renamed, as the transaction's statements read it: with the FOREIGN
     /// KEYs it made on it (`Renamed::links`), and each one's parent by the transaction's name for it, never a hidden one. None: as
     /// it is, with no such key.
@@ -770,7 +774,6 @@ impl Alter {
                 return Ok(Some(Default::default()));
             }
             Alter::Unlink { name: key, .. } => {
-                // (a key that was never made here is not an error for a DROP it means to take: `Change::Drop` with IF EXISTS does that)
                 let before = m.constraints.len();
                 m.constraints.retain(|c| !(c.name == *key && c.kind == crate::table_record::Kind::ForeignKey));
                 if m.constraints.len() == before {
@@ -2257,9 +2260,7 @@ async fn link_kept(lake: &Lake, name: &str, at: Option<usize>, mut link: Constra
     m.constraints.insert(at, kept.clone());
     with_own(|t| {
         if let Some((parent, _)) = kept.references.as_mut() {
-            if let Some(r) = t.kept.renamed.iter().find(|r| r.to == *parent) {
-                *parent = r.from.clone(); // (the lake's name for it: it stays while the transaction renames it)
-            }
+            *parent = t.kept.lake_name(parent);
         }
         if let Some(r) = t.kept.renamed.iter_mut().find(|r| r.made && r.to == name) {
             r.links.push(KeptLink { at, link: kept });
@@ -2337,15 +2338,10 @@ async fn key_added(app: &crate::app::App, name: &str, link: &Constraint) -> Resu
     writable("ALTER TABLE")?;
     let Some((base, _)) = read_kept(lake, name).await? else { return Ok(None) };
     crate::constraints::links_format(lake, true).await?;
-    // (its columns by their stored names, as the entry keeps them; the parent by the lake's name for it now, as `link_kept` does)
     let stored = link.columns.iter().map(|c| base.stored(c).map(str::to_string).ok_or_else(|| crate::codes::coded("42703", format!("column \"{c}\" of relation \"{name}\" does not exist")))).collect::<Result<Vec<_>>>()?;
     let mut link = link.clone();
     crate::constraints::link_to(lake, name, &base, &mut link).await?;
-    if key_kept(lake, name, Alter::Link { link: Constraint { columns: stored, ..link.clone() } }).await?.is_none() {
-        return Ok(None); // (an entry another format keeps runs at once: `key_kept`)
-    }
     let at = snapshot().context(NO_SESSION)?;
-    // (an enforced key's rows from before it are asked here, and COMMIT asks them again: a row that breaks it is refused now)
     let breaking = match link.held.unproven {
         true => 0,
         false => crate::constraints::violations(lake, name, &link, at).await?.unwrap_or(0),
@@ -2354,14 +2350,18 @@ async fn key_added(app: &crate::app::App, name: &str, link: &Constraint) -> Resu
         let parent = link.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
         return Err(crate::constraints::broken_already(name, &link.name, parent, breaking, link.enforced));
     }
+    if key_kept(lake, name, Alter::Link { link: Constraint { columns: stored, ..link.clone() } }).await?.is_none() {
+        return Ok(None); // (an entry another format keeps runs at once: `key_kept`)
+    }
     met_now(name, &link, at)?;
     Ok(Some(j!({"table": name, "constraint": link.name})))
 }
 
 /// Keeps `alter`, an `Alter::Link` or `Alter::Unlink` of table `name`, until COMMIT, as `alter_kept` keeps a column's ALTER: made to the
 /// entry as the transaction reads it, and kept with it (`Altered`). No column check: a key has no column of the table to name it.
-/// None: at once, as before (`read_kept` finds no table, or an attached lake's).
-async fn key_kept(lake: &Lake, name: &str, alter: Alter) -> Result<Option<()>> {
+/// Its entry names a parent as this transaction does, and what COMMIT is given as the lake does. None: at once, as before
+/// (`read_kept` finds no table, or an attached lake's).
+async fn key_kept(lake: &Lake, name: &str, mut alter: Alter) -> Result<Option<()>> {
     let Some((base, read)) = read_kept(lake, name).await? else { return Ok(None) };
     if base.kept_by().is_some() {
         return Ok(None); // (one another format keeps runs at once: `ddl::alter_column`)
@@ -2369,12 +2369,21 @@ async fn key_kept(lake: &Lake, name: &str, alter: Alter) -> Result<Option<()>> {
     let mut m = (*base).clone();
     alter.made(lake, name, &mut m, false).await?;
     let meta = Arc::new(m);
-    with_own(|t| match t.kept.altered.iter_mut().find(|a| a.name == name) {
-        Some(a) => {
-            a.alters.push(alter);
-            (a.meta, a.seen) = (meta, None);
+    with_own(|t| {
+        match &mut alter {
+            Alter::Link { link } => if let Some((parent, _)) = link.references.as_mut() {
+                *parent = t.kept.lake_name(parent);
+            },
+            Alter::Unlink { parent, .. } => *parent = t.kept.lake_name(parent),
+            _ => {}
         }
-        None => t.kept.altered.push(Altered { name: name.to_string(), read, alters: vec![alter], meta, seen: None }),
+        match t.kept.altered.iter_mut().find(|a| a.name == name) {
+            Some(a) => {
+                a.alters.push(alter);
+                (a.meta, a.seen) = (meta, None);
+            }
+            None => t.kept.altered.push(Altered { name: name.to_string(), read, alters: vec![alter], meta, seen: None }),
+        }
     })?
     .context(NO_SESSION)?;
     Ok(Some(()))
@@ -2405,8 +2414,8 @@ fn met_now(name: &str, link: &Constraint, at: u64) -> Result<()> {
 }
 
 /// An ALTER TABLE … DROP CONSTRAINT of a FOREIGN KEY: one this transaction keeps (`link_kept`) is forgotten; one the table has, a
-/// key whose table is there or made here, is taken off at COMMIT (`Alter::Unlink`), as `alter_kept` keeps a column's DROP. None:
-/// another's, or none, at once.
+/// table that was there or was made plain here, is taken off at COMMIT (`Alter::Unlink`). None: there is none of that name (a
+/// UNIQUE, a CHECK), at once.
 async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Option<Value>> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
     if other.is_some() {
@@ -2433,14 +2442,9 @@ async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Opti
     }
     let Some((base, _)) = read_kept(lake, &name).await? else { return Ok(None) };
     let Some(link) = base.links().find(|c| c.name == constraint).cloned() else { return Ok(None) };
-    // (the parent by the name this transaction gives it, as `Alter::Unlink` names it: `unlinked`)
-    let parent = link.references.as_ref().map(|(p, _)| p.clone()).unwrap_or_default();
-    let from = with_txn(|t| t.kept.renamed.iter().find(|r| r.to == parent).map(|r| r.from.clone())).flatten();
-    let alter = Alter::Unlink { name: link.name.clone(), parent: from.unwrap_or(parent) };
-    match key_kept(lake, &name, alter).await? {
-        Some(()) => Ok(Some(j!({"table": name, "constraint": constraint, "dropped": true}))),
-        None => Ok(None),
-    }
+    let parent = link.references.map(|(p, _)| p).unwrap_or_default();
+    let kept = key_kept(lake, &name, Alter::Unlink { name: link.name, parent }).await?;
+    Ok(kept.map(|()| j!({"table": name, "constraint": constraint, "dropped": true})))
 }
 
 /// The FOREIGN KEYs to table `parent` on the other tables this session's transaction made or renamed, each its table and its

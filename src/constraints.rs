@@ -378,8 +378,8 @@ pub(crate) fn altered(sql: &str) -> Option<Stmt> {
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql).ok()?;
     p.expect_keywords(&[Keyword::ALTER, Keyword::TABLE]).ok()?;
     if p.peek_keyword(Keyword::IF) {
-        // (the table that isn't there is refused, not skipped: the change's fields have no IF EXISTS yet)
-        return Some(Stmt::of_error(&crate::codes::coded("0A000", "ALTER CONSTRAINT … IF EXISTS isn't taken yet"), "ALTER CONSTRAINT … IF EXISTS".into()));
+        let why = crate::codes::coded("0A000", "ALTER TABLE IF EXISTS … ALTER CONSTRAINT isn't taken yet: leave IF EXISTS out");
+        return Some(Stmt::of_error(&why, format!("{why:#}")));
     }
     p.parse_keyword(Keyword::ONLY);
     let table = p.parse_object_name(false).ok()?;
@@ -757,7 +757,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             match old {
                 Some(old) => {
                     let sql_names = old.named(&|s: &String| m.name_of(s).to_string());
-                    let held = crate::table_record::Held { defer: defer.unwrap_or_else(|| old.held.defer.clone()), ..old.held.clone() };
+                    let held = crate::table_record::Held { defer: defer.unwrap_or(old.held.defer), ..old.held };
                     restore = Some(m.clone());
                     m.constraints.retain(|c| c.name != name);
                     Change::Add(Constraint { enforced: true, on: Some(OnViolation::Fail), id: String::new(), held, ..sql_names }, false)
@@ -913,6 +913,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 (k.enforced, k.on, k.held) = (false, Some(OnViolation::Keep), Default::default());
             }
             if let Some(d) = defer {
+                ensure!(k.enforced || d == crate::table_record::Defer::Never, crate::codes::coded("0A000", "DEFERRABLE: only a FOREIGN KEY Pondra enforces may wait; say ENFORCED with it"));
                 k.held.defer = d;
             }
             crate::rules::create::not_yet(k)?; // (DEFERRABLE of an enforced key: 0A000 till it is built)
