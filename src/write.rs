@@ -5684,18 +5684,18 @@ mod tests {
         Ok(())
     }
 
-    /// The texts the core keeps of a tree read back as they mean with a minus before a minus (`parsed::signed`): on main
-    /// before, `INSERT INTO w SELECT id, - -k FROM t` kept `SELECT id, --k FROM t` (`SELECT id,`), a view's query the
-    /// same, and the UPDATE a node sends its leader read as none.
+    /// The texts the core keeps of a tree read back as they mean with a minus before a minus: `--k` reads as a comment, so
+    /// `INSERT INTO w SELECT id, - -k FROM t` would keep `SELECT id,`, a view's query the same, and the UPDATE a node sends
+    /// its leader would read as none.
     #[test]
     fn a_minus_before_a_minus_is_kept_as_it_means() {
         use crate::ddl::Ddl;
         let Some(Stmt::Insert(t, q)) = parse("INSERT INTO w SELECT id, - -k FROM t") else { panic!("an INSERT") };
-        assert_eq!((t.as_str(), q.as_str()), ("w", "SELECT id, -(-k) FROM t"));
+        assert_eq!((t.as_str(), q.as_str()), ("w", "SELECT id, - -k FROM t"));
         let Some(Stmt::Ddl(d)) = parse("CREATE VIEW v AS SELECT id, - -k AS m FROM t") else { panic!("a view") };
-        assert!(matches!(&d[..], [Ddl::CreateView { sql, .. }] if sql == "SELECT id, -(-k) AS m FROM t"), "{}", serde_json::to_string(&d).unwrap_or_default());
+        assert!(matches!(&d[..], [Ddl::CreateView { sql, .. }] if sql == "SELECT id, - -k AS m FROM t"), "{}", serde_json::to_string(&d).unwrap_or_default());
         let Some(Stmt::Update(t, set, cond)) = parse("UPDATE w SET b = - -a WHERE - -a > 0") else { panic!("an UPDATE") };
         assert_eq!(t, "w");
-        assert_eq!(format!("{set:?} {cond:?}").matches("-(-a)").count(), 2, "{set:?} {cond:?}");
+        assert_eq!(format!("{set:?} {cond:?}").matches("- -a").count(), 2, "{set:?} {cond:?}");
     }
 }

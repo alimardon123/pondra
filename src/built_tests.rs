@@ -505,22 +505,19 @@ mod parsed {
         assert_eq!(crate::codes::words(&located("SELEC 1", failed("SELEC 1"))), crate::codes::words(&failed("SELEC 1")), "in the same words");
     }
 
-    /// A minus before a minus (`- -k`) is printed `-(-k)`, not `--k`, a comment to the line's end, by every tree a text
+    /// A minus before a minus (`- -k`) is printed with its space, not `--k`, a comment to the line's end, by every tree a text
     /// parses to (the statements the core keeps as text: `write::tests::a_minus_before_a_minus_is_kept_as_it_means`).
     #[test]
     fn a_minus_before_a_minus_prints_as_it_means() {
         let one = |sql: &str| generic(sql).unwrap().remove(0);
         let q = one("SELECT - -k AS m, - - -1 AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
-        assert_eq!(q.to_string(), "SELECT -(-k) AS m, -(-(-1)) AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
+        assert_eq!(q.to_string(), "SELECT - -k AS m, - - -1 AS n, 2 - -k AS o, -1 AS p, -k AS r FROM t");
         assert!(reads_back(&q));
         assert_eq!(generic(&q.to_string()).unwrap(), [q.clone()], "the print parses to the tree");
         let plain = "SELECT -1 AS p, -k AS r, 2 - -k AS o FROM t WHERE x > -3";
         assert_eq!(generic(plain), Parser::parse_sql(&GenericDialect {}, plain), "no minus before a minus: sqlparser's own tree");
-        // (sqlparser's own tree prints the comment: what the check holds a query to)
-        let raw = Parser::parse_sql(&GenericDialect {}, "SELECT 1 AS id, - -k AS m FROM t").unwrap();
-        assert!(raw[0].to_string().contains("--k") && !reads_back(&raw[0]), "{}", raw[0]);
         // (the fallback dialect's hooks: a list comprehension is read as array_transform)
-        assert_eq!(read("SELECT [- -x FOR x IN [1, 2]] AS l").unwrap()[0].to_string(), "SELECT array_transform(([1, 2]), x -> (-(-x))) AS l");
+        assert_eq!(read("SELECT [- -x FOR x IN [1, 2]] AS l").unwrap()[0].to_string(), "SELECT array_transform(([1, 2]), x -> (- -x)) AS l");
     }
 }
 

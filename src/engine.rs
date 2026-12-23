@@ -1434,7 +1434,7 @@ mod tests {
 
     /// A tree the front rewrote is kept as the parse of the text it prints to (`text::text_kept`), so the engine plans it
     /// rather than parse that text: the same statements DataFusion's parse of the text gives (the one-parse check), and
-    /// the same plan. A tree printed with a fix for the reader (a doubled minus) parses back to another tree: not kept.
+    /// the same plan.
     #[tokio::test]
     async fn a_tree_the_front_rewrote_is_planned_from_itself() {
         crate::context::scope(async {
@@ -1461,15 +1461,15 @@ mod tests {
             assert_eq!(Parser::parse_sql(&GenericDialect {}, &text).unwrap(), stmts, "it parses back to itself");
             datafusions_parse(&state, &text, &kept).unwrap();
             assert_eq!(planned(&ctx, &text).await.unwrap(), state.create_logical_plan(&text).await.unwrap());
-            // (`- -3` is written `-(-3)`, which parses to another tree: the text is parsed again)
+            // (`- -3` is written with its space, and reads back to the same tree: kept)
             let minus = ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr: Box::new(ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr: Box::new(ast::Expr::Value(ast::Value::Number("3".into(), false).into())) }) };
             let mut stmts = Parser::parse_sql(&GenericDialect {}, "SELECT 0 AS v FROM t -- minus").unwrap();
             let ast::Statement::Query(q) = &mut stmts[0] else { panic!("a query") };
             let ast::SetExpr::Select(s) = q.body.as_mut() else { panic!("a select") };
             s.projection = vec![ast::SelectItem::ExprWithAlias { expr: minus, alias: "v".into() }];
             let text = crate::text::text_kept(stmts);
-            assert_eq!(text, "SELECT -(-3) AS v FROM t");
-            assert!(crate::parsed::already(&text).is_none(), "not kept: {text}");
+            assert_eq!(text, "SELECT - -3 AS v FROM t");
+            assert!(crate::parsed::already(&text).is_some(), "kept: {text}");
             assert_eq!(planned(&ctx, &text).await.unwrap(), state.create_logical_plan(&text).await.unwrap());
         }).await // (one statement: the front's parse is kept in its context)
     }

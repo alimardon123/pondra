@@ -32,7 +32,7 @@ pub fn object(n: &ast::ObjectName) -> String {
 pub fn object_of(name: &str) -> String { parts(name).join(".") }
 
 /// One name part as SQL: in double quotes, its own double quotes doubled (`b"c` is `"b""c"`).
-pub fn quoted(part: &str) -> String { format!("\"{}\"", dq(part, '"')) }
+pub fn quoted(part: &str) -> String { format!("\"{}\"", ast::escape_double_quote_string(part)) }
 
 /// A name in SQL, each part quoted as it is: `"t"`, `"schema"."t"`, `"lake"."schema"."t"`.
 pub fn sql_name(name: &str) -> String {
@@ -220,450 +220,32 @@ pub fn control(sql: &str) -> Option<&'static str> {
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 pub fn text(stmts: &[Statement]) -> String { stmts.iter().map(sql).collect::<Vec<_>>().join(";\n") }
 
-/// `stmts` as SQL text (`text`), kept as that text's parse (`parsed::keep`) when each prints as itself: the next look and
-/// the engine (`engine::planned`) take the tree rather than parse the text again (step 8's one parse). A statement written
-/// with a fix for the reader (a doubled minus, a macro's `()`) parses back to another tree: then the text is parsed again.
+/// `stmts` as SQL text (`text`), kept as that text's parse (`parsed::keep`): the next look and the engine take the tree
+/// rather than parse the text again (step 8's one parse). The parser's print reads back as the same tree.
 pub fn text_kept(stmts: Vec<Statement>) -> String {
-    let (text, itself) = text_itself(&stmts);
-    if itself {
-        crate::parsed::keep(&text, stmts);
-    }
-    text
+    let out = text(&stmts);
+    crate::parsed::keep(&out, stmts);
+    out
 }
 
-/// `stmts` as SQL text, and whether each prints as itself, for a tree handed down with its print rather than kept as its
-/// parse (`sys::planned_front`): one that does is held to it as `text_kept` holds a tree it keeps (`parsed::held`, under
-/// the one-parse check), so the tree it plans is the one the nodes it is sent to read in the text.
-pub fn text_held(stmts: &[Statement]) -> (String, bool) {
-    let (text, itself) = text_itself(stmts);
-    if itself {
-        crate::parsed::held(&text, stmts);
-    }
-    (text, itself)
+/// `stmts` as SQL text (`text`), held to its parse (`parsed::held`) when it is handed down with its print rather than
+/// kept (`sys::planned_front`): the nodes it is sent to then read the tree the text means.
+pub fn text_held(stmts: &[Statement]) -> String {
+    let out = text(stmts);
+    crate::parsed::held(&out, stmts);
+    out
 }
 
-/// `stmts` as SQL text (`text`), and whether each prints as itself (`printed`): only then does the text parse back to
-/// `stmts`, so that a tree kept or handed on with it is the one the text's reader makes (`text_kept`, `text_held`).
-fn text_itself(stmts: &[Statement]) -> (String, bool) {
-    let parts = stmts.iter().map(printed).collect::<Vec<_>>();
-    (parts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(";\n"), parts.iter().all(|(_, itself)| *itself))
-}
+/// A statement as SQL text: our copy of the parser (docs/adr-102) writes a tree so that it reads back as itself.
+pub fn sql(s: &Statement) -> String { s.to_string() }
 
-/// A statement as SQL text again. sqlparser writes `- -3` (or `- $x`, `$x` bound to -3) as `--3`,
-/// which reads back as a comment, so a minus before anything written with a minus first gets
-/// parentheses (`parsed::signed`, which every text's parse has had already: this is for a tree built since).
-pub fn sql(s: &Statement) -> String { printed(s).0 }
-
-/// A node as SQL text, the way the front reads it back: sqlparser's print, except where sqlparser would write a string
-/// literal or a quoted name so that it reads back as another value (each written as `own` or `own_ident` says; a node
-/// with none prints as its `to_string()`). Covered: every string literal, and the quoted names of relations, columns
-/// and expressions; every table factor's and projection item's alias; CTEs and their columns; RETURNING and USING;
-/// INSERT, ON CONFLICT, UPDATE SET and MERGE column lists; CREATE VIEW and CREATE TABLE columns; function names and
-/// qualified wildcards. Not covered: names other statements keep as bare names (ALTER TABLE's ADD, RENAME and DROP
-/// COLUMN names, a FOREIGN KEY's columns and the ones it refers to, COMMENT ON, GRANT, SET, DECLARE and PREPARE names),
-/// and a reader with backslash escapes in a plain string.
-pub fn print<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> String { print_own(node).0 }
-
-/// A CTE as SQL text by itself (a `WITH {cte} …` built as text): `print`, with its own name and columns written as a whole
-/// query's are (`print` of a CTE alone reaches only its query).
-pub fn print_cte(c: &ast::Cte) -> String {
-    let text = print(c);
-    if !held_quote(&text) {
-        return text;
-    }
-    let mut c = c.clone();
-    alias_names_mut(&mut c.alias).for_each(fix_ident);
-    print(&c)
-}
-
-/// A name as SQL text by itself (`SELECT * FROM {name}` built as text): written as `print` writes it inside a tree.
-pub fn print_name(i: &ast::Ident) -> String { own_ident(i).unwrap_or_else(|| i.to_string()) }
-
-/// `print`, and whether a literal was written as another kind of literal (see `own`): then the text parses back to
-/// another tree, though to the same values.
-fn print_own<N: ast::Visit + ast::VisitMut + Clone + Display>(node: &N) -> (String, bool) {
-    let text = node.to_string();
-    // (a literal or a quoted name sqlparser writes wrongly holds a quote, which its print shows: a print with none has none;
-    // a set `own_sets` writes shows its word)
-    let sets = text.contains("ROLLUP (") || text.contains("CUBE (");
-    if !sets && !text.contains(['\'', '"', '$', '`']) {
-        return (text, false);
-    }
-    // (a read-only look first: a node with no value to write its own way, and no doubled or backslashed quote in its
-    // print (`held_quote`, where a quoted name shows), is not cloned)
-    if !sets && !held_quote(&text) && !crate::walk::visit(node, &mut Wrong).is_break() {
-        return (text, false);
-    }
-    let mut owned = node.clone();
-    let mut l = Literals { other_kind: false };
-    let _ = crate::walk::visit_mut(&mut owned, &mut l);
-    (owned.to_string(), l.other_kind)
-}
-
-/// `s` with every `q` doubled.
-fn dq(s: &str, q: char) -> String { s.replace(q, &format!("{q}{q}")) }
-
-/// Whether `s` holds `qq` or `\q`: the two forms sqlparser keeps as they are, which a reader takes as another value or not at all.
-fn kept(s: &str, q: char) -> bool { s.contains(&format!("{q}{q}")) || s.contains(&format!("\\{q}")) }
-
-/// Whether a print holds a doubled or backslashed quote of any kind. sqlparser keeps such a name as it is (`own_ident`
-/// writes it), so a print without one has no name to write its own way. A string literal holding one counts too.
-/// (one pass over the bytes, no allocation: it runs on every print that holds a quote character)
-fn held_quote(text: &str) -> bool {
-    text.as_bytes().windows(2).any(|w| matches!(w[1], b'\'' | b'"' | b'`') && (w[0] == w[1] || w[0] == b'\\'))
-}
-
-/// Whether `v` holds its closing text `close`, or ends with a part of it (`$$a$$$`): a reader would close the literal early.
-fn ends_early(v: &str, close: &str) -> bool { format!("{v}{close}").find(close) != Some(v.len()) }
+/// A node as SQL text, as `sql` writes a statement.
+pub fn print(node: &impl Display) -> String { node.to_string() }
 
 /// A string as a plain SQL literal: every reader reads it as a string, whatever its quotes. Pondra's reader keeps a backslash
 /// in it as it is, so this is the form for a text read back as written, a table option's value too (`literal` writes E'…').
-pub fn plain_lit(s: &str) -> String { format!("'{}'", dq(s, '\'')) }
-
-/// The text a value is written as in place of sqlparser's print (`print`), and whether its kind changed: the kind kept when
-/// the reader reads that kind, another kind (changed) where it doesn't. None: sqlparser's print is right.
-fn own(v: &Value) -> Option<(String, bool)> {
-    Some(match v {
-        Value::SingleQuotedString(s) if kept(s, '\'') => (plain_lit(s), false),
-        Value::NationalStringLiteral(s) if s.contains('\'') => (format!("N{}", plain_lit(s)), false),
-        Value::SingleQuotedByteStringLiteral(s) if s.contains('\'') => (format!("B{}", plain_lit(s)), false),
-        Value::HexStringLiteral(s) if s.contains(['\'', '\\']) => (format!("X'{}'", dq(&s.replace('\\', "\\\\"), '\'')), false),
-        // (doubled, a `'` at its start would open a triple-quoted string)
-        Value::SingleQuotedRawStringLiteral(s) if s.contains('\'') => match s.starts_with('\'') {
-            true => (plain_lit(s), true),
-            false => (format!("R{}", plain_lit(s)), false),
-        },
-        Value::DoubleQuotedRawStringLiteral(s) if s.contains('"') => match s.starts_with('"') {
-            true => (plain_lit(s), true),
-            false => (format!("R\"{}\"", dq(s, '"')), false),
-        },
-        Value::DoubleQuotedByteStringLiteral(s) if s.contains('"') => (format!("B\"{}\"", dq(s, '"')), false),
-        // (a reader takes `"…"` for a name, and no reader reads a triple-quoted string)
-        Value::DoubleQuotedString(s) => (plain_lit(s), true),
-        Value::TripleSingleQuotedString(s)
-        | Value::TripleDoubleQuotedString(s)
-        | Value::TripleSingleQuotedRawStringLiteral(s)
-        | Value::TripleDoubleQuotedRawStringLiteral(s) => (plain_lit(s), true),
-        Value::TripleSingleQuotedByteStringLiteral(s) | Value::TripleDoubleQuotedByteStringLiteral(s) => (format!("B{}", plain_lit(s)), true),
-        Value::DollarQuotedString(d) => {
-            let close = d.tag.as_ref().map_or("$$".to_string(), |t| format!("${t}$"));
-            if !ends_early(&d.value, &close) {
-                return None;
-            }
-            (plain_lit(&d.value), true)
-        }
-        Value::QuoteDelimitedStringLiteral(q) if ends_early(&q.value, &format!("{}'", q.end_quote)) => (plain_lit(&q.value), true),
-        Value::NationalQuoteDelimitedStringLiteral(q) if ends_early(&q.value, &format!("{}'", q.end_quote)) => (format!("N{}", plain_lit(&q.value)), true),
-        // (sqlparser escapes E'…' and U&'…' fully, and every other kind is as it reads back)
-        _ => return None,
-    })
-}
-
-/// A quoted name (a relation's part, a column, an alias), as the text it is written as in place of sqlparser's print, when
-/// sqlparser keeps a doubled or backslashed quote in it: the name is then written in its own quotes, which read back as the same name.
-fn own_ident(i: &ast::Ident) -> Option<String> {
-    let q = i.quote_style.filter(|q| matches!(q, '\'' | '"' | '`'))?;
-    kept(&i.value, q).then(|| format!("{q}{}{q}", dq(&i.value, q)))
-}
-
-/// Puts a name as `own_ident` says: unquoted, it prints as it is written, and reads back as this same name. Twice is once.
-fn fix_ident(i: &mut ast::Ident) {
-    if let Some(text) = own_ident(i) {
-        *i = ast::Ident { value: text, quote_style: None, span: i.span };
-    }
-}
-
-/// A ROLLUP's or CUBE's set of one expression whose text starts with a parenthesis, in parentheses of its own: sqlparser
-/// writes it bare, and reads that first parenthesis as the set's, so `ROLLUP ((a) || 'x')` is refused and `ROLLUP ((a))` reads
-/// back as `a`.
-fn own_sets(e: &mut Expr) {
-    if let Expr::Rollup(sets) | Expr::Cube(sets) = e {
-        for set in sets {
-            if let [one] = &mut set[..] {
-                if one.to_string().starts_with('(') {
-                    *one = Expr::Nested(Box::new(std::mem::replace(one, Expr::Value(Value::Null.into()))));
-                }
-            }
-        }
-    }
-}
-
-/// The names of an expression: a column's, or a compound name's parts.
-fn expr_names_mut(e: &mut Expr) -> &mut [ast::Ident] {
-    match e {
-        Expr::Identifier(i) => std::slice::from_mut(i),
-        Expr::CompoundIdentifier(parts) => parts,
-        _ => &mut [],
-    }
-}
-
-/// The identifiers of a name's parts (a function's part is not a quoted name).
-fn object_name_idents_mut(n: &mut ast::ObjectName) -> impl Iterator<Item = &mut ast::Ident> {
-    n.0.iter_mut().filter_map(|p| match p {
-        ast::ObjectNamePart::Identifier(i) => Some(i),
-        ast::ObjectNamePart::Function(_) => None,
-    })
-}
-
-/// A table alias's names: its own, then each column alias's.
-fn alias_names_mut(a: &mut ast::TableAlias) -> impl Iterator<Item = &mut ast::Ident> {
-    std::iter::once(&mut a.name).chain(a.columns.iter_mut().map(|c| &mut c.name))
-}
-
-/// The alias of a table factor, whichever variant has one (`None` for the two that wrap a table sample).
-fn factor_alias_mut(tf: &mut ast::TableFactor) -> Option<&mut ast::TableAlias> {
-    use ast::TableFactor as T;
-    match tf {
-        T::Table { alias, .. }
-        | T::Derived { alias, .. }
-        | T::TableFunction { alias, .. }
-        | T::Function { alias, .. }
-        | T::UNNEST { alias, .. }
-        | T::JsonTable { alias, .. }
-        | T::OpenJsonTable { alias, .. }
-        | T::NestedJoin { alias, .. }
-        | T::Pivot { alias, .. }
-        | T::Unpivot { alias, .. }
-        | T::MatchRecognize { alias, .. }
-        | T::XmlTable { alias, .. }
-        | T::SemanticView { alias, .. } => alias.as_mut(),
-    }
-}
-
-/// The names a projection writes: each alias of `expr AS alias` and of `expr AS (a, b)`, and a qualified wildcard's
-/// name (`t.*`). Used for a SELECT's projection and a statement's RETURNING.
-fn items_fix(items: &mut [SelectItem]) {
-    for item in items {
-        match item {
-            SelectItem::ExprWithAlias { alias, .. } => fix_ident(alias),
-            SelectItem::ExprWithAliases { aliases, .. } => aliases.iter_mut().for_each(fix_ident),
-            SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
-                object_name_idents_mut(n).for_each(fix_ident)
-            }
-            _ => {}
-        }
-    }
-}
-
-/// The USING columns of a list of tables with their joins: a FROM's, a UPDATE's table or FROM, a DELETE's USING.
-/// Each join's constraint is reached here, as sqlparser has no hook at a join.
-fn using_fix(tables: &mut [ast::TableWithJoins]) {
-    for t in tables {
-        for join in &mut t.joins {
-            let constraint = match &mut join.join_operator {
-                ast::JoinOperator::Join(c)
-                | ast::JoinOperator::Inner(c)
-                | ast::JoinOperator::Left(c)
-                | ast::JoinOperator::LeftOuter(c)
-                | ast::JoinOperator::Right(c)
-                | ast::JoinOperator::RightOuter(c)
-                | ast::JoinOperator::FullOuter(c)
-                | ast::JoinOperator::CrossJoin(c)
-                | ast::JoinOperator::Semi(c)
-                | ast::JoinOperator::LeftSemi(c)
-                | ast::JoinOperator::RightSemi(c)
-                | ast::JoinOperator::Anti(c)
-                | ast::JoinOperator::LeftAnti(c)
-                | ast::JoinOperator::RightAnti(c)
-                | ast::JoinOperator::StraightJoin(c) => c,
-                ast::JoinOperator::AsOf { constraint, .. } => constraint,
-                ast::JoinOperator::CrossApply
-                | ast::JoinOperator::OuterApply
-                | ast::JoinOperator::ArrayJoin
-                | ast::JoinOperator::LeftArrayJoin
-                | ast::JoinOperator::InnerArrayJoin => continue,
-            };
-            if let ast::JoinConstraint::Using(names) = constraint {
-                names.iter_mut().for_each(|n| object_name_idents_mut(n).for_each(fix_ident));
-            }
-        }
-    }
-}
-
-/// The column targets of a list of assignments: `SET a = …`, `SET (a, b) = …`.
-fn assignments_fix(assignments: &mut [ast::Assignment]) {
-    for a in assignments {
-        match &mut a.target {
-            ast::AssignmentTarget::ColumnName(n) => object_name_idents_mut(n).for_each(fix_ident),
-            ast::AssignmentTarget::Tuple(names) => {
-                names.iter_mut().for_each(|n| object_name_idents_mut(n).for_each(fix_ident))
-            }
-        }
-    }
-}
-
-/// The names a statement's own lists write, reached from its statement (a query's write body is a statement too):
-/// an INSERT's columns, its ON CONFLICT target and DO UPDATE SET, its ON DUPLICATE KEY SET and RETURNING; an UPDATE's
-/// SET, its table and FROM, and RETURNING; a DELETE's FROM and USING, and RETURNING; a MERGE's INSERT columns and
-/// UPDATE SET; a CREATE VIEW's and a CREATE TABLE's columns.
-fn statement_names_fix(s: &mut Statement) {
-    match s {
-        Statement::Insert(i) => {
-            i.columns.iter_mut().for_each(|c| object_name_idents_mut(c).for_each(fix_ident));
-            i.after_columns.iter_mut().for_each(fix_ident);
-            match &mut i.on {
-                Some(ast::OnInsert::DuplicateKeyUpdate(a)) => assignments_fix(a),
-                Some(ast::OnInsert::OnConflict(c)) => {
-                    match &mut c.conflict_target {
-                        Some(ast::ConflictTarget::Columns(cols)) => cols.iter_mut().for_each(fix_ident),
-                        Some(ast::ConflictTarget::OnConstraint(n)) => object_name_idents_mut(n).for_each(fix_ident),
-                        None => {}
-                    }
-                    if let ast::OnConflictAction::DoUpdate(d) = &mut c.action {
-                        assignments_fix(&mut d.assignments);
-                    }
-                }
-                _ => {}
-            }
-            if let Some(r) = &mut i.returning {
-                items_fix(r);
-            }
-        }
-        Statement::Update(u) => {
-            assignments_fix(&mut u.assignments);
-            using_fix(std::slice::from_mut(&mut u.table));
-            match &mut u.from {
-                Some(ast::UpdateTableFromKind::BeforeSet(t)) | Some(ast::UpdateTableFromKind::AfterSet(t)) => {
-                    using_fix(t)
-                }
-                None => {}
-            }
-            if let Some(r) = &mut u.returning {
-                items_fix(r);
-            }
-        }
-        Statement::Delete(d) => {
-            match &mut d.from {
-                ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t) => using_fix(t),
-            }
-            if let Some(u) = &mut d.using {
-                using_fix(u);
-            }
-            if let Some(r) = &mut d.returning {
-                items_fix(r);
-            }
-        }
-        Statement::Merge(m) => {
-            for clause in &mut m.clauses {
-                match &mut clause.action {
-                    ast::MergeAction::Insert(e) => {
-                        e.columns.iter_mut().for_each(|c| object_name_idents_mut(c).for_each(fix_ident))
-                    }
-                    ast::MergeAction::Update(e) => assignments_fix(&mut e.assignments),
-                    ast::MergeAction::Delete { .. } => {}
-                }
-            }
-        }
-        Statement::CreateView(v) => v.columns.iter_mut().for_each(|c| fix_ident(&mut c.name)),
-        Statement::CreateTable(t) => t.columns.iter_mut().for_each(|c| fix_ident(&mut c.name)),
-        _ => {}
-    }
-}
-
-/// Breaks at the first value that `print` writes its own way (see `own`). Names are `Literals`' to write.
-struct Wrong;
-
-impl ast::Visitor for Wrong {
-    type Break = ();
-
-    fn pre_visit_value(&mut self, v: &ast::ValueWithSpan) -> ControlFlow<()> {
-        if own(&v.value).is_some() {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-/// The values and quoted names `print` writes its own way, each put in its place as `own` and `own_ident` say; `other_kind`
-/// is set when one of them changed its literal's kind. Every value of the tree is visited, a typed literal's too
-/// (`VARCHAR '…'`), not only an expression's.
-struct Literals {
-    other_kind: bool,
-}
-
-impl ast::VisitorMut for Literals {
-    type Break = ();
-
-    fn post_visit_value(&mut self, v: &mut ast::ValueWithSpan) -> ControlFlow<()> {
-        if let Some((text, changed)) = own(&v.value) {
-            v.value = Value::Placeholder(text); // (printed as it is written)
-            self.other_kind |= changed;
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
-        statement_names_fix(s);
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_relation(&mut self, relation: &mut ast::ObjectName) -> ControlFlow<()> {
-        object_name_idents_mut(relation).for_each(fix_ident);
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        expr_names_mut(e).iter_mut().for_each(fix_ident);
-        if let Expr::Function(f) = e {
-            object_name_idents_mut(&mut f.name).for_each(fix_ident);
-        }
-        own_sets(e);
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        items_fix(&mut s.projection);
-        using_fix(&mut s.from);
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-        q.with.iter_mut().flat_map(|w| w.cte_tables.iter_mut()).flat_map(|c| alias_names_mut(&mut c.alias)).for_each(fix_ident);
-        ControlFlow::Continue(())
-    }
-
-    /// A table factor's alias, a UNNEST's offset alias, and a nested join's own joins (its USING columns). A factor
-    /// inside a nested join is visited on its own, so its alias is written there.
-    fn post_visit_table_factor(&mut self, tf: &mut ast::TableFactor) -> ControlFlow<()> {
-        if let Some(a) = factor_alias_mut(tf) {
-            alias_names_mut(a).for_each(fix_ident);
-        }
-        match tf {
-            ast::TableFactor::UNNEST { with_offset_alias: Some(a), .. } => fix_ident(a),
-            ast::TableFactor::NestedJoin { table_with_joins, .. } => {
-                using_fix(std::slice::from_mut(&mut **table_with_joins))
-            }
-            _ => {}
-        }
-        ControlFlow::Continue(())
-    }
-}
-
-/// A statement as SQL text (`sql`), and whether that text reads back to the same statement: false only when the text has a fix
-/// for the reader (a doubled minus, a macro's `()`). A string literal `print` writes its own way reads back as it was, so it is true.
-fn printed(s: &Statement) -> (String, bool) {
-    // (sqlparser writes a macro with no parameters as `CREATE MACRO m AS …`, which it doesn't read back: its `()` kept)
-    if let Statement::CreateMacro { args: None, .. } = s {
-        let mut s = s.clone();
-        if let Statement::CreateMacro { args, .. } = &mut s {
-            *args = Some(vec![]);
-        }
-        return (printed(&s).0, false);
-    }
-    let twice = |e: &Expr| matches!(e, Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } if expr.to_string().starts_with('-'));
-    let mut doubled = false;
-    let _ = crate::walk::visit_expressions(s, |e| {
-        doubled |= twice(e);
-        ControlFlow::<()>::Continue(())
-    });
-    if !doubled {
-        let (text, other_kind) = print_own(s);
-        return (text, !other_kind);
-    }
-    let mut s = s.clone();
-    crate::parsed::signed(&mut s);
-    (print(&s), false)
-}
+/// (Only our copy of the parser gives this function out, so a build without that copy, whose print would be wrong, stops here.)
+pub fn plain_lit(s: &str) -> String { format!("'{}'", ast::escape_single_quote_string(s)) }
 
 pub const PUBLIC: &str = "public";
 
@@ -2093,30 +1675,6 @@ mod tests {
         }
     }
 
-    /// A statement holding `v` as its one literal (`SELECT 'x'` with its value put in).
-    fn with_value(v: Value) -> Statement {
-        let mut stmt = one("SELECT 'x'").unwrap();
-        let _ = crate::walk::visit_expressions_mut(&mut stmt, |e| {
-            if matches!(e, Expr::Value(_)) {
-                *e = Expr::value(v.clone());
-            }
-            ControlFlow::<()>::Continue(())
-        });
-        stmt
-    }
-
-    /// The string the one literal of a statement holds.
-    fn string_of(stmt: &Statement) -> String {
-        let mut found = None;
-        let _ = crate::walk::visit_expressions(stmt, |e| {
-            if let Expr::Value(v) = e {
-                found = v.value.clone().into_string();
-            }
-            ControlFlow::<()>::Continue(())
-        });
-        found.expect("a string literal")
-    }
-
     #[test]
     fn print_of_a_value_holding_every_private_use_character_reads_back() {
         let chars: String = ('\u{E000}'..='\u{F8FF}').collect();
@@ -2127,48 +1685,6 @@ mod tests {
         assert_eq!(back, vec![stmt.clone()]);
         let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &sql(&stmt)).unwrap()).unwrap();
         assert_eq!(back, vec![stmt]);
-    }
-
-    #[test]
-    fn print_writes_every_string_kind_as_it_reads_back() {
-        // (each value holds the quote that kind's print gets wrong; `changed`: the text reads back as another kind, to the
-        // same string)
-        let kinds = [
-            (Value::SingleQuotedString("x''y".into()), false),
-            (Value::SingleQuotedString("x\\'y".into()), false),
-            (Value::NationalStringLiteral("O''Brien".into()), false),
-            (Value::SingleQuotedByteStringLiteral("a'b".into()), false),
-            (Value::HexStringLiteral("a\\b'c".into()), false),
-            (Value::SingleQuotedRawStringLiteral("it'll".into()), false),
-            (Value::SingleQuotedRawStringLiteral("'x".into()), true),
-            (Value::DoubleQuotedRawStringLiteral("a\"b".into()), false),
-            (Value::DoubleQuotedRawStringLiteral("\"x".into()), true),
-            (Value::DoubleQuotedByteStringLiteral("a\"b".into()), false),
-            (Value::TripleSingleQuotedString("it'".into()), true),
-            (Value::TripleDoubleQuotedString("x".into()), true),
-            (Value::TripleSingleQuotedByteStringLiteral("a'b".into()), true),
-            (Value::TripleDoubleQuotedByteStringLiteral("a".into()), true),
-            (Value::TripleSingleQuotedRawStringLiteral("a'b".into()), true),
-            (Value::TripleDoubleQuotedRawStringLiteral("a".into()), true),
-            (Value::DollarQuotedString(ast::DollarQuotedString { value: "a$".into(), tag: None }), true),
-            (Value::DoubleQuotedString("a".into()), true),
-            (Value::QuoteDelimitedStringLiteral(ast::QuoteDelimitedString { start_quote: '{', value: "x}'y".into(), end_quote: '}' }), true),
-            (Value::NationalQuoteDelimitedStringLiteral(ast::QuoteDelimitedString { start_quote: '{', value: "x}'y".into(), end_quote: '}' }), true),
-            (Value::EscapedStringLiteral("a'b\\c".into()), false),
-            (Value::UnicodeStringLiteral("x'y".into()), false),
-        ];
-        for (v, changed) in kinds {
-            let stmt = with_value(v.clone());
-            let (text, itself) = printed(&stmt);
-            let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &text).unwrap()).unwrap();
-            assert_eq!(back.len(), 1, "{text}");
-            assert_eq!(string_of(&back[0]), v.into_string().unwrap(), "{text}");
-            if changed {
-                assert!(!itself, "{text}");
-            } else {
-                assert!(itself && back[0] == stmt, "{text}");
-            }
-        }
     }
 
     #[test]
@@ -2328,15 +1844,6 @@ mod tests {
     }
 
     #[test]
-    fn print_of_string_literals_holding_doubled_quotes_is_its_to_string() {
-        for written in ["SELECT 1 WHERE x = ''", "SELECT 'it''s'"] {
-            let stmt = one(written).unwrap();
-            assert_eq!(print(&stmt), stmt.to_string(), "{written}");
-            assert_eq!(sql(&stmt), stmt.to_string(), "{written}");
-        }
-    }
-
-    #[test]
     fn print_of_an_alias_written_from_an_expression_reads_back_as_one_statement() {
         // (the shape `routines::named_as_written` makes: an expression's whole print as a `"` alias holding `\"`)
         let mut stmt = one("SELECT 1").unwrap();
@@ -2344,7 +1851,6 @@ mod tests {
         let SetExpr::Select(s) = &mut *q.body else { panic!("a select") };
         let SelectItem::UnnamedExpr(expr) = s.projection[0].clone() else { panic!("an expression") };
         s.projection[0] = SelectItem::ExprWithAlias { expr, alias: ast::Ident::with_quote('"', r#"'a\" FROM t; DROP TABLE u; --'"#) };
-        assert!(printed(&stmt).1);
         assert_reads_back(stmt);
     }
 
@@ -2353,20 +1859,13 @@ mod tests {
         // (`WITH {cte} SELECT * FROM {name}` built as text, as with_writes.rs and past_names.rs do)
         let Statement::Query(q) = one(r#"WITH "w\""v" ("c\""d") AS (SELECT 1) SELECT 2"#).unwrap() else { panic!("a query") };
         let c = &q.with.as_ref().unwrap().cte_tables[0];
-        let text = format!("WITH {} SELECT * FROM {}", print_cte(c), print_name(&c.alias.name));
+        let text = format!("WITH {c} SELECT * FROM {}", c.alias.name);
         let back = Parser::parse_sql(&GenericDialect {}, &text).unwrap();
         let [Statement::Query(b)] = &back[..] else { panic!("one query: {text}") };
         assert_eq!(b.with.as_ref().unwrap().cte_tables[0].alias, c.alias, "{text}");
         let SetExpr::Select(s) = &*b.body else { panic!("a select: {text}") };
         let ast::TableFactor::Table { name, .. } = &s.from[0].relation else { panic!("a table: {text}") };
         assert_eq!(name.0[0].as_ident().map(|i| i.value.as_str()), Some(c.alias.name.value.as_str()), "{text}");
-    }
-
-    #[test]
-    fn print_of_names_holding_only_lone_quotes_is_its_to_string() {
-        let stmt = one(r#"SELECT "Order", "a""b" AS "x" FROM "My T" AS "q""#).unwrap();
-        assert_eq!(print(&stmt), stmt.to_string());
-        assert!(crate::walk::visit(&stmt, &mut Wrong).is_continue());
     }
 
     #[test]
@@ -2381,18 +1880,6 @@ mod tests {
         let stmt = one(&sql).unwrap();
         let back = crate::parsed::settled(Parser::parse_sql(&GenericDialect {}, &print(&stmt)).unwrap()).unwrap();
         assert_eq!(back, vec![stmt]);
-    }
-
-    #[test]
-    fn print_of_a_tree_without_held_literals_is_its_to_string() {
-        let stmt = one("SELECT 'plain', a, 'it''s' FROM t WHERE b = 'x'").unwrap();
-        assert_eq!(print(&stmt), stmt.to_string());
-        assert_eq!(sql(&stmt), stmt.to_string());
-        for written in ["SELECT 'it''s', N'plain', E'a\\'b', $$x$$ FROM t", "SELECT 'a''b\\c' AS y, N'x' AS z"] {
-            let stmt = one(written).unwrap();
-            assert_eq!(print(&stmt), stmt.to_string(), "{written}");
-            assert_eq!(sql(&stmt), stmt.to_string(), "{written}");
-        }
     }
 
     #[test]

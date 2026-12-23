@@ -13536,8 +13536,7 @@ def viewtext():
     line = lambda text, part: next((l for l in text.split("\n") if part in l), None)
     checks, info = {}, {}
     # (sqlparser prints `- -k` as `--k`, a comment to the line's end: the texts the core keeps of a tree, a view's query and
-    # an INSERT's, were cut short, and an UPDATE's leader read none, until each parse put the operand in parentheses,
-    # `parsed::signed`)
+    # an INSERT's, were cut short, and an UPDATE's leader read none; the parser's copy writes the space)
     q("CREATE TABLE neg (id BIGINT, k BIGINT)")
     q("INSERT INTO neg VALUES (1, 3)")
     q("CREATE TABLE negw (a BIGINT, b BIGINT)")
