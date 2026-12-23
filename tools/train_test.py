@@ -973,6 +973,7 @@ def red_same_as_main(path):
         sc.riders()
         sc.add_run(9, sc.tip(), attempt=2, failed=("lint",))
         sc.add_run(3, sc.main_sha(), event="push", branch="main", failed=("lint",))
+        sc.add_run(4, sc.main_sha(), event="schedule", branch="main", conclusion="success") # (the night's: macOS and Windows alone)
         before, writes = sc.state(), len(sc.gh.writes)
         out = sc.step()
         expect(sc.state() == before and len(sc.gh.writes) == writes, "a step changed state for main's failure")

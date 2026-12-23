@@ -3,8 +3,10 @@ name: build
 # Every push to main: Pondra built as it is released (the dist profile; Linux against glibc 2.17,
 # with zig, so it runs on any Linux from 2014 on), tried there (smoke.py), packaged for pip and npm
 # and alone for the one-line installers (tools/package.py), and the packages installed and tried as
-# users get them (tools/try_packages.sh): linux-x64, linux-arm64, macOS arm64 and Windows, and macOS
-# Intel too on a version commit (the one a release tags) or a run started by hand. The website is
+# users get them (tools/try_packages.sh): linux-x64 and linux-arm64, and macOS and Windows too on a
+# version commit (the one a release tags) or a run started by hand. Between releases macOS arm64 and
+# Windows are built once a night (the owner, 2026-12-23: they failed 1 of 124 runs of main, 12-15 to
+# 12-23), and with a change to what the deploy checks try, which install both. The website is
 # built as `pages.yml` publishes it (a pull request's when it changes `site/` or `brand/`), and the page
 # form's module (`web/`) built and checked when it or the core changes. linux-x64
 # is built first, on its own, and the suite then runs on its binary in parts side by side, with the
@@ -14,7 +16,7 @@ name: build
 # where it works), unless the pull request asks: the label `ci` builds linux-x64 (in the release
 # profile, for the runner's glibc) with the suite, and the pull request merges once that passes (the
 # owner, 2026-10-16). Its other platforms first build on main, and a failure there is said on the pull
-# request (`red`, below) for its lane to fix at once; `full-ci` builds them (but macOS Intel) before
+# request (`red`, below; the night's on the newest it holds) for its lane to fix at once; `full-ci` builds them (but macOS Intel) before
 # the merge, for a change that wants them.
 # Decided from the labels alone, so a push that asks for nothing never waits for a runner to say so;
 # a newer push stops the older run.
@@ -39,6 +41,8 @@ on:
         type: choice
         options: [all, main, train]
         default: all
+  schedule:
+    - cron: "29 2 * * *" # (macOS and Windows, of what main took since the last green night: `plan`)
 
 # A pull request's runs share a group, so a newer push (or `full-ci` added) stops the older run.
 # Main's pushes share one too, without stopping the run that goes: a push waits while it runs, and
@@ -59,8 +63,8 @@ jobs:
   # What this run builds. A push to main whose code a pull request's run already built and tested
   # on every platform (the merge changed nothing in it: the branch was up to date with main)
   # builds nothing: release.yml and cluster-bench.yml take that run's packages (tools/ci_build.sh
-  # finds them by the commit's tree). Otherwise main builds every platform but macOS Intel, and it
-  # too when the push changes Cargo.toml's version or the run was started by hand. A pull request
+  # finds them by the commit's tree). Otherwise main builds Linux, and every platform
+  # when the push changes Cargo.toml's version or the run was started by hand; macOS arm64 and Windows once a night. A pull request
   # labelled `ci` builds linux-x64; labelled `full-ci`, all but macOS Intel; with neither, this job
   # and the build are skipped.
   plan:
@@ -131,6 +135,7 @@ jobs:
           # once a train lands as a push to main (a push made with the workflow's token starts no run).
           event=$GITHUB_EVENT_NAME
           if [ "$GITHUB_REF" = refs/heads/train ] || [ "$MODE" = train ]; then event=pull_request; elif [ "$MODE" = main ]; then event=push; fi
+          if [ "$event" = schedule ]; then event=night; fi
           if [ "$event" != pull_request ]; then FULL=true; fi
           echo "event=$event" >> "$GITHUB_OUTPUT"
           # What a change touches decides what runs: nothing for one no check reads (docs/ but its
@@ -153,6 +158,9 @@ jobs:
             # A car keeps its first car's base while cars stack on it, so on 12-14 #1754's lock file and lib.rs had
             # every car after it build the dist profile and the lean build, 56-75 minutes a car for 27)
             if [ -n "$base" ] && main=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$(git rev-parse HEAD)" --jq 'select(.status == "ahead" or .status == "identical") | .merge_base_commit.sha') && [ -n "$main" ]; then base=$main; fi
+            if [ -n "$base" ] && git fetch -q --depth 1 origin "$base"; then files=$(git diff --name-only "$base" HEAD); else files=ALL; fi
+          elif [ "$event" = night ]; then # (since the last green night)
+            base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty') || base=
             if [ -n "$base" ] && git fetch -q --depth 1 origin "$base"; then files=$(git diff --name-only "$base" HEAD); else files=ALL; fi
           elif [ "$event" = push ]; then
             # (main's, or a release branch's own: each builds on its own)
@@ -186,11 +194,19 @@ jobs:
           # (linux-x64 apart: the suite and the tests after the build start once it is built, and
           # never wait for the slowest platform)
           echo "linux=$(jq -c '{include: [.[] | select(.platform == "linux-x64")]}' <<< "$platforms")" >> "$GITHUB_OUTPUT"
-          others=$(jq -c --argjson release "$release" '{include: [.[] | select(.platform != "linux-x64" and ($release or .platform != "macos-x64"))]}' <<< "$platforms")
+          # The others: every one for a release; Linux on arm64 alone for a push to main; macOS arm64 and Windows at night,
+          # and with whatever builds or installs them now: `full-ci`, a release branch, a change the deploy checks try.
+          deploy=false
+          if [ "$FULL" = true ] && has '^(deploy/|install\.(sh|ps1)$|src/service\.rs$|tools/(image|deploy_check|distribute|sign|package)\.py$|tools/ci_(artifact|build)\.sh$|\.github/workflows/(deploy|deploy-check|build)\.yml$)'; then deploy=true; fi
+          others='linux-arm64 macos-arm64 windows-x64'
+          if [ "$release" = true ]; then others="$others macos-x64"
+          elif [ "$event" = night ]; then others='macos-arm64 windows-x64'
+          elif [ "$event" = push ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$deploy" = false ]; then others=linux-arm64; fi
+          others=$(jq -c --arg names " $others " '{include: [.[] | select(.platform as $p | $names | contains(" \($p) "))]}' <<< "$platforms")
           echo "others=$others" >> "$GITHUB_OUTPUT"
-          if [ "$event" = push ]; then
-            # (a run with every package this one would make, `pondra` itself among them)
-            run=$(bash tools/ci_build.sh "$GITHUB_SHA" "$(jq -r '[.include[].platform | "pondra-\(.)"] + ["pondra-linux-x64", "pondra-npm"] | join(" ")' <<< "$others")")
+          if [ "$event" = push ] || [ "$event" = night ]; then
+            # (a run with every package this one would make, `pondra` itself among them; the night's are its own two)
+            run=$(bash tools/ci_build.sh "$GITHUB_SHA" "$(jq -r --arg event "$event" '[.include[].platform | "pondra-\(.)"] + (if $event == "push" then ["pondra-linux-x64", "pondra-npm"] else [] end) | join(" ")' <<< "$others")")
             echo "run=$run" >> "$GITHUB_OUTPUT"
             if [ -n "$run" ]; then echo "Built and tested already: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"; fi
           fi
@@ -235,7 +251,7 @@ jobs:
           echo "lto=$lto" >> "$GITHUB_OUTPUT"
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
           if [ "$FULL" = true ] && [ "$release" = false ]; then echo "macOS Intel is built on a version commit (the one a release tags) or a run started by hand." >> "$GITHUB_STEP_SUMMARY"; fi
-          code=false; unit=false; harness=false; docs=false; site=false; deploy=false; full=false
+          code=false; unit=false; harness=false; docs=false; site=false; full=false
           if has "$bin|$pkg|$self"; then code=true; fi
           if has "$bin|^tests/|^tools/per_node_check\.py\$|^tools/layers(\.py|\.txt|-baseline\.txt)\$|^tools/scope(_check\.py|-baseline\.txt)\$|^tools/prints(_check\.py|-baseline\.txt)\$|^tools/scans(_check\.py|-baseline\.txt)\$|$self"; then unit=true; fi
           # (every crate's, whatever the change: tools/crates.py says why)
@@ -263,7 +279,6 @@ jobs:
           if has '^tools/first_hour\.py$'; then first_hour=true; web=true; fi
           dbt=false # (dbt's adapter suite on the dbt adapter, python/dbt-pondra: whenever the program or the adapter changes)
           if has "$bin|^python/dbt-pondra/|$self"; then dbt=true; fi
-          if [ "$FULL" = true ] && has '^(deploy/|install\.(sh|ps1)$|src/service\.rs$|tools/(image|deploy_check|distribute|sign|package)\.py$|tools/ci_(artifact|build)\.sh$|\.github/workflows/(deploy|deploy-check|build)\.yml$)'; then deploy=true; fi
           if [ "$FULL" = true ] && { [ "$code" = true ] || [ "$deploy" = true ]; }; then full=true; fi
           # (the lean build, built and run, and a node in a host's process: on main and with `full-ci`; on the train the
           # node, and the lean build when Cargo.toml's parts or the smoke that runs it change. A pull request's own run leaves
@@ -313,6 +328,11 @@ jobs:
           fi
           suite=$(jq -nc --argjson s "$shards" --argjson d "$with_part" '{include: ($s + (if $d then [{part: "frames, console, docs, failover"}] else [] end))}')
           if [ "$suite" = '{"include":[]}' ]; then docs=false; fi # (the suite's job runs on `docs`: with no part, none)
+          # (the night's run builds and tries its two platforms: the rest ran when main took each change)
+          if [ "$event" = night ]; then
+            binary=false; unit=false; harness=false; docs=false; site=false; web=false; forms=false; first_hour=false; dbt=false; upgrade=false
+            resilience=false; sharing=false; sso=false; outside=; deploy=false; lean=false; host=false; agents=false; full=$code
+          fi
           printf 'binary=%s\nunit=%s\ndocs=%s\nsuite=%s\nsite=%s\nweb=%s\nforms=%s\ndeploy=%s\nfull=%s\nupgrade=%s\nresilience=%s\nlean=%s\npart=%s\nupgrade_units=%s\nresilience_legs=%s\n' \
             "$binary" "$unit" "$docs" "$suite" "$site" "$web" "$forms" "$deploy" "$full" "$upgrade" "$resilience" "$lean" "$part" "$upgrade_units" "$resilience_legs" >> "$GITHUB_OUTPUT"
           printf 'agents=%s\nfirst_hour=%s\nhost=%s\noutside=%s\n' "$agents" "$first_hour" "$host" "$outside" >> "$GITHUB_OUTPUT"
@@ -617,8 +637,7 @@ jobs:
           name: pondra-npm
           path: dist/pondra-[0-9]*.tgz
 
-  # The other platforms (main, macOS Intel only on a version commit or by hand; `full-ci` all but
-  # macOS Intel), with the same steps.
+  # The other platforms (`plan` says which when), with the same steps.
   build:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.full == 'true' }}
@@ -1006,7 +1025,7 @@ jobs:
   # fixed at once, by whoever merged it. Also in the run's summary, and as an error.
   red:
     needs: [plan, checks, web, forms, linux, release-size, build, unit, host, lean, suite, resilience, upgrade, outside, deploy]
-    if: ${{ always() && needs.plan.outputs.event == 'push' && contains(needs.*.result, 'failure') }}
+    if: ${{ always() && (needs.plan.outputs.event == 'push' || needs.plan.outputs.event == 'night') && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -1021,11 +1040,21 @@ jobs:
           failed=$(gh api "repos/$r/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure") | "- [\(.name)](\(.html_url))"')
           # (main runs only its newest commit, so a run may hold several merges: those since the
           # last run that ran, each said on its pull request once)
-          prev=$(gh api "repos/$r/actions/workflows/build.yml/runs?branch=${GITHUB_REF_NAME//\//%2F}&per_page=30" --jq "[.workflow_runs[] | select(.id < $GITHUB_RUN_ID and (.event == \"push\" or .event == \"workflow_dispatch\") and .conclusion != \"cancelled\" and .conclusion != \"skipped\")][0].head_sha // empty" || true)
-          shas=$([ -n "$prev" ] && gh api "repos/$r/compare/$prev...$GITHUB_SHA" --jq '.commits[].sha' || echo "$GITHUB_SHA")
-          prs=$(for s in $shas; do gh api "repos/$r/commits/$s/pulls" --jq '.[0].number // empty' || true; done | sort -un)
-          held=$([ "$(wc -w <<< "$prs")" -lt 2 ] || printf ' This run holds the merges of%s (main builds only its newest commit): the one that broke it fixes it.' "$(printf ' #%s' $prs)")
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # (a night's: every merge since the last green night, in one call: a day holds hundreds of commits)
+            since=$(gh api "repos/$r/actions/workflows/build.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].created_at // empty' || true)
+            [ -n "$since" ] || since=$(date -u -d '1 day ago' +%FT%TZ)
+            prs=$(gh api "repos/$r/pulls?state=closed&base=$GITHUB_REF_NAME&sort=updated&direction=desc&per_page=100" --jq ".[] | select(.merged_at != null and .merged_at > \"$since\") | \"\(.merged_at) \(.number)\"" | sort | cut -d' ' -f2 || true)
+            why="its merges since the last green night"
+          else
+            prev=$(gh api "repos/$r/actions/workflows/build.yml/runs?branch=${GITHUB_REF_NAME//\//%2F}&per_page=30" --jq "[.workflow_runs[] | select(.id < $GITHUB_RUN_ID and (.event == \"push\" or .event == \"workflow_dispatch\") and .conclusion != \"cancelled\" and .conclusion != \"skipped\")][0].head_sha // empty" || true)
+            shas=$([ -n "$prev" ] && gh api "repos/$r/compare/$prev...$GITHUB_SHA" --jq '.commits[].sha' || echo "$GITHUB_SHA")
+            prs=$(for s in $shas; do gh api "repos/$r/commits/$s/pulls" --jq '.[0].number // empty' || true; done | sort -un)
+            why="main builds only its newest commit"
+          fi
+          held=$([ "$(wc -w <<< "$prs")" -lt 2 ] || printf ' This run holds the merges of%s (%s): the one that broke it fixes it.' "$(printf ' #%s' $prs)" "$why")
           body=$(printf "The build of %s on %s failed:\n\n%s\n\nThe lane that merged it fixes this next, before other work: a pull request merges on Linux's CI alone, and %s builds the other platforms.%s\n" "${GITHUB_SHA:0:7}" "$GITHUB_REF_NAME" "$failed" "$GITHUB_REF_NAME" "$held")
           echo "$body" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then prs=$(tail -1 <<< "$prs"); fi # (a day's merges are many: said on the newest, which names them all)
           for p in $prs; do gh api "repos/$r/issues/$p/comments" -f body="$body" > /dev/null && echo "Said on #$p."; done
           echo "::error title=$GITHUB_REF_NAME is red::$(tr '\n' ' ' <<< "$failed")"
