@@ -4422,7 +4422,7 @@ mod tests {
     #[tokio::test]
     async fn the_catalogs_unset_lists_hold_nothing() {
         let mut listed: Vec<(String, &str)> = UNSET.iter().map(|(column, table)| (column.to_string(), *table)).collect();
-        let named = |c: &String| ["options", "acl", "config"].iter().any(|end| c.ends_with(end));
+        let named = |c: &String| ["options", "acl", "config"].iter().any(|end| c.ends_with(end)) && c != "nspacl"; // (public's holds some: `PUBLIC_ACL`)
         let mut theirs: Vec<(String, &str)> = shapes().0.iter().flat_map(|(table, columns)| columns.iter().filter(|c| named(c)).map(move |c| (c.clone(), *table))).collect();
         listed.sort();
         theirs.sort();

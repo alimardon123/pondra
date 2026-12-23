@@ -363,7 +363,11 @@ mod dialect {
         for one in ["(SELECT 1)", "((SELECT 1))", "(SELECT 1) UNION (SELECT 2)", "(SELECT 1) ORDER BY 1 LIMIT 1"] {
             let with = format!("SELECT 1 IN ({one}), 1 IN ((SELECT 1), 2)");
             let text = parse(&with).0.unwrap()[0].to_string();
-            assert!(text.contains(&format!("IN ({one})")) && text.contains("IN ((SELECT 1), 2)"), "{text}");
+            assert!(text.contains(&format!("IN ({one})")) && text.contains("IN (coalesce((SELECT 1)), 2)"), "{text}");
+        }
+        // (and what generic reads as a list is left to it)
+        for list in ["((SELECT 1) + 1) * 2, 3", "(1, 2), (3, 4)", "(1), (SELECT 2)"] {
+            assert!(parse(&format!("SELECT 1 IN ({list})")).1.is_empty(), "{list}");
         }
     }
 

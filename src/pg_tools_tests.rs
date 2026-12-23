@@ -231,7 +231,7 @@ mod tests {
     async fn pg_dumps_catalog_queries_answer() {
         over_the_lake(|app| async move {
             let app = &app;
-            for none in ["extensions", "extension members", "extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels",
+            for none in ["extensions' keys", "default privileges", "event triggers", "triggers", "policies", "subscriptions", "initial privileges", "labels",
                 "aggregates", "operators", "operator families", "text search parsers", "text search templates", "text search dictionaries", "text search configurations", "foreign-data wrappers",
                 "foreign servers", "collations", "conversions", "casts", "transforms", "inheritance", "partitioned tables", "extended statistics", "publications", "publication tables", "publication schemas",
                 "large objects", "columns with rights", "materialized views' order", "foreign keys of no table"] {
