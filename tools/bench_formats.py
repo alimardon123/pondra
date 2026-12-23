@@ -209,3 +209,54 @@ def formats(name, bench):
         secs.append(s["secs"])
     bench.row(system, "commit, one row, a new process each", bench.per(total, NEW_PROCESSES), sum(secs) / NEW_PROCESSES,
               p50_ms=bench.pctl(secs, 50), p99_ms=bench.pctl(secs, 99))
+FORMATS["iceberg"] = r'''
+import sys
+import pyarrow as pa
+from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.exceptions import NamespaceAlreadyExistsError
+#--prelude--
+# pyiceberg's SqlCatalog: its catalog is a SQLite file outside the bucket (ARGS["catalog"]), so its requests are the
+# format's own: the table's metadata and manifests, data files, and the commits' metadata files, in the bucket. Its
+# FileIO is pyarrow's (pyiceberg's default), path-style, to the simulator. `count` is DataScan.count(), which the
+# manifests' record counts answer. `scan` is DataScan.to_arrow() with the query's columns and row_filter (pyiceberg's
+# expression syntax), so the library drops the files and the columns the query doesn't need; DuckDB then runs the SQL.
+CAT = SqlCatalog("bench", uri=f"sqlite:///{ARGS['catalog']}", warehouse="s3://lake/iceberg", **{
+    "s3.endpoint": f"http://127.0.0.1:{PORT}", "s3.access-key-id": "k", "s3.secret-access-key": "s", "s3.region": "us-east-1",
+    "s3.force-virtual-addressing": "false"})
+COLUMNS = {"group": ("k", "v"), "range": ("id", "v")}
+FILTERS = {"group": None, "range": "id >= 1000 AND id <= 2000"}
+
+
+def make(name):
+    try:
+        CAT.create_namespace("bench")
+    except NamespaceAlreadyExistsError:
+        pass
+    CAT.create_table(f"bench.{name}", schema=empty(name).schema)
+
+
+def load(tbl):
+    CAT.load_table("bench.t").append(tbl)
+
+
+def writer(name):
+    return CAT.load_table(f"bench.{name}")
+
+
+def commit(tb, i):
+    tb.append(one_row(i))
+    return tb
+
+
+def opener(name):
+    return CAT.load_table(f"bench.{name}")
+
+
+def count(tb):
+    return tb.scan().count()
+
+
+def scan(tb, q):
+    kw = {"row_filter": FILTERS[q]} if FILTERS[q] else {}
+    return tb.scan(selected_fields=COLUMNS[q], **kw).to_arrow()
+'''
