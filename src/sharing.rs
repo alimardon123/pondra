@@ -351,7 +351,8 @@ async fn files(app: &App, c: &Caller, t: &Shared, log: &dyn SharedVersion, delta
     let parts = match t.partitions.is_empty() {
         true => None,
         false => {
-            let meta = shared_entry(app, t).await?.unwrap_or_default();
+            // (its files then and now: any entry since the version's says the partition of each it still has)
+            let meta = crate::objects::table_entry(&app.lake, &t.table).await.map_err(internal)?.unwrap_or_default();
             Some(crate::shares::file_partitions(&app.lake, &meta).await.map_err(internal)?)
         }
     };

@@ -1673,7 +1673,13 @@ impl Making<'_> {
                 };
                 let v = seqs.iter().map(|(_, s)| *s).max().unwrap_or(1);
                 let earlier = seqs.iter().filter(|(_, s)| *s != v).map(|(p, s)| (self.lake.full(p), (*s, self.id(*s)))).collect();
-                let path = derived_name(&self.dir, &[key, self.here.as_bytes(), self.shape.as_bytes(), spec.to_string().as_bytes()], &format!("-m{content}.avro"));
+                // (an entry added by an engine's commit has its id until `TableMeta::named` lets the version go, then the commit's
+                // number: another manifest, whose length the list says, so another name)
+                let mut ids: Vec<(u64, i64)> = seqs.iter().map(|(_, s)| (*s, self.id(*s))).filter(|(s, id)| *id != *s as i64).collect();
+                (ids.sort_unstable(), ids.dedup());
+                let ids: String = ids.iter().map(|(s, id)| format!("\0{s}={id}")).collect();
+                let of = format!("{spec}{ids}");
+                let path = derived_name(&self.dir, &[key, self.here.as_bytes(), self.shape.as_bytes(), of.as_bytes()], &format!("-m{content}.avro"));
                 let (a, body, _) = manifest_of(self.lake, path, &self.schema, &self.layout, spec, &self.cols, (v, self.id(v)), &files, content, &earlier)?;
                 self.put(&a.path, body).await?;
                 out.push(a);
@@ -3372,6 +3378,23 @@ mod tests {
         lake.cat.commit(vec![(state_key("p", &VIEW), json(&kept))], &[]).await.unwrap();
         assert!(!is_published(&lake, "p").await.unwrap(), "an id alone: not published");
         assert_eq!(served(&lake, "p", &lake.table_meta("p").await.unwrap(), 0, false).await.unwrap()["metadata"]["table-uuid"].as_str(), Some(kept.uuid.as_str()), "the id it kept");
+    }
+
+    /// A manifest made of a record's files is named for its entries' snapshot ids too: the id an engine's commit gave its
+    /// version is the commit's number once that version is let go, and the manifest another, of another length.
+    #[tokio::test]
+    async fn a_manifest_is_named_for_the_ids_it_holds() {
+        let lake = Lake::open(&format!("memory://named-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into())], ..Default::default() });
+        let files = [DataFile { path: "data/t/data/f.parquet".into(), rows: 3, bytes: 100, since: 9, ..Default::default() }];
+        let avro = async |c: u64| {
+            let (layout, named) = (Layout::of(&meta), vec![crate::stamps::Name { c, id: 1 << 60, summary: Default::default() }]);
+            let mk = Making { lake: &lake, dir: "data/t/metadata".into(), here: lake.full("data/t"), shape: String::new(), schema: schema_of(fields(&meta).unwrap(), &layout), layout, cols: columns(&meta), write: false, named, there: HashSet::new() };
+            mk.avros(b"m", &files).await.unwrap().remove(0)
+        };
+        let (engines, ours, other) = (avro(9).await, avro(8).await, avro(7).await);
+        assert!(engines.path != ours.path && engines.bytes != ours.bytes, "{} {}", engines.bytes, ours.bytes);
+        assert_eq!(ours.path, other.path, "a version none of its entries is of changes nothing");
     }
 
     /// A scan's filter prunes files only by what a file's range decides the same way for Iceberg as for SQL: an AND's
