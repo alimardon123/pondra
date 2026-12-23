@@ -126,7 +126,8 @@ impl Named {
         if !any_step(input, &mut |p| redrawn(p).unwrap_or(true)) {
             return Ok(false);
         }
-        let working = any_step(input, &mut |p| matches!(p, LogicalPlan::TableScan(s) if self.recursive.contains(s.table_name.table())));
+        let whole = recursive_names(input); // (a recursive query that is in `input` whole reads its working table there: no matter)
+        let working = any_step(input, &mut |p| matches!(p, LogicalPlan::TableScan(s) if self.recursive.contains(s.table_name.table()) && !whole.contains(s.table_name.table())));
         Ok(!working && open(input)?.is_empty())
     }
 
@@ -157,6 +158,18 @@ impl Named {
         })?
         .data)
     }
+}
+
+/// The names of the recursive queries in `plan`.
+fn recursive_names(plan: &LogicalPlan) -> HashSet<String> {
+    let mut names = HashSet::new();
+    any_step(plan, &mut |p| {
+        if let LogicalPlan::RecursiveQuery(r) = p {
+            names.insert(r.name.clone());
+        }
+        false
+    });
+    names
 }
 
 /// `plan` (a WITH query named more than once) held once: one `Once` over the whole of it when a step calls a volatile
@@ -193,14 +206,7 @@ pub(crate) fn marked(plan: LogicalPlan) -> Result<LogicalPlan> {
     if !uses.values().any(|&n| n >= 2) {
         return Ok(plan);
     }
-    let mut recursive = HashSet::new();
-    any_step(&plan, &mut |p| {
-        if let LogicalPlan::RecursiveQuery(r) = p {
-            recursive.insert(r.name.clone());
-        }
-        false
-    });
-    let out = Named { uses, recursive, held: HashMap::new() }.rewrite(plan)?;
+    let out = Named { uses, recursive: recursive_names(&plan), held: HashMap::new() }.rewrite(plan)?;
     drop(keep);
     Ok(out)
 }
@@ -353,6 +359,7 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Array, Int64Array};
     use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::DataFusionError;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -366,7 +373,8 @@ mod tests {
 
     /// The one number a query answers (a count).
     async fn count(ctx: &SessionContext, sql: &str) -> Result<i64> {
-        let batches = crate::engine::sql(ctx, sql).await?.collect().await?; // (with the engine's passes, which hold the query)
+        let read = crate::engine::sql(ctx, sql).await.map_err(|e| DataFusionError::External(e.into()))?; // (with the engine's passes, which hold the query)
+        let batches = read.collect().await?;
         let column = batches[0].column(0);
         Ok(column.as_any().downcast_ref::<Int64Array>().expect("a count").value(0))
     }
@@ -388,6 +396,7 @@ mod tests {
             ("WITH q AS (SELECT u, random() x FROM o) SELECT count(*) FROM q a JOIN q b USING (u) WHERE (SELECT max(k) FROM i) < 100", 100),
             ("WITH q AS (SELECT u, random() x FROM o LIMIT 5) SELECT count(*) FROM (SELECT * FROM q UNION SELECT * FROM q)", 5),
             ("WITH q AS (SELECT u, random() x FROM o), r AS (SELECT u, x FROM q) SELECT count(*) FROM r a JOIN r b ON a.u = b.u WHERE a.x = b.x", 100),
+            ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5), q AS (SELECT n, random() x FROM r) SELECT count(*) FROM q a JOIN q b USING (n, x)", 5),
             ("SELECT count(*) FROM (WITH q AS (SELECT u, random() x FROM o) SELECT * FROM q) a JOIN (WITH q AS (SELECT u, random() x FROM o) SELECT * FROM q) b ON a.x = b.x", 0),
         ];
         for (sql, wanted) in cases {
