@@ -19,7 +19,7 @@
 //! Bytes are `BINARY` columns: `byte_length`, `sha256`, `md5`, `encode(…, 'base64')`, `decode`
 //! and `substr` (`engine.rs`: DataFusion's own takes only text) work on them.
 use crate::lake_files::{self, under_files, Filed};
-use crate::store::{Changed, Lake};
+use crate::store::{missing, Changed, Lake};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::catalog::{MemTable, Session, TableFunctionImpl, TableProvider};
@@ -109,7 +109,7 @@ impl TableProvider for Files {
     }
 }
 
-/// `file_read(path)`: an object's bytes (null if it isn't there).
+/// `file_read(path)`: an object's bytes (null if it isn't there, or is over `BIGGEST`).
 #[derive(Debug)]
 struct FileRead {
     lake: std::sync::Weak<Lake>, // (as `Listing`)
@@ -146,8 +146,11 @@ impl AsyncScalarUDFImpl for FileRead {
                 return anyhow::Ok(None);
             }
             let path = under_files(paths.value(i))?; // (a path the workspace keeps is refused, not read as a missing file)
-            let bytes = lake.object(&path).await.ok();
-            anyhow::Ok(bytes.filter(|b| b.len() <= BIGGEST))
+            match lake.object(&path).await {
+                Ok(bytes) => Ok(Some(bytes).filter(|b| b.len() <= BIGGEST)),
+                Err(e) if missing(&e) => Ok(None),
+                Err(e) => Err(e.context(format!("file_read: {path}"))), // (a bucket that fails is no file that isn't there: 12-22)
+            }
         };
         let bytes: Vec<_> = futures::stream::iter((0..paths.len()).map(read)).buffered(FETCHES).try_collect().await.map_err(refusal)?;
         let mut out = BinaryBuilder::new();
@@ -235,7 +238,7 @@ pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, 
     };
     let (body, tag) = match found {
         Ok(found) => found,
-        Err(e) if e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) => {
+        Err(e) if missing(&e) => {
             return Ok(Filed::text(404, lake_files::not_found(&path)));
         }
         Err(e) => return Err(e),
@@ -275,7 +278,7 @@ pub async fn remove(lake: &Lake, path: &str, by: &str) -> anyhow::Result<Filed> 
             crate::file_uses::removed(lake, &path).await;
             Ok(Filed::json(serde_json::json!({"removed": path})))
         }
-        Err(e) if e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. })) => {
+        Err(e) if missing(&e) => {
             Ok(Filed::text(404, lake_files::not_found(&path)))
         }
         Err(e) => Err(e),
@@ -474,8 +477,7 @@ pub async fn deleted(lake: &Lake) -> anyhow::Result<Vec<Deleted>> {
         let file = format!("files/{path}");
         let (there, note) = futures::join!(lake.version(&file), async { lake.store.get(&at).await?.bytes().await });
         // (gone only where the store says so: a request that failed says nothing, and a file's versions go by this)
-        let gone = |e: &anyhow::Error| e.downcast_ref::<object_store::Error>().is_some_and(|e| matches!(e, object_store::Error::NotFound { .. }));
-        if !there.as_ref().is_err_and(gone) {
+        if !there.as_ref().is_err_and(missing) {
             return None;
         }
         let note: Deletion = match note.map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
@@ -572,6 +574,33 @@ mod tests {
         let (at, bytes) = (format!("files/{path}"), bytes::Bytes::from_static(bytes));
         lake.store.put(&object_store::path::Path::from(at.as_str()), bytes.clone().into()).await.unwrap();
         keep(lake, &at, &bytes, "tester").await.unwrap();
+    }
+
+    /// `file_read` of a file that isn't there is NULL; of one its store can't read, the statement's error: a `CREATE TABLE … AS`
+    /// over a bucket that failed once kept the NULLs (12-22).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_its_store_cannot_read_is_an_error_and_no_null() {
+        let dir = std::env::temp_dir().join(format!("pondra-unread-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::write(dir.join("files/a.txt"), "one").unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("files/loop")).unwrap(); // (a link to itself: there, and no one can open it)
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let read = |path: &'static str| {
+            let lake = lake.clone();
+            async move {
+                let sql = format!("SELECT file_read(p) IS NULL AS gone FROM (VALUES ('{path}')) AS v(p)");
+                let ctx = crate::query::session_for(&lake, &sql, "", None, &crate::rights::Scope::everything()).await?;
+                let rows = crate::engine::sql(&ctx, &sql).await?.collect().await?;
+                anyhow::Ok(rows[0].column(0).as_boolean().value(0))
+            }
+        };
+        assert!(!read("a.txt").await.unwrap());
+        assert!(read("none.txt").await.unwrap());
+        assert!(read("a.txt/b").await.unwrap());
+        assert!(format!("{:#}", read("loop").await.unwrap_err()).contains("files/loop"));
+        lake.cat.close().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
