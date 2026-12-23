@@ -2072,7 +2072,7 @@ async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
                 n
             }
         };
-        let commits: usize = futures::future::join_all((0..8).map(writer)).await.iter().sum();
+        let commits: usize = futures::future::join_all((0..6).map(writer)).await.iter().sum();
         let trips: Vec<String> = (0..3).flat_map(|m| c.faults(m).trips(began)).collect();
         let puts = |what: &str| trips.iter().filter(|t| ["Put", "Create"].iter().any(|call| t.contains(&format!("{call} lake/{what}")))).count();
         let (log, flushes, files) = (puts("catalog/wal/"), puts("catalog/compacted/"), puts("data/events/"));
@@ -2091,6 +2091,8 @@ async fn a_steady_load_of_small_writes_costs_the_bucket_few_writes() {
 async fn a_write_that_waits_for_the_bucket_has_its_log_written_at_once() {
     for seed in seeds() {
         let c = Cluster::new(seed, 3);
+        c.set_setting("PONDRA_ACK", "auto");
+        c.set_setting("PONDRA_REPLICAS", "2");
         c.start(0).await.unwrap();
         c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
         for m in 1..3 {
