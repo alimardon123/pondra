@@ -677,12 +677,24 @@ fn reserved(o: Outcome) -> Result<Reserved> {
 /// `rows` new row ids for rows this process stamps (a new block from `to` when its own runs out: a leader's own costs no
 /// commit, `Sequencer::block`). For no rows it only asks for a block where none is held, so that the rows to come find one: a guest
 /// that follows its leader in a bucket asks as it starts (`Node::start`), and the block's commit goes in beside its statement.
+/// Who comes while a block is asked for waits for it: one of its own would be a commit more, after that one. Where none came, each
+/// asks for itself.
 pub async fn ids(lake: &Lake, to: &To, rows: u64) -> Result<i64> {
-    let block = async || match to {
-        To::Local(seq) => seq.block().await,
-        To::Leader(..) => to.block().await,
-    };
-    lake.ids.first(rows, block).await
+    let mut waited = false;
+    loop {
+        if let Some(first) = lake.ids.take(rows) {
+            return Ok(first);
+        }
+        let asks = lake.ids.asked.try_lock();
+        if asks.is_err() && !std::mem::replace(&mut waited, true) {
+            drop(lake.ids.asked.lock().await);
+            continue;
+        }
+        lake.ids.refill(match to {
+            To::Local(seq) => seq.block().await?,
+            To::Leader(..) => to.block().await?,
+        });
+    }
 }
 
 /// Every row of these appends with its `_row_id`, as they go into the log (`sys.rs`).
@@ -2463,6 +2475,24 @@ mod tests {
 
     /// A program folds its lake's log into the store as it stops, once the log is long (`Catalog::checkpoint_last`): a lake that
     /// only short programs use has no node to do it. A short log stays as it is.
+    /// Rows that come while a block of row ids is asked for take theirs from that block, not from one of their own each. Where no
+    /// block comes, each asks for itself and says why.
+    #[tokio::test]
+    async fn rows_wait_for_the_block_of_ids_already_asked_for() -> Result<()> {
+        let url = format!("memory://ids-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let gone = To::leader(&lake, "127.0.0.1:1".into());
+        let (a, b) = tokio::join!(ids(&lake, &gone, 1), ids(&lake, &gone, 1));
+        assert!(a.is_err() && b.is_err(), "no leader, no block");
+        let to = To::Local(Sequencer::start(lake.clone(), None).await?);
+        let (none, three, two) = tokio::join!(ids(&lake, &to, 0), ids(&lake, &to, 3), ids(&lake, &to, 2));
+        let (none, three, two) = (none?, three?, two?);
+        assert!(none >> 32 == three >> 32 && three >> 32 == two >> 32 && three != two, "one block for all: {none} {three} {two}");
+        lake.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
     /// A node that is leaving sends its own lines to its leader as `later`: nobody waits for them, so the leader answers once they are
     /// queued. A user's rows it sends are still answered once committed, and a flush sent twice lands once. Nothing is left unseen.
     #[tokio::test]
