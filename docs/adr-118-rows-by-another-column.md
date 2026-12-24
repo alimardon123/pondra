@@ -1,6 +1,6 @@
 # ADR-118: rows asked for by another column than the key
 
-**Date:** 2026-12-24 · **Status:** built · **Builds on:** ADR-036 (a key lookup with no planning), ADR-083 (columns held in memory)
+**Date:** 2026-12-24 · **Status:** built · **Builds on:** ADR-036 (a key lookup with no planning), ADR-091 (memory holds what is read)
 
 ## Context
 
@@ -34,7 +34,21 @@ whose stored order isn't its values', a log longer than the node keeps whole.
 
 ## Consequences
 
-NUMBERS
+- One client on a 4-core machine, pgbench's simple mode, a table of orders with ten to a customer, ms a statement (two programs up at once, asked in turns):
+
+  | | Before | After |
+  |---|---|---|
+  | `… WHERE cu = 77 ORDER BY id DESC LIMIT 10`, 50,000 rows | 2.36 | 0.26 |
+  | `count(*) … WHERE cu = 77` | 1.87 | 0.12 |
+  | `… WHERE code = 'c77' ORDER BY id` (a text) | 2.04 | 0.15 |
+  | the first, with 200 one-row INSERTs a second beside it | 20.5 | 0.90 |
+  | the first, 1,000,000 rows | 4.05 | 1.44 |
+  | the first, 4,000,000 rows | 6.48 | 4.10 |
+  | the very same statement again | 0.20 | 0.21 |
+  | one that finds a third of the table, a sum over it | 5.21, 2.39 | 5.17, 2.35 |
+  | that sum, with the 200 INSERTs a second | 21.1 | 9.1 |
+
+- The time grows with the table where a Postgres index's doesn't: past some millions of rows a plan's many cores do as well, and the look leaves them to it.
 
 - Tests: `a_point_by_another_column_answers_what_the_plan_answers` (each statement's look against its plan, through writes, deletes and files), `a_point_by_another_column_takes_the_orders_and_counts_it_can_answer`,
   `a_point_by_another_column_is_the_plans_for_a_capped_filtered_or_changing_reader`, `tests/forms/by_column.slt` (Postgres 16's answers).
