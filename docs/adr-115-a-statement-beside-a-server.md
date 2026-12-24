@@ -33,4 +33,16 @@ A server killed in the moment between queueing a line and its commit loses that 
 
 ## Consequences
 
-NUMBERS
+- `pondra sql` beside a running server (197 ms a write, 100 ms a read, simulated; the median of five, the requests of the server and the statement together):
+
+  | | Before | After |
+  |---|---|---|
+  | a read, idle server | 1.60 s, 53 requests | 0.49 s, 24 requests |
+  | an INSERT of one row, idle server | 1.75 s, 32 requests | 0.93 s, 33 requests |
+  | a read, server under four writers | 2.14 s | 0.58 s |
+  | an INSERT of one row, server under four writers | 2.73 s | 1.36 s |
+
+- What is left of the INSERT: 0.2 s to look for a server, 0.2 s to read the catalog after it (read once beside the look too, and dropped: on the list for later), a commit for its block of row ids and its own.
+- Tests: `a_guest_beside_a_leader_reads_its_snapshot_and_log_not_the_stores_files`, `a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them`,
+  `the_snapshots_reader_moves_on_by_ahead_and_by_its_task_once_polled`, `a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit`,
+  `rows_wait_for_the_block_of_ids_already_asked_for`.
