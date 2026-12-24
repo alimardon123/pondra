@@ -118,12 +118,12 @@ export function settings(section) {
 
 // ------------------------------------------------------------------ signing in: a token, or a user's name and password
 let asking = false;
-/** The sign-in dialog, saying why it is asked for. */
-export function askToken(why) {
+/** The sign-in dialog, saying why it is asked for, if the page asks and not the person. */
+export function askToken(why = '') {
   const d = $('#tokenDlg');
   if (d.open) return;
   if (!asking) { asking = true; d.addEventListener('close', signedIn); }
-  $('#tokenWhy').textContent = `${why}; or a user's name and password. It is kept in this browser only.`;
+  $('#tokenWhy').textContent = why;
   $('#tokenIn').value = store.get('pondra.user') ? '' : store.get('pondra.token') || '';
   $('#userIn').value = store.get('pondra.user') || '';
   d.returnValue = '';
@@ -144,7 +144,7 @@ async function signedIn() {
   const v = $('#tokenDlg').returnValue, user = $('#userIn').value.trim(), secret = $('#tokenIn').value.trim();
   if (v === 'clear') { store.set('pondra.token', null); store.set('pondra.user', null); }
   else if (v !== 'ok' || !secret) return;
-  else if (!user) { store.set('pondra.token', secret); store.set('pondra.user', null); }
+  else if (!user || secret.startsWith('pt_')) { store.set('pondra.token', secret); store.set('pondra.user', null); } // (a user's token beside a name: it is no password, which `/login` refused it as, and says whose it is itself)
   else {
     // (a user: a session for it, which the node signs: `POST /login`)
     const r = await fetch(new URL('login', location.href), { method: 'POST', body: JSON.stringify({ user, password: secret }) });

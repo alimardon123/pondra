@@ -65,7 +65,7 @@ Before you write a query, look at what is there, and read what the owners wrote 
   - **view**: a stored query.
 - `about` (MCP), or `COMMENT ON TABLE` and `COMMENT ON COLUMN`, is what the owner wrote of a table or a column. Read it:
   it says, for example, that each row is one change to a key rather than the key's current row, or what a code means.
-- `DESCRIBE t` gives a table's columns and their types.
+- `DESCRIBE t` gives a table's columns: each one's type, whether it takes a null, its key (`PRI`, `UNI`) and its default.
 - `values` (MCP) shows how a value is written. Give it a column and some of the value's text, and it lists the values that match, in any case: 'acme' finds 'ACME Corp.'. Use it before you filter on a value.
 - Before you trust a table, check its health: `health` (MCP), or `SELECT * FROM pondra.health WHERE table_name = 'orders'`. It gives a row per fact (its newest write, each check and the rows that broke it, what looks unusual now, its tags), each with `ok` and `next_action`, a query that shows the rows behind it.
 - Before you use a number, describe it: `describe` (MCP), or `SELECT * FROM pondra.describe('sales.revenue')`. It gives the measure's expression and what it means, its view's tags, the tables the view reads, and how current the view is.

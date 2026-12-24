@@ -44,9 +44,10 @@
 <footer id="statusbar"><div id="stl"></div><div id="str"></div></footer>
 <dialog id="tokenDlg"><form method="dialog">
   <h3>Sign in</h3>
-  <p id="tokenWhy">The token this node was started with. It is kept in this browser only.</p>
+  <p id="tokenWhy"></p>
+  <p>A user's name and password, or a token: a user's, or one this node was started with (--admin-token, --write-token or --read-token). It is kept in this browser only.</p>
   <div id="ssoIn"></div>
-  <input id="userIn" autocomplete="username" spellcheck="false" placeholder="user name (none: a token)" aria-label="User name">
+  <input id="userIn" autocomplete="username" spellcheck="false" placeholder="user name (a token needs none)" aria-label="User name">
   <input id="tokenIn" type="password" autocomplete="current-password" spellcheck="false" placeholder="password, or a token" aria-label="Password or token">
   <div class="acts"><button class="btn primary" value="ok">Sign in</button><button class="btn" value="cancel">Cancel</button><button class="btn" value="clear">Forget it</button></div>
 </form></dialog>
