@@ -8,7 +8,7 @@ set -euo pipefail
 how=$1
 shift
 case $how in
-  count) export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate" ;;
+  count) export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-generate=${TMPDIR:-/tmp}/pondra-counts" ;;  # (where a program says nothing else: train.py does)
   use)
     profile=$(realpath "$1")
     shift
