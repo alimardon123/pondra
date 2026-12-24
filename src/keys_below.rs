@@ -62,6 +62,7 @@
 //! side ended first (found by `tools/random_sql.py`). `TypedNulls`, before the joins' sides are picked, gives such a
 //! key a type, BOOLEAN, on both sides: its nulls are then stored, and the join matches as it did.
 
+use crate::first_rows::FirstRowsExec;
 use crate::in_turn::{Kept, Term};
 use crate::unread::{Rows, Unread};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -459,6 +460,9 @@ fn under_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Execu
         let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(a.input().clone(), vec![]));
         return Ok(Some(replace_children_if_necessary(plan.clone(), vec![keys])?));
     }
+    if let Some(first) = plan.downcast_ref::<FirstRowsExec>().filter(|f| f.whole()) {
+        return under_partial(plan, first.children()[0]);
+    }
     if !passes(plan) {
         return Ok(None);
     }
@@ -503,13 +507,16 @@ fn conditions(e: &Arc<dyn PhysicalExpr>) -> usize {
     }
 }
 
-/// A final aggregate `plan` with a `KeysExec` under its partial step, which `input` reaches through exchanges.
+/// A final aggregate `plan` (or the last step of a group's first row) with a `KeysExec` under its partial step, which `input`
+/// reaches through exchanges.
 fn under_partial(plan: &Arc<dyn ExecutionPlan>, input: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let below = if let Some(a) = input.downcast_ref::<AggregateExec>() {
-        if a.mode() != &AggregateMode::Partial || a.input().is::<KeysExec>() {
+    let partial = input.downcast_ref::<AggregateExec>().map(|a| a.mode() == &AggregateMode::Partial).or_else(|| input.downcast_ref::<FirstRowsExec>().map(|f| !f.whole()));
+    let below = if let Some(partial) = partial {
+        let rows = input.children()[0];
+        if !partial || rows.is::<KeysExec>() {
             return Ok(None);
         }
-        let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(a.input().clone(), vec![]));
+        let keys: Arc<dyn ExecutionPlan> = Arc::new(KeysExec::new(rows.clone(), vec![]));
         replace_children_if_necessary(input.clone(), vec![keys])?
     } else if input.is::<RepartitionExec>() || input.is::<CoalescePartitionsExec>() {
         let [child] = input.children()[..] else { return Ok(None) };

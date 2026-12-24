@@ -282,6 +282,9 @@ numbers_in_turn engine
 numbers_in_order engine
 oom engine
 checked engine
+first_rows engine
+moment_text engine
+decimal_sums engine
 undecided engine
 optimize engine
 or_ranges engine
@@ -312,6 +315,7 @@ runs engine
 script engine
 seq engine
 serve engine
+forms engine
 served engine
 set engine
 set_all engine

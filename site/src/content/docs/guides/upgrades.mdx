@@ -123,7 +123,13 @@ time while it takes writes. What follows is what you may have to change.
   value like `01234` is text.
 - MySQL's codes in `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) now read
   as those databases read them. 0.33 answered both wrongly.
-- **Whole-number arithmetic refuses to overflow** (22003): `+`, `-`, `*` and `sum` of BIGINTs no longer wrap round.
+- **Arithmetic refuses to overflow** (22003): `+`, `-`, `*` and `sum` of BIGINTs no longer wrap round, nor do those of DECIMALs
+  past 38 digits.
+- **A quoted number beside a `DECIMAL` is the number it writes**, as in Postgres: `price = '1.005'` finds no row of a
+  `DECIMAL(10, 2)` column, where 0.33 rounded it to the column's places and found 1.01, in an `UPDATE` and a `DELETE` too.
+- **A `BYTEA` written as text is Postgres's `\x` and its hex**, where 0.33 gave the bytes read as letters:
+  `CAST(file_read(path) AS VARCHAR)` is now that hex, and `decode(file_read(path))` is the text. Make again a materialized
+  view that casts bytes to text.
 - **`FLOAT` is 8 bytes**, as in Postgres; `REAL` stays 4. Columns already made keep their type.
 - **A `TIMESTAMPTZ` is read and written in the session's time zone**, as in Postgres. A session that sets none is in
   UTC, as before.
