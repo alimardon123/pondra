@@ -15271,7 +15271,7 @@ mod tests {
             for sql in ["SELECT * FROM kv WHERE id = 1 FOR UPDATE", "SELECT kv.id, kv.c FROM kv WHERE kv.id = 1 FOR UPDATE NOWAIT", "SELECT \"kv\".* FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1 FOR UPDATE"] {
                 let stmts = crate::parsed::once(sql).unwrap();
                 let datafusion::sql::sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!("{sql}: a query") };
-                let (p, key) = in_named(&app, "s", crate::txn::locked_key(&app.lake, q, "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
+                let (p, key) = in_named(&app, "s", crate::txn::locked_key(&app.lake, crate::txn::locking_one(q).as_deref(), "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
                 assert_eq!((p.table.as_str(), key), ("kv", vec!["1".to_string()]), "{sql}");
             }
             in_session(&app, "s", "ROLLBACK").await.unwrap();
@@ -19624,6 +19624,52 @@ mod tests {
                     }
                     run("DROP TABLE t").await;
                 }
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A statement of one key that waited for the key's lock reads the table as it is then (invariant 554): its row went into a file
+    /// and out of the log meanwhile, or the transaction that held the lock altered the table. It answered with no row, and changed
+    /// none, or by the columns there were before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_of_one_key_reads_the_table_as_it_is_once_its_lock_is_granted() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let (of_one, all) = ("SELECT * FROM t WHERE id = 1 FOR UPDATE", "SELECT * FROM t");
+            for (holds, waits, answers, left) in [
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", of_one, "1 | 10", "1 | 10"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", of_one, "1 | 11", "1 | 11"),
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 | 15"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "16", "1 | 16"),
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "DELETE FROM t WHERE id = 1 RETURNING v", "10", ""),
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "INSERT INTO t VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v RETURNING v", "13", "1 | 13"),
+                ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", of_one, "1 | 10 | 7", "1 | 10 | 7"),
+                ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 | 15 | 7"),
+            ] {
+                let what = format!("{waits}, behind {holds}");
+                let ask = |session: &'static str, sql: &'static str| {
+                    let app = &app;
+                    async move { in_session_rows(app, session, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+                };
+                for sql in ["CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO t VALUES (1, 10)", "BEGIN"] {
+                    ask("holds", sql).await;
+                }
+                // (altered in a transaction that holds the row's lock too)
+                ask("holds", "SELECT 1 FROM t WHERE id = 1 FOR UPDATE").await;
+                ask("holds", holds).await;
+                ask("waits", "BEGIN").await;
+                let release = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // (the other waits by now)
+                    forget_the_log(&app).await;
+                    ask("holds", "COMMIT").await;
+                };
+                let (got, ()) = tokio::join!(ask("waits", waits), release);
+                assert_eq!(got, answers, "{what}");
+                ask("waits", "COMMIT").await;
+                assert_eq!(ask("waits", all).await, left, "{what}");
+                ask("holds", "DROP TABLE t").await;
             }
             marks.abort();
         }

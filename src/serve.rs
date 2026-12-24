@@ -26,7 +26,7 @@ pub struct Groups {
 
 /// What a lookup keeps of a file: a block decoded (`block`), the pages of a big block's key columns that its keys are in
 /// (`Keys`: by block and the page's first row, `paged_hits`), or the rows read around a key in a block too big to keep
-/// whole (`row_at`, `SLAB`), by block and first place.
+/// whole (`rows_at`, `SLAB`), by block and first place.
 #[derive(Hash, PartialEq, Eq)]
 enum Held {
     Block(String, usize),
@@ -209,7 +209,7 @@ impl Said {
             if cast.is_some_and(|cast| !cast.keeps(&v)) {
                 return None;
             }
-            out.push(spelled(meta, c, v));
+            out.push(spelled(meta, c, v)?);
         }
         Some(())
     }
@@ -453,7 +453,7 @@ fn by_form(lake: &Lake, forms: &PointForms, form: &str, lits: &[&str], now: u64)
         return None;
     }
     let mut slots = slots.iter();
-    let mut value = |k: &str| Some(Said::Is(spelled(&p.meta, k, lits.get(*slots.next()?)?.to_string())));
+    let mut value = |k: &str| Some(Said::Is(spelled(&p.meta, k, lits.get(*slots.next()?)?.to_string())?));
     let key = p.meta.key.iter().zip(&p.key).map(|(k, said)| said.iter().map(|_| value(k)).collect()).collect::<Option<_>>()?;
     Some(Arc::new(Point { key, ..p.as_ref().clone() }))
 }
@@ -470,7 +470,9 @@ fn key_slots(p: &Point, lits: &[&str]) -> Option<Vec<usize>> {
     for (k, said) in p.meta.key.iter().zip(&p.key) {
         let mut at: HashMap<String, Option<usize>> = HashMap::new(); // (None: two literals of one value)
         for (j, l) in lits.iter().enumerate() {
-            at.entry(spelled(&p.meta, k, l.to_string())).and_modify(|j| *j = None).or_insert(Some(j));
+            if let Some(l) = spelled(&p.meta, k, l.to_string()) {
+                at.entry(l).and_modify(|j| *j = None).or_insert(Some(j));
+            }
         }
         for v in said {
             let Said::Is(v) = v else { return None };
@@ -727,12 +729,13 @@ fn numeral(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64
     use datafusion::sql::sqlparser::ast::{Expr, SelectItem, Value};
     let (e, name) = match items {
         [SelectItem::UnnamedExpr(e)] => (e, None),
-        [SelectItem::ExprWithAlias { expr, alias }] => (expr, Some(crate::text::ident(alias))),
+        [SelectItem::ExprWithAlias { expr, alias }] => (expr, Some(alias)),
         _ => return None,
     };
     match e {
         Expr::Value(v) => match &v.value {
-            Value::Number(n, false) => Some((n.parse().ok()?, name)),
+            // (a name that begins where the number ends is the rest of it: `1_000`, `0b11`)
+            Value::Number(n, false) if name.is_none_or(|name| name.span.start != v.span.end) => Some((n.parse().ok()?, name.map(crate::text::ident))),
             _ => None,
         },
         _ => None,
@@ -858,7 +861,7 @@ fn value(meta: &TableMeta, c: &str, e: &datafusion::sql::sqlparser::ast::Expr, e
         _ => return None,
     };
     // (a uuid key written another way Postgres takes, `'A0EE…'`, is looked up as the column holds it)
-    cast.map_or(true, |cast| cast.keeps(&v)).then(|| Said::Is(spelled(meta, c, v)))
+    cast.map_or(true, |cast| cast.keeps(&v)).then(|| spelled(meta, c, v).map(Said::Is)).flatten()
 }
 
 /// The whole number a constant `e` comes to: whole-number literals with unary `-` and `+`, `+`, `-` and `*`, in parentheses or
@@ -886,13 +889,14 @@ fn folded(e: &datafusion::sql::sqlparser::ast::Expr) -> Option<i64> {
 }
 
 /// A key column's value as the column holds it: a uuid written another way Postgres takes (`'A0EE…'`), as its own; a jsonb
-/// key as `jsonb_order::key_text` spells it, so its text matches the one the column stores.
-pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> String {
-    match meta.col(column).and_then(|c| c.held.as_deref()) {
+/// key as `jsonb_order::key_text` spells it, so its text matches the one the column stores. None: a jsonb
+/// key that is no JSON, which SQL refuses.
+pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> Option<String> {
+    Some(match meta.col(column).and_then(|c| c.held.as_deref()) {
         Some("uuid") => crate::pg_casts::uuid_spelled(&v).unwrap_or(v),
-        Some("jsonb") => crate::jsonb_order::key_text(&v).unwrap_or(v),
+        Some("jsonb") => crate::jsonb_order::key_text(&v)?,
         _ => v,
-    }
+    })
 }
 
 /// The key a write's `WHERE` names on `meta`'s table, `name` in the lake, as a key lookup's (`point`) would: from the condition alone, with
@@ -967,7 +971,7 @@ enum Source {
 /// A key's newest row: the whole batch it is in (a clone, sharing its columns), its place in that batch, and what it is.
 enum Hit {
     Log { rows: RecordBatch, i: usize, n: u64, b: usize, ms: u64 }, // (a segment's batch, the row, the segment, its batch, its commit's ms)
-    File { rows: RecordBatch, i: usize, from: Source },             // (a cached block, or `row_at`'s one-row batch with i = 0)
+    File { rows: RecordBatch, i: usize, from: Source },             // (a cached block, or `rows_at`'s one-row batch with i = 0)
 }
 
 impl Hit {
@@ -1278,12 +1282,10 @@ async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[S
                 continue;
             }
             let (batch, sorted, whole) = block(lake, f, index.as_ref(), g, &names, &s).await?;
-            for (&j, found) in js.iter().zip(last_matches(&batch, sorted, &names, keys, &js)?) {
-                let Some(i) = found else { continue };
-                out[j] = Some(match whole {
-                    true => Hit::File { rows: batch.clone(), i, from: Source::Block(fi, g) },
-                    false => Hit::File { rows: row_at(lake, f, index.as_ref(), g, i, &s).await?, i: 0, from: Source::Row(j) }, // (a big block's key alone is kept: its row is read by its place)
-                });
+            let found: Vec<(usize, usize)> = js.iter().zip(last_matches(&batch, sorted, &names, keys, &js)?).filter_map(|(&j, i)| Some((j, i?))).collect();
+            match whole {
+                true => found.into_iter().for_each(|(j, i)| out[j] = Some(Hit::File { rows: batch.clone(), i, from: Source::Block(fi, g) })),
+                false => rows_at(lake, f, index.as_ref(), g, &found, &s, out).await?, // (a big block's key alone is kept: its rows are read by their places)
             }
         }
         pending.retain(|&j| out[j].is_none());
@@ -1293,7 +1295,7 @@ async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[S
 
 /// The keys `js` of a big block (`g`, past `WHOLE`, not kept whole) found through its pages, as the index says which hold
 /// them (`pages_holding`): the pages none of them has kept are read together, each key searches its own pages newest
-/// first, and its row is read by its place (`row_at`). False, with nothing found, when the index can't say which pages hold
+/// first, and their rows are read by their places (`rows_at`). False, with nothing found, when the index can't say which pages hold
 /// a key or the pages are over a quarter of the block (an unsorted file): the caller reads the block's keys whole instead,
 /// which is cheaper then.
 #[allow(clippy::too_many_arguments)]
@@ -1329,16 +1331,18 @@ async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize,
             at += n;
         }
     }
+    let mut found = vec![];
     for (&j, pages) in js.iter().zip(&holding) {
         // (a later page holds later rows, so the first match from the last page is the newest)
         for &(first, n) in pages.iter().rev() {
             let (page, sorted) = key_page(lake, f, index, g, (first, n), names, s).await?;
             if let Some(r) = last_matches(&page, sorted, names, keys, &[j])?.pop().flatten() {
-                out[j] = Some(Hit::File { rows: row_at(lake, f, index, g, first + r, s).await?, i: 0, from: Source::Row(j) });
+                found.push((j, first + r));
                 break;
             }
         }
     }
+    rows_at(lake, f, index, g, &found, s, out).await?;
     Ok(true)
 }
 
@@ -1374,7 +1378,7 @@ async fn newest_in_files(lake: &Lake, meta: &TableMeta, key: &[ScalarValue]) -> 
 }
 
 /// A block a lookup keeps whole, decoded, at most (about): one bigger is kept as its key alone, and the row a lookup finds
-/// in it is read by its place with the rows around it (`row_at`, `BlockIndex::read_rows`: Parquet reads the pages that hold
+/// in it is read by its place with the rows around it (`rows_at`, `BlockIndex::read_rows`: Parquet reads the pages that hold
 /// them), so a lookup of a wide table doesn't decode a row group's every column (P1's spans: 135 MB row groups, 170 ms a
 /// lookup that missed) nor fill the cache with them. A big block whose index has pages finds its keys through them instead
 /// (`paged_hits`: a key's page of its key columns, 64 KB, not the block's whole key column).
@@ -1506,35 +1510,62 @@ async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key:
     Ok((batch, sorted, whole))
 }
 
-/// About the bytes of a big block's rows `row_at` reads around the one it looks for, decoded: read at once and kept, so a
+/// About the bytes of a big block's rows `rows_at` reads around the one it looks for, decoded: read at once and kept, so a
 /// lookup of a key near another is a probe of what is kept. A row read alone kept only a key asked for again, and a
 /// compacted table's lookups of other keys read pages every time: 4x a lookup of it before its compaction, which kept its
 /// small blocks whole (G1, step 11's gate). Small beside `WHOLE`, so a lookup that misses decodes little.
 const SLAB: u64 = 256 << 10;
 
-/// Block `g`'s row at place `i` of a file whose block is too big to keep whole (`block`): read by its place (from `s`) with the
-/// rows around it (`SLAB`'s bytes, a whole number of them a block, so a place has one slab), which are kept.
-async fn row_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, i: usize, s: &Place<'_>) -> Result<RecordBatch> {
-    let n = index.rows(g).zip(index.decoded(g)).map_or(1, |(rows, bytes)| (SLAB * rows as u64 / bytes.max(1)).clamp(1, rows.max(1) as u64) as usize);
-    let from = i - i % n;
-    let id = Held::Rows(f.path.clone(), g, from);
-    let kept = match groups(lake).kept.lock().unwrap().get(&id) {
-        Some(Kept::Rows(slab)) => Some(slab.clone()),
-        _ => None,
-    };
-    let slab = match kept {
-        Some(slab) => slab,
-        None => {
-            // (in buffers of its own: rows decoded from their pages hold theirs, a MB a column of P1's spans)
-            let slab = owned(&index.read_rows(s.get()?, g, from, n).await?)?;
-            let bytes = slab.get_array_memory_size();
-            let left = groups(lake).kept.lock().unwrap().put(id, Kept::Rows(slab.clone()), bytes);
-            drop(left); // (let go of outside the lock)
-            slab
+/// The rows of block `g` of a file, too big to keep whole (`block`), that are at the places `found` gives (`(key, place)`), each its
+/// key's in `out`: read by their places (from `s`) with the rows around each (`SLAB`'s bytes, a whole number of them a block, so a
+/// place has one slab), which are kept. One read for all that aren't kept, however many keys ask. Of so many that their slabs would
+/// pass `WHOLE`, the rows alone are read, and none kept.
+async fn rows_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, found: &[(usize, usize)], s: &Place<'_>, out: &mut [Option<Hit>]) -> Result<()> {
+    let rows = index.rows(g).unwrap_or(usize::MAX);
+    let slab = index.rows(g).zip(index.decoded(g)).map_or(1, |(rows, bytes)| (SLAB * rows as u64 / bytes.max(1)).clamp(1, rows.max(1) as u64) as usize);
+    let id = |from: usize| Held::Rows(f.path.clone(), g, from);
+    let mut slabs: BTreeMap<usize, Option<RecordBatch>> = found.iter().map(|(_, i)| (i - i % slab, None)).collect(); // (each by its first row)
+    {
+        let mut kept = groups(lake).kept.lock().unwrap();
+        for (&from, rows) in &mut slabs {
+            if let Some(Kept::Rows(b)) = kept.get(&id(from)) {
+                *rows = Some(b.clone());
+            }
         }
-    };
-    anyhow::ensure!(i - from < slab.num_rows(), "{}: block {g} has no row {i}", f.path);
-    Ok(slab.slice(i - from, 1))
+    }
+    let mut missing: Vec<(usize, usize)> = slabs.iter().filter(|(_, rows)| rows.is_none()).map(|(&from, _)| (from, slab.min(rows - from))).collect();
+    let alone = missing.len() as u64 * SLAB > WHOLE;
+    let mut single: BTreeMap<usize, RecordBatch> = BTreeMap::new();
+    if alone {
+        let places: BTreeSet<usize> = found.iter().map(|&(_, i)| i).filter(|i| slabs[&(i - i % slab)].is_none()).collect();
+        missing = places.into_iter().map(|i| (i, 1)).collect();
+    }
+    if !missing.is_empty() {
+        let (read, mut at) = (index.read_rows(s.get()?, g, &missing).await?, 0);
+        for (from, n) in missing {
+            anyhow::ensure!(at + n <= read.num_rows(), "{}: block {g} has no rows {from} to {}", f.path, from + n);
+            let part = read.slice(at, n);
+            at += n;
+            if alone {
+                single.insert(from, part);
+                continue;
+            }
+            // (in buffers of its own: rows decoded from their pages hold theirs, a MB a column of P1's spans)
+            let part = owned(&part)?;
+            let left = groups(lake).kept.lock().unwrap().put(id(from), Kept::Rows(part.clone()), part.get_array_memory_size());
+            drop(left); // (let go of outside the lock)
+            slabs.insert(from, Some(part));
+        }
+    }
+    for &(j, i) in found {
+        let from = i - i % slab;
+        let row = match &slabs[&from] {
+            Some(rows) => rows.slice(i - from, 1),
+            None => single[&i].clone(),
+        };
+        out[j] = Some(Hit::File { rows: row, i: 0, from: Source::Row(j) });
+    }
+    Ok(())
 }
 
 /// A file where it is, read through the store DataFusion uses for it.
@@ -2030,7 +2061,7 @@ mod tests {
         Ok(())
     }
 
-    /// Keys in a file's big block (past `WHOLE`, kept as its key alone) are read by their places (`row_at`), several at once, as
+    /// Keys in a file's big block (past `WHOLE`, kept as its key alone) are read by their places (`rows_at`), several at once, as
     /// one key at a time reads them.
     #[tokio::test]
     async fn many_keys_of_a_big_block_read_their_rows_by_place() -> anyhow::Result<()> {

@@ -828,7 +828,8 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         return Err(crate::codes::coded("22023", format!("the key of {name} has {} parts, comma-separated in its columns' order ({}): {key:?} has {}", meta.key.len(), meta.key.join(", "), parts.len())));
     }
     // (each part as its key column holds it: a uuid or a jsonb key spelled as the table stores it, `serve::spelled`)
-    let parts: Vec<String> = parts.into_iter().zip(&meta.key).map(|(v, c)| crate::serve::spelled(&meta, c, v)).collect();
+    let spelled = |(v, c): (String, &String)| crate::serve::spelled(&meta, c, v).ok_or_else(|| crate::codes::coded("22P02", format!("key column {c}: invalid input syntax for type json")));
+    let parts = parts.into_iter().zip(&meta.key).map(spelled).collect::<Result<Vec<String>>>()?;
     // (SQL's order, for a table that moved a column: as `SELECT *` lists them; each column marked as its type)
     let in_order = |b: RecordBatch| -> Result<RecordBatch> { meta.marked(meta.in_sql_order(&b)?) };
     if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
