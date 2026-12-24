@@ -510,7 +510,7 @@ impl crate::lake_state::LakeState for Looked {
 async fn let_go_in_time(lake: &Lake) -> anyhow::Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let now = crate::log::now_ms();
-    if lake.state::<Looked>()?.0.fetch_update(Relaxed, Relaxed, |was| (was + 3_600_000 <= now).then_some(now)).is_ok() {
+    if lake.state::<Looked>()?.0.try_update(Relaxed, Relaxed, |was| (was + 3_600_000 <= now).then_some(now)).is_ok() {
         let_go_deleted(lake, now).await?;
     }
     Ok(())

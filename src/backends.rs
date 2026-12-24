@@ -53,7 +53,7 @@ impl Places {
     /// A place for one client more. None: all are taken.
     pub fn take(self: &Arc<Self>) -> Option<Place> {
         let most = self.most();
-        self.taken.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).ok().map(|_| Place(self.clone()))
+        self.taken.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).ok().map(|_| Place(self.clone()))
     }
 }
 
