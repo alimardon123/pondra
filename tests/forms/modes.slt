@@ -80,7 +80,7 @@ SELECT mode() WITHIN GROUP (ORDER BY x % 9999), mode() WITHIN GROUP (ORDER BY x 
 1 5
 
 query II
-SELECT count(*), sum(m) FROM (SELECT x % 10 AS a, x % 7 AS b, mode() WITHIN GROUP (ORDER BY x % 4) AS m FROM generate_series(1, 9000) AS q(x) GROUP BY ROLLUP (1, 2)) t
+SELECT count(*), sum(m) FROM (SELECT x % 10 AS a, x % 7 AS b, mode() WITHIN GROUP (ORDER BY x % 4) AS m FROM generate_series(1, 9000) AS q(x) GROUP BY ROLLUP (x % 10, x % 7)) t
 ----
 81 80
 

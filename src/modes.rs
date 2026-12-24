@@ -165,12 +165,33 @@ impl Met {
             let first = own(take(&rows.values, &UInt32Array::from(first), None)?)?;
             self.firsts_size += first.get_array_memory_size();
             firsts.push(first);
+            // (a window that grows a row at a time adds one: those few are kept in one array, each copied ten times at most)
+            while let [.., a, b] = firsts.as_slice() {
+                if b.len() > 512 || a.len() > 2 * b.len() {
+                    break;
+                }
+                let both = concat(&[a, b])?;
+                self.firsts_size = self.firsts_size + both.get_array_memory_size() - a.get_array_memory_size() - b.get_array_memory_size();
+                firsts.truncate(firsts.len() - 2);
+                firsts.push(both);
+            }
         }
         match &rows.times {
             None => self.ids.iter().for_each(|&id| self.counts[id] += 1),
             Some(times) => self.ids.iter().zip(times.values()).for_each(|(&id, n)| self.counts[id] += n),
         }
         Ok(keys)
+    }
+
+    /// The value of `counts[id]` as it was first met, where that isn't its key alone.
+    fn first(&self, mut id: usize) -> Option<ArrayRef> {
+        self.firsts.iter().flatten().find_map(|f| match id.checked_sub(f.len()) {
+            None => Some(f.slice(id, 1)),
+            Some(past) => {
+                id = past;
+                None
+            }
+        })
     }
 
     fn out(&mut self) -> Result<Out> {
@@ -201,6 +222,11 @@ impl Met {
 
 /// `a` with none of another's bytes held: a text's of a page it is a few rows of.
 fn own(a: ArrayRef) -> Result<ArrayRef> { Ok(crate::answer::compact(RecordBatch::try_from_iter([("value", a)])?).column(0).clone()) }
+
+/// `n` values, which a state's lists count in an i32.
+fn countable(n: usize) -> Result<i32> {
+    i32::try_from(n).map_err(|_| crate::codes::for_datafusion(crate::codes::coded("54000", format!("mode: {n} different values are more than a state holds"))))
+}
 
 /// `values`, `ends` telling where each row's end, as a list a row.
 fn lists(values: ArrayRef, ends: Vec<i32>) -> ArrayRef {
@@ -243,7 +269,7 @@ impl Accumulator for One {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         let Some(mut many) = self.many.take() else { return self.few.state() };
         let out = many.met.out()?;
-        let ends = vec![0, out.counts.len() as i32];
+        let ends = vec![0, countable(out.counts.len())?];
         let one = |values: ArrayRef| ScalarValue::List(Arc::new(lists(values, ends.clone()).as_list::<i32>().clone()));
         Ok(vec![one(out.values), one(Arc::new(Int64Array::from(out.counts)))])
     }
@@ -294,7 +320,8 @@ impl Many {
         }
         if let Some(r) = at {
             let one = |a: &ArrayRef| own(take(a, &UInt32Array::from(vec![r as u32]), None)?);
-            self.best = Some(Best { id, key: one(&keys)?, value: one(&rows.values)? });
+            let value = self.met.first(id).map_or_else(|| one(&rows.values), own)?;
+            self.best = Some(Best { id, key: one(&keys)?, value });
         }
         Ok(())
     }
@@ -360,6 +387,7 @@ impl GroupsAccumulator for Modes {
     fn state(&mut self, emit: EmitTo) -> Result<Vec<ArrayRef>> {
         let (n, groups, out) = self.out(emit)?;
         // (each group's values together: how many it has, then where the next of each goes)
+        countable(groups.len())?;
         let mut ends = vec![0_i32; n + 1];
         groups.values().iter().for_each(|&g| ends[g as usize + 1] += 1);
         (0..n).for_each(|g| ends[g + 1] += ends[g]);
@@ -481,6 +509,7 @@ impl Accumulator for Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::array::Float64Array;
     use std::collections::BTreeMap;
 
     const GROUPS: usize = 40;
@@ -534,24 +563,34 @@ mod tests {
     /// One group's: its best so far is right after every batch, and after a merge.
     #[test]
     fn one_groups_mode_is_right_after_every_batch() {
-        let field: FieldRef = Arc::new(Field::new("x", DataType::Int64, true));
-        for largest in [false, true] {
-            let one = || One { few: Counts { of: DataType::Int64, field: field.clone(), counts: HashMap::new(), largest }, many: None };
+        for (t, largest) in [(DataType::Int64, false), (DataType::Int64, true), (DataType::Float64, false), (DataType::Float64, true)] {
+            let field: FieldRef = Arc::new(Field::new("x", t.clone(), true));
+            let one = || One { few: Counts { of: t.clone(), field: field.clone(), counts: HashMap::new(), largest }, many: None };
             let expected = |n: usize| {
                 let mut counts = BTreeMap::new();
                 (0..n).filter_map(|i| row(i).1).for_each(|v| *counts.entry(v).or_insert(0) += 1);
-                ScalarValue::Int64(counts.into_iter().max_by_key(|(v, n)| (*n, if largest { *v } else { -*v })).map(|(v, _)| v))
+                ScalarValue::Int64(counts.into_iter().max_by_key(|(v, n)| (*n, if largest { *v } else { -*v })).map(|(v, _)| v)).cast_to(&t).unwrap()
             };
             let (mut a, mut b) = (one(), one());
-            assert_eq!(a.evaluate().unwrap(), ScalarValue::Int64(None));
+            assert_eq!(a.evaluate().unwrap(), ScalarValue::try_new_null(&t).unwrap());
             for i in 0..200 {
-                a.update_batch(&[rows(i..i + 1, &DataType::Int64).0]).unwrap();
-                assert_eq!(a.evaluate().unwrap(), expected(i + 1), "{i}, largest: {largest}");
+                a.update_batch(&[rows(i..i + 1, &t).0]).unwrap();
+                assert_eq!(a.evaluate().unwrap(), expected(i + 1), "{i}, {t}, largest: {largest}");
             }
-            b.update_batch(&[rows(200..900, &DataType::Int64).0]).unwrap();
+            let firsts = a.many.as_ref().and_then(|m| m.met.firsts.as_ref()).map(|f| f.len());
+            assert!(firsts.is_none_or(|n| n < 10), "values met one by one are kept in few arrays: {firsts:?}");
+            b.update_batch(&[rows(200..900, &t).0]).unwrap();
             let state: Vec<ArrayRef> = a.state().unwrap().iter().map(|s| s.to_array().unwrap()).collect();
             b.merge_batch(&state).unwrap();
-            assert_eq!(b.evaluate().unwrap(), expected(900), "merged, largest: {largest}");
+            assert_eq!(b.evaluate().unwrap(), expected(900), "merged, {t}, largest: {largest}");
         }
+        // (a value written two ways is as it was first met)
+        let field: FieldRef = Arc::new(Field::new("x", DataType::Float64, true));
+        let mut a = One { few: Counts { of: DataType::Float64, field, counts: HashMap::new(), largest: false }, many: None };
+        for batch in [(1..100).map(f64::from).chain([-0.0]).collect::<Vec<_>>(), vec![0.0, 0.0]] {
+            a.update_batch(&[Arc::new(Float64Array::from(batch)) as ArrayRef]).unwrap();
+        }
+        let ScalarValue::Float64(Some(zero)) = a.evaluate().unwrap() else { panic!("a number") };
+        assert!(zero == 0.0 && zero.is_sign_negative());
     }
 }
