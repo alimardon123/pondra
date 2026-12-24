@@ -205,6 +205,43 @@ pub async fn call(node: &crate::node_state::NodeState, to: &str, c: Call) -> Res
     node.dial.call(node, to, term.into_iter().fold(c, |c, n| c.header(TERM, n.to_string()))).await
 }
 
+/// `call`, for what only a leader does (a commit, a lock), its answer here whole: waited for as long as it takes while the
+/// leader this node follows is there, and `Over` once that one is gone (`over`): five seconds after, which an answer on its way
+/// has. One asked of any term's leader has ten seconds more: the next may answer at the same address.
+pub async fn lead(node: &crate::node_state::NodeState, to: &str, c: Call) -> Result<Reply> {
+    let follows = node.calls.follows.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(leader, _)| leader == to);
+    let more = Duration::from_secs(if c.any_term { 15 } else { 5 });
+    let mut over = node.calls.over.subscribe();
+    let gone = async {
+        if !follows || over.wait_for(|over| *over).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(more).await;
+    };
+    // (an answer that broke off is no call that reached nobody: `unsent`)
+    let answer = async { call(node, to, c).await?.whole().await.map_err(|e| anyhow::anyhow!("its answer broke off: {e:#}")) };
+    tokio::select! {
+        biased;
+        reply = answer => reply,
+        _ = gone => Err(Over(to.into()).into()),
+    }
+}
+
+/// The leader node `node` follows is gone, as its beats say (`Cluster::stop_following`), or its term's mark to one that never
+/// beats (`terms::over`): what it still waits for of that leader (`lead`) ends.
+pub fn over(node: &crate::node_state::NodeState) { node.calls.over.send_replace(true); }
+
+/// A call to a leader that went away before it answered: it may have done what it was asked for, which a write's sender says
+/// (`log::ask_leader`). In its own words nothing ran (57P03, `codes::of`): a lock or a block of ids it asked for is nobody's.
+#[derive(Debug)]
+pub struct Over(pub String);
+
+impl std::fmt::Display for Over {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} stopped answering, and no longer leads: ask again", self.0) }
+}
+
+impl std::error::Error for Over {}
+
 /// The term a node says it follows, on each call to that term's leader. A leader started again at its own address leads the
 /// next term there, while a node of the old one may still finish what it runs, its reads standing where the old term's
 /// stream ended: a write of its, taken by the new term, would be built on rows it can't see. So what only a leader does is
@@ -218,7 +255,7 @@ pub fn follow(node: &crate::node_state::NodeState, addr: &str, n: u64) { *node.c
 pub fn unreached(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unreached(e) }
 
 /// Is `e` a call of node `node`'s that surely reached nobody (`Dial::unsent`)?
-pub fn unsent(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { node.dial.unsent(e) }
+pub fn unsent(node: &crate::node_state::NodeState, e: &anyhow::Error) -> bool { !e.is::<Over>() && node.dial.unsent(e) }
 
 /// The error of a call that got no answer (`Dial::unreached` says so of it): the sim's (`sim::net`).
 #[cfg(all(feature = "doors", any(test, feature = "testing", feature = "sim")))]

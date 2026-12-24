@@ -5499,8 +5499,6 @@ tokio::task_local! {
     /// A key a request to another lake's leader goes with instead of this process's token: a
     /// branch's key in its base (`branch::keyed`).
     static BEARER: String;
-    /// Set while a request goes through the bucket alone (`through_bucket`): it is not sent over HTTP.
-    static BUCKET: ();
 }
 
 /// `send`, with `key` as its `Authorization` when given.
@@ -5518,13 +5516,12 @@ pub async fn send(dir: &str, req: Request, node: &Arc<NodeState>) -> Result<Valu
 /// Have the leader of the lake at `dir` record `req`, through the bucket alone: its inbox, or this
 /// process leading for a moment when nobody does. For a caller with no token (`pondra token`, which
 /// the leader would refuse over HTTP): whoever can write the bucket owns the lake (invariant 18).
-pub async fn through_bucket(dir: &str, req: Request, node: &Arc<NodeState>) -> Result<Value> {
-    BUCKET.scope((), deliver(dir, Some(req), job(), true, node)).await
-}
+pub async fn through_bucket(dir: &str, req: Request, node: &Arc<NodeState>) -> Result<Value> { deliver(dir, Some(req), job(), true, node).await }
 
 /// Have the leader of the lake at `dir` record a write: over HTTP, through the bucket inbox if it
 /// can't be reached, or, when nobody leads, by leading for a moment: here (`one_off`: a `pondra
-/// sql` process, which ends right after), or, from a node, in a `pondra sql` of its own. `req` None is
+/// sql` process, which ends right after), or, from a node, in a `pondra sql` of its own. A `one_off`'s goes through the
+/// bucket alone: its leader didn't answer it (`by_inbox`), or would refuse it (`through_bucket`). `req` None is
 /// nothing to record (`lead_only`): the lake is led for the moment, and its inbox answered.
 fn deliver<'a>(dir: &'a str, req: Option<Request>, job: &'a str, one_off: bool, node: &'a Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Value>> {
     delivered(dir, req, job, one_off, node, summary)
@@ -5568,12 +5565,19 @@ async fn deliver_body(dir: &str, mut req: Option<Request>, job: &str, one_off: b
                     }
                     return Ok(j!({"duplicate": true}));
                 };
-                // (test hook PONDRA_NO_DIRECT: act as if the leader were out of reach; `through_bucket` never goes over HTTP)
-                let direct = !crate::env::is_set("PONDRA_NO_DIRECT") && BUCKET.try_with(|_| ()).is_err();
-                match if direct { Some(post(node, &t.addr, r).await) } else { None } {
-                    Some(Ok(v)) => return said(matches!(r, Request::Flush(_)), v),
-                    Some(Err(e)) if !crate::calls::unreached(node, &e) => return Err(e),
-                    _ => {} // this machine can't reach the leader: through the bucket
+                // (test hook PONDRA_NO_DIRECT: act as if the leader were out of reach. A leader that didn't answer a `one_off` is
+                // never waited for over HTTP: frozen, it takes the connection and answers nothing)
+                if !one_off && !crate::env::is_set("PONDRA_NO_DIRECT") {
+                    let answer = tokio::select! {
+                        biased;
+                        answer = post(node, &t.addr, r) => answer,
+                        _ = crate::terms::over(&store, &t, Some(node.at(dir))) => Err(crate::log::lost(&t.addr, crate::calls::Over(t.addr.clone()).into(), &r.producer())),
+                    };
+                    match answer {
+                        Ok(v) => return said(matches!(r, Request::Flush(_)), v),
+                        Err(e) if !crate::calls::unreached(node, &e) => return Err(e),
+                        Err(_) => {} // this machine can't reach the leader: through the bucket
+                    }
                 }
                 if let Some(v) = crate::inbox::send(&store, r, None, Some(&t), Some(node.at(dir))).await? {
                     return said(matches!(r, Request::Flush(_)), v);

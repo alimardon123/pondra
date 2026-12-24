@@ -1155,6 +1155,70 @@ async fn a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_the
     }
 }
 
+/// `pondra sql` beside a leader that freezes ends. Frozen before the program came, the leader answers nothing: the write goes
+/// through the bucket, to whoever leads next, and is in once. Frozen with the write in its hands, its answer never comes: once its
+/// term is over the program says that the write may be in (40003), and doesn't send it again. (It sent the write to the frozen leader over
+/// HTTP in both, and waited for ever, while another member led.)
+#[tokio::test(start_paused = true)]
+async fn a_program_beside_a_leader_that_freezes_ends() {
+    for (seed, members) in seeds().into_iter().flat_map(|seed| [(seed, 1), (seed, 3)]) {
+        for held in [false, true] {
+            let c = Cluster::new(seed, members);
+            for m in 0..members {
+                c.start(m).await.unwrap();
+            }
+            c.sql(0, "CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+            c.sql(0, "INSERT INTO t VALUES (1, 0)").await.unwrap();
+            c.until("the members hear their leader", Duration::from_secs(10), || async { c.known(members - 1).await == members }).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if held { c.faults(0).freeze_at("after_commit") } else { c.faults(0).freeze() }
+            let began = crate::clock::now();
+            let ran = tokio::time::timeout(Duration::from_secs(120), c.guest(0, "UPDATE t SET n = n + 1 WHERE id = 1", &crate::log::auto_job())).await;
+            let (ran, took) = (ran.unwrap_or_else(|_| panic!("seed {seed}, {members} members, held {held}: it never ended\n{}", c.met())), began.elapsed());
+            println!("seed {seed}, {members} members, held {held}: {ran:?} after {took:?}");
+            match (&ran, held) {
+                (Ok(_), false) => {}
+                (Err(e), true) => assert_eq!(crate::codes::of(e), "40003", "seed {seed}: {e:#}"),
+                _ => panic!("seed {seed}, {members} members, held {held}: {ran:?}\n{}", c.met()),
+            }
+            c.faults(0).calm();
+            let n = async || c.sql(members - 1, "SELECT n FROM t").await.ok().and_then(|a| rows(&a)[0]["n"].as_i64());
+            c.until("a member answers", Duration::from_secs(120), || async { n().await.is_some() }).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let n = n().await;
+            assert!(n == Some(1) || held && n == Some(0), "seed {seed}, {members} members, held {held}: added once, or never where its answer was lost: {n:?}\n{}", c.met());
+        }
+    }
+}
+
+/// A write a follower sent on to a leader that freezes ends a few seconds after another leads: with the write in that one's hands
+/// it may be in (40003), and with a block of its row ids it isn't (57P03). (Its client waited for as long as the node that
+/// forwarded it drained, 300 s.)
+#[tokio::test(start_paused = true)]
+async fn a_write_through_a_follower_of_a_leader_that_freezes_ends() {
+    for seed in seeds() {
+        for sql in ["UPDATE t SET n = n + 1 WHERE id = 1", "INSERT INTO t VALUES (1, 1)"] {
+            let c = Cluster::new(seed, 3);
+            for m in 0..3 {
+                c.start(m).await.unwrap();
+            }
+            c.sql(0, "CREATE TABLE t (id BIGINT, n BIGINT)").await.unwrap();
+            c.sql(0, "INSERT INTO t VALUES (1, 0)").await.unwrap();
+            c.until("the members hear their leader", Duration::from_secs(10), || async { c.known(2).await == 3 }).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            c.faults(0).freeze_at("after_commit");
+            let code = c.code_in(2, "follower-02", sql).await; // ("no answer" past 30 s: `ASKED`)
+            assert!(["40003", "57P03"].contains(&&*code), "seed {seed}: {sql}: {code}\n{}", c.met());
+            c.faults(0).calm();
+            let sum = async || c.sql(2, "SELECT sum(n) AS n FROM t").await.ok().and_then(|a| rows(&a)[0]["n"].as_i64());
+            c.until("it answers again", Duration::from_secs(60), || async { sum().await.is_some() }).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let n = sum().await;
+            assert!(n == Some(0) || code == "40003" && n == Some(1), "seed {seed}: {sql}: {code}: in once, or never: {n:?}\n{}", c.met());
+        }
+    }
+}
+
 /// `pondra sql` without the token its cluster's nodes were started with is refused by its leader: its statement says so
 /// (28P01, naming the token), not "still catching up" (57P03), after the statement's wait for its catalog (10 s), which a
 /// follower that just started is refused through until it reads the nodes' key (`copy_into_from_two_members_…`). (A
