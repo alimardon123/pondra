@@ -11504,15 +11504,15 @@ def history():
         q("INSERT INTO copy_t SELECT k, v FROM t WHERE k < 5 -- h-lineage")
         q("CREATE VIEW top_k AS SELECT max(k) AS k FROM copy_t")
         wrote = until("h-lineage")
-        edge = lambda: q("SELECT source_kind, target_kind, how, who, statements FROM pondra.lineage WHERE source = 't' AND target = 'copy_t'")
+        edge = lambda: q("SELECT source_kind, target_kind, how, who, statements, version FROM pondra.lineage WHERE source = 't' AND target = 'copy_t'")
         deadline = time.time() + 15
         while not (got := edge()) and time.time() < deadline:
             time.sleep(0.5)
         up = q("WITH RECURSIVE up(name) AS (SELECT 'top_k' UNION SELECT l.source FROM pondra.lineage l JOIN up ON l.target = up.name) SELECT name FROM up ORDER BY name")
         seen.update(lineage=got, lineage_up=up)
-        checks["pondra.lineage: an INSERT … SELECT is an edge from what it read to what it wrote, by its user; a recursive query over it finds where a view's number comes from"] = \
+        checks["pondra.lineage: an INSERT … SELECT is an edge from what it read to what it wrote, by its user, and the version it read, which answers it again; a recursive query over it finds where a view's number comes from"] = \
             len(wrote) == 1 and [(r["source_kind"], r["target_kind"], r["how"], r["who"], r["statements"]) for r in got] == [("table", "table", "query", wrote[0]["user"], 1)] \
-            and [r["name"] for r in up] == ["copy_t", "t", "top_k"]
+            and q(f"SELECT count(*) AS n FROM t AT (VERSION => {got[0]['version']}) WHERE k < 5") == q("SELECT count(*) AS n FROM copy_t") and [r["name"] for r in up] == ["copy_t", "t", "top_k"]
         # pondra.usage (step 12): copy_t written once, read never; top_k never used, a row of zeros; each row's `since` the
         # history's first statement (this lake's first), so a 0 says since when
         used = {r["name"]: r for r in q("SELECT name, kind, reads, readers, top_readers, writes, since FROM pondra.usage WHERE name IN ('copy_t', 'top_k')")}

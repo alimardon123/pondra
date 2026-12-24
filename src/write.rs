@@ -1372,7 +1372,9 @@ async fn declared_of(columns: &[ast::ColumnDef]) -> Result<Vec<datafusion::arrow
 pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
     let state = crate::engine::typed(datafusion::prelude::SessionConfig::new()).build(); // (TIMESTAMPTZ in UTC, DuckDB's MAP(K, V) as a query's cast reads it)
     let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (DuckDB's STRUCT(a INT), …: read as Pondra's SQL reads them)
-    crate::ext_names::declared(ctx, &spelled_columns(cols)?).await
+    let fields = crate::ext_names::declared(ctx, &spelled_columns(cols)?).await?;
+    fields.iter().try_for_each(|f| crate::rules::create::whole(f.data_type()))?;
+    Ok(fields)
 }
 
 /// Declared columns in CREATE TABLE's spellings, written again as the reader takes them: each type as `sql_type` gives it and,
@@ -1957,6 +1959,7 @@ async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<Stri
         None => sql_type,
     };
     ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
+    crate::rules::create::whole(ctx.table("t").await?.schema().field(0).data_type())?;
     let planned = match held.as_deref().and_then(crate::column_types::stored) {
         Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
         None => crate::answer::fixed_name(ctx.table("t").await?.schema().field(0).data_type(), fixed),

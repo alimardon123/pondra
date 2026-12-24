@@ -136,6 +136,7 @@ PROCESS = {
     "named_once.rs:NEXT": COUNTER,
     "optimize.rs:NEXT": COUNTER,
     "true_keys.rs:ASKED": "set and cleared within one call of DataFusion's planner, on the thread that makes it: nothing of a node's",
+    "true_keys.rs:ASKED_KEYED": "as `ASKED`, for the planner of a statement refused without its tables' keys",
     "origins.rs:ORIGINS": SETTING + " (PONDRA_WEB_ORIGINS)",
     "panics.rs:NEXT": COUNTER,
     "spawns.rs:POLLING": "whether this thread is in a partition's poll, set and put back within that poll: a thread's moment, no node's state",

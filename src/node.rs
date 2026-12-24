@@ -10329,6 +10329,70 @@ mod tests {
         .await
     }
 
+    /// `GROUP BY` a table's key reads the one value of each other column, wherever the table's rows lie (none yet, the log, files),
+    /// and for a reader granted some of its rows or columns, who is refused a column it may not read by that column.
+    #[tokio::test]
+    async fn a_grouped_key_tells_its_other_columns() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| run_sql(&app, &node, sql);
+            for sql in [
+                "CREATE TABLE k (id INT PRIMARY KEY, name TEXT, secret TEXT)",
+                "CREATE USER ann PASSWORD 'ann-password-1'",
+                "GRANT SELECT ON k TO ann WHERE id = 1",
+                "CREATE USER bob PASSWORD 'bob-password-1'",
+                "GRANT SELECT (id, name) ON k TO bob",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let (ann, bob) = (crate::users::principal(&app.lake, "ann").await.unwrap(), crate::users::principal(&app.lake, "bob").await.unwrap());
+            const NAMES: &str = "SELECT name, count(*) FROM k GROUP BY id ORDER BY name";
+            assert_eq!(run(NAMES).await.unwrap(), "", "an empty table");
+            run("INSERT INTO k VALUES (1, 'a', 's'), (2, 'b', 't')").await.unwrap();
+            for step in ["the log", "files"] {
+                assert_eq!(run(NAMES).await.unwrap(), "a 1\nb 1", "{step}");
+                assert_eq!(run_sql(&app, &ann, NAMES).await.unwrap(), "a 1", "{step}: the row ann may read");
+                assert_eq!(run_sql(&app, &bob, NAMES).await.unwrap(), "a 1\nb 1", "{step}: the columns bob may read");
+                let e = run_sql(&app, &bob, "SELECT secret, count(*) FROM k GROUP BY id").await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "42501", "{step}: {e:#}");
+                run("CHECKPOINT").await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Each statement that reads tables and writes one says in its record the version it read (`pondra.history`, `pondra.lineage`):
+    /// a commit there when it began or since, so `t AT (VERSION => n)` shows what it read.
+    #[tokio::test]
+    async fn a_write_records_the_version_it_read() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE src (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO src VALUES (1, 1), (2, 2)", "CREATE TABLE to_t (id BIGINT PRIMARY KEY, v BIGINT)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for sql in [
+                "CREATE TABLE made AS SELECT * FROM src",
+                "CREATE OR REPLACE TABLE made AS SELECT * FROM src",
+                "INSERT INTO to_t SELECT * FROM src WHERE id = 1",
+                "MERGE INTO to_t USING src ON to_t.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
+                "UPDATE to_t SET v = src.v + 1 FROM src WHERE src.id = to_t.id",
+                "DELETE FROM to_t USING src WHERE src.id = to_t.id",
+            ] {
+                let from = app.lake.visible();
+                let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                let (out, note) = crate::history::noted(crate::write::on_node(&app, stmt, None, &node)).await;
+                out.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                let read = note.version.unwrap_or_else(|| panic!("{sql}: no version"));
+                assert!((from..=app.lake.visible()).contains(&read), "{sql}: read {read}, begun at {from}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// The history keeps what a statement read and wrote by lasting id too (governance seam 3, step 12): its note holds the
     /// ids its reads and its write found (`history::resolved`), and `pondra.lineage` follows them, so statements before and
     /// after a rename are one edge under the name now, an id whose object is gone is none, and a row from before ids keeps
