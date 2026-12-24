@@ -381,4 +381,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    shorter while a lake has such readers. Past it the look lists from the last file it read, which must be there with the same ETag, and the numbers must run on from it; anything else and the state is read again from the
    snapshot, or from the store's files. `Kv::ahead` is a look now, not a wait for the poll; callers who wait share one. As a lake is opened, a snapshot over 16 MB (or none) with a store over
    64 MB is read by SlateDB's reader as before; a held state is read again whatever its size, or its reader would stay on it.
-   Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, and the tests of `log_reader.rs`.
+   A guest beside a server opens the same view (`snapshot::opened`, `log_reader::over`), follows the log from there (`Catalog::follow`, `Kv::poll`), and takes the server's stream over it (ADR-115). As it stops, its own lines alone go out as
+   `later`, answered once queued (`log::later_ok`, `log::answer_flush`): one row for any other table in the flush, and it waits for its commit.
+   Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, `a_guest_beside_a_leader_reads_its_snapshot_and_log_not_the_stores_files`,
+   `a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them`, `a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit`, and the tests of `log_reader.rs`.
