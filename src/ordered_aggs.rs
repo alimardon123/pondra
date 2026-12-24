@@ -418,7 +418,8 @@ mod tests {
         for (sql, want) in [
             (format!("SELECT g, {items} FROM {rows} GROUP BY g ORDER BY g"), vec!["1|20|30|b|10|30|", "2|6|5|y|5|6|", "3||||1||"]),
             (format!("SELECT 0, {items} FROM {rows}"), vec!["0|5|30|b|1|5|"]),
-            (format!("SELECT 0, (array_agg(v ORDER BY v))[2], (array_agg(v))[1] FROM {rows}"), vec!["0|5|10"]),
+            // (a list that says no order takes the rows as they are sorted for the other, as Postgres's does)
+            (format!("SELECT 0, (array_agg(v ORDER BY v))[2], (array_agg(v))[1] FROM {rows}"), vec!["0|5|1"]),
         ] {
             let batches = crate::engine::sql(&ctx, &sql).await.unwrap().collect().await.unwrap();
             let line = |b: &datafusion::arrow::array::RecordBatch, i: usize| b.columns().iter().map(|c| array_value_to_string(c, i).unwrap()).collect::<Vec<_>>().join("|");
