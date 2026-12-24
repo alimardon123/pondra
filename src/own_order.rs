@@ -12,9 +12,9 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef}
 use datafusion::common::{internal_err, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature};
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// `inner`, whose answer goes by the order of its rows, over rows that come in any. Its arguments are `inner`'s and then the
 /// keys of its order. It runs in one step: it has no state to hand on.
@@ -29,6 +29,8 @@ pub(crate) fn sorted(inner: AggregateUDF, mut args: Vec<Arc<dyn PhysicalExpr>>, 
     args.extend(order.iter().map(|o| Arc::clone(&o.expr)));
     (AggregateUDF::from(OwnOrder { inner, order: order.iter().map(|o| o.options).collect() }), args)
 }
+
+static ANY: LazyLock<Signature> = LazyLock::new(|| Signature::variadic_any(Volatility::Immutable));
 
 impl OwnOrder {
     /// How many of `n` arguments are `inner`'s.
@@ -47,7 +49,7 @@ impl OwnOrder {
 
 impl AggregateUDFImpl for OwnOrder {
     fn name(&self) -> &str { self.inner.name() }
-    fn signature(&self) -> &Signature { self.inner.signature() }
+    fn signature(&self) -> &Signature { &ANY } // (`inner`'s arguments were checked when it was planned)
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(&types[..self.args(types.len())]) }
     fn return_field(&self, args: &[FieldRef]) -> Result<FieldRef> { self.inner.return_field(&args[..self.args(args.len())]) }
     fn is_nullable(&self) -> bool { self.inner.is_nullable() }
