@@ -4619,6 +4619,9 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
     let inserted = inserted_row(meta, &proposed)?;
     let Ok(mut keys) = keys_of(&proposed, &meta.key) else { return Ok(None) };
     let Some(key) = keys.pop() else { return Ok(None) };
+    if crate::serve::spelled_twice(meta, &key) {
+        return Ok(None); // (a lookup finds the row of one spelling alone)
+    }
     let (key, proposed, inserted) = (&key, &proposed, &inserted);
     let (done, at, keys) = passes(l, snapshot, |at| async move {
         let Some(meta) = entry_now(l).await? else { return Ok((None, vec![])) };

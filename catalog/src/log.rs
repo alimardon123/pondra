@@ -858,7 +858,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                     unanswered = true;
                     let reply = seq.enqueue(f).await?;
                     drop(done.take());
-                    let outcome = reply.reply.await?;
+                    let outcome = reply.reply.await.map_err(|_| anyhow!("the sequencer stopped before it answered"))?; // (its producer's code: `queue`)
                     unanswered = false;
                     anyhow::Ok(outcome)
                 }
@@ -2962,6 +2962,11 @@ mod tests {
             assert_eq!(format!("{e}"), "the answer to the append was lost");
             assert!(format!("{e:#}").contains(says), "{producer}: {e:#}");
         }
+        // (nor does the catalog's own answer, whose writer ended first, say that nothing landed: `lake_lock::Answer`)
+        let (_, never) = oneshot::channel::<()>();
+        let unheard = futures::executor::block_on(Arc::new(crate::lake_lock::Left::default()).answer(never)).unwrap_err();
+        assert_eq!((crate::codes::of(&unheard), unanswered(&unheard)), ("40003", true), "{unheard:#}");
+        assert!(format!("{unheard:#}").contains(unknown), "{unheard:#}");
         let refused = Refusal::from("no table t".to_string()).told("sql:nightly-load");
         assert_eq!((crate::codes::of(&refused).starts_with("08"), unanswered(&refused), format!("{refused}")), (false, false, "no table t".into()));
     }

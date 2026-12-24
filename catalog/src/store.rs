@@ -3694,13 +3694,12 @@ impl Lake {
         let bytes: object_store::PutPayload = bytes.into();
         let at = self.user_file(path).await;
         let put = self.store.put_opts(&at, bytes.clone(), opts).await;
-        // (a user's file whose create landed, its answer lost: the same bytes there are this save, not another's)
-        if let Err(object_store::Error::AlreadyExists { .. }) = put {
-            if replaceable(path) && self.landed(&at, &bytes.clone().into()).await.is_some() {
-                return Ok(());
-            }
+        // (a create that landed and whose answer was lost meets its own object as it is sent again: the same bytes there are this
+        // one's. Not under a published version's name, which is a claim: another node's same bytes hold it as well)
+        let ours = matches!(put, Err(object_store::Error::AlreadyExists { .. })) && !published(path) && self.landed(&at, &bytes.clone().into()).await.is_some();
+        if !ours {
+            put?;
         }
-        put?;
         // (what a node writes, it keeps)
         if let Some(mut file) = self.disk.as_ref().filter(|_| !published(path) && !replaceable(path)).and_then(|d| d.writer(path)) {
             bytes.iter().for_each(|b| file.write(b));
@@ -7278,7 +7277,7 @@ pub(crate) mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for LostAnswer {
         async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
-            let armed = if at.to_string().starts_with("files/") { self.arm.lock().unwrap().take() } else { None };
+            let armed = if ["files/", "log/x", "data/t/"].iter().any(|p| at.as_ref().starts_with(p)) { self.arm.lock().unwrap().take() } else { None };
             let Some((answer, land)) = armed else { return self.inner.put_opts(at, body, opts).await };
             if land {
                 self.inner.put_opts(at, body, opts).await?;
@@ -7299,8 +7298,8 @@ pub(crate) mod tests {
     }
 
     /// A save whose answer was lost (a 5xx after the bucket took it) is answered as the save it was: `replace` gives its own
-    /// version when its bytes are there and `Changed` when another's are (`landed`); `put` of a user's file is Ok on its own
-    /// bytes and refused on another's; a `data/` object's create over the same bytes is still refused.
+    /// version when its bytes are there and `Changed` when another's are (`landed`); a `put` (a user's file, a log segment, a
+    /// table's file) is Ok on its own bytes and refused on another's.
     #[tokio::test]
     async fn a_lost_answer_to_a_save_is_answered_as_that_save() -> Result<()> {
         let url = format!("memory://lost-{}", uuid::Uuid::new_v4().simple());
@@ -7330,10 +7329,14 @@ pub(crate) mod tests {
         assert!(lake.put("files/a.txt", "mine").await.is_err(), "a create answered as lost over another writer's bytes: refused");
         assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"other"));
 
-        lake.put("data/x", "same").await?;
-        arm(Some((Lost::Exists, true)));
-        assert!(lake.put("data/x", "same").await.is_err(), "a data object is written once, its own bytes or not");
-        arm(None);
+        for path in ["log/x.seg", "data/t/x.parquet"] {
+            arm(Some((Lost::Exists, true)));
+            lake.put(path, "mine").await?;
+            assert_eq!(lake.object(path).await?, Bytes::from_static(b"mine"), "{path}: landed, answer lost: Ok");
+            arm(None);
+            lake.put(path, "mine").await?; // (sent again: its own bytes)
+            assert!(lake.put(path, "other").await.is_err(), "{path}: never written over");
+        }
         crate::memory_lake::forget_memory(&url);
         Ok(())
     }

@@ -348,6 +348,8 @@ def environments_check(bin, work, port, root):
     dev.q("DROP MATERIALIZED VIEW sales.mine")
     now_rows, now_totals, now_kv, own_k = rows(prod, every), rows(prod, totals_sql), rows(prod, kv), rows(dev, keyed)
     q("ALTER DATABASE dev REFRESH sales.orders")  # (from prod: dev's leader does it)
+    checks["prod's next statement reads dev.sales.orders as the REFRESH it asked for left it"] = \
+        same("dev.sales.orders right after its REFRESH", rows(prod, every.replace("sales.orders", "dev.sales.orders")), now_rows)
     dev.q("ALTER DATABASE dev REFRESH kv")        # (from dev itself)
     dev.q("ALTER TABLE ledger ADD CONSTRAINT few EXPECT (count(*) < 100)")  # (a rule of dev's own: REFRESH takes it away)
     q("INSERT INTO ledger VALUES (5, 2)")

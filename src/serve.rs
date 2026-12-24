@@ -142,6 +142,13 @@ pub(crate) fn exact(type_name: &str, v: &str) -> bool {
     }
 }
 
+/// Has a key, its parts as `txn::keys_of` writes them, a float that is stored under more than one spelling: a zero (`0` and `-0`)
+/// or a NaN? SQL has each as one key, and a lookup finds the one it is given alone.
+pub(crate) fn spelled_twice(meta: &TableMeta, key: &[String]) -> bool {
+    let float = |c: &str| meta.columns().any(|(n, t)| n == c && t.starts_with("Float"));
+    meta.key.iter().zip(key).any(|(c, v)| v.parse::<f64>().is_ok_and(|x| x == 0.0 || x.is_nan()) && float(c))
+}
+
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
 /// is most keys. None for anything else, and for any step that fails (a sign alone, a number out of its type's range): the
 /// parse and the cast then decide, and say what they always said. Every value it types, they type the same.

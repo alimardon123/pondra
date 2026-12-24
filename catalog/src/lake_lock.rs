@@ -102,15 +102,18 @@ impl<T> Answer<T> {
     pub fn on_its_way(self, way: UnderWay) -> Self { Answer { way, ..self } }
 }
 
+/// Its error: the writer ended before it answered, as a leader does that finds another in its place, and the write may be in the
+/// lake. Whoever asked hears that (40003), never a plain failure, and the locks held for it wait (`log::unanswered`).
 impl<T> std::future::Future for Answer<T> {
-    type Output = Result<T, oneshot::error::RecvError>;
+    type Output = anyhow::Result<T>;
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
         let out = std::pin::Pin::new(&mut self.said).poll(cx);
         self.asked.heard |= out.is_ready();
         if let std::task::Poll::Ready(Ok(_)) = out {
             std::mem::take(&mut self.way).landed();
         }
-        out
+        let unheard = |_| crate::log::Refusal { why: "this lake's leader stopped leading before it said whether this landed".into(), lost: true }.told("txn:");
+        out.map(|said| said.map_err(unheard))
     }
 }
 
