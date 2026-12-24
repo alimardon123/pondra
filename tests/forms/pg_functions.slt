@@ -228,3 +228,183 @@ SELECT date_subtract(TIMESTAMPTZ '2024-01-02 00:00+00', INTERVAL '1 day') = TIME
 ----
 true true
 
+# Postgres 16's scale and min_scale: a DECIMAL's scale, 0 for a whole number, and the least scale that loses no digit
+query IIIIIIIII
+SELECT scale(1.50), scale(100), scale(-1.250), scale(NULL::numeric), min_scale(1.50), min_scale(100.00), min_scale(-1.250), min_scale(0), min_scale(NULL::numeric)
+----
+2 0 3 NULL 1 0 2 0 NULL
+
+query II
+SELECT sum(min_scale(x)), max(scale(x)) FROM (VALUES (1.50), (100.00), (-1.25), (NULL)) v(x)
+----
+3 2
+
+statement error 42883
+SELECT scale(1.5::float8)
+
+statement error 42883
+SELECT min_scale('1.5'::text)
+
+# width_bucket over an array of thresholds, searched as Postgres searches it (an unsorted array too)
+query IIII
+SELECT width_bucket(5, ARRAY[6,3,1]), width_bucket(5.5, ARRAY[1,6]), width_bucket(5, '{}'::int[]), width_bucket(NULL::int, ARRAY[1])
+----
+3 1 0 NULL
+
+query II
+SELECT x, width_bucket(x, ARRAY[1,3,5]) FROM (VALUES (0), (3), (9)) v(x) ORDER BY x
+----
+0 0
+3 2
+9 3
+
+query II
+SELECT width_bucket('b', ARRAY['a','c']), width_bucket(true, ARRAY[false,true])
+----
+1 2
+
+statement error 22004 thresholds array must not contain NULLs
+SELECT width_bucket(1, ARRAY[1,NULL])
+
+statement error 2202E thresholds must be one-dimensional array
+SELECT width_bucket(1, ARRAY[[1,2],[3,4]])
+
+statement error 42883
+SELECT width_bucket(1, ARRAY['a','c'])
+
+# jsonb_object over arrays: jsonb's text (sorted keys, the last of a repeated key), a NULL value null, a NULL array NULL
+query T
+SELECT jsonb_object('{a,1,b,null}')
+----
+{"a": "1", "b": null}
+
+query T
+SELECT jsonb_object(ARRAY['b','x','a','y','b','z'])
+----
+{"a": "y", "b": "z"}
+
+query T
+SELECT jsonb_object('{a,1,a,2}')
+----
+{"a": "2"}
+
+query T
+SELECT jsonb_object('{}')
+----
+{}
+
+query T
+SELECT jsonb_object(NULL::text[])
+----
+NULL
+
+query T
+SELECT jsonb_object(ARRAY['a','b'], ARRAY['1',NULL])
+----
+{"a": "1", "b": null}
+
+query T
+SELECT jsonb_object(ARRAY['x'], NULL)
+----
+NULL
+
+query T
+SELECT jsonb_object('{"é",1,"ab",2,"ééé",3,"zz",4}')
+----
+{"ab": "2", "zz": "4", "é": "1", "ééé": "3"}
+
+statement error 42883
+SELECT jsonb_object('a', 1)
+
+statement error 2202E
+SELECT jsonb_object('{a,1,b}')
+
+statement error 22004
+SELECT jsonb_object(ARRAY[NULL,'a'])
+
+statement error 2202E
+SELECT jsonb_object(ARRAY['a','b'], ARRAY['1'])
+
+
+# width_bucket of a range wider than a DOUBLE holds (halved first), and of three intervals (DataFusion's, one of a year in ten)
+query II
+SELECT width_bucket(CAST(1e308 AS DOUBLE), CAST(-1e308 AS DOUBLE), CAST(1.5e308 AS DOUBLE), 4), width_bucket(CAST(0 AS DOUBLE), CAST(-1.7e308 AS DOUBLE), CAST(1.7e308 AS DOUBLE), 10)
+----
+4 6
+
+# a quoted second argument of substring is a pattern: its match, or NULL; substr's stays a position
+query TTT
+SELECT substring('foo2bar' FROM '2'), substr('abcd', '2'), CAST(substring('abcd', '2') AS VARCHAR)
+----
+2 bcd NULL
+
+# (its three arguments too, and a text that is no whole number is refused; one read from a column is no quoted number)
+query TTT
+SELECT substr('abcd', '2', '2'), substr('abcd', 2, ' 2 '), substr(s, '-1', '4') FROM (VALUES ('abcd')) t(s)
+----
+bc bc ab
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT substr('abcd', 'a')
+
+# two columns of one name after a quoted number is written as a number: both answered, each named abs
+query II
+SELECT abs('2'), abs(2)
+----
+2 2
+
+
+# quote_literal and quote_nullable quote a boolean as true or false (Postgres's words), where format and concat_ws write t and f.
+query TTTTT
+SELECT quote_literal(true), quote_literal(false), quote_nullable(false), quote_nullable(CAST(NULL AS BOOLEAN)) = 'NULL', quote_literal(CAST(NULL AS BOOLEAN)) IS NULL
+----
+'true' 'false' 'false' true true
+
+# trunc of a DECIMAL with its places a column, as round's: each row cut at its own places, at the DECIMAL's scale (1.2000 and
+# 1.2300, read as DOUBLEs here, which print 1.2 and 1.23); a negative place cuts whole digits, a NULL place is a NULL
+query T
+SELECT CAST(CAST(trunc(1.2345, n) AS DOUBLE) AS VARCHAR) FROM (VALUES (1), (2)) t(n) ORDER BY n
+----
+1.2
+1.23
+
+query T
+SELECT CAST(trunc(1234.5, n) AS VARCHAR) FROM (VALUES (-2), (0), (9), (NULL::INT)) t(n) ORDER BY n
+----
+1200.0
+1234.0
+1234.5
+NULL
+
+# a constant's places keep their own scale and code: 1200, and -1.29 (the cut of -1.299 to 2 places, toward zero)
+query TT
+SELECT CAST(trunc(1234.5, -2) AS VARCHAR), CAST(trunc(-1.299, 2) AS VARCHAR)
+----
+1200 -1.29
+
+# a whole number or a text cast to a DECIMAL of negative scale rounds half away from zero, as a decimal does (Postgres's answers):
+# 5 to 10, 14 to 10, 15 to 20, -15 to -20, '155' to 160, '154.5' to 150
+query IIIIII
+SELECT CAST(CAST(5 AS DECIMAL(20,-1)) AS BIGINT), CAST(CAST(14 AS DECIMAL(3,-1)) AS BIGINT), CAST(CAST(15 AS DECIMAL(3,-1)) AS BIGINT), CAST(CAST(-15 AS DECIMAL(3,-1)) AS BIGINT), CAST(CAST('155' AS NUMERIC(5,-1)) AS BIGINT), CAST(CAST('154.5' AS NUMERIC(5,-1)) AS BIGINT)
+----
+10 10 20 -20 160 150
+
+# a column of whole numbers, and a column of texts, cast the same way (a NULL stays one)
+query I
+SELECT CAST(CAST(x AS DECIMAL(3,-1)) AS BIGINT) FROM (VALUES (14), (15), (-15), (NULL::INT)) t(x) ORDER BY x
+----
+-20
+10
+20
+NULL
+
+query I
+SELECT CAST(CAST(s AS NUMERIC(5,-1)) AS BIGINT) FROM (VALUES ('155'), ('154.5'), ('-15')) t(s) ORDER BY s
+----
+-20
+150
+160
+
+# (the refusal of a literal too big for its DECIMAL, 99995 in DECIMAL(4,-1), is 22003)
+statement error 22003
+SELECT CAST(99995 AS DECIMAL(4,-1))

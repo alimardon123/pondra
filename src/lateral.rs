@@ -135,9 +135,9 @@ fn one_unnest(chain: &[&LogicalPlan]) -> bool {
 }
 
 /// The functions that answer NULL for a NULL first argument when the others are constants: a struct's field, the
-/// JSON marks of a set function's values (`pg_json_make.rs`), and the JSON operators (`->`, `#>`, `#>>` are
-/// `pg_json.rs`'s; `->>` is datafusion-functions-json's).
-const STRICT: [&str; 7] = ["get_field", "pondra_as_json", "pondra_as_jsonb", "json_object_field", "json_as_text", "pondra_json_path", "pondra_json_path_text"];
+/// JSON marks of a set function's values (`pg_json_make.rs`), and the JSON operators (`->`, `#>`, `#>>`, and a jsonb's
+/// element and subscript are `pg_json.rs`'s; `->>` on any other type is datafusion-functions-json's).
+const STRICT: [&str; 12] = ["get_field", "pondra_as_json", "pondra_as_jsonb", "json_object_field", "json_as_text", "pondra_json_path", "pondra_json_path_text", "pondra_json_at", "pondra_json_at_text", "jsonb_array_element", "jsonb_array_element_text", "pondra_jsonb_subscript"];
 
 /// Whether `e` is NULL whenever the columns named `padded` are: one of them, a cast of such an expression, or a
 /// `STRICT` call whose first argument is such and whose others are constants.
@@ -401,6 +401,10 @@ fn call_of(f: &ast::TableFactor) -> Option<Call> {
     Some(Call { name, args, alias: alias.clone(), ordinality })
 }
 
+/// What the lists of a FROM's functions are named by in the SELECT that computes them (`__list1`): such an item is a list whatever
+/// makes it, so `series_rows` makes no rows of its `generate_series`.
+pub(crate) const LIST: &str = "__list";
+
 /// Each element's position in its list, from 1 (`WITH ORDINALITY`): a second unnest zipped beside the list's own, over `generate_series` since `range` types the count DECIMAL.
 pub fn positions(list: &str) -> String { numbered(&format!("array_length({list})")) }
 
@@ -445,7 +449,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     } else {
         // The lists are computed once, in the FROM of the body, so the elements and their positions come from the same
         // lists; DataFusion zips the unnests of one SELECT as Postgres zips unnest's lists.
-        let l = |i: usize| if n == 1 { "l".to_string() } else { format!("l{}", i + 1) };
+        let l = |i: usize| format!("{LIST}{}", i + 1);
         let mut items: Vec<String> = (0..n).map(|i| format!("unnest({}) AS {}", l(i), col(i))).collect();
         if call.ordinality {
             let ord = named(n).unwrap_or_else(|| ast::Ident::new("ordinality"));

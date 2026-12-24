@@ -542,10 +542,10 @@ pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
     }
     if let Some(l) = kv.get("lag") {
         let l = crate::text::literal(l);
-        return refused(format!("lag is retired: when a view moves goes before AS, CREATE MATERIALIZED VIEW v SCHEDULE {l} AS … (M17)"));
+        return refused(format!("lag is retired: when a view moves goes before AS, CREATE MATERIALIZED VIEW v SCHEDULE {l} AS …"));
     }
     if kv.contains_key("refresh") {
-        return refused("refresh is retired: how a view is kept comes from its query, and EXPLAIN CREATE MATERIALIZED VIEW v AS … shows how and why; to have it move at ticks, worked out by key or whole, write SCHEDULE '1 hour' or AFTER task before AS (M17)".into());
+        return refused("refresh is retired: how a view is kept comes from its query, and EXPLAIN CREATE MATERIALIZED VIEW v AS … shows how and why; to have it move at ticks, worked out by key or whole, write SCHEDULE '1 hour' or AFTER task before AS".into());
     }
     if kv.contains_key("expect") {
         return refused("expect is retired: name each check before AS: CREATE MATERIALIZED VIEW v (CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW) AS …".into());
@@ -659,7 +659,7 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<(St
 
 /// A view of each key's newest row (M10a): its query `sql` wrapped to rank each key's rows newest first and keep the first
 /// (`rerun::Newest::query`), by `sequence_by`, else by the commit that changed each (`rerun::with_changed`; a query that
-/// can't say it, or its tables can't, ranks none: each of its keys has one row). What it then keeps is chosen as for any
+/// can't say it, or its tables can't, ranks none: each of its keys has one row); each key's first row for `scd = 0`. What it then keeps is chosen as for any
 /// query: by key, its newest rows kept from the change while rows are only added (`top.rs`), or whole.
 pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
     let planned = crate::sys::planned(sql)?;
@@ -670,7 +670,7 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
     if let Some(c) = n.key.iter().chain(n.sequence_by.iter()).find(|c| !has(c)) {
         bail!("{c}: {} name columns the view's query gives", said());
     }
-    if let Some(c) = columns.iter().find(|c| [crate::rerun::CHANGED, "__newest", DELETE].contains(&c.as_str()) || c.starts_with(crate::rerun::PLACED)) {
+    if let Some(c) = columns.iter().find(|c| [crate::rerun::CHANGED, "__newest", "__ended", DELETE].contains(&c.as_str()) || c.starts_with(crate::rerun::PLACED)) {
         bail!("{c} is a name a view of each key's newest row keeps for itself: name your column something else");
     }
     if let Some(v) = versions {
@@ -689,14 +689,15 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
         let ctx = session_for(lake, &planned, "", None, scope).await.ok()?;
         crate::engine::sql(&ctx, &planned).await.ok().map(|_| q)
     };
+    let first = versions.is_some_and(|v| v.scd == 0);
     if n.sequence_by.is_none() {
-        if let Some((changed, tables)) = crate::rerun::with_changed(sql) {
-            if let Some(q) = plans(n.query(sql, &columns, Some((&changed, tables)))).await {
+        if let Some((changed, tables)) = crate::rerun::with_changed(sql, first) {
+            if let Some(q) = plans(n.query(sql, &columns, Some((&changed, tables)), first)).await {
                 return Ok(q);
             }
         }
     }
-    plans(n.query(sql, &columns, None)).await.with_context(|| format!("{}: the query that keeps each key's newest row doesn't plan", said()))
+    plans(n.query(sql, &columns, None, first)).await.with_context(|| format!("{}: the query that keeps each key's newest row doesn't plan", said()))
 }
 
 /// A session view's bound (by its id, `job_id`): no session still open starts before this (µs).
@@ -1610,7 +1611,7 @@ async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta
             crate::rules::whole::Partials::plan(base, &empty.schema(), &w).with_context(what)?;
             continue;
         }
-        if let Some(err) = crate::rules::not_a_row_rule(&e.check) {
+        if let Some(err) = crate::rules::not_a_row_rule(&e.check, "check constraint") {
             return Err(err.context(format!("check {} of {name}", e.name)));
         }
         crate::rules::fit::breaking(crate::defaults::base(), &empty, &e.check).with_context(|| format!("check {} of {name}: CHECK ({})", e.name, e.check))?;
@@ -2671,10 +2672,9 @@ pub(crate) fn keeps_ids(plan: &LogicalPlan, merge: &BTreeMap<String, String>, up
 /// subquery (`grouped`: under a GROUP BY too)? Only then can it take a changed row back, since
 /// anything else it read would be as it is when the change comes, not as it was.
 pub(crate) fn alone(p: &LogicalPlan, grouped: bool) -> bool {
-    use datafusion::common::tree_node::TreeNode;
     use datafusion::logical_expr::LogicalPlan::*;
     let node = matches!(p, Projection(_) | Filter(_) | SubqueryAlias(_) | TableScan(_)) || (grouped && matches!(p, Aggregate(_)));
-    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
+    let subquery = |e: &Expr| crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)));
     node && !p.expressions().iter().any(subquery) && p.inputs().len() <= 1 && p.inputs().iter().all(|i| alone(i, grouped))
 }
 
@@ -3591,7 +3591,7 @@ async fn view_rows(lake: &Lake, v: &View, meta: &TableMeta, rows: &[RecordBatch]
 /// table's `_row_id`), and they aren't the source's (12-05: a joined table's rows read with them, then cut to its
 /// columns, gained them on one side of its union and not the other).
 pub(crate) fn carry(plan: LogicalPlan, names: &[&str], source: &str) -> Result<LogicalPlan> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::common::tree_node::Transformed;
     let of = crate::query::table_ref(source);
     fn go(plan: LogicalPlan, names: &[&str], of: &datafusion::common::TableReference) -> datafusion::common::Result<(LogicalPlan, bool)> {
         if let LogicalPlan::TableScan(_) = &plan {
@@ -3599,7 +3599,7 @@ pub(crate) fn carry(plan: LogicalPlan, names: &[&str], source: &str) -> Result<L
             return Ok((plan, read));
         }
         let mut above = crate::rerun::names(&plan, of); // (the source's own plan, inlined: its alias)
-        let plan = plan.map_children(|c| {
+        let plan = crate::optimize::inputs_mapped(plan, &mut |c| {
             let (c, read) = go(c, names, of)?;
             above |= read;
             Ok(Transformed::yes(c))
@@ -3723,8 +3723,7 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
 
 /// Whether `e` reads only `m`'s keys (and no subquery).
 fn of_keys(e: &Expr, m: &TableMeta) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
+    e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))
 }
 
 /// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
@@ -3761,9 +3760,9 @@ pub(crate) async fn sums_nullable(lake: &Lake, table: &str) -> Result<Vec<(Strin
 /// rule, checked as rows are written. For what the plan's nodes may give (`null_sums`), never to run it. A scan of no table
 /// of this lake is left as it is.
 async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
-    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
     let mut names = std::collections::BTreeSet::new();
-    plan.apply(|p| {
+    crate::optimize::own_steps_seen(plan, &mut |p| {
         if let LogicalPlan::TableScan(s) = p {
             names.insert(s.table_name.to_string());
         }
@@ -3776,7 +3775,7 @@ async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
             held.insert(name, not_null);
         }
     }
-    let read = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
+    let mut read = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
         match p {
             LogicalPlan::TableScan(mut s) => {
                 let Some(not_null) = held.get(&s.table_name.to_string()).filter(|n| !n.is_empty()) else { return Ok(Transformed::no(LogicalPlan::TableScan(s))) };
@@ -3787,7 +3786,7 @@ async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
             p => Ok(Transformed::yes(p.recompute_schema()?)), // (a node above a scan read so: its schema worked out again)
         }
     };
-    Ok(plan.clone().transform_up(read)?.data)
+    Ok(crate::optimize::own_plans_up(plan.clone(), &mut read)?.data)
 }
 
 /// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
@@ -3803,12 +3802,11 @@ pub(crate) fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
 /// A stream join view: its two tables (both of this lake, append tables), its columns from the
 /// query, and where it starts (rows written from now on, paired with whatever the other side has).
 async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: Join, from: Vec<String>, written: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
-    use datafusion::common::tree_node::TreeNode;
     let planned = crate::sys::planned(sql)?;
     let ctx = session_for(lake, &planned, "", None, scope).await?;
     let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
     let mut scans = vec![];
-    plan.apply(|p| {
+    crate::optimize::own_steps_seen(&plan, &mut |p| {
         if let LogicalPlan::TableScan(t) = p {
             scans.push(t.table_name.to_string());
         }

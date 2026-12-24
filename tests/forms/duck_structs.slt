@@ -81,6 +81,32 @@ SELECT map_extract_value(MAP {'key1': 10, 'key2': 20}, 'nope')
 ----
 NULL
 
+# (a list of the value, empty where the map has no such key: a key whose value is NULL is told from none)
+query TTTT
+SELECT map_extract(MAP {'a': 1}, 'a'), map_extract(MAP {'a': 1}, 'b'), element_at(MAP {'a': NULL::INT}, 'a'), element_at(MAP {1: 1}, 1.5)
+----
+[1] [] [NULL] []
+
+query TTT
+SELECT map_extract(MAP {'a': 1}, NULL), map_extract(NULL::MAP(VARCHAR, INTEGER), 'a'), map_extract_value(MAP {'a': 1}, NULL)
+----
+[] NULL NULL
+
+# (0 and -0 are one key, as they are one number, in a subscript too)
+query TIBI
+SELECT map_extract(m, -0.0::DOUBLE), map_extract_value(m, -0.0::DOUBLE), map_contains(m, -0.0::DOUBLE), m[-0.0::DOUBLE] FROM (SELECT MAP {0.0::DOUBLE: 1} AS m)
+----
+[1] 1 true 1
+
+# (each row's own key, in its own map)
+query ITIT
+SELECT v, map_extract(MAP {'n' || (v % 3): v, 'x': 9}, 'n1'), map_extract_value(MAP {'n' || (v % 3): v, 'x': 9}, 'n' || (v % 2)), map_extract(MAP {v: 'a'}, v % 2) FROM range(1, 5) t(v) ORDER BY v
+----
+1 [1] 1 [a]
+2 [] NULL []
+3 [] NULL []
+4 [4] NULL []
+
 query T
 SELECT array_value(1, 2, 3)
 ----

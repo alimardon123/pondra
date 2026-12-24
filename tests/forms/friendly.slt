@@ -584,6 +584,77 @@ SELECT weighted_avg(x, g) FROM qd
 statement error 22003 percentile_disc's percentile is a number from 0 to 1
 SELECT percentile_disc(1.5) WITHIN GROUP (ORDER BY x) FROM qd
 
+# Postgres's percentile_cont of a list of fractions, a value each (1..4: 1.75 and 2.5), a NULL fraction a NULL, and
+# percentile_disc's list the same
+query T
+SELECT percentile_cont(ARRAY[0.25, 0.5]) WITHIN GROUP (ORDER BY x)::text FROM (VALUES (1), (2), (3), (4)) AS t(x)
+----
+[1.75, 2.5]
+
+query B
+SELECT array_element(percentile_cont(ARRAY[0.25, NULL, 0.5]) WITHIN GROUP (ORDER BY x), 2) IS NULL FROM (VALUES (1), (2), (3), (4)) AS t(x)
+----
+true
+
+query I
+SELECT array_element(percentile_disc(ARRAY[0.25, NULL, 0.5]) WITHIN GROUP (ORDER BY x), 3) FROM (VALUES (1), (2), (3), (4)) AS t(x)
+----
+2
+
+# DISTINCT is honoured: over 1, 1, 1, 4 the percentiles see 1 and 4 once each
+query I
+SELECT quantile_disc(DISTINCT x, 0.6) FROM (VALUES (1), (1), (1), (4)) AS t(x)
+----
+4
+
+query B
+SELECT array_element(quantile_cont(DISTINCT x, [0.5, 1.0]), 1) = 2.5 AND array_element(quantile_cont(DISTINCT x, [0.5, 1.0]), 2) = 4.0 FROM (VALUES (1), (1), (1), (4)) AS t(x)
+----
+true
+
+# Postgres's percentile_cont of intervals: each field interpolated (1 month and 3 days at 0.3 is 12 days -21:36:00), a median
+# of 1 day and 3 days is 2 days, and of 1 month, 40 days and 50 days is 40 days
+query T
+SELECT (percentile_cont(0.3) WITHIN GROUP (ORDER BY x))::text FROM (VALUES (INTERVAL '1 month'), (INTERVAL '3 days')) AS t(x)
+----
+12 days -21:36:00
+
+query B
+SELECT median(x) = INTERVAL '2 days' FROM (VALUES (INTERVAL '1 day'), (INTERVAL '3 days')) AS t(x)
+----
+true
+
+query B
+SELECT median(x) = INTERVAL '40 days' FROM (VALUES (INTERVAL '1 month'), (INTERVAL '40 days'), (INTERVAL '50 days')) AS t(x)
+----
+true
+
+# A median of dates is a timestamp at noon, list_median takes the same median, and a median of times is a time at 10:30
+query T
+SELECT median(x)::text FROM (VALUES (DATE '2024-01-01'), (DATE '2024-01-02')) AS t(x)
+----
+2024-01-01 12:00:00
+
+query T
+SELECT list_median([DATE '2024-01-01', DATE '2024-01-02'])::text
+----
+2024-01-01 12:00:00
+
+query B
+SELECT median(x) = TIME '10:30:00' FROM (VALUES (TIME '10:00:00'), (TIME '11:00:00')) AS t(x)
+----
+true
+
+statement error 22003 percentile_cont's percentile is a number from 0 to 1
+SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM qd
+
+# A text is refused by the median and by a list of fractions, as before
+statement error
+SELECT median(x) FROM (VALUES ('a'), ('b')) AS t(x)
+
+statement error
+SELECT percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES ('a'), ('b')) AS t(x)
+
 # DuckDB's list_select, list_where, list_grade_up, typeof, strip_accents and nfc_normalize (D1). A NULL item shows as
 # nothing in a list's text, so it is tested as an item (`array_element(…, n) IS NULL`).
 query T
@@ -801,7 +872,23 @@ SELECT regexp_extract_all('abc', 'a', 1)
 statement error 22023 Unrecognized Regex option e
 SELECT regexp_extract_all('abc', 'a', 0, 'e')
 
-# DuckDB 2.0's options: s lets . take a newline; m, n and p change nothing; g is regexp_replace's (12-06 audit L15)
+# A pattern reads one way in every function, from a column too: . takes a line's end, as Postgres's does (DuckDB's stops there)
+query BTTITIT
+SELECT s ~ p, regexp_replace(s, p, 'x'), replace(regexp_extract(s, p), chr(10), '/'), len(regexp_extract_all(s, p)), array_to_string(string_split_regex(s, p), '|'), regexp_count(s, p), array_to_string(regexp_split_to_array(s, p), '|') FROM (VALUES ('1a' || chr(10) || 'b2', 'a.b')) v(s, p)
+----
+true 1x2 a/b 1 1|2 1 1|2
+
+query BTTITIT
+SELECT s ~ 'a.b', regexp_replace(s, 'a.b', 'x'), replace(regexp_extract(s, 'a.b'), chr(10), '/'), len(regexp_extract_all(s, 'a.b')), array_to_string(string_split_regex(s, 'a.b'), '|'), regexp_count(s, 'a.b'), array_to_string(regexp_split_to_array(s, 'a.b'), '|') FROM (VALUES ('1a' || chr(10) || 'b2')) v(s)
+----
+true 1x2 a/b 1 1|2 1 1|2
+
+query IT
+SELECT len(regexp_extract_all('a cat', p)), array_to_string(string_split_regex('a cat', p), '|') FROM (VALUES ('\mcat')) v(p)
+----
+1 a |
+
+# DuckDB's options: s lets . take a line's end, m, n and p don't; g is regexp_replace's (12-06 audit L15)
 query III
 SELECT len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 's')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'm')), len(regexp_extract_all('a' || chr(10) || 'b', 'a.b', 0, 'p'))
 ----
@@ -1126,3 +1213,112 @@ query I
 SELECT count(*) FILTER (WHERE coalesce(NOT VALUE IS NULL, false)) FROM range(0, 5)
 ----
 5
+
+# x [NOT] BETWEEN SYMMETRIC a AND b holds with a and b either way round; NOT takes all of it, and its NULLs are Postgres's.
+# ASYMMETRIC is BETWEEN's own, which is not symmetric.
+query T
+SELECT 2 BETWEEN SYMMETRIC 3 AND 1
+----
+true
+
+query T
+SELECT 2 BETWEEN SYMMETRIC 3 AND 1 AND true
+----
+true
+
+query T
+SELECT NOT 2 BETWEEN SYMMETRIC 3 AND 1
+----
+false
+
+query T
+SELECT 2 NOT BETWEEN SYMMETRIC 3 AND 1
+----
+false
+
+query T
+SELECT 5 BETWEEN SYMMETRIC NULL AND 3
+----
+NULL
+
+query T
+SELECT 5 NOT BETWEEN SYMMETRIC NULL AND 3
+----
+NULL
+
+query T
+SELECT 2 BETWEEN ASYMMETRIC 3 AND 1
+----
+false
+
+query T
+SELECT 2 BETWEEN SYMMETRIC -3 AND 1
+----
+false
+
+query T
+SELECT 0 BETWEEN SYMMETRIC (3) AND -1
+----
+true
+
+# |/ is the square root, ||/ the cube root and @ the absolute value, each of x read to Postgres's rank: + - * / are in x, = is not.
+query T
+SELECT |/ 25.0 + 1
+----
+5.099019513593
+
+query T
+SELECT |/ 4 * 4
+----
+4
+
+query T
+SELECT |/ 25.0 = 5
+----
+true
+
+query T
+SELECT 1 + |/ 4 + 1
+----
+3.2360679775
+
+query T
+SELECT |/ |/ 16
+----
+2
+
+query T
+SELECT ||/ 27.0
+----
+3
+
+query T
+SELECT @ -5 + 2
+----
+3
+
+query T
+SELECT - @ -3
+----
+-3
+
+query T
+SELECT 2 * @ -3
+----
+6
+
+query T
+SELECT @ (-3)
+----
+3
+
+query T
+SELECT @ -5::int
+----
+5
+
+# a text's @ and |/ are a text: an e-mail address is not an absolute value, and `|/` in quotes is one too.
+query TT
+SELECT 'a@b', '|/'
+----
+a@b |/

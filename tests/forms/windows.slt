@@ -65,3 +65,16 @@ query III
 SELECT max(r), max(r) / 2, sum(n) / 2 FROM (SELECT row_number() OVER (ORDER BY x, g) AS r, ntile(3) OVER (ORDER BY x) AS n FROM s) AS t
 ----
 5 2 4
+
+# A sliding window and a session are taken in a materialized view that ends EMIT FINAL; elsewhere the refusal says so
+statement ok
+CREATE TABLE win_places (id INT, at TIMESTAMP)
+
+statement error 0A000 HOP\(…\) isn't taken here.*EMIT FINAL.*date_bin
+SELECT count(*) FROM win_places GROUP BY HOP(at, INTERVAL '1 minute', INTERVAL '5 minutes')
+
+statement error 0A000 SESSION\(…\) isn't taken here.*EMIT FINAL
+CREATE MATERIALIZED VIEW win_sessions AS SELECT count(*) AS n FROM win_places GROUP BY SESSION(at, INTERVAL '5 minutes')
+
+statement error 42703 No field named window_start.*EMIT FINAL
+CREATE MATERIALIZED VIEW win_hops AS SELECT window_start, count(*) AS n FROM win_places GROUP BY HOP(at, INTERVAL '1 minute', INTERVAL '5 minutes')

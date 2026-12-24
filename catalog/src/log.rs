@@ -14,9 +14,10 @@ use crate::store::*;
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures::future::Either;
-use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::arrow::buffer::Buffer;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
-use datafusion::arrow::ipc::{reader::StreamReader, CompressionType};
+use datafusion::arrow::ipc::{reader::{StreamDecoder, StreamReader}, CompressionType};
 use datafusion::arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -922,7 +923,7 @@ pub fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
     }
     match (ack.refused, ack.gone, ack.moved, ack.stale) {
         (_, true, _, _) if a.src.for_table.is_some() => Err(gone(&a.table).into()),
-        (true, _, _, _) => Err(format!("{} has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", a.table).into()),
+        (true, _, _, _) => Err(unchecked(&a.table).into()),
         (_, true, _, _) => Err(format!("no table {}", a.table).into()),
         (_, _, true, _) => Err(moved(&a.table).into()),
         (_, _, _, true) => Err(stale(&a.table).into()),
@@ -967,6 +968,13 @@ pub fn moved(table: &str) -> String {
 /// read it, `Part::parents`): 40001, so they are written again, now.
 pub fn stale(table: &str) -> String {
     format!("could not serialize the write into {table}: its columns, its checks or the views that join it changed while its rows were written. Run it again")
+}
+
+/// What the leader says of rows sent as a table's with no UNIQUE and no enforced FOREIGN KEY are, unchecked, where it has one by
+/// now (`Ack::refused`: an ALTER TABLE … ADD or a COMMIT put it in while they were written): 40001, so the statement is run
+/// again, where the leader checks its rows.
+pub fn unchecked(table: &str) -> String {
+    format!("could not serialize the write into {table}: a UNIQUE or a FOREIGN KEY constraint was added to it while its rows were written, so they weren't checked against it. Run it again")
 }
 
 /// What the leader says of rows made for one table (`Src::for_table`) whose name is no table's now, or another's (a DROP, a
@@ -2313,12 +2321,33 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
     Ok(StreamReader::try_new(ipc, None)?.collect::<Result<_, _>>()?)
 }
 
+/// The batches of an Arrow IPC stream a program sent, and their schema. What isn't compressed stays where it is, in `ipc`:
+/// a reader copies each message out first, 150 MB more for a million line items while the body is held beside them.
+pub fn decode_sent(ipc: &Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let in_place = || -> Result<_> {
+        let (mut rest, mut decoder, mut batches) = (Buffer::from(ipc.clone()), StreamDecoder::new(), vec![]);
+        while let Some(b) = decoder.decode(&mut rest)? {
+            batches.push(b);
+        }
+        decoder.finish()?;
+        Ok((decoder.schema().context("a stream with no schema")?, batches))
+    };
+    // (a stream with no end mark, whose last batch has no bytes of its own, reads as cut short there: the reader has the say)
+    in_place().or_else(|_| {
+        let stream = StreamReader::try_new(&ipc[..], None)?;
+        Ok((stream.schema(), stream.collect::<Result<_, _>>()?))
+    })
+}
+
 /// The batches of one part of a segment (`pack_with`: one batch, `sys::compact`ed, maybe in row slices), as they were
 /// appended: each batch's packed numbers made as they were (`packed_rows::unpack`), each slice's `_row_id`s run on from the
 /// slices before it (`sys::expand`). With `only`, its columns alone: the others' bytes are passed over, not unpacked (one is
 /// read where the part has none of them, for its rows' count).
-pub fn decode_part(ipc: &[u8], only: Option<&Schema>) -> Result<Vec<RecordBatch>> {
-    let mut stream = StreamReader::try_new(ipc, None)?;
+///
+/// Each batch is decoded as it is asked for: a fold takes a part a slice at a time (`query::tail_stream`).
+pub fn part_slices(ipc: Bytes, only: Option<&Schema>) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send + use<>> {
+    let ipc = std::io::Cursor::new(ipc);
+    let mut stream = StreamReader::try_new(ipc.clone(), None)?;
     if let Some(only) = only {
         let held = stream.schema();
         let asked: Vec<usize> = (0..held.fields().len()).filter(|&i| only.index_of(held.field(i).name()).is_ok()).collect();
@@ -2326,13 +2355,13 @@ pub fn decode_part(ipc: &[u8], only: Option<&Schema>) -> Result<Vec<RecordBatch>
         stream = StreamReader::try_new(ipc, Some(asked))?;
     }
     let mut at = 0i64;
-    stream.map(|b| {
+    Ok(stream.map(move |b| {
         let b = crate::packed_rows::unpack(b?)?;
         let n = b.num_rows() as i64;
         let b = crate::row_stamps::expand(b, at);
         at += n;
         b
-    }).collect()
+    }))
 }
 
 /// Milliseconds since the Unix epoch: the machine's clock on a node, the browser's on a page (`clock::wall_ms`).
@@ -2368,6 +2397,9 @@ pub async fn waiting(lake: &Lake, after: u64, upto: Option<u64>, mark: impl Fn(&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part's batches, all at once.
+    fn decode_part(ipc: &[u8], only: Option<&Schema>) -> Result<Vec<RecordBatch>> { part_slices(Bytes::copy_from_slice(ipc), only)?.collect() }
     use crate::kv;
     use datafusion::arrow::array::{ArrayRef, DictionaryArray, Int64Array, StringArray};
     use datafusion::arrow::datatypes::Int32Type;
@@ -2737,6 +2769,36 @@ mod tests {
             assert_eq!(parts.len(), k, "{k} slices");
             let ids: Vec<i64> = parts.iter().flat_map(|p| p.column_by_name(crate::text::ROW_ID).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
             assert_eq!(ids, ((7 << 32)..(7 << 32) + n).collect::<Vec<_>>(), "{k} slices: each row its own id, in order");
+        }
+    }
+
+    #[test]
+    fn a_sent_stream_is_read_where_it_lies() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, NullArray, StringArray};
+        use datafusion::arrow::ipc::writer::StreamWriter;
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..5000));
+        let names: ArrayRef = Arc::new(StringArray::from_iter_values((0..5000).map(|i| format!("name {i}"))));
+        let b = RecordBatch::try_from_iter([("id", ids), ("name", names)]).unwrap();
+        let written = |b: &RecordBatch, how: IpcWriteOptions| {
+            let mut w = StreamWriter::try_new_with_options(vec![], &b.schema(), how).unwrap();
+            w.write(b).unwrap();
+            w.write(&b.slice(0, 3)).unwrap();
+            w.into_inner().unwrap()
+        };
+        let sent = Bytes::from(written(&b, IpcWriteOptions::default()));
+        let (schema, read) = decode_sent(&sent).unwrap();
+        assert_eq!((&schema, &read), (&b.schema(), &vec![b.clone(), b.slice(0, 3)]));
+        let text = read[0].column(1).to_data().buffers()[1].as_ptr();
+        assert!(sent.as_ptr_range().contains(&text), "the column's text is the body's own, not a copy");
+        // (compressed, as a client may send it; and with no end mark, a last batch of no bytes among them)
+        let packed = Bytes::from(written(&b, IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD)).unwrap()));
+        assert_eq!(decode_sent(&packed).unwrap().1, read);
+        let nulls = RecordBatch::try_from_iter([("n", Arc::new(NullArray::new(7)) as ArrayRef)]).unwrap();
+        for b in [&b, &nulls] {
+            let whole = written(b, IpcWriteOptions::default());
+            let open = Bytes::copy_from_slice(&whole[..whole.len() - 8]);
+            assert_eq!(decode_sent(&open).unwrap(), (b.schema(), vec![b.clone(), b.slice(0, 3)]), "no end mark");
+            assert!(decode_sent(&open.slice(..open.len() / 2)).is_err() || b.num_columns() == 1, "cut short");
         }
     }
 

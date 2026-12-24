@@ -1,6 +1,6 @@
 # A text column taken to a shorter VARCHAR(n), or to a first length, looks at its rows first: fitting rows let it go, and a row too
 # long refuses it with 22001 and the column keeps its length (invariant 298). CREATE OR ALTER TABLE does the same, and a longer length
-# is taken at once. Each answer is Postgres's, as Postgres 16 gives it.
+# is taken at once. A USING that cuts the rows takes them cut. Each answer is Postgres's, as Postgres 16 gives it.
 
 statement ok
 CREATE TABLE sl_t (id BIGINT, s TEXT)
@@ -14,17 +14,26 @@ ALTER TABLE sl_t ALTER COLUMN s TYPE varchar(3) USING s::varchar(3)
 statement error 22001 value too long for type character varying\(3\)
 INSERT INTO sl_t VALUES (3, 'four')
 
-statement error 22001 1 rows of sl_t are longer
+statement ok
 ALTER TABLE sl_t ALTER COLUMN s TYPE varchar(2) USING s::varchar(2)
+
+query IT
+SELECT id, s FROM sl_t ORDER BY id
+----
+1 ab
+2 de
+
+statement error 22001 value too long for type character varying\(2\)
+INSERT INTO sl_t VALUES (4, 'xyz')
+
+statement ok
+CREATE OR ALTER TABLE sl_t (id BIGINT, s varchar(3))
 
 statement ok
 INSERT INTO sl_t VALUES (4, 'xyz')
 
-statement error 22001 2 rows of sl_t are longer
+statement error 22001 1 rows of sl_t are longer
 CREATE OR ALTER TABLE sl_t (id BIGINT, s varchar(2))
-
-statement ok
-CREATE OR ALTER TABLE sl_t (id BIGINT, s varchar(3))
 
 query I
 SELECT count(*) FROM sl_t

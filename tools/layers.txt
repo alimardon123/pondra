@@ -153,6 +153,7 @@ dialect_fns engine
 duck_dates engine
 duck_structs engine
 duck_math engine
+date_bins engine
 duck_aggs engine
 duck_lists engine
 duck_list_aggs engine
@@ -165,6 +166,7 @@ duck_names engine
 redirect engine
 diff_steps engine
 divide engine
+shifts engine
 div engine
 jobs engine
 letter_case engine
@@ -178,7 +180,9 @@ explain engine
 explain_view engine
 ext engine
 ext_names engine
+file_shape engine
 file_numbers engine
+json_lines engine
 extension engine
 built_in_already engine
 table_formats engine
@@ -214,6 +218,7 @@ interval_math base
 interval_text base
 sort_names engine
 meant engine
+series_rows engine
 pg_arrays engine
 pg_matches engine
 pg_patterns engine
@@ -271,6 +276,7 @@ true_keys engine
 true_orders engine
 whole_groups engine
 whole_windows engine
+whole_rows engine
 numbers_in_turn engine
 numbers_in_order engine
 oom engine
@@ -297,6 +303,7 @@ request_body engine
 rerun engine
 returning engine
 reuse engine
+named_once engine
 routines engine
 rules engine
 rules_of_change engine
@@ -323,6 +330,7 @@ core_statements engine
 connections catalog
 string_agg engine
 ordered_aggs engine
+distinct engine
 sys engine
 signin engine
 similar_to engine
@@ -337,7 +345,10 @@ txn engine
 types engine
 undrop engine
 unnest_deep engine
+unnest_rows engine
 untyped engine
+quoted_numbers engine
+outer_totals engine
 users engine
 vars engine
 versions engine

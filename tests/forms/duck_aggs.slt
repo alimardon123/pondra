@@ -78,3 +78,448 @@ SELECT p.x, p.y FROM (SELECT unnest(lttb(x, y, 3 ORDER BY x)) AS p FROM (VALUES 
 1 1
 4 8
 5 3
+
+# percentile_cont of a REAL is a DOUBLE; quantile_cont, DuckDB's name for it, keeps the REAL
+query TT
+SELECT CAST(percentile_cont(0.5) WITHIN GROUP (ORDER BY x) AS VARCHAR), CAST(quantile_cont(x, 0.5) AS VARCHAR) FROM (VALUES (CAST(1.9 AS REAL))) AS t(x)
+----
+1.899999976158142 1.9
+
+# percentile_cont keeps every digit of its weight (DataFusion cut it to six): 0.7 over 1..8, and 0.95 over 1..38 as a DOUBLE
+query T
+SELECT CAST(percentile_cont(0.7) WITHIN GROUP (ORDER BY x) AS VARCHAR) FROM (SELECT CAST(x AS DOUBLE) AS x FROM generate_series(1, 8) AS g(x)) t
+----
+5.8999999999999995
+
+query T
+SELECT CAST(percentile_cont(0.95) WITHIN GROUP (ORDER BY x) AS VARCHAR) FROM (SELECT CAST(x AS DOUBLE) AS x FROM generate_series(1, 38) AS g(x)) t
+----
+36.15
+
+# one GROUP BY: the even and the odd of 1..16 at 0.7, each its own answer
+query IT
+SELECT k, CAST(percentile_cont(0.7) WITHIN GROUP (ORDER BY x) AS VARCHAR) FROM (SELECT x % 2 AS k, CAST(x AS DOUBLE) AS x FROM generate_series(1, 16) AS s(x)) t GROUP BY k ORDER BY k
+----
+0 11.799999999999999
+1 10.799999999999999
+
+# one window: the running 0.7 over 1..8, its third row and its eighth
+query IT
+SELECT x, CAST(v AS VARCHAR) FROM (SELECT x, quantile_cont(x, 0.7) OVER (ORDER BY x) AS v FROM (SELECT CAST(x AS BIGINT) AS x FROM generate_series(1, 8) AS s(x)) t) u WHERE x IN (3, 8) ORDER BY x
+----
+3 2.4
+8 5.8999999999999995
+
+# DISTINCT in the aggregates that didn't heed it: the repeats are dropped, as Postgres and DuckDB drop them.
+query T
+SELECT json_agg(DISTINCT x)::text FROM (VALUES (2), (1), (2)) t(x)
+----
+[1, 2]
+
+query I
+SELECT product(DISTINCT x)::bigint FROM (VALUES (1), (2), (2), (7)) t(x)
+----
+14
+
+query R
+SELECT round(stddev(DISTINCT x), 4) FROM (VALUES (1.0), (2.0), (2.0), (7.0)) t(x)
+----
+3.2146
+
+query R
+SELECT round(covar_pop(DISTINCT x, y), 4) FROM (VALUES (1.0, 2.0), (2.0, 3.0), (2.0, 3.0), (7.0, 5.0)) t(x, y)
+----
+3.2222
+
+# two jsonb that are one number are one value
+query I
+SELECT json_array_length(json_group_array(DISTINCT j)) FROM (VALUES (CAST('1' AS JSONB)), (CAST('1.0' AS JSONB)), (CAST('2' AS JSONB))) t(j)
+----
+2
+
+# the greatest n and the least n of the distinct values
+query TT
+SELECT max(DISTINCT x, 2), min(DISTINCT x, 2) FROM (VALUES (7), (7), (1), (1), (3), (NULL)) t(x)
+----
+[7, 3] [1, 3]
+
+statement error DISTINCT is not implemented for window functions
+SELECT product(DISTINCT x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) FROM (VALUES (1), (2)) t(x)
+
+# sum of a BOOLEAN is how many are true (DuckDB's): a BIGINT, NULL where there are no values; DISTINCT, FILTER and OVER too
+query I
+SELECT sum(x > 1) FROM (VALUES (1), (2), (3)) t(x)
+----
+2
+
+query I
+SELECT sum(DISTINCT x > 1) FROM (VALUES (1), (2), (2), (NULL)) t(x)
+----
+1
+
+query I
+SELECT sum(x > 1) FILTER (WHERE x < 3) FROM (VALUES (1), (2), (3)) t(x)
+----
+1
+
+query I
+SELECT sum(true)
+----
+1
+
+query II rowsort
+SELECT x, sum(x > 1) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3), (4)) t(x)
+----
+1 0
+2 1
+3 2
+4 2
+
+query II
+SELECT k, sum(v > 5) FROM (VALUES (1, 4), (1, 6), (2, 9), (2, NULL), (3, 1), (3, 2), (3, 7), (4, NULL)) t(k, v) GROUP BY k ORDER BY k
+----
+1 1
+2 1
+3 1
+4 NULL
+
+query I
+SELECT sum(x > 1) FROM (VALUES (1)) t(x) WHERE x > 5
+----
+NULL
+
+# count_if with DISTINCT, FILTER and OVER: count of a CASE that is 1 where the test is true
+query I
+SELECT count_if(DISTINCT x > 1) FROM (VALUES (1), (2), (3)) t(x)
+----
+1
+
+query I
+SELECT count_if(x > 1) FILTER (WHERE x < 3) FROM (VALUES (1), (2), (3)) t(x)
+----
+1
+
+query II rowsort
+SELECT x, count_if(x > 1) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM (VALUES (1), (2), (3), (4)) t(x)
+----
+1 0
+2 1
+3 2
+4 2
+
+# avg of a TIMESTAMP is a TIMESTAMP(6), a DATE's a TIMESTAMP(6) and a TIME's a TIME(6): each mean rounded once, to the microsecond
+query B
+SELECT avg(t) = TIMESTAMP '2020-01-01 00:00:00.000001' FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-01 00:00:00.000003')) v(t)
+----
+true
+
+query B
+SELECT avg(t) = TIMESTAMP '1960-01-01 00:00:00.000002' FROM (VALUES (TIMESTAMP '1960-01-01 00:00:00'), (TIMESTAMP '1960-01-01 00:00:00.000003')) v(t)
+----
+true
+
+query B
+SELECT avg(t) = TIMESTAMP '2020-01-01 00:00:00.000001' FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00.000000'), (TIMESTAMP '2020-01-01 00:00:00.000001'), (TIMESTAMP '2020-01-01 00:00:00.000001')) v(t)
+----
+true
+
+query B
+SELECT avg(t) = TIMESTAMP '2020-01-01 00:00:00' FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-01 00:00:00.000001')) v(t)
+----
+true
+
+query B
+SELECT avg(t) = TIMESTAMP '1960-01-01 00:00:00.000001' FROM (VALUES (TIMESTAMP '1960-01-01 00:00:00'), (TIMESTAMP '1960-01-01 00:00:00'), (TIMESTAMP '1960-01-01 00:00:00.000001')) v(t)
+----
+true
+
+query B
+SELECT avg(t) = TIMESTAMP '1960-01-01 00:00:00.000002' FROM (VALUES (TIMESTAMP '1960-01-01 00:00:00'), (TIMESTAMP '1960-01-01 00:00:00.000003'), (TIMESTAMP '1960-01-01 00:00:00.000003')) v(t)
+----
+true
+
+query B
+SELECT avg(t) = TIMESTAMP '2020-01-01 00:00:00.000002' FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00.000001'), (NULL), (TIMESTAMP '2020-01-01 00:00:00.000003')) v(t)
+----
+true
+
+query B
+SELECT avg(t) = TIMESTAMP '2020-01-01 00:00:00.000001' FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-01 00:00:00.000003'), (TIMESTAMP '2020-01-01 00:00:00.000003')) v(t)
+----
+true
+
+query B
+SELECT avg(t) FILTER (WHERE i < 3) = TIMESTAMP '2020-01-01 00:00:00.000001' FROM (VALUES (1, TIMESTAMP '2020-01-01 00:00:00'), (2, TIMESTAMP '2020-01-01 00:00:00.000003'), (3, TIMESTAMP '2021-01-01 00:00:00')) v(i, t)
+----
+true
+
+query B
+SELECT avg(DISTINCT t) = TIMESTAMP '2020-01-01 00:00:00.000001' FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00.000000'), (TIMESTAMP '2020-01-01 00:00:00.000003'), (TIMESTAMP '2020-01-01 00:00:00.000003')) v(t)
+----
+true
+
+query B
+SELECT avg(t) IS NULL FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00')) v(t) WHERE t > TIMESTAMP '2030-01-01 00:00:00'
+----
+true
+
+query B
+SELECT avg(d) = TIMESTAMP '1960-01-01 12:00:00' FROM (VALUES (DATE '1960-01-01'), (DATE '1960-01-02')) v(d)
+----
+true
+
+query B
+SELECT avg(d) = TIMESTAMP '1969-12-31 00:00:00' FROM (VALUES (DATE '1969-12-30'), (DATE '1970-01-01'), (DATE '1969-12-31')) v(d)
+----
+true
+
+query B
+SELECT avg(d) = TIMESTAMP '1969-12-30 12:00:00' FROM (VALUES (DATE '1969-12-30'), (DATE '1969-12-31')) v(d)
+----
+true
+
+query B
+SELECT avg(tm) = TIME '01:00:00.000001' FROM (VALUES (TIME '01:00:00.000001'), (TIME '01:00:00.000002')) v(tm)
+----
+true
+
+query B
+SELECT avg(tm) = TIME '01:00:00.000001' FROM (VALUES (TIME '01:00:00.000000'), (TIME '01:00:00.000001'), (TIME '01:00:00.000001')) v(tm)
+----
+true
+
+query B
+SELECT avg(tz) = TIMESTAMPTZ '2020-01-01 00:00:00.000001+00' FROM (VALUES (TIMESTAMPTZ '2020-01-01 00:00:00+00'), (TIMESTAMPTZ '2020-01-01 00:00:00.000003+00')) v(tz)
+----
+true
+
+# the same on a table's rows: a GROUP BY (a group of NULLs is NULL), a window whose frame slides, and a materialized view,
+# whose query runs whole (an average is kept in parts of numbers alone)
+statement ok
+CREATE TABLE stamps (id INT, g TEXT, t TIMESTAMP, d DATE, tm TIME)
+
+statement ok
+INSERT INTO stamps VALUES (1, 'a', TIMESTAMP '1960-01-01 00:00:00', DATE '1960-01-01', TIME '01:00:00.000001'), (2, 'a', TIMESTAMP '1960-01-01 00:00:00.000003', DATE '1960-01-02', TIME '01:00:00.000002'), (3, 'a', NULL, NULL, NULL), (4, 'b', TIMESTAMP '2020-01-01 00:00:00', DATE '1969-12-30', TIME '00:00:00'), (5, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', TIME '00:00:00.000003'), (6, 'b', TIMESTAMP '2020-01-01 00:00:00.000003', DATE '1969-12-31', NULL), (7, 'c', NULL, NULL, NULL), (8, 'c', NULL, NULL, NULL), (9, 'd', TIMESTAMP '2021-06-01 12:00:00', DATE '2021-06-01', TIME '12:00:00'), (10, 'd', TIMESTAMP '2021-06-01 12:00:00.000001', DATE '2021-06-02', TIME '12:00:00.000001')
+
+query TB
+SELECT g, avg(t) = CASE g WHEN 'a' THEN TIMESTAMP '1960-01-01 00:00:00.000002' WHEN 'b' THEN TIMESTAMP '2020-01-01 00:00:00.000002' ELSE TIMESTAMP '2021-06-01 12:00:00' END FROM stamps GROUP BY g ORDER BY g
+----
+a true
+b true
+c NULL
+d true
+
+query BB
+SELECT avg(d) = TIMESTAMP '1969-12-30 16:00:00', avg(tm) = TIME '00:00:00.000001' FROM stamps WHERE g = 'b'
+----
+true true
+
+query BB rowsort
+SELECT id, avg(t) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) IS NULL FROM stamps WHERE g = 'c'
+----
+7 true
+8 true
+
+query B rowsort
+SELECT i, avg(t) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) = CASE i WHEN 1 THEN TIMESTAMP '1960-01-01 00:00:00' WHEN 2 THEN TIMESTAMP '1960-01-01 00:00:00.000002' ELSE TIMESTAMP '1960-01-01 00:00:00.000003' END FROM (VALUES (1, TIMESTAMP '1960-01-01 00:00:00'), (2, TIMESTAMP '1960-01-01 00:00:00.000003'), (3, NULL)) v(i, t)
+----
+1 true
+2 true
+3 true
+
+statement ok
+CREATE MATERIALIZED VIEW stamp_means AS SELECT g, avg(t) AS a, count(*) AS n FROM stamps GROUP BY g
+
+query TBI rowsort
+SELECT g, a = TIMESTAMP '1960-01-01 00:00:00.000002', n FROM stamp_means WHERE g IN ('a', 'c')
+----
+a true 3
+c NULL 2
+
+statement ok
+DROP TABLE stamps CASCADE
+
+# DuckDB's histogram(x, bins) (dialect_fns.rs): each bin counts the values above the one before it and at or under it; the
+# values past the last bin count under the greatest value of the type; a bin list is cast to x's type, 1.5 an INTEGER's 2
+query T
+SELECT map_keys(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[1, 2, 5, 2147483647]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[2, 1, 2, 1]
+
+query T
+SELECT map_values(histogram(x, [1.5, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0), (1), (2), (3), (5), (6)) v(x)) t
+----
+[3, 2, 1]
+
+query T
+SELECT map_keys(histogram(x, [1.5, 2.5, -1.5, 0.5, 3.5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0)) v(x)) t
+----
+[-2, 1, 2, 3, 4]
+
+query T
+SELECT map_values(histogram(x, [1.5, 2.5, -1.5, 0.5, 3.5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (0)) v(x)) t
+----
+[0, 1, 0, 0, 0]
+
+query T
+SELECT map_keys(histogram(x, [5, 2, 2, 1]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (1), (2), (3), (5), (6)) v(x)) t
+----
+[1, 2, 5, 2147483647]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (VALUES (CAST(0.5 AS DOUBLE)), (1.0), (2.0), (3.0), (5.0), (6.0)) v(x)
+----
+[2, 1, 2, 1]
+
+query T
+SELECT map_values(histogram(x, ['1', '2', '5']))::text FROM (VALUES ('1'), ('10'), ('2'), ('abc')) v(x)
+----
+[1, 2, 0, 1]
+
+query T
+SELECT map_values(histogram(x, [DATE '2020-01-02', DATE '2020-01-05']))::text FROM (VALUES (DATE '2020-01-01'), (DATE '2020-01-02'), (DATE '2020-01-03'), (DATE '2020-01-05'), (DATE '2020-01-09')) v(x)
+----
+[2, 2, 1]
+
+query T
+SELECT map_values(histogram(x, [TIMESTAMP '2020-01-02 00:00:00', TIMESTAMP '2020-01-05 00:00:00']))::text FROM (VALUES (TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-02 00:00:00'), (TIMESTAMP '2020-01-09 00:00:00')) v(x)
+----
+[2, 0, 1]
+
+# a NaN is in the first bin, an infinity past the last
+query T
+SELECT map_values(histogram(x, [1, 2]))::text FROM (VALUES (CAST('nan' AS DOUBLE))) v(x)
+----
+[1, 0]
+
+query T
+SELECT map_values(histogram(x, [1, 2]))::text FROM (VALUES (CAST('inf' AS DOUBLE))) v(x)
+----
+[0, 0, 1]
+
+# no bins: every value is past them; no value at all, or NULL values only, is NULL
+query T
+SELECT map_values(histogram(x, []))::text FROM (VALUES (1), (2)) v(x)
+----
+[2]
+
+query T
+SELECT map_values(histogram(x, [1, 2, 5]))::text FROM (SELECT CAST(x AS INTEGER) AS x FROM (VALUES (CAST(NULL AS INTEGER))) v(x)) t
+----
+NULL
+
+statement error 22004
+SELECT histogram(x, [1, NULL, 5]) FROM (VALUES (1)) t(x)
+
+statement error 22023
+SELECT histogram(x, NULL) FROM (VALUES (1)) t(x)
+
+# quantile_disc takes DuckDB's index: 55 at 0.55 of 1..100, where Postgres's percentile_disc says 56; a NULL fraction is NULL
+query I
+SELECT quantile_disc(x, 0.55) FROM range(1, 101) AS t(x)
+----
+55
+
+query I
+SELECT percentile_disc(0.55) WITHIN GROUP (ORDER BY x) FROM range(1, 101) AS t(x)
+----
+56
+
+query I
+SELECT percentile_disc(NULL) WITHIN GROUP (ORDER BY x) FROM range(1, 4) AS t(x)
+----
+NULL
+
+query I
+SELECT percentile_cont(NULL) WITHIN GROUP (ORDER BY x) FROM range(1, 4) AS t(x)
+----
+NULL
+
+# a DISTINCT quantile_disc over a sliding frame: the greater of two values, DuckDB's index for two
+query II
+SELECT x, quantile_disc(DISTINCT x, 0.6) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM range(1, 6) AS t(x) ORDER BY x
+----
+1 1
+2 2
+3 3
+4 4
+5 5
+
+# regr_avgx(y, x) is the mean of x where y is not NULL, and regr_avgy(y, x) the mean of y where x is: each an average, so an infinity
+# or a NaN is the answer it makes (as Postgres and DuckDB give it), and a pair with a NULL is left out
+statement ok
+CREATE TABLE regr_xy (g INT, x DOUBLE, y DOUBLE)
+
+statement ok
+INSERT INTO regr_xy VALUES (1, 1, 2), (1, CAST('inf' AS DOUBLE), 3), (1, 2, 5), (2, CAST('nan' AS DOUBLE), 1), (2, 2, 2), (2, 3, 4)
+
+query ITT
+SELECT g, CAST(regr_avgx(y, x) AS VARCHAR), CAST(regr_avgy(y, x) AS VARCHAR) FROM regr_xy GROUP BY g ORDER BY g
+----
+1 Infinity 3.3333333333333335
+2 NaN 2.3333333333333335
+
+query TT
+SELECT CAST(regr_avgy(y, x) FILTER (WHERE g = 2) AS VARCHAR), CAST(regr_avgx(y, x) FILTER (WHERE g = 1) AS VARCHAR) FROM regr_xy
+----
+2.3333333333333335 Infinity
+
+query T rowsort
+SELECT CAST(regr_avgy(y, x) OVER () AS VARCHAR) FROM regr_xy WHERE g = 1
+----
+3.3333333333333335
+3.3333333333333335
+3.3333333333333335
+
+statement ok
+CREATE TABLE regr_yx (y DOUBLE, x DOUBLE)
+
+statement ok
+INSERT INTO regr_yx VALUES (1, 2), (NULL, 7), (4, NULL), (2, 5)
+
+query TT
+SELECT CAST(regr_avgx(y, x) AS VARCHAR), CAST(regr_avgy(y, x) AS VARCHAR) FROM regr_yx
+----
+3.5 1.5
+
+statement ok
+DROP TABLE regr_yx
+
+statement ok
+DROP TABLE regr_xy
+
+# count(DISTINCT j) OVER () of a JSONB counts its values as the aggregate does: '2' and '2.0' are one value, so 2 (the window's
+# DISTINCT gave 3 by the bytes)
+query T rowsort
+SELECT CAST(count(DISTINCT j) OVER () AS VARCHAR) FROM (VALUES (CAST('2' AS JSONB)), (CAST('2.0' AS JSONB)), (CAST('3' AS JSONB))) t(j)
+----
+2
+2
+2
+
+query T
+SELECT CAST(count(DISTINCT j) AS VARCHAR) FROM (VALUES (CAST('2' AS JSONB)), (CAST('2.0' AS JSONB)), (CAST('3' AS JSONB))) t(j)
+----
+2
+
+# array_agg(DISTINCT l) of lists goes from the least to the greatest, NULL last
+query T
+SELECT array_agg(DISTINCT l)::text FROM (VALUES ([2]), ([1]), ([2]), ([3]), ([0]), (NULL::INT[])) t(l)
+----
+[[0], [1], [2], [3], NULL]
+
+# a struct goes in the same order; a JSONB's '2' and '2.0' are one value, so '2', '2.0' and '1' are two
+query T
+SELECT array_agg(DISTINCT s)::text FROM (VALUES ({'a': 2}), ({'a': 1}), ({'a': 2})) t(s)
+----
+[{'a': 1}, {'a': 2}]
+
+query I
+SELECT len(array_agg(DISTINCT j)) FROM (VALUES (CAST('2' AS JSONB)), (CAST('2.0' AS JSONB)), (CAST('1' AS JSONB))) t(j)
+----
+2

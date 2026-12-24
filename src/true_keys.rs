@@ -11,14 +11,17 @@
 //! - a table says that a UNIQUE column tells its rows, though many may hold NULL there: `GROUP BY email, name` made one
 //!   group of them.
 //!
+//! A table's own key is told only to a statement refused without it (`Keyed`): `GROUP BY c.id` beside `c.name`.
+//!
 //! `told` is what each of the three does tell, and `kept` a plan with it in the schemas from there up. It is put right where
 //! DataFusion reads it: in each relation as it is planned (`Relations`: what a SELECT may name beside its GROUP BY, and a
 //! window's frame), and before each optimizer rule that goes by keys (`ByKeys`), since the rules before make nodes anew.
 
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies, Result};
+use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
-use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, TableScan, Unnest};
+use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, TableScan, TableSource, Unnest};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::sql::sqlparser::ast::TableFactor;
 use std::sync::Arc;
@@ -27,7 +30,7 @@ use std::sync::Arc;
 /// node below it, that is right.)
 fn doubts(plan: &LogicalPlan) -> bool {
     let mut any = false;
-    let _ = plan.apply_with_subqueries(|p| {
+    let _ = crate::optimize::steps_seen(plan, &mut |p| {
         any = told(p).is_some_and(|t| t != *p.schema().functional_dependencies());
         Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
@@ -129,6 +132,8 @@ pub struct Relations;
 thread_local! {
     /// Set while `Relations` asks for DataFusion's own plan of the relation it was given.
     static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The same, for `Keyed`.
+    static ASKED_KEYED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl RelationPlanner for Relations {
@@ -148,6 +153,72 @@ impl RelationPlanner for Relations {
         };
         let plan = if is_lateral { crate::pushed::marked(plan)? } else { plan };
         let plan = if doubts(&plan) { kept(plan)?.data } else { plan };
+        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, None))))
+    }
+}
+
+/// Was a statement refused for a column it reads beside its GROUP BY?
+pub fn ungrouped(refused: &str) -> bool { refused.contains("must appear in the GROUP BY clause") }
+
+/// The relations of a statement refused so (`ungrouped`), each lake's table telling its key: `GROUP BY c.id` reads the one `c.name`
+/// of each `id`, as SQL has it. Only for one refused, as DataFusion groups by every column a key tells: a key is told to tell
+/// those the statement names alone. (A read of a table's log says its key itself, by its own GROUP BY; one of its files says none.)
+#[derive(Debug)]
+pub struct Keyed {
+    names: Option<std::collections::HashSet<String>>, // (the words of the statement; None: a `*` reads every column)
+}
+
+impl Keyed {
+    pub fn of(sql: &str) -> Keyed {
+        use datafusion::sql::sqlparser::{keywords::Keyword, tokenizer::Token};
+        let Some(tokens) = crate::text::tokens(sql) else { return Keyed { names: None } };
+        let tokens = tokens.solid_refs();
+        // (`SELECT *`, `t.*`, `a, *`: not a product, nor `count(*)`)
+        let all = |w: &[&Token]| matches!(w, [Token::Period | Token::Comma, Token::Mul]) || matches!(w, [Token::Word(k), Token::Mul] if k.keyword == Keyword::SELECT);
+        let words = tokens.iter().filter_map(|t| match t {
+            Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_lowercase()),
+            Token::Word(w) => Some(w.value.clone()),
+            _ => None,
+        });
+        Keyed { names: (!tokens.windows(2).any(all)).then(|| words.collect()) }
+    }
+}
+
+/// The places of the key's columns of the table that `plan` reads, `table` by the name its FROM gives; None where it reads no
+/// lake's table, or one with no key. (A WITH of a table's name isn't it: its plan isn't the table's.)
+fn key_read(plan: &LogicalPlan, table: Option<Arc<dyn TableSource>>) -> Option<Vec<usize>> {
+    let key = |s: &Arc<dyn TableSource>| crate::query::key_of(source_as_provider(s).ok()?.as_ref());
+    match plan {
+        LogicalPlan::SubqueryAlias(a) => key_read(&a.input, table),
+        LogicalPlan::TableScan(t) => key(&t.source),
+        plan => key(&table.filter(|t| t.get_logical_plan().is_some_and(|p| *p == *plan))?),
+    }
+}
+
+impl RelationPlanner for Keyed {
+    fn plan_relation(&self, relation: TableFactor, context: &mut dyn RelationPlannerContext) -> Result<RelationPlanning> {
+        if ASKED_KEYED.replace(false) {
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        }
+        let table = match &relation {
+            TableFactor::Table { name, args: None, .. } => context.object_name_to_table_reference(name.clone()).and_then(|t| context.context_provider().get_table_source(t)).ok(),
+            _ => None,
+        };
+        ASKED_KEYED.set(true); // (as `Relations` asks)
+        let plan = context.plan(relation);
+        ASKED_KEYED.set(false);
+        let mut plan = plan?;
+        if let Some(key) = key_read(&plan, table) {
+            let schema = match &mut plan {
+                LogicalPlan::SubqueryAlias(a) => &mut a.schema,
+                LogicalPlan::TableScan(t) => &mut t.projected_schema, // (a table its reader may read some of, under its own name: `Guarded`)
+                _ => return Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, None)))),
+            };
+            let told = |f: &str| self.names.as_ref().is_none_or(|n| n.contains(f));
+            let tells = (0..schema.fields().len()).filter(|i| key.contains(i) || told(schema.field(*i).name())).collect();
+            let tell = FunctionalDependence::new(key, tells, false).with_mode(Dependency::Single);
+            *schema = Arc::new(DFSchema::clone(schema).with_functional_dependencies(FunctionalDependencies::new(vec![tell]))?);
+        }
         Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, None))))
     }
 }

@@ -1,5 +1,5 @@
 //! Forms DataFusion takes and answers wrongly, written as ones it answers as Postgres does: row values compared
-//! (`row_values`) and `ARRAY(SELECT …)` (`array_query`). Each is a rewrite of the
+//! (`row_values`), `ARRAY(SELECT …)` (`array_query`) and `generate_series` in a SELECT list (`series_rows`). Each is a rewrite of the
 //! statement's tree in the base crate; this module is where the front runs them: after the casts (a JSON call's rows are an
 //! `unnest` by then) and before DuckDB's forms. One DataFusion refuses is here too: an ORDER BY position of a grouped
 //! SELECT's expression (`placed`). And two in an aggregate's call: `every`, Postgres's name for `bool_and`, and a number in
@@ -17,7 +17,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "time"],
+        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "time", "generate_series"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -27,7 +27,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
 
 fn wants(sql: &str) -> bool {
     // (a type with its digits past the second: a CREATE's columns too, which hold every one they are given)
-    static PLACES: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r"(?i)\btimestamp(?:(?:tz)?\s*\(\s*[0-5]\s*\)|_m?s\b)|\btime\s*\(\s*\d"));
+    static PLACES: crate::text::Look = crate::text::Look::new(&["time"], || crate::text::look(r"(?i)\btimestamp(?:(?:tz)?\s*\(\s*[0-5]\s*\)|_m?s\b)|\btime\s*\(\s*\d"));
     if PLACES.is_match(sql) {
         return true;
     }
@@ -43,6 +43,7 @@ fn wants(sql: &str) -> bool {
             r"|\)\s*(?:<>|!=|[<>]=?|=|is\s+(?:not\s+)?distinct\s+from\b|(?:not\s+)?between\b)\s*(?:(?:any|all|some)\s*)?\(",
             r"|\)\s*(?:not\s+)?in\s*\(\s*(?:\(|(?:select|with|values|table|from)\b)",
             r"|\bevery\s*\(",
+            r"|\bgenerate_series\s*\(",
             r"|(?:\bas|::)\s*(?:n?varchar|char(?:acter)?(?:\s+varying)?)\s*\(",
             &format!(r"|\border\s+by\b(?:{no_paren}*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:{no_paren}|\({no_paren}*\))*)?\)"),
             &format!(r"|(?:\bgroup\s+by\b|\(){any}\border\s+by\b(?:{any},)?\s*{place}"),
@@ -51,7 +52,7 @@ fn wants(sql: &str) -> bool {
         .expect("a regex")
     });
     // (`(a, b) IS NULL`: a test after a parenthesis, and a parenthesis that no call opens)
-    static NULL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\)\s*is\s+(?:not\s+)?null\b").expect("a regex"));
+    static NULL: crate::text::Look = crate::text::Look::new(&["null"], || Regex::new(r"(?i)\)\s*is\s+(?:not\s+)?null\b").expect("a regex"));
     static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|(?-i:[^\w"\s])|\b(?:select|distinct|where|and|or|not|on|when|having|then|else|by))\s*\("#).expect("a regex"));
     FORMS.is_match(sql) || (NULL.is_match(sql) && OPEN.is_match(sql))
 }
@@ -151,7 +152,7 @@ impl VisitorMut for Placed {
 /// the length and drop it). A literal is cut where it stands. A `CHAR(n)` is cut and gets no blanks after it.
 fn cut(e: &mut Expr) -> Result<bool> {
     let Expr::Cast { data_type, expr, .. } = &mut *e else { return Ok(false) };
-    let Some(n) = crate::text::length_of(data_type, true)? else { return Ok(false) };
+    let Some(n) = crate::text::length_of(data_type)? else { return Ok(false) };
     *data_type = DataType::Varchar(None);
     if let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) = expr.as_mut() {
         *s = s.chars().take(n as usize).collect();
@@ -314,7 +315,9 @@ fn rewrite(s: &mut Statement) -> Result<bool> {
 
 fn written(s: &mut Statement) -> Result<bool> {
     let mut changed = crate::row_values::rewrite(s)?;
-    changed |= crate::array_query::rewrite(s, &crate::measure_views::is_aggregate)?;
+    // (before `array_query`: its `ARRAY(SELECT generate_series(…))` is then a query of rows, which it reads as one)
+    changed |= crate::series_rows::rewrite(s)?;
+    changed |= crate::array_query::rewrite(s, &crate::pg_functions::apart)?;
     Ok(placed(s)? | changed)
 }
 
@@ -343,6 +346,7 @@ mod tests {
             "SELECT x::TIMESTAMP_S FROM t",
             "SELECT string_agg(s, ',' ORDER BY 1) FROM t",
             "SELECT array_agg(s ORDER BY s, 2 DESC NULLS LAST, lower(u)) FROM t",
+            "SELECT generate_series(1, 3) AS g",
         ] {
             assert!(wants(sql), "{sql}");
         }
@@ -355,7 +359,7 @@ mod tests {
     fn an_unnamed_item_keeps_its_name() {
         let mut stmts = crate::parsed::generic("SELECT (1, 2) = (x, 3), ARRAY(SELECT y FROM u) AS l FROM t").expect("parses");
         assert!(rewrite(&mut stmts[0]).expect("rewritten"));
-        assert_eq!(crate::text::sql(&stmts[0]), "SELECT (1 = x AND 2 = 3) AS \"(1, 2) = (x, 3)\", coalesce((SELECT array_agg(y) FROM u), make_array()) AS l FROM t");
+        assert_eq!(crate::text::sql(&stmts[0]), "SELECT (1 = x AND 2 = 3) AS \"(1, 2) = (x, 3)\", coalesce((SELECT \"array_agg\"(y) FROM u), make_array()) AS l FROM t");
     }
 
     #[test]

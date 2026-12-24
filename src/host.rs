@@ -166,13 +166,10 @@ fn clocked(t: &TableMeta) -> bool {
 /// Whether a statement may read rollups at all: not with `SET rollups = off`; not stored SQL (a stored view's query: its
 /// expansion must read the same for every reader, and rollups depend on the reader's scope and session); not a statement
 /// with rows bound by name (`query::SENT`: a request's own tables, a writable CTE's rows), which shadow the lake's
-/// (invariant 87); not in a REPEATABLE READ transaction (which reads as of its snapshot, a view's rows newer than it);
-/// and not in a session that parses in another dialect (which plans the rewritten text again in it, where `"c"` may be
-/// a string).
+/// (invariant 87), nor in a REPEATABLE READ transaction (which reads as of its snapshot, a view's rows newer than it).
 fn may_roll_up(stored: bool) -> bool {
-    use datafusion::sql::sqlparser::dialect::GenericDialect;
     let off = crate::set::shown("rollups").is_some_and(|v| crate::settings::on(&v) == Some(false));
-    !off && !stored && !crate::query::sent() && crate::txn::repeatable().is_none() && crate::set::dialect().is_none_or(|d| d.is::<GenericDialect>())
+    !off && !stored && !crate::query::sent() && crate::txn::repeatable().is_none()
 }
 
 /// The rollups of the tables a statement names (`Host::rollups`, S2): of each table it may name that the asker reads whole,
@@ -182,7 +179,7 @@ fn may_roll_up(stored: bool) -> bool {
 /// or joined to tables that pass the same checks (`rollup`), a GROUP BY kept by merging its rows, filled, with no EMIT,
 /// no MATCH_RECOGNIZE, no measures, no EXPECT that drops or fails rows, and no history, versions or time to live; one the
 /// asker reads whole too. A statement that calls no aggregate a rollup answers pays one look at its text. A statement
-/// `may_roll_up` refuses (stored SQL, rows bound by name, REPEATABLE READ, another dialect, `SET rollups = off`) reads its
+/// `may_roll_up` refuses (stored SQL, rows bound by name, REPEATABLE READ, `SET rollups = off`) reads its
 /// tables, and pays no look more; so does one in a session in a time zone of its own that reads a clock (`clocked`, `CLOCKED`).
 /// A lake with no inline view pays one look more.
 async fn rollups(lake: &Lake, scope: &Scope, stored: bool, sql: &str) -> Result<Arc<HashMap<String, crate::front::Rolled>>> {

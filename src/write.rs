@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::text::{first_word, head, ident, object};
 use crate::file_formats::{TableFileFormat, TableWriter};
 pub(crate) use crate::rules::fit::{by_position, implicit};
-pub(crate) use crate::rules::create::{definition, option_text};
+pub(crate) use crate::rules::create::{definition, option, option_text};
 #[cfg(test)] pub(crate) use crate::rules::fit::fit;
 
 // ---------------------------------------------------------------- tables
@@ -682,6 +682,7 @@ pub enum Stmt {
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
     AddKey(String, Vec<String>, String),                  // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given): made again as a keyed table (`replace::add_key`)
     AddFilled(String, Box<crate::ddl::Filled>, Option<crate::seq::Identity>, bool), // table, ADD COLUMN with a value for the rows there: NOT NULL, a DEFAULT, or an identity; IF NOT EXISTS (`replace::add_filled`)
+    Retype(String, Box<crate::ddl::Retyped>),            // table, ALTER COLUMN … TYPE [USING expr] whose rows are written again (`replace::retyped`); the entry alone is `Ddl`, `entry_alone`
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
     Merge(Box<crate::change::Merge>),                     // MERGE INTO … (`change.rs`)
     Invalid(String),                                      // CREATE PROCEDURE or DROP MACRO, written wrong: why
@@ -755,7 +756,7 @@ impl Stmt {
     pub fn table(&self) -> String {
         match self {
             Stmt::Create(c) => object(&c.name),
-            Stmt::Define(t, _) | Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) | Stmt::CopyInto(t, ..) => t.clone(),
+            Stmt::Define(t, _) | Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) | Stmt::Retype(t, _) | Stmt::CopyInto(t, ..) => t.clone(),
             Stmt::Ddl(_) | Stmt::Invalid(_) | Stmt::Refused(..) | Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) => String::new(),
             Stmt::TempView(v, ..) | Stmt::TempSecret(v, ..) | Stmt::TempRoutine(v, ..) => v.clone(),
             Stmt::Merge(m) => m.target.clone(),
@@ -796,6 +797,7 @@ impl Stmt {
             Stmt::InsertInto(_, c, q) => Stmt::InsertInto(table, c, q),
             Stmt::AddKey(_, key, named) => Stmt::AddKey(table, key, named),
             Stmt::AddFilled(_, f, identity, i) => Stmt::AddFilled(table, f, identity, i),
+            Stmt::Retype(_, r) => Stmt::Retype(table, r),
             Stmt::Update(_, set, w) => Stmt::Update(table, set, w),
             Stmt::Delete(_, w) => Stmt::Delete(table, w),
             Stmt::AddColumn(_, c, ty, i, place) => Stmt::AddColumn(table, c, ty, i, place),
@@ -846,13 +848,16 @@ fn renamed(body: &mut ast::SetExpr, names: &[ast::Ident]) -> bool {
 }
 
 /// A partition clause as `partition_by` writes it: `ts`, `day(ts)`. Spark's and Iceberg's
-/// `days(ts)`, BigQuery's `DATE(ts)` and `TIMESTAMP_TRUNC(ts, DAY)`, and `date_trunc('day', ts)`
+/// `days(ts)`, BigQuery's `DATE(ts)` and `TIMESTAMP_TRUNC(ts, DAY)`, `ts::DATE` and `date_trunc('day', ts)`
 /// are the same partitions.
 pub fn partition_text(e: &ast::Expr) -> String {
     let column = |e: &ast::Expr| match e {
         ast::Expr::Identifier(i) => crate::objects::ident(&ident(i)), // (SQL's name, quoted where it needs: `partition::field` reads it back)
         e => crate::text::print(e),
     };
+    if let ast::Expr::Cast { expr, data_type: ast::DataType::Date, .. } = e {
+        return format!("day({})", column(expr)); // (`ts::DATE`, and `DATE(ts)` as the front has made it)
+    }
     let ast::Expr::Function(f) = e else { return column(e) };
     let ast::FunctionArguments::List(l) = &f.args else { return crate::text::print(e) };
     let args: Vec<&ast::Expr> = l.args.iter().filter_map(|a| match a {
@@ -863,7 +868,9 @@ pub fn partition_text(e: &ast::Expr) -> String {
     let (unit, col) = match (name.as_str(), &args[..]) {
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a @ ast::Expr::Value(_), b]) => (option_text(a), *b),
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (crate::text::print(*b), *a),
-        ("bucket" | "truncate", [n, c]) => return format!("{name}({}, {})", crate::text::print(*n), column(c)),
+        ("bucket", [n, c]) => return format!("bucket({}, {})", crate::text::print(*n), column(c)),
+        // (`trunc`: what the front makes of a call of `truncate`, MySQL's name for it: `dialect_fns::call`)
+        ("truncate" | "trunc", [n, c]) => return format!("truncate({}, {})", crate::text::print(*n), column(c)),
         (_, [a]) => (name.clone(), *a),
         _ => return crate::text::print(e),
     };
@@ -904,7 +911,7 @@ fn printed(text: String) -> String {
 /// Postgres's `CREATE UNLOGGED TABLE …`, which the parser doesn't take, as the CREATE TABLE it is here: a table as any other,
 /// its rows as safe. None: another CREATE.
 pub(crate) fn logged(create: &str) -> Option<String> {
-    static UNLOGGED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(CREATE\s+)UNLOGGED\s+(TABLE\b)").expect("a regex"));
+    static UNLOGGED: crate::text::Look = crate::text::Look::new(&["unlogged"], || regex::Regex::new(r"(?i)^(CREATE\s+)UNLOGGED\s+(TABLE\b)").expect("a regex"));
     let create = first_word(create);
     UNLOGGED.is_match(create).then(|| UNLOGGED.replace(create, "$1$2").into_owned())
 }
@@ -1034,7 +1041,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         return Some(undrop(first_word(sql)));
     }
     // DuckDB's CREATE MACRO … IF NOT EXISTS (the parser takes only OR REPLACE): read without it, kept unless one is there.
-    static MACRO_QUIET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^(\s*CREATE\s+(OR\s+REPLACE\s+)?(TEMP\s+|TEMPORARY\s+)?MACRO\s+)IF\s+NOT\s+EXISTS\s+").expect("a regex"));
+    static MACRO_QUIET: crate::text::Look = crate::text::Look::new(&["macro"], || regex::Regex::new(r"(?is)^(\s*CREATE\s+(OR\s+REPLACE\s+)?(TEMP\s+|TEMPORARY\s+)?MACRO\s+)IF\s+NOT\s+EXISTS\s+").expect("a regex"));
     if let Some(c) = (head == "create").then(|| MACRO_QUIET.captures(first_word(sql))).flatten() {
         if c.get(2).is_some() {
             return Some(Stmt::Invalid("CREATE OR REPLACE MACRO … IF NOT EXISTS: one or the other".into()));
@@ -1057,7 +1064,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(sql) => sql,
         Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
     };
-    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).and_then(crate::parsed::settled))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
+    let parsed = crate::parsed::read(sql); // (as the front reads it, parsed once for its looks, `parsed.rs`)
     let parsed = match parsed {
         Ok(mut s) => s.pop()?,
         Err(_) => return crate::view_clauses::refused(sql).map(|e| Stmt::of_error(&e, format!("{e:#}"))),
@@ -1162,7 +1169,11 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             // (renames, drops and types: the catalog's names change, the files never do: ADR-022)
             [ast::AlterTableOperation::RenameColumn { old_column_name: from, new_column_name: to }] => alter(&a, from, Change::Rename(ident(to))),
             [ast::AlterTableOperation::DropColumn { column_names, if_exists, .. }] => Stmt::Ddl(column_names.iter().map(|c| Ddl::AlterColumn { table: object(&a.name), column: ident(c), change: Change::Drop { if_exists: *if_exists } }).collect()),
-            [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDataType { data_type, .. } }] => alter(&a, c, Change::Type(data_type.to_string())),
+            // (a type: its entry alone when the rows read as it, else written again: `entry_alone`, `replace::retyped`)
+            [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDataType { data_type, using, .. } }] => Stmt::Retype(
+                object(&a.name),
+                Box::new(crate::ddl::Retyped { column: ident(c), sql_type: data_type.to_string(), using: using.as_ref().map(|e| crate::text::print(e)) }),
+            ),
             // (defaults and NOT NULL: `defaults.rs`; `SET DEFAULT NULL` is no default, as `DEFAULT NULL` in ADD COLUMN)
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] if crate::defaults::is_null(value) => alter(&a, c, Change::Default(None)),
             [ast::AlterTableOperation::AlterColumn { column_name: c, op: ast::AlterColumnOperation::SetDefault { value } }] => alter(&a, c, Change::Default(Some(crate::text::print(value)))),
@@ -1193,12 +1204,12 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             // (a list that says what the table means: its label, synonyms, … (`about.rs`), beside its options)
             [ast::AlterTableOperation::SetOptionsParens { options }] if crate::about::says_meaning(options) => crate::about::table_set(object(&a.name), options),
             [ast::AlterTableOperation::SetOptionsParens { options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
-                ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
+                ast::SqlOption::KeyValue { key, value } => Some(option(key, value)),
                 _ => None,
             }).collect::<Option<_>>()?, false),
             // (Spark's and Hive's TBLPROPERTIES: a bag of properties, so another engine's key is kept whether it is dotted or not)
             [ast::AlterTableOperation::SetTblProperties { table_properties: options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
-                ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
+                ast::SqlOption::KeyValue { key, value } => Some(option(key, value)),
                 _ => None,
             }).collect::<Option<_>>()?, true),
             _ => return None,
@@ -1243,7 +1254,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             };
             let mut options: std::collections::BTreeMap<String, String> = match &v.options {
                 ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) => o.iter().filter_map(|o| match o {
-                    ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
+                    ast::SqlOption::KeyValue { key, value } => Some(option(key, value)),
                     _ => None,
                 }).collect(),
                 _ => Default::default(),
@@ -1308,6 +1319,65 @@ pub fn parse(sql: &str) -> Option<Stmt> {
     })
 }
 
+/// An ALTER COLUMN … TYPE that the rows read as already (`ddl::reads_as`), and whose USING, if it has one, is the column itself or
+/// its cast to the type and changes no value (`ddl::narrowed` none), is the entry's change alone: `Ddl::AlterColumn` with
+/// `Change::Type`, as a widening has always been. Any other stays `Stmt::Retype`, whose rows are written again
+/// (`replace::retyped`). A table or column this node doesn't see is looked for at the leader first (`seen_here`); when it is still
+/// not there, the entry's change is taken, and its refusals are the ALTER's own. A transaction keeps the entry's change, as DDL.
+/// One sent again under the `job` that wrote the rows stays the ALTER it was, answered as a duplicate.
+async fn entry_alone(app: &crate::app::App, stmt: Stmt, job: Option<&str>) -> Result<Stmt> {
+    let Stmt::Retype(table, r) = &stmt else { return Ok(stmt) };
+    let lake = &app.lake;
+    if r.using.as_deref().is_some_and(|u| !own_cast(u, &r.column, &r.sql_type)) {
+        return Ok(stmt); // (a USING that changes a value: its rows are written again)
+    }
+    let mut entry = read_entry(lake, table).await?;
+    if entry.as_ref().is_none_or(|m| m.stored(&r.column).is_none()) {
+        seen_here(app).await; // (a node behind the leader: its table may be newer than this node has read)
+        entry = read_entry(lake, table).await?;
+    }
+    let alone = match &entry {
+        None => true,
+        Some(m) if job.is_some_and(|j| crate::replace::made_again(m, j)) => false,
+        Some(m) if m.stored(&r.column).is_none() => true,
+        Some(m) => {
+            let rows_read = crate::ddl::reads_as(lake, m, &r.column, &r.sql_type).await?;
+            let narrows = r.using.is_some() && crate::ddl::narrowed(m, &r.column, &r.sql_type)?.is_some();
+            rows_read && !narrows
+        }
+    };
+    Ok(match alone {
+        true => Stmt::Ddl(vec![crate::ddl::Ddl::AlterColumn { table: table.clone(), column: r.column.clone(), change: crate::ddl::Change::Type(r.sql_type.clone()) }]),
+        false => stmt,
+    })
+}
+
+/// The entry of table `table` as this node has it, if it is a table of this lake (not another database's, nor a view's).
+async fn read_entry(lake: &Lake, table: &str) -> Result<Option<crate::store::TableMeta>> {
+    match crate::ddl::resolve(lake, table).await? {
+        (None, name) => lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(&name)).await,
+        _ => Ok(None),
+    }
+}
+
+/// Is `using`, as Pondra's SQL, the column itself or its cast to `sql_type` (the type as the ALTER writes it), under any
+/// parentheses: `c`, `(c)`, `CAST(c AS T)`, `c::T`? A type is compared by its printed text, without case.
+fn own_cast(using: &str, column: &str, sql_type: &str) -> bool {
+    use datafusion::sql::sqlparser::ast::Expr;
+    fn unnested(mut e: &Expr) -> &Expr {
+        while let Expr::Nested(inner) = e {
+            e = inner;
+        }
+        e
+    }
+    let Ok(e) = crate::parsed::expression(using) else { return false };
+    let is_column = |e: &Expr| matches!(unnested(e), Expr::Identifier(i) if i.value == column);
+    match unnested(&e) {
+        Expr::Cast { expr, data_type, .. } => is_column(expr.as_ref()) && data_type.to_string().eq_ignore_ascii_case(sql_type),
+        e => is_column(e),
+    }
+}
+
 /// `ALTER TABLE t ADD COLUMN c …`: a column of its type alone, NULL in the rows there, which its entry alone takes
 /// (`AddColumn`), or one that owes them a value (`AddFilled`). A CHECK, a key or a reference beside it is refused, not dropped
 /// unsaid.
@@ -1366,8 +1436,10 @@ async fn declared_of(columns: &[ast::ColumnDef]) -> Result<Vec<datafusion::arrow
 /// dialect, so DuckDB's `STRUCT(a INT)` reads here as it does in a query.
 pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
     let state = crate::engine::typed(datafusion::prelude::SessionConfig::new()).build(); // (TIMESTAMPTZ in UTC, DuckDB's MAP(K, V) as a query's cast reads it)
-    let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (the session's dialect: DuckDB's STRUCT(a INT), …)
-    crate::ext_names::declared(ctx, &spelled_columns(cols)?).await
+    let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (DuckDB's STRUCT(a INT), …: read as Pondra's SQL reads them)
+    let fields = crate::ext_names::declared(ctx, &spelled_columns(cols)?).await?;
+    fields.iter().try_for_each(|f| crate::rules::create::whole(f.data_type()))?;
+    Ok(fields)
 }
 
 /// Declared columns in CREATE TABLE's spellings, written again as the reader takes them: each type as `sql_type` gives it and,
@@ -1932,7 +2004,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
 
 /// An added column's type (`ADD COLUMN c sql_type`) as its table's entry holds it: the type its rows are stored in, and how
 /// they are held (a uuid, a VARCHAR(n), an INET: `rules::create::sql_type`), or the enum it takes its labels from.
-async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
+pub(crate) async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
     let ctx = crate::column_sql::reads_types(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
     let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
@@ -1952,6 +2024,7 @@ async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<Stri
         None => sql_type,
     };
     ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
+    crate::rules::create::whole(ctx.table("t").await?.schema().field(0).data_type())?;
     let planned = match held.as_deref().and_then(crate::column_types::stored) {
         Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
         None => crate::answer::fixed_name(ctx.table("t").await?.schema().field(0).data_type(), fixed),
@@ -2284,7 +2357,7 @@ async fn held_together(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::Pri
         Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => None,
         // (a query or a FOREIGN KEY reads the lake as it is, so what it may name lands first)
         Stmt::Create(c) => return Ok(Some(!c.or_replace && !(open && (c.query.is_some() || crate::rules::create::references(c))) && !made_elsewhere(c, lake).await?)),
-        Stmt::AddColumn(t, ..) | Stmt::AddFilled(t, _, None, _) => return Ok(Some(alter_held(lake, t).await?)),
+        Stmt::AddColumn(t, ..) | Stmt::AddFilled(t, _, None, _) | Stmt::Retype(t, _) => return Ok(Some(alter_held(lake, t).await?)),
         Stmt::Ddl(ds) => {
             use crate::ddl::Ddl;
             return Ok(match &ds[..] {
@@ -2437,7 +2510,7 @@ pub async fn rows_raw(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Opt
 /// `rows_raw`'s planned way: `sql` planned in a session of `lake` as of `upto` (`files`: this machine's files too), for rows
 /// the literal reader has already said no to (`change::proposed_rows`, whose trees it read), so it isn't asked again.
 pub(crate) async fn rows_planned(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Option<u64>, files: bool, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
-    let ctx = crate::query::for_printed(crate::pg_catalog::session_for_write(lake, sql, upto, scope).await?);
+    let ctx = crate::pg_catalog::session_for_write(lake, sql, upto, scope).await?;
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
     planned(&ctx, &t.schema, sql).await
 }
@@ -3520,6 +3593,7 @@ async fn rewritten_on_node(app: &crate::app::App, stmt: &Stmt, job: &str, by: &c
     let out = match stmt {
         Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&run, app, table, (key, named), job, &mut armed, by)).await,
         Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, app, table, f, identity.as_ref(), *if_not_exists, job, &mut armed, by)).await,
+        Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, app, table, r, job, &mut armed, by)).await,
         _ => unreachable!("an ALTER that makes its table again"),
     };
     undo.0 = None; // (answered, or refused: what it staged is dropped by now, or is the table)
@@ -3896,7 +3970,7 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
 /// replace never lands between a door's change's check and its statements (12-15 audit L9): none for any other statement.
 fn altered(stmt: &Stmt) -> Vec<String> {
     match stmt {
-        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) => vec![t.clone()],
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) | Stmt::Retype(t, _) => vec![t.clone()],
         Stmt::Create(c) if c.or_replace => vec![object(&c.name)],
         Stmt::Ddl(ds) => ds.iter().flat_map(|d| match d {
             crate::ddl::Ddl::AlterColumn { table, .. } => vec![table.clone()],
@@ -4168,7 +4242,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
 /// (`zones::Constants`). None: as it is, a condition that doesn't plan too, which what keeps it refuses in its own words.
 async fn condition_told(lake: &Lake, columns: &datafusion::common::DFSchema, condition: &str, zone: &str) -> Option<String> {
     let constants = crate::zones::Constants::of(condition, zone)?;
-    let ctx = crate::set::planned_in(crate::row_filter::filters_ctx(&lake.session_with(1)), zone).await.ok()?;
+    let ctx = crate::set::planned_in(lake.session_with(1), zone).await.ok()?;
     let e = ctx.parse_sql_expr(&crate::row_filter::read_by_none(&constants.stood_in()).ok()?, columns).ok()?;
     let e = crate::rules::fit::analyzed(&ctx, e, columns).ok()?;
     let mut texts = std::collections::HashSet::new();
@@ -4220,7 +4294,7 @@ pub(crate) async fn view_told(lake: &Lake, sql: &mut String, text: &mut Option<S
 async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> Result<datafusion::logical_expr::LogicalPlan> {
     let expanded = crate::routines::expand(lake, &sql, scope).await?;
     let planned = crate::sys::planned(&expanded)?;
-    let ctx = crate::query::for_printed(session_for(lake, &planned, "", None, scope).await?);
+    let ctx = session_for(lake, &planned, "", None, scope).await?;
     let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
     let state = ctx.state();
     Ok(state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?)
@@ -4229,6 +4303,7 @@ async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     let stmt = constants_told(&app.lake, stmt, by).await?;
+    let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
     // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
@@ -4462,7 +4537,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
             None => anyhow::anyhow!("{named}: files; {} changes a table (another engine's, {}, as its format says), and files are written anew with COPY … TO", asks(&stmt).said(), crate::table_formats::names()),
         });
     }
-    if let Stmt::AddKey(..) | Stmt::AddFilled(..) = &stmt {
+    if let Stmt::AddKey(..) | Stmt::AddFilled(..) | Stmt::Retype(..) = &stmt {
         return Box::pin(rewritten_on_node(app, &stmt, &job, by)).await; // (the table made again, keyed, or with a value in each row)
     }
     // (a key that names the table says what its change does to the rows there: a transaction of its own, which holds those too, whatever
@@ -5187,6 +5262,7 @@ fn not_by_inbox(stmt: &Stmt) -> Result<()> {
     let rewrites = match stmt {
         Stmt::AddKey(..) => Some("ADD PRIMARY KEY"),
         Stmt::AddFilled(..) => Some("ADD COLUMN with NOT NULL, a DEFAULT or an identity"),
+        Stmt::Retype(..) => Some("ALTER COLUMN … TYPE, whose rows are written again,"),
         _ => None,
     };
     if let Some(what) = rewrites {
@@ -5916,7 +5992,9 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
         Outcome::Refused(why) => bail!(why),
     };
     ensure!(!acks.iter().any(|a| a.kept), "{}", crate::log::kept("its table"));
-    ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
+    if acks.iter().any(|a| a.refused) {
+        return Err(crate::codes::coded("40001", crate::log::unchecked("its table"))); // (an ALTER's or a COMMIT's key came as this was sent)
+    }
     if acks.iter().any(|a| a.gone) {
         return Err(crate::codes::coded("40001", crate::log::gone("its table"))); // (renamed, dropped or replaced as this was sent)
     }
@@ -6032,6 +6110,7 @@ mod section {
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
             Some(Stmt::AddKey(t, key, named)) => format!("add key {t} {key:?} {named}"),
             Some(Stmt::AddFilled(t, f, identity, quiet)) => format!("add filled {t} {} {identity:?} {quiet}", serde_json::to_string(f).unwrap_or_default()),
+            Some(Stmt::Retype(t, r)) => format!("retype {t} {}", serde_json::to_string(r).unwrap_or_default()),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
             Some(Stmt::Merge(m)) => format!("merge {}", m.sql),
             Some(Stmt::Invalid(e)) => format!("invalid {e}"),
@@ -6611,7 +6690,7 @@ mod tests {
             (zoned, "VALUES (TIMESTAMP '2024-01-01'), ('2024-01-01 00:00:00+05'), (DATE '2024-01-02')", &["2024-01-01 00:00:00+00", "2023-12-31 19:00:00+00", "2024-01-02 00:00:00+00"]),
             (DataType::Timestamp(Microsecond, None), "VALUES (DATE '2024-01-01'), ('2024-01-01 10:00'), ('2024-01-02 11:00+05')", &["2024-01-01 00:00:00", "2024-01-01 10:00:00", "2024-01-02 11:00:00"]),
             (DataType::Date32, "VALUES (DATE '2024-01-01'), ('2024-01-02'), (TIMESTAMP '2024-01-03 10:00')", &["2024-01-01", "2024-01-02", "2024-01-03"]),
-            (DataType::Boolean, "VALUES (now() = now()), ('f'), (NULL)", &["true", "false", "NULL"]),
+            (DataType::Boolean, "VALUES (now() = now()), ('f'), (NULL)", &["t", "f", "NULL"]),
             (DataType::Time64(Microsecond), "VALUES (TIME '10:30'), ('11:00')", &["10:30:00", "11:00:00"]),
             (DataType::Interval(IntervalUnit::MonthDayNano), "VALUES (INTERVAL '1 day'), ('2 days 03:04')", &["1 day", "2 days 03:04:00"]),
             (list.clone(), "VALUES (ARRAY[1, 2]), ('{3,4}')", &["[1, 2]", "[3, 4]"]),

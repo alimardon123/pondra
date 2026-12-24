@@ -88,11 +88,21 @@ pub fn truncated(c: &ArrayRef) -> Result<ArrayRef> {
 
 /// A column as type `t`, or the refusal of the first value that won't go (never a quiet NULL), with Postgres's words
 /// and SQLSTATE (`refused`). A value with a fraction going into an integer type is rounded first, as every other cast
-/// into an integer rounds it (`whole`, invariant 293); the rest is Arrow's cast with `safe` off. Rows written into
-/// tables, setval's value, COPY's text and a constant folded at planning all come this way.
+/// into an integer rounds it (`whole`, invariant 293); a float going into a decimal is what its text shows and a decimal going into
+/// a float the one nearest to it (`narrowed::told`); the rest is Arrow's cast with `safe` off. Rows written into tables, setval's
+/// value, COPY's text and a constant folded at planning all come this way.
 pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     if c.data_type() == t {
         return Ok(c.clone());
+    }
+    if crate::narrowed::misses(c.data_type(), t) {
+        let out = crate::narrowed::told(c, t)?;
+        if out.null_count() > c.null_count() {
+            let c = if *c.data_type() == DataType::Float16 { cast(c, &DataType::Float32)? } else { c.clone() }; // (its NaN is found as a REAL's)
+            return Err(refused(&c, t, ArrowError::CastError(format!("Cannot cast to {t}"))));
+        }
+        in_range(c, &out)?;
+        return Ok(out);
     }
     let c = if t.is_integer() && fractional(c.data_type()) { whole(c)? } else { c.clone() };
     let out = cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))?;
@@ -754,7 +764,8 @@ fn float_out<T: std::fmt::LowerExp + Copy + Into<f64>>(v: T, whole: i32) -> Stri
 
 /// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
 /// inside a list), and a float's infinities and NaN as Postgres writes them (`Infinity`, `-Infinity`, `NaN`; DuckDB writes
-/// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL. A list keeps its shape, each of its items as its text.
+/// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL. A list keeps its shape, each of its items as its text;
+/// a boolean, which only a list's items here are (`array_to_string`), is `t` or `f`.
 pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     if items(a.data_type()).is_some() {
         return pondra_base::nested::rebuilt(a, &leaf_texts_type(a.data_type()), &|c, _| leaf_texts(c));
@@ -766,7 +777,10 @@ pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
             out.append_null();
             continue;
         }
-        out.append_value(postgres_float(a.as_ref(), leaf(a.as_ref(), &f, i)?));
+        match a.as_boolean_opt() {
+            Some(flags) => out.append_value(if flags.value(i) { "t" } else { "f" }),
+            None => out.append_value(postgres_float(a.as_ref(), leaf(a.as_ref(), &f, i)?)),
+        }
     }
     Ok(Arc::new(out.finish()))
 }
@@ -948,7 +962,7 @@ pub struct Rounds;
 /// Whether an expression casts to an integer, to text, to an INTERVAL, a DATE, a TIME or a timestamp, to a decimal,
 /// to a BOOLEAN or to a nested type, a constant past a float's range to it, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e) || past_float(e).is_some()
+    crate::radix::to_number(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e) || past_float(e).is_some()
 }
 
 impl Looks for Rounds {
@@ -1007,9 +1021,10 @@ impl crate::registry::Section for CastReaders {
     const NAME: &'static str = "cast readers";
 }
 
-/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), and the casts the
-/// extensions' readers take as they read them. It runs before type coercion, so only the casts a query writes and what a
-/// text is joined to (`joined`) are rewritten: another cast coercion adds is left as Arrow writes it.
+/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), the casts the
+/// extensions' readers take as they read them, and a cast to `T[]` that keeps a list's depth (`as_deep`). It runs before type
+/// coercion, so only the casts a query writes and what a text is joined to (`joined`) are rewritten: another cast coercion adds
+/// is left as Arrow writes it.
 #[derive(Debug)]
 pub struct TextCasts(pub Vec<CastReader>);
 
@@ -1017,7 +1032,7 @@ impl Looks for TextCasts {
     /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of each
     /// expression.
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
-        to_text(e) || joins(e) || self.0.iter().any(|r| (r.takes)(e))
+        to_text(e) || joins(e) || to_list(e) || self.0.iter().any(|r| (r.takes)(e))
     }
 }
 
@@ -1034,7 +1049,7 @@ impl AnalyzerRule for TextCasts {
             }
             let schema = plan_schema(&plan)?;
             let read = crate::optimize::named_exprs(plan, &mut |e| {
-                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(leafed(e, &schema)?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
+                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
             if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
@@ -1061,6 +1076,50 @@ pub(crate) fn texts(a: &ArrayRef) -> Result<ArrayRef> {
 /// What the lists of `t` hold, at the bottom of them; None where it's no list.
 fn in_lists(t: &DataType) -> Option<&DataType> { items(t).map(|f| in_lists(f.data_type()).unwrap_or(f.data_type())) }
 
+/// Whether `e` casts to a list, `T[]`: the look of `as_deep`, which can't see types.
+pub(crate) fn to_list(e: &Expr) -> bool {
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(field.data_type(), DataType::List(_)))
+}
+
+/// How many lists `t` is nested in, and the type at the bottom of them.
+fn depth(t: &DataType) -> (usize, &DataType) {
+    let (mut n, mut at) = (0, t);
+    while let Some(f) = items(at) {
+        (n, at) = (n + 1, f.data_type());
+    }
+    (n, at)
+}
+
+/// A cast to `T[]` of a list keeps the list's depth, as Postgres's `T[]` takes any number of dimensions: the cast's target is
+/// its innermost item type nested as deep as the value is. A value whose innermost type is NULL says no depth, and any other
+/// expression is handed back as it came.
+pub(crate) fn as_deep(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (value, to) = match &e {
+        Expr::Cast(c) => (c.expr.as_ref(), c.field.data_type()),
+        Expr::TryCast(c) => (c.expr.as_ref(), c.field.data_type()),
+        _ => return Ok(Transformed::no(e)),
+    };
+    if !matches!(to, DataType::List(_)) {
+        return Ok(Transformed::no(e));
+    }
+    let Ok(from) = value.get_type(schema) else { return Ok(Transformed::no(e)) };
+    let (have, bottom) = depth(&from);
+    let (_, item) = depth(to);
+    if have == 0 || matches!(bottom, DataType::Null) {
+        return Ok(Transformed::no(e));
+    }
+    let new = (0..have).fold(item.clone(), |t, _| DataType::new_list(t, true));
+    if new == *to {
+        return Ok(Transformed::no(e));
+    }
+    let retyped = |f: &FieldRef| -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(new.clone())) };
+    Ok(Transformed::yes(match e {
+        Expr::Cast(c) => Expr::Cast(Cast::new_from_field(c.expr, retyped(&c.field))),
+        Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(c.expr, retyped(&c.field))),
+        e => e,
+    }))
+}
+
 /// Does `e` join the texts of what it is given (`x || y`, `concat(x, …)`, `array_to_string(list, ',')`, `string_agg(x, ',')`,
 /// `format('%s', x)`), or quote one (`quote_literal(x)`)?
 fn joins(e: &Expr) -> bool {
@@ -1076,11 +1135,22 @@ fn joins(e: &Expr) -> bool {
 /// no text is another operator (`list || ts` adds an element), and is left alone.
 fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let lists = matches!(&e, Expr::ScalarFunction(f) if f.func.name() == "array_to_string");
-    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t) || lists && in_lists(&t).is_some_and(leaf_written));
+    // (`concat` and `concat_ws` write a boolean as Postgres does, `t` or `f`, and a list as `{1,2}`; `||` and a cast keep `true`
+    // and `[1, 2]`. `concat` has lists of its own: `duck_lists`)
+    let (concat, spaced) = match &e {
+        Expr::ScalarFunction(f) => (matches!(f.func.name(), "concat" | "concat_ws"), f.func.name() == "concat_ws"),
+        _ => (false, false),
+    };
+    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t) || lists && in_lists(&t).is_some_and(|t| leaf_written(t) || *t == DataType::Boolean));
     let mut any = false;
     let mut write = |e: &mut Expr| {
         if leaf(e) {
             *e = WHOLE[3].call(vec![std::mem::take(e)]);
+            any = true;
+        } else if concat && e.get_type(schema).is_ok_and(|t| t == DataType::Boolean || spaced && items(&t).is_some()) {
+            // (`format`'s `%s` is the text Postgres writes, and it is NULL for a NULL: `nullif` keeps `concat_ws` from taking the NULL for an empty text)
+            let text = crate::pg_functions::format_udf().call(vec![datafusion::logical_expr::lit("%s"), std::mem::take(e)]);
+            *e = datafusion::functions::core::nullif().call(vec![text, datafusion::logical_expr::lit("")]);
             any = true;
         }
     };
@@ -1367,6 +1437,7 @@ pub(crate) fn widens(from: &DataType, to: &DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::array::{Decimal128Array, DictionaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{Int32Type, Int64Type};
     use datafusion::arrow::util::display::array_value_to_string;
@@ -1746,6 +1817,34 @@ mod tests {
             let c = batches[0].column(0);
             let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
             assert_eq!(got, answer, "{sql}");
+        }
+    }
+
+    /// A cast to `T[]` of a value that is a list of the depth it has: the target's type is the one `as_deep` gives, or
+    /// the one it was written as where it leaves the cast be.
+    #[test]
+    fn a_cast_to_a_list_keeps_the_depth_of_what_it_casts() {
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::logical_expr::col;
+        let text = || DataType::new_list(DataType::Utf8, true);
+        let cases = [
+            (DataType::new_list(text(), true), text(), DataType::new_list(text(), true)),
+            (DataType::new_list(DataType::Int64, true), DataType::new_list(DataType::new_list(DataType::Int32, true), true), DataType::new_list(DataType::Int32, true)),
+            (DataType::new_list(text(), true), DataType::new_list(DataType::Int64, true), DataType::new_list(DataType::new_list(DataType::Int64, true), true)),
+            (DataType::new_list(DataType::new_list(text(), true), true), text(), DataType::new_list(DataType::new_list(text(), true), true)),
+            (DataType::LargeList(Arc::new(Field::new("item", text(), true))), text(), DataType::new_list(DataType::new_list(DataType::Utf8, true), true)),
+            (DataType::new_list(DataType::Null, true), DataType::new_list(DataType::new_list(DataType::Int32, true), true), DataType::new_list(DataType::new_list(DataType::Int32, true), true)),
+            (text(), text(), text()),
+            (DataType::new_list(DataType::new_list(text(), true), true), DataType::new_list(DataType::new_list(text(), true), true), DataType::new_list(DataType::new_list(text(), true), true)),
+            (DataType::Utf8, text(), text()),
+        ];
+        for (from, to, wanted) in cases {
+            let schema = DFSchema::try_from(Schema::new(vec![Field::new("v", from.clone(), true)])).unwrap();
+            for e in [Expr::Cast(Cast::new(Box::new(col("v")), to.clone())), Expr::TryCast(TryCast::new(Box::new(col("v")), to.clone()))] {
+                let got = as_deep(e, &schema).unwrap().data;
+                let (Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. })) = &got else { panic!("{from} to {to}") };
+                assert_eq!(field.data_type(), &wanted, "{from} cast to {to}");
+            }
         }
     }
 }

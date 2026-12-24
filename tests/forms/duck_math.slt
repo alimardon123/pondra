@@ -177,3 +177,40 @@ query T
 SELECT normalized_interval(INTERVAL '40 days') = INTERVAL '1 month 10 days'
 ----
 true
+
+# width_bucket is Postgres's: the bucket of [low, high) cut into count equal ones, 0 below it and count + 1 past it
+query IIIII
+SELECT width_bucket(5.35, 0.024, 10.06, 5), width_bucket(-1, 0, 10, 5), width_bucket(11, 0, 10, 5), width_bucket(2, 10, 0, 5), width_bucket(0, -1e100, 1, 10)
+----
+3 0 6 5 10
+
+query I
+SELECT width_bucket(CAST('inf' AS DOUBLE), 0, 10, 5)
+----
+6
+
+# (to the digit where a DECIMAL is among the three and no DOUBLE: 0.29's DOUBLE is under 0.29)
+query IIII
+SELECT width_bucket(0.29, 0, 1, 100), width_bucket(CAST(0.29 AS DOUBLE), 0, 1, 100), width_bucket(29, 0, 100, 100), width_bucket(29.0, 0, 100, 100)
+----
+30 29 29 30
+
+statement error 2201G
+SELECT width_bucket(1, 0, 10, 0)
+
+statement error 2201G
+SELECT width_bucket(1, 2, 2, 5)
+
+statement error 22003
+SELECT width_bucket(11, 0, 10, 2147483647)
+
+# log: a whole power comes out whole (DuckDB and Postgres: 3, 3, 5, 15), and a base's power is found back
+query TTTTT
+SELECT log(1000) = 3, log(10, 1000) = 3, log(3, 243) = 5, log(1e15::float8) = 15, floor(log(1000)) = 3
+----
+true true true true true
+
+query TTT
+SELECT log(5, 125) = 3, log(0.5, 8) = -3, log(3, power(3, 7)) = 7
+----
+true true true

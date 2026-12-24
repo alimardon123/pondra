@@ -296,6 +296,14 @@ pub fn moment(t: &DataType) -> Option<&'static str> {
     }
 }
 
+/// The DECIMAL of scale 0 that holds every value of `t`, a DECIMAL of a negative scale: files, and other databases, have no such
+/// scale. None for any other type.
+pub fn whole_type(t: &DataType) -> Option<DataType> {
+    let (DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s)) = t else { return None };
+    let digits = u32::from(*p) + u32::from(s.unsigned_abs());
+    (*s < 0).then(|| if digits <= 38 { DataType::Decimal128(digits as u8, 0) } else { DataType::Decimal256(digits.min(76) as u8, 0) })
+}
+
 /// The digits past the second a column held so rounds its values to as they are written. None where nothing is rounded: a
 /// timestamp of 6 digits is kept in microseconds, which hold no more (a TIME is kept in nanoseconds), and any other type.
 pub fn rounded_to(held: &str) -> Option<u32> { places(held).filter(|&(word, p)| p < 6 || word == "time").map(|(_, p)| p) }

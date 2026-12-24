@@ -15,7 +15,7 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::{FunctionRegistry, SessionState};
@@ -1596,8 +1596,7 @@ fn plan_glue(base: &SessionState, plan: &Plan, types: &[DataType]) -> Result<Pla
 /// A glue as a physical expression over `frame`: planned as SQL, run through the engine's analyzer (its rules, as on the row
 /// path), and made physical.
 fn glue_expr(base: &SessionState, text: &str, frame: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> {
-    // (read as `print` wrote it, never in a session's other dialect: MySQL's would take a backslash as an escape)
-    let expr = crate::row_filter::printed_expr(base, text, frame)?;
+    let expr = base.create_logical_expr(text, frame)?;
     let input = LogicalPlan::EmptyRelation(EmptyRelation { produce_one_row: false, schema: Arc::new(frame.clone()) });
     let plan = LogicalPlan::Projection(Projection::try_new(vec![expr], Arc::new(input))?);
     let checked = base.analyzer().execute_and_check(plan, base.config_options(), |_, _| {})?;
@@ -1613,7 +1612,7 @@ fn glue_expr(base: &SessionState, text: &str, frame: &DFSchema) -> Result<Arc<dy
     let expr = crate::zeros_in::alone(expr, frame)?; // (a float IN list's zero, a CASE's and NULLIF's, as the row path's ZerosIn)
     // An async function (a Python or external one, file_read) runs only as a plan step of its own, which a glue hasn't.
     let mut called = None;
-    expr.apply(|e| {
+    crate::optimize::expr_seen(&expr, &mut |e| {
         if let Expr::ScalarFunction(f) = e {
             if f.func.as_async().is_some() {
                 called = Some(f.func.name().to_string());
@@ -1670,6 +1669,9 @@ fn slot_types(slot: &SlotSpec, values: &[DataType], base: &SessionState) -> Resu
                                 "0A000",
                                 "avg of a DECIMAL isn't supported in a DEFINE yet: cast the value to DOUBLE, as avg(CAST(a.x AS DOUBLE))",
                             ));
+                        }
+                        if crate::avg::moment_type(vt).is_some() {
+                            return Err(coded("0A000", "avg of a date or a time isn't supported in a DEFINE yet"));
                         }
                         Typed { arg: DataType::Float64, result: DataType::Float64 }
                     }

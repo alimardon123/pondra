@@ -207,7 +207,7 @@ impl Partials {
     /// an overflow as its query's). Refused: a function whose value changes from call to call (`now()`, `random()`) inside
     /// an aggregate, which a running total would judge each row by at its own write.
     pub fn plan(base: &SessionContext, rows: &SchemaRef, w: &Whole) -> Result<Partials> {
-        use datafusion::common::{tree_node::TreeNode, DFSchema};
+        use datafusion::common::DFSchema;
         use datafusion::logical_expr::{simplify::SimplifyContext, Expr, Volatility};
         use datafusion::optimizer::simplify_expressions::ExprSimplifier;
         let schema = Arc::new(DFSchema::try_from(rows.as_ref().clone())?);
@@ -228,7 +228,7 @@ impl Partials {
         for (call, name, kind) in &w.split.columns {
             let expr = simplifier.coerce(base.parse_sql_expr(call, &schema)?, &schema)?;
             let Expr::AggregateFunction(f) = expr.unalias() else { bail!("{call} is not an aggregate") }; // (count(*) comes named)
-            let changing = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarFunction(s) if s.func.signature().volatility != Volatility::Immutable)));
+            let changing = |e: &Expr| crate::optimize::any_told(e, &mut |e| Ok(matches!(e, Expr::ScalarFunction(s) if s.func.signature().volatility != Volatility::Immutable)));
             if f.params.args.iter().chain(f.params.filter.as_deref()).map(changing).collect::<datafusion::error::Result<Vec<bool>>>()?.into_iter().any(|c| c) {
                 return Err(crate::codes::coded("0A000", format!("{call}: a value that changes as time goes (now(), random()) can't be inside a running total; compare the aggregate with it instead, as in max(placed_at) > now() - INTERVAL '1 hour'")));
             }

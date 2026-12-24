@@ -66,7 +66,7 @@ use crate::in_turn::{Kept, Term};
 use crate::unread::{Rows, Unread};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, NullEquality, Result, ScalarValue, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -538,7 +538,7 @@ impl PhysicalOptimizerRule for KeysUnused {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         // (the filters of the joins that build in parts, which are done once their builds are: a TopK's isn't; the module's doc)
         let mut joins = HashSet::new();
-        plan.apply(|p| {
+        crate::optimize::execs_seen(&plan, &mut |p| {
             if p.downcast_ref::<HashJoinExec>().is_some_and(|j| *j.partition_mode() == PartitionMode::Partitioned) {
                 joins.extend(p.dynamic_expressions_produced().iter().filter_map(|e| e.expression_id()));
             }
@@ -549,7 +549,7 @@ impl PhysicalOptimizerRule for KeysUnused {
             Some(k) => {
                 let mut waits = vec![];
                 for f in &k.filters {
-                    f.apply(|e| {
+                    crate::optimize::values_seen(f, &mut |e| {
                         if e.is::<DynamicFilterPhysicalExpr>() && e.expression_id().is_some_and(|i| joins.contains(&i)) {
                             waits.push(e.clone());
                         }
@@ -612,6 +612,7 @@ impl PhysicalOptimizerRule for TypedNulls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::execution::SessionStateBuilder;

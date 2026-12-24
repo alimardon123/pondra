@@ -52,7 +52,7 @@ Options come by name. The same option has each tool's spelling:
 | Option | SQL | Python | PySpark |
 |---|---|---|---|
 | CSV delimiter | `delim => ';'` (or `sep`, `delimiter`) | `separator=';'` | `.option("sep", ";")` |
-| CSV header row (default true) | `header => false` | `has_header=False` | `.option("header", True)` |
+| CSV header row (found from the file) | `header => false` | `has_header=False` | `.option("header", True)` |
 | Folders named `k=v` are columns | `hive_partitioning => true` | `hive_partitioning=True` | on by default |
 | Combine files with different columns (Parquet, CSV) | `union_by_name => true` | `union_by_name=True` | `.option("mergeSchema", True)` (Parquet) |
 | Delta version | `version => 3` | `version=3` | |

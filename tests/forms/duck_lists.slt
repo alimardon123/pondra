@@ -183,8 +183,17 @@ SELECT typeof(trunc(CAST(NULL AS DECIMAL(4,2)), 1)), CAST(trunc(CAST(-2.75 AS DE
 ----
 DECIMAL(4,1) -2.75
 
-statement error must be a constant expression
-SELECT trunc(CAST(2.75 AS DECIMAL(4,2)), n) FROM (VALUES (1)) v(n)
+# trunc's places may be a column: each row cut at its own, the value at the DECIMAL's scale (2.70, as a DOUBLE 2.7)
+query T
+SELECT CAST(CAST(trunc(CAST(2.75 AS DECIMAL(4,2)), n) AS DOUBLE) AS VARCHAR) FROM (VALUES (1)) v(n)
+----
+2.7
+
+# (as far below 0 as a BIGINT goes: every digit is cut)
+query T
+SELECT CAST(trunc(CAST(2.75 AS DECIMAL(4,2)), n) AS VARCHAR) FROM (VALUES (CAST('-9223372036854775808' AS BIGINT))) v(n)
+----
+0.00
 
 # array_slice and list_slice of a string: its characters, as its subscript slices them (DuckDB's, 12-07); a step is
 # refused, as DuckDB refuses it

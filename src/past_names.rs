@@ -503,7 +503,7 @@ pub fn spelled(sql: &str) -> String {
 
 /// The tables as they were that `sql` reads, by their names in it.
 pub fn names(sql: &str) -> Vec<String> {
-    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(at:[A-Za-z0-9_-]+)""#).expect("a regex"));
+    static NAMES: crate::text::Look = crate::text::Look::new(&["at:"], || regex::Regex::new(r#""(at:[A-Za-z0-9_-]+)""#).expect("a regex"));
     let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].to_string()).collect();
     out.sort();
     out.dedup();
@@ -511,7 +511,7 @@ pub fn names(sql: &str) -> Vec<String> {
 }
 
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's RESTORE reads it; a page has no past)
-pub(crate) static RESTORE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+pub(crate) static RESTORE: crate::text::Look = crate::text::Look::new(&["restore"], || {
     regex::Regex::new(r#"(?is)^\s*RESTORE\s+(?:TABLE\s+)?([\w."-]+)\s+(?:TO\s+)?(VERSION|TIMESTAMP)\s+AS\s+OF\s+(.+?)\s*;?\s*$"#).expect("a regex")
 });
 

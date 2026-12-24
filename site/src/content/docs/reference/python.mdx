@@ -178,7 +178,7 @@ They are SQL's `read_*` functions: see [names](/pondra/reference/names/) for the
 |---|---|
 | `db.read_parquet(source, hive_partitioning=None, **options)` | Parquet files |
 | `db.read_csv(source, separator=None, has_header=None, hive_partitioning=None, **options)` | CSV files. Options by SQL's names (`delim=`, `header=`) work too |
-| `db.read_json(source, hive_partitioning=None, **options)` | newline-delimited JSON |
+| `db.read_json(source, hive_partitioning=None, **options)` | JSON files: an object a line, or one list of them |
 | `db.read_delta(source, version=None)` | a Delta table, at its latest version or `version` |
 | `db.read_iceberg(source, snapshot_id=None, version=None, allow_moved_paths=None)` | an Iceberg table: its folder or a metadata file |
 

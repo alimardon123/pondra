@@ -5,7 +5,7 @@
 //! - MySQL's `CURDATE()`, `UNIX_TIMESTAMP([ts])`, `STR_TO_DATE(s, '%m/%d/%Y')`, `DATE_FORMAT(ts, '%Y-%m-%d %H:%i')` (its
 //!   `FROM_UNIXTIME(n)` is Pondra's own);
 //! - Spark's `date_format(ts, 'yyyy-MM-dd HH:mm')`, Java's letters (a `%` in the format is MySQL's, as above);
-//! - BigQuery's `COUNTIF`, `DATE(ts)`, `DATE_TRUNC(d, MONTH)`, `TIMESTAMP_TRUNC(ts, HOUR)`,
+//! - BigQuery's `DATE(ts)`, `DATE_TRUNC(d, MONTH)`, `TIMESTAMP_TRUNC(ts, HOUR)`,
 //!   `TIMESTAMP_DIFF(a, b, HOUR)`, `FORMAT_DATE(fmt, d)`, `PARSE_DATE(fmt, s)`, `UNIX_SECONDS(ts)`, `TIMESTAMP_SECONDS(n)`;
 //! - DuckDB's and Spark's `GROUPING_ID(a, b)` (`grouping_id`, which Spark's front and F's `grouping_id` write too).
 //!
@@ -21,7 +21,7 @@ use crate::friendly::{part_word, quote, string_of as string}; // (`string`: a st
 use crate::refusals::{Named, RefusedName};
 use anyhow::Result;
 use std::sync::LazyLock;
-use datafusion::sql::sqlparser::ast::{Expr, Value, ValueWithSpan};
+use datafusion::sql::sqlparser::ast::{DataType as SqlType, Expr, TimezoneInfo, Value, ValueWithSpan};
 
 /// Other databases' functions Pondra doesn't have, each refused by name with what to write (`{}` the name). `call`
 /// refuses each, `friendly`'s look (its `forms` pass) looks for them, and the refusals section lists them
@@ -75,6 +75,9 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     // them, `category` and not `s.category`, where no other has that name)
     if let DataFusionError::SchemaError(s, _) = e.find_root() {
         let SchemaError::FieldNotFound { field, valid_fields } = s.as_ref() else { return e };
+        if matches!(field.name.as_str(), "window_start" | "window_end") {
+            return placed(windows_place("42703", s.to_string()));
+        }
         // (a file's columns keep its name, which says what was read: `rights::said_to` writes it as SQL does)
         let file = |c: &Column| c.relation.as_ref().is_some_and(|r| r.table().starts_with("ext:") || r.table().contains(['/', '.']));
         let alone = |c: &Column| !file(c) && valid_fields.iter().filter(|o| o.name == c.name).count() == 1;
@@ -93,6 +96,9 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     }
     let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
     let name = name.to_string();
+    if matches!(name.as_str(), "hop" | "session") {
+        return placed(windows_place("0A000", format!("{}(…) isn't taken here.", name.to_uppercase())));
+    }
     // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
     if let Some(why) = crate::kept::spark_function(&name, cfg!(feature = "spark")) {
         return crate::codes::for_datafusion(crate::codes::coded("0A000", why));
@@ -107,6 +113,14 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
         None => format!("Invalid function '{name}'."),
     };
     DataFusionError::Plan(text).with_diagnostic(diagnostic)
+}
+
+/// `said`, and where a sliding window and a session are taken, for a query that names one elsewhere (`once` reads them there).
+fn windows_place(code: &'static str, said: String) -> datafusion::error::DataFusionError {
+    let why = "HOP(ts, slide, size) and SESSION(ts, gap), with their window_start and window_end, are the GROUP BY of a materialized view that ends EMIT FINAL: \
+               CREATE MATERIALIZED VIEW v AS SELECT window_start, count(*) AS n FROM t GROUP BY HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL; \
+               any query groups by a bucket of time, date_bin(INTERVAL '1 minute', ts)";
+    crate::codes::for_datafusion(crate::codes::coded(code, format!("{said} {why}")))
 }
 
 /// One of `OURS`: a name a call spells, refused with 42883 as Postgres refuses a function it hasn't.
@@ -129,7 +143,7 @@ pub const NAMES: &[&str] = &[
     "object_construct", "isnull", "ifnull", "nvl", "nvl2", "charindex", "try_convert", "getdate", "sysdatetime", "eomonth", "date_part",
     "datepart", "date_trunc", "datetrunc", "date_diff", "datediff", "date_sub", "datesub", "curdate",
     "unix_timestamp", "unix_seconds", "timestamp_seconds", "str_to_date", "date_format", "format", "timestampdiff",
-    "countif", "count_if", "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
+    "isodow", "regexp_full_match", "make_timestamp", "time_bucket", "list_aggregate",
     "list_aggr", "array_aggregate", "array_aggr", "aggregate", "list_count", "json_group_structure", "list_unique",
     "array_unique", "list_reverse_sort", "array_reverse_sort", "like_escape", "not_like_escape", "ilike_escape",
     "not_ilike_escape", "constant_or_null", "array_slice", "list_slice", "list_first", "list_last", "array_push_front", "list_string_agg",
@@ -263,7 +277,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),
         ("map_contains_entry", 3) => format!(
-            "CASE WHEN {0} IS NULL THEN NULL ELSE map_contains({0}, {1}) AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
+            "CASE WHEN {0} IS NULL THEN NULL ELSE map_contains({0}, {1}) AND map_extract_value({0}, {1}) IS NOT DISTINCT FROM {2} END",
             t[0], t[1], t[2]
         ),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
@@ -304,11 +318,20 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a literal NULL part is a NULL answer, typed as DuckDB types it: date_part's a DOUBLE, date_trunc's a TIMESTAMP, the
         // differences' a BIGINT; a NULL part that is a column is DuckDB's, not taken here)
         ("date_part" | "datepart", 2) if is_null(a[0]) => "CAST(NULL AS DOUBLE)".into(),
+        // (a unit that is no literal, a column or an expression, is `pondra_date_part`: a DOUBLE whatever the unit, as `Seconds`
+        // answers each text of it)
+        ("date_part", 2) if string(a[0]).is_none() && !matches!(a[0], Expr::Array(_)) => format!("pondra_date_part({}, {})", t[0], t[1]),
         ("date_trunc" | "datetrunc", 2) if is_null(a[0]) => "CAST(NULL AS TIMESTAMP(6))".into(),
+        // (Postgres's zone: the moment is a TIMESTAMPTZ and cut by the zone's local time. The guard keeps the written CAST from
+        // matching this arm again, as the text a rewrite writes is read again where its nodes are)
+        ("date_trunc" | "datetrunc", 3) if !matches!(a[1], Expr::Cast { data_type: SqlType::Timestamp(_, TimezoneInfo::Tz | TimezoneInfo::WithTimeZone), .. }) => {
+            format!("date_trunc({}, CAST({} AS TIMESTAMPTZ), {})", t[0], t[1], t[2])
+        }
         ("date_diff" | "datediff" | "date_sub" | "datesub", 3) if is_null(a[0]) => "CAST(NULL AS BIGINT)".into(),
         // (SQL Server's, the part a bare word; `datepart('month', d)` is Pondra's own)
         ("datepart", 2) => match word(a[0]).as_deref() {
-            None => return Ok(None),
+            None if string(a[0]).is_some() => return Ok(None),
+            None => format!("pondra_date_part({}, {})", t[0], t[1]),
             Some("weekday" | "dw") => format!("CAST(date_part('dow', {}) + 1 AS INT)", t[1]), // (1 is Sunday, as SQL Server's default)
             Some("dayofyear" | "dy") => format!("CAST(date_part('doy', {}) AS INT)", t[1]),
             Some("isowk" | "isoww" | "iso_week") => format!("CAST(date_part('week', {}) AS INT)", t[1]),
@@ -319,7 +342,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 Some("millisecond") => format!("CAST(CAST(date_part('millisecond', {}) AS BIGINT) % 1000 AS INT)", t[1]),
                 Some("microsecond") => format!("CAST(CAST(date_part('microsecond', {}) AS BIGINT) % 1000000 AS INT)", t[1]),
                 Some(p) => format!("CAST(date_part('{p}', {}) AS INT)", t[1]),
-                None => return Ok(None),
+                None => format!("pondra_date_part({}, {})", t[0], t[1]), // (no part: a column)
             },
         },
         ("curdate", 0) => "current_date".into(),
@@ -361,7 +384,6 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("timestampdiff", 3) => {
             return Err(crate::codes::coded("42883", format!("TIMESTAMPDIFF counts whole units in MySQL and part boundaries in Snowflake, so it isn't taken: date_diff('{}', {}, {}) counts the boundaries, as DuckDB does", a[0].to_string().to_lowercase(), a[1], a[2])));
         }
-        ("countif" | "count_if", 1) => format!("count(CASE WHEN {} THEN 1 END)", t[0]),
         // (DuckDB's: ISO's day of the week, Monday 1 to Sunday 7; a whole match of a pattern; a moment from its parts,
         // the seconds with a fraction, or from microseconds since 1970)
         ("isodow", 1) => format!("CAST((CAST(date_part('dow', {}) AS BIGINT) + 6) % 7 + 1 AS BIGINT)", t[0]),
@@ -383,11 +405,13 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             t[0], t[1], t[2], t[3], t[4], t[5]
         ),
         // (DuckDB's time_bucket(width, ts [, origin or offset]): date_bin from DuckDB's origin, a Monday (2000-01-03) for a
-        // width of days or less, 2000-01-01 for one of months or years; a DATE's bucket a DATE. A third value that is text
-        // is DuckDB's time zone, which date_bin hasn't: the name is left to say it isn't one of Pondra's)
+        // width of days or less, 2000-01-01 for one of months or years; a DATE's bucket a DATE. A width of months or years
+        // cuts a given origin to the first of its month, as DuckDB does, so the buckets fall on the first of a month. A third
+        // value that is text is DuckDB's time zone, which date_bin hasn't: the name is left to say it isn't one of Pondra's)
         ("time_bucket", 2 | 3) => {
             let width = a[0].to_string().to_lowercase();
-            let origin = match ["mon", "year", "quarter", "decade", "centur", "millen"].iter().any(|m| width.contains(m)) {
+            let months = ["mon", "year", "quarter", "decade", "centur", "millen"].iter().any(|m| width.contains(m));
+            let origin = match months {
                 true => "TIMESTAMP '2000-01-01 00:00:00'",
                 false => "TIMESTAMP '2000-01-03 00:00:00'",
             };
@@ -395,6 +419,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 None => origin.to_string(),
                 Some(Expr::Interval(_)) => format!("({origin} + {})", t[2]),
                 Some(o) if texts(o) => return Ok(None),
+                Some(o) if months => format!("date_trunc('month', {})", crate::text::print(*o)),
                 Some(o) => crate::text::print(*o),
             };
             match dated(a[1]) {
@@ -861,6 +886,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
     ctx.register_udf(duck::like_pattern()); // pondra_like_pattern(p, esc): a column's LIKE pattern with its ESCAPE (`friendly`)
     crate::duck_math::register(ctx);
+    crate::date_bins::register(ctx); // date_bin of any year, in microseconds (`date_bins.rs`)
     crate::letter_case::register(ctx); // upper, lower and initcap: each letter on its own, as Postgres maps it
     ctx.register_udf(crate::div::udf()); // div(y, x): Postgres's whole quotient
     crate::radix::register(ctx); // pondra_whole_text(x): what `radix::WholeTexts` puts under a text's cast to an integer
@@ -881,18 +907,20 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// `string_split`, `string_split_regex` and Postgres's `regexp_split_to_array` (`split`), and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
 /// `kurtosis_pop` and `entropy`.
 mod duck {
-    use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
+    use datafusion::arrow::array::{make_comparator, new_empty_array, Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
+    use datafusion::arrow::compute::{cast, SortOptions};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::UInt64Type;
     use datafusion::logical_expr::ReturnFieldArgs;
     use std::collections::HashMap;
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
-    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
-    use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
+    use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
+    use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
     use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-    use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+    use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
     use std::sync::Arc;
     use pondra_base::columnar;
+    use crate::codes::refused;
 
     pub(super) fn len() -> ScalarUDF { ScalarUDF::new_from_impl(Len(Signature::any(1, Volatility::Immutable))) }
 
@@ -927,7 +955,9 @@ mod duck {
         ScalarUDF::new_from_impl(Split { how, signature: Signature::string(2, Volatility::Immutable), aliases })
     }
 
-    pub(super) fn histogram() -> AggregateUDF { AggregateUDF::from(Histogram(Signature::any(1, Volatility::Immutable))) }
+    pub(super) fn histogram() -> AggregateUDF {
+        AggregateUDF::from(Histogram(Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable)))
+    }
 
     pub(super) fn bit_not() -> ScalarUDF { ScalarUDF::new_from_impl(BitNot(Signature::any(1, Volatility::Immutable))) }
 
@@ -944,6 +974,16 @@ mod duck {
     }
 
     pub(super) fn entropy() -> AggregateUDF { AggregateUDF::from(Entropy(Signature::any(1, Volatility::Immutable))) }
+
+    /// A stamp's microseconds as whole milliseconds, the nearest, a half away from zero: DuckDB's rounding, where a cut
+    /// would take `.999500` to `.999`.
+    fn nearest_ms(us: &ArrayRef) -> Result<ArrayRef> {
+        let ms = us.as_primitive::<Int64Type>().try_unary::<_, Int64Type, _>(|v| match v.checked_add(500 * v.signum()) {
+            Some(r) => Ok(r / 1000),
+            None => exec_err!("epoch_ms of {v} microseconds is out of range"),
+        })?;
+        Ok(Arc::new(ms))
+    }
 
     /// `epoch_ms(moment)`, its milliseconds since 1970 (a BIGINT), and `epoch_ms(n)`, the moment n milliseconds after
     /// (a TIMESTAMP), as DuckDB has both.
@@ -968,7 +1008,8 @@ mod duck {
                 let [x] = &args.args[..] else { return exec_err!("epoch_ms takes one value") };
                 let ms = |zone| DataType::Timestamp(TimeUnit::Millisecond, zone);
                 match x.data_type() {
-                    DataType::Timestamp(_, zone) => x.cast_to(&ms(zone), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows),
+                    // (a stamp's microseconds, as a cast gives them, then the nearest millisecond: `nearest_ms`)
+                    DataType::Timestamp(_, zone) => nearest_ms(&x.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, zone), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows)?),
                     // (a TIME's and an INTERVAL's milliseconds: `duck_dates::epoch_of`)
                     DataType::Time64(_) | DataType::Interval(_) => crate::duck_dates::epoch_of(x, args.number_rows, 1_000_000),
                     t if moment(&t) => x.cast_to(&ms(None), None)?.cast_to(&DataType::Int64, None)?.into_array(args.number_rows),
@@ -1013,7 +1054,7 @@ mod duck {
                         (_, Some(pattern)) => {
                             let re = match compiled.take() {
                                 Some((q, re)) if q == pattern => re,
-                                _ => regex::Regex::new(pattern).map_err(|e| DataFusionError::Execution(format!("{}: the pattern {pattern:?}: {e}", self.name())))?,
+                                _ => pondra_base::pg_matches::regex(pattern, "")?,
                             };
                             let cut = pieces(&re, text, self.how == How::Regex);
                             compiled = Some((pattern.to_string(), re));
@@ -1153,7 +1194,7 @@ mod duck {
     }
 
     /// DuckDB's `histogram(x)`: a MAP of each value to how many rows hold it, the values in order, NULLs left out; NULL
-    /// over no value.
+    /// over no value. `histogram(x, bins)` counts the values in bins instead (`Binned`).
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct Histogram(Signature);
 
@@ -1167,15 +1208,27 @@ mod duck {
         fn name(&self) -> &str { "histogram" }
         fn signature(&self) -> &Signature { &self.0 }
         fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-            let [t] = args else { return plan_err!("histogram takes one value") };
+            let Some(t) = args.first() else { return plan_err!("histogram takes a value, and its bins if it has them") };
             Ok(DataType::Map(entries(t), false))
         }
         fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
             let DataType::Map(entries, _) = args.return_field.data_type() else { return exec_err!("histogram's answer is a MAP") };
             let DataType::Struct(pair) = entries.data_type() else { return exec_err!("histogram's entries are pairs") };
-            Ok(Box::new(Counted { key: pair[0].data_type().clone(), counts: HashMap::new() }))
+            let key = pair[0].data_type().clone();
+            if args.exprs.len() == 2 {
+                let raw = crate::duck_aggs::literal_bins(&args, "histogram")?;
+                return Ok(Box::new(Binned::new(&key, &raw, args.expr_fields[0].clone())?));
+            }
+            Ok(Box::new(Counted { key, field: args.expr_fields[0].clone(), counts: HashMap::new() }))
         }
-        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(counted_fields(args.name, args.input_fields[0].data_type())) }
+        fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+            if args.input_fields.len() == 2 {
+                // (the counts of the bins and of the values past them, as a list, which partial counts merge by)
+                let counts = DataType::List(Arc::new(Field::new_list_field(DataType::UInt64, true)));
+                return Ok(vec![Arc::new(Field::new(format!("{}[counts]", args.name), counts, true))]);
+            }
+            Ok(counted_fields(args.name, args.input_fields[0].data_type()))
+        }
     }
 
     /// A count-by-value's state, its values and their counts as two lists (`Counted` merges them): the one state
@@ -1188,27 +1241,155 @@ mod duck {
         ]
     }
 
+    /// `histogram(x, bins)`'s accumulator, DuckDB's: each bin of the list counts the values above the bin before it and at or
+    /// under it, the bins in order and with no repeats; the values past the last bin count under the greatest value of the type
+    /// (`greatest`). A value that is NaN is in the first bin. Its state is the counts, so partial counts merge.
+    #[derive(Debug)]
+    struct Binned {
+        key: DataType,
+        field: FieldRef,
+        bins: Vec<ScalarValue>,
+        bin_keys: ArrayRef,
+        greatest: ScalarValue,
+        counts: Vec<u64>,
+    }
+
+    impl Binned {
+        /// The bins over `raw` (the list's values as they are): cast to x's type, a fraction rounded to the nearest whole number
+        /// half away from zero where that type is an integer (DuckDB's cast), sorted, without repeats. A NULL bin is 22004.
+        fn new(key: &DataType, raw: &ArrayRef, field: FieldRef) -> Result<Self> {
+            let whole = key.is_integer() && (raw.data_type().is_floating() || raw.data_type().is_decimal());
+            let raw = match whole {
+                true => {
+                    let f = cast(raw, &DataType::Float64)?;
+                    Arc::new(f.as_primitive::<Float64Type>().unary::<_, Float64Type>(f64::round)) as ArrayRef
+                }
+                false => raw.clone(),
+            };
+            let bins = crate::order_keys::zeroed(&cast(&raw, key)?);
+            if bins.null_count() > 0 {
+                return Err(refused("22004", "histogram's bin cannot be NULL"));
+            }
+            let mut sorted: Vec<ScalarValue> = (0..bins.len()).map(|i| ScalarValue::try_from_array(&bins, i)).collect::<Result<_>>()?;
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            sorted.dedup();
+            let bin_keys = match sorted.is_empty() {
+                true => new_empty_array(key),
+                false => ScalarValue::iter_to_array(sorted.clone())?,
+            };
+            let counts = vec![0; sorted.len() + 1];
+            Ok(Binned { key: key.clone(), field, bins: sorted, bin_keys, greatest: greatest(key)?, counts })
+        }
+    }
+
+    /// The key of the values past the last bin: the greatest value of the type, which a DATE's and a TIMESTAMP's is their
+    /// infinity (as DuckDB has it), and `largest`'s for the other types (`histogram_exact`'s).
+    fn greatest(t: &DataType) -> Result<ScalarValue> {
+        Ok(match t {
+            DataType::Date32 => ScalarValue::Date32(Some(i32::MAX)),
+            DataType::Timestamp(TimeUnit::Second, tz) => ScalarValue::TimestampSecond(Some(i64::MAX), tz.clone()),
+            DataType::Timestamp(TimeUnit::Millisecond, tz) => ScalarValue::TimestampMillisecond(Some(i64::MAX), tz.clone()),
+            DataType::Timestamp(TimeUnit::Microsecond, tz) => ScalarValue::TimestampMicrosecond(Some(i64::MAX), tz.clone()),
+            DataType::Timestamp(TimeUnit::Nanosecond, tz) => ScalarValue::TimestampNanosecond(Some(i64::MAX), tz.clone()),
+            _ => crate::duck_aggs::largest(t).map_err(|_| refused("42883", format!("histogram takes a whole number, a DOUBLE, a DATE, a TIMESTAMP or text, not {t}")))?,
+        })
+    }
+
+    /// Whether `a`'s value at `i` is a NaN (a float's only; any other type's values are never).
+    fn is_nan(a: &ArrayRef, i: usize) -> bool {
+        match a.data_type() {
+            DataType::Float64 => a.as_primitive::<Float64Type>().value(i).is_nan(),
+            DataType::Float32 => a.as_primitive::<Float32Type>().value(i).is_nan(),
+            _ => false,
+        }
+    }
+
+    impl Accumulator for Binned {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            // (a value and a bin compare by their keys: `1 month` is `30 days`, `-0.0` is `0.0`)
+            let x = &crate::sql_order::order_key(&self.field, &values[0])?;
+            let cmp = make_comparator(x, &crate::sql_order::order_key(&self.field, &self.bin_keys)?, SortOptions::default())?;
+            let bins = self.bins.len();
+            for i in (0..x.len()).filter(|&i| x.is_valid(i)) {
+                // (the first bin that is at or over the value, found by halves; past them all, the values past the last bin)
+                let (mut low, mut high) = (0, if is_nan(x, i) { 0 } else { bins });
+                while low < high {
+                    let mid = (low + high) / 2;
+                    if cmp(i, mid) == std::cmp::Ordering::Greater { low = mid + 1 } else { high = mid }
+                }
+                self.counts[low] += 1;
+            }
+            Ok(())
+        }
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            let lists = states[0].as_list::<i32>();
+            for row in (0..lists.len()).filter(|&r| lists.is_valid(r)) {
+                let counts = lists.value(row);
+                for (c, n) in self.counts.iter_mut().zip(counts.as_primitive::<UInt64Type>().values().iter()) {
+                    *c += *n;
+                }
+            }
+            Ok(())
+        }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            let items: Vec<ScalarValue> = self.counts.iter().map(|n| ScalarValue::UInt64(Some(*n))).collect();
+            Ok(vec![ScalarValue::List(ScalarValue::new_list_nullable(&items, &DataType::UInt64))])
+        }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            if self.counts.iter().all(|c| *c == 0) {
+                return ScalarValue::try_from(&DataType::Map(entries(&self.key), false));
+            }
+            let n = self.bins.len();
+            let mut tally: Vec<(ScalarValue, u64)> = self.bins.iter().cloned().zip(self.counts.iter().copied()).collect();
+            if self.counts[n] > 0 {
+                tally.push((self.greatest.clone(), self.counts[n]));
+            }
+            let len = tally.len() as i32;
+            let (keys, counts): (Vec<ScalarValue>, Vec<u64>) = tally.into_iter().unzip();
+            let entries = entries(&self.key);
+            let DataType::Struct(pair) = entries.data_type() else { return exec_err!("histogram's entries are pairs") };
+            let columns: Vec<ArrayRef> = vec![ScalarValue::iter_to_array(keys)?, Arc::new(UInt64Array::from(counts))];
+            let pairs = StructArray::try_new(pair.clone(), columns, None)?;
+            let map = MapArray::try_new(entries.clone(), OffsetBuffer::new(vec![0, len].into()), pairs, None, false)?;
+            Ok(ScalarValue::Map(Arc::new(map)))
+        }
+        fn size(&self) -> usize {
+            size_of_val(self) + ScalarValue::size_of_vec(&self.bins) + self.bin_keys.get_array_memory_size() + self.counts.capacity() * size_of::<u64>()
+        }
+    }
+
     #[derive(Debug)]
     struct Counted {
         key: DataType,
-        counts: HashMap<ScalarValue, u64>,
+        field: FieldRef,
+        /// Each value's count, under its key (`sql_order::order_key`), with the first value seen of the key.
+        counts: HashMap<ScalarValue, (ScalarValue, u64)>,
     }
 
     impl Counted {
-        /// Each value of `values`, `times` of its place more; -0.0 and 0.0 are one, as `=` has them.
+        /// Each value of `values`, `times` of its place more; values that are one by their key (`1 month` and `30 days`, `-0.0`
+        /// and `0.0`) are one.
         fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
-            let values = crate::order_keys::zeroed(values);
+            let keys = crate::sql_order::order_key(&self.field, values)?;
+            let same = Arc::ptr_eq(&keys, values); // (a key that is the value is not held twice)
             for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
-                *self.counts.entry(ScalarValue::try_from_array(&values, i)?).or_default() += times(i);
+                let key = ScalarValue::try_from_array(&keys, i)?;
+                let n = times(i);
+                if let Some((_, count)) = self.counts.get_mut(&key) {
+                    *count += n;
+                } else {
+                    let value = if same { key.clone() } else { ScalarValue::try_from_array(values, i)? };
+                    self.counts.insert(key, (value, n));
+                }
             }
             Ok(())
         }
 
-        /// The values in order, and their counts.
+        /// The values in order of their keys, and their counts.
         fn sorted(&self) -> (Vec<ScalarValue>, Vec<u64>) {
-            let mut all: Vec<(&ScalarValue, &u64)> = self.counts.iter().collect();
+            let mut all: Vec<(&ScalarValue, &(ScalarValue, u64))> = self.counts.iter().collect();
             all.sort_by(|a, b| a.0.partial_cmp(b.0).unwrap_or(std::cmp::Ordering::Equal));
-            all.into_iter().map(|(k, n)| (k.clone(), *n)).unzip()
+            all.into_iter().map(|(_, (v, n))| (v.clone(), *n)).unzip()
         }
     }
 
@@ -1241,7 +1422,7 @@ mod duck {
             let map = MapArray::try_new(entries, OffsetBuffer::new(vec![0, n].into()), pairs, None, false)?;
             Ok(ScalarValue::Map(Arc::new(map)))
         }
-        fn size(&self) -> usize { size_of::<Self>() + self.counts.keys().map(|k| k.size() + 8).sum::<usize>() }
+        fn size(&self) -> usize { size_of::<Self>() + self.counts.iter().map(|(k, (v, _))| k.size() + v.size() + 8).sum::<usize>() }
     }
 
     /// Which of the moments DuckDB's `skewness(x)`, `kurtosis(x)` and `kurtosis_pop(x)` answer: the sample's skewness,
@@ -1417,7 +1598,8 @@ mod duck {
         fn default_value(&self, _: &DataType) -> Result<ScalarValue> { Ok(ScalarValue::Float64(Some(0.0))) } // (what a join gives a row with no value)
         fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
             let key = args.expr_fields.first().map_or(DataType::Null, |f| f.data_type().clone());
-            Ok(Box::new(Bits(Counted { key, counts: HashMap::new() })))
+            let field = args.expr_fields.first().cloned().unwrap_or_else(|| Arc::new(Field::new("", DataType::Null, true)));
+            Ok(Box::new(Bits(Counted { key, field, counts: HashMap::new() })))
         }
         fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> { Ok(counted_fields(args.name, args.input_fields[0].data_type())) }
     }
@@ -1963,7 +2145,6 @@ mod tests {
         assert_eq!(said("TIMESTAMP_TRUNC(ts, WEEK)").unwrap(), "date_trunc('day', ts) - CAST(date_part('dow', ts) AS BIGINT) * INTERVAL '1 day'");
         assert_eq!(said("DATE_TRUNC(d, ISOWEEK)").unwrap(), "CAST(date_trunc('week', d) AS DATE)");
         assert_eq!(crate::codes::of(&try_said("DATE_FORMAT(d, '%u')").unwrap_err()), "22023");
-        assert_eq!(said("COUNTIF(s = 'paid')").unwrap(), "count(CASE WHEN s = 'paid' THEN 1 END)");
         assert!(call("timestampdiff", &[&Expr::Identifier("hour".into()), &Expr::Identifier("a".into()), &Expr::Identifier("b".into())]).unwrap_err().to_string().contains("date_diff('hour', a, b)"));
     }
 
@@ -2096,6 +2277,63 @@ mod tests {
         assert_eq!(answer(super::duck::entropy(), DataType::Utf8, none), Some(0.0), "entropy of no value");
         assert_eq!(said("xor(5, 3)").unwrap(), "((5) XOR (3))");
         assert_eq!(said("XOR(-5, 3)").unwrap(), "((-5) XOR (3))");
+    }
+
+    #[tokio::test]
+    async fn epoch_ms_of_a_stamp_rounds_to_the_nearest_millisecond() {
+        // (DuckDB rounds a stamp's microseconds to the nearest millisecond, a half away from zero: 0.5 ms is 1, -0.5 ms is -1,
+        // -1.5 ms is -2; a stamp of 999999 microseconds is the next millisecond, not 999)
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        for (sql, want) in [
+            ("SELECT epoch_ms(TIMESTAMP '1999-12-31 23:59:59.999999')", "946684800000"),
+            ("SELECT epoch_ms(TIMESTAMP '1970-01-01 00:00:00.000500')", "1"),
+            ("SELECT epoch_ms(TIMESTAMP '1970-01-01 00:00:00.000499')", "0"),
+            ("SELECT epoch_ms(TIMESTAMP '1969-12-31 23:59:59.999500')", "-1"),
+            ("SELECT epoch_ms(TIMESTAMP '1969-12-31 23:59:59.998500')", "-2"),
+        ] {
+            let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), want, "{sql}");
+        }
+    }
+
+    /// The first column's first value as text, over one engine's session.
+    async fn first_text(sql: &str) -> String {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.unwrap().collect().await.unwrap();
+        datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap()
+    }
+
+    /// DuckDB's `histogram(x, bins)`: a bin counts the values above the one before it and at or under it, the bins cast to x's
+    /// type (1.5 is 2 for an INTEGER), sorted, repeats dropped; the values past the last bin count under the type's greatest
+    /// value; a value that is NaN is in the first bin; no value at all is NULL.
+    #[tokio::test]
+    async fn histogram_counts_each_bin_and_the_values_past_them() {
+        // (DuckDB 2.0: {1=2, 2=1, 5=2, 2147483647=1}; the VALUES' plain numbers are BIGINTs here)
+        let ints = "FROM (VALUES (CAST(0 AS INTEGER)), (1), (2), (3), (5), (6)) t(x)";
+        assert_eq!(first_text(&format!("SELECT map_keys(histogram(x, [1, 2, 5])) {ints}")).await, "[1, 2, 5, 9223372036854775807]");
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [1, 2, 5])) {ints}")).await, "[2, 1, 2, 1]");
+        // (DuckDB: {2=3, 5=2, 2147483647=1}: 1.5 is 2 for an INTEGER, and the repeat of 2 goes)
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [1.5, 2, 5])) {ints}")).await, "[3, 2, 1]");
+        // (DuckDB: {1=1, 2=1, 5=2, 2147483647=1}: the bins sorted, the repeat of 2 dropped)
+        assert_eq!(first_text("SELECT map_values(histogram(x, [5, 2, 2, 1])) FROM (VALUES (1), (2), (3), (5), (6)) t(x)").await, "[1, 1, 2, 1]");
+        // (DuckDB: {2020-01-02=2, 2020-01-05=0, infinity=1})
+        let dates = "FROM (VALUES (DATE '2020-01-01'), (DATE '2020-01-09'), (DATE '2020-01-02')) t(x)";
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, [DATE '2020-01-02', DATE '2020-01-05'])) {dates}")).await, "[2, 0, 1]");
+        // (DuckDB: {'1'=1, '2'=2, '5'=0, ''=1}: strings compare as text, and the greatest text is the empty one)
+        let texts = "FROM (VALUES ('1'), ('10'), ('2'), ('abc')) t(x)";
+        assert_eq!(first_text(&format!("SELECT map_values(histogram(x, ['1', '2', '5'])) {texts}")).await, "[1, 2, 0, 1]");
+        // (DuckDB: {1=0, 2=0, 2147483647=1} for 3)
+        assert_eq!(first_text("SELECT map_values(histogram(x, [1, 2])) FROM (VALUES (3)) t(x)").await, "[0, 0, 1]");
+        assert_eq!(first_text("SELECT map_keys(histogram(x, [0, 2])) FROM (VALUES (0), (-1), (2)) t(x)").await, "[0, 2]");
+        assert_eq!(first_text("SELECT map_values(histogram(x, [])) FROM (VALUES (1), (2)) t(x)").await, "[2]");
+        let no_value = crate::engine::session(datafusion::prelude::SessionConfig::new(), std::sync::Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let batches = crate::engine::sql(&no_value, "SELECT histogram(x, [1, 2]) FROM (SELECT 1 AS x WHERE false) t").await.unwrap().collect().await.unwrap();
+        assert!(batches[0].column(0).is_null(0));
+        let refusal = match crate::engine::sql(&no_value, "SELECT histogram(x, [1, NULL, 5]) FROM (VALUES (1)) t(x)").await {
+            Err(e) => format!("{e:#}"),
+            Ok(df) => df.collect().await.unwrap_err().to_string(),
+        };
+        assert!(refusal.contains("histogram's bin cannot be NULL"), "{refusal}");
     }
 
     #[tokio::test]

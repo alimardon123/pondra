@@ -133,8 +133,10 @@ PROCESS = {
     "scratch.rs:UNINSTALLED": "this machine's folders, for a process whose host installed no space (`scratch::process`): no state of its own",
     "node.rs:PAGED": "a page's member is open in this process (`node::open_page`): the module's one member, which end_page sets back last, once the one before has let go of everything",
     "oom.rs:WATCH": "the process's memory watch (redesign step 2): what it read last, whether it waits or runs, and its wake, for the memory of the whole process; started once at the first node's start, it lives as long as the process",
+    "named_once.rs:NEXT": COUNTER,
     "optimize.rs:NEXT": COUNTER,
     "true_keys.rs:ASKED": "set and cleared within one call of DataFusion's planner, on the thread that makes it: nothing of a node's",
+    "true_keys.rs:ASKED_KEYED": "as `ASKED`, for the planner of a statement refused without its tables' keys",
     "origins.rs:ORIGINS": SETTING + " (PONDRA_WEB_ORIGINS)",
     "panics.rs:NEXT": COUNTER,
     "spawns.rs:POLLING": "whether this thread is in a partition's poll, set and put back within that poll: a thread's moment, no node's state",
@@ -219,7 +221,7 @@ READ_BY = re.compile(r"\benv::var(?:_os)?\(\s*(?:[a-z_]+::)*([A-Z_][A-Z0-9_]*)\s
 CONST = re.compile(r'\bconst\s+([A-Z_][A-Z0-9_]*)\s*:\s*&(?:\'static\s+)?str\s*=\s*"(PONDRA_[A-Z0-9_]+)"')
 NAME = re.compile(r'"(PONDRA_[A-Z0-9_]+)"')
 SPAWN = re.compile(r"\btokio::(?:task::)?spawn\(|Handle::(?:current|try_current)\(\)[^;]*?\.spawn\(")
-REGEX = re.compile(r"^(?:std::sync::)?LazyLock<(?:regex::)?Regex>$")
+REGEX = re.compile(r"^(?:(?:std::sync::)?LazyLock<(?:regex::)?Regex>|(?:crate::text::)?Look)$")  # (a text::Look is a regex built once too)
 TABLE = re.compile(r"\bconst\s+[A-Z_]+\s*:\s*&\[(?:crate::settings::)?Setting\]\s*=[^;]*?&\[")
 STATIC = re.compile(r"\bstatic\s+(?:mut\s+)?([A-Z_][A-Z0-9_]*)\s*:")
 

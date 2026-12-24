@@ -93,11 +93,28 @@ pub fn register(ctx: &SessionContext) {
     let pure = |n: usize| Signature::any(n, Volatility::Immutable);
     ctx.register_udf(function("array_lower", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_lower")));
     ctx.register_udf(function("array_upper", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_upper")));
-    ctx.register_udf(function("format", Signature::variadic_any(Volatility::Immutable), |_| DataType::Utf8, format));
+    ctx.register_udf(format_udf());
+    // (width_bucket takes four numbers, or an operand and an array of thresholds: one name, so one function, by its count)
+    let two_or_four = Signature::one_of(vec![TypeSignature::Any(2), TypeSignature::Any(4)], Volatility::Immutable);
+    let numbers = Arc::new(function("width_bucket", two_or_four, |_| DataType::Int32, |a, n| match a.len() {
+        4 => pondra_base::pg_numbers::width_bucket(a, n),
+        _ => pondra_base::pg_numbers::width_bucket_in(a, n),
+    }));
+    // (the function that was there, DataFusion's, takes three intervals or durations: ours refuses them)
+    let kernel = match ctx.udf("width_bucket") {
+        Ok(had) => match had.inner().downcast_ref::<WidthBucket>() {
+            Some(ours) => ours.kernel.clone(), // (a session made from one that has ours)
+            None => Some(had.clone()),
+        },
+        Err(_) => None,
+    };
+    ctx.register_udf(WidthBucket::udf(numbers, kernel));
+    ctx.register_udf(function("scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::scale));
+    ctx.register_udf(function("min_scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::min_scale));
     ctx.register_udf(function("quote_ident", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_ident(s)))));
-    ctx.register_udf(function("quote_literal", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_literal(s)))));
+    ctx.register_udf(function("quote_literal", pure(1), |_| DataType::Utf8, |a, _| Ok(texts_out(quoted_arg(&a[0])?.into_iter().map(|v| v.map(|s| pg_text::quote_literal(&s)))))));
     ctx.register_udf(function("quote_nullable", pure(1), |_| DataType::Utf8, |a, _| {
-        Ok(texts_out(as_text(&a[0])?.into_iter().map(|v| Some(v.map_or_else(|| "NULL".into(), |s| pg_text::quote_literal(&s))))))
+        Ok(texts_out(quoted_arg(&a[0])?.into_iter().map(|v| Some(v.map_or_else(|| "NULL".into(), |s| pg_text::quote_literal(&s))))))
     }));
     let one_or_two = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ctx.register_udf(function("parse_ident", one_or_two, |_| DataType::new_list(DataType::Utf8, true), parse_ident));
@@ -124,6 +141,13 @@ pub fn register(ctx: &SessionContext) {
         let aliases = ctx.udf(f.name()).map(|had| had.aliases().to_vec()).unwrap_or_default();
         let name = f.name().to_string();
         ctx.register_udf(crate::duck_lists::with_aliases(Arc::new(f), &name, aliases));
+    }
+    // (Spark's kernel answers NULL for a part that doesn't fit an interval: Postgres refuses it, and `try_make_interval` keeps the
+    // NULL under the name `sparksql::rules` writes it as)
+    if let Ok(kernel) = ctx.udf("make_interval") {
+        let kernel = kernel.inner().downcast_ref::<Interval>().map_or(kernel.clone(), |ours| ours.kernel.clone()); // (a session made from one that has ours)
+        ctx.register_udf(Interval::udf("make_interval", kernel.clone(), true));
+        ctx.register_udf(Interval::udf("pondra_try_make_interval", kernel, false));
     }
     crate::pg_bytea::register(ctx);
     // (DataFusion's strpos goes by `instr` too, which DuckDB has as a BIGINT of its own: `pg_bytea` registers strpos with
@@ -226,6 +250,9 @@ fn list_at(a: &ArrayRef, i: usize) -> Option<ArrayRef> {
     }
 }
 
+/// `format`, as Postgres writes a value's text: `format('%s', true)` is `t`. `casts::joined` reads a boolean of `concat` with it.
+pub(crate) fn format_udf() -> ScalarUDF { function("format", Signature::variadic_any(Volatility::Immutable), |_| DataType::Utf8, format) }
+
 /// `format('%s.%I', a, b)`: each argument as Postgres writes it as text.
 fn format(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     let template = text_arg(&a[0])?;
@@ -236,6 +263,87 @@ fn format(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         pg_text::format(f, &row).map(Some).map_err(|e| refused(if e.starts_with("null values") { "22004" } else { "22023" }, format!("format: {e}")))
     });
     Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
+}
+
+/// `make_interval` over a kernel that answers NULL for an interval out of range. Postgres refuses one (22008, as the interval
+/// its own parts make is out of range); `refuse` says so, and the try form keeps the NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Interval {
+    name: &'static str,
+    kernel: Arc<ScalarUDF>,
+    refuse: bool,
+    signature: Signature,
+}
+
+impl Interval {
+    fn udf(name: &'static str, kernel: Arc<ScalarUDF>, refuse: bool) -> ScalarUDF {
+        let signature = kernel.signature().clone();
+        ScalarUDF::new_from_impl(Interval { name, kernel, refuse, signature })
+    }
+}
+
+impl ScalarUDFImpl for Interval {
+    fn name(&self) -> &str { self.name }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.kernel.return_type(types) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        use datafusion::arrow::array::Array as _;
+        if !self.refuse {
+            return self.kernel.invoke_with_args(args);
+        }
+        let rows = args.number_rows;
+        let inputs = args.args.iter().map(|a| a.to_array(rows)).collect::<Result<Vec<_>>>()?;
+        let out = self.kernel.invoke_with_args(args)?.to_array(rows)?;
+        // (a NULL answer to non-NULL arguments is a part out of range)
+        if (0..rows).any(|i| out.is_null(i) && inputs.iter().all(|a| a.is_valid(i))) {
+            return Err(refused("22008", "interval out of range"));
+        }
+        Ok(ColumnarValue::Array(out))
+    }
+}
+
+/// `width_bucket`: four numbers, or an operand and thresholds, are ours; three intervals or durations go to `kernel`, the
+/// function that was there, which takes them.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct WidthBucket {
+    numbers: Arc<ScalarUDF>,
+    kernel: Option<Arc<ScalarUDF>>,
+    signature: Signature,
+}
+
+impl WidthBucket {
+    fn udf(numbers: Arc<ScalarUDF>, kernel: Option<Arc<ScalarUDF>>) -> ScalarUDF {
+        let signature = numbers.signature().clone();
+        ScalarUDF::new_from_impl(WidthBucket { numbers, kernel, signature })
+    }
+
+    /// Whether the arguments are the bounds and count that the kernel takes: three intervals or durations, then a count.
+    fn takes_kernel(types: &[DataType]) -> bool {
+        types.len() == 4
+            && types[..3].iter().all(|t| matches!(t, DataType::Interval(IntervalUnit::YearMonth | IntervalUnit::MonthDayNano) | DataType::Duration(TimeUnit::Microsecond)))
+    }
+}
+
+impl ScalarUDFImpl for WidthBucket {
+    fn name(&self) -> &str { "width_bucket" }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match &self.kernel {
+            Some(kernel) if Self::takes_kernel(types) => kernel.return_type(types),
+            _ => Ok(DataType::Int32),
+        }
+    }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let types: Vec<DataType> = args.args.iter().map(|a| a.data_type()).collect();
+        match &self.kernel {
+            Some(kernel) if Self::takes_kernel(&types) => {
+                // (the kernel takes the count as a BIGINT)
+                args.args[3] = args.args[3].cast_to(&DataType::Int64, None)?;
+                kernel.invoke_with_args(args)
+            }
+            _ => self.numbers.invoke_with_args(args),
+        }
+    }
 }
 
 /// `parse_ident('crm."Sales"')`: the parts of a qualified name, unquoted.
@@ -298,11 +406,24 @@ fn each(a: &ArrayRef, f: impl Fn(&str) -> Option<String>) -> Result<ArrayRef> {
     Ok(texts_out(as_text(a)?.into_iter().map(|v| v.and_then(|s| f(&s)))))
 }
 
-/// A value as Postgres writes it as text: booleans as `t` and `f`, timestamps with a space, not a `T`.
+/// What `quote_literal` and `quote_nullable` quote: a boolean as `true` or `false`, as Postgres quotes it. Elsewhere a boolean
+/// is `t` or `f` (`as_text`, which `format` and `concat_ws` write), so this is the quoting's own.
+fn quoted_arg(a: &ArrayRef) -> Result<Vec<Option<String>>> {
+    match a.data_type() {
+        DataType::Boolean => Ok(a.as_boolean().iter().map(|v| v.map(|b| b.to_string())).collect()),
+        _ => as_text(a),
+    }
+}
+
+/// A value as Postgres writes it as text: booleans as `t` and `f`, timestamps with a space, not a `T`, a list as `{1,2}`.
 fn as_text(a: &ArrayRef) -> Result<Vec<Option<String>>> {
     Ok(match a.data_type() {
         DataType::Boolean => a.as_boolean().iter().map(|v| v.map(|b| if b { "t" } else { "f" }.to_string())).collect(),
         DataType::Timestamp(..) => text_arg(a)?.into_iter().map(|v| v.map(|s| s.replacen('T', " ", 1))).collect(),
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => {
+            let text = |i: usize| (!a.is_null(i)).then(|| crate::casts::array_out(&crate::duck_lists::items_of(a, i))).transpose();
+            (0..a.len()).map(text).collect::<Result<_>>()?
+        }
         _ => text_arg(a)?,
     })
 }
@@ -550,6 +671,9 @@ pub(crate) const FROM_CALLS: &[&str] = &["generate_series", "unnest", "generate_
 
 /// Whether a function of Postgres's set (one of `pg_json_sets`', or of the FROM calls `from_calls` writes) is named `n`.
 fn postgres_set(n: &str) -> bool { crate::pg_json_sets::is_set_name(n) || FROM_CALLS.iter().any(|f| f.eq_ignore_ascii_case(n)) }
+
+/// Whether the function `n` (in lower case) has an answer that isn't a value for each row: an aggregate, or a set function.
+pub(crate) fn apart(n: &str) -> bool { crate::measure_views::is_aggregate(n) || postgres_set(n) }
 
 /// Rewrites the calls in a statement's FROM that DataFusion would plan under other names, or refuse, into the forms it plans,
 /// in place (before the passes that read bare names and `UNNEST`). Five steps, each for a call of one of Postgres's set
@@ -897,5 +1021,56 @@ mod tests {
             }
         }
         (names, rows)
+    }
+}
+
+#[cfg(test)]
+mod numbers_and_intervals {
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionConfig;
+    use std::sync::Arc;
+
+    /// Each column of `sql`'s first row as text (`NULL` for a NULL), or the error's words.
+    async fn row(sql: &str) -> Result<Vec<String>, String> {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let batches = crate::engine::sql(&ctx, sql).await.map_err(|e| format!("{e:#}"))?.collect().await.map_err(|e| format!("{e:#}"))?;
+        let b = &batches[0];
+        Ok(b.columns().iter().map(|c| if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() }).collect())
+    }
+
+    #[tokio::test]
+    async fn width_bucket_answers_as_postgres_does() {
+        assert_eq!(row("SELECT width_bucket(5.35, 0.024, 10.06, 5), width_bucket(-1, 0, 10, 5), width_bucket(11, 0, 10, 5), width_bucket(2, 10, 0, 5)").await.unwrap(), ["3", "0", "6", "5"]);
+        assert_eq!(row("SELECT width_bucket(0, -1e100, 1, 10), width_bucket(CAST('inf' AS DOUBLE), 0, 10, 5), width_bucket(CAST('-inf' AS DOUBLE), 0, 10, 5), width_bucket(CAST('inf' AS DOUBLE), 10, 0, 5)").await.unwrap(), ["10", "6", "0", "0"]);
+        assert_eq!(row("SELECT width_bucket(NULL, 0, 10, 5), width_bucket(1, 0, 10, NULL)").await.unwrap(), ["NULL", "NULL"]);
+        // (to the digit where a DECIMAL is among the three and no DOUBLE: 0.29's DOUBLE is under 0.29, and 29 of 100 in DOUBLEs too)
+        let sql = "SELECT width_bucket(CAST(0.29 AS DECIMAL(9, 2)), 0, 1, 100) AS a, width_bucket(CAST(0.29 AS DOUBLE), 0, 1, 100) AS b, width_bucket(29, 0, 100, 100) AS c, width_bucket(CAST(29 AS DECIMAL(9, 1)), 0, 100, 100) AS d, width_bucket(CAST(0.35 AS DECIMAL(9, 2)), 1, 0, 100) AS e";
+        assert_eq!(row(sql).await.unwrap(), ["30", "29", "29", "30", "66"]);
+    }
+
+    #[tokio::test]
+    async fn width_bucket_refuses_what_postgres_refuses() {
+        assert!(row("SELECT width_bucket(1, 0, 10, 0)").await.unwrap_err().contains("count must be greater than zero"));
+        assert!(row("SELECT width_bucket(1, 2, 2, 5)").await.unwrap_err().contains("lower bound cannot equal upper bound"));
+        assert!(row("SELECT width_bucket(CAST('NaN' AS DOUBLE), 0, 10, 5)").await.unwrap_err().contains("cannot be NaN"));
+        assert!(row("SELECT width_bucket(1, CAST('-inf' AS DOUBLE), 10, 5)").await.unwrap_err().contains("must be finite"));
+        assert!(row("SELECT width_bucket(11, 0, 10, 2147483647)").await.unwrap_err().contains("integer out of range"));
+        assert!(row("SELECT width_bucket(1, 0, 10, 3000000000)").await.unwrap_err().contains("integer out of range"));
+        for args in ["1, 0, 10, 2.5", "true, 0, 10, 5", "DATE '2024-01-01', 0, 10, 5"] {
+            assert!(row(&format!("SELECT width_bucket({args})")).await.unwrap_err().contains("does not exist"), "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interval_out_of_range_is_refused_and_the_try_form_keeps_null() {
+        assert!(row("SELECT make_interval(0, 0, 0, 0, 0, 0, 7e12)").await.unwrap_err().contains("interval out of range"));
+        assert_eq!(row("SELECT pondra_try_make_interval(0, 0, 0, 0, 0, 0, 7e12), pondra_try_make_interval(0, 0, 0, 0, 0, 0, NULL)").await.unwrap(), ["NULL", "NULL"]);
+    }
+
+    #[tokio::test]
+    async fn concat_writes_a_boolean_as_t_or_f() {
+        assert_eq!(row("SELECT concat(1, true, false), concat_ws('-', 1, true), concat_ws('-', CAST(NULL AS BOOLEAN), 1), concat(1, true::VARCHAR)").await.unwrap(), ["1tf", "1-t", "1", "1true"]);
     }
 }

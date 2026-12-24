@@ -523,7 +523,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
     let name = &crate::writer::place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
     let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
-    let (batch, left_out) = writer.read_sent(&body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
+    let (batch, left_out) = writer.read_sent(body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`; the body goes with it)
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
     let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
     Ok(Json(queued.ack.await?))

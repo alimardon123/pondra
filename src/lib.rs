@@ -31,6 +31,7 @@ mod held_states;
 mod quantile_sketch;
 mod string_agg;
 mod ordered_aggs;
+mod distinct;
 pub mod casts;
 pub mod intervals;
 pub mod xlsx;
@@ -60,7 +61,9 @@ pub mod extension;
 #[cfg(feature = "lake")] mod pg_crypto; // (gen_random_bytes and hmac: the host's crypto, its own set of functions)
 pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notices: set.rs asks it, as it asks `extension`)
 pub mod ext_names;
+mod file_shape;
 mod file_numbers;
+mod json_lines;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
@@ -73,6 +76,7 @@ pub use pondra_catalog::sketch;
 mod asof;
 mod correlated;
 mod outer_rows;
+mod outer_totals; // (an outer query's total inside a subquery, refused by name: `planned_in` asks and checks)
 mod pushed;
 mod sifted;
 mod steady;
@@ -80,6 +84,7 @@ mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
 mod divide;
+mod shifts; // (what stands in for a row lead and lag don't find, and a constant default's type)
 mod div;
 mod stamp_text;
 mod time_text;
@@ -108,6 +113,7 @@ mod duck_json;
 mod duck_dates;
 mod duck_structs;
 mod duck_math;
+mod date_bins;
 mod quantiles;
 mod duck_aggs;
 mod duck_names;
@@ -123,12 +129,14 @@ mod friendly;
 mod sort_names;
 mod mixed;
 mod meant;
+mod series_rows;
 mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
 mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
+mod quoted_numbers; // (a quoted number where a number belongs: a LIMIT's or a window's offset by a rule, a call's once refused)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)
 mod leaves;
 mod narrowed;
@@ -181,6 +189,8 @@ mod short_lists; // (an alias's or a WITH's list of names, shorter than what it 
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
+mod whole_rows; // (a FROM item's name as its row, where the planner refuses it: Postgres's; `planned_in`)
+mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
@@ -213,6 +223,7 @@ mod eager;
 mod morsels;
 mod median;
 mod reuse;
+mod named_once;
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
