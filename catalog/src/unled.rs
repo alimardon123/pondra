@@ -233,6 +233,9 @@ impl Unled {
         }
     }
 
+    /// The number of the last file it knows to be in the log, as it is now: the one its look ended at, or one of its own since.
+    pub fn last_in(&self) -> u64 { self.files.borrow().1 }
+
     /// The number of the log's last file this writer sent, once every file it sent has landed.
     async fn landed(&self) -> u64 {
         let mut files = self.files.subscribe();
@@ -339,7 +342,7 @@ impl Unled {
     /// looked for, once the files sent have landed: absent, and the look is young (`FRESH`) or the term is held, is yes (nobody has
     /// answered a write since the look); absent otherwise, this node claims first and looks again. Present is no.
     pub async fn current(self: &Arc<Self>) -> Result<bool> {
-        let before = self.files.borrow().1;
+        let before = self.last_in();
         loop {
             if self.is_ruled() {
                 return Ok(true);

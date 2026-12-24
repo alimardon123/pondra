@@ -131,6 +131,60 @@ def hot_settled(port):
     return held[0]
 
 
+class Popen(subprocess.Popen):
+    """A Pondra program that doesn't end in its time says where it waits before its test gives up and kills it (`where_it_waits`).
+    A `pondra sql` beside three nodes didn't end once, on 12-24, and the test's log told nothing but that."""
+    def communicate(self, input=None, timeout=None):
+        try:
+            return super().communicate(input, timeout)
+        except subprocess.TimeoutExpired as e:
+            if isinstance(self.args, list) and self.args[:1] == [BIN] and os.path.isdir(f"/proc/{self.pid}/task"):
+                print(where_it_waits(self.pid, e), file=sys.stderr, flush=True)
+            raise
+
+
+subprocess.Popen = Popen  # (`subprocess.run` starts its program with it too)
+
+
+def where_it_waits(pid, e):
+    """What program `pid`, which didn't end in time (`e`), printed so far, what each of its threads does, its connections, and whether the
+    nodes of this run still answer a query and a change: enough to tell whether it waits for a node, for a file or for itself."""
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError as why:
+            return f"({why.strerror})"
+    def link(path):
+        try:
+            return os.readlink(path)
+        except OSError:
+            return ""
+    said = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b or "")[-2000:]
+    out = [f"{e}\nit printed: {said(e.output)!r}\non stderr: {said(e.stderr)}"]
+    for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
+        at = f"/proc/{pid}/task/{t}"
+        out.append(f"thread {t} {read(at + '/comm')}: {read(at + '/stat').rpartition(')')[2].split()[:1]} {read(at + '/wchan')} syscall {read(at + '/syscall')}")
+    open_ = {link(f"/proc/{pid}/fd/{f}"): f for f in os.listdir(f"/proc/{pid}/fd")}
+    out += [f"open: {f} {name}" for name, f in open_.items()]
+    for row in read(f"/proc/{pid}/net/tcp").splitlines()[1:]:
+        c = row.split()
+        if f"socket:[{c[9]}]" in open_:
+            # (each address as its port alone: all are this machine's. State 01: connected, 08: the other side closed)
+            out.append(f"connection {open_[f'socket:[{c[9]}]']}: :{int(c[1].rpartition(':')[2], 16)} to :{int(c[2].rpartition(':')[2], 16)}, state {c[3]}, waiting to send and to be read {c[4]}")
+    for n in NODES:
+        if n.p.poll() is None:
+            # (a query, and a change that needs the lake's lock at its leader: which of the two still go through)
+            for ask in ("SELECT pid, state, query FROM pg_stat_activity", "CREATE OR REPLACE VIEW where_it_waits AS SELECT 1 AS one"):
+                try:
+                    answer = call(n.port, "POST", "/sql", ask.encode(), timeout=5)
+                except Exception as why:
+                    answer = f"no answer: {why}"
+                out.append(f"node :{n.port}, asked {ask}: {str(answer)[:1000]}")
+            out.append(f"node :{n.port}'s stderr: {read(n.log)[-1000:]}")
+    return "\n".join(out)
+
+
 LAKES, NODES, S3 = [], [], []  # what this run made: removed when it exits, unless --keep or PONDRA_KEEP=1
 
 
@@ -6700,7 +6754,7 @@ def changes():
     first, again = q("UPDATE acct SET bal = bal + 1000 WHERE id % 2 = 0", 1, job="bump-1"), q("UPDATE acct SET bal = bal + 1000 WHERE id % 2 = 0", 2, job="bump-1")
     for k, v in model.items():
         v[1] += 1000 if k % 2 == 0 else 0
-    cli = subprocess.run([BIN, "sql", "--dir", lake, "UPDATE acct SET bal = bal - 1000 WHERE id % 2 = 0"], capture_output=True, text=True, timeout=120)
+    cli = subprocess.run([BIN, "sql", "--dir", lake, "UPDATE acct SET bal = bal - 1000 WHERE id % 2 = 0"], capture_output=True, text=True, timeout=120, env={**os.environ, "PONDRA_TRACE_START": "1"})
     for k, v in model.items():
         v[1] -= 1000 if k % 2 == 0 else 0
     checks["a retried job changes rows once; `pondra sql` changes them through the leader"] = "duplicate" in again and "duplicate" not in first and cli.returncode == 0 \
@@ -6808,8 +6862,10 @@ def changes():
         rnd.choice([insert, update, reown, delete, merge])(rnd.randrange(3))
         if step % 4 == 3:
             under.append(until(lambda: q("SELECT owner, m, l, n FROM top ORDER BY owner", rnd.randrange(3)), tops(), 10) == tops())
+    insert(0)  # (the MERGE below needs a row that is there: the steps above may have deleted any)
+    one = next_id[0] - 1
     refused = [err("UPDATE rich SET bal = 0"), err("UPDATE acct SET _row_id = 1"),
-               err("MERGE INTO acct t USING (VALUES (1, 'x', 1.0), (1, 'y', 2.0)) AS s(id, owner, bal) ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal")]
+               err(f"MERGE INTO acct t USING (VALUES ({one}, 'x', 1.0), ({one}, 'y', 2.0)) AS s(id, owner, bal) ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal")]
     q("DROP MATERIALIZED VIEW top")
     checks["a change under a view keeping a max and a min goes through: the view == its query on every node, while tiering (M18a)"] = all(under)
     checks["refused: a view's table; a system column; a MERGE matching a row twice"] = \
