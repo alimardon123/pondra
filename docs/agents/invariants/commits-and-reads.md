@@ -71,7 +71,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    is another matter: its next file is written at once when something waits for it in the bucket (`Kv::hurry`: a commit
    no follower's copy acknowledges, or whose followers are 20 ms late, one more than 64 ahead of the bucket,
    `Catalog::wait_durable`), else a second after the last (`slate::LOG_EVERY`). One PUT at a time, so writes made
-   together share it (principle 7): anything new that waits for the bucket must ask, or it waits a second.
+   together share it (principle 7): anything new that waits for the bucket must ask, or it waits a second. However many ask, one
+   flush is on its way and one waits (`slate::Hurry`): with one for each commit they queue in SlateDB for as long as a load lasts.
 15. **Replicated commits** (`--ack replicated`, and `--ack auto` once two followers count (`Catalog::need`), `replica.rs`). Break one of these and acked writes
    vanish in a failover:
    - A follower acks only a run of *consecutive* changes it holds, and never for a term older
