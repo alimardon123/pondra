@@ -1,17 +1,17 @@
 ---
 title: Iceberg REST catalog
-description: Let PyIceberg, DuckDB, Spark and other engines find a node's tables by URL, read them and append to them.
+description: Let PyIceberg, DuckDB, Spark and other engines find a node's tables by URL, read them, change them and make new ones.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
 Every node serves the Iceberg REST catalog API under `/v1`, on the same port as HTTP. Point an
-engine at the node's URL and it finds the lake's tables, reads them, and appends to the tables that
+engine at the node's URL and it finds the lake's tables, reads them, and writes to the tables that
 publish Iceberg. Nothing has to be started: it needs no flag.
 
-Pondra stays the catalog that counts. Other engines read tables and append rows to append tables.
-Everything else (creating tables, deleting, updating, changing a schema) is done in Pondra's SQL,
-and the catalog refuses it by name.
+Pondra stays the catalog that counts. Other engines read tables, append rows, change and delete rows,
+change a schema, and make, rename and drop tables. What the catalog doesn't take it refuses by name
+([what a commit may contain](#appending)).
 
 ## Which tables
 
@@ -28,6 +28,10 @@ CREATE TABLE sales.orders (id BIGINT, item VARCHAR) WITH (publish = 'iceberg');
 Its first, empty version is published when the table is made, so an engine that appends to a new
 table finds it. Views are not in the catalog. Set `publish` on a table that exists with
 `ALTER TABLE … SET (publish = 'iceberg')`: see [table options](/pondra/sql/table-options/).
+
+A table made `USING iceberg`, whose versions Iceberg's own metadata keeps, is in the catalog with no `publish`,
+and engines append to it and delete from it. A schema change adds columns to it at the end only, and a
+transaction can't change it together with Pondra's own tables.
 
 Any other table is served from its record. A load answers its version as it is now and, on a lake at
 format 17 or later, each earlier version the record still tells (its last 100 changes), each its own
@@ -81,6 +85,7 @@ version for up to `--tier-secs`. `POST /tier` (with the admin token) writes the 
 | `POST /v1/namespaces/{ns}/tables/{table}/sign` | sign a request an engine makes of the table's files in a bucket, with the lake's credentials. See [engines without the bucket's keys](#engines-without-the-buckets-keys) |
 | `POST /v1/transactions/commit` | commit changes to several tables of a database at once: all or none. `204` |
 | `POST /v1/namespaces/{ns}/tables` | make a table, as `CREATE TABLE … WITH (publish = 'iceberg')` does. See [making tables](#making-tables) |
+| `POST /v1/namespaces/{ns}/register` | add an Iceberg table whose files are in the lake's folder, as `CREATE TABLE … USING iceberg FROM 'data/<folder>/metadata/<file>.metadata.json'` does. A file elsewhere is refused, and so is `overwrite` |
 | `DELETE /v1/namespaces/{ns}/tables/{table}` | `DROP TABLE`, its files with it. `204` |
 | `POST /v1/tables/rename` | `ALTER TABLE … RENAME TO`, within the table's namespace. `204` |
 
@@ -226,7 +231,7 @@ What a commit may contain:
 | Part | Taken |
 |---|---|
 | `add-snapshot` with operation `append`, `overwrite` or `delete` | yes: one, or several one after the other (PyIceberg's overwrite sends a delete's and an append's), the last made `main` |
-| `set-snapshot-ref` | only for `main`, and only as a branch that makes the snapshot `main` |
+| `set-snapshot-ref` | only for `main`, and only as a branch that makes the snapshot `main`. Alone, with an older snapshot, it is a rollback: `RESTORE TABLE` to that version |
 | requirements | `assert-table-uuid`, `assert-ref-snapshot-id` (on `main`), `assert-current-schema-id`, `assert-default-spec-id`, `assert-default-sort-order-id`, `assert-last-assigned-field-id`, `assert-last-assigned-partition-id` |
 | data files | Parquet, under the table's `data/` folder: the ones the snapshots add, and the table's files they remove (copy-on-write) |
 | position-delete files | Parquet, in the table's folder (merge-on-read): each file they name must be the table's; reads skip those rows |
@@ -240,8 +245,9 @@ Everything else is refused with a `400 BadRequestException` that says why: a sna
 `replace` (another engine's compaction), a schema change Pondra's `ALTER TABLE` can't make (a
 required column added, columns reordered, a narrower type, a changed key), other branches and tags,
 equality deletes on an append table (or on a keyed table's other columns), a change to a table
-followed by a view that can't take rows back (a `min` or `max`, no `count(*)`) or by a streaming
-task, a change to a table with a renamed column, a change to a keyed table that combines its rows
+followed by a view that keeps each window, session or match once (`EMIT FINAL`),
+pairs two streams, or runs a subquery row by row, or by a streaming
+task, a change to a table with a renamed or dropped column or a `bucket` in its `partition_by`, a change to a keyed table that combines its rows
 (`order_by`, merge functions), files outside the table's folder, and any other update in a commit.
 
 **A keyed table** (identifier fields) takes an append as upserts, each row its key's newest version,
@@ -275,7 +281,8 @@ in whatever else its `publish` property names), and answers its first version:
 | a write order of columns, ascending | `CLUSTER BY (col, …)` |
 
 Other types (`struct`, `map`, `uuid`, `time`, `fixed`), a spec of more than one field or by `bucket`
-or `truncate`, a descending order and a staged create are refused by name. Making, renaming and
+or `truncate`, and a descending order are refused by name. A staged create (Spark's `CREATE TABLE … AS SELECT`, PyIceberg's
+`create_table_transaction`) makes the table when its transaction commits, and `CREATE OR REPLACE TABLE` replaces one. Making, renaming and
 dropping a table need an admin token when tokens are set, as the SQL does.
 
 <Aside type="note">

@@ -95,8 +95,8 @@ be looked at, fixed and written again.
 <Ways sql={`SELECT rule, row, run FROM pondra.rejects WHERE object = 'silver' ORDER BY time`} />
 
 ```text
-rule      row                                    run
-positive  {"id":7,"region":"r1","amount":-3}     nightly-load
+rule      row                                               run
+positive  {"id":2,"region":"eu","buyer":"bob","amount":-5}  fill:8947137c-9a85-480e-8156-e08cd378cabf
 ```
 
 ```sql
@@ -357,7 +357,9 @@ by_region        gold                 aggregate  0
 crm_history      crm                  history    0
 customers        customer_changes     history    0
 gold             silver               aggregate  0
+last_click       clicks               aggregate  0
 loyalty_history  loyalty              history    0
+member_moves     members              aggregate  0
 silver           orders               rows       2
 strict           orders               rows       1
 ```

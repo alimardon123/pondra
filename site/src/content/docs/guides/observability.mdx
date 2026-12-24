@@ -45,7 +45,7 @@ for row in db.sql("SELECT door, class, outcome, statement FROM pondra.history OR
 ```
 
 ```text
-{'door': 'http', 'class': 'query', 'outcome': 'ok', 'statement': 'SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item'}
+{'door': 'http', 'class': 'read', 'outcome': 'ok', 'statement': 'SELECT item, sum(amount) AS total FROM orders GROUP BY item ORDER BY item'}
 {'door': 'http', 'class': 'write', 'outcome': 'ok', 'statement': 'INSERT INTO orders VALUES (1, \'tea\', 7.0), (2, \'cake\', 4.5), (3, \'tea\', 3.5)'}
 {'door': 'http', 'class': 'ddl', 'outcome': 'ok', 'statement': 'CREATE TABLE orders (id BIGINT, item VARCHAR, amount DOUBLE)'}
 ```
@@ -213,7 +213,10 @@ curl -s localhost:8080/metrics | grep '^# HELP pondra_quer'
 ```text
 # HELP pondra_queries_total SQL queries run here
 # HELP pondra_query_errors_total SQL queries that failed
+# HELP pondra_queries_running SQL queries running here now, each on one of PONDRA_QUERIES' turns
+# HELP pondra_queries_waiting SQL queries waiting here for a turn
 # HELP pondra_query_seconds_total time spent in SQL queries
+# HELP pondra_queries_stopped_for_memory_total queries stopped (answered 53200) because the node was nearly out of memory (PONDRA_MEMORY_MAX_GB); a first try stopped and run again frugally is not counted, one that can't be run again is
 ```
 
 The counters cover the rows a node took into the log, the queries it ran and how many failed, the time
@@ -224,6 +227,8 @@ token is needed to read `/metrics`. A user who signs in reads it too, without th
 turns, the buckets' turns, the AI endpoint's requests, the process's memory, jemalloc's count): those are the nodes'. [Deploy](/pondra/guides/deploy/) shows a Prometheus scrape of a cluster.
 The same metrics are rows of [`pondra.metrics`](/pondra/sql/system-tables/#metrics), for a client or a form that
 reads by SQL.
+
+On the leader, `pondra_producer_marks` counts the producers' marks kept in the catalog and `pondra_mark_expiries` the expiry keys that remove them: both stay flat under steady writes, as each mark goes once its window is up.
 
 Every metric a node says in every form, as `pondra.metrics` lists them (a served node adds its role, the
 cluster's nodes, its leader's commits, jemalloc's count and the tables' totals):
@@ -388,7 +393,8 @@ many spans for each database it has started.
 
 ## The state of a node: GET /stats
 
-`GET /stats` needs no token, so a load balancer can poll it. It answers as JSON:
+`GET /stats` needs no token, so a load balancer can poll it. Where the node asks for a sign-in, a caller
+with none isn't told `lake`, `leader`, `nodes` and `releases`. It answers as JSON:
 
 - `lake` is the lake's name, and `role` is `leader`, `follower` or `reader` (a read-only node, which never
   leads, runs tasks or takes writes).
@@ -397,7 +403,6 @@ many spans for each database it has started.
   lake's format.
 - On the leader, `commits`, `commit_ms_p50` and `commit_ms_p95` say how long recent commits took, and
   `untiered_rows` how many rows wait to become Parquet.
-- On the leader, `pondra_producer_marks` counts the producers' marks kept in the catalog and `pondra_mark_expiries` the expiry keys that remove them: both stay flat under steady writes, as each mark goes once its window is up.
 
 ```bash
 curl -s localhost:8080/stats | python3 -c 'import json, sys; s = json.load(sys.stdin); print(s["lake"], s["role"], len(s["nodes"]))'

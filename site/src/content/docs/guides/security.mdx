@@ -154,7 +154,8 @@ produce("writer", tokens["write"]), produce("reader", tokens["read"])
 The writer's `None` is success. MCP takes the same `Authorization: Bearer` header, so an AI agent has the rights of its token ([AI agents](/pondra/guides/agents/)): give it a
 read token and it can look but not write. The Iceberg REST catalog takes the token as its `token`
 (PyIceberg) or an `iceberg` secret (DuckDB): see [other engines](/pondra/guides/other-engines/).
-`pondra run --url …` and a `pondra sql` write, which the leader records, send `PONDRA_TOKEN`.
+`pondra run --url …` sends `PONDRA_TOKEN`. `pondra sql --dir`, beside a node with tokens, asks for the admin token
+(`PONDRA_ADMIN_TOKEN`), for a read too.
 
 ## What each role is refused
 
@@ -185,9 +186,9 @@ for label, headers in [("no token", {}), ("wrong token", {"Authorization": "Bear
 
 ```text
 read  SELECT count(*) AS n FROM notes               [{'n': 2}]
-read  INSERT INTO notes VALUES (3, 'from a reader') this token may not write
+read  INSERT INTO notes VALUES (3, 'from a reader') this token may not write: it needs a write token, or a user granted a write
 write INSERT INTO notes VALUES (3, 'from a writer') ok
-write CREATE TABLE more (id BIGINT)                 this token may not change the lake's tables, views, schemas, routines or users (an admin token, or a superuser, does)
+write CREATE TABLE more (id BIGINT)                 this token may not change the lake's tables, views, schemas, routines or users: it needs an admin token, or a superuser
 admin CREATE TABLE more (id BIGINT)                 ok
 no token    401
 wrong token 401
@@ -212,8 +213,8 @@ print(attempt("write", "CALL add_note('by a writer')"))
 ```
 
 ```text
-this token may not change the lake's tables, views, schemas, routines or users (an admin token, or a superuser, does)
-add_note: RuntimeError: 500: this token may not write
+this token may not change the lake's tables, views, schemas, routines or users: it needs an admin token, or a superuser
+add_note: PondraError: 403: this token may not write: it needs a write token, or a user granted a write
   line 2: pondra.sql("INSERT INTO notes VALUES (100, $text)", text=text)
 [{'add_note': 'added'}]
 ```
@@ -274,10 +275,14 @@ print(attempt_as(ann, "INSERT INTO notes VALUES (2, 'second')"))
 ```
 
 ```text
-Error during planning: permission denied: SELECT on salaries
-Error during planning: permission denied: SELECT (pay) on salaries
+permission denied: SELECT on salaries
+permission denied: SELECT (pay) on salaries
 permission denied: INSERT on notes
 ```
+
+On a node with no tokens, make the first user a `SUPERUSER`: from the moment a lake has a user, everyone signs in, and only a superuser
+can make more. If that is missed, stop the node and run
+`pondra sql --dir LAKE "CREATE USER … PASSWORD '…' SUPERUSER"` on its lake.
 
 | Statement | Does |
 |---|---|
@@ -290,6 +295,7 @@ permission denied: INSERT on notes
 | `GRANT … ON ALL TABLES` | every table of the lake (and of the lakes attached to it) |
 | `GRANT SELECT ON t TO r WHERE condition` | some of a table's rows ([below](#a-grants-rows)) |
 | `GRANT USAGE ON SECRET s TO r` | queries may read the URLs its scope covers (below) |
+| `GRANT CLONE ON DATABASE d TO r`, `GRANT APPLY ON DATABASE d TO r` | make [branches](/pondra/guides/environments/#branches-and-environments-on-a-team) of it; [apply a project](/pondra/guides/projects/#protected-production) to it when it is protected |
 | `GRANT r TO u`, `REVOKE r FROM u`, `REVOKE … FROM r` | roles held, and grants taken back |
 | `GRANT … TO public` | every user |
 | `CREATE TOKEN t FOR USER u [EXPIRES IN '90 days']`, `DROP TOKEN t FOR u` | a token for a script or a service, shown once |
@@ -303,8 +309,10 @@ the name and password; Flight's handshake turns them into a session. A token sen
 signs in its own user under any name, at every door, and the audit log names both (`a token signed
 in svc under the name anyone`); Postgres takes one where it asks for the password plainly, from a
 user with no password, since SCRAM can't carry a token. A token sent as the password never counts as
-a wrong guess, and a password can't begin `pt_`, `ps_`, `pn_` or `pb_`, the forms of Pondra's tokens.
-A password is kept only as SCRAM's verifier and a token as its hash, so the catalog gives neither away. An answer that goes on
+a wrong guess, and a password has at least 8 characters and can't begin `pt_`, `ps_`, `pn_` or `pb_`, the forms of Pondra's tokens.
+A password is kept only as SCRAM's verifier and a token as its hash, so the catalog gives neither away. Ten wrong passwords for a
+user from one address within a minute lock that address out of that user until the minute ends (`429`). Behind a load
+balancer, name it in [`PONDRA_TRUSTED_PROXIES`](/pondra/reference/environment/), so each client is counted apart. An answer that goes on
 (`/watch`, a live query, Flight's follow stream, the commit stream) ends as soon as its sign-in may no longer
 have it, on every node: the user dropped, its grant revoked or its superuser taken away end it with that
 statement's commit, and its session or token running out ends it then. A Kafka connection and a Postgres
@@ -436,8 +444,9 @@ public bucket is read. A database made by `CLONE` never holds that identity: a s
 temporary, brings its own keys, even its maker's, who is its superuser.
 
 The master key is `PONDRA_SECRET_KEY`, and **every node of a cluster needs the same one**: a node
-with another key stops with `was sealed with another master key`. Without it a node makes a key for its
-machine at `~/.pondra/secret.key`, which is enough for nodes that share that file; nodes on one volume
+with another key stops with `was sealed with another master key`. Without it the admin token is the master key;
+to change that token, start the leader with the new one and the old as `PONDRA_ADMIN_TOKEN_PREVIOUS`. With
+neither, a node makes a key for its machine at `~/.pondra/secret.key`, which is enough for nodes that share that file; nodes on one volume
 give its path as `PONDRA_SHARED_KEY_FILE`, which makes it their master key (Compose's do). Better, a key
 service keeps it: `PONDRA_KMS_COMMAND` names a command the node runs with `wrap` or `unwrap` and a data
 key on its input (a short script over `aws kms`, `gcloud kms`, `az keyvault key` or Vault's
@@ -446,7 +455,8 @@ start the nodes with the new one and the old as `PONDRA_SECRET_KEY_PREVIOUS`: th
 secret's key when it starts (the values aren't touched), and the old key can then go.
 
 The master key seals the lake's own keys too: the one sessions are signed with, and the one nodes call
-each other with. A lake made with `PONDRA_SECRET_KEY` (or a key service) has them sealed from its first
+each other with. A lake made with a master key its nodes share (`PONDRA_SECRET_KEY`, an admin token, a key service or
+`PONDRA_SHARED_KEY_FILE`) has them sealed from its first
 write. One made without has them sealed when its leader next starts with one, once every node runs a
 release that reads them sealed (the lake's format moves to 3). They are made new as they are sealed,
 since the ones kept in the clear could be read from the bucket: everyone signs in again, and the other
@@ -617,6 +627,7 @@ for row in admin.sql("""SELECT "user", door, class, statement, outcome FROM pond
 {'user': 'ann', 'door': 'http', 'class': 'write', 'statement': "INSERT INTO notes VALUES (2, 'second')", 'outcome': 'refused'}
 {'user': 'admin', 'door': 'http', 'class': 'role', 'statement': "CREATE TOKEN nightly FOR USER ann EXPIRES IN '***'", 'outcome': 'ok'}
 {'user': 'admin', 'door': 'http', 'class': 'role', 'statement': "ALTER USER ann MAX_QUERIES 2 STATEMENT_TIMEOUT '***'", 'outcome': 'ok'}
+{'user': 'ann', 'door': 'http', 'class': 'read', 'statement': 'SELECT sum(v) AS s FROM generate_series(1, 4000000000) AS g(v)', 'outcome': 'refused'}
 {'user': 'ann', 'door': 'http', 'class': 'write', 'statement': "INSERT INTO notes VALUES (3, 'third')", 'outcome': 'refused'}
 ```
 
@@ -684,15 +695,15 @@ malformed input (`tools/fuzz_doors.py`).
 ## What a node's SQL can't touch
 
 Whatever the token, SQL sent to a node never reads or writes the node's own disk: no `COPY … TO` to a
-path, no `SELECT * FROM 'notes.parquet'`. Only the program that started a node (the shell,
+path, no `SELECT * FROM '/data/notes.parquet'` (a relative name, `'notes.parquet'`, is one of the lake's own files). Only the program that started a node (the shell,
 `pondra.connect("lake")`) does that, by a key only it knows.
 
 ```python
-print(attempt("admin", "SELECT * FROM 'notes.parquet'"))
+print(attempt("admin", "SELECT * FROM '/data/notes.parquet'"))
 ```
 
 ```text
-notes.parquet is a file on the node's machine: only the program that started the node (the shell, or a lake's `connect()`) reads those
+/data/notes.parquet is a path on the server's own disk, which a client reads only through a node it started itself (the `pondra` shell, `pondra sql`, `connect()` of a lake): read it there, or from a bucket (s3://, gs://, az://, https://)
 ```
 
 A file in a bucket or at a URL needs a secret that covers it, and that is how a node reads other

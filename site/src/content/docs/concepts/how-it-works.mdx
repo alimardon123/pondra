@@ -59,14 +59,14 @@ you write it to the moment a query reads it, so you know where your data is and 
 </figure>
 
 - **One binary.** `pondra` is the SQL shell, the server and `pondra sql`. The pip and npm packages
-  carry the same binary. There is no JVM, no Postgres, no ZooKeeper and no Kafka to run beside it.
+  carry the same engine as a library, which their `pondra` command runs. There is no JVM, no Postgres, no ZooKeeper and no Kafka to run beside it.
 - **The lake** is a folder, or a prefix in an S3, R2, MinIO, GCS or Azure bucket. Tables are Parquet
   files plus a **log tail**: the newest rows, not yet in a Parquet file.
   [The lake format](/pondra/concepts/lake-format/) says what is in the folder.
 - **Nodes** are running copies of `pondra`. Every node takes writes and answers queries. Start
   another on the same bucket and it joins.
-- **The leader** is one of the nodes. It puts commits in order and does nothing else: it never
-  touches your data. The nodes elect it through the bucket, so no other service has to run.
+- **The leader** is one of the nodes. It puts commits in order, tiers and cleans up. The work of a
+  write or a query is done by the node that took it. The nodes elect it through the bucket, so no other service has to run.
 
 ## Follow a write
 
@@ -78,8 +78,8 @@ you write it to the moment a query reads it, so you know where your data is and 
    with `--ack replicated`). Smaller batches ride inside the catalog commit.
 3. **The leader puts it in order.** It drops a retry it has already seen (the same producer and
    `seq`), numbers the batch, and commits every node's batch of that round in one catalog write.
-4. **You get the acknowledgement.** By default that is when the commit is in the bucket. With
-   `--ack replicated` it is when two nodes hold it. Every node can read the row within milliseconds.
+4. **You get the acknowledgement.** That is when the commit is in the bucket. In a lake of three or more
+   nodes, or with `--ack replicated`, it is when two nodes hold it. Every node can read the row within milliseconds.
 5. **Later, the row becomes Parquet.** Within `--tier-secs` (10 seconds by default), the nodes fold
    the new rows into a Parquet file under `data/<table>/`. Small files are merged, and replaced
    files are deleted after `--retain-secs` (60 by default).
@@ -160,8 +160,8 @@ record them. [Clusters](/pondra/guides/clusters/) has the details.
 <Aside type="caution">
 Opening the catalog itself costs about 20 sequential requests to the bucket: about 0.2 s on local disk, and 3 to
 6 seconds on Cloudflare R2 from the 2-vCPU test sandbox. A read usually skips that: the leader leaves a snapshot of the
-catalog when it stops (and a minute after a change while it runs), and `pondra sql` reads it in two round trips when
-nothing was written after it. After a write it doesn't hold (a crashed leader's last commits too), the read opens the catalog. For fast reads on a
+catalog when it stops (and within a minute of a change while it runs), and `pondra sql` reads it with the catalog's log
+after it, so it sees every commit in the bucket. Only when more than 256 log files came after the snapshot does the read open the catalog. For fast reads on a
 bucket all the time, start a node (`pondra serve --reader`): it keeps the catalog in memory.
 </Aside>
 
@@ -196,7 +196,7 @@ the node that got your query coordinates it.
 
 - Where a join or a many-group aggregate needs rows that sit on another node, the nodes swap them (a
   shuffle). A shuffle that doesn't fit in memory spills to disk.
-- A step that fails is retried once, then the shuffle runs again without that node.
+- When a node is lost on the way, its share of the work is dealt again to the others.
 - The exchanges add up in the same order every time, so a query gives the same answer on every run.
 - A query spreads only when moving its data costs less than the time it saves, judged from the
   network's measured speed. Otherwise it runs on the node that got it.
@@ -204,11 +204,10 @@ the node that got your query coordinates it.
 All 22 TPC-H queries give the same answers spread over three nodes as on one.
 
 <Aside type="caution">
-Scale-out is the least tested part. Pondra has run on several processes on one machine, and on three
-and six GitHub-hosted machines joined over the public internet. There, the cluster was 6 to 8% faster
-than one node on TPC-H SF10 (0.30), because it spreads a query only when that pays. Spreading every query was
-slower (33 to 35 s, against 24 to 26 s for one node), which is why the guard above exists.
-[Performance](/pondra/concepts/performance/) has the numbers.
+Big clusters are the least tested part. On three machines in one data centre, TPC-H ran 2.3 times and
+TPC-DS 2.8 times faster than on one. Machines joined over the public internet gain little, which is why a query
+spreads only when that pays. Nothing bigger has been measured.
+[Performance](/pondra/concepts/performance/#more-than-one-machine) has the numbers.
 </Aside>
 
 ## Where next
