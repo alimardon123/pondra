@@ -2085,6 +2085,102 @@ mod tests {
         .await
     }
 
+    /// A transaction that has only read takes remembered answers and leaves them, as a statement alone does, each as of a commit
+    /// no older than the statement: a client's library begins one for every request. One that wrote, that repeats its snapshot,
+    /// or that asks Postgres's catalog, has its own answers, and keeps none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transaction_that_only_reads_takes_and_leaves_remembered_answers() {
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |session: &'static str, sql: &'static str| by_json(&app, session, sql);
+            const N: &str = "SELECT count(*) AS n FROM a";
+            for sql in ["CREATE TABLE a (v BIGINT)", "CREATE TABLE b (v BIGINT)", "INSERT INTO a VALUES (1)"] {
+                run("alone", sql).await;
+            }
+            run("reads", "BEGIN").await;
+            let (one, kept) = run("reads", N).await;
+            assert!(!kept && one.contains("\"n\":1"), "the first time: {one}");
+            assert!(run("reads", N).await == (one.clone(), true), "again in the transaction: remembered");
+            assert!(run("alone", N).await == (one.clone(), true), "and by a statement alone: what the transaction left");
+            // (a commit after the transaction began, and before its next statement)
+            run("alone", "INSERT INTO a VALUES (2)").await;
+            let (two, kept) = run("reads", N).await;
+            assert!(!kept && two.contains("\"n\":2"), "READ COMMITTED reads what was committed since: {two}");
+            assert!(run("alone", N).await == (two.clone(), true), "and leaves it");
+            // (it writes another table: from then on its answers are its own)
+            run("reads", "INSERT INTO b VALUES (1)").await;
+            assert!(!run("reads", N).await.1, "a transaction that wrote: planned");
+            run("reads", "INSERT INTO a VALUES (3)").await;
+            assert!(run("reads", N).await.0.contains("\"n\":3"), "it reads its own row");
+            assert!(run("alone", N).await == (two.clone(), true), "which nobody else is told of");
+            run("reads", "ROLLBACK").await;
+            assert!(run("reads", N).await == (two.clone(), true), "nor is it after its ROLLBACK");
+            // (REPEATABLE READ reads what it began with, whatever is remembered since)
+            run("other", "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+            assert!(run("other", N).await == (two.clone(), false), "REPEATABLE READ: planned");
+            run("alone", "INSERT INTO a VALUES (4)").await;
+            let (three, _) = run("alone", N).await;
+            assert!(three.contains("\"n\":3") && run("other", N).await == (two.clone(), false), "as it began");
+            run("other", "COMMIT").await;
+            // (what the transaction itself is, in Postgres's catalog)
+            const OWN: &str = "SELECT setting FROM pg_settings WHERE name = 'transaction_read_only'";
+            let (off, _) = run("alone", OWN).await;
+            run("alone", OWN).await;
+            run("reads", "BEGIN READ ONLY").await;
+            assert!(!run("reads", OWN).await.1, "a transaction's own state is never what was remembered: {off}");
+            assert!(run("reads", N).await == (three, true), "READ ONLY: remembered as any");
+            run("reads", "COMMIT").await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// No remembered answer misses a commit that was acknowledged before its statement, whoever made it: transactions that only
+    /// read ask the count of a table again and again while rows go in, beside statements alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_a_transaction_leaves_misses_no_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            run_sql(&app, &crate::auth::Principal::node(), "CREATE TABLE a (v BIGINT)").await.unwrap();
+            let sent = std::sync::atomic::AtomicU64::new(0);
+            let read = |session: &'static str, begin: bool| {
+                let (app, sent) = (&app, &sent);
+                async move {
+                    let (mut asked, mut held) = (0, 0);
+                    while sent.load(std::sync::atomic::Ordering::SeqCst) < 150 {
+                        if begin {
+                            in_session(app, session, "BEGIN").await.unwrap();
+                        }
+                        for _ in 0..4 {
+                            let least = sent.load(std::sync::atomic::Ordering::SeqCst);
+                            let (said, kept) = by_json(app, session, "SELECT count(*) AS n FROM a").await;
+                            let n: u64 = said.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap();
+                            assert!(n >= least, "{session}: {n} rows, {least} acknowledged before it asked");
+                            (asked, held) = (asked + 1, held + kept as usize);
+                            tokio::task::yield_now().await; // (a remembered answer waits for nothing, so the writes would)
+                        }
+                        if begin {
+                            in_session(app, session, "COMMIT").await.unwrap();
+                        }
+                    }
+                    (asked, held)
+                }
+            };
+            let writes = async {
+                for i in 1..=150u64 {
+                    run_sql(&app, &crate::auth::Principal::node(), "INSERT INTO a VALUES (1)").await.unwrap();
+                    sent.store(i, std::sync::atomic::Ordering::SeqCst);
+                }
+            };
+            let ((), a, b, c) = tokio::join!(writes, read("one", true), read("two", true), read("three", false));
+            assert!([a, b, c].iter().all(|(asked, _)| *asked > 20) && a.1 + b.1 > 0, "asked, and answered by what was remembered: {a:?}, {b:?}, {c:?}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A remembered answer is kept by the versions of the tables it reads (sqlp1205/R1): a commit to another table keeps it;
     /// one to a table it reads, to a view over one (through a view over a view too), to a view's definition, to a grant or
     /// to a schema's table doesn't. A point plan is kept by its table's entry: a commit to another table or a row's change
@@ -16240,6 +16336,23 @@ mod tests {
         let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
         let run = async move { Ok::<_, anyhow::Error>(texts(crate::statement::run_rows(app, req, crate::statement::How::NONE, who).await?.rows).join("\n")) };
         crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), run).await.map_err(|e| e.context(sql.to_string()))
+    }
+
+    /// `in_session`'s statement, answered in JSON as the HTTP door asks it, and whether its answer was a remembered one (`chosen`'s note).
+    async fn by_json(app: &crate::app::App, session: &str, sql: &str) -> (String, bool) {
+        use futures::TryStreamExt;
+        if let Some(at) = crate::temp::sessions(&app.lake) {
+            at.with(session, false, |_| Ok(())).unwrap();
+        }
+        let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+        let req = crate::routines::Request { sql: sql.into(), ..Default::default() };
+        let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None });
+        let (answer, chosen) = in_named(app, session, crate::chosen::recorded(ran)).await;
+        let body: Vec<bytes::Bytes> = match answer.unwrap_or_else(|e| panic!("{sql}: {e:#}")) {
+            Some(a) => a.encoded().try_collect().await.unwrap(),
+            None => vec![],
+        };
+        (String::from_utf8(body.concat()).unwrap(), chosen.iter().any(|c| c.starts_with("remembered")))
     }
 
     /// `f` in session `session`, as a door runs what it asks beside a statement.
