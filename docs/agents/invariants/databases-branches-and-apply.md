@@ -23,7 +23,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    closure of following views, `tier::fold_into` for the base's log tail, `Flush.blocks`).
    `environments_check.py`: "ALTER DATABASE dev REFRESH t: t and its view as prod has them now",
    "…what dev writes after it is newer: an upsert wins through tiering, row ids stay unique, prod
-   unchanged".
+   unchanged". The node it was asked of, where the branch is attached, reads up to that commit before it answers
+   (`write::reads_refresh`): "prod's next statement reads dev.sales.orders as the REFRESH it asked for left it".
+   Asked from the base, the base's leader pins what is read before it asks the branch's (`Ddl::Refresh.pinned`): with no server that
+   leader is a `pondra sql`, which nobody can ask anything (the harness's `serverless`, check l).
 246. **An apply applies the plan it showed, one at a time per database** (`apply::ask`: the plan's id
    is a hash of its steps; `dl` held and kept fresh while it runs, stale after 120 s; each statement
    under the job part `deploy:{project}:{n}:…`). `project_check.py`: "a plan shown before someone

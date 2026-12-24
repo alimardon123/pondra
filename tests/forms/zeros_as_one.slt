@@ -162,3 +162,93 @@ SELECT DISTINCT count(*) OVER (ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND U
 
 statement ok
 DROP TABLE zq
+
+# A one-row upsert meets the row whose key is a zero of either sign, as one of several rows does (12-24: it found the row of its own
+# sign alone, answered an insert, and its row replaced the one there)
+statement ok
+CREATE TABLE zu (d DOUBLE PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO zu VALUES (CAST(-0.5 AS DOUBLE) * 0.0, 100)
+
+statement ok
+INSERT INTO zu VALUES (0.0, 200) ON CONFLICT DO NOTHING
+
+query I
+SELECT v FROM zu
+----
+100
+
+statement ok
+INSERT INTO zu VALUES (0.0, 200) ON CONFLICT (d) DO UPDATE SET v = zu.v + 1
+
+query I
+SELECT v FROM zu
+----
+101
+
+statement ok
+INSERT INTO zu VALUES (CAST(-0.5 AS DOUBLE) * 0.0, 200) ON CONFLICT (d) DO UPDATE SET v = zu.v + excluded.v
+
+query I
+SELECT v FROM zu
+----
+301
+
+statement ok
+DROP TABLE zu
+
+statement ok
+CREATE TABLE zu (d REAL PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO zu VALUES (CAST(-0.5 AS DOUBLE) * 0.0, 100)
+
+statement ok
+INSERT INTO zu VALUES (0.0, 200) ON CONFLICT DO NOTHING
+
+query I
+SELECT v FROM zu
+----
+100
+
+statement ok
+INSERT INTO zu VALUES (0.0, 200) ON CONFLICT (d) DO UPDATE SET v = zu.v + 1
+
+query I
+SELECT v FROM zu
+----
+101
+
+statement ok
+INSERT INTO zu VALUES (CAST(-0.5 AS DOUBLE) * 0.0, 200) ON CONFLICT (d) DO UPDATE SET v = zu.v + excluded.v
+
+query I
+SELECT v FROM zu
+----
+301
+
+statement ok
+DROP TABLE zu
+
+statement ok
+CREATE TABLE zu (a INT, d DOUBLE, v INT, PRIMARY KEY (a, d))
+
+statement ok
+INSERT INTO zu VALUES (1, CAST(-0.5 AS DOUBLE) * 0.0, 5), (2, 0.0, 6)
+
+statement ok
+INSERT INTO zu VALUES (1, 0.0, 9) ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO zu VALUES (2, 1.5, 9) ON CONFLICT DO NOTHING
+
+query IRI
+SELECT a, abs(d), v FROM zu ORDER BY a, abs(d)
+----
+1 0 5
+2 0 6
+2 1.5 9
+
+statement ok
+DROP TABLE zu
