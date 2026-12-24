@@ -666,6 +666,12 @@ impl Node {
             if streamed {
                 cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader().addr.clone(), Some(cluster.leader().n), addr.clone(), replica, down.clone()));
                 if !lives {
+                    // (it never beats, `follow`: a leader that goes away without a word, frozen say, is found by its term's mark)
+                    let (its, url, of, this) = (lake.store.clone(), lake.url.clone(), cluster.leader().clone(), here.clone());
+                    here.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+                        crate::terms::over(&its, &of, Some(this.at(&url))).await;
+                        crate::calls::over(&this);
+                    });
                     // (a guest synced the lakes attached in SQL once, in `start_app`, from a view that skips the WAL, and
                     // syncs no more: an ATTACH its leader made in the last few seconds wasn't there yet, and `pondra sql`
                     // found no such table until the leader's next checkpoint. Once it holds what its leader had: again.)

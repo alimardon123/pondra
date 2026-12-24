@@ -559,15 +559,18 @@ impl Refusal {
 /// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so. It is on its way
 /// until then (`landing::post`): no cancel or timeout says it was stopped.
 pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: calls::Call, producer: impl FnOnce() -> String) -> Result<calls::Reply> {
-    let answer = match crate::landing::post(node, to, write).await {
+    let e = match crate::landing::post(node, to, write).await {
         Err(e) if calls::unsent(node, &e) || crate::landing::stopped(&e) => return Err(e),
-        Err(e) => Err(e),
+        Err(e) => e,
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
-        Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
-        Ok(r) => led(to, r)?.whole().await,
+        Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => anyhow!("HTTP status {}", r.status),
+        Ok(r) => return led(to, r),
     };
-    answer.map_err(|e| Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(&producer()))
+    Err(lost(to, e, &producer()))
 }
+
+/// What `producer` hears when the answer of the leader at `to` to its write was lost, as `e` says (`Refusal::told`).
+pub fn lost(to: &str, e: anyhow::Error, producer: &str) -> anyhow::Error { Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(producer) }
 
 /// A statement's error, where something it did before stands, as `why` says: refused as never run (57P03: its leader moved, or
 /// its node catches up), a client sends the whole of it again by itself, which would do that part twice, or meet it. So it is
@@ -651,8 +654,9 @@ impl To {
             To::Local(seq) => seq.submit(f).await,
             To::Leader(addr, untaken, node) => {
                 let call = calls::Call::post("/cluster/commit", encode_flush(&f)?);
-                let reply = if f.answered_for() { crate::landing::post(node, addr, call).await } else { calls::call(node, addr, call).await };
-                led(addr, reply.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await
+                // (a sequence set, by no job of its client's: once more, after others took values of it, it would give those out again)
+                let reply = if f.answered_for() { ask_leader(node, addr, call, || "copy:".into()).await } else { calls::lead(node, addr, call).await.and_then(|r| led(addr, r)) };
+                reply.inspect_err(|_| untaken.notify_one())?.checked()?.json().await
             }
         }
     }
@@ -857,7 +861,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                 }
                 To::Leader(addr, untaken, node) => {
                     f.later = later_ok(lake, &f);
-                    let request = calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
+                    let request = calls::lead(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
                     drop(done.take()); // (sent in order; over HTTP they may still arrive out of order, rarely)
                     unanswered = true;
                     let response = request.await.inspect_err(|e| {
