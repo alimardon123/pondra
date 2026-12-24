@@ -40,6 +40,7 @@ use datafusion::physical_plan::{
 };
 use crate::shown::{Runs, ShownExec};
 use futures::{StreamExt, TryStreamExt};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
