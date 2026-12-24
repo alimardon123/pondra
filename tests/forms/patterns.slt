@@ -121,3 +121,69 @@ SELECT * FROM ticker_v ORDER BY start_day
 
 statement ok
 DROP VIEW ticker_v
+
+# A JSONB compares as a JSONB (10 after 9, 2.0 the same as 2) however a DEFINE names it: beside another variable, by PREV, or
+# as the most of a variable's rows, and 1 and 1.0 are one partition. An INTERVAL's most is by its length.
+statement ok
+CREATE TABLE docs (g JSONB, i INT, doc JSONB, d INTERVAL)
+
+statement ok
+INSERT INTO docs VALUES ('1', 1, '{"n": 9}', '40 days'), ('1.0', 2, '{"n": 10}', '1 month'), ('1', 3, '{"n": 2}', '35 days'), ('1.0', 4, '{"n": 2.0}', '36 days'), ('1', 5, '{"n": 11}', '1 day')
+
+query II
+SELECT s, e FROM docs MATCH_RECOGNIZE (PARTITION BY g ORDER BY i MEASURES A.i AS s, B.i AS e PATTERN (A B) DEFINE B AS B.doc->'n' > A.doc->'n') ORDER BY s
+----
+1 2
+4 5
+
+query II
+SELECT s, e FROM docs MATCH_RECOGNIZE (PARTITION BY g ORDER BY i MEASURES A.i AS s, B.i AS e PATTERN (A B) DEFINE B AS B.doc->'n' > PREV(B.doc->'n')) ORDER BY s
+----
+1 2
+4 5
+
+query II
+SELECT s, e FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES A.i AS s, B.i AS e PATTERN (A B) DEFINE B AS B.doc->'n' = LAST(A.doc->'n')) ORDER BY s
+----
+3 4
+
+query II
+SELECT s, e FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES FIRST(A.i) AS s, B.i AS e PATTERN (A+ B) DEFINE B AS B.doc->'n' > max(A.doc->'n') AND max(A.doc->'n') = '10' AND min(A.doc->'n') = '2') ORDER BY s
+----
+1 5
+
+query II
+SELECT s, e FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES FIRST(A.i) AS s, B.i AS e PATTERN (A B) DEFINE B AS LAST(A.doc->'n') > ('9')) ORDER BY s
+----
+2 3
+
+query TT
+SELECT m, n FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES max(A.doc->'n') AS m, min(A.doc->'n') AS n PATTERN (A+) DEFINE A AS true)
+----
+11 2
+
+query II
+SELECT s, e FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES FIRST(A.i) AS s, B.i AS e PATTERN (A+ B) DEFINE B AS B.d > max(A.d)) ORDER BY s
+----
+2 4
+
+query IT
+SELECT i, n FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES A.i AS i, A.doc->'n' AS n PATTERN (A) DEFINE A AS true) ORDER BY n, i
+----
+3 2
+4 2.0
+1 9
+2 10
+5 11
+
+query IT
+SELECT i, n FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES LAST(A.doc->'n') AS n ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS true) ORDER BY n, i
+----
+3 2
+4 2.0
+1 9
+2 10
+5 11
+
+statement ok
+DROP TABLE docs

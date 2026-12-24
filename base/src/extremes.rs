@@ -1,13 +1,15 @@
 //! `max` and `min` that order as SQL does (`order_keys.rs`). DataFusion's own answer is kept wherever its order is SQL's (an
 //! integer, a string); elsewhere: a float's NaN is the greatest (per group, and in a moving frame, by passing each batch
 //! through `one_nan`), an interval and a nested value compare by their keys: per group, a nested value's best row is kept
-//! as its key's bytes and its value's row bytes; in one answer or a moving frame, as ScalarValues.
+//! as its key's bytes and its value's row bytes; in one answer or a moving frame, as ScalarValues. A type that isn't told by
+//! its Arrow type (a JSONB is a text) brings its own keys (`max_by`).
 
 use crate::interval_math::span;
 use crate::order_keys::{keyed, keys, one_nan};
+use crate::type_names::MARK;
 use datafusion::arrow::array::{new_null_array, Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, PrimitiveArray, UInt32Array};
 use datafusion::arrow::compute::{cast, nullif, take, SortOptions};
-use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, FieldRef, Float16Type, Float32Type, Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
@@ -20,17 +22,52 @@ use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 /// `max(x)`, ordered as SQL orders it (the module's doc), under the name `name`.
-pub fn max(name: &'static str) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: max_udaf(), desc: true }) }
+pub fn max(name: &'static str) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: max_udaf(), desc: true, by: None }) }
 
 /// `min(x)`, ordered as SQL orders it (the module's doc), under the name `name`.
-pub fn min(name: &'static str) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: min_udaf(), desc: false }) }
+pub fn min(name: &'static str) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: min_udaf(), desc: false, by: None }) }
+
+/// Makes the keys a column's values go by: bytes or DECIMALs, NULL for NULL.
+pub type Keys = fn(&ArrayRef) -> Result<ArrayRef>;
+
+/// `max(x)` by `keys`, whatever `x`'s type is, under the name `name`.
+pub fn max_by(name: &'static str, keys: Keys) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: max_udaf(), desc: true, by: Some(keys) }) }
+
+/// `min(x)` by `keys`, whatever `x`'s type is, under the name `name`.
+pub fn min_by(name: &'static str, keys: Keys) -> AggregateUDF { AggregateUDF::from(Extreme { name, inner: min_udaf(), desc: false, by: Some(keys) }) }
+
+/// The field of an aggregate `f` that answers one of its first argument's values: a jsonb where that is one, which compares and
+/// sorts as one then (DataFusion's own has the type alone).
+pub fn of_its_kind(f: &impl AggregateUDFImpl, args: &[FieldRef]) -> Result<FieldRef> {
+    let types = args.iter().map(|a| a.data_type().clone()).collect::<Vec<_>>();
+    let jsonb = args.first().and_then(|a| a.metadata().get_key_value(MARK)).filter(|(_, mark)| *mark == "jsonb");
+    let field = Field::new(f.name(), f.return_type(&types)?, f.is_nullable());
+    Ok(Arc::new(field.with_metadata(jsonb.map(|(k, v)| (k.clone(), v.clone())).into_iter().collect())))
+}
 
 /// DataFusion's `max` (`desc`) or `min`, with the types whose order differs taken over.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct Extreme {
     name: &'static str,
     inner: Arc<AggregateUDF>,
     desc: bool,
+    by: Option<Keys>,
+}
+
+// (its name says its keys)
+impl PartialEq for Extreme {
+    fn eq(&self, other: &Self) -> bool { (self.name, self.desc) == (other.name, other.desc) }
+}
+
+impl Eq for Extreme {}
+
+impl std::hash::Hash for Extreme {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { (self.name, self.desc).hash(state) }
+}
+
+impl Extreme {
+    /// What makes the keys that values of type `t` go by, where DataFusion's own order of them isn't SQL's.
+    fn keys(&self, t: &DataType) -> Option<Keys> { self.by.or_else(|| keyed(t).then_some(keys as Keys)) }
 }
 
 fn float(t: &DataType) -> bool {
@@ -74,13 +111,15 @@ impl AggregateUDFImpl for Extreme {
         self.inner.inner().return_type(types)
     }
 
+    fn return_field(&self, args: &[FieldRef]) -> Result<FieldRef> { of_its_kind(self, args) }
+
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let t = args.return_field.data_type().clone();
         if float(&t) {
             return Ok(Box::new(AsOneNan(self.inner.inner().accumulator(args)?)));
         }
-        if keyed(&t) {
-            return Ok(Box::new(Best { desc: self.desc, dt: t, best: None }));
+        if let Some(keys) = self.keys(&t) {
+            return Ok(Box::new(Best { desc: self.desc, dt: t, keys, best: None }));
         }
         self.inner.inner().accumulator(args)
     }
@@ -88,7 +127,7 @@ impl AggregateUDFImpl for Extreme {
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
         let ours = {
             let t = args.return_field.data_type();
-            float(t) || keyed(t)
+            float(t) || self.keys(t).is_some()
         };
         ours || self.inner.inner().groups_accumulator_supported(args)
     }
@@ -97,12 +136,15 @@ impl AggregateUDFImpl for Extreme {
         let t = args.return_field.data_type().clone();
         let src = args.expr_fields.first().map_or_else(|| t.clone(), |f| f.data_type().clone());
         let desc = self.desc;
+        if let Some(keys) = self.by {
+            return Ok(Box::new(Nested::new(src, t, desc, keys)?));
+        }
         match &t {
             DataType::Float16 => Ok(floats::<Float16Type>(&t, desc, <Float16Type as ArrowPrimitiveType>::Native::NEG_INFINITY, <Float16Type as ArrowPrimitiveType>::Native::NAN)),
             DataType::Float32 => Ok(floats::<Float32Type>(&t, desc, f32::NEG_INFINITY, f32::NAN)),
             DataType::Float64 => Ok(floats::<Float64Type>(&t, desc, f64::NEG_INFINITY, f64::NAN)),
             DataType::Interval(IntervalUnit::MonthDayNano) => Ok(intervals(&t, desc)),
-            _ if keyed(&t) => Ok(Box::new(Nested::new(src, t, desc)?)),
+            _ if keyed(&t) => Ok(Box::new(Nested::new(src, t, desc, keys)?)),
             _ => self.inner.inner().create_groups_accumulator(args),
         }
     }
@@ -112,13 +154,16 @@ impl AggregateUDFImpl for Extreme {
         if float(&t) {
             return Ok(Box::new(AsOneNan(self.inner.inner().create_sliding_accumulator(args)?)));
         }
-        if keyed(&t) {
-            return Ok(Box::new(Frame { desc: self.desc, dt: t, deque: VecDeque::new(), arrived: 0, gone: 0 }));
+        if let Some(keys) = self.keys(&t) {
+            return Ok(Box::new(Frame { desc: self.desc, dt: t, keys, deque: VecDeque::new(), arrived: 0, gone: 0 }));
         }
         self.inner.inner().create_sliding_accumulator(args)
     }
 
     fn is_descending(&self) -> Option<bool> {
+        if self.by.is_some() {
+            return None; // (read by a plan that keeps the best few in DataFusion's order)
+        }
         self.inner.inner().is_descending()
     }
 
@@ -135,7 +180,7 @@ impl AggregateUDFImpl for Extreme {
     }
 
     fn value_from_stats(&self, statistics_args: &StatisticsArgs) -> Option<ScalarValue> {
-        if keyed(statistics_args.return_type) {
+        if self.keys(statistics_args.return_type).is_some() {
             return None; // (a file's bounds are in DataFusion's order)
         }
         self.inner.inner().value_from_stats(statistics_args)
@@ -146,7 +191,10 @@ impl AggregateUDFImpl for Extreme {
     }
 
     fn set_monotonicity(&self, data_type: &DataType) -> SetMonotonicity {
-        self.inner.inner().set_monotonicity(data_type)
+        match self.keys(data_type) {
+            Some(_) => SetMonotonicity::NotMonotonic, // (it goes up in their keys' order, not in DataFusion's)
+            None => self.inner.inner().set_monotonicity(data_type),
+        }
     }
 }
 
@@ -254,6 +302,7 @@ fn to_state(a: &ArrayRef, filter: Option<&BooleanArray>) -> Result<ArrayRef> {
 /// only the groups it touched reset; then only the winners that beat the kept key are taken and converted.
 struct Nested {
     desc: bool,
+    keys: Keys,
     src: DataType,
     dt: DataType,
     conv: RowConverter,
@@ -263,9 +312,9 @@ struct Nested {
 }
 
 impl Nested {
-    fn new(src: DataType, dt: DataType, desc: bool) -> Result<Self> {
+    fn new(src: DataType, dt: DataType, desc: bool, keys: Keys) -> Result<Self> {
         let conv = RowConverter::new(vec![SortField::new_with_options(src.clone(), SortOptions { descending: false, nulls_first: false })])?;
-        Ok(Self { desc, src, dt, conv, best: vec![], winner: vec![], bytes: 0 })
+        Ok(Self { desc, keys, src, dt, conv, best: vec![], winner: vec![], bytes: 0 })
     }
 
     /// The answer of each group, as its value's type: the row bytes read back, a NULL group the NULL row.
@@ -286,7 +335,7 @@ impl Nested {
 impl GroupsAccumulator for Nested {
     fn update_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], opt_filter: Option<&BooleanArray>, total_num_groups: usize) -> Result<()> {
         let v = &values[0];
-        let k = keys(v)?;
+        let k = (self.keys)(v)?;
         let k = k.as_binary::<i32>();
         self.best.resize(total_num_groups, None);
         self.winner.resize(total_num_groups, None);
@@ -356,12 +405,13 @@ impl GroupsAccumulator for Nested {
 struct Best {
     desc: bool,
     dt: DataType,
+    keys: Keys,
     best: Option<(ScalarValue, ScalarValue)>,
 }
 
 impl Accumulator for Best {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let k = keys(&values[0])?;
+        let k = (self.keys)(&values[0])?;
         let Some(i) = pick_keys(&k, self.desc) else { return Ok(()) };
         let key = ScalarValue::try_from_array(k.as_ref(), i)?;
         if self.best.as_ref().is_none_or(|(kept, _)| beats(&key, kept, self.desc)) {
@@ -407,6 +457,7 @@ fn pick_keys(k: &ArrayRef, desc: bool) -> Option<usize> {
 struct Frame {
     desc: bool,
     dt: DataType,
+    keys: Keys,
     deque: VecDeque<(usize, ScalarValue, ScalarValue)>,
     arrived: usize,
     gone: usize,
@@ -414,7 +465,7 @@ struct Frame {
 
 impl Accumulator for Frame {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let k = keys(&values[0])?;
+        let k = (self.keys)(&values[0])?;
         for i in 0..k.len() {
             if k.is_null(i) {
                 continue;
@@ -503,7 +554,7 @@ impl Accumulator for AsOneNan {
 mod tests {
     use super::*;
     use datafusion::arrow::array::{Float64Array, ListArray};
-    use datafusion::arrow::datatypes::{Field, Float64Type, Int64Type};
+    use datafusion::arrow::datatypes::{Float64Type, Int64Type};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
