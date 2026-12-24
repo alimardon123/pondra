@@ -18466,6 +18466,39 @@ mod tests {
         }
     }
 
+    /// An ALTER of a parent that leaves its names alone waits for COMMIT, as any other, though the transaction took a key to the parent
+    /// off before it: one that is refused, and a ROLLBACK, leave the key as it was (it was gone, without a word), and a COMMIT has both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parents_alter_after_its_key_is_dropped_waits_for_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY, v BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p VALUES (1, NULL)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p (id))", None).await.unwrap();
+            for refused_one in ["ALTER TABLE p ALTER COLUMN v SET NOT NULL", "ALTER TABLE p ADD CONSTRAINT high CHECK (id > 5)"] {
+                in_session(&app, "t", "BEGIN").await.unwrap();
+                in_session(&app, "t", "ALTER TABLE c DROP CONSTRAINT k").await.unwrap();
+                assert!(in_session(&app, "t", refused_one).await.is_err(), "{refused_one}");
+                in_session(&app, "t", "ROLLBACK").await.unwrap();
+                assert!(kept_for(&app, "p").await.is_some(), "{refused_one}: the key is there still");
+                refused(node_write(&app, &node, "INSERT INTO c VALUES (1, 9)", None).await, "23503");
+            }
+            let alters = ["ALTER TABLE c DROP CONSTRAINT k", "ALTER TABLE p ADD CONSTRAINT low CHECK (id < 5)", "ALTER TABLE p ALTER COLUMN v SET DEFAULT 7", "ALTER TABLE p ADD COLUMN w BIGINT", "ALTER TABLE p ALTER COLUMN id SET NOT NULL"];
+            for (end, kept) in [("ROLLBACK", true), ("COMMIT", false)] {
+                for sql in std::iter::once("BEGIN").chain(alters).chain([end]) {
+                    in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                assert_eq!(kept_for(&app, "p").await.is_some(), kept, "{end}");
+                assert_eq!(node_write(&app, &node, "INSERT INTO c VALUES (1, 9)", None).await.is_err(), kept, "{end}: an orphan");
+                assert_eq!(run_sql(&app, &node, "SELECT * FROM p").await.unwrap(), if kept { "1 " } else { "1  " }, "{end}: its columns");
+            }
+            refused(node_write(&app, &node, "INSERT INTO p (id) VALUES (6)", None).await, "23514");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A key taken off lets its parent go: `kept_for` stays while one key is left and is None after the last goes, by each of: DROP
     /// CONSTRAINT, DROP TABLE, DROP COLUMN (alone and in a transaction), and an ADD refused by its rows (which keeps the mark as it
     /// was); then a marker goes in through the door. A second key made while the first stays changes `kept_for`'s id, and a door's

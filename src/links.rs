@@ -640,10 +640,10 @@ impl Had {
     /// `_version`: `txn::keep`) isn't in it, so its key is asked again, as Postgres does.
     pub(crate) fn of(t: &Table, old: &[RecordBatch]) -> Result<Option<Had>> {
         let on: BTreeSet<String> = t.links.iter().filter(|l| l.enforced).flat_map(|l| l.columns.iter().cloned()).collect();
-        let old = with_ids(old).iter().map(live).collect::<Result<Vec<_>>>()?;
         if on.is_empty() || old.iter().all(|b| b.num_rows() == 0) {
             return Ok(None);
         }
+        let old = with_ids(old).iter().map(live).collect::<Result<Vec<_>>>()?;
         let rows = columns_of(t, &on.into_iter().chain([crate::text::ROW_ID.to_string()]).collect::<Vec<_>>(), &old)?;
         let own = old.iter().flat_map(|b| {
             let v = b.column_by_name(crate::text::VERSION);
