@@ -1753,6 +1753,28 @@ fn extended(src: &TableMeta, time: &str) -> Result<datafusion::arrow::datatypes:
     Ok(std::sync::Arc::new(Schema::new(fields)))
 }
 
+/// Of `all` (`extended`), the columns a session view's run reads: those `sql`, its query, does, its keys and its time, and the two of
+/// the session. A run holds its rows whole while it cuts them, and a wide one's other columns were most of what it held.
+async fn columns_read(lake: &Lake, source: &str, s: &Sessions, all: &datafusion::arrow::datatypes::SchemaRef, sql: &str, scope: &crate::rights::Scope) -> Result<datafusion::arrow::datatypes::SchemaRef> {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    let ctx = crate::query::over_ctx(lake, source, all.clone(), vec![], sql, scope).await?;
+    let plan = crate::engine::sql(&ctx, sql).await?.into_optimized_plan()?;
+    let mut read: std::collections::HashSet<String> = s.keys.iter().chain([&s.time]).cloned().chain(["session_start", "session_end"].map(String::from)).collect();
+    let mut scans = 0;
+    crate::optimize::steps_seen(&plan, &mut |node| {
+        if let LogicalPlan::TableScan(t) = node {
+            scans += 1;
+            read.extend(t.projected_schema.fields().iter().map(|f| f.name().clone()));
+            read.extend(t.filters.iter().flat_map(|f| f.column_refs()).map(|c| c.name.clone())); // (one it only filters by)
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(match scans {
+        0 => all.clone(), // (the plan says nothing of its table)
+        _ => std::sync::Arc::new(datafusion::arrow::datatypes::Schema::new(all.fields().iter().filter(|f| read.contains(f.name())).cloned().collect::<Vec<_>>())),
+    })
+}
+
 /// A session view's SQL grouped by session too: `session_start` and `session_end` join its
 /// SELECT and its GROUP BY (where it doesn't name them itself).
 fn sessionized(sql: &str) -> Result<String> {
@@ -2440,15 +2462,19 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
     let on = s.keys.iter().map(|k| format!("(e.{0} IS NOT DISTINCT FROM l.{0})", crate::text::quoted(k))).collect::<Vec<_>>().join(" AND ");
     let gap = format!("INTERVAL '{} seconds'", s.gap_secs);
     let (recent, since) = from.map_or_else(Default::default, |f| (format!(" WHERE session_end > {}", at(f)), format!(" AND e.{t} >= {}", at(f))));
+    let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.context("a session view without its source")?.logical();
+    let (with, (_, node)) = (sessionized(&v.sql)?, own_work(lake));
+    let read = columns_read(lake, &v.source, s, &extended(&src, &s.time)?, &with, &node).await?;
+    let columns = read.fields()[..read.fields().len() - 2].iter().map(|f| format!("e.{}", crate::text::quoted(f.name()))).collect::<Vec<_>>().join(", "); // (the source's own)
     let sql = format!(
         "WITH _last AS (SELECT {by}, max(session_end) AS _end FROM {view_}{recent} GROUP BY {by}), \
-         _rows AS (SELECT e.* FROM {source} e LEFT JOIN _last l ON {on} WHERE e.{t} <= {wm}{since} AND (l._end IS NULL OR e.{t} >= l._end)), \
+         _rows AS (SELECT {columns} FROM {source} e LEFT JOIN _last l ON {on} WHERE e.{t} <= {wm}{since} AND (l._end IS NULL OR e.{t} >= l._end)), \
          _gaps AS (SELECT *, CASE WHEN lag({t}) OVER (PARTITION BY {by} ORDER BY {t}) > {t} - {gap} THEN 0 ELSE 1 END AS _new FROM _rows), \
          _ids AS (SELECT *, sum(_new) OVER (PARTITION BY {by} ORDER BY {t} ROWS UNBOUNDED PRECEDING) AS _sid FROM _gaps) \
          SELECT * EXCLUDE (_new, _sid), min({t}) OVER (PARTITION BY {by}, _sid) AS session_start, max({t}) OVER (PARTITION BY {by}, _sid) + {gap} AS session_end FROM _ids",
         view_ = crate::text::quoted(view), source = crate::text::quoted(&v.source), wm = at(wm),
     );
-    let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &node).await?, &sql).await?.collect().await?;
     let (mut closed, mut open) = (vec![], wm);
     for b in &rows {
         let (start, end) = (micros(b, "session_start")?, micros(b, "session_end")?);
@@ -2456,9 +2482,7 @@ async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &
         open = start.iter().zip(end.iter()).filter_map(|(s, e)| s.filter(|_| e.is_some_and(|e| e > wm))).fold(open, i64::min);
         closed.push(datafusion::arrow::compute::filter_record_batch(b, &keep)?);
     }
-    let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.context("a session view without its source")?.logical();
-    let with = sessionized(&v.sql)?;
-    let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, extended(&src, &s.time)?, closed, &with, &crate::auth::Principal::node().scope).await?, &with).await?.collect().await?;
+    let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, read, closed, &with, &node).await?, &with).await?.collect().await?;
     let n = out.iter().map(RecordBatch::num_rows).sum();
     append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, out).await?;
     // Read from a gap before the earliest open session: a row that comes later, behind the
@@ -4490,6 +4514,26 @@ mod tests {
             let err = bounded_by::<()>(std::time::Duration::from_secs(most), async { panic!("boom") }).await.expect_err("a panic is its error");
             assert!(err.to_string().contains("boom"), "{err}");
         }
+    }
+
+    /// A session view's run holds, of its source's rows, the columns its query reads, its keys and its time: not the wide ones no
+    /// one asked for.
+    #[tokio::test]
+    async fn a_session_views_run_reads_the_columns_its_query_does() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        let lake = Lake::open(&crate::memory_lake::place(":memory:"), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let time = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let fields = [("bidder", DataType::Int64), ("Price", DataType::Int64), ("url", DataType::Utf8), ("extra", DataType::Utf8), ("at", time.clone()), ("session_start", time.clone()), ("session_end", time)];
+        let all = Arc::new(Schema::new(fields.map(|(n, t)| Field::new(n, t, true)).to_vec()));
+        let s = Sessions { time: "at".into(), gap_secs: 10, lateness_secs: 0, keys: vec!["bidder".into()], idle_secs: None };
+        for (sql, reads) in [
+            ("SELECT bidder, count(*) AS n FROM bid GROUP BY bidder", &["bidder", "at"][..]),
+            (r#"SELECT b.bidder, sum(b."Price") AS s FROM bid b WHERE b.url LIKE 'a%' GROUP BY b.bidder"#, &["bidder", "Price", "url", "at"]),
+        ] {
+            let read = columns_read(&lake, "bid", &s, &all, &sessionized(sql)?, &own_work(&lake).1).await?;
+            assert_eq!(read.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), [reads, &["session_start", "session_end"]].concat(), "{sql}");
+        }
+        lake.cat.close().await
     }
 
     /// A view not filled yet says why: no pass of the leader's has begun or ended here, and no run of `v` is here yet.
