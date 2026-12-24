@@ -2153,7 +2153,7 @@ mod tests {
             run("INSERT INTO k VALUES (2, 30)").await;
             let two = "SELECT v FROM k WHERE id = 2";
             let p2 = crate::serve::point(&app.lake, two, &scope).await.unwrap().expect("a point query");
-            assert_eq!(p2.key, vec![Some("2".to_string())]);
+            assert_eq!(p2.key, vec![vec![crate::serve::Said::Is("2".to_string())]]);
             assert!(!app.lake.state::<crate::serve::PointPlans>().unwrap().holds(two), "served by its form, not planned");
             assert!(run(two).await.0.windows(2).any(|w| w == b"30"), "the lookup returns its row");
             assert!(run("SELECT v FROM k WHERE id = 3").await.0.windows(2).all(|w| w != b"30" && w != b"20"), "no row for a key not there");
@@ -2177,6 +2177,12 @@ mod tests {
                 ("SELECT v FROM q WHERE id = 5*1", "SELECT v FROM q WHERE id = 5*2", false),
                 ("SELECT v FROM r WHERE a = 5 AND b = 5", "SELECT v FROM r WHERE a = 6 AND b = 5", false),
                 ("SELECT v FROM q WHERE id = '5'", "SELECT v FROM q WHERE id = 'abc'", true),
+                // (several keys: each value from its own literal, a form a length of the list)
+                ("SELECT v FROM q WHERE id IN (5, 6)", "SELECT v FROM q WHERE id IN (9, 7)", true),
+                ("SELECT v FROM q WHERE id IN (5, 6)", "SELECT v FROM q WHERE id IN (5, 6, 7)", false),
+                ("SELECT v FROM r WHERE b = 1 AND a IN (5, 6)", "SELECT v FROM r WHERE b = 6 AND a IN (5, 7)", true),
+                ("SELECT v FROM r WHERE a IN (5, 5) AND b = 1", "SELECT v FROM r WHERE a IN (6, 5) AND b = 1", false),
+                ("SELECT v FROM q WHERE id IN (5, 3 * 2)", "SELECT v FROM q WHERE id IN (5, 3 * 3)", false),
                 // (as applications' libraries spell one: Django's, Hibernate's, Rails's, and one with a cast, whose value each text's cast must keep)
                 ("SELECT \"q\".\"v\" FROM \"q\" WHERE \"q\".\"id\" = 5 LIMIT 21", "SELECT \"q\".\"v\" FROM \"q\" WHERE \"q\".\"id\" = 6 LIMIT 21", true),
                 ("select q1_0.v from q q1_0 where q1_0.id = 5", "select q1_0.v from q q1_0 where q1_0.id = 6", true),
@@ -2197,11 +2203,47 @@ mod tests {
                             "SELECT v FROM q x WHERE q.id = 5", "SELECT v FROM q WHERE id = 5 FOR UPDATE", "SELECT v FROM q WHERE id = 5 ORDER BY v"] {
                 assert!(crate::serve::point(&app.lake, planned, &scope).await.unwrap().is_none(), "{planned}: SQL's to answer");
             }
+            // Several keys (`IN`, `= ANY($1)`): each once, in their order, every value of one column with every one of the other's.
+            let asked = |sql: &'static str, params: serde_json::Value| {
+                let (app, scope) = (&app, &scope);
+                async move {
+                    let p = crate::serve::point(&app.lake, sql, scope).await.unwrap()?;
+                    Some(p.keys(&serde_json::from_value(params).unwrap())?.into_iter().map(|k| k.text.join("/")).collect::<Vec<_>>().join(" "))
+                }
+            };
+            for (sql, params, want) in [
+                ("SELECT v FROM q WHERE id IN (30, 4, 30, -1)", serde_json::json!({}), Some("-1 4 30")),
+                ("SELECT v FROM q WHERE id IN ($1, $2)", serde_json::json!({"1": "30", "2": 4}), Some("4 30")),
+                ("SELECT v FROM q WHERE id = ANY($1)", serde_json::json!({"1": [30, "4", 30]}), Some("4 30")),
+                ("SELECT v FROM q WHERE id = ANY($1::BIGINT[])", serde_json::json!({"1": []}), Some("")),
+                ("SELECT v FROM r WHERE a IN (2, 1) AND b IN (4, 3)", serde_json::json!({}), Some("1/3 1/4 2/3 2/4")),
+                ("SELECT v FROM r WHERE a = $2 AND b = ANY($1)", serde_json::json!({"1": [3, 4], "2": 9}), Some("9/3 9/4")),
+                ("SELECT v FROM q WHERE id IN (1, 2, 3) LIMIT 3 OFFSET 0", serde_json::json!({}), Some("1 2 3")),
+                // (SQL's: a page that may leave a row out, a NULL, a value that is no list or no BIGINT, one a cast refuses, too many)
+                ("SELECT v FROM q WHERE id IN (1, 2, 3) LIMIT 2", serde_json::json!({}), None),
+                ("SELECT v FROM q WHERE id IN (1, NULL)", serde_json::json!({}), None),
+                ("SELECT v FROM q WHERE id NOT IN (1, 2)", serde_json::json!({}), None),
+                ("SELECT v FROM q WHERE id = ANY($1)", serde_json::json!({"1": [1, null]}), None),
+                ("SELECT v FROM q WHERE id = ANY($1)", serde_json::json!({"1": 1}), None),
+                ("SELECT v FROM q WHERE id = $1", serde_json::json!({"1": [1]}), None),
+                ("SELECT v FROM q WHERE id IN (1, 1.5)", serde_json::json!({}), None),
+                ("SELECT v FROM q WHERE id = ANY($1::SMALLINT[])", serde_json::json!({"1": [1, 70000]}), None),
+                ("SELECT v FROM q WHERE id = ANY($1::BIGINT)", serde_json::json!({"1": [1]}), None),
+                ("SELECT v FROM q WHERE id > ANY($1)", serde_json::json!({"1": [1]}), None),
+                ("SELECT v FROM q WHERE id = ALL($1)", serde_json::json!({"1": [1]}), None),
+                ("SELECT v FROM q WHERE id = ANY($1)", serde_json::json!({"1": (0..1001).collect::<Vec<i64>>()}), None),
+                ("SELECT 1 FROM q WHERE id IN (1, 2)", serde_json::json!({}), None),
+            ] {
+                assert_eq!(asked(sql, params.clone()).await.as_deref(), want, "{sql} {}", params.to_string().get(..40).unwrap_or(&params.to_string()));
+            }
+            let list = "SELECT v FROM r WHERE a = $1 AND b = ANY($2)";
+            let p = crate::serve::point(&app.lake, list, &scope).await.unwrap().expect("a point query");
+            assert_eq!(p.parameters(list), vec![datafusion::arrow::datatypes::DataType::Int64, datafusion::arrow::datatypes::DataType::new_list(datafusion::arrow::datatypes::DataType::Int64, true)]);
             // A prepared one's values are looked at each time it is sent: a page that leaves the row out, a value its cast changes.
             let prepared = "SELECT q.v FROM q WHERE q.id = $1::INTEGER LIMIT $2 OFFSET $3";
             let p = crate::serve::point(&app.lake, prepared, &scope).await.unwrap().expect("a point query");
             assert_eq!(p.parameters(prepared), vec![datafusion::arrow::datatypes::DataType::Int64; 3]);
-            let key = |id: serde_json::Value, limit: serde_json::Value, offset: serde_json::Value| p.key_by(&[("1".to_string(), id), ("2".to_string(), limit), ("3".to_string(), offset)].into()).is_some();
+            let key = |id: serde_json::Value, limit: serde_json::Value, offset: serde_json::Value| p.keys(&[("1".to_string(), id), ("2".to_string(), limit), ("3".to_string(), offset)].into()).is_some();
             assert!(key(5.into(), 1.into(), 0.into()) && key("5".into(), "21".into(), "0".into()));
             for (id, limit, offset) in [(5.into(), 0.into(), 0.into()), (5.into(), 1.into(), 1.into()), (5.into(), serde_json::Value::Null, 0.into()), (5.into(), (-1).into(), 0.into()), (3_000_000_000i64.into(), 1.into(), 0.into()), (serde_json::Value::Null, 1.into(), 0.into())] {
                 assert!(!key(serde_json::Value::clone(&id), serde_json::Value::clone(&limit), serde_json::Value::clone(&offset)), "SQL's to answer: {id} {limit} {offset}");
@@ -2711,7 +2753,7 @@ mod tests {
                 let (lake, scope) = (app.lake.clone(), scope.clone());
                 async move {
                     Ok::<_, anyhow::Error>(match crate::statement::lookup(&lake, sql, &p, &scope).await? {
-                        Some(l) => Some(l.row(&lake).await?.expect("outside a transaction, a row or none")),
+                        Some(l) => Some(l.rows(&lake).await?.expect("outside a transaction, a row or none")),
                         None => None,
                     })
                 }
@@ -4809,7 +4851,7 @@ mod tests {
                 let app = app.clone();
                 async move {
                     let meta = app.lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap();
-                    assert!(crate::txn::point_table(t, &meta) && crate::constraints::pointable(&meta, keys.len()), "the point branch");
+                    assert!(crate::txn::point_table(t, &meta) && crate::serve::batched(&meta, keys.len()), "the point branch");
                     let probe = RecordBatch::try_from_iter([(cols[0], keys)]).unwrap();
                     let shown = |b: &RecordBatch, i| cols.iter().map(|c| datafusion::arrow::util::display::array_value_to_string(b.column_by_name(c).unwrap(), i).unwrap()).collect::<Vec<_>>().join(" ");
                     let got = crate::txn::replaced_by(&app.lake, t, &meta.logical_ref(), &probe, app.lake.visible()).await.unwrap();
@@ -4868,7 +4910,7 @@ mod tests {
         // (the answers of a load's keys: `replaced_by` (the point branch) and `by_query`, each formatted and sorted; the gate first)
         async fn both(app: &crate::app::App, t: &str, probe: &RecordBatch, distinct: &RecordBatch, cols: &[&str]) -> (Vec<String>, Vec<String>) {
             let meta = app.lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap();
-            assert!(crate::txn::point_table(t, &meta) && crate::constraints::pointable(&meta, probe.num_rows()), "{t}: the point branch");
+            assert!(crate::txn::point_table(t, &meta) && crate::serve::batched(&meta, probe.num_rows()), "{t}: the point branch");
             let now = app.lake.visible();
             let point = crate::txn::replaced_by(&app.lake, t, &meta.logical_ref(), probe, now).await.unwrap();
             let query = crate::txn::by_query(&app.lake, t, &meta.logical_ref(), distinct, now).await.unwrap();
@@ -15205,7 +15247,7 @@ mod tests {
             for (table, sql) in [("kv", "SELECT \"public\".\"kv\".\"id\" FROM \"public\".\"kv\" WHERE (\"public\".\"kv\".\"id\" = 1 AND 1=1) LIMIT 1 OFFSET 0"), ("kv", "SELECT kv.* FROM public.kv WHERE kv.id = 1"), ("kv", "SELECT c FROM kv WHERE public.kv.id = 1"),
                                  ("shop.kv", "SELECT kv.id, shop.kv.c FROM shop.kv WHERE shop.kv.id = 1"), ("shop.kv", "select k1_0.c from shop.kv k1_0 where k1_0.id=1")] {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
-                assert_eq!((p.table.as_str(), p.written()), (table, Some(vec!["1".to_string()])), "{sql}");
+                assert_eq!((p.table.as_str(), p.keys(&Default::default()).map(|k| k[0].text.clone())), (table, Some(vec!["1".to_string()])), "{sql}");
             }
             // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, under the name SQL gives it)
             for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("Int64(1)", "SELECT 1 FROM kv WHERE id = 1")] {

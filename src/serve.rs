@@ -84,20 +84,19 @@ impl crate::lake_state::LakeState for Groups {
 /// The newest row of `parts` (the key's values in key order, each as it is written: `typed`) in upsert table `meta`, if
 /// it exists, isn't deleted and isn't past the table's TTL. Table metadata first, then the log: one consistent snapshot.
 pub async fn lookup(lake: &Lake, table: &str, meta: &TableMeta, parts: &[String]) -> Result<Option<RecordBatch>> {
-    lookup_typed(lake, table, meta, &typed(meta, parts)?).await
+    Ok(found_one(lake, table, meta, &typed(meta, parts)?).await?.map(|h| h.rows().slice(h.at(), 1)))
 }
 
 /// Each part of a key (in key order, each as its value is written) as its column's type. A part its type can't read is
 /// the asker's mistake: 22P02 (invalid_text_representation, a 400), never a server's fault.
-pub(crate) fn typed<'a>(meta: &'a TableMeta, parts: &[String]) -> Result<Vec<(&'a str, ScalarValue)>> {
+pub(crate) fn typed(meta: &TableMeta, parts: &[String]) -> Result<Vec<ScalarValue>> {
     meta.key.iter().zip(parts).map(|(c, v)| {
         let (_, type_name) = meta.columns().find(|(n, _)| *n == c.as_str()).with_context(|| format!("key column {c} isn't in its table"))?;
         if let Some(value) = fast_typed(type_name, v) {
-            return Ok((c.as_str(), value));
+            return Ok(value);
         }
         let t: datafusion::arrow::datatypes::DataType = type_name.parse()?;
-        let value = ScalarValue::try_from_string(in_session(type_name, v).into_owned(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))?;
-        Ok((c.as_str(), value))
+        ScalarValue::try_from_string(in_session(type_name, v).into_owned(), &t).map_err(|e| crate::codes::coded("22P02", format!("key column {c}: {v:?} isn't a {t}: {e}")))
     }).collect()
 }
 
@@ -112,7 +111,7 @@ pub(crate) fn in_session<'a>(type_name: &str, v: &'a str) -> std::borrow::Cow<'a
 }
 
 /// Does a key's value, `v` as a statement writes it, name one stored value of a column of the type named, so that a lookup of it
-/// finds the rows `k = v` does? Every short way to a key's row asks (`Point::key_by`, `txn::key_text`); where it doesn't, SQL
+/// finds the rows `k = v` does? Every short way to a key's row asks (`Point::keys`, `txn::key_text`); where it doesn't, SQL
 /// compares: an interval ('24 hours' equals a stored '1 day') and a bytea (its text is a spelling of its bytes); a decimal or a
 /// time with more digits than its column holds, and a number no REAL is (each rounds to a value it doesn't equal); a float's zero
 /// (`0` equals `-0`), `NaN`, and one too large or small; and a timestamp whose text names a zone its column has none of.
@@ -165,19 +164,14 @@ fn fast_typed(type_name: &str, v: &str) -> Option<ScalarValue> {
     }
 }
 
-/// `lookup` of a key already typed (`typed`).
-async fn lookup_typed(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<RecordBatch>> {
-    Ok(found_one(lake, table, meta, keys).await?.map(|h| h.rows().slice(h.at(), 1)))
-}
-
 /// The newest row of a key already typed (`typed`), as a hit: the log tail's, else the files'. None if it is gone (deleted, or
 /// past the TTL: a deleted newest row doesn't let an older one show).
-async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<Hit>> {
-    let arrays = keys.iter().map(|(_, v)| v.to_array()).collect::<Result<Vec<ArrayRef>, _>>()?;
+async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, key: &[ScalarValue]) -> Result<Option<Hit>> {
+    let arrays = key.iter().map(|v| v.to_array()).collect::<Result<Vec<ArrayRef>, _>>()?;
     let mut out = [None];
     tail_hits(lake, table, meta, &arrays, &mut out).await?;
     if out[0].is_none() {
-        file_hits(lake, meta, &arrays, std::slice::from_ref(&keys[0].1), &mut out).await?;
+        file_hits(lake, meta, &arrays, &key[..1], &mut out).await?;
     }
     let [hit] = out;
     let Some(hit) = hit else { return Ok(None) };
@@ -185,13 +179,81 @@ async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, Sc
     Ok((!gone(meta, &hit, now)?).then_some(hit))
 }
 
-/// The key columns a parameter stands for, each with its name (`$1`: "1", `$id`: "id") and the cast on it.
-type Stands = HashMap<String, (String, Option<Cast>)>;
+/// What a statement writes for a value: a key column's (`key_of`), or a LIMIT's or an OFFSET's number (`page`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Said {
+    /// The value itself, as text, a key's as its column holds it (`spelled`).
+    Is(String),
+    /// A parameter, by its name (`$1`: "1", `$id`: "id"), with the cast on it. `each`: a list, for any of its values (`= ANY($1)`).
+    Sent { name: String, cast: Option<Cast>, each: bool },
+}
+
+impl Said {
+    /// Its values for key column `c`, added to `out`, a parameter's taken from `params` (a request's, by name). None when SQL answers
+    /// it: a parameter with no value there (a session's variable, say), one SQL reads otherwise than the same text written in its
+    /// place (NULL, an expression but a whole-number constant, a number for a text key: `key_of`), or one its cast changes or refuses.
+    fn values(&self, meta: &TableMeta, c: &str, params: &HashMap<String, serde_json::Value>, out: &mut Vec<String>) -> Option<()> {
+        use serde_json::Value;
+        let (sent, cast) = match self {
+            Said::Is(v) => return Some(out.push(v.clone())),
+            Said::Sent { name, cast, each: false } => (std::slice::from_ref(params.get(name)?), cast),
+            Said::Sent { name, cast, each: true } => (params.get(name)?.as_array()?.as_slice(), cast),
+        };
+        for v in sent {
+            let v = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) if number(meta, c) => n.to_string(),
+                Value::Bool(b) if boolean(meta, c) => b.to_string(),
+                _ => return None,
+            };
+            if cast.is_some_and(|cast| !cast.keeps(&v)) {
+                return None;
+            }
+            out.push(spelled(meta, c, v));
+        }
+        Some(())
+    }
+
+    /// The whole number it is, as `params` say (a LIMIT's, an OFFSET's).
+    fn count(&self, params: &HashMap<String, serde_json::Value>) -> Option<i64> {
+        match self {
+            Said::Is(n) => n.parse().ok(),
+            Said::Sent { name, .. } => match params.get(name)? {
+                serde_json::Value::Number(n) => n.as_i64(),
+                serde_json::Value::String(s) => s.parse().ok(),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// A key a statement asks for: each column's value in key order, as text and as its column's type.
+pub struct Key {
+    pub text: Vec<String>,
+    pub value: Vec<ScalarValue>,
+}
+
+/// The most keys one batched lookup takes (`found_many`, `held_many`): more are one query, where the keys as a table of their own
+/// let the files' key ranges prune.
+const BATCH: usize = 1_000;
+
+/// Can `keys` keys of `meta`'s table be looked up at once (`found_many`, `held_many`), each a point read of the log tail and the
+/// files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text (whole numbers and text),
+/// and at most `BATCH` keys (more are one query).
+pub(crate) fn batched(meta: &TableMeta, keys: usize) -> bool {
+    let read_back = |t: &str| matches!(t, "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Utf8");
+    meta.ids && meta.order.is_none() && keys <= BATCH && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && read_back(t)))
+}
+
+/// Typed keys (`typed`) as the key's columns, one row per key, as `found_many` takes them.
+pub(crate) fn columns(keys: &[Vec<ScalarValue>]) -> Result<Vec<ArrayRef>> {
+    (0..keys.first().map_or(0, Vec::len)).map(|c| Ok(ScalarValue::iter_to_array(keys.iter().map(|k| k[c].clone()))?)).collect()
+}
 
 /// A SQL point query: exactly `SELECT <columns or *> FROM <upsert table> [alias] WHERE <key> = <value>
 /// [AND …] [LIMIT n]` naming every key column, and nothing else, a column by its name alone or after its table's. The value may be
-/// a literal or a parameter (`$1`: a prepared statement's, whose columns and parameter types are known without planning). In place
-/// of columns it may ask for a number, `SELECT 1`: is there such a row.
+/// a literal or a parameter (`$1`: a prepared statement's, whose columns and parameter types are known without planning), or any of
+/// a list (`id IN (1, 2)`, `id = ANY($1)`: `batched`). In place of columns it may ask for a number, `SELECT 1`: is there such a row.
 #[derive(Clone)]
 pub struct Point {
     pub table: String,
@@ -199,10 +261,9 @@ pub struct Point {
     pub names: Vec<String>,      // the columns it returns
     pub shown: Vec<String>,      // what its answer calls them (`SELECT name AS n`: n)
     one: Option<(i64, bool)>,    // the number it asks for in place of columns (`names` is empty), and does it name it (`AS one`)
-    pub key: Vec<Option<String>>, // each key column's value, in key order (None: a parameter)
-    params: Stands,
-    limit: Option<String>,       // the parameter its LIMIT is, by name (a number written there is looked at once: `page`)
-    offset: Option<String>,      // its OFFSET's
+    pub key: Vec<Vec<Said>>,     // each key column's values, in key order: a row's is any of them
+    limit: Option<Said>,         // (a page that leaves a row out is SQL's: `keys`)
+    offset: Option<Said>,
     cast: bool,                  // its text casts a key's value (`CAST('5' AS INT)`): each text's own to look at (`key_slots`)
     schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
     read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types
@@ -212,7 +273,7 @@ pub struct Point {
 impl Point {
     /// A point query's plan, with its answer's and read columns made now, so a lookup builds its answer with no schema to
     /// make. An error means SQL answers the statement (`point_of`).
-    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, key: Vec<Option<String>>, params: Stands) -> Result<Point> {
+    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, key: Vec<Vec<Said>>) -> Result<Point> {
         let types: HashMap<&str, &str> = meta.columns().collect();
         let schema_of = |labels: &[String]| -> Result<datafusion::arrow::datatypes::SchemaRef> {
             let columns = names.iter().zip(labels).map(|(c, n)| Ok((n.clone(), types.get(c.as_str()).with_context(|| format!("column {c} isn't in its table"))?.to_string())))
@@ -225,7 +286,7 @@ impl Point {
         let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
         let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
         let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
-        Ok(Point { table, meta, names, shown, one: None, key, params, limit: None, offset: None, cast: false, schema, read, places })
+        Ok(Point { table, meta, names, shown, one: None, key, limit: None, offset: None, cast: false, schema, read, places })
     }
 
     /// It, asking for the number `n`, called `name` (None: as SQL names one), in place of columns.
@@ -243,8 +304,7 @@ impl Point {
     fn bytes(&self) -> usize {
         let text = |s: &String| 24 + s.len();
         std::mem::size_of::<Point>() + self.table.len() + self.names.iter().chain(&self.shown).map(text).sum::<usize>()
-            + self.key.iter().map(|k| 24 + k.as_ref().map_or(0, |k| k.len())).sum::<usize>()
-            + self.params.iter().map(|(k, (v, _))| text(k) + text(v)).sum::<usize>()
+            + self.key.iter().flatten().map(|v| std::mem::size_of::<Said>() + match v { Said::Is(s) | Said::Sent { name: s, .. } => s.len() }).sum::<usize>()
             + self.schema.fields().iter().chain(self.read.fields().iter()).map(|f| 64 + f.name().len()).sum::<usize>()
             + std::mem::size_of_val(&*self.places)
     }
@@ -267,14 +327,16 @@ impl Point {
         }
     }
 
-    /// Its parameters' types (`$1`…, in order), as the key columns they stand for, a LIMIT's and an OFFSET's as a whole number's.
-    pub fn parameters(&self, sql: &str) -> Vec<datafusion::arrow::datatypes::DataType> {
+    /// Its parameters' types (`$1`…, in order), as the key columns they stand for (or a list of them), a LIMIT's and an OFFSET's as a whole number's.
+    pub fn parameters(&self, sql: &str) -> Vec<DataType> {
         let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
         let types: HashMap<&str, &str> = self.meta.columns().collect();
-        let mut out = vec![datafusion::arrow::datatypes::DataType::Utf8; n];
-        let keys = self.params.iter().map(|(k, (p, _))| (p, crate::answer::dtype(types[k.as_str()]).unwrap_or(datafusion::arrow::datatypes::DataType::Utf8)));
-        let pages = [&self.limit, &self.offset].into_iter().flatten().map(|p| (p, datafusion::arrow::datatypes::DataType::Int64));
-        for (p, t) in pages.chain(keys) {
+        let mut out = vec![DataType::Utf8; n];
+        let keys = self.meta.key.iter().zip(&self.key).flat_map(|(k, said)| said.iter().map(|v| (v, crate::answer::dtype(types[k.as_str()]).unwrap_or(DataType::Utf8))));
+        let pages = [&self.limit, &self.offset].into_iter().flatten().map(|v| (v, DataType::Int64));
+        for (v, t) in pages.chain(keys) {
+            let Said::Sent { name: p, each, .. } = v else { continue };
+            let t = if *each { DataType::new_list(t, true) } else { t };
             if let Some(slot) = p.parse::<usize>().ok().and_then(|i| out.get_mut(i.checked_sub(1)?)) {
                 *slot = t;
             }
@@ -282,45 +344,30 @@ impl Point {
         out
     }
 
-    /// Its key's values in key order, as its columns' types, each parameter's taken from `params` (a request's, by name: a
-    /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a parameter with no value there (a session's
-    /// variable, say), one SQL reads otherwise than the same text written in its place (NULL, an expression but a whole-number
-    /// constant, a list, a number for a text key: `key_of`), a value its column doesn't hold as written (`exact`), or one its
-    /// cast changes or refuses; or a LIMIT or an OFFSET that leaves the row out.
-    pub fn key_by(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<(&str, ScalarValue)>> {
-        use serde_json::Value;
-        let count = |p: &String| match params.get(p)? {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        };
-        if self.limit.as_ref().is_some_and(|p| !count(p).is_some_and(|n| n > 0)) || self.offset.as_ref().is_some_and(|p| count(p) != Some(0)) {
-            return None;
-        }
-        let parts = self.meta.key.iter().zip(&self.key).map(|(k, v)| match v {
-            Some(v) => Some(v.clone()),
-            None => {
-                let (name, cast) = self.params.get(k)?;
-                let value = match params.get(name)? {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) if number(&self.meta, k) => n.to_string(),
-                    Value::Bool(b) if boolean(&self.meta, k) => b.to_string(),
-                    _ => return None,
-                };
-                cast.map_or(true, |c| c.keeps(&value)).then(|| spelled(&self.meta, k, value))
+    /// The keys it asks for, each once and in their order, its parameters' values taken from `params` (a request's, by name: a
+    /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a value no key's text says (`Said::values`) or its column
+    /// doesn't hold as written (`exact`), more keys than are looked up at once (`BATCH`), or a LIMIT or an OFFSET that may leave a
+    /// row out.
+    pub fn keys(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<Key>> {
+        let mut texts: Vec<Vec<String>> = vec![vec![]];
+        for (column, said) in self.meta.key.iter().zip(&self.key) {
+            let mut values = Vec::with_capacity(said.len());
+            said.iter().try_for_each(|v| v.values(&self.meta, column, params, &mut values))?;
+            if texts.len() * values.len() > BATCH {
+                return None;
             }
-        });
-        let parts = parts.collect::<Option<Vec<String>>>()?;
-        let types = self.meta.key.iter().map(|k| self.meta.columns().find(|(c, _)| c == k).map(|(_, t)| t));
-        types.zip(&parts).all(|(t, v)| t.is_some_and(|t| exact(t, v))).then(|| typed(&self.meta, &parts).ok()).flatten()
-    }
-
-    /// Its key's values as its text gives them, in key order. None where a parameter stands for one, or for its LIMIT or OFFSET.
-    pub fn written(&self) -> Option<Vec<String>> {
-        if self.limit.is_some() || self.offset.is_some() {
-            return None;
+            // (`a IN (1, 2) AND b IN (3, 4)`: each of one's values with each of the other's)
+            texts = texts.iter().flat_map(|t| values.iter().map(|v| [t.as_slice(), std::slice::from_ref(v)].concat())).collect();
         }
-        self.key.iter().cloned().collect()
+        let types = self.meta.key.iter().map(|k| self.meta.columns().find(|(c, _)| c == k).map(|(_, t)| t)).collect::<Option<Vec<_>>>()?;
+        let key = |text: Vec<String>| types.iter().zip(&text).all(|(t, v)| exact(t, v)).then(|| Some(Key { value: typed(&self.meta, &text).ok()?, text })).flatten();
+        let mut keys = texts.into_iter().map(key).collect::<Option<Vec<Key>>>()?;
+        if keys.len() > 1 {
+            keys.sort_by(|a, b| a.value.partial_cmp(&b.value).unwrap_or(std::cmp::Ordering::Equal));
+            keys.dedup_by(|a, b| a.value == b.value);
+        }
+        let whole = self.limit.as_ref().map_or(true, |n| n.count(params).is_some_and(|n| n >= keys.len() as i64)) && self.offset.as_ref().map_or(true, |n| n.count(params) == Some(0));
+        whole.then_some(keys)
     }
 
     /// A row of its table (its columns by the table's names, as `lookup_versioned` or a transaction gives it) as its answer: its
@@ -333,12 +380,18 @@ impl Point {
         Ok(RecordBatch::try_new(self.schema.clone(), read.columns().to_vec())?)
     }
 
-    /// The row of `key` (`key_by`), or no rows: as its columns.
-    pub async fn row(&self, lake: &Lake, key: &[(&str, ScalarValue)]) -> Result<RecordBatch> {
-        Ok(match lookup_typed(lake, &self.table, &self.meta, key).await? {
-            Some(r) => self.shaped(&r)?,
-            None => RecordBatch::new_empty(self.schema()?),
-        })
+    /// The rows of `keys` (`keys`) there are, in their order: as its columns.
+    pub async fn rows(&self, lake: &Lake, keys: &[Vec<ScalarValue>]) -> Result<RecordBatch> {
+        if let [key] = keys {
+            return Ok(match found_one(lake, &self.table, &self.meta, key).await? {
+                Some(h) => self.shaped(&h.rows().slice(h.at(), 1))?,
+                None => RecordBatch::new_empty(self.schema()?),
+            });
+        }
+        if keys.is_empty() {
+            return Ok(RecordBatch::new_empty(self.schema()?));
+        }
+        self.shaped(&found_many(lake, &self.table, &self.meta, &columns(keys)?, &self.read).await?.0)
     }
 }
 
@@ -399,24 +452,36 @@ fn by_form(lake: &Lake, forms: &PointForms, form: &str, lits: &[&str], now: u64)
     if !kept.holds(&lake.cat, now) {
         return None;
     }
-    let key = slots.iter().zip(&p.meta.key).map(|(&j, k)| Some(spelled(&p.meta, k, lits.get(j)?.to_string()))).collect();
+    let mut slots = slots.iter();
+    let mut value = |k: &str| Some(Said::Is(spelled(&p.meta, k, lits.get(*slots.next()?)?.to_string())));
+    let key = p.meta.key.iter().zip(&p.key).map(|(k, said)| said.iter().map(|_| value(k)).collect()).collect::<Option<_>>()?;
     Some(Arc::new(Point { key, ..p.as_ref().clone() }))
 }
 
 /// Which literal of `lits` holds each of `p`'s key values, in key order, when each is exactly one literal's and no literal
-/// serves two keys. None otherwise, so the text is parsed each time: `id = 2*3` folds to 6, which is none of its literals;
-/// `k1 = 5 AND k2 = 5` could be either; a cast may refuse the next text's value. The count must match too: then the literals are the key's and nothing else.
+/// serves two. None otherwise, so the text is parsed each time: `id = 2*3` folds to 6, which is none of its literals;
+/// `k1 = 5 AND k2 = 5` could be either; a cast may refuse the next text's value. The count must match too: then the literals are the
+/// key's and nothing else.
 fn key_slots(p: &Point, lits: &[&str]) -> Option<Vec<usize>> {
-    if p.cast || !p.params.is_empty() || lits.len() != p.key.len() {
+    if p.cast || lits.len() != p.key.iter().map(Vec::len).sum::<usize>() {
         return None;
     }
-    let mut used = vec![false; lits.len()];
-    p.meta.key.iter().zip(&p.key).map(|(k, v)| {
-        let v = v.as_ref()?;
-        let mut hits = (0..lits.len()).filter(|&j| spelled(&p.meta, k, lits[j].to_string()) == *v);
-        let j = hits.next()?;
-        (hits.next().is_none() && !std::mem::replace(&mut used[j], true)).then_some(j)
-    }).collect()
+    let (mut slots, mut used) = (Vec::with_capacity(lits.len()), vec![false; lits.len()]);
+    for (k, said) in p.meta.key.iter().zip(&p.key) {
+        let mut at: HashMap<String, Option<usize>> = HashMap::new(); // (None: two literals of one value)
+        for (j, l) in lits.iter().enumerate() {
+            at.entry(spelled(&p.meta, k, l.to_string())).and_modify(|j| *j = None).or_insert(Some(j));
+        }
+        for v in said {
+            let Said::Is(v) = v else { return None };
+            let j = at.get(v).copied()??;
+            if std::mem::replace(&mut used[j], true) {
+                return None;
+            }
+            slots.push(j);
+        }
+    }
+    Some(slots)
 }
 
 /// A text's form: the text with each number and plain string literal taken out (`\u{1}n` for a number, `\u{1}s` for a
@@ -560,29 +625,34 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
     if !pointable(&meta) {
         return Ok(None);
     }
-    let Some(Keyed { key, params, cast }) = key_of(&meta, &from, filter) else { return Ok(None) };
+    let Some(Keyed { key, cast }) = key_of(&meta, &from, filter) else { return Ok(None) };
     // (one parameter for a key and a page has the type of one of them: SQL says which)
-    if params.values().any(|(p, _)| [&limit, &offset].into_iter().flatten().any(|page| page == p)) {
+    let sent = |v: &Said| match v { Said::Sent { name, .. } => Some(name.clone()), Said::Is(_) => None };
+    if key.iter().flatten().filter_map(sent).any(|p| [&limit, &offset].into_iter().flatten().any(|page| sent(page).is_some_and(|page| page == p))) {
         return Ok(None);
     }
     let one = numeral(&s.projection);
+    let several = key.iter().any(|said| !matches!(said.as_slice(), [Said::Is(_) | Said::Sent { each: false, .. }]));
+    if several && (one.is_some() || !batched(&meta, 1)) {
+        return Ok(None);
+    }
     let Some((names, shown)) = one.as_ref().map(|_| Default::default()).or_else(|| answered(&meta, &from, &s.projection)) else { return Ok(None) };
-    let point = Point::new(table, meta, names, shown, key, params).ok().map(|p| Point { limit, offset, cast, ..p });
+    let point = Point::new(table, meta, names, shown, key).ok().map(|p| Point { limit, offset, cast, ..p });
     Ok(point.map(|p| match one {
         Some((n, name)) => p.asking(n, name),
         None => p,
     }))
 }
 
-/// The parameters a lookup's LIMIT and OFFSET are, by name (`LIMIT $2 OFFSET $3`: "2" and "3"; None for one not there, or written
-/// as a number that leaves its one row in: `LIMIT 21`, `OFFSET 0`). None: a page that may leave it out, which SQL answers.
-fn page(clause: Option<&datafusion::sql::sqlparser::ast::LimitClause>) -> Option<(Option<String>, Option<String>)> {
+/// A lookup's LIMIT and OFFSET (None: it has none). None: a page that is SQL's to answer, one that leaves every row out among them
+/// (`Point::keys` compares the rest with the keys).
+fn page(clause: Option<&datafusion::sql::sqlparser::ast::LimitClause>) -> Option<(Option<Said>, Option<Said>)> {
     use datafusion::sql::sqlparser::ast::{Expr, LimitClause, Value};
     let part = |e: Option<&Expr>, leaves: fn(i64) -> bool| match e {
         None => Some(None),
         Some(Expr::Value(v)) => match &v.value {
-            Value::Placeholder(p) => Some(Some(p.trim_start_matches('$').to_string())),
-            Value::Number(n, false) if n.parse().is_ok_and(leaves) => Some(None),
+            Value::Placeholder(p) => Some(Some(Said::Sent { name: p.trim_start_matches('$').to_string(), cast: None, each: false })),
+            Value::Number(n, false) if n.parse().is_ok_and(leaves) => Some(Some(Said::Is(n.clone()))),
             _ => None,
         },
         Some(_) => None,
@@ -677,7 +747,7 @@ fn pointable(meta: &TableMeta) -> bool {
 
 /// What a cast on a key's value leaves as it is (`$1::INTEGER`, which SQLAlchemy sends its drivers; `'…'::uuid`, psycopg's): a whole
 /// number of so many bits, a text, or a uuid. Any other value is SQL's to change or refuse.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cast { Whole(u32), Text, Uuid }
 
 impl Cast {
@@ -716,19 +786,18 @@ fn whole(meta: &TableMeta, c: &str) -> bool {
     meta.columns().any(|(n, t)| n == c && matches!(t, "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"))
 }
 
-/// What a condition names of a key (`key_of`): each column's value in key order (None: a parameter, which `params` names), and
-/// whether a value written there is cast.
-struct Keyed { key: Vec<Option<String>>, params: Stands, cast: bool }
+/// What a condition names of a key (`key_of`): each column's values in key order, and whether one is cast.
+struct Keyed { key: Vec<Vec<Said>>, cast: bool }
 
 /// The key `filter` names on the relation called `from` (`column`): `<key> = <value> [AND …]`, each of `meta`'s key columns once and no
-/// other column, in the spellings applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`). Its values in
-/// key order. None: any other condition.
+/// other column, in the spellings applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`), or any of a
+/// list of values (`id IN (5, 6)`, `id = ANY($1)`). Its values in key order. None: any other condition.
 fn key_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Keyed> {
-    use datafusion::sql::sqlparser::ast::{BinaryOperator, CastKind, DollarQuotedString, Expr, Value};
-    let (mut eqs, mut params, mut casts) = (vec![], HashMap::new(), false);
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, Value};
+    let (mut said, mut cast): (HashMap<String, Vec<Said>>, bool) = Default::default();
     let mut stack = vec![filter];
     while let Some(e) = stack.pop() {
-        let (c, e) = match e {
+        let (c, values, each) = match e {
             Expr::Nested(e) => {
                 stack.push(e);
                 continue;
@@ -739,53 +808,57 @@ fn key_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser
             }
             Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
                 (Expr::Value(l), Expr::Value(r)) if l.value == r.value && matches!(l.value, Value::Number(..)) => continue, // (`1=1`)
-                sides => sides,
+                (c, v) => (c, std::slice::from_ref(v), false),
             },
-            Expr::InList { expr, list, negated: false } if list.len() == 1 => (expr.as_ref(), &list[0]),
+            Expr::InList { expr, list, negated: false } => (expr.as_ref(), list.as_slice(), false),
+            Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left.as_ref(), std::slice::from_ref(right.as_ref()), true),
             _ => return None,
         };
         let c = column(from, c)?;
-        let (e, cast) = match e {
-            Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, array: false, format: None } => (expr.as_ref(), Some(Cast::of(meta, &c, data_type)?)),
-            e => (e, None),
-        };
-        let value = match e {
-            Expr::Value(v) => match &v.value {
-                Value::Placeholder(p) => {
-                    params.insert(c.clone(), (p.trim_start_matches('$').to_string(), cast));
-                    None
-                }
-                // (a string's value, not the text it was typed as: `'O''Brien'`, `E'O\'Brien'`, `$$O'Brien$$` and
-                // `N'O''Brien'` are all `O'Brien`)
-                Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::NationalStringLiteral(s) | Value::DollarQuotedString(DollarQuotedString { value: s, .. }) => Some(s.clone()),
-                // (a number for a text key is compared as SQL converts the two: SQL answers it)
-                Value::Number(n, false) if number(meta, &c) => Some(n.clone()),
-                Value::Boolean(b) if boolean(meta, &c) => Some(b.to_string()),
-                _ => return None, // (NULL, X'…', b'…', U&'…' and the like: SQL answers them)
-            },
-            // (a whole-number constant for an integer key, `id = 7 * 12345` or `id = -5`: its value; a value its column's
-            // type can't hold is SQL's, `Point::key_by`)
-            e if whole(meta, &c) => Some(folded(e)?.to_string()),
-            _ => return None,
-        };
-        if let Some((v, cast)) = value.as_ref().zip(cast) {
-            if !cast.keeps(v) {
-                return None;
-            }
-            casts = true;
+        cast |= values.iter().any(|v| matches!(v, Expr::Cast { .. }));
+        let values = values.iter().map(|v| value(meta, &c, v, each)).collect::<Option<Vec<Said>>>()?;
+        if said.insert(c, values).is_some() {
+            return None;
         }
-        eqs.push((c, value));
     }
-    let mut cols: Vec<&String> = eqs.iter().map(|(c, _)| c).collect();
-    cols.sort();
-    let mut key: Vec<&String> = meta.key.iter().collect();
-    key.sort();
-    if cols != key {
-        return None;
-    }
+    let key = meta.key.iter().map(|k| said.remove(k)).collect::<Option<Vec<_>>>()?;
+    said.is_empty().then_some(Keyed { key, cast })
+}
+
+/// What `e` says of key column `c` compared with it: a literal or a parameter, cast or not. `each`: with any of the list `e` is, a
+/// parameter's alone. None: SQL compares them.
+fn value(meta: &TableMeta, c: &str, e: &datafusion::sql::sqlparser::ast::Expr, each: bool) -> Option<Said> {
+    use datafusion::sql::sqlparser::ast::{ArrayElemTypeDef, CastKind, DataType as D, DollarQuotedString, Expr, Value};
+    let (e, cast) = match e {
+        Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, array: false, format: None } => {
+            let t = match data_type {
+                D::Array(ArrayElemTypeDef::SquareBracket(t, None)) if each => t.as_ref(),
+                t if !each => t,
+                _ => return None,
+            };
+            (expr.as_ref(), Some(Cast::of(meta, c, t)?))
+        }
+        e => (e, None),
+    };
+    let v = match e {
+        Expr::Value(v) => match &v.value {
+            Value::Placeholder(p) => return Some(Said::Sent { name: p.trim_start_matches('$').to_string(), cast, each }),
+            _ if each => return None,
+            // (a string's value, not the text it was typed as: `'O''Brien'`, `E'O\'Brien'`, `$$O'Brien$$` and
+            // `N'O''Brien'` are all `O'Brien`)
+            Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::NationalStringLiteral(s) | Value::DollarQuotedString(DollarQuotedString { value: s, .. }) => s.clone(),
+            // (a number for a text key is compared as SQL converts the two: SQL answers it)
+            Value::Number(n, false) if number(meta, c) => n.clone(),
+            Value::Boolean(b) if boolean(meta, c) => b.to_string(),
+            _ => return None, // (NULL, X'…', b'…', U&'…' and the like: SQL answers them)
+        },
+        // (a whole-number constant for an integer key, `id = 7 * 12345` or `id = -5`: its value; a value its column's
+        // type can't hold is SQL's, `Point::keys`)
+        e if whole(meta, c) && !each => folded(e)?.to_string(),
+        _ => return None,
+    };
     // (a uuid key written another way Postgres takes, `'A0EE…'`, is looked up as the column holds it)
-    let key = meta.key.iter().map(|k| eqs.iter().find(|(c, _)| c == k).and_then(|(_, v)| v.clone()).map(|v| spelled(meta, k, v))).collect();
-    Some(Keyed { key, params, cast: casts })
+    cast.map_or(true, |cast| cast.keeps(&v)).then(|| Said::Is(spelled(meta, c, v)))
 }
 
 /// The whole number a constant `e` comes to: whole-number literals with unary `-` and `+`, `+`, `-` and `*`, in parentheses or
@@ -834,7 +907,11 @@ pub fn key_where(meta: &TableMeta, name: &str, cond: &str) -> Option<Vec<String>
     if p.peek_token().token != Token::EOF {
         return None;
     }
-    key_of(meta, &known_as(name, None)?, &filter)?.key.into_iter().collect()
+    let one = |said: Vec<Said>| match said.as_slice() {
+        [Said::Is(v)] => Some(v.clone()),
+        _ => None,
+    };
+    key_of(meta, &known_as(name, None)?, &filter)?.key.into_iter().map(one).collect()
 }
 
 /// The log tail's rows of one table by the hash of their key, each hash to its newest row
@@ -1289,10 +1366,10 @@ fn keep_page(lake: &Lake, id: Held, page: &RecordBatch, key: &str) -> Result<(Re
 
 /// The newest row of one key in the files (`file_hits`), as a batch of its own (the tests' lookup of files alone).
 #[cfg(test)]
-async fn newest_in_files(lake: &Lake, meta: &TableMeta, keys: &[(&str, ScalarValue)]) -> Result<Option<RecordBatch>> {
-    let arrays = keys.iter().map(|(_, v)| v.to_array()).collect::<Result<Vec<ArrayRef>, _>>()?;
+async fn newest_in_files(lake: &Lake, meta: &TableMeta, key: &[ScalarValue]) -> Result<Option<RecordBatch>> {
+    let arrays = key.iter().map(|v| v.to_array()).collect::<Result<Vec<ArrayRef>, _>>()?;
     let mut out = [None];
-    file_hits(lake, meta, &arrays, std::slice::from_ref(&keys[0].1), &mut out).await?;
+    file_hits(lake, meta, &arrays, &key[..1], &mut out).await?;
     Ok(out[0].take().map(|h| h.rows().slice(h.at(), 1)))
 }
 
@@ -1518,7 +1595,7 @@ mod tests {
         assert!(full - empty <= 100_000 * 24 * 3, "not wildly more: {full}");
 
         let meta = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]));
-        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], vec![Some(b.into())], HashMap::new()).unwrap();
+        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], vec![vec![Said::Is(b.into())]]).unwrap();
         assert_eq!(p(&"x".repeat(1000)).bytes() - p("").bytes(), 1000, "its key's text");
         assert!(p("").bytes() < 1024, "its table's columns aren't its own");
     }
@@ -1534,7 +1611,7 @@ mod tests {
             let dt: DataType = t.parse().unwrap();
             for v in values {
                 let got = typed(&meta, &[v.to_string()]).unwrap();
-                assert_eq!(got[0].1, ScalarValue::try_from_string(v.to_string(), &dt).unwrap(), "{t} {v:?}");
+                assert_eq!(got[0], ScalarValue::try_from_string(v.to_string(), &dt).unwrap(), "{t} {v:?}");
             }
         }
         let mut meta = TableMeta::with_columns(vec![("k".into(), "Int32".into())]);
@@ -1665,12 +1742,12 @@ mod tests {
             let meta = { let mut m = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("body".into(), "Utf8".into())]); m.key = vec!["id".into()]; m.files = vec![f.clone()]; m };
             let last = f.rows as i64 - 1;
             for k in [0, 37, last / 2 + 1, last] {
-                let row = newest_in_files(&lake, &meta, &[("id", ScalarValue::Int64(Some(k)))]).await?.unwrap_or_else(|| panic!("{}: {k} not found", f.path));
+                let row = newest_in_files(&lake, &meta, &[ScalarValue::Int64(Some(k))]).await?.unwrap_or_else(|| panic!("{}: {k} not found", f.path));
                 assert_eq!(row.num_rows(), 1);
                 assert_eq!(row.column_by_name("id").unwrap().as_primitive::<Int64Type>().value(0), k, "{}", f.path);
                 assert_eq!(row.column_by_name("body").unwrap().as_string::<i32>().value(0), body(k, width), "{}: {k}'s body", f.path);
             }
-            assert!(newest_in_files(&lake, &meta, &[("id", ScalarValue::Int64(Some(last + 1)))]).await?.is_none(), "a key not there");
+            assert!(newest_in_files(&lake, &meta, &[ScalarValue::Int64(Some(last + 1))]).await?.is_none(), "a key not there");
             if whole {
                 let Some(Kept::Block(kept, sorted, kept_whole)) = groups(&lake).kept.lock().unwrap().get(&Held::Block(f.path.clone(), 0)).cloned() else { panic!("its block kept") };
                 assert!(sorted && kept_whole, "{}: whole", f.path);
@@ -1737,9 +1814,9 @@ mod tests {
         let kept = |id: Held| groups(&lake).kept.lock().unwrap().contains(&id);
 
         // (10 first, so its page is kept; then 32, whose two pages are 0 and 1: row 64, the later, is the hit)
-        assert_eq!(at(newest_in_files(&lake, &mp, &[("id", ScalarValue::Int64(Some(10)))]).await?), Some(body(20)), "10: rows 19 and 20");
-        assert_eq!(at(newest_in_files(&lake, &mp, &[("id", ScalarValue::Int64(Some(32)))]).await?), Some(body(64)), "32: rows 63 and 64");
-        assert_eq!(at(newest_in_files(&lake, &mp, &[("id", ScalarValue::Int64(Some(100)))]).await?), None, "no page holds 100");
+        assert_eq!(at(newest_in_files(&lake, &mp, &[ScalarValue::Int64(Some(10))]).await?), Some(body(20)), "10: rows 19 and 20");
+        assert_eq!(at(newest_in_files(&lake, &mp, &[ScalarValue::Int64(Some(32))]).await?), Some(body(64)), "32: rows 63 and 64");
+        assert_eq!(at(newest_in_files(&lake, &mp, &[ScalarValue::Int64(Some(100))]).await?), None, "no page holds 100");
         assert!(!kept(Held::Block(paged.path.clone(), 0)), "a big block with its pages: no block kept");
 
         let idx = index(&lake, &paged).await?;
@@ -1749,9 +1826,9 @@ mod tests {
         assert_eq!(idx.pages_holding(0, "id", &ScalarValue::Utf8(Some("10".into()))), None, "a key the index can't compare");
 
         // (no column index: the same answers through the block, kept whole as before)
-        assert_eq!(at(newest_in_files(&lake, &mc, &[("id", ScalarValue::Int64(Some(10)))]).await?), Some(body(20)));
-        assert_eq!(at(newest_in_files(&lake, &mc, &[("id", ScalarValue::Int64(Some(32)))]).await?), Some(body(64)));
-        assert_eq!(at(newest_in_files(&lake, &mc, &[("id", ScalarValue::Int64(Some(100)))]).await?), None);
+        assert_eq!(at(newest_in_files(&lake, &mc, &[ScalarValue::Int64(Some(10))]).await?), Some(body(20)));
+        assert_eq!(at(newest_in_files(&lake, &mc, &[ScalarValue::Int64(Some(32))]).await?), Some(body(64)));
+        assert_eq!(at(newest_in_files(&lake, &mc, &[ScalarValue::Int64(Some(100))]).await?), None);
         assert!(kept(Held::Block(plain.path.clone(), 0)), "no column index: the block is kept");
 
         // (four keys at once, one read of their pages; 500 is in page 12)

@@ -148,13 +148,13 @@ pub async fn key_check_over(lake: &Lake, table: &str, meta: &TableMeta, new: &Re
 
 /// Is one of these keys (`keys`: the key columns in the table's key order, named as SQL names them, one
 /// row per key) held by a live row of `table`, as this node has it now? A deleted key is free. A table
-/// without `order` and up to `POINT_KEYS` keys of types the point lookup reads (integers, text) are one
+/// without `order` and a batch's keys of types the point lookup reads (integers, text: `serve::batched`) are one
 /// batched lookup (`serve::held_many`, on the stored `meta`: the log tail, then the files by their key
 /// ranges); more keys, or an `order` table (its lookups go through SQL: invariant 79), are one query, the
 /// keys as a table of their own, so the files' key ranges prune. Returns the first key held, as Postgres's
 /// DETAIL writes it.
 pub async fn held(lake: &Lake, table: &str, meta: &TableMeta, keys: &RecordBatch) -> Result<Option<String>> {
-    if pointable(meta, keys.num_rows()) {
+    if crate::serve::batched(meta, keys.num_rows()) {
         // (the first key held, in order, is the one named, as the keys' one-by-one lookups named it; 12-08 audit L6)
         let stored = crate::txn::stored_as(lake, table);
         let held = crate::serve::held_many(lake, stored.as_deref().unwrap_or(table), meta, keys.columns()).await?;
@@ -211,26 +211,15 @@ async fn typed_keys(lake: &Lake, table: &str, keys: RecordBatch) -> Result<Recor
     }
 }
 
-/// The most keys one batched lookup takes (`serve::found_many`, `held_many`): more are one query, where the keys as a table of
-/// their own let the files' key ranges prune.
-const POINT_KEYS: usize = 1_000;
-
-/// Can `rows` keys of `meta`'s table be looked up at once (`serve::found_many`, `held_many`), each a point read of the log tail
-/// and the files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text, and at
-/// most `POINT_KEYS` keys (more are one query).
-pub(crate) fn pointable(meta: &TableMeta, rows: usize) -> bool {
-    meta.ids && meta.order.is_none() && rows <= POINT_KEYS && !meta.key.is_empty() && meta.key.iter().all(|k| meta.columns().any(|(c, t)| c == k && is_point_type(t)))
-}
-
 /// Which rows of `values` (a FOREIGN KEY's, one per key, its columns named as `on`, the parent's SQL names, none NULL) a live
-/// row of `table` (its entry `meta`) holds now. Where `on` is the table's PRIMARY KEY in its order, `pointable`, and each column
+/// row of `table` (its entry `meta`) holds now. Where `on` is the table's PRIMARY KEY in its order, `serve::batched`, and each column
 /// an integer or text (a FOREIGN KEY may join a DOUBLE or a DECIMAL child column to an integer parent key: a cast would truncate
 /// 5.7 to 5 and call it held, where `=` refuses it; those take `held_of`), one batched lookup, as a key's check is (`held`): a
 /// one-row write asks no query. Else one query (`held_of`, with its `own`).
 pub async fn held_now(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch, on: &[String], own: bool) -> Result<datafusion::arrow::array::BooleanArray> {
     use datafusion::arrow::datatypes::DataType::{Int16, Int32, Int64, Int8, LargeUtf8, UInt16, UInt32, UInt64, UInt8, Utf8, Utf8View};
     let plain = |c: &str| values.column_by_name(c).is_some_and(|a| matches!(a.data_type(), Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Utf8 | LargeUtf8 | Utf8View));
-    if !(pointable(meta, values.num_rows()) && sql_key(meta) == on && on.iter().all(|c| plain(c.as_str()))) {
+    if !(crate::serve::batched(meta, values.num_rows()) && sql_key(meta) == on && on.iter().all(|c| plain(c.as_str()))) {
         return held_of(lake, table, values, on, lake.visible(), own).await;
     }
     let keys = RecordBatch::try_from_iter(on.iter().map(|c| Ok((c.as_str(), values.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?)?;
@@ -333,11 +322,6 @@ async fn holders(lake: &Lake, table: &str, keys: &RecordBatch, upto: u64, near: 
     ctx.register_batch("__pondra_keys", RecordBatch::try_new(Arc::new(Schema::new(fields)), keys.columns().iter().cloned().chain([at]).collect())?)?;
     let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
     Ok(found.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().iter().map(|i| *i as usize)).collect())
-}
-
-/// The types `serve::lookup_versioned` turns a key's text back into.
-fn is_point_type(stored: &str) -> bool {
-    matches!(stored, "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Utf8")
 }
 
 /// A value of `columns` a new row gives that a row the table keeps has already. `plain`: the new rows
