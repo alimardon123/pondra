@@ -147,11 +147,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    lookup of them all (`serve::found_many`, up to `serve::BATCH`), each key once and in their order. A lookup
    finds what `=` finds: each takes only a value one stored value equals as it is written (`serve::exact`), and SQL compares any other
    ('24 hours' for a stored '1 day', 1.005 for a `NUMERIC(10, 2)`: `tests/forms/key_equals.slt`).
-   A point by another column (`WHERE customer = 77 ORDER BY id DESC LIMIT 10`, `SELECT count(*)` of it) is answered with no plan too,
-   from the held columns and the log's kept tail, by `serve::by_column` only where that is small, and only for what its statement
-   says: the row is the newest version of its key (a row moved, deleted or written again in a newer part is not answered), an ORDER
-   BY of stored values, a count with no page or sort; a key lookup takes an ORDER BY of its key's columns only. Each answer is the
-   plan's (`a_point_by_another_column_answers_what_the_plan_answers`, which fails without the newest-version check).
 199. **A query's session is a copy, and only its functions are shared** (`Lake::session_with`):
    the functions, planners and rules every session has are made once a partition count and
    copied; each copy gets catalogs of its own, so the tables, views and temporary tables a query
@@ -363,3 +358,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    holds; what can't tell both tells neither, as a count alone made joins that met every customer with every supplier.
    `a_changes_joins_start_from_its_rows`, `a_changes_rows_tell_which_columns_hold_few_values`,
    `a_table_mostly_in_its_log_is_of_unknown_size_not_empty`, and `hot`'s own tests of the share.
+567. **Rows asked for by another column than the key are the rows a plan would give** (`serve::by_column`, ADR-116): a
+   `WHERE customer = 77`, with an ORDER BY of stored columns and a page, or its `count(*)`, is looked up in the held columns
+   with no plan. A row counts only when no newer part of the table (a newer file, the log, a later row of the log) holds its
+   key, whether that newer row meets the condition or not: a row moved to another customer, deleted or written again is gone from
+   the old one's. What isn't sure is a plan's: a column not held, a row filter, a cap on rows, a transaction that wrote the table
+   or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
+   what it did. `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.

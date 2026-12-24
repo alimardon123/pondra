@@ -464,6 +464,7 @@ pub struct Point {
     offset: Option<Said>,
     schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
     read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types: `names`, then those it asks more of, then the order's
+    rest: Arc<by_column::Rest>,  // (a by-column point's: whether to look at all)
     places: crate::pg_types::Places, // which of its table's columns each is, as Postgres's catalog numbers them
 }
 
@@ -503,7 +504,7 @@ impl Point {
         let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
         let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
         let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
-        Ok(Point { table, meta, names, shown, gives: Gives::Columns, asked, order, limit: None, offset: None, schema, read, places })
+        Ok(Point { table, meta, names, shown, gives: Gives::Columns, asked, order, limit: None, offset: None, schema, read, rest: Default::default(), places })
     }
 
     /// It, asking for the number `n`, called `name` (None: as SQL names one), in place of columns.
@@ -559,6 +560,12 @@ impl Point {
     /// `serve::by_column` answers and no key lookup does.
     pub fn by_column(&self) -> bool { self.asked.key.is_empty() }
 
+    /// Is its answer the count of its rows?
+    fn counts(&self) -> bool { matches!(self.gives, Gives::Count(_)) }
+
+    /// Its answer where that is a count (`counts`), of `n` rows.
+    fn counted(&self, n: usize) -> Result<RecordBatch> { Ok(RecordBatch::try_new(self.schema.clone(), vec![Arc::new(Int64Array::from(vec![n as i64]))])?) }
+
     /// Does it sort its rows by a column whose NULLs' place the statement doesn't say? A session's own setting of that
     /// place is SQL's to say then (`set::any`).
     pub fn unsure(&self) -> bool { self.order.iter().any(|o| !o.said) }
@@ -611,8 +618,7 @@ impl Point {
         };
         let columns = match self.gives {
             Gives::Number(n, _) => vec![Arc::new(Int64Array::from(vec![n; read.num_rows()])) as ArrayRef],
-            // (a count is one row: the rows there are, once they meet the checks)
-            Gives::Count(_) => vec![Arc::new(Int64Array::from(vec![read.num_rows() as i64])) as ArrayRef],
+            Gives::Count(_) => return self.counted(read.num_rows()),
             Gives::Columns => read.columns()[..self.names.len()].to_vec(),
         };
         Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
@@ -836,7 +842,12 @@ fn order_of(meta: &TableMeta, from: &[String], names: &[String], shown: &[String
         let col = match &i.expr {
             Expr::Identifier(n) => {
                 let n = crate::text::ident(n);
-                shown.iter().position(|s| *s == n).map(|p| names[p].clone()).unwrap_or(n)
+                let mut of = shown.iter().zip(names).filter(|(s, _)| **s == n).map(|(_, c)| c);
+                match (of.next(), of.next()) {
+                    (Some(c), None) => c.clone(),
+                    (None, _) => n,
+                    _ => return None, // (two of the answer's columns have the name: SQL says which, or refuses it)
+                }
             }
             Expr::CompoundIdentifier(_) => column(from, &i.expr)?,
             _ => return None,

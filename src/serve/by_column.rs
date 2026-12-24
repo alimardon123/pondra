@@ -25,10 +25,11 @@ use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use pondra_catalog::bounds::Ranged;
 use std::cmp::{Ordering, Reverse};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// The most comparisons it makes: each row of the batches asked, for each value it is compared with (a text's counts four).
-const COMPARED: usize = 1 << 20;
+const COMPARED: usize = 1 << 22;
 
 /// The most rows of newer parts it looks through for the keys of the rows found.
 const LOOKED: usize = 1 << 17;
@@ -44,7 +45,7 @@ const FILES: usize = 256;
 pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most): (usize, Option<usize>), upto: u64) -> Result<Option<RecordBatch>> {
     let meta = &p.meta;
     // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names)
-    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered {
+    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered || p.rest.asleep() {
         return Ok(None);
     }
     // (newest first; those older than the last that may hold a value asked for neither hold a row nor hide one)
@@ -63,7 +64,12 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
         let Some(held) = hot.whole(f, &read) else { return Ok(None) };
         parts.push(Part::file(f, held));
     }
-    let Some(found) = Found::of(&parts, &read, checks)? else { return Ok(None) };
+    // (with no newer part to look in, a count needs no row, and an answer in no order only as many as it gives)
+    let enough = if alone && p.order.is_empty() { most.map(|n| n.saturating_add(skip)) } else { None };
+    let Some(found) = Found::of(&parts, &read, checks, alone && p.counts(), enough, &p.rest)? else { return Ok(None) };
+    if alone && p.counts() {
+        return Ok(Some(p.counted(found.count)?));
+    }
     // (the log's parts, and those of the files newer than a row found, the keys alone)
     parts.truncate(log.len());
     let oldest = found.places.iter().map(|(of, _)| *of).min();
@@ -76,9 +82,13 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
     }
     let mut rows = concat_batches(&read, &found.rows)?;
     if !alone && rows.num_rows() > 0 {
-        let Some(hidden) = hidden(&parts, &names, &rows, &found.places)? else { return Ok(None) };
+        let Some(hidden) = hidden(&parts, &names, &rows, &found.places)? else {
+            p.rest.sleep();
+            return Ok(None);
+        };
         rows = filter_record_batch(&rows, &BooleanArray::new(!&hidden, None))?;
     }
+    p.rest.wake();
     let answer = p.shaped(&rows, &[])?;
     let skip = skip.min(answer.num_rows());
     Ok(Some(answer.slice(skip, most.unwrap_or(usize::MAX).min(answer.num_rows() - skip))))
@@ -174,13 +184,35 @@ impl Part {
     }
 }
 
-/// The rows that meet the checks, whatever newer row of their key there may be: as batches of the columns read, and where
-/// each row is, its part's place and its own in that part's batch.
-struct Found { rows: Vec<RecordBatch>, places: Vec<((u64, usize), usize)> }
+/// How many of a point's next askings go to a plan at once: a look that found too many rows gives up after it compared them,
+/// and the same statement's next look likely would too. One after the first such look, then twice as many after each more in
+/// turn, `LONGEST` at most, and none once a look answers. One of a statement's form, whatever its values.
+#[derive(Default)]
+pub struct Rest { left: AtomicU32, last: AtomicU32 }
+
+const LONGEST: u32 = 64;
+
+impl Rest {
+    /// Is this asking one of those? It is counted then.
+    fn asleep(&self) -> bool { self.left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() }
+
+    fn sleep(&self) {
+        let next = (self.last.load(Relaxed) * 2).clamp(1, LONGEST);
+        self.last.store(next, Relaxed);
+        self.left.store(next, Relaxed);
+    }
+
+    fn wake(&self) { self.last.store(0, Relaxed) }
+}
+
+/// The rows that meet the checks, whatever newer row of their key there may be: as batches of the columns read, where each
+/// row is (its part's place and its own in that part's batch), and how many there are.
+struct Found { rows: Vec<RecordBatch>, places: Vec<((u64, usize), usize)>, count: usize }
 
 impl Found {
-    /// The rows of `parts`, of the columns `read`, that meet `checks` and aren't deleted. None: too many to compare, or found.
-    fn of(parts: &[Part], read: &SchemaRef, checks: &[Check]) -> Result<Option<Found>> {
+    /// The rows of `parts`, of the columns `read`, that meet `checks` and aren't deleted: their number alone (`counts`), or
+    /// `enough` of them. None: too many to compare, or found (`rest` is told).
+    fn of(parts: &[Part], read: &SchemaRef, checks: &[Check], counts: bool, enough: Option<usize>, rest: &Rest) -> Result<Option<Found>> {
         // (each column's place in `read`, the values as its type, and their ends)
         let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), Check::Null(..) => None }).map(|(c, values)| {
             let at = read.index_of(c)?;
@@ -200,22 +232,29 @@ impl Found {
                 return Ok(None);
             }
         }
-        let mut found = Found { rows: vec![], places: vec![] };
+        let mut found = Found { rows: vec![], places: vec![], count: 0 };
         let deleted = read.index_of("_deleted").ok();
         for (part, b) in batches {
+            let left = enough.map_or(usize::MAX, |n| n.saturating_sub(found.count));
+            if left == 0 {
+                break;
+            }
             let mut batch = part.batch(b, read.fields().len());
             let mut is = met(&mut batch, read, &checks)?;
             if let Some(gone) = deleted.map(|d| batch.cells[d].read(None)).transpose()? {
                 is = &is & &!&crate::in_turn::trues(gone.into(), batch.rows)?;
             }
-            let at: Vec<u32> = is.set_indices_u32().collect();
-            if at.is_empty() {
+            let n = is.count_set_bits().min(left);
+            found.count += n;
+            if counts || n == 0 {
                 continue;
             }
-            found.places.extend(at.iter().map(|&row| (part.place, row as usize)));
-            if found.places.len() > MOST {
+            if found.count > MOST {
+                rest.sleep();
                 return Ok(None);
             }
+            let at: Vec<u32> = is.set_indices_u32().take(n).collect();
+            found.places.extend(at.iter().map(|&row| (part.place, row as usize)));
             found.rows.push(batch.kept(Kept::At(UInt32Array::from(at)), None)?.whole(read)?);
         }
         Ok(Some(found))

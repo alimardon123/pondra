@@ -700,11 +700,11 @@ pub(crate) fn leads_first(sql: &str) -> bool {
 }
 
 /// A point by another column than a key (`serve::by_column`), answered with no plan: `sql`'s rows as of the commit a plan
-/// would read them at. None where the plan answers: a statement that isn't one, a limit or a sort that can't be answered
-/// here, a transaction that has the table of its own, a row filter, or a number that is not a value.
+/// would read them at. None where a plan answers it: a statement that isn't one, a table that isn't the lake's or that the
+/// transaction changed, a reader its rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
 pub(crate) async fn by_column(lake: &crate::store::Lake, sql: &str, params: &crate::engine::Params, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
-    if crate::query::sent() || scope.max_rows().is_some() {
-        return Ok(None); // (a request's own tables come before the lake's: SQL reads them; a cut answer says so each time: `answer::cut`)
+    if temp::mentioned(sql) || crate::query::sent() || scope.max_rows().is_some() {
+        return Ok(None); // (a session's own tables and a request's come before the lake's; a cut answer says so: `answer::cut`)
     }
     let Some(p) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
     if !p.by_column() || scope.filtered(&p.table) || (p.unsure() && crate::set::any()) {
@@ -713,7 +713,11 @@ pub(crate) async fn by_column(lake: &crate::store::Lake, sql: &str, params: &cra
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
     let Some(upto) = read_point(lake, &p.table).await? else { return Ok(None) };
-    crate::serve::by_column::rows(lake, &p, &checks, cut, upto).await
+    let rows = crate::serve::by_column::rows(lake, &p, &checks, cut, upto).await?;
+    if rows.is_some() {
+        crate::query::read_whole(&p.table);
+    }
+    Ok(rows)
 }
 
 /// The values a query is bound with, as the JSON values a point's checks and cut take (`Point::checks`): whole numbers, texts and
@@ -1128,9 +1132,6 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
                 return Ok(Some(pointed(app, takes, row, "a key lookup, as the front wrote it")?)); // a key lookup: no planning (phase 0)
             }
         }
-        if let Some(row) = by_column(&app.lake, one, params, scope).await? {
-            return Ok(Some(pointed(app, takes, row, "a lookup by a column's value")?)); // rows by another column: no planning either
-        }
     }
     // (the Postgres door's rows, `KeptRows`, past `query::stream_bytes`, go to `told` as the plan makes them: each waits
     // for the client as long as an idle session lives, so a portal suspended between Executes holds its answer until then)
@@ -1188,7 +1189,11 @@ fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arr
 /// it (inside the statement's audit), with the bytes to keep when it has them; None when the plan already handed the
 /// answer to the door.
 async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, params: &crate::engine::Params, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
-    let batches = {
+    let batches = if let Some(rows) = by_column(&app.lake, &front.text, params, scope).await? {
+        crate::chosen::note(|| "a lookup by a column's value".into());
+        crate::metrics::add(&app.lake.node.metrics.begun, 1);
+        vec![rows]
+    } else {
         // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
         // EXPLAIN's is collected)
         let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);

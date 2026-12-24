@@ -282,6 +282,7 @@ type Form = (bool, bool, datafusion::arrow::datatypes::Fields);
 
 const TAILS: usize = crate::store::TAIL_BYTES; // tails kept, per node
 const TAIL_BATCH: usize = 8192;
+const TAIL_SMALL: usize = 64; // small batches at a tail's end that become one (`Tail::add`)
 const PIECE: usize = 1 << 16; // rows a piece of a tail read by column takes before it is closed at a segment's end
 
 impl Tail {
@@ -340,11 +341,11 @@ impl Tail {
         self.bytes += new.iter().map(|b| b.get_array_memory_size()).sum::<usize>();
         let mut same = self.rows.len(); // (batches kept as they are, with their bounds)
         self.rows.extend(new);
-        // The small batches at the end become one once they would fill it: a query a segment
-        // copies nothing, and the batches stay few.
+        // The small batches at the end become one once they would fill it, or are many: a query a segment copies nothing, and
+        // the batches stay few (commits of a row each left up to 8,191, and a read of them all took 1 µs and more a batch).
         let small = self.rows.iter().rev().take_while(|b| b.num_rows() < TAIL_BATCH).count();
         let rows: usize = self.rows[self.rows.len() - small..].iter().map(|b| b.num_rows()).sum();
-        if small > 1 && rows >= TAIL_BATCH {
+        if small > 1 && (rows >= TAIL_BATCH || small >= TAIL_SMALL) {
             let tail = self.rows.split_off(self.rows.len() - small);
             same = same.min(self.rows.len());
             let all = datafusion::arrow::compute::concat_batches(&schema, &tail)?;
@@ -2792,6 +2793,15 @@ pub(crate) async fn reading<T>(work: impl std::future::Future<Output = T>) -> (T
 /// Notes the functions whose answers move that the statement being planned calls (`engine::moving_in`: `now()`, `random()`,
 /// `pg_sleep`), into the recorder of the run being made: its answer isn't kept (`App::remembered`).
 pub(crate) fn moving(names: std::collections::BTreeSet<String>) { noted(|r| r.moving.extend(names)) }
+
+/// Notes that a statement of the run being made read `table` of its lake and nothing else, with no plan that says so
+/// (`sources` notes a plan's).
+pub(crate) fn read_whole(table: &str) {
+    noted(|r| {
+        r.planned += 1;
+        r.tables.insert(table.to_string());
+    })
+}
 
 /// Is a run's recorder listening (`reading`)? Only then is a plan's moving search worth its walk (`engine::planned_in`).
 pub(crate) fn recording() -> bool { READS.try_with(|_| ()).is_ok() }
