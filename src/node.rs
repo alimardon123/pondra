@@ -9321,7 +9321,8 @@ mod tests {
 
     /// A table's rows in the log past what a node keeps of them are read in the columns a query asks for, and answer as the
     /// whole rows do: a filter on a column not selected, no column at all, the system columns, a column added since. What is
-    /// kept is those columns, and never passes for the table's whole rows.
+    /// kept is those columns, and never passes for the table's whole rows. So too where the rows read whole turn out to take
+    /// more than their columns' widths said (64 bytes a row here), by which there was room for them.
     #[tokio::test]
     async fn a_log_past_what_is_kept_is_read_in_the_columns_asked() {
         async {
@@ -9345,7 +9346,7 @@ mod tests {
                 ("SELECT sum(id) + 0 AS n FROM t", "72030003"),
                 ("SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id", "12003"),
             ];
-            for most in [256 << 20, 100_000] {
+            for most in [256 << 20, 12_003 * 64, 100_000] {
                 crate::query::keep_tails_within(&app.lake, most);
                 for pass in 0..2 {
                     // (twice, each text its own: the second read is of what the first kept, and gives the same rows)
@@ -9354,9 +9355,9 @@ mod tests {
                     }
                 }
                 let kept = crate::query::kept_forms(&app.lake, "t");
-                match most {
-                    100_000 => assert!(kept.iter().all(|f| f.3 < 5) && kept.iter().any(|f| (f.2, f.3) == (12_003, 1)), "the numbers asked for alone: {kept:?}"),
-                    _ => assert!(kept.iter().any(|f| f.2 == 12_003 && f.3 >= 5), "the rows whole: {kept:?}"),
+                match most == 256 << 20 {
+                    true => assert!(kept.iter().any(|f| f.2 == 12_003 && f.3 >= 5), "the rows whole: {kept:?}"),
+                    false => assert!(kept.iter().all(|f| f.3 < 5) && kept.iter().any(|f| (f.2, f.3) == (12_003, 1)), "the numbers asked for alone, within {most}: {kept:?}"),
                 }
             }
             run_sql(&app, &node, "INSERT INTO t VALUES (12003, 'text', 3, 1, 'x')").await.unwrap();
