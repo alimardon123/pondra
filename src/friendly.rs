@@ -3940,7 +3940,15 @@ fn expression(e: &mut Expr) -> Result<()> {
                 | ("arg_max_null" | "arg_min_null", 2) => {
                     let many = a.len() == 3 || matches!(n.as_str(), "max" | "min");
                     let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
-                    ensure!(f.over.is_none(), "{n}(…) OVER (…): {window}");
+                    // (over a whole partition it is the first of the partition by the same order)
+                    let whole = match &f.over {
+                        None => None,
+                        Some(WindowType::WindowSpec(w)) if !many && w.window_name.is_none() && w.order_by.is_empty() && w.window_frame.is_none() => Some(match w.partition_by.as_slice() {
+                            [] => String::new(),
+                            by => format!("PARTITION BY {}", by.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
+                        }),
+                        Some(_) => bail!("{n}(…) OVER (…): {window}"),
+                    };
                     let once = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
                     ensure!(!once || a.len() == 2, "{n}(DISTINCT …, n): take the distinct rows in a subquery");
                     let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
@@ -3952,11 +3960,14 @@ fn expression(e: &mut Expr) -> Result<()> {
                     if x != by && !n.ends_with("_null") && !n.ends_with("_nulls_last") {
                         only.push(format!("({x}) IS NOT NULL"));
                     }
-                    let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
                     let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
-                    *e = grouped(expr(&match many {
-                        true => format!("array_slice(array_agg({}{x} ORDER BY {order}){only}, 1, {})", if once { "DISTINCT " } else { "" }, Printed(a[a.len() - 1])),
-                        false => format!("first_value({x} ORDER BY {order}){only}"),
+                    let only = only.join(" AND ");
+                    let filter = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {only})") };
+                    let counts = if only.is_empty() { "true" } else { &only };
+                    *e = grouped(expr(&match whole {
+                        Some(parts) => format!("first_value(CASE WHEN {counts} THEN {x} END) OVER ({parts} ORDER BY CASE WHEN {counts} THEN 0 END NULLS LAST, {order} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"),
+                        None if many => format!("array_slice(array_agg({}{x} ORDER BY {order}){filter}, 1, {})", if once { "DISTINCT " } else { "" }, Printed(a[a.len() - 1])),
+                        None => format!("first_value({x} ORDER BY {order}){filter}"),
                     })?);
                 }
                 ("split", 2) => f.name = ObjectName::from(vec![Ident::new("string_split")]), // (DuckDB's: `dialect_fns`' string_split)
@@ -6279,6 +6290,8 @@ mod tests {
         assert_eq!(call("group_concat(DISTINCT s, ';')").unwrap(), "string_agg(DISTINCT s, ';')");
         assert_eq!(call("listagg(s)").unwrap(), "string_agg(s, ',')");
         assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("not a window's"));
+        assert_eq!(call("arg_max(y, x) OVER (PARTITION BY k)").unwrap(), "first_value(CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN y END) OVER (PARTITION BY k ORDER BY CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN 0 END NULLS LAST, x DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)");
+        assert!(call("arg_max(y, x) OVER (ORDER BY k)").unwrap_err().to_string().contains("is the window's form"));
         assert_eq!(call("max(x)").unwrap(), "max(x)");
         assert_eq!(call("first(id ORDER BY id)").unwrap(), "first_value(id ORDER BY id)");
         assert_eq!(call("last(x) OVER (ORDER BY id)").unwrap(), "last_value(x) OVER (ORDER BY id)");
