@@ -343,6 +343,7 @@ signin engine
 similar_to engine
 pg_regex engine
 slides engine
+pairs engine
 window_exclude engine
 ranks engine
 tasks engine

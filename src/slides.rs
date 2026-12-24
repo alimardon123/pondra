@@ -1,13 +1,14 @@
 //! An aggregate over a frame whose first row moves (`bool_or(x) OVER (ORDER BY t ROWS 2 PRECEDING)`), for the aggregates that can't
 //! take a row back out: bool_or, bit_and, string_agg, any_value, product, approx_distinct and more. DataFusion refuses the frame
-//! there; Postgres and DuckDB answer it. And for those that take one out by rounded sums (corr, covar_samp, regr_slope): what a
-//! large value leaves behind stays in every later answer, a correlation of 2 or a variance below 0.
+//! there; Postgres and DuckDB answer it. (corr, covar_samp, regr_slope and their kin, which DataFusion takes out of rounded sums, have a
+//! frame of their own: `pairs`.)
 //!
 //! `Folded` keeps the frame in two halves. The later rows are folded into one state as they arrive. When the first half runs out,
 //! the rows of the second become it: they are folded from the last to the first, and a state is kept at a row in every so many, over
 //! that row and all after it. So a row leaves by moving one number, and an answer folds the few rows before the next state kept, that
 //! state, and the later rows' own: each row is folded a few times, however long the frame is. The states are merged in the rows'
 //! order, which string_agg and any_value go by.
+use crate::pairs;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
@@ -31,9 +32,6 @@ pub(crate) fn bare(w: &WindowFunction) -> bool {
     matches!(&w.fun, WindowFunctionDefinition::AggregateUDF(f) if !TAKE_BACK.contains(&f.name()) && !f.inner().is::<Slides>())
 }
 
-/// Whether DataFusion takes an aggregate's row back out by rounded sums. (var and stddev have a frame of their own, `fvar`.)
-fn drifts(name: &str) -> bool { name == "corr" || name.starts_with("covar") || name.starts_with("regr_") && name != "regr_count" }
-
 /// `w` with its aggregate made a `Slides`.
 pub(crate) fn sliding(mut w: WindowFunction) -> WindowFunction {
     if let WindowFunctionDefinition::AggregateUDF(f) = &mut w.fun {
@@ -49,9 +47,13 @@ struct Slides(AggregateUDF);
 
 impl AggregateUDFImpl for Slides {
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let doubles = !args.is_distinct && args.expr_fields.iter().all(|f| f.data_type() == &DataType::Float64);
+        if let Some(of) = pairs::Of::named(self.name()).filter(|_| doubles) {
+            return Ok(Box::new(pairs::Frame::new(of)));
+        }
         let fold = Fold::of(&self.0, &args);
         let own = self.0.create_sliding_accumulator(args)?;
-        if own.supports_retract_batch() && !drifts(self.name()) {
+        if own.supports_retract_batch() {
             return Ok(own);
         }
         Ok(Box::new(Folded { fold, first: vec![], at: 0, kept: vec![], later: vec![], state: None }))
@@ -231,6 +233,63 @@ impl Accumulator for Folded {
     fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
 
     fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
+}
+
+/// Sums over some rows that can be joined to those over others.
+pub(crate) trait Sums: Copy + Default {
+    type Row: Copy;
+    fn put(&mut self, row: Self::Row);
+    fn merge(&mut self, others: &Self);
+}
+
+/// The sums over a frame whose first row moves, in two halves, as `Folded` keeps its states: the later rows are added up as they
+/// arrive. When the first half runs out, the later rows become it, each one's sums taken with all that come after it: so a row leaves
+/// by dropping its own, and nothing is taken back out of a rounded sum.
+#[derive(Debug, Default)]
+pub(crate) struct Halves<S: Sums> {
+    first: Vec<S>, // the least row last
+    later: Vec<Option<S::Row>>,
+    sums: S, // over `later`
+}
+
+impl<S: Sums> Halves<S> {
+    /// The next row of the frame: None adds nothing, and leaves in its turn.
+    pub(crate) fn put(&mut self, row: Option<S::Row>) {
+        self.later.push(row);
+        if let Some(row) = row {
+            self.sums.put(row);
+        }
+    }
+
+    /// The frame's first `rows` leave.
+    pub(crate) fn leave(&mut self, rows: usize) -> Result<()> {
+        for _ in 0..rows {
+            if self.first.is_empty() {
+                self.sums = S::default();
+                let mut after = S::default();
+                self.first.extend(self.later.drain(..).rev().map(|row| {
+                    if let Some(row) = row {
+                        after.put(row);
+                    }
+                    after
+                }));
+            }
+            if self.first.pop().is_none() {
+                return internal_err!("a row leaves a frame that holds none");
+            }
+        }
+        Ok(())
+    }
+
+    /// The sums over the whole frame.
+    pub(crate) fn all(&self) -> S {
+        let mut all = self.first.last().copied().unwrap_or_default();
+        all.merge(&self.sums);
+        all
+    }
+
+    /// The bytes held.
+    pub(crate) fn size(&self) -> usize { self.first.capacity() * size_of::<S>() + self.later.capacity() * size_of::<Option<S::Row>>() }
 }
 
 fn rows_of(columns: &[ArrayRef]) -> usize { columns.first().map_or(0, |c| c.len()) }

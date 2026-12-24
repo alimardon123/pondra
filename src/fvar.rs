@@ -12,6 +12,7 @@
 //! exact and as quick as a plain sum, in the same state columns (`Wholes`). DISTINCT stays DataFusion's own. A window whose
 //! frame's first row moves never takes a value back out of its sums (`Frame`): a large one would leave its rounding behind.
 use crate::fsum::{add, add_partial, error_of};
+use crate::slides::{Halves, Sums};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
@@ -398,60 +399,35 @@ impl Accumulator for One {
     fn size(&self) -> usize { size_of::<Self>() }
 }
 
-/// Those of a window's frame whose first row moves, in two halves. The later values are added up as they arrive. When the first
-/// half runs out, the later values become it, each one's moments taken with all that come after it: so a value leaves by dropping
-/// its own.
+impl Sums for Moments {
+    type Row = f64;
+    fn put(&mut self, x: f64) { Moments::put(self, x, true) }
+    fn merge(&mut self, o: &Moments) { Moments::merge(self, o) }
+}
+
+/// Those of a window's frame whose first row moves (`Halves`).
 #[derive(Debug)]
 struct Frame {
     of: Of,
-    first: Vec<Moments>, // the least row last
-    later: Vec<Option<f64>>,
-    m: Moments, // over `later`
+    rows: Halves<Moments>,
 }
 
 impl Frame {
-    fn new(of: Of) -> Frame { Frame { of, first: vec![], later: vec![], m: Moments::default() } }
+    fn new(of: Of) -> Frame { Frame { of, rows: Halves::default() } }
 }
 
 impl Accumulator for Frame {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for x in values[0].as_primitive::<Float64Type>() {
-            self.later.push(x);
-            if let Some(x) = x {
-                self.m.put(x, true);
-            }
+            self.rows.put(x);
         }
         Ok(())
     }
 
-    /// The values leave in the order they came, so `values` only tells how many.
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for _ in 0..values[0].len() {
-            if self.first.is_empty() {
-                self.m = Moments::default();
-                let mut after = Moments::default();
-                self.first.extend(self.later.drain(..).rev().map(|x| {
-                    if let Some(x) = x {
-                        after.put(x, true);
-                    }
-                    after
-                }));
-            }
-            if self.first.pop().is_none() {
-                return internal_err!("a row leaves a frame that holds none");
-            }
-        }
-        Ok(())
-    }
-
-    fn evaluate(&mut self) -> Result<ScalarValue> {
-        let mut all = self.first.last().copied().unwrap_or_default();
-        all.merge(&self.m);
-        Ok(ScalarValue::Float64(all.answer(self.of)))
-    }
-
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.rows.leave(values[0].len()) }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.rows.all().answer(self.of))) }
     fn supports_retract_batch(&self) -> bool { true }
-    fn size(&self) -> usize { size_of::<Self>() + self.first.capacity() * size_of::<Moments>() + self.later.capacity() * size_of::<Option<f64>>() }
+    fn size(&self) -> usize { size_of::<Self>() + self.rows.size() }
     fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
     fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
 }
