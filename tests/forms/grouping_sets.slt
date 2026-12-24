@@ -61,7 +61,7 @@ SELECT k, sum(v) FROM 'sums/*/*.csv' GROUP BY GROUPING SETS ((k), ()) ORDER BY k
 3 4
 NULL 10
 
-# (each row is grouped once, by all the keys, and those groups by each set: invariant 575)
+# (each row is grouped once, by all the keys, and those groups by each set: invariant 579)
 statement ok
 CREATE TABLE sales AS SELECT CASE WHEN v % 7 = 0 THEN NULL ELSE v % 5 END AS a, 'key ' || v % 11 AS b, v * 7919 % 9001 AS c, CASE WHEN v % 13 = 0 THEN NULL ELSE v * 31 % 1000 END AS x,
   CAST(v * 37 % 1001 AS DECIMAL(12, 2)) / 4 AS m FROM generate_series(1, 50000) s(v)
