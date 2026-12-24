@@ -4351,7 +4351,10 @@ mod tests {
                     let pa = datafusion::physical_plan::displayable(a.create_physical_plan().await?.as_ref()).indent(false).to_string();
                     let pb = datafusion::physical_plan::displayable(b.create_physical_plan().await?.as_ref()).indent(false).to_string();
                     assert_eq!(ra, rb, "{what}: the same rows");
-                    assert_eq!(pa, pb, "{what}: the same physical plan\nSQL:\n{pa}\nframe:\n{pb}");
+                    // (a cast to the type a column has says that a union's column may be NULL where this part's can't: the two merge it
+                    // into the projection under it in two ways)
+                    let uncast = |plan: &str| plan.replace("CAST(", "").replace(" AS Utf8)", "").replace(" AS Boolean)", "");
+                    assert_eq!(uncast(&pa), uncast(&pb), "{what}: the same physical plan\nSQL:\n{pa}\nframe:\n{pb}");
                     // (with a tail, the SQL's view of the tail's frame kept its projection apart from the part's tag, which the frame's
                     // plan merges into one: the physical plans above are the same either way)
                     if !tailed {
@@ -4363,26 +4366,20 @@ mod tests {
         Ok(())
     }
 
-    /// A read of a keyed table's log takes each column's newest value, a NULL and a BOOLEAN's among them, and folds every one a batch at
-    /// a time: `_deleted`, which every keyed table has, was folded a key at a time, nine parts of ten of the read's work.
+    /// A read of a keyed table's log takes each key's newest row, its NULLs and BOOLEANs with it, as one row held (`first_rows`): not
+    /// each column's newest value beside its own copy of the order, `_deleted`'s folded a key at a time.
     #[tokio::test]
-    async fn a_fold_of_the_log_takes_every_columns_newest_a_batch_at_a_time() -> anyhow::Result<()> {
+    async fn a_fold_of_the_log_holds_each_keys_newest_row() -> anyhow::Result<()> {
         use super::*;
         use crate::store::TableMeta;
-        use datafusion::physical_plan::{aggregates::AggregateExec, ExecutionPlan};
         let mut meta = TableMeta::with_columns(["k Int64", "b Boolean", "s Utf8", "_deleted Boolean"].map(|c| c.split_once(' ').map(|(c, t)| (c.into(), t.into())).unwrap()).to_vec());
         meta.key = vec!["k".into()];
         let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
         ctx.sql("CREATE TABLE raw AS SELECT * FROM (VALUES (1, true, 'x', NULL, 1), (1, NULL, 'y', false, 5), (2, false, 'x', true, 2), (2, true, NULL, NULL, 6), \
             (3, true, 'x', false, 3), (3, false, 'z', false, 7), (4, true, 'x', false, 4), (4, true, 'x', true, 8)) AS t(k, b, s, \"_deleted\", \"_ord\")").await?.collect().await?;
         let read = ctx.sql(&latest_sql(&meta, "raw", true, false)).await?;
-        let plan = read.clone().create_physical_plan().await?;
-        fn folds(p: &Arc<dyn ExecutionPlan>) -> Vec<(String, bool)> {
-            let own = p.downcast_ref::<AggregateExec>().map(|a| a.aggr_expr().iter().map(|e| (e.name().to_string(), e.groups_accumulator_supported())).collect::<Vec<_>>());
-            own.unwrap_or_default().into_iter().chain(p.children().into_iter().flat_map(folds)).collect()
-        }
-        let folds = folds(&plan);
-        assert!(folds.len() >= 3 && folds.iter().all(|(_, at_once)| *at_once), "{folds:?}");
+        let plan = datafusion::physical_plan::displayable(read.clone().create_physical_plan().await?.as_ref()).indent(false).to_string();
+        assert!(plan.contains("FirstRowsExec: each") && !plan.contains("AggregateExec"), "{plan}");
         let rows = datafusion::arrow::util::pretty::pretty_format_batches(&read.collect().await?)?.to_string();
         let rows: Vec<String> = rows.lines().skip(3).filter(|l| l.starts_with('|')).map(|l| l.replace(' ', "")).collect();
         assert_eq!(rows, ["|1||y|false|", "|2|true|||", "|3|false|z|false|"]);

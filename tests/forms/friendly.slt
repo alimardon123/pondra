@@ -496,6 +496,13 @@ SELECT list_sum([1, 2]) AS a, list_sum([1.5, 2]) AS b, arrow_typeof(list_sum([1,
 ----
 3 3.5 Int64
 
+# A sum past its type is refused, not cut: 39 digits, and a BIGINT unsigned past BIGINT (DuckDB: a HUGEINT).
+statement error 22003 list_sum: the sum is past
+SELECT list_sum([99999999999999999999999999999999999999, 1])
+
+statement error 22003 list_sum: the sum is past
+SELECT list_sum([18446744073709551615::UBIGINT, 1::UBIGINT])
+
 query TT
 SELECT url_encode('a b/c?é~') AS a, url_decode('a%20b+c%2F') AS b
 ----

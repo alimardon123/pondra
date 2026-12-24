@@ -1,13 +1,14 @@
 //! DuckDB's `list_<x>(l)`: the aggregate `x` over a list's items, one answer per row, as the session's own aggregate of that
 //! name gives it (`list_mode` is `spark_mode`, `list_approx_count_distinct` is `approx_distinct`). `list_aggregate(l, 'x')`
 //! answers the same (`dialect_fns`); `list_last` and `list_string_agg` are rewrites there, not functions here.
-use datafusion::arrow::array::{new_empty_array, Array, AsArray};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, ListArray};
+use datafusion::arrow::compute::kernels::zip::zip;
+use datafusion::arrow::compute::{cast, is_null, nullif};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::function::AccumulatorArgs;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{AggregateUDF, ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{AggregateUDF, ColumnarValue, EmitTo, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
@@ -36,6 +37,9 @@ pub fn register(ctx: &SessionContext) {
     }
 }
 
+/// The items of a column of lists that are given to the aggregate at once: each has its list's number beside it.
+const RUN: usize = 1 << 16;
+
 /// `list_<x>(l)`: the aggregate `x` over `l`'s items, one answer per row, and NULL for a NULL list.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ListAgg {
@@ -58,6 +62,39 @@ impl ListAgg {
         };
         Ok(fields_with_udf(&[Arc::new(Field::new("item", item, true))], self.agg.as_ref())?[0].data_type().clone())
     }
+
+    /// Every list's answer in one pass, as a GROUP BY's: each list a group, by its row. A GROUP BY has no group of no rows, and
+    /// the aggregates count on it: an empty list's answer is what `of_none`, a fresh one, says.
+    fn at_once(&self, lists: &ListArray, said: AccumulatorArgs, of_none: ScalarValue) -> Result<ArrayRef> {
+        let ends = lists.value_offsets();
+        let mut groups = self.agg.create_groups_accumulator(said)?;
+        let (mut from, mut of) = (ends[0] as usize, Vec::with_capacity(RUN));
+        // (`met` groups so far: a run without a NULL tells the accumulator that each of them has a value)
+        let mut read = |of: &mut Vec<usize>, met: usize| -> Result<()> {
+            groups.update_batch(&[lists.values().slice(from, of.len())], of, None, met)?;
+            from += of.len();
+            of.clear();
+            Ok(())
+        };
+        for (row, ends) in ends.windows(2).enumerate() {
+            let mut left = (ends[1] - ends[0]) as usize;
+            while left > 0 {
+                let next = left.min(RUN - of.len());
+                of.resize(of.len() + next, row);
+                left -= next;
+                if of.len() == RUN {
+                    read(&mut of, row + 1)?;
+                }
+            }
+        }
+        read(&mut of, lists.len())?;
+        let mut answers = cast(&groups.evaluate(EmitTo::All)?, &of_none.data_type())?;
+        if ends.windows(2).any(|ends| ends[0] == ends[1]) {
+            let empty = BooleanArray::from_iter(ends.windows(2).map(|ends| Some(ends[0] == ends[1])));
+            answers = zip(&empty, &of_none.to_scalar()?, &answers)?;
+        }
+        Ok(if lists.null_count() == 0 { answers } else { nullif(&answers, &is_null(lists)?)? })
+    }
 }
 
 impl ScalarUDFImpl for ListAgg {
@@ -73,23 +110,27 @@ impl ScalarUDFImpl for ListAgg {
             let field = Arc::new(Field::new("item", item.clone(), true));
             let schema = Schema::new(vec![Field::new("item", item, true)]);
             let exprs: [Arc<dyn PhysicalExpr>; 1] = [Arc::new(Column::new("item", 0))];
+            let said = || AccumulatorArgs {
+                return_field: Arc::new(Field::new(self.name.as_str(), answer.clone(), true)),
+                schema: &schema,
+                ignore_nulls: false,
+                order_bys: &[],
+                is_reversed: false,
+                name: self.name.as_str(),
+                is_distinct: false,
+                exprs: &exprs,
+                expr_fields: std::slice::from_ref(&field),
+            };
+            // (one list, a constant's: its items go to one accumulator as they are)
+            if lists.len() > 1 && self.agg.groups_accumulator_supported(said()) {
+                return self.at_once(lists, said(), self.agg.accumulator(said())?.evaluate()?.cast_to(&answer)?);
+            }
             let answers = (0..lists.len())
                 .map(|row| {
                     if lists.is_null(row) {
                         return ScalarValue::try_from(&answer);
                     }
-                    let acc_args = AccumulatorArgs {
-                        return_field: Arc::new(Field::new(self.name.as_str(), answer.clone(), true)),
-                        schema: &schema,
-                        ignore_nulls: false,
-                        order_bys: &[],
-                        is_reversed: false,
-                        name: self.name.as_str(),
-                        is_distinct: false,
-                        exprs: &exprs,
-                        expr_fields: std::slice::from_ref(&field),
-                    };
-                    let mut acc = self.agg.accumulator(acc_args)?;
+                    let mut acc = self.agg.accumulator(said())?;
                     acc.update_batch(&[lists.value(row)])?;
                     acc.evaluate()?.cast_to(&answer)
                 })
@@ -141,6 +182,35 @@ mod tests {
         assert_eq!(row(&format!("SELECT map_extract(list_histogram({l}), 3)")).await.unwrap(), ok(&["[1]"]));
         assert_eq!(row("SELECT list_median(CAST(NULL AS INTEGER[])), list_approx_count_distinct(make_array()), list_entropy(make_array()), list_median(make_array()) IS NULL, list_var_samp(make_array(1))").await.unwrap(), ok(&["NULL", "0", "0.0", "true", "NULL"]));
         assert_eq!(row("SELECT list_bool_and(make_array(true, false)), list_bool_or(make_array(true, false)), list_bool_and(make_array(true, NULL)), list_bool_or(make_array()), list_bool_and(CAST(NULL AS BOOLEAN[]))").await.unwrap(), ok(&["false", "true", "true", "NULL", "NULL"]));
+    }
+
+    /// A column of lists, answered at once, says what each list alone does: full ones, empty ones, NULLs, and lists of NULLs.
+    #[tokio::test]
+    async fn a_column_of_lists_answers_as_each_alone() {
+        let lists = ["[3, 1, 2]", "[]", "NULL", "[NULL]", "[5, NULL, 5]", "[]", "[7]"];
+        let column = lists.iter().enumerate().map(|(i, l)| format!("({i}, {l}::BIGINT[])")).collect::<Vec<_>>().join(", ");
+        let shorter = lists.iter().take(2).enumerate().map(|(i, l)| format!("({i}, {l}::BIGINT[])")).collect::<Vec<_>>().join(", ");
+        for f in super::AGGREGATES.iter().map(|(name, _)| name).filter(|f| !f.starts_with("bool")).chain(&["sum"]).map(|f| format!("list_{f}")) {
+            // (all, a full and an empty one, and the middle of a column, whose items don't begin at the first)
+            for (column, skipped, read) in [(&column, 0, 7), (&shorter, 0, 2), (&column, 1, 5)] {
+                let all = row(&format!("SELECT array_to_string(array_agg(coalesce(x::text, 'none') ORDER BY i), ' ') FROM (SELECT i, {f}(l) AS x FROM (SELECT * FROM (VALUES {column}) t(i, l) ORDER BY i LIMIT {read} OFFSET {skipped}) s)")).await.unwrap();
+                let mut each = vec![];
+                for l in lists.iter().skip(skipped).take(read) {
+                    each.extend(row(&format!("SELECT coalesce({f}({l}::BIGINT[])::text, 'none')")).await.unwrap());
+                }
+                assert_eq!(all[0], each.join(" "), "{f}");
+            }
+        }
+    }
+
+    /// A list of NULLs alone says NULL whatever stands in the lists beside it, past the items one run takes too.
+    #[tokio::test]
+    async fn a_list_of_nulls_is_null_after_many_items() {
+        for (f, item) in [("bit_and", "v"), ("bit_or", "v"), ("bit_xor", "v"), ("bool_and", "true"), ("bool_or", "true"), ("sum", "v")] {
+            let list = format!("CASE WHEN v = 8000 THEN array_append([{item}], NULL)[2:2] ELSE array_repeat({item}, 10) END");
+            let got = row(&format!("SELECT count(*), string_agg(CASE WHEN list_{f}(l) IS NULL THEN v END::text, ' ') FROM (SELECT v, {list} AS l FROM generate_series(1, 8192) x(v))")).await.unwrap();
+            assert_eq!(got, ["8192", "8000"], "{f}");
+        }
     }
 
     /// Text items, and DOUBLE items (DuckDB's median of DECIMAL items is a DECIMAL, Pondra's is a DOUBLE). list_aggregate, list_last and

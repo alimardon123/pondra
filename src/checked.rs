@@ -1,4 +1,4 @@
-//! Whole-number arithmetic that refuses to overflow (22003), as Postgres's and DuckDB's does. DataFusion's `+`, `-` and
+//! Whole-number and DECIMAL arithmetic that refuses to overflow (22003), as Postgres's and DuckDB's does. DataFusion's `+`, `-` and
 //! `*` wrap round (the largest BIGINT plus 1 was the smallest), its `sum` of BIGINTs too, and its simplifier folds a
 //! constant's the same way. `Checked` marks each `+`, `-` and `*` the plan's nodes work out as checked (`BinaryExpr`'s
 //! `fail_on_overflow`, which DataFusion's planner never sets: a DECIMAL's product, a date's sum too); `Constants` writes a
@@ -8,7 +8,7 @@
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array, Int64Array, PrimitiveArray, UInt64Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::compute::kernels::numeric;
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
+use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
@@ -40,10 +40,14 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec, WindowExpr};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use crate::decimal_sums;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type Exprs = Vec<Arc<dyn PhysicalExpr>>;
+
+/// 10³⁸: a DECIMAL(38, s)'s values and sums have fewer digits than this, or are refused.
+pub(crate) const MOST: u128 = 10u128.pow(38);
 
 /// Marks the `+`, `-` and `*` of each node that works out expressions as checked: a projection's, a filter's, an
 /// aggregate's (its groups, arguments and filters), a sort's, a window's and a join's. First of the physical rules, so
@@ -244,7 +248,8 @@ impl PhysicalExpr for Fast {
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let (l, r) = (self.0.left(), self.0.right());
         if l.data_type(batch.schema_ref())? != DataType::Int64 || r.data_type(batch.schema_ref())? != DataType::Int64 {
-            return self.0.evaluate(batch);
+            let answer = self.0.evaluate(batch)?;
+            return if digits_fit(&answer) { Ok(answer) } else { Err(crate::codes::for_datafusion(crate::codes::coded("22003", TOO_WIDE))) };
         }
         let (l, r) = (l.evaluate(batch)?, r.evaluate(batch)?);
         let fast = match self.0.op() {
@@ -277,6 +282,27 @@ impl PhysicalExpr for Fast {
     }
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt_sql(f)
+    }
+}
+
+pub(crate) const TOO_WIDE: &str = "numeric field overflow: a DECIMAL holds 38 digits";
+
+/// The OR of each value's absolute value, over all of `xs`'s slots: never less than the largest of them.
+pub(crate) fn magnitude(xs: &Decimal128Array) -> u128 {
+    xs.values().iter().fold(0, |all, x| all | x.unsigned_abs())
+}
+
+/// Whether each value of a DECIMAL(38, s) has 38 digits or fewer: an i128 holds 39-digit ones too, which arrow's checked
+/// kernels answer and the type's text and casts cut. Any other type's values do.
+pub(crate) fn digits_fit(v: &ColumnarValue) -> bool {
+    match v {
+        ColumnarValue::Array(a) if matches!(a.data_type(), DataType::Decimal128(38, _)) => {
+            let a = a.as_primitive::<Decimal128Type>();
+            // (below `MOST` in the OR, every value is; else each is looked at)
+            magnitude(a) < MOST || a.iter().flatten().all(|x| x.unsigned_abs() < MOST)
+        }
+        ColumnarValue::Scalar(ScalarValue::Decimal128(Some(x), 38, _)) => x.unsigned_abs() < MOST,
+        _ => true,
     }
 }
 
@@ -483,9 +509,10 @@ fn join_filter(f: &JoinFilter, any: &mut bool) -> Result<JoinFilter> {
     Ok(JoinFilter::new(e, f.column_indices().to_vec(), Arc::clone(f.schema())))
 }
 
-/// A constant's `+`, `-` or `*` (or `-x`) of whole numbers whose answer is past its type, as a call that refuses where it
-/// is worked out (`Overflowed`): the simplifier, which runs next, would fold it wrapped. Each side is the simplifier's own
-/// folding of it (one that overflows is already such a call, so has none).
+/// A constant's `+`, `-` or `*` (or `-x`) of whole numbers or DECIMALs whose answer is past its type, as a call that refuses
+/// where it is worked out (`Overflowed`): the simplifier, which runs next, would fold it wrapped. Each side is the simplifier's
+/// own folding of it (one that overflows is already such a call, so has none), a CASE's and a COALESCE's that name a column
+/// too: `CASE WHEN true THEN 9223372036854775807 ELSE n END + 1` is folded at once.
 #[derive(Debug)]
 pub struct Constants;
 
@@ -629,23 +656,70 @@ fn shared_args(a: &Aggregate) -> Result<Option<Vec<Expr>>> {
     Ok(changed.then_some(aggr))
 }
 
-/// An arithmetic expression with no column in it: the only ones `Constants` looks at.
+/// An arithmetic expression of constants, the only ones `Constants` looks at.
 fn arithmetic(e: &Expr) -> bool {
     match e {
-        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply) && !e.any_column_refs(),
-        Expr::Negative(_) => !e.any_column_refs(),
+        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply) && settled(&b.right) && settled(&b.left), // (a long sum's right side is the short one)
+        Expr::Negative(x) => settled(x),
         _ => false,
     }
 }
 
-/// `e` as the call that refuses, where it is a constant's arithmetic of whole numbers past its type; None otherwise.
+/// Whether the simplifier may find `e` a constant: it names no column, or picks among values by what may be known before a row is
+/// read. Most CASEs and COALESCEs ask each row (`asks`), and a sum of hundreds of them is looked at once for each `+`.
+fn settled(e: &Expr) -> bool {
+    let picks = &mut |e: &Expr| match e {
+        Expr::Case(c) => match (&c.expr, c.when_then_expr.first()) {
+            (Some(of), Some((value, _))) => !(column(of) && known(value)),
+            (None, Some((when, _))) => !asks(when),
+            _ => true,
+        },
+        Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nvl" | "ifnull") => !f.args.first().is_some_and(column),
+        Expr::ScalarFunction(f) => f.func.short_circuits(),
+        _ => false,
+    };
+    !e.any_column_refs() || crate::optimize::any_in(e, picks)
+}
+
+/// Whether `when` compares a column with a value, or is an AND or an OR of such: true of one row and not of another.
+fn asks(when: &Expr) -> bool {
+    match when {
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => asks(&b.left) && asks(&b.right),
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq) => (column(&b.left) && known(&b.right)) || (known(&b.left) && column(&b.right)),
+        Expr::InList(l) => column(&l.expr) && !l.list.is_empty() && l.list.iter().all(known),
+        _ => false,
+    }
+}
+
+/// A column, as a cast may read it.
+fn column(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(c) => column(&c.expr),
+        _ => matches!(e, Expr::Column(_)),
+    }
+}
+
+/// A value written down, and no NULL.
+fn known(e: &Expr) -> bool { matches!(e, Expr::Literal(v, _) if !v.is_null()) }
+
+/// `e` as the call that refuses, where it is a constant's arithmetic past its type; None otherwise.
 pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if !arithmetic(e) {
         return None; // (every expression of a plan that has one comes here: a `/` of two constants is no overflow)
     }
     let t = e.get_type(schema).ok()?;
+    let value = |x: &Expr| crate::optimize::constant_over(x, schema);
+    if let (DataType::Decimal128(38, _), Expr::BinaryExpr(b)) = (&t, e) {
+        let (l, r) = (ColumnarValue::Scalar(value(&b.left)?), ColumnarValue::Scalar(value(&b.right)?));
+        let answer = match b.op {
+            Operator::Plus => apply(&l, &r, numeric::add),
+            Operator::Minus => apply(&l, &r, numeric::sub),
+            _ => apply(&l, &r, numeric::mul),
+        };
+        return if digits_fit(&answer.ok()?) { None } else { refusal(TOO_WIDE.into(), &t) }; // (arrow refuses one past an i128)
+    }
     let (lo, hi) = bounds(&t)?;
-    let value = |x: &Expr| crate::optimize::constant(x).and_then(|v| whole(&v));
+    let value = |x: &Expr| value(x).and_then(|v| whole(&v));
     let (answer, text) = match e {
         Expr::BinaryExpr(b) => {
             let (l, r) = (value(&b.left)?, value(&b.right)?);
@@ -665,8 +739,12 @@ pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if (lo..=hi).contains(&answer) {
         return None;
     }
-    let why = format!("{} out of range: {text}", crate::type_names::name(&t));
-    let null = ScalarValue::try_from(&t).ok()?;
+    refusal(format!("{} out of range: {text}", crate::type_names::name(&t)), &t)
+}
+
+/// The call that refuses with `why` in the place of a value of type `t`.
+fn refusal(why: String, t: &DataType) -> Option<Expr> {
+    let null = ScalarValue::try_from(t).ok()?;
     let call = ScalarUDF::new_from_impl(Overflowed(Signature::any(2, Volatility::Volatile)));
     Some(Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(call), vec![Expr::Literal(ScalarValue::Utf8(Some(why)), None), Expr::Literal(null, None)])))
 }
@@ -730,7 +808,9 @@ impl ScalarUDFImpl for Overflowed {
 
 /// `sum`, a sum (DataFusion's, or `fsum`'s, which adds DOUBLEs as DataFusion's adds the rest), named `name`, with a
 /// BIGINT's and a UBIGINT's sum checked, `sum(DISTINCT …)`'s too: past its range it refuses (22003) in `words` (a
-/// UBIGINT's in its own), where DataFusion's wraps round. A DOUBLE's, a DECIMAL's and an interval's are `sum`'s own.
+/// UBIGINT's in its own), where DataFusion's wraps round. A DECIMAL(38, s)'s sum is checked too (`decimal_sums`: past 38 digits
+/// it refuses), and so is its `sum(DISTINCT …)`. A DECIMAL of fewer digits would need 10^10 rows to pass its digits, so it stays
+/// DataFusion's, as does a DOUBLE's and an interval's, and an Arrow Decimal32 or Decimal64 (which no table holds).
 pub fn sum(name: &'static str, words: &'static str, sum: AggregateUDF) -> AggregateUDF {
     AggregateUDF::new_from_impl(CheckedSum { name, words, sum })
 }
@@ -742,15 +822,31 @@ struct CheckedSum {
     sum: AggregateUDF,
 }
 
-impl CheckedSum {
-    /// Whether a sum of this type is checked here: a BIGINT's or a UBIGINT's (each integer is summed as one).
-    fn checked(args: &AccumulatorArgs) -> bool {
-        !args.is_distinct && matches!(args.return_field.data_type(), DataType::Int64 | DataType::UInt64)
+/// Which sum an answer's type asks for: a BIGINT's or a UBIGINT's (each integer is summed as one), a DECIMAL(38, s)'s
+/// (`decimal_sums`), the `sum(DISTINCT …)` of either, or DataFusion's own. (A lone DISTINCT is planned as a sum over a GROUP BY;
+/// `Distinct` is one beside another DISTINCT, or in a window's frame.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Integers,
+    Decimals,
+    Distinct,
+    Other,
+}
+
+fn which(args: &AccumulatorArgs) -> Which {
+    match (args.is_distinct, args.return_field.data_type()) {
+        (false, DataType::Int64 | DataType::UInt64) => Which::Integers,
+        (false, DataType::Decimal128(38, _)) => Which::Decimals,
+        (true, DataType::Int64 | DataType::UInt64 | DataType::Decimal128(38, _)) => Which::Distinct,
+        _ => Which::Other,
     }
-    /// Whether a `sum(DISTINCT …)` is checked here (`Distinct`): a BIGINT's or a UBIGINT's. A lone one is planned as a sum
-    /// over a GROUP BY (`Total`); this is one beside another DISTINCT, or in a window's frame. (Its state is DataFusion's: the values.)
-    fn distinct(args: &AccumulatorArgs) -> bool {
-        args.is_distinct && matches!(args.return_field.data_type(), DataType::Int64 | DataType::UInt64)
+}
+
+/// The scale of a DECIMAL's type (a DECIMAL(38, s) answer's s).
+fn scale_of(t: &DataType) -> i8 {
+    match t {
+        DataType::Decimal128(_, s) => *s,
+        _ => 0,
     }
 }
 
@@ -774,26 +870,32 @@ impl AggregateUDFImpl for CheckedSum {
         }
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        match Self::checked(&args) {
-            true => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
-            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
-            false => self.sum.inner().accumulator(args),
+        match which(&args) {
+            Which::Integers => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+            Which::Decimals => Ok(Box::new(decimal_sums::Total::new(scale_of(args.return_field.data_type())))),
+            Which::Distinct => Ok(Box::new(Distinct::new(self.words, args.return_field.data_type().clone()))),
+            Which::Other => self.sum.inner().accumulator(args),
         }
     }
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
         self.sum.inner().groups_accumulator_supported(args)
     }
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
-        match Self::checked(&args) {
-            true => Ok(Box::new(Sums { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
-            false => self.sum.inner().create_groups_accumulator(args),
+        match which(&args) {
+            Which::Integers => Ok(Box::new(Sums { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+            Which::Decimals => {
+                let scale = scale_of(args.return_field.data_type());
+                Ok(Box::new(decimal_sums::Groups::new(self.sum.inner().create_groups_accumulator(args)?, scale)))
+            }
+            Which::Distinct | Which::Other => self.sum.inner().create_groups_accumulator(args),
         }
     }
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        match Self::checked(&args) {
-            true => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
-            false if Self::distinct(&args) => Ok(Box::new(Distinct { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
-            false => self.sum.inner().create_sliding_accumulator(args),
+        match which(&args) {
+            Which::Integers => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+            Which::Decimals => Ok(Box::new(decimal_sums::Total::new(scale_of(args.return_field.data_type())))),
+            Which::Distinct => Ok(Box::new(Distinct::new(self.words, args.return_field.data_type().clone()))),
+            Which::Other => self.sum.inner().create_sliding_accumulator(args),
         }
     }
     fn reverse_expr(&self) -> ReversedUDAF {
@@ -823,7 +925,7 @@ const WIDE: DataType = DataType::Decimal128(38, 0);
 /// A UBIGINT sum past its range refuses in these words (the way out is a cast).
 const UBIGINT_WORDS: &str = "ubigint out of range: a sum past a ubigint (cast its values to DECIMAL(38, 0) to sum past it)";
 
-fn over(words: &'static str) -> datafusion::error::DataFusionError {
+pub(crate) fn over(words: &'static str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("22003", words))
 }
 
@@ -842,9 +944,8 @@ fn sum_scalar(unsigned: bool, words: &'static str, sum: Option<i128>) -> Result<
     }
 }
 
-/// A BIGINT's values, or partial sums' (`WIDE`), each with whether it is there (not NULL, and kept by the filter).
 /// The rows of `xs` that count, as one bitmap: valid, and kept by `filter` where there is one (a NULL there keeps none).
-fn counted(xs: &dyn Array, filter: Option<&BooleanArray>) -> BooleanBuffer {
+pub(crate) fn counted(xs: &dyn Array, filter: Option<&BooleanArray>) -> BooleanBuffer {
     let filter = filter.map(|f| match f.nulls() {
         Some(n) => f.values() & n.inner(),
         None => f.values().clone(),
@@ -857,6 +958,7 @@ fn counted(xs: &dyn Array, filter: Option<&BooleanArray>) -> BooleanBuffer {
     }
 }
 
+/// A BIGINT's values, or partial sums' (`WIDE`), each with whether it is there (not NULL, and kept by the filter).
 fn each<'a, T: ArrowPrimitiveType>(xs: &'a PrimitiveArray<T>, filter: Option<&'a BooleanArray>) -> impl Iterator<Item = Option<i128>> + 'a
 where
     T::Native: Into<i128>,
@@ -925,20 +1027,36 @@ impl Accumulator for Total {
     }
 }
 
-/// A `sum(DISTINCT …)` of BIGINTs or UBIGINTs (one, or a window's frame): each distinct value with how many rows hold it,
-/// so a row leaving the frame takes its value out only with its last, and their sum in 128 bits as `Total`'s.
-#[derive(Debug, Default)]
+/// A `sum(DISTINCT …)` of BIGINTs, UBIGINTs or DECIMAL(38, s)s (one, or a window's frame): each distinct value with how many rows
+/// hold it, so a row leaving the frame takes its value out only with its last, and their sum in 256 bits. `typ` is the answer's type.
+#[derive(Debug)]
 struct Distinct {
     words: &'static str,
-    unsigned: bool,
+    typ: DataType,
     held: std::collections::HashMap<i128, usize>,
-    sum: i128,
+    sum: i256,
 }
 
-/// A batch's values, a UBIGINT's or a BIGINT's, as 128 bits (NULLs left out).
+impl Distinct {
+    fn new(words: &'static str, typ: DataType) -> Self {
+        Distinct { words, typ, held: Default::default(), sum: i256::ZERO }
+    }
+    /// The answer as its scalar, NULL for `None`: a DECIMAL(38, s)'s checked (`decimal_sums::answer`), a BIGINT's or a UBIGINT's
+    /// refused past its range.
+    fn scalar(&self, sum: Option<i256>) -> Result<ScalarValue> {
+        if let DataType::Decimal128(38, scale) = self.typ {
+            return Ok(ScalarValue::Decimal128(sum.map(decimal_sums::answer).transpose()?, 38, scale));
+        }
+        let unsigned = self.typ == DataType::UInt64;
+        sum_scalar(unsigned, self.words, sum.map(|s| s.to_i128().ok_or_else(|| over_for(unsigned, self.words))).transpose()?)
+    }
+}
+
+/// A batch's values, BIGINTs, UBIGINTs or DECIMALs, as 128 bits (NULLs left out).
 fn wide_values(xs: &ArrayRef) -> Vec<i128> {
     match xs.data_type() {
         DataType::UInt64 => xs.as_primitive::<UInt64Type>().iter().flatten().map(i128::from).collect(),
+        DataType::Decimal128(..) => xs.as_primitive::<Decimal128Type>().iter().flatten().collect(),
         _ => xs.as_primitive::<Int64Type>().iter().flatten().map(i128::from).collect(),
     }
 }
@@ -948,7 +1066,7 @@ impl Accumulator for Distinct {
         for x in wide_values(&values[0]) {
             let n = self.held.entry(x).or_default();
             if *n == 0 {
-                self.sum += x;
+                self.sum += i256::from_i128(x);
             }
             *n += 1;
         }
@@ -966,7 +1084,7 @@ impl Accumulator for Distinct {
                 *n.get_mut() -= 1;
                 if *n.get() == 0 {
                     n.remove();
-                    self.sum -= x;
+                    self.sum -= i256::from_i128(x);
                 }
             }
         }
@@ -976,18 +1094,11 @@ impl Accumulator for Distinct {
         true
     }
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let values = self.held.keys().map(|x| sum_scalar(self.unsigned, self.words, Some(*x))).collect::<Result<Vec<ScalarValue>>>()?;
-        let typ = match self.unsigned {
-            true => DataType::UInt64,
-            false => DataType::Int64,
-        };
-        Ok(vec![ScalarValue::List(ScalarValue::new_list(&values, &typ, true))])
+        let values = self.held.keys().map(|x| self.scalar(Some(i256::from_i128(*x)))).collect::<Result<Vec<ScalarValue>>>()?;
+        Ok(vec![ScalarValue::List(ScalarValue::new_list(&values, &self.typ, true))])
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        match self.held.is_empty() {
-            true => sum_scalar(self.unsigned, self.words, None),
-            false => sum_scalar(self.unsigned, self.words, Some(self.sum)),
-        }
+        self.scalar((!self.held.is_empty()).then_some(self.sum))
     }
     fn size(&self) -> usize {
         size_of::<Self>() + self.held.capacity() * size_of::<(i128, usize)>()
@@ -1142,7 +1253,7 @@ impl GroupsAccumulator for Sums {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::execution::SessionStateBuilder;
@@ -1154,10 +1265,38 @@ mod tests {
     }
 
     /// `sql`'s rows, each its columns' text joined by commas (`NULL` for a NULL).
-    async fn rows(ctx: &SessionContext, sql: &str) -> anyhow::Result<Vec<String>> {
+    pub(crate) async fn rows(ctx: &SessionContext, sql: &str) -> anyhow::Result<Vec<String>> {
         let batches = crate::engine::sql(ctx, sql).await?.collect().await?;
         let text = |c: &dyn datafusion::arrow::array::Array, r| if c.is_null(r) { "NULL".to_string() } else { array_value_to_string(c, r).unwrap() };
         Ok(batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| b.columns().iter().map(|c| text(c.as_ref(), r)).collect::<Vec<_>>().join(","))).collect())
+    }
+
+    /// A CASE or a COALESCE that asks each row is no constant, and isn't simplified to see whether it is, once for each `+` of a
+    /// long sum; one whose answer may be known before a row is read is.
+    #[test]
+    fn only_what_may_be_a_constant_is_looked_at() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::common::ScalarValue;
+        use datafusion::functions::core::expr_fn::coalesce;
+        use datafusion::logical_expr::Expr;
+        use datafusion::prelude::{cast, col, in_list, lit, when};
+        let picks = |w: Expr| when(w, lit(1i64)).otherwise(col("b")).unwrap();
+        let null = || lit(ScalarValue::Int64(None));
+        for (e, may) in [
+            (picks(col("a").eq(lit(3i64))), false),
+            (picks(cast(col("a"), DataType::Int64).gt(lit(3i64)).and(lit(5i64).not_eq(col("b")))), false),
+            (picks(in_list(col("a"), vec![lit(3i64), lit(4i64)], false)), false),
+            (coalesce(vec![col("a"), lit(0i64)]), false),
+            (col("a"), false),
+            (picks(lit(true)), true),
+            (picks(col("a").is_null()), true), // (never so of a NOT NULL column)
+            (picks(col("a").eq(null())), true),
+            (coalesce(vec![null(), lit(5i64), col("a")]), true),
+            (lit(3i64), true),
+        ] {
+            assert_eq!(super::settled(&e), may, "{e}");
+            assert_eq!(super::arithmetic(&(e.clone() + lit(1i64))), may, "{e} + 1");
+        }
     }
 
     /// Past a whole number's range, `+`, `-`, `*` and a sum's answer refuse (22003), where DataFusion's wrapped round: in each node

@@ -1,0 +1,121 @@
+# Each group's first row (row_number() … = 1), and each group's lists in an order: what Postgres 16 answers
+statement ok
+CREATE TABLE seen (id INT PRIMARY KEY, device TEXT, zone INT, at TIMESTAMP, note TEXT)
+
+statement ok
+INSERT INTO seen SELECT i, CASE WHEN i % 41 = 0 THEN NULL ELSE 'device ' || (i * 7919) % 173 END, i % 5, CASE WHEN i % 29 = 0 THEN NULL ELSE TIMESTAMP '2024-01-01' + ((i * 104729) % 9973) * INTERVAL '1 minute' END, 'a longer note of row ' || i FROM generate_series(1, 20000) AS s(i)
+
+# each device's newest row, whatever the memory and the partitions that read them
+query IITT
+SELECT count(*), sum(id), min(note), max(at) FROM (SELECT *, row_number() OVER (PARTITION BY device ORDER BY at DESC NULLS LAST, id) AS n FROM seen) q WHERE n = 1
+----
+174 1700306 a longer note of row 10358 2024-01-07T22:12:00
+
+query TTIT
+SELECT device, at, id, note FROM (SELECT *, row_number() OVER (PARTITION BY device ORDER BY at DESC NULLS LAST, id) AS n FROM seen) q WHERE n = 1 ORDER BY device NULLS FIRST LIMIT 4
+----
+NULL 2024-01-07T21:59:00 4387 a longer note of row 4387
+device 0 2024-01-07T20:56:00 9169 a longer note of row 9169
+device 1 2024-01-07T21:25:00 794 a longer note of row 794
+device 10 2024-01-07T21:26:00 1193 a longer note of row 1193
+
+# other spellings, other conditions beside the first row's
+query II
+SELECT id, zone FROM (SELECT *, row_number() OVER (PARTITION BY zone, device IS NULL ORDER BY at NULLS FIRST, id DESC) AS n FROM seen) q WHERE n < 2 AND zone <> 3 ORDER BY id
+----
+15457 2
+16646 1
+17835 0
+19024 4
+19865 0
+19894 4
+19952 2
+19981 1
+
+query II
+SELECT count(*), sum(id) FROM (SELECT id, row_number() OVER (PARTITION BY id % 15000 ORDER BY note) AS n FROM seen) q WHERE 1 >= n
+----
+15000 176617500
+
+query II
+SELECT count(*), sum(id) FROM (SELECT id, row_number() OVER (PARTITION BY device, zone ORDER BY at, id) AS n FROM seen) q WHERE n = 2
+----
+870 11193185
+
+# lists and texts in an order, of groups of many rows, beside aggregates of none
+query ITII
+SELECT zone, string_agg(id::text, ',' ORDER BY at DESC NULLS LAST, id) FILTER (WHERE id % 1000 = 7) AS ids, count(*) AS n, (array_agg(id ORDER BY at DESC NULLS LAST, id))[1] AS newest FROM seen GROUP BY zone ORDER BY zone
+----
+0 NULL 4000 9175
+1 NULL 4000 8776
+2 17007,13007,9007,5007,1007,16007,12007,8007,4007,7,19007,15007,11007,7007,3007,18007,10007,6007,2007,14007 4000 19547
+3 NULL 4000 19148
+4 NULL 4000 9574
+
+query II
+SELECT count(*), sum(length(l)) FROM (SELECT string_agg(id::text, ',' ORDER BY at DESC NULLS LAST, id) AS l FROM seen GROUP BY device) q
+----
+174 108720
+
+query T
+SELECT md5(string_agg(l, ';' ORDER BY l)) FROM (SELECT string_agg(id::text, ',' ORDER BY at NULLS FIRST, id DESC) AS l FROM seen GROUP BY device, zone) q
+----
+4080695fdbcdd659a6d5ea64e7029bf5
+
+# (a zero has one sign in a group, NaN is one value, NULLs are one group)
+query RI
+SELECT f, n FROM (SELECT f, n, row_number() OVER (PARTITION BY f ORDER BY n) AS r FROM (VALUES (0.0::float8, 1), ('-0.0'::float8, 2), ('NaN'::float8, 3), ('NaN'::float8, 4), (NULL, 5), (NULL, 6)) t(f, n)) q WHERE r = 1 ORDER BY n
+----
+0 1
+NaN 3
+NULL 5
+
+query IR
+SELECT k, f FROM (SELECT k, f, row_number() OVER (PARTITION BY k ORDER BY f DESC) AS r FROM (VALUES (1, 1.5::float8), (1, 'NaN'::float8), (2, '-Infinity'::float8), (2, -3), (3, NULL), (3, 4)) t(k, f)) q WHERE r = 1 ORDER BY k
+----
+1 NaN
+2 -3
+3 NULL
+
+# groups told apart by where their NULLs are, a float's -0.0 in 0.0's group, and a group drawn once for each row
+statement ok
+CREATE TABLE nk (a INT, b INT, c INT, v INT)
+
+statement ok
+INSERT INTO nk VALUES (1, 5, NULL, 1), (1, NULL, 5, 2), (2, 7, 7, 3), (1, 5, NULL, 4)
+
+query I
+SELECT v FROM nk QUALIFY row_number() OVER (PARTITION BY a, b, c ORDER BY v) = 1 ORDER BY v
+----
+1
+2
+3
+
+query I
+SELECT v FROM (SELECT DISTINCT ON (a, b, c) a, b, c, v FROM nk ORDER BY a, b, c, v DESC) q ORDER BY v
+----
+2
+3
+4
+
+query TT
+SELECT array_agg(v ORDER BY v), string_agg(v::text, '-' ORDER BY v) FROM (VALUES (0.0::float8, 1), ('-0.0'::float8, 2), (0.0::float8, 3)) t(f, v) GROUP BY f
+----
+[1, 2, 3] 1-2-3
+
+query II
+SELECT count(*) / 4, sum(len(l)) FROM (SELECT floor(random() * 3) AS g, array_agg(v ORDER BY v) AS l FROM generate_series(1, 1000) t(v) GROUP BY 1) q
+----
+0 1000
+
+# a join's keys reach the rows under each group's first
+query II
+SELECT count(*), sum(s.id) FROM (VALUES ('device 7'), ('device 9'), ('no such')) w(device) JOIN (SELECT DISTINCT ON (device) * FROM seen ORDER BY device, at DESC NULLS LAST, id) s USING (device)
+----
+2 26717
+
+statement ok
+DROP TABLE nk
+
+statement ok
+DROP TABLE seen

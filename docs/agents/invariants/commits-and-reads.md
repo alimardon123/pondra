@@ -283,7 +283,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the log, so all that snapshot holds is in it, and lays the files since over the snapshot, in order, up to the last that landed: that one is the mark. That is exact because a log file holds
    whole values and deletes only (a merge is refused). A put that answered an error may have landed all the same, so no snapshot is written until a later file lands (`Put::sure`).
    One is due once 32 log files came since the last (3 s after the last try at the soonest, and five times what it took), a minute after the last while the catalog changes, and at a clean stop; it has a loop of
-   its own (`node.rs`). A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
+   its own (`node.rs`). Its mark is a file that holds a commit, which the next one-off writer goes on from (562): where the log ends with the store's own fence, the last commit's record is written once more first, and a
+   leader whose log has a file since its last snapshot takes one though no commit came (ADR-113). A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
    log at once (`kv::slate::log_files`), then reads the newest and the WAL files after its mark (`log_after`) side by side, and lays their changes over it. With no snapshot listed it lays the whole log
    over nothing, if that starts at file 1 (the first writer's fence, which the collector never takes).
    The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered
@@ -334,14 +335,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything
    else (killed, an older release's empty `left`, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which
    was cut off would write next, so the collector must never take fences (`slate::collector`). A log file is the lake's last number + 1, written if absent, whatever
-   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 32 files (looked at after its last commit, `Catalog::checkpoint_last`), or for a CHECKPOINT, it changes to the whole store for good.
+   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 256 files, or 4 MB of its own log files (`FOLD`, `FOLD_BYTES`; looked at after its last commit, `Catalog::checkpoint_last`), or for a CHECKPOINT, it changes to the whole store for good.
    Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_one_off_writer_after_a_killed_node_opens_the_store_whole`,
    `one_off_writers_fold_the_log_now_and_then`, `one_off_writes_at_the_same_moment_each_land_once`, `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `a_view_is_gone_on_from_only_where_the_leader_before_says_its_log_ends`,
    `a_one_off_writer_commits_by_the_log_and_reads_what_a_model_holds`, `the_collector_keeps_every_fence`.
 563. **Every leader starts on the catalog's log, and opens the store whole only where a follower or a long log needs it** (`kv::claimed`,
    `Cluster::join`, `write::lead`, `backup::take_here`, `Lake::open_as`, `Lake::leave`, `Catalog::tend`, `Catalog::followed`, ADR-096). A node that may lead reads
    the view beside its claim (`kv::claimed`) and takes it with the term where it is `proven`, as a one-off writer does (562), so its start asks no store's manifest.
-   It opens the store whole once its log passes a multiple of 32 files (`tend`, or `Catalog::checkpoint_last` as a short program stops), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
+   It opens the store whole once its log passes a multiple of 256 files, or 4 MB of its own (`tend`, or `Catalog::checkpoint_last` as a short program stops), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
    and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop is `Lake::leave`: the snapshot, the close, and `left` with the log's end when the close returned in time; `left` goes out beside a
    snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.
@@ -358,7 +359,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `every_type_comes_back_as_it_was`, `a_wrong_mark_is_an_error` (catalog/src/packed_rows.rs), `packed_rows_come_back_from_the_log` (catalog/src/log.rs).
 565. **A program of one statement that writes rows takes no term where the lake was left whole: all it commits is one file of the log** (`cluster::alone`, `unled.rs`,
    `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). Whether the next term is still nobody's is asked after the snapshots and the log's files are listed (`kv::view_then`), so a leader whose file or snapshot it saw is seen. It claims all the same
-   where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 32, the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
+   where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 256, the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
    statement runs again with its job. So a leader that lives answers nobody before a file of its own is in the log (`Catalog::begin`). A statement that runs for 5 s, and a file that goes out 40 s after the look, claim the next term first
    (`Unled::lead`), and an answer 50 s after the look is not believed: the collector leaves a bucket's log files a minute (`slate::collector_of`), whatever `PONDRA_GC_SECS` says.
    A writer with a term asks before and after its first file too, once its look is as old (`unled::Gate`, `First::holds`): the number may have been a one-off writer's file that the next leader folded and deleted.
@@ -372,12 +373,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under `/cluster/`. A read is current only if the log's next file isn't there (`Unled::current`) and the look is young: otherwise the node starts again in place, and claims as it starts (`Options::late` is for a node's first start alone).
    The log writer lets one file of such a node out and claims before the next (`Unled::before_a_file`), so a new path that writes needs no thought; one that needs a leader and writes nothing (a new kind of request, a loop) waits for
    `Unled::leads` or begins in `late::lead`. A claim first waits for the node's own files to land.
+   The log's next file is another writer's only once its put's name says so (`Unled::next`, `kv::put_as`): one whose answer was lost is this node's own, there all the same. Taken for another's, it started the node again, and the write in it was
+   answered 57P03, which a client sends again. Every put of a log file asks the same as it is refused (`slate::put_log`), so what counts the files (`slate::Put`) knows of it too.
    Tests: `a_program_that_opens_a_lake_and_reads_takes_no_term`, `a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second`, `a_program_leads_after_five_seconds_and_what_needs_a_leader_leads_first`,
    `a_program_that_reads_after_others_wrote_reads_their_rows`, `a_program_that_slept_reads_what_others_wrote_and_folded`, `three_nodes_that_start_at_once_over_a_lake_left_whole_each_write_once`,
-   `a_program_that_ends_while_another_leads_leaves_that_ones_term`.
+   `a_program_that_ends_while_another_leads_leaves_that_ones_term`, `a_program_whose_first_writes_answer_is_lost_knows_its_own_file`.
 570. **A node that reads a lake by the bucket alone holds its catalog in memory and follows the log** (`slate::log_reader`, ADR-106): a `--reader` with nobody to stream from, any node with that lake attached. A look is one GET of
    the log's next file. "Not there" is proof of nothing new for 30 s after a listing was sent (`log_reader::FRESH`), as the collector leaves a bucket's log files a minute; both come from `slate::LOG_KEPT`, never made
    shorter while a lake has such readers. Past it the look lists from the last file it read, which must be there with the same ETag, and the numbers must run on from it; anything else and the state is read again from the
    snapshot, or from the store's files. `Kv::ahead` is a look now, not a wait for the poll; callers who wait share one. As a lake is opened, a snapshot over 16 MB (or none) with a store over
    64 MB is read by SlateDB's reader as before; a held state is read again whatever its size, or its reader would stay on it.
-   Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, and the tests of `log_reader.rs`.
+   A guest beside a server opens the same view (`snapshot::opened`, `log_reader::over`), follows the log from there (`Catalog::follow`, `Kv::poll`), and takes the server's stream over it (ADR-115). As it stops, its own lines alone go out as
+   `later`, answered once queued (`log::later_ok`, `log::answer_flush`): one row for any other table in the flush, and it waits for its commit.
+   Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, `a_guest_beside_a_leader_reads_its_snapshot_and_log_not_the_stores_files`,
+   `a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them`, `a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit`, and the tests of `log_reader.rs`.

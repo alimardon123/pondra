@@ -7,6 +7,7 @@
 //! repetition takes more and a reluctant one fewer; the first alternative before the next), one thread per state per
 //! row. So a partition takes time in proportion to its rows, and the match is the one the standard asks for.
 
+use crate::checked::MOST;
 use crate::codes::coded;
 use crate::fsum;
 use anyhow::{anyhow, bail, Context, Result};
@@ -515,7 +516,7 @@ fn num_add(acc: Option<Num>, v: &ScalarValue) -> Result<Num> {
         (None, ScalarValue::UInt64(Some(x))) => Num::Uint(*x),
         (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.checked_add(*x).ok_or_else(|| coded("22003", "ubigint out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(*x),
-        (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.checked_add(*x).ok_or_else(|| coded("22003", "numeric out of range: a MATCH_RECOGNIZE sum"))?),
+        (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.checked_add(*x).filter(|v| v.unsigned_abs() < MOST).ok_or_else(|| coded("22003", "numeric out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Float64(Some(x))) => float_add(0.0, 0.0, *x),
         (Some(Num::Float(h, l)), ScalarValue::Float64(Some(x))) => float_add(f64::from_bits(h), f64::from_bits(l), *x),
         _ => bail!("MATCH_RECOGNIZE: a sum of {v} doesn't add to the sum so far"),

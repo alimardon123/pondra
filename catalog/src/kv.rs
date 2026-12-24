@@ -24,6 +24,16 @@ pub(crate) const WAL: &str = "catalog/wal";
 /// The path of the log's file `id`: `catalog/wal/{id:020}.sst`.
 pub(crate) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
 
+/// The attribute SlateDB names each of its puts by, the same at every try of it.
+pub(crate) const PUT_NAME: object_store::Attribute = object_store::Attribute::Metadata(std::borrow::Cow::Borrowed("slatedbputid"));
+
+/// The object at `at` when the put named `name` made it, None when another did. A try whose answer was lost may have made its file, and
+/// the next is then refused as one that met another's: this tells them apart, as SlateDB does.
+pub(crate) async fn put_as(store: &crate::store::Store, at: &object_store::path::Path, name: &str) -> object_store::Result<Option<object_store::ObjectMeta>> {
+    let there = store.get_opts(at, object_store::GetOptions { head: true, ..Default::default() }).await?;
+    Ok(there.attributes.get(&PUT_NAME).is_some_and(|n| n.as_ref() == name).then_some(there.meta))
+}
+
 /// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
 /// in `DEFAULT`'s. Another store is a file of `kv/` that implements `Kv`, and a line here: nothing else in the catalog
 /// names a store (l1-wip/catalog-plan.md, piece 1b).
@@ -166,6 +176,9 @@ pub trait Kv: crate::ledger::Charged {
     /// too, and answers from there until the store's own files say as much. What a node asks for when it can't wait for its leader to
     /// fold the log. Nothing for any other store, whose view has the log, or where the log can't be read so (`log_after`).
     async fn ahead(&self) -> Result<(), Error> { Ok(()) }
+    /// From here the view moves on by itself, looking every `every`: true, and it does so from this call on (a task, or the
+    /// store's own poll). False: it can't, and a reader asks for each look (`ahead`). The default: a store that moves only when asked.
+    fn poll(&self, _every: std::time::Duration) -> bool { false }
     /// The keys in `range`, in order, with their values; `remote` as for `get`.
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error>;
     /// The keys in `range` as `scan` reads them, for a read of most of the store at once (a node's catalog in memory as

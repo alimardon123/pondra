@@ -55,6 +55,10 @@ import http.client as http_client
 import argparse, atexit, glob as glob_, http.client, io, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
 import cover  # (tools/cover.py: what each section runs, for the impact map)
 
+# (PyIceberg 0.12 takes its signer off its S3 client and puts it back for each new thread that opens a file, and fsspec gives all threads one client: a request
+# of another thread in between goes out with no signature, and the bucket refuses it, 403. So its files are read and written by one thread: `remote_signed`.)
+os.environ.setdefault("PYICEBERG_MAX_WORKERS", "1")
+
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 A = None  # parsed args
 JSON = {"content-type": "application/json"}  # (a POST /sql of JSON: its statement and the values sent apart, `"params"`)

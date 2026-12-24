@@ -260,7 +260,7 @@ async fn commit(State(app): State<App>, who: Option<axum::Extension<crate::auth:
                 s.by = Some(by.clone()); // (a writer's rows are its own, whoever its flush says made them)
             }
         }
-        anyhow::Ok(Json(seq.submit(flush).await?))
+        anyhow::Ok(Json(crate::log::answer_flush(seq, flush).await?)) // (a flush its sender let go is answered once queued: `later`)
     }
     .await
     .map_err(|e| E(e).into_response())

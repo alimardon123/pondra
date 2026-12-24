@@ -3,6 +3,7 @@ use pondra_base::sorts::Sorts;
 use datafusion::arrow::datatypes::{i256, DataType, Field};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, NullEquality, Result, ScalarValue};
+use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::logical_expr::utils::{can_hash, conjunction, disjunction, find_valid_equijoin_key_pair, split_binary, split_conjunction};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
@@ -133,6 +134,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut() {
         match r.name() {
             "push_down_filter" => *r = Arc::new(crate::named_once::Filters(r.clone())), // (not into a `Once`: `named_once`)
+            "optimize_projections" => *r = Arc::new(crate::named_once::Columns(r.clone())), // (a `Once` cut for all its uses together)
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
             "push_down_leaf_projections" => *r = Arc::new(crate::apart::Leaves(r.clone())),
@@ -542,7 +544,7 @@ impl AnalyzerRule for Runnable {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
         if !unoptimized(config) {
             return Ok(plan);
         }
@@ -639,11 +641,22 @@ pub(crate) fn constant(e: &Expr) -> Option<ScalarValue> {
     if let Expr::Literal(v, _) = e {
         return Some(v.clone());
     }
-    if e.any_column_refs() || e.is_volatile() {
+    if e.any_column_refs() {
         return None;
     }
-    let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
-    match simplifier.simplify(e.clone()).ok()? {
+    value_in(e, SimplifyContext::builder().build())
+}
+
+/// `constant`, of an expression that may name `schema`'s columns and be none of their values: `CASE WHEN true THEN 1 ELSE a END`.
+pub(crate) fn constant_over(e: &Expr, schema: &DFSchema) -> Option<ScalarValue> {
+    constant(e).or_else(|| if e.any_column_refs() { value_in(e, SimplifyContext::builder().with_schema(Arc::new(schema.clone())).build()) } else { None })
+}
+
+fn value_in(e: &Expr, context: SimplifyContext) -> Option<ScalarValue> {
+    if e.is_volatile() {
+        return None;
+    }
+    match datafusion::optimizer::simplify_expressions::ExprSimplifier::new(context).simplify(e.clone()).ok()? {
         Expr::Literal(v, _) => Some(v),
         _ => None,
     }
@@ -2219,7 +2232,7 @@ impl PhysicalOptimizerRule for EarlyProbes {
 /// Whether a plan gives its first row only once it has read all its input: it groups, sorts or
 /// windows somewhere.
 fn waits(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    any_exec(plan, &mut |p| p.is::<AggregateExec>() || p.is::<SortExec>() || p.name() == "WindowAggExec")
+    any_exec(plan, &mut |p| p.is::<AggregateExec>() || p.is::<SortExec>() || matches!(p.name(), "FirstRowsExec" | "WindowAggExec"))
 }
 
 /// DataFusion's physical rules, with Pondra's placed where they work best.
@@ -2267,6 +2280,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(rules.iter().position(|r| r.name() == "PushdownSort").unwrap_or(rules.len()), Arc::new(crate::late_rows::LateRows)); // (before DataFusion's sort and dynamic filter pushdown: they then find its narrow top-N's scan)
     let requirements = rules.iter().position(|r| r.name() == "EnsureRequirements").unwrap_or(0);
     rules.insert(requirements + 1, looked(Arc::new(crate::kept_order::Undealt))); // (after: the exchanges it takes out are there)
+    rules.insert(requirements + 2, looked(Arc::new(crate::ordered_aggs::ListsInOrder))); // (after both: it takes the lists' sort and exchange in the other order)
+    rules.insert(requirements, looked(Arc::new(crate::first_rows::FirstRows))); // (before both, as the next: they put the exchange between its two steps, and the sorts it leaves to them)
     rules.insert(requirements, Arc::new(crate::held::HeldOnce)); // (before the exchanges: they then send each group's rows to one partition)
     rules.push(Arc::new(crate::held::LeanSorts)); // (a sort of strings hands up its own rows' strings: `held::LeanExec`)
     rules.push(Arc::new(crate::held::LeanBuilds)); // (and a join whose rows another join gathers; after it: below a lean sort nothing is asked)

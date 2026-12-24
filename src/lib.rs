@@ -128,6 +128,7 @@ mod asks;
 mod friendly;
 mod sort_names;
 mod mixed;
+mod moment_text; // (a column of timestamps or times written as text at once)
 mod meant;
 mod series_rows;
 mod matcher;
@@ -195,6 +196,7 @@ mod unnest_rows; // (a volatile item beside an unnest drawn for each row it make
 #[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod decimal_sums;
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
@@ -202,6 +204,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;
 mod true_orders;

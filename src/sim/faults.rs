@@ -66,7 +66,7 @@ pub struct Faults {
     freezes: Mutex<Vec<String>>,
     /// What it met, in order.
     met: Mutex<Vec<String>>,
-    /// The next call to this path goes, and its answer is lost (`lose_answer`).
+    /// The next call or create at this path goes, and its answer is lost (`lose_answer`).
     lost_path: Mutex<Option<String>>,
     /// How far away its bucket is: each call to it waits this long before it goes (`far`).
     far: Mutex<Duration>,
@@ -113,7 +113,8 @@ impl Faults {
     /// Calls of kind `op` meet `odds` from now on.
     pub fn set(&self, op: Op, odds: Odds) { lock(&self.odds).insert(op, odds); }
 
-    /// The answer of its next call to a member at `path` is lost: the call does what it asks there.
+    /// The answer of its next call to a member at `path` is lost: the call does what it asks there. So is that of its next create of an
+    /// object of the bucket whose path ends so.
     pub fn lose_answer(&self, path: &str) { *lock(&self.lost_path) = Some(path.to_string()); }
 
     /// Is the answer `lose_answer` named still to be lost: no call has gone to its path since?
@@ -229,7 +230,7 @@ impl Faults {
             lock(&self.trips).push((crate::clock::now(), format!("{op:?} {what}")));
             tokio::time::sleep(far).await; // (its round trip to the bucket: `far`)
         }
-        if op == Op::Call && lock(&self.lost_path).take_if(|path| what.to_string().ends_with(path.as_str())).is_some() {
+        if matches!(op, Op::Call | Op::Create) && lock(&self.lost_path).take_if(|path| what.to_string().ends_with(path.as_str())).is_some() {
             self.note(format!("{op:?} {what}: {:?}", Verdict::Lose));
             return Verdict::Lose;
         }
