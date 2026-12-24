@@ -174,6 +174,16 @@ fn made(stmts: &mut [Statement]) -> bool {
     changed
 }
 
+/// The name of an expression `e` whose text is `text`: that, or what a Postgres client expects of it (`sum`, `?column?`).
+fn name_of(e: &Expr, text: String) -> String {
+    #[cfg(feature = "lake")]
+    if crate::pg_catalog::spoken() {
+        return Some(crate::pg_names::colname(e)).filter(|name| !name.is_empty()).unwrap_or(text); // (none: one only its table tells)
+    }
+    let _ = e;
+    text
+}
+
 /// Gives each item its heading with an AS, where the plan would name it otherwise: an expression by its text, no two alike.
 fn named(items: &mut [SelectItem]) -> bool {
     let headings: Vec<Heading> = items.iter().map(heading).collect();
@@ -185,7 +195,7 @@ fn named(items: &mut [SelectItem]) -> bool {
     let mut changed = false;
     for (item, heading) in items.iter_mut().zip(headings) {
         let (SelectItem::UnnamedExpr(e), Heading::Text(text)) = (&*item, heading) else { continue };
-        let name = free(&text, &taken);
+        let name = free(&name_of(e, text), &taken);
         taken.insert(name.clone());
         if spreads(e) || name == "count(*)" {
             continue; // (a struct's `unnest` is its fields; the plan's own name for it)

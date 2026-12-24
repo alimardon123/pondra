@@ -69,7 +69,7 @@ fn is_columns(e: &Expr) -> bool { matches!(e, Expr::Function(f) if last(&f.name)
 pub const NAMELESS: &str = "?column?";
 
 /// The name of a SELECT item without an alias: Postgres's, `NAMELESS` when it has none.
-fn colname(e: &Expr) -> String {
+pub(crate) fn colname(e: &Expr) -> String {
     match figure(e) {
         (name, strength) if strength > 0 => name,
         _ => NAMELESS.into(),
