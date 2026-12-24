@@ -26,7 +26,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use datafusion::physical_plan::{replace_children_if_necessary, ExecutionPlan, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
@@ -201,7 +201,7 @@ fn unsorted_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>
         return sort.fetch().is_none().then(|| Arc::clone(sort.input()));
     }
     let picked = plan.downcast_ref::<ProjectionExec>()?;
-    Arc::clone(plan).with_new_children(vec![unsorted_rows(picked.input())?]).ok()
+    replace_children_if_necessary(Arc::clone(plan), vec![unsorted_rows(picked.input())?]).ok()
 }
 
 /// Whether a sort by `e` puts the rows a GROUP BY takes for one group together as equals: not where `e` draws anew each time it is
