@@ -535,7 +535,7 @@ def judge_misspelt(f):
     refused = f["refused"]
     yield refused is not None and "WITH (publish = 'delta')" in refused, f"settings= with a value SET refuses: {refused or 'accepted'}"
     said, made = f["address"]
-    yield said is not None and "http://localhost:8080" in said and "localhost:8080" not in made, f"a server's address with no http:// is no new lake: {said or 'opened'}, {made} there"
+    yield said is not None and "restarted" not in said and "http://localhost:8080" in said and "localhost:8080" not in made, f"a server's address with no http:// is no new lake: {said or 'opened'}, {made} there"
     yield f["shown"] == ["parquet", "check's"], f"settings= SETs the session's, as it opens: SHOW gives {f['shown']}"
 
 
@@ -607,7 +607,7 @@ def judge_js_reopen(f):
         f"the same lake again: one node ({f['shared']}), {f['same_count']} rows; closed, the other still answers: {f['left']} (2)"
     yield f["beside"] and f["other_one"] == 1, f"another lake while one is open: a node beside this process ({f['beside']}), answering"
     yield len(f["lakes"]) == 3 and f["open_to_others"] == [], f"each new lake's folder ({f['lakes']}) is its user's alone: open to others {f['open_to_others']}"
-    yield f["address"] is not None and "http://localhost:8080" in f["address"], f"a server's address with no http:// is no new lake: {f['address'] or 'opened'}"
+    yield f["address"] is not None and "restarted" not in f["address"] and "http://localhost:8080" in f["address"], f"a server's address with no http:// is no new lake: {f['address'] or 'opened'}"
     yield f["warned"] == ["pondra's open()"], f"open() warns that it goes at 1.0: {f['warned']}"
     misspelt, changed = f["misspelt"], f["changed"]
     # (the misspelt name holds "memory_gb" itself, so the nearest name is what is looked for, after "did you mean")
