@@ -25625,7 +25625,7 @@ def colnames():
             want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["1"], "SELECT 1, 1": ["1", "1_1"],
                     "SELECT a + b, sum(a) FROM t GROUP BY 1": ["a + b", "sum(a)"], "SELECT CASE WHEN a > 1 THEN b ELSE x END FROM t": ["CASE WHEN a > 1 THEN b ELSE x END"],
                     "SELECT 'x' || c, arr[1], a::text FROM t": ["'x' || c", "arr[1]", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"]}
-            got = {s: list(q(s)[0].keys()) for s in want}
+            got = {s: list(max(q(s), key=len).keys()) for s in want}  # (a JSON row leaves its NULLs out)
             if got != want:
                 info["HTTP names that differ"] = {"want": want, "got": got}
             return got == want
