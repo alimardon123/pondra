@@ -25,10 +25,12 @@ two rows of that comparison where Pondra was behind. The other was the peak memo
 3. **Only for a view that looks the other tables up**: a view of one table never reads its files again, and nothing is noted for it.
 4. **A fold reads a big log part in pieces of 8 MB** (`query::tail_stream`, `log::PartReader`), two ahead, where it read whole segments, two
    ahead (45 MB each, of a million line items). So the memory a fold holds doesn't grow with the appends' size.
-5. **`/append` reads its rows as they arrive** (`writer::Sent`, `log::SentReader`): each batch of an Arrow stream past 32 MB once its last byte is here,
-   and the batches joined a column at a time (`rules::fit::joined`). A smaller one is read whole, in one piece, as its rows are read where they lie. It had the whole request first, as it had arrived and in one piece, and
-   then its rows beside it: 330 of the 633 MB that a load's peak held. A second stream after the first's end mark, which was passed
-   over without a word, is refused. The rows are still checked together before the first goes in, which ADR-112 left the request whole for.
+5. **`/append` reads its rows as they arrive** (`writer::Sent`, `sent::SentReader`): each batch of an Arrow stream past 32 MB once its last byte
+   is here, its columns written once, in the place they stay (`sent::Growing`). The first 4 MB tell how long each column will be, against the size
+   the sender says, so it has that room from the start: never more than the body says it has, however well its first batches were packed. A
+   smaller body is read whole, in one piece, and its rows where they lie. A body was held twice, as it had arrived and in one piece, and then
+   its rows beside it: 330 of the 633 MB that a load's peak held. A second stream after the first's end mark, which was passed over without a
+   word, is refused. The rows are still checked together before the first goes in, which ADR-112 left the request whole for.
 
 A note is of the node that works the view's changes out: another node of a cluster, given the fold as a job, keeps what it reads itself, as
 before.
@@ -41,8 +43,10 @@ before.
 - *Noting the scans as they run.* A table that is empty when the others change is scanned by nobody: the load's last table is that.
 - *Fewer arenas, or freed pages given back sooner.* Half to three quarters of a load's peak is pages that the allocator keeps for ten seconds
   after they were freed. An arena for two cores took 0.1 GB off the peak, but TPC-DS's q67 and q70 were 10 and 15% slower by it (the least of
-  40 runs each; 12-24). Three seconds in place of ten took less off, for 1.7 million more page faults a load. What a load allocates is
-  where the rest is to be had.
+  40 runs each; 12-24). Three seconds in place of ten took less off, for 1.7 million more page faults a load. One arena for every buffer of
+  half a megabyte and up took a quarter off, but eight clients' queries at once took 5% more CPU: they wait for each other there.
+- *A request's batches joined at its end, a column at a time.* Every value was copied twice, and the pieces' memory stayed ten seconds in
+  the arena of each thread that had read a request: 160 MB of a million line items, in up to an arena a core.
 
 ## What it gives
 
@@ -53,8 +57,8 @@ The program before and after, on 4 cores and 16 GB, with TPC-H's rows at SF10 in
 | Changes of 0.1% right after a load of 30 million rows, Q5 kept | 0.51, 0.56, 0.40, 0.28, 0.20, then 0.12 s | 0.13 to 0.16 s, the first as the tenth |
 | CPU of the first | 1.4 s | 0.27 s |
 | The peak memory of that load and its changes | 1.8 GB | 2.7 GB |
-| 39 million rows loaded, both programs fed a request each in turns | 67.5 s of CPU | 63.0 s |
-| Their peak memory | 1,195 MB | 952 MB |
+| 39 million rows loaded, both programs fed a request each in turns, twice | 66.9 and 66.9 s of CPU | 64.8 and 54.1 s |
+| Their peak memory | 1,197 and 1,112 MB | 1,109 and 973 MB |
 | All of SF10 loaded, each alone, the peak of three runs | 1,369 to 1,444 MB | 1,136 to 1,305 MB |
 | SF1 loaded in two batches, Q5 kept, the peak of three runs | 1,399 to 1,479 MB | 1,314 to 1,411 MB |
 
