@@ -500,6 +500,13 @@ impl ScalarUDFImpl for ElementText {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement { self.found.placement(args) }
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // (an untyped NULL, which functions-json refuses, and no rows, which it can't take beside a constant document)
+        if args.args[0].data_type().is_null() {
+            return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
+        }
+        if args.number_rows == 0 && args.args.iter().any(|a| matches!(a, ColumnarValue::Array(_))) {
+            return Ok(ColumnarValue::Array(datafusion::arrow::array::new_empty_array(&DataType::Utf8)));
+        }
         args.args[1] = args.args[1].cast_to(&DataType::Int64, None)?;
         let (doc, index, n) = (args.args[0].clone(), args.args[1].clone(), args.number_rows);
         let found = self.found.invoke_with_args(args)?.cast_to(&DataType::Utf8, None)?;

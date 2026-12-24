@@ -748,7 +748,7 @@ async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Ta
 /// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
 /// (`point_first`, `point_in_txn`, `query`, `routines::one`): recognized here, read by `Lookup::rows`. In a transaction,
 /// the row as it has it (`txn::lookup_rows`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
-/// newest, its key's parameters from `params` (`Point::keys`). Of what `scope` may read (`serve::point`). None: SQL
+/// newest, its key's parameters from `params` (`Point::sought`). Of what `scope` may read (`serve::point`). None: SQL
 /// answers it. `sql`'s names are as the session's search path places them: a caller that hasn't placed them asks only
 /// with no path set (`point_first`).
 pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMap<String, serde_json::Value>, scope: &crate::rights::Scope) -> Result<Option<Lookup>> {
@@ -760,11 +760,11 @@ pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMa
         if crate::txn::gate(lake, sql).is_err() {
             return Ok(None);
         }
-        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys)| Lookup { point, by: By::Txn(keys) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
+        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys, checks)| Lookup { point, by: By::Txn(keys, checks) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
     }
     let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
-    let Some(keys) = point.keys(params) else { return Ok(None) };
-    Ok(Some(Lookup { point, by: By::Lake(keys.into_iter().map(|k| k.value).collect()) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)))
+    let Some(sought) = point.sought(params) else { return Ok(None) };
+    Ok(Some(Lookup { point, by: By::Lake(sought) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)))
 }
 
 /// A key lookup phase 0 recognized (`lookup`).
@@ -776,9 +776,9 @@ pub(crate) struct Lookup {
 /// Where its rows are read from.
 enum By {
     /// Outside a transaction: the lake's newest rows of these keys (`Point::rows`).
-    Lake(Vec<Vec<datafusion::scalar::ScalarValue>>),
-    /// In one: the keys as text, read as the transaction has them (`txn::lookup_rows`).
-    Txn(Vec<Vec<String>>),
+    Lake(crate::serve::Sought),
+    /// In one: the keys as text and what else their rows are to meet, read as the transaction has them (`txn::lookup_rows`).
+    Txn(Vec<Vec<String>>, Vec<crate::serve::Check>),
 }
 
 impl Lookup {
@@ -786,8 +786,8 @@ impl Lookup {
     /// snapshot).
     pub(crate) async fn rows(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
         match &self.by {
-            By::Lake(keys) => self.point.rows(lake, keys).await.map(Some),
-            By::Txn(keys) => crate::txn::lookup_rows(lake, &self.point, keys).await,
+            By::Lake(sought) => self.point.rows(lake, sought).await.map(Some),
+            By::Txn(keys, checks) => crate::txn::lookup_rows(lake, &self.point, keys, checks).await,
         }
     }
 
@@ -799,8 +799,8 @@ impl Lookup {
 
     fn keys(&self) -> usize {
         match &self.by {
-            By::Lake(keys) => keys.len(),
-            By::Txn(keys) => keys.len(),
+            By::Lake(sought) => sought.keys.len(),
+            By::Txn(keys, _) => keys.len(),
         }
     }
 }
@@ -2085,7 +2085,7 @@ mod tests {
         assert!(reads(&g));
         // (a quoted body: its quotes doubled, read, and doubled again)
         let h = read("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(x DIV 2 AS STRING) AS s'").expect("read");
-        assert!(h.starts_with("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(") && h.ends_with(" AS STRING) AS s'") && h.contains("pondra_truncate"), "{h}");
+        assert!(h.starts_with("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT spark_concat(''a'', CAST(") && h.ends_with(" AS STRING)) AS s'") && h.contains("pondra_truncate"), "{h}");
         assert!(reads(&h));
         // (Python's body is its own: as written)
         assert_eq!(read("CREATE FUNCTION p(x INT) RETURNS INT LANGUAGE python AS $$ return x // 2 $$"), None);
