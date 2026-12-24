@@ -444,3 +444,26 @@ SELECT x + 1 AS y FROM (SELECT unnest(l) AS x FROM (SELECT * FROM kl ORDER BY id
 4
 2
 3
+
+# Lists of rows that come sorted by their group: the groups come in the order asked for, either way.
+statement ok
+CREATE TABLE lo AS SELECT v, nullif(v % 50, 3) AS g FROM generate_series(1, 1000) s(v)
+
+query II
+SELECT g, (array_agg(v ORDER BY v DESC))[1] AS x FROM (SELECT * FROM lo ORDER BY g DESC, v LIMIT 800) q GROUP BY g ORDER BY g DESC LIMIT 4
+----
+NULL 953
+49 999
+48 998
+47 997
+
+query II
+SELECT g, (array_agg(v ORDER BY v DESC))[1] AS x FROM (SELECT * FROM lo ORDER BY g, v LIMIT 990) q GROUP BY g ORDER BY g OFFSET 46
+----
+47 997
+48 998
+49 999
+NULL 453
+
+statement ok
+DROP TABLE lo

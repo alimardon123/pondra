@@ -26,7 +26,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{replace_children_if_necessary, ExecutionPlan, PhysicalExpr};
+use datafusion::physical_plan::{replace_children_if_necessary, ExecutionPlan, ExecutionPlanProperties, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
@@ -181,9 +181,9 @@ impl PhysicalOptimizerRule for ListsInOrder {
 }
 
 /// Where `plan` is a GROUP BY's second step with such a list or text: its first step, the rows that has without the sort under
-/// it, and the exchange between the two.
+/// it, and the exchange between the two. Not one that hands its groups up in an order, as its rows came: a step above may count on it.
 fn in_two_steps(plan: &Arc<dyn ExecutionPlan>) -> Option<(&AggregateExec, Arc<dyn ExecutionPlan>, &RepartitionExec)> {
-    let last = plan.downcast_ref::<AggregateExec>().filter(|a| *a.mode() == AggregateMode::FinalPartitioned && a.limit_options().is_none())?;
+    let last = plan.downcast_ref::<AggregateExec>().filter(|a| *a.mode() == AggregateMode::FinalPartitioned && a.limit_options().is_none() && plan.output_ordering().is_none())?;
     let exchange = last.input().downcast_ref::<RepartitionExec>()?;
     let first = exchange.input().downcast_ref::<AggregateExec>().filter(|a| *a.mode() == AggregateMode::Partial && a.group_expr().is_single() && !a.group_expr().is_empty())?;
     let mut ordered = first.aggr_expr().iter().filter(|a| !a.order_bys().is_empty()).peekable();
@@ -281,6 +281,7 @@ mod tests {
             "SELECT g, array_agg(DISTINCT d ORDER BY d) FROM t GROUP BY g",
             "SELECT g, array_agg(v ORDER BY o, v), first_value(v ORDER BY v) FROM t GROUP BY g",
             "SELECT string_agg(v::text, ',' ORDER BY o, v) FROM t",
+            "SELECT g, array_agg(v ORDER BY v DESC) FROM (SELECT * FROM t ORDER BY g DESC, v LIMIT 15000) q GROUP BY g ORDER BY g DESC", // (sorted by group already)
         ] {
             let plan = crate::engine::sql(&ctx, sql).await.unwrap().create_physical_plan().await.unwrap();
             let plan = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
