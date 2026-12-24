@@ -351,6 +351,8 @@ impl Hot {
     }
 
     pub fn on(&self) -> bool { self.max > 0 }
+    /// Might a table of `bytes` in its files be held whole? (They decode to more: false says it isn't.)
+    pub(crate) fn may_hold(&self, bytes: u64) -> bool { bytes < self.max as u64 }
 
     /// Bytes held (with the estimate of a decode running now, and what the files being written keep), the most it may hold, and files being loaded (or waiting to be).
     pub fn usage(&self) -> (usize, usize, usize) {

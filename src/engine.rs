@@ -922,6 +922,12 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
                 _ => Err(refused),
             }
         }
+        // (a column beside a GROUP BY that a table's key tells: planned once more with each table's key told)
+        Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {
+            let mut told = state.clone();
+            told.register_relation_planner(Arc::new(crate::true_keys::Keyed::of(sql)))?;
+            Box::pin(told.statement_to_plan(whole(read().0)??)).await.map_err(|_| refused) // (the first refusal is the one given)
+        }
         // (a quoted number where a number belongs, `round(x, '2')`: written as a number, and planned once more: `quoted_numbers`)
         Err(refused) if crate::quoted_numbers::wanted(sql) => {
             let mut stmt = whole(read().0)??;

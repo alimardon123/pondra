@@ -132,8 +132,8 @@ impl By {
     }
 }
 
-/// `e`, a value two of which are one by a key, as that key.
-fn same_key(e: Expr, schema: &DFSchema) -> Result<Expr> {
+/// `e`, a value two of which are one by a key, as that key (`distinct`'s count of a JSONB's values).
+pub(crate) fn same_key(e: Expr, schema: &DFSchema) -> Result<Expr> {
     let by = field(&e, schema).map_or(By::Type, |f| By::of(&f, false));
     by.key(e)
 }

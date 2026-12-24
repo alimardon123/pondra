@@ -589,8 +589,8 @@ fn unbase64(s: &str) -> Option<Vec<u8>> {
 
 /// Spark's `try_element_at(collection, extraction)` as `spark_try_element_at`: of an array, the element at a 1-based index
 /// (a negative one counts from the end), NULL where there is none (0 and out of range); of a map, the value at the key, NULL
-/// when the key is absent. Simplified to DataFusion's `array_element`, and of a map to `map_extract` then `array_element`
-/// at 1 (which gives NULL for an empty list), as `DateField` is simplified to `date_part`. Spark's `element_at` is
+/// when the key is absent. Simplified to DataFusion's `array_element`, and of a map to `map_extract_value`
+/// (`duck_structs::map_value`), as `DateField` is simplified to `date_part`. Spark's `element_at` is
 /// `spark_element_at`, and its `a[i]` `spark_subscript` (an array's index from 0): each an error past an array's end (and
 /// at `element_at`'s 0), as Spark's in ANSI mode, its default (`SparkIndex`); of a map, the same lookup.
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -648,7 +648,7 @@ impl ScalarUDFImpl for TryElementAt {
         }
     }
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
-        datafusion::common::internal_err!("{} runs as array_element or map_extract, which it is simplified to", self.name)
+        datafusion::common::internal_err!("{} runs as array_element or map_extract_value, which it is simplified to", self.name)
     }
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> datafusion::common::Result<ExprSimplifyResult> {
         let short = &self.name["spark_".len()..];
@@ -665,8 +665,7 @@ impl ScalarUDFImpl for TryElementAt {
             }
             DataType::Map(entries, _) => {
                 let (key, _) = map_types(&entries).ok_or_else(|| datafusion::common::DataFusionError::Plan(format!("{short}: a map's entries are a struct of its key and value")))?;
-                let found = call(datafusion::functions_nested::map_extract::map_extract_udf(), vec![collection, cast(extraction, key)]);
-                call(element, vec![found, lit(1i64)]) // (the value at the key, or NULL from the empty list)
+                call(Arc::new(crate::duck_structs::map_value()), vec![collection, cast(extraction, key)])
             }
             _ => lit(ScalarValue::Null),
         }))

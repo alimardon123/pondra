@@ -42,7 +42,7 @@ pub struct Note {
     nodes: Option<u64>,
     plan: Option<String>,
     trace: Vec<Span>,
-    version: Option<u64>,
+    pub(crate) version: Option<u64>,
     plan_id: Option<String>,
     misestimate: Option<f64>,
     learned: Vec<crate::learned::Fact>,

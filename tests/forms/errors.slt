@@ -44,5 +44,5 @@ ALTER TABLE placed_key ADD COLUMN _reset BIGINT
 statement ok
 CREATE TABLE ep (day INT, v INT) WITH (partition_by = 'day')
 
-statement error 0A000
+statement ok
 ALTER TABLE ep ALTER COLUMN day TYPE BIGINT

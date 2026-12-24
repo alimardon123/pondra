@@ -574,14 +574,43 @@ impl AnalyzerRule for Runnable {
 /// it is that number at scale 0 (as a decimal of 38 digits or fewer, of 76, and past that a float
 /// read from its text). Done first, so WiderWins and type coercion see whole decimals.
 ///
+/// A cast to such a scale (`x::numeric(5,-1)`, to tens) is likewise the whole number it rounds to, a DECIMAL(6,0) (`whole_cast`).
+///
 /// The places of a `round(x, 2)` are written as the INTEGER that function reads, too (`places`).
 #[derive(Debug)]
 struct WholeLiterals;
 
-/// Whether an expression is a number with an exponent in it, or a `round` whose places aren't an INTEGER yet: `WholeLiterals`
-/// changes only a step holding one (its look (`looks_in`), and the rule's skip).
+/// Whether an expression is a number with an exponent in it, a cast to a negative scale, or a `round` whose places aren't an
+/// INTEGER yet: `WholeLiterals` changes only a step holding one (its look (`looks_in`), and the rule's skip).
 fn whole_at(e: &Expr) -> bool {
-    matches!(e, Expr::Literal(v, _) if whole(v).is_some()) || rounds_to(e).is_some()
+    matches!(e, Expr::Literal(v, _) if whole(v).is_some()) || cast_to(e).and_then(crate::type_names::whole_type).is_some() || rounds_to(e).is_some()
+}
+
+/// The type a CAST or a TRY_CAST gives.
+fn cast_to(e: &Expr) -> Option<&DataType> {
+    match e {
+        Expr::Cast(c) => Some(c.field.data_type()),
+        Expr::TryCast(c) => Some(c.field.data_type()),
+        _ => None,
+    }
+}
+
+/// Each cast of `e` to a negative scale cast on to `type_names::whole_type`; one that is already stays as it is.
+fn whole_casts(e: Expr) -> Result<Transformed<Expr>> {
+    let mut done = false; // (the next expression, the first under this one, is a cast whose whole one is above it)
+    expr_down(e, &mut |e| {
+        if std::mem::take(&mut done) {
+            return Ok(Transformed::no(e));
+        }
+        done = matches!(&e, Expr::Cast(c) if cast_to(&c.expr).and_then(crate::type_names::whole_type).is_some_and(|t| t == *c.field.data_type()));
+        Ok(match cast_to(&e).and_then(crate::type_names::whole_type) {
+            Some(t) => {
+                done = true;
+                Transformed::yes(datafusion::logical_expr::cast(e, t))
+            }
+            None => Transformed::no(e),
+        })
+    })
 }
 
 /// The places of `e`, where it is a `round` whose places are a constant that isn't an INTEGER number.
@@ -962,6 +991,7 @@ pub(crate) fn whole_literals(e: Expr) -> Result<Expr> {
             e => Transformed::no(e),
         })
     })
+    .and_then(|t| whole_casts(t.data))
     .data()
 }
 
