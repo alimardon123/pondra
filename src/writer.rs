@@ -47,6 +47,51 @@ impl From<Refused> for anyhow::Error {
     }
 }
 
+/// The most bytes a request's body has.
+#[cfg(feature = "doors")]
+pub const BODY: usize = 1 << 30;
+
+/// A load's body, as it was sent: what `Writer::read_sent` makes the table's rows of.
+#[cfg(feature = "doors")]
+pub enum Sent {
+    /// An Arrow IPC stream's schema and batches, or why it isn't one.
+    Arrow(Result<(datafusion::arrow::datatypes::SchemaRef, Vec<datafusion::arrow::record_batch::RecordBatch>)>),
+    /// NDJSON's text.
+    Json(bytes::Bytes),
+}
+
+#[cfg(feature = "doors")]
+impl Sent {
+    /// Reads `body` as its pieces come, `size` bytes in all as far as its sender says. A big Arrow stream's rows are read as they are
+    /// here, never the stream beside them (`sent::SentReader`); a small one's once it is, from where they lie, which copies less.
+    /// One that isn't one is read to its end all the same, so a sender still sending hears why. Past `BODY` bytes it is refused.
+    pub async fn read<E: std::fmt::Display>(mut body: impl futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin, size: u64, arrow: bool) -> Result<Self> {
+        const SMALL: u64 = 32 << 20;
+        let whole = !arrow || (1..=SMALL).contains(&size);
+        let (mut rows, mut all, mut len) = (Ok(crate::sent::SentReader::of((size as usize).min(BODY))), bytes::BytesMut::new(), 0);
+        while let Some(piece) = futures::StreamExt::next(&mut body).await {
+            let piece = piece.map_err(|e| crate::codes::coded("08006", format!("the request's body broke off: {e}")))?;
+            len += piece.len();
+            if len > BODY {
+                return Err(crate::codes::coded("54000", "a request's body is at most 1 GiB: send the rows in several"));
+            }
+            if whole {
+                all.reserve(if all.is_empty() { (size as usize).clamp(piece.len(), BODY) } else { piece.len() });
+                all.extend_from_slice(&piece);
+            } else if let Ok(reader) = &mut rows {
+                if let Err(e) = reader.push(piece) {
+                    rows = Err(e);
+                }
+            }
+        }
+        Ok(match (arrow, whole) {
+            (true, true) => Self::Arrow(crate::sent::SentReader::whole(all.freeze())),
+            (true, false) => Self::Arrow(rows.and_then(|r| r.end())),
+            (false, _) => Self::Json(all.freeze()),
+        })
+    }
+}
+
 /// May `who` write rows into `table` (as the catalog names it)? What a row door asks: before it reads a row against the
 /// table's columns, and again for each batch, so a grant taken back stops a load at its next batch. INSERT
 /// (`rights::may`: a token that writes, or a user with the grant, and never a system table; under a filter on the rows it
@@ -651,31 +696,30 @@ impl Writer {
         self.queue(shaped, src).await
     }
 
-    /// A batch a door was sent (`/append`'s body), read as the table's rows: an Arrow IPC stream (`arrow`), its columns by
-    /// name, cast to the table's types (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL
-    /// writes them: invariant 293); and the columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g.
-    /// `_deleted`, or one added since: an Arrow batch's by its columns (`left_out`), a JSON row's key by row. Rows
-    /// that can't be read as the table's are the sender's: 22P02, never the node's 500. What `put_sent` takes.
+    /// What a door was sent (`/append`'s body) as the table's rows: an Arrow stream's columns by name, cast to the table's types
+    /// (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL writes them: invariant 293); and the
+    /// columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g. `_deleted`, or one added since: an Arrow
+    /// batch's by its columns (`left_out`), a JSON row's key by row. Rows that can't be read as the table's are the sender's:
+    /// 22P02, never the node's 500. What `put_sent` takes.
     #[cfg(feature = "doors")]
-    pub fn read_sent(&self, body: bytes::Bytes, arrow: bool) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
-        let schema = self.rules.schema.clone(); // (rows come under SQL's names; the log keeps stored ones: ADR-022)
-        let read = || -> Result<_> {
-            Ok(if arrow {
-                let (sent, ipc) = crate::log::decode_sent(&body)?;
-                let given: Vec<String> = sent.fields().iter().map(|f| f.name().clone()).collect();
-                (ipc.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?, Some(given))
-            } else {
-                (vec![crate::json_rows::from_json(&body, &schema)?], None)
-            })
-        };
-        let (batches, given) = read().map_err(|e| crate::codes::coded("22P02", format!("the rows can't be read as {}'s: {}", self.table, crate::codes::said(&e))))?;
-        let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
-        let left_out = match given {
-            Some(given) => crate::rules::left_out(&self.rules, &given),
-            None if self.rules.fills() => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, &body)?), // (a JSON row without the key)
-            None => crate::rules::LeftOut::None,
-        };
-        Ok((batch, left_out))
+    pub fn read_sent(&self, sent: Sent) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
+        let schema = &self.rules.schema; // (rows come under SQL's names; the log keeps stored ones: ADR-022)
+        let refused = |e: anyhow::Error| crate::codes::coded("22P02", format!("the rows can't be read as {}'s: {}", self.table, crate::codes::said(&e)));
+        Ok(match sent {
+            Sent::Arrow(read) => {
+                let (given, batches) = read.map_err(refused)?;
+                let names: Vec<String> = given.fields().iter().map(|f| f.name().clone()).collect();
+                (crate::rules::fit::joined(&given, batches, schema).map_err(refused)?, crate::rules::left_out(&self.rules, &names))
+            }
+            Sent::Json(text) => {
+                let batch = crate::json_rows::from_json(&text, schema).map_err(refused)?;
+                let left_out = match self.rules.fills() {
+                    true => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, &text)?), // (a JSON row without the key)
+                    false => crate::rules::LeftOut::None,
+                };
+                (batch, left_out)
+            }
+        })
     }
 
     /// `put`, for a batch a door was sent (Flight's DoPut, `/append`): its columns by name, those it leaves out
@@ -773,5 +817,38 @@ impl Writer {
         }
         // (its DEFAULTs' `nextval` moves sequences for its scope, which the session `ctx` carries, as `shape`'s do)
         crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp).await.map_err(Refused::Rows)
+    }
+}
+
+#[cfg(all(test, feature = "doors"))]
+mod tests {
+    use super::*;
+
+    /// A load's body is read as it comes, in whatever pieces: JSON's text whole, and an Arrow stream that isn't one refused only
+    /// once it was read to its end. One that breaks off, or passes the most a body has, is refused.
+    #[tokio::test]
+    async fn a_loads_body_is_read_to_its_end_or_refused() {
+        type Piece = Result<bytes::Bytes, String>;
+        let read = |pieces: Vec<Piece>, size: u64, arrow: bool| Sent::read(futures::stream::iter(pieces), size, arrow);
+        let pieces = |n: usize, of: &'static [u8]| vec![Ok(bytes::Bytes::from_static(of)); n];
+        for size in [0, 9, 27, u64::MAX] {
+            let Ok(Sent::Json(text)) = read(pieces(3, b"{\"v\": 1}\n"), size, false).await else { panic!("a text") };
+            assert_eq!(text, "{\"v\": 1}\n".repeat(3));
+        }
+        assert!(matches!(read(vec![], 0, true).await, Ok(Sent::Arrow(Err(_)))), "a stream with no schema");
+        assert!(matches!(read(pieces(3, b"not one"), 21, true).await, Ok(Sent::Arrow(Err(_)))), "a small one, here whole");
+        let left = std::sync::atomic::AtomicUsize::new(3);
+        let body = futures::StreamExt::map(futures::stream::iter(pieces(3, b"not an Arrow stream, nor the start of one")), |p: Piece| {
+            left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            p
+        });
+        assert!(matches!(Sent::read(body, 0, true).await, Ok(Sent::Arrow(Err(_)))));
+        assert_eq!(left.into_inner(), 0, "read to its end");
+        let code = |r: Result<Sent>| crate::codes::of(&r.err().expect("refused"));
+        for arrow in [true, false] {
+            assert_eq!(code(read(vec![Ok(bytes::Bytes::from_static(b"{")), Err("reset".into())], 0, arrow).await), "08006");
+        }
+        let piece = bytes::Bytes::from(vec![0u8; 64 << 20]);
+        assert_eq!(code(read(vec![Ok(piece); 17], 0, true).await), "54000");
     }
 }

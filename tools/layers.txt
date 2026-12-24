@@ -107,6 +107,7 @@ unled catalog
 files engine
 file_uses engine
 sequencer catalog
+sent catalog
 row_stamps catalog
 
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
