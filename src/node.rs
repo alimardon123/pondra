@@ -2765,6 +2765,18 @@ mod tests {
             let none = looked("SELECT * FROM t WHERE id = 3", HashMap::new()).await.unwrap().expect("a lookup with no row");
             assert_eq!(none.num_rows(), 0, "a key with no row: no rows");
             assert!(looked("SELECT * FROM t WHERE id = $1", HashMap::new()).await.unwrap().is_none(), "a parameter with no value: SQL's");
+            let both = looked("SELECT v FROM t WHERE id = ANY($1)", params(serde_json::json!({"1": [2, 3, 1]}))).await.unwrap().expect("a list's lookup");
+            assert_eq!(json(&both), serde_json::json!([{"v": 10}, {"v": 20}]), "the rows there are, in their keys' order");
+            // (one row is an answer `MAX_ROWS` never cuts; several are SQL's to cut)
+            let capped = {
+                use crate::{rights::Privilege, users::{Access, Grant, Limits, On}};
+                let mut a = Access::granted(vec![Grant { privilege: Privilege::Select, on: On::Table("t".into()), columns: vec![], rows: None }]);
+                a.limits = Limits { max_rows: Some(1), ..Default::default() };
+                crate::rights::Scope::granted(std::sync::Arc::new(a))
+            };
+            for (sql, short) in [("SELECT * FROM t WHERE id IN (2, 2)", true), ("SELECT * FROM t WHERE id IN (1, 2)", false)] {
+                assert_eq!(crate::statement::lookup(&app.lake, sql, &HashMap::new(), &capped).await.unwrap().is_some(), short, "{sql}");
+            }
             assert!(looked("SELECT count(*) FROM t", HashMap::new()).await.unwrap().is_none(), "not a key lookup: SQL's");
             assert!(looked("INSERT INTO t VALUES (4, 'four', 40)", HashMap::new()).await.unwrap().is_none(), "a write: SQL's");
             let renamed = looked("SELECT name AS n FROM t WHERE id = 1", HashMap::new()).await.unwrap().expect("a lookup with an alias");
@@ -15211,7 +15223,7 @@ mod tests {
             for (id, meanwhile, was) in [(1, "DELETE FROM t WHERE id = 1", "10"), (1, "UPDATE t SET v = 11 WHERE id = 1", "10"), (4, "INSERT INTO t VALUES (4, 40)", ""), (5, "INSERT INTO other VALUES (5)", "")] {
                 begin().await;
                 in_session(&app, "b", meanwhile).await.unwrap();
-                for read in [format!("SELECT v FROM t WHERE id = {id}"), format!("SELECT t.v FROM t WHERE t.id = {id} LIMIT 1")] {
+                for read in [format!("SELECT v FROM t WHERE id = {id}"), format!("SELECT t.v FROM t WHERE t.id = {id} LIMIT 1"), format!("SELECT v FROM t WHERE id IN (99, {id})")] {
                     assert_eq!(in_session_rows(&app, "a", &read).await.unwrap(), was, "{read}, after {meanwhile}");
                 }
                 in_session(&app, "a", "ROLLBACK").await.unwrap();
