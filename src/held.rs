@@ -94,7 +94,8 @@ impl PhysicalOptimizerRule for Windows {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let keys = key_columns(&plan)?;
         crate::optimize::execs_up(plan, &mut |node| {
-            let window = node.is::<WindowAggExec>() || node.is::<BoundedWindowAggExec>();
+            // (one that runs another way counts its own rows: `windows_whole`)
+            let window = crate::shown::ShownExec::as_is(&node) && (node.is::<WindowAggExec>() || node.is::<BoundedWindowAggExec>());
             let counted = node.children().first().is_some_and(|c| c.is::<HeldInExec>()); // (the rule may meet a plan twice)
             if !window || node.children().len() != 1 || counted {
                 return Ok(Transformed::no(node));

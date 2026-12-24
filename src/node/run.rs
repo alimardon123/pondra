@@ -2503,8 +2503,9 @@ mod tests {
     async fn a_portal_stopped_while_it_waited_says_why_at_a_later_execute() {
         let mut wire = Wire::open().await;
         wire.sql("BEGIN").await;
-        // (past the size an answer is gathered whole up to, `query::stream_bytes`: its rows are made two parts ahead of its client)
-        let sql = "SELECT 1 / (x - 250000) FROM generate_series(1, 5000000) AS g(x)";
+        // (a batch is past the size an answer is gathered whole up to, `query::stream_bytes`: its rows go from the first one, made
+        // two parts ahead of its client, whichever of the plan's parts runs ahead of the others on a busy machine)
+        let sql = "SELECT 1 / (x - 250000), rpad(x::text, 200) FROM generate_series(1, 5000000) AS g(x)";
         let mut sent = vec![parse("", sql, &[]), bind("p", "")];
         let (mut rows, mut unheard) = (0, 0);
         let why = loop {

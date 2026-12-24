@@ -71,6 +71,9 @@ counted twice. Give it a list of rows.
 Python's `append` also takes a pandas, Polars or Arrow table. Arrow tables go over HTTP as an Arrow
 stream (`application/vnd.apache.arrow.stream`), and JSON rows as one JSON object per line.
 
+Write each name as the table has it. A name the table has no column for is left out of the row with no error, and a
+column that isn't given takes its `DEFAULT`, or null.
+
 ### Why an append is exactly-once
 
 Each producer has a name and numbers its batches with an increasing `seq`. A node that has already

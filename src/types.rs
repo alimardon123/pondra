@@ -26,6 +26,7 @@ use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use crate::pg_casts::quoted;
 use crate::rules::create::{enum_labels, labelled, plain_moment, sql_type};
 use crate::rules::types::{add_label, exists, in_use, label_skipping, missing, skipping};
@@ -220,17 +221,47 @@ pub fn one_name(c: &crate::store::Col) -> Option<String> {
     }
 }
 
-/// The declared types of `name`'s columns where their Arrow types don't say them (`one_name`), by column: a session's
-/// temporary table's, or a table's of the lake (or of a lake attached). Empty for a view, or a name with no table.
-pub async fn declared_of(lake: &Lake, name: &str) -> std::collections::HashMap<String, String> {
-    if let Some(cols) = crate::temp::columns_of(name) {
-        return cols.into_iter().filter_map(|(c, held)| Some((c, crate::type_names::declared(held.as_deref()?)))).collect();
+/// What `name`'s columns were declared as, by column: a session's temporary table's, or a table's of the lake (or of a lake
+/// attached). Empty for a view, or a name with no table.
+pub async fn declared_of(lake: &Lake, name: &str) -> std::collections::HashMap<String, crate::front::Declared> {
+    if let Some(of) = crate::temp::entry(name, |m| declared_in(m, false)) {
+        return of;
     }
-    let Ok((other, local)) = crate::ddl::resolve(lake, name).await else { return Default::default() };
-    match other.as_deref().unwrap_or(lake).cat.meta(&table_key(&local)).await {
-        Ok(Some(m)) => m.list().columns.iter().filter_map(|c| Some((c.name.clone(), one_name(c)?))).collect(),
-        _ => Default::default(),
+    let Some((other, local, m)) = kept(lake, name).await else { return Default::default() };
+    let view = !m.key.is_empty() && crate::ddl::is_materialized(other.as_deref().unwrap_or(lake), &local).await.unwrap_or(true);
+    declared_in(&m, view)
+}
+
+/// The entry of the stored table `name` as this session's statements read it (what its open transaction has of it first),
+/// with the attached lake it is in, if it is, and its name there. None for a view, a temporary one that takes a table's name
+/// too, and for a name with no table.
+async fn kept(lake: &Lake, name: &str) -> Option<(Option<Arc<Lake>>, String, Arc<TableMeta>)> {
+    if crate::temp::views(name).iter().any(|(n, _)| n == name) {
+        return None;
     }
+    let (other, local) = crate::ddl::resolve(lake, name).await.ok()?;
+    let m = match other.is_none().then(|| crate::txn::own_in(lake, &local)).flatten() {
+        Some(own) => own?,
+        None => other.as_deref().unwrap_or(lake).cat.meta(&table_key(&local)).await.ok()??,
+    };
+    Some((other, local, m))
+}
+
+/// `declared_of` for the table `m`. `view`: a materialized view's, whose key is its GROUP BY's, not one its rows were declared
+/// to have (a group may be NULL).
+fn declared_in(m: &TableMeta, view: bool) -> std::collections::HashMap<String, crate::front::Declared> {
+    let m = m.logical_ref(); // (SQL's names)
+    let unique = |c: &String| m.constraints.iter().any(|u| u.is_checked_unique() && u.columns[..] == [c.clone()]);
+    m.list().columns.iter().filter(|c| !c.dropped).map(|c| {
+        let primary = !view && m.key.contains(&c.name);
+        let declared = crate::front::Declared {
+            sql_type: one_name(c),
+            not_null: c.not_null || primary,
+            key: if primary { Some("PRI") } else { unique(&c.name).then_some("UNI") },
+            default: c.shown_default().cloned(),
+        };
+        (c.name.clone(), declared)
+    }).collect()
 }
 
 /// The type of each of `name`'s columns by the one name of its Arrow type (`type_names::named`), of the tables `declared_of`
@@ -240,11 +271,7 @@ pub async fn types_of(lake: &Lake, name: &str) -> std::collections::HashMap<Stri
     if let Some(of) = crate::temp::entry(name, types) {
         return of;
     }
-    let Ok((other, local)) = crate::ddl::resolve(lake, name).await else { return Default::default() };
-    match other.as_deref().unwrap_or(lake).cat.meta(&table_key(&local)).await {
-        Ok(Some(m)) => types(&m),
-        _ => Default::default(),
-    }
+    kept(lake, name).await.map(|(_, _, m)| types(&m)).unwrap_or_default()
 }
 
 /// A type as `ALTER COLUMN … TYPE` writes it, as `sql_type` keeps it (None for one it doesn't, or
