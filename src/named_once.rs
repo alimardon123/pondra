@@ -10,21 +10,23 @@
 //! other uses were not planned for. The query is planned whole where the `Once` is (`Extended`), and `OnceExec` is a leaf: the
 //! rules over it see its rows, their order and their count, and nothing below.
 //!
+//! The columns are all the uses' together (`Columns`): one that no use reads is not held, and not read from its table.
+//!
 //! The `Once` is made only for a WITH query named twice, that holds such a step and reads no outer row. A query named once, or
 //! one named twice with nothing that redraws, is left as it is. A view inlined twice shares its inner plans, so a WITH query
 //! named once inside it is counted once; a view's own top is a new plan at each use, so a view is never held here.
 
-use crate::optimize::{any_step, plans_down};
+use crate::optimize::{any_step, plans_down, plans_typed};
 use crate::pushed::{open, subquery};
 use crate::steady::{redrawn, volatile};
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{internal_err, DFSchemaRef, Result, Statistics};
+use datafusion::common::{internal_err, Column, DFSchemaRef, Result, Statistics};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::{Expr, Extension, LogicalPlan, Projection, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_optimizer::PhysicalOptimizerContext;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -70,9 +72,15 @@ impl UserDefinedLogicalNodeCore for Once {
     }
 }
 
+/// `plan`, where it is a `Once`.
+fn as_once(plan: &LogicalPlan) -> Option<&Once> {
+    let LogicalPlan::Extension(e) = plan else { return None };
+    e.node.as_any().downcast_ref()
+}
+
 /// Whether `plan` is a `Once`.
 pub(crate) fn is_once(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Extension(e) if e.node.as_any().is::<Once>())
+    as_once(plan).is_some()
 }
 
 /// `input` under a new `Once`.
@@ -250,6 +258,105 @@ fn over_once(plan: &LogicalPlan) -> bool {
     }
 }
 
+/// DataFusion's `optimize_projections`, which cuts each step to the columns the one step over it reads, and so takes all of a
+/// `Once`'s for read: its uses are cut together here, to the columns any of them reads, and the rule run again for what is under
+/// them. (`WITH latest AS (SELECT DISTINCT ON (id) * FROM events …)` named twice would hold every column of `events`.)
+#[derive(Debug)]
+pub(crate) struct Columns(pub(crate) Arc<dyn OptimizerRule + Send + Sync>);
+
+impl OptimizerRule for Columns {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn supports_rewrite(&self) -> bool {
+        true
+    }
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        self.0.apply_order()
+    }
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let first = self.0.rewrite(plan, config)?;
+        if !any_step(&first.data, &mut is_once) {
+            return Ok(first);
+        }
+        let mut read = Read { names: vec![HashSet::new()], ..Read::default() };
+        read.of(&first.data, 0, true)?;
+        let cut = plans_typed(first.data, &mut |p| read.cut(p))?;
+        Ok(match cut.transformed {
+            true => Transformed::yes(self.0.rewrite(cut.data, config)?.data),
+            false => Transformed::new(cut.data, first.transformed, TreeNodeRecursion::Continue),
+        })
+    }
+}
+
+/// What a plan reads of its `Once`s, by the names its expressions give: a column of the same name read elsewhere counts, so more
+/// may be kept than is read, never less.
+#[derive(Default)]
+struct Read {
+    /// The names read in the plan over the `Once`s, then in each `Once`'s own plan, which reads the `Once`s in it alone.
+    names: Vec<HashSet<String>>,
+    /// Each `Once` met, by its id, and which of those plans use it.
+    used: HashMap<u64, HashSet<usize>>,
+    /// The ids of those a step takes whole, with no expression that names their columns (a UNION's side, a plan's own answer).
+    whole: HashSet<u64>,
+}
+
+impl Read {
+    /// Adds what `plan`, a step of the plan whose names are `names[at]`, reads; `whole`: all its own columns are read.
+    fn of(&mut self, plan: &LogicalPlan, at: usize, whole: bool) -> Result<()> {
+        use LogicalPlan as P;
+        if let Some(once) = as_once(plan) {
+            if whole {
+                self.whole.insert(once.id);
+            }
+            let first = !self.used.contains_key(&once.id);
+            self.used.entry(once.id).or_default().insert(at);
+            if first {
+                self.names.push(HashSet::new());
+                self.of(&once.input, self.names.len() - 1, true)?; // (the first use's: the others' copies are the same plan)
+            }
+            return Ok(());
+        }
+        crate::optimize::exprs_seen(plan, &mut |e| {
+            crate::optimize::expr_seen(e, &mut |x| {
+                match x {
+                    Expr::Column(c) | Expr::OuterReferenceColumn(_, c) => {
+                        self.names[at].insert(c.name.clone());
+                    }
+                    x => {
+                        if let Some(s) = subquery(x) {
+                            self.of(s, at, true)?;
+                        }
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        let whole = match plan {
+            P::Projection(_) | P::Aggregate(_) => false,
+            P::Filter(_) | P::Join(_) | P::Sort(_) | P::Limit(_) | P::SubqueryAlias(_) | P::Window(_) => whole,
+            _ => true,
+        };
+        plan.inputs().into_iter().try_for_each(|p| self.of(p, at, whole))
+    }
+
+    /// `plan`, a `Once` with a column no use reads, cut to those that are read (its first where a use only counts its rows).
+    fn cut(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let Some(once) = as_once(&plan).filter(|o| !self.whole.contains(&o.id)) else { return Ok(Transformed::no(plan)) };
+        let schema = once.input.schema();
+        let read = |name: &String| self.used.get(&once.id).is_none_or(|plans| plans.iter().any(|&p| self.names[p].contains(name)));
+        let mut kept = schema.iter().filter(|(_, f)| read(f.name())).map(|c| Expr::Column(Column::from(c))).collect::<Vec<_>>();
+        if kept.is_empty() {
+            kept.extend(schema.iter().take(1).map(|c| Expr::Column(Column::from(c))));
+        }
+        if kept.len() == schema.fields().len() {
+            return Ok(Transformed::no(plan));
+        }
+        let input = LogicalPlan::Projection(Projection::try_new(kept, Arc::new(once.input.clone()))?);
+        Ok(Transformed::yes(LogicalPlan::Extension(Extension { node: Arc::new(Once { id: once.id, input }) })))
+    }
+}
+
 /// The physical step of a `Once`: a leaf that gives `input`'s rows, planned already, in its one partition and its order. The
 /// last physical rule makes the uses of one id share a held copy (`reuse::Onces`). It is never run as it is: a plan that reaches
 /// `execute` without that rule is refused.
@@ -418,6 +525,42 @@ mod tests {
         }
         let plan = crate::engine::planned(&ctx, "WITH q AS (SELECT u, random() AS x FROM o) SELECT count(*) FROM q a JOIN q b ON a.u = b.u").await?;
         assert!(plan.display_indent().to_string().contains("Once"), "a WITH named twice that draws is held");
+        Ok(())
+    }
+
+    /// A held query reads the columns any of its uses reads (and those its own steps need), and no other.
+    #[tokio::test]
+    async fn a_held_query_reads_what_its_uses_read() -> anyhow::Result<()> {
+        let ctx = session().await?;
+        ctx.sql("CREATE TABLE wide AS SELECT v AS id, v % 7 AS h, v * 2 AS a, v * 3 AS b, v * 4 AS c, v * 5 AS d FROM generate_series(1, 100) AS t(v)").await?.collect().await?;
+        let latest = "WITH q AS (SELECT DISTINCT ON (h) * FROM wide ORDER BY h, id DESC)";
+        let top = "WITH q AS (SELECT * FROM wide ORDER BY id DESC LIMIT 5)";
+        let cases = [
+            (format!("{latest} SELECT sum(x.a + y.b) FROM q x JOIN q y USING (h)"), "id, h, a, b", 3395),
+            (format!("{latest} SELECT sum(a) + (SELECT max(b) FROM q) FROM q"), "id, h, a, b", 1658),
+            (format!("{latest} SELECT count(*) + (SELECT count(*) FROM q) FROM q"), "id, h", 14),
+            (format!("{latest}, r AS (SELECT * FROM q WHERE c > 0) SELECT sum(x.a) FROM r x JOIN r y USING (h)"), "id, h, a, c", 1358),
+            (format!("{top} SELECT sum(x.a) FROM q x JOIN q y ON x.b = y.b"), "id, a, b", 980),
+            (format!("{top} SELECT sum(a) FROM q WHERE b IN (SELECT b FROM q WHERE c > 0)"), "id, a, b, c", 980),
+            (format!("{top} SELECT sum(a) FROM (SELECT * FROM q UNION ALL SELECT * FROM q)"), "id, a", 1960),
+            (format!("{top}, p AS (SELECT id, a, b, d FROM q LIMIT 3) SELECT sum(x.a) FROM p x JOIN p y USING (id) JOIN q z USING (id)"), "id, a", 594),
+            ("WITH q AS (SELECT *, random() AS r FROM wide) SELECT sum(x.a) FROM q x JOIN q y USING (id) WHERE x.r = y.r".to_string(), "id, a", 10100),
+        ];
+        for (sql, columns, wanted) in cases {
+            let read = crate::engine::sql(&ctx, &sql).await?;
+            let plan = read.clone().into_optimized_plan()?;
+            let mut scans = HashSet::new();
+            any_step(&plan, &mut |p| {
+                if let LogicalPlan::TableScan(s) = p {
+                    scans.insert(s.projected_schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(", "));
+                }
+                false
+            });
+            assert_eq!(scans, HashSet::from([columns.to_string()]), "{sql}");
+            let batches = read.collect().await?;
+            let sum = datafusion::arrow::compute::cast(batches[0].column(0), &datafusion::arrow::datatypes::DataType::Int64)?;
+            assert_eq!(sum.as_any().downcast_ref::<Int64Array>().expect("a sum").value(0), wanted, "{sql}");
+        }
         Ok(())
     }
 

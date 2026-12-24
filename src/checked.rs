@@ -294,7 +294,7 @@ pub(crate) fn magnitude(xs: &Decimal128Array) -> u128 {
 
 /// Whether each value of a DECIMAL(38, s) has 38 digits or fewer: an i128 holds 39-digit ones too, which arrow's checked
 /// kernels answer and the type's text and casts cut. Any other type's values do.
-fn digits_fit(v: &ColumnarValue) -> bool {
+pub(crate) fn digits_fit(v: &ColumnarValue) -> bool {
     match v {
         ColumnarValue::Array(a) if matches!(a.data_type(), DataType::Decimal128(38, _)) => {
             let a = a.as_primitive::<Decimal128Type>();
