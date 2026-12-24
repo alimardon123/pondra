@@ -2216,24 +2216,29 @@ async fn an_attached_lake_asks_little_while_idle() {
     }
 }
 
-/// A table another program has just made in an attached lake is there for an INSERT at once, with a column list and without: the node's
-/// view of that lake is up to a look behind it, so a table it doesn't have is looked for in the lake's log before it is refused.
+/// A table another program has just made in an attached lake is there for an INSERT at once, without a column list
+/// (`write::is_there`) and with one (`write::whole_rows`): the node's view of that lake is up to a look behind it, so a table it
+/// doesn't have is looked for in the lake's log before it is refused. (Asked of the two, not by an INSERT: nobody leads that lake
+/// here, and the program that would for a moment is no part of the sim.)
 #[tokio::test(start_paused = true)]
 async fn an_insert_finds_a_table_just_made_in_an_attached_lake() {
+    let admin = crate::auth::Principal::token(crate::auth::Role::Admin); // (as `Cluster::sql` asks)
     for seed in seeds() {
         let (c, other) = (Cluster::new(seed, 1), Cluster::new(seed + 1_000, 1));
         other.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
         c.start(0).await.unwrap();
         c.sql(0, &format!("ATTACH '{}' AS other", other.dir(0))).await.unwrap();
         assert_eq!(count(&c, 0, "other.t").await, Some(0), "seed {seed}\n{}", c.met());
-        for (i, list) in ["", " (id)"].into_iter().enumerate() {
-            other.guest(0, &format!("CREATE TABLE n{i} (id BIGINT)"), &format!("made {i}")).await.unwrap();
-            // (it goes on to the lake's leader. Nobody leads it, and the program that would for a moment is no part of the sim)
-            let e = c.sql(0, &format!("INSERT INTO other.n{i}{list} VALUES (1)")).await.expect_err("no leader there");
-            assert!(format!("{e:#}").contains("couldn't lead the lake"), "seed {seed}: INSERT INTO n{i}{list}: {e:#}\n{}", c.met());
-        }
-        let e = c.sql(0, "INSERT INTO other.nowhere VALUES (1)").await.expect_err("no such table");
-        assert!(format!("{e:#}").contains("no table other.nowhere"), "seed {seed}: {e:#}");
+        let lake = c.lake(0).unwrap();
+        let id = ["id".to_string()];
+        let rows = |table: &'static str| crate::write::whole_rows(&lake, table, &id, "VALUES (1)", &admin.scope);
+        other.guest(0, "CREATE TABLE plain (id BIGINT)", "plain").await.unwrap();
+        assert!(crate::write::is_there(&lake, "other.plain").await.unwrap(), "seed {seed}\n{}", c.met());
+        other.guest(0, "CREATE TABLE listed (id BIGINT)", "listed").await.unwrap();
+        rows("other.listed").await.unwrap_or_else(|e| panic!("seed {seed}: {e:#}\n{}", c.met()));
+        assert!(!crate::write::is_there(&lake, "other.nowhere").await.unwrap(), "seed {seed}");
+        let e = rows("other.nowhere").await.expect_err("no such table");
+        assert_eq!(format!("{e:#}"), "no table other.nowhere", "seed {seed}");
     }
 }
 

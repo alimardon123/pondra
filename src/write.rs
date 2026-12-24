@@ -3739,7 +3739,7 @@ pub(crate) fn own_refused(app: &crate::app::App, table: &str, inserts: bool, by:
 /// Is there a table for SQL's INSERT into `table` to write? A file, another engine's table
 /// attached, and a name this lake can't resolve answer yes: their own paths take them (or refuse
 /// them by name).
-async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
+pub(crate) async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
     if crate::ext_names::spec(table).is_some() || crate::ext::outside_target(lake, table).await?.is_some() {
         return Ok(true);
     }
