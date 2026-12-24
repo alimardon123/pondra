@@ -26,6 +26,7 @@ checked here.
 | `CommandStatementQuery` | runs a query. A write statement sent this way (as a DB-API `execute` does) answers one row: `rows`, the number of rows it wrote. It runs in the connection's transaction, or at once with autocommit on (see [Transactions](#transactions)). A `CALL` runs at once too, and its ticket answers what the procedure returned |
 | `CommandStatementUpdate` | runs a write statement (`CREATE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`) and answers with the row count. Needs the `write` role |
 | `CommandStatementIngest` | bulk load: Arrow batches into a table, in one of four [modes](#bulk-ingest). A table that does not exist is created from the batches' schema, which needs the `admin` role. `db_schema_name` picks the schema |
+| `CommandPreparedStatementQuery`, `CommandPreparedStatementUpdate` | a statement with bound values (`$1`), as ADBC's `execute(sql, parameters)` sends it. A query runs with one row of values, 1 MB at most; a write runs once for each row sent, 10,000 at most |
 | `CommandGetCatalogs` | one catalog: the lake's name |
 | `CommandGetDbSchemas` | the lake's schemas |
 | `CommandGetTables` | tables (type `TABLE`) and views (type `VIEW`), with their columns if the client asks |
@@ -38,8 +39,11 @@ for a `CHECK`, `ABORTED` for a conflict…), with Postgres's code in its metadat
 `x-pondra-position`: where it stood in the statement as sent, counting characters from 1, as
 Postgres's position does.
 
-Flight SQL's other commands are not implemented: prepared statements (so bound parameters too), keys,
-savepoints, and cancelling a query. Each answers `Unimplemented`. Put values in the SQL text instead.
+Compressed batches (LZ4 or ZSTD) are taken too. One that would unpack to more than the node's memory for
+queries is refused (`RESOURCE_EXHAUSTED`, `54000`): send it in smaller batches.
+
+Flight SQL's other commands are not implemented: keys, savepoints, and cancelling a query. Each answers
+`Unimplemented`.
 A statement's writes and queries follow the same [roles](/pondra/reference/http/#roles) as HTTP.
 
 ```python

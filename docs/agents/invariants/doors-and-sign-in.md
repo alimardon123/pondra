@@ -328,3 +328,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    order, and doesn't fall back: SCRAM first would be SCRAM for psql 18 too, and a password offered
    beside SASL can't be. `harness.py sso_pg` (a hand-written client, psycopg2's libpq 17, and psql 18
    when there is one); `harness.py keycloak` (psql 18's device flow, approved at Keycloak).
+587. **Compressed Arrow that others send is weighed before it is unpacked** (`sent::Unpacked`). A compressed buffer
+   begins with its length unpacked, as its sender says, and Arrow's reader sets that much memory aside first: a
+   few hundred bytes that say 2^50 stop the whole process. So every reader of what a client or an extension
+   sends has each message pass there first, a dictionary's too, and past its room it is refused by name (54000):
+   - The queries' memory (`store::memory_limit`) for rows: `/append`'s all together, as they are held; each
+     message alone in Flight's DoPut and ingest, as it goes on before the next.
+   - `flight::VALUES_MAX` for the values bound to a query, which a sign-in that only reads may send.
+   - An extension's own memory for what it answers (`sent::batches`).
+
+   A new reader of Arrow from outside goes through it too. Kafka's batches have their own such bound
+   (`kafka_wire::MOST`). `sent::tests` and `flight::tests`: "…would_not_fit_unpacked_is_refused_before_it_is".

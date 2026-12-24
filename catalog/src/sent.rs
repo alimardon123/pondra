@@ -2,20 +2,122 @@
 //! written once, in the place they stay: joined from its batches, they were held twice, and what the batches had lain in stayed with
 //! the allocator for each thread that had read one.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use datafusion::arrow::array::builder::{GenericByteBuilder, NullBufferBuilder};
 use datafusion::arrow::array::{make_array, Array, ArrayData, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
 use datafusion::arrow::buffer::{Buffer, MutableBuffer};
 use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{BinaryType, ByteArrayType, DataType, LargeBinaryType, LargeUtf8Type, SchemaRef, Utf8Type};
-use datafusion::arrow::ipc::reader::StreamDecoder;
+use datafusion::arrow::ipc::reader::{StreamDecoder, StreamReader};
+use datafusion::arrow::ipc::root_as_message;
+use std::collections::VecDeque;
+use std::io::Cursor;
 use std::sync::Arc;
 
+/// What the columns of Arrow messages unpack to, added up before one is. A compressed buffer begins with its length unpacked, as
+/// its sender says, and Arrow's reader sets that much memory aside before it unpacks a byte: a few hundred bytes that say 2^50
+/// stopped the whole process. So every reader of what others send, a door's or an extension's, has its messages pass here
+/// first, and one that says more than there is room for is refused by name (54000).
+pub struct Unpacked {
+    most: usize,
+    /// Every message together, as they are held (else each alone, as it is let go before the next).
+    together: bool,
+    sum: usize,
+    /// Of the message that comes: where in its body a buffer's length is, and that length's bytes so far, in order.
+    lengths: VecDeque<(usize, [u8; 8])>,
+    at: usize,
+    /// Of a stream: a message's head as far as it has come, and its body's bytes to come.
+    head: Vec<u8>,
+    left: usize,
+}
+
+impl Unpacked {
+    /// Messages that may unpack to `most` bytes, all of them together.
+    pub fn within(most: usize) -> Self { Self { most, together: true, sum: 0, lengths: VecDeque::new(), at: 0, head: vec![], left: 0 } }
+
+    /// Messages of rows for a table: the queries' memory at most, all of them together.
+    pub fn rows() -> Self { Self::within(crate::store::memory_limit()) }
+
+    /// The same, each message alone.
+    pub fn each(self) -> Self { Self { together: false, ..self } }
+
+    /// A message that is here whole.
+    pub fn message(&mut self, head: &[u8], body: &[u8]) -> Result<()> {
+        self.begins(head)?;
+        self.body(body)
+    }
+
+    /// The next piece of a stream of messages.
+    pub fn stream(&mut self, mut piece: &[u8]) -> Result<()> {
+        while !piece.is_empty() {
+            if self.left > 0 {
+                let (here, after) = piece.split_at(self.left.min(piece.len()));
+                self.body(here)?;
+                (self.left, piece) = (self.left - here.len(), after);
+                continue;
+            }
+            // (its head: a mark, which older streams leave out, its length, and its words)
+            let words = if self.head.starts_with(&[0xff; 4]) { 8 } else { 4 };
+            let end = words + self.head.get(words - 4..words).map_or(0, |n| u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize);
+            let (here, after) = piece.split_at((end - self.head.len()).min(piece.len()));
+            self.head.extend_from_slice(here);
+            piece = after;
+            if self.head.len() == end && end == words && self.head.ends_with(&[0; 4]) {
+                return Ok(()); // (no words: the stream's end, past which Arrow's reader takes nothing)
+            }
+            if self.head.len() == end && end > words {
+                let head = std::mem::take(&mut self.head);
+                self.left = self.begins(&head[words..])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A message whose words are `head` begins. Its body's bytes, as it says.
+    fn begins(&mut self, head: &[u8]) -> Result<usize> {
+        let message = root_as_message(head).map_err(|e| anyhow!("not an Arrow message: {e}"))?;
+        let columns = message.header_as_record_batch().or_else(|| message.header_as_dictionary_batch()?.data());
+        let packed = columns.filter(|c| c.compression().is_some()).and_then(|c| c.buffers());
+        self.lengths = packed.iter().flatten().filter(|b| b.length() > 0).map(|b| (b.offset() as usize, [0; 8])).collect();
+        self.lengths.make_contiguous().sort_unstable();
+        self.at = 0;
+        if !self.together {
+            self.sum = 0;
+        }
+        Ok(usize::try_from(message.bodyLength())?)
+    }
+
+    /// The next bytes of the message's body.
+    fn body(&mut self, bytes: &[u8]) -> Result<()> {
+        let (from, to) = (self.at, self.at + bytes.len());
+        for (at, length) in self.lengths.iter_mut().take_while(|(at, _)| *at < to) {
+            let (a, b) = (from.max(*at), to.min(*at + 8));
+            length[a - *at..b - *at].copy_from_slice(&bytes[a - from..b - from]);
+        }
+        while let Some((_, length)) = self.lengths.pop_front_if(|(at, _)| at.saturating_add(8) <= to) {
+            // (-1: a buffer sent as it is; less, which is none: Arrow's reader says so)
+            self.sum = self.sum.saturating_add(usize::try_from(i64::from_le_bytes(length)).unwrap_or(0));
+        }
+        self.at = to;
+        if self.sum > self.most {
+            let most = self.most >> 20;
+            return Err(crate::codes::coded("54000", format!("compressed columns that say they unpack to {} bytes, more than the {most} MB there is room for: send fewer rows at once", self.sum)));
+        }
+        Ok(())
+    }
+}
+
+/// The batches of a stream that is here whole, `ipc`, which may unpack to `most` bytes.
+pub fn batches(ipc: &[u8], most: usize) -> Result<StreamReader<Cursor<&[u8]>>> {
+    Unpacked::within(most).stream(ipc)?;
+    Ok(StreamReader::try_new(Cursor::new(ipc), None)?)
+}
+
 /// The stream's batches as they come.
-#[derive(Default)]
 pub struct SentReader {
     stream: StreamDecoder,
+    unpacked: Unpacked,
     /// The stream's bytes as its sender says (0: it doesn't), and those read.
     size: usize,
     read: usize,
@@ -29,16 +131,21 @@ pub struct SentReader {
 
 impl SentReader {
     /// Reads a stream of `size` bytes as it comes.
-    pub fn of(size: usize) -> Self { Self { size, from: 4 << 20, ..Self::default() } }
+    pub fn of(size: usize) -> Self { Self { size, from: 4 << 20, ..Self::new() } }
+
+    fn new() -> Self {
+        Self { stream: StreamDecoder::new(), unpacked: Unpacked::rows(), size: 0, read: 0, from: usize::MAX, batches: vec![], columns: None, rows: 0 }
+    }
 
     /// Reads a stream that is here whole, `ipc`, where it lies: its batches are of its memory, and nothing is copied out.
     pub fn whole(ipc: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-        let mut r = Self { from: usize::MAX, ..Self::default() };
+        let mut r = Self::new();
         r.push(ipc)?;
         r.end()
     }
 
     pub fn push(&mut self, piece: Bytes) -> Result<()> {
+        self.unpacked.stream(&piece)?;
         let mut piece = Buffer::from(piece);
         let end = self.read + piece.len();
         while let Some(b) = self.stream.decode(&mut piece)? {
@@ -219,6 +326,38 @@ mod tests {
             }
             assert_eq!(SentReader::whole(sent.clone()).unwrap(), (b.schema(), batches));
             assert!(read(SentReader::of(sent.len()), &Bytes::from([&sent[..], &sent[..]].concat()), 4_096).is_err(), "another stream after it: not left out unsaid");
+        }
+    }
+
+    /// A stream whose compressed columns say they unpack to more than there is room for is refused before memory is set aside for
+    /// it, whatever pieces it comes in: a length no column has, in a batch or in a dictionary, stopped the process. Lengths that
+    /// are true count together over a stream, and a message alone where each goes on as it comes.
+    #[test]
+    fn a_stream_that_would_not_fit_unpacked_is_refused_before_it_is() {
+        let code = |r: Result<(SchemaRef, Vec<RecordBatch>)>| r.map_err(|e| crate::codes::of(&e)).map(|(_, b)| b.len());
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1_000));
+        let kinds: Vec<String> = (0..10).map(|i| format!("{}{i}", "kind ".repeat(50))).collect();
+        let kinds: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::from_iter((0..1_000).map(|i| kinds[i % 10].as_str())));
+        let b = RecordBatch::try_from_iter([("id", ids), ("kind", kinds)]).unwrap();
+        for codec in [CompressionType::LZ4_FRAME, CompressionType::ZSTD] {
+            let how = || IpcWriteOptions::default().try_with_compression(Some(codec)).unwrap();
+            let honest = sent(&[b.clone(), b.clone()], how());
+            // (its lengths: the ids' 8,000 bytes, the dictionary's keys' 4,000 and its texts' 2,510)
+            for (length, told) in [(8_000i64, 1i64 << 50), (4_000, i64::MAX), (2_510, 1 << 50)] {
+                let at = honest.windows(8).rposition(|w| w == length.to_le_bytes()).expect("the length, before its column");
+                let mut lie = honest.to_vec();
+                lie[at..at + 8].copy_from_slice(&told.to_le_bytes());
+                let lie = Bytes::from(lie);
+                for piece in [lie.len(), 400, 61, 7, 1] {
+                    assert_eq!(code(read(SentReader::of(lie.len()), &lie, piece)), Err("54000"), "{length} as {told}, in pieces of {piece}");
+                }
+                assert_eq!(code(SentReader::whole(lie.clone())), Err("54000"));
+                assert_eq!(batches(&lie, 1 << 20).err().map(|e| crate::codes::of(&e)), Some("54000"));
+            }
+            assert_eq!(code(SentReader::whole(honest.clone())), Ok(2));
+            let weigh = |mut u: Unpacked| u.stream(&honest).is_ok();
+            assert_eq!([30_000, 20_000].map(|most| weigh(Unpacked::within(most))), [true, false], "two batches of 12,000 bytes and a dictionary");
+            assert!(weigh(Unpacked::within(20_000).each()));
         }
     }
 
