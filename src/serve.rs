@@ -4,12 +4,15 @@
 //! statistics), and a block is decoded once and then kept in memory. A lookup costs a scan of one
 //! cached block — tens of microseconds — instead of planning and running a query.
 use crate::store::*;
+
+/// A point by another column than a key, answered from the held columns (`by_column::rows`).
+pub(crate) mod by_column;
 use crate::forms::form;
 use crate::ledger::{ByteLru, Charged};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{make_comparator, Array, ArrayRef, BooleanArray, DynComparator, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt32Array};
 use datafusion::arrow::compute::kernels::cmp::{eq, lt_eq};
-use datafusion::arrow::compute::{cast, interleave_record_batch, nullif, take_record_batch, SortOptions};
+use datafusion::arrow::compute::{cast, interleave_record_batch, lexsort_to_indices, nullif, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::datasource::listing::ListingTableUrl;
 use crate::file_formats::{BlockIndex, Stored};
@@ -331,14 +334,13 @@ impl Asked {
     /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a value no column's text says (`Said::values`) or its column
     /// doesn't hold as written (`exact`), or more keys than are looked up at once (`BATCH`).
     fn sought(&self, meta: &TableMeta, params: &HashMap<String, serde_json::Value>) -> Option<Sought> {
-        let values = |c: &str, said: &[Said]| {
-            let mut values = Vec::with_capacity(said.len());
-            said.iter().try_for_each(|v| v.values(meta, c, params, &mut values))?;
-            Some(values)
-        };
+        // (no key named: a by-column point's, which no key lookup answers; its keys would be one of no parts)
+        if self.key.is_empty() {
+            return None;
+        }
         let mut texts: Vec<Vec<String>> = vec![vec![]];
         for (c, said) in meta.key.iter().zip(&self.key) {
-            let values = values(c, said)?;
+            let values = values_of(meta, c, said, params)?;
             if texts.len() * values.len() > BATCH {
                 return None;
             }
@@ -353,10 +355,17 @@ impl Asked {
             keys.sort_by(|a, b| a.value.partial_cmp(&b.value).unwrap_or(std::cmp::Ordering::Equal));
             keys.dedup_by(|a, b| a.value == b.value);
         }
+        Some(Sought { keys, checks: self.checks(meta, params)? })
+    }
+
+    /// What the rows of the keys are to meet (`Sought::checks`), its parameters' values taken from `params`. None when SQL
+    /// answers one of them (`check`).
+    fn checks(&self, meta: &TableMeta, params: &HashMap<String, serde_json::Value>) -> Option<Vec<Check>> {
         let check = |(c, a): &(String, Asks)| Some(match a {
             Asks::Null(none) => Check::Null(c.clone(), *none),
             Asks::Any(said) => {
-                let (t, values) = (type_of(c)?, values(c, said)?);
+                let t = meta.columns().find(|(n, _)| n == c).map(|(_, t)| t)?;
+                let values = values_of(meta, c, said, params)?;
                 if values.is_empty() || values.len() > BATCH || !values.iter().all(|v| exact(t, v)) {
                     return None;
                 }
@@ -364,8 +373,15 @@ impl Asked {
                 Check::Any(c.clone(), ScalarValue::iter_to_array(values).ok()?)
             }
         });
-        Some(Sought { keys, checks: self.rest.iter().map(check).collect::<Option<_>>()? })
+        self.rest.iter().map(check).collect()
     }
+}
+
+/// The values a column `c` is asked for with `said` (`Said::values`, each of them), or None when SQL answers one.
+fn values_of(meta: &TableMeta, c: &str, said: &[Said], params: &HashMap<String, serde_json::Value>) -> Option<Vec<String>> {
+    let mut values = Vec::with_capacity(said.len());
+    said.iter().try_for_each(|v| v.values(meta, c, params, &mut values))?;
+    Some(values)
 }
 
 /// The rows of `rows` (their columns by the table's names) that meet every one of `checks`.
@@ -387,6 +403,16 @@ pub(crate) fn meeting(rows: RecordBatch, checks: &[Check]) -> Result<RecordBatch
         }
     }
     Ok(datafusion::arrow::compute::filter_record_batch(&rows, &BooleanArray::from(met))?)
+}
+
+/// `rows` sorted by `order`'s columns, each in its direction, NULLs where it says (`Order::by`). Rows of one sort key's value
+/// keep their order, as SQL's sort doesn't say which comes first either.
+fn ordered(rows: RecordBatch, order: &[Order]) -> Result<RecordBatch> {
+    if order.is_empty() || rows.num_rows() < 2 {
+        return Ok(rows);
+    }
+    let by: Vec<SortColumn> = order.iter().map(|o| SortColumn { values: rows.column(o.at).clone(), options: Some(o.by) }).collect();
+    Ok(take_record_batch(&rows, &lexsort_to_indices(&by, None)?)?)
 }
 
 /// The most keys one batched lookup takes (`found_many`, `held_many`): more are one query, where the keys as a table of their own
@@ -417,21 +443,41 @@ pub struct Point {
     pub meta: Arc<TableMeta>,
     pub names: Vec<String>,      // the columns it returns
     pub shown: Vec<String>,      // what its answer calls them (`SELECT name AS n`: n)
-    one: Option<(i64, bool)>,    // the number it asks for in place of columns (`names` is empty), and does it name it (`AS one`)
+    gives: Gives,                // what its answer is in place of columns (`names` is empty), or none of that
     pub asked: Asked,            // the key, and what else its row is to meet
+    order: Vec<Order>,           // how its rows are sorted (`ORDER BY`), in the order they are sorted by
     limit: Option<Said>,         // (a page that leaves a row out is SQL's: `sought`)
     offset: Option<Said>,
     schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
-    read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types: `names`, then those it asks more of
+    read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types: `names`, then those it asks more of, then the order's
     places: crate::pg_types::Places, // which of its table's columns each is, as Postgres's catalog numbers them
+}
+
+/// What a point's answer is in place of its columns: nothing (the columns of `names`), a number in every row (`SELECT 1`, the
+/// bool: does the statement name it), or the count of its rows (`SELECT count(*)`, the bool: does it name it). A count is for
+/// a by-column point only (`by_column`): a count by key is SQL's, whose checks may warn or refuse it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gives { Columns, Number(i64, bool), Count(bool) }
+
+/// One column the rows are sorted by (`ORDER BY`): `at` is its place in `Point::read`, `col` its name, `by` its direction and
+/// NULLs' place, `said` whether the statement says where the NULLs go (`unsure`).
+#[derive(Clone, Debug)]
+pub struct Order {
+    pub at: usize,
+    pub col: String,
+    pub by: SortOptions,
+    pub said: bool,
 }
 
 impl Point {
     /// A point query's plan, with its answer's and read columns made now, so a lookup builds its answer with no schema to
-    /// make. An error means SQL answers the statement (`point_of`).
-    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, asked: Asked) -> Result<Point> {
+    /// make. `order`: each column its rows are sorted by, with its direction and NULLs' place, and whether those are said
+    /// (`Order`). An error means SQL answers the statement (`point_of`).
+    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, asked: Asked, order: Vec<(String, SortOptions, bool)>) -> Result<Point> {
         let types: HashMap<&str, &str> = meta.columns().collect();
-        let reads: Vec<String> = names.iter().chain(asked.rest.iter().map(|(c, _)| c)).cloned().collect();
+        let reads: Vec<String> = names.iter().chain(asked.rest.iter().map(|(c, _)| c)).chain(order.iter().map(|(c, _, _)| c)).cloned().collect();
+        let first_order = names.len() + asked.rest.len();
+        let order: Vec<Order> = order.into_iter().enumerate().map(|(j, (col, by, said))| Order { at: first_order + j, col, by, said }).collect();
         let schema_of = |labels: &[String]| -> Result<datafusion::arrow::datatypes::SchemaRef> {
             let columns = reads.iter().zip(labels).map(|(c, n)| Ok((n.clone(), types.get(c.as_str()).with_context(|| format!("column {c} isn't in its table"))?.to_string())))
                 .collect::<Result<Vec<_>>>()?;
@@ -443,7 +489,7 @@ impl Point {
         let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
         let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
         let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
-        Ok(Point { table, meta, names, shown, one: None, asked, limit: None, offset: None, schema, read, places })
+        Ok(Point { table, meta, names, shown, gives: Gives::Columns, asked, order, limit: None, offset: None, schema, read, places })
     }
 
     /// It, asking for the number `n`, called `name` (None: as SQL names one), in place of columns.
@@ -451,7 +497,15 @@ impl Point {
         let named = name.is_some();
         let name = name.unwrap_or_else(|| datafusion::prelude::lit(n).schema_name().to_string());
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new(&name, DataType::Int64, false)]));
-        Point { one: Some((n, named)), schema, shown: vec![name], places: Arc::new([None]), ..self }
+        Point { gives: Gives::Number(n, named), schema, shown: vec![name], places: Arc::new([None]), ..self }
+    }
+
+    /// It, counting its rows, called `name` (None: `count(*)`, as SQL names it), in place of columns.
+    fn counting(self, name: Option<String>) -> Point {
+        let named = name.is_some();
+        let name = name.unwrap_or_else(|| "count(*)".to_string());
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new(&name, DataType::Int64, false)]));
+        Point { gives: Gives::Count(named), schema, shown: vec![name], places: Arc::new([None]), ..self }
     }
 
     /// Its answer's columns.
@@ -462,26 +516,50 @@ impl Point {
         let text = |s: &String| 24 + s.len();
         std::mem::size_of::<Point>() + self.table.len() + self.names.iter().chain(&self.shown).map(text).sum::<usize>()
             + self.asked.bytes(&self.meta) + schema_bytes(&self.schema) + schema_bytes(&self.read)
-            + std::mem::size_of_val(&*self.places)
+            + std::mem::size_of_val(&*self.places) + self.order.iter().map(|o| 24 + o.col.len()).sum::<usize>()
     }
 
     /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.
     pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> {
-        match self.one {
-            Some(_) => vec![None],
-            None => self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect(),
+        match self.gives {
+            Gives::Columns => self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect(),
+            _ => vec![None],
         }
     }
 
     /// What its columns are to the Postgres door, as `scope` reads its table: one granted some of its columns alone is told no
-    /// places, since its catalog numbers those (`pg_catalog::relation_oid`).
+    /// places, since its catalog numbers those (`pg_catalog::relation_oid`). A number or a count is named as Postgres names
+    /// it: `?column?` for `SELECT 1`, `count` for `count(*)`, else the alias it has.
     pub fn shape(&self, scope: &crate::rights::Scope) -> crate::pg_types::Shape {
         let places = if scope.columns(&self.table) == Some(None) { self.places.clone() } else { Default::default() };
-        match self.one {
-            Some((_, false)) => crate::pg_types::Shape::nameless(),
-            _ => crate::pg_types::Shape::unnamed(self.types(), places),
+        match self.gives {
+            Gives::Number(_, false) => crate::pg_types::Shape::nameless(),
+            Gives::Number(_, true) => crate::pg_types::Shape::named(&self.shown[0]),
+            Gives::Count(false) => crate::pg_types::Shape::named("count"),
+            Gives::Count(true) => crate::pg_types::Shape::named(&self.shown[0]),
+            Gives::Columns => crate::pg_types::Shape::unnamed(self.types(), places),
         }
     }
+
+    /// Is it a point by another column than a key (`point_of`): a condition that names no key, or not all of them, which
+    /// `serve::by_column` answers and no key lookup does.
+    pub fn by_column(&self) -> bool { self.asked.key.is_empty() }
+
+    /// Does it sort its rows by a column whose NULLs' place the statement doesn't say? A session's own setting of that
+    /// place is SQL's to say then (`set::any`).
+    pub fn unsure(&self) -> bool { self.order.iter().any(|o| !o.said) }
+
+    /// Its LIMIT and OFFSET as `params` give them: how many rows it skips, and at most how many it returns (None: all). None
+    /// for a number that is negative or not a number.
+    pub fn cut(&self, params: &HashMap<String, serde_json::Value>) -> Option<(usize, Option<usize>)> {
+        let count = |v: &Said| usize::try_from(v.count(params)?).ok();
+        let skip = match &self.offset { Some(o) => count(o)?, None => 0 };
+        let at = match &self.limit { Some(l) => Some(count(l)?), None => None };
+        Some((skip, at))
+    }
+
+    /// The values of its key and of what its rows are to meet, as `checks` (`Asked::checks`), its parameters from `params`.
+    pub fn checks(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<Check>> { self.asked.checks(&self.meta, params) }
 
     /// Its parameters' types (`$1`…, in order), as the columns they stand for (or a list of them), a LIMIT's and an OFFSET's as a whole number's.
     pub fn parameters(&self, sql: &str) -> Vec<DataType> {
@@ -511,13 +589,17 @@ impl Point {
     /// Rows of its table (their columns by the table's names, as `lookup_versioned` or a transaction gives them) as its answer: those
     /// that meet `checks`, its columns by name (a row from before an ADD COLUMN lacks one), under the names its answer gives them.
     pub fn shaped(&self, rows: &RecordBatch, checks: &[Check]) -> Result<RecordBatch> {
-        let read = match (self.one, checks) {
-            (Some(_), []) => rows.clone(), // (it reads no column)
-            _ => meeting(crate::query::conform(rows, &self.read)?, checks)?,
+        // (a number reads no column, unless its rows are sorted by one)
+        let reads_none = matches!(self.gives, Gives::Number(..)) && self.order.is_empty();
+        let read = match (reads_none, checks) {
+            (true, []) => rows.clone(),
+            _ => ordered(meeting(crate::query::conform(rows, &self.read)?, checks)?, &self.order)?,
         };
-        let columns = match self.one {
-            Some((n, _)) => vec![Arc::new(Int64Array::from(vec![n; read.num_rows()])) as ArrayRef],
-            None => read.columns()[..self.names.len()].to_vec(),
+        let columns = match self.gives {
+            Gives::Number(n, _) => vec![Arc::new(Int64Array::from(vec![n; read.num_rows()])) as ArrayRef],
+            // (a count is one row: the rows there are, once they meet the checks)
+            Gives::Count(_) => vec![Arc::new(Int64Array::from(vec![read.num_rows() as i64])) as ArrayRef],
+            Gives::Columns => read.columns()[..self.names.len()].to_vec(),
         };
         Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
     }
@@ -542,7 +624,7 @@ impl Point {
 /// table's entry, and leaves no kept `Point` with the table's old columns and files. A node whose catalog has no version
 /// (a follower between seeds) works it out each time.
 pub async fn point(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Arc<Point>>> {
-    Ok(worked_out(lake, sql).await?.filter(|p| scope.reads(&p.table, p.names.iter().chain(&p.meta.key).chain(p.asked.rest.iter().map(|(c, _)| c)).map(String::as_str))))
+    Ok(worked_out(lake, sql).await?.filter(|p| scope.reads(&p.table, p.names.iter().chain(&p.meta.key).chain(p.asked.rest.iter().map(|(c, _)| c)).chain(p.order.iter().map(|o| &o.col)).map(String::as_str))))
 }
 
 async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
@@ -658,7 +740,8 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
     let items = s.projection.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     let called = alias.as_ref().map(|a| format!(" {a}")).unwrap_or_default();
     let paged = q.limit_clause.as_ref().map(|l| l.to_string()).unwrap_or_default();
-    if stmt.to_string() != format!("SELECT {items} FROM {name}{called} WHERE {filter}{paged}") {
+    let sorted = q.order_by.as_ref().map(|o| format!(" {o}")).unwrap_or_default();
+    if stmt.to_string() != format!("SELECT {items} FROM {name}{called} WHERE {filter}{sorted}{paged}") {
         return Ok(None);
     }
     // (a table's name, its schema's before it or not, `public.t` being t as everywhere: `ddl::resolve`)
@@ -668,38 +751,111 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
         Some([s, t]) => crate::text::join(s, t),
         _ => return Ok(None),
     };
-    let (Some(from), Some((limit, offset))) = (known_as(&table, alias.as_ref()), page(q.limit_clause.as_ref())) else { return Ok(None) };
+    let Some(from) = known_as(&table, alias.as_ref()) else { return Ok(None) };
     let Some(meta) = lake.cat.meta(&table_key(&table)).await? else { return Ok(None) };
     if !pointable(&meta) {
         return Ok(None);
     }
-    let Some(asked) = asked_of(&meta, &from, filter) else { return Ok(None) };
+    let Some(asked) = point_asked(&meta, &from, filter) else { return Ok(None) };
+    let Some((limit, offset)) = page(q.limit_clause.as_ref(), asked.key.is_empty()) else { return Ok(None) };
     // (one parameter in two places, a key's and a page's, has the type of one of them: SQL says which)
     let mut sent = std::collections::HashSet::new();
     if !asked.said(&meta).map(|(_, v)| v).chain([&limit, &offset].into_iter().flatten()).all(|v| match v { Said::Sent { name, .. } => sent.insert(name.clone()), Said::Is(_) => true }) {
         return Ok(None);
     }
-    let one = numeral(&s.projection);
-    if asked.several() && (one.is_some() || !batched(&meta, 1)) {
+    let (one, counted) = (numeral(&s.projection), counting(&s.projection));
+    if asked.several() && (one.is_some() || counted.is_some() || !batched(&meta, 1)) {
         return Ok(None);
     }
-    let Some((names, shown)) = one.as_ref().map(|_| Default::default()).or_else(|| answered(&meta, &from, &s.projection)) else { return Ok(None) };
-    let point = Point::new(table, meta, names, shown, asked).ok().map(|p| Point { limit, offset, ..p });
-    Ok(point.map(|p| match one {
-        Some((n, name)) => p.asking(n, name),
-        None => p,
+    let by_column = asked.key.is_empty(); // (a point by another column names no key)
+    // (a count is SQL's by key: its checks may warn of or refuse it; and a page or a sort of one counts what SQL has to cut)
+    if counted.is_some() && (!by_column || q.order_by.is_some() || limit.is_some() || offset.is_some()) {
+        return Ok(None);
+    }
+    let answer = match (&one, &counted) {
+        (None, None) => answered(&meta, &from, &s.projection),
+        _ => Some((vec![], vec![])), // (a number or a count reads no column of the answer)
+    };
+    let Some((names, shown)) = answer else { return Ok(None) };
+    let Some(order) = order_of(&meta, &from, &names, &shown, q.order_by.as_ref()) else { return Ok(None) };
+    // (a key lookup's rows are one key's, or a few keys': a sort by a key column is the keys' own order; by another column
+    // it is SQL's, as it was)
+    if !by_column && order.iter().any(|(col, _, _)| !meta.key.contains(col)) {
+        return Ok(None);
+    }
+    let point = Point::new(table, meta, names, shown, asked, order).ok().map(|p| Point { limit, offset, ..p });
+    Ok(point.map(|p| match (one, counted) {
+        (Some((n, name)), _) => p.asking(n, name),
+        (None, Some(name)) => p.counting(name),
+        (None, None) => p,
     }))
 }
 
-/// A lookup's LIMIT and OFFSET (None: it has none). None: a page that is SQL's to answer, one that leaves every row out among them
-/// (`Point::sought` compares the rest with the keys).
-fn page(clause: Option<&datafusion::sql::sqlparser::ast::LimitClause>) -> Option<(Option<Said>, Option<Said>)> {
+/// The count a SELECT list is, `count(*)` or `count(*) AS n` (its name, None if it has none). None for any other list.
+fn counting(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<Option<String>> {
+    use datafusion::sql::sqlparser::ast::{Expr, SelectItem};
+    let (e, name) = match items {
+        [SelectItem::UnnamedExpr(e)] => (e, None),
+        [SelectItem::ExprWithAlias { expr, alias }] => (expr, Some(alias)),
+        _ => return None,
+    };
+    let is_count = matches!(e, Expr::Function(_)) && e.to_string().eq_ignore_ascii_case("count(*)");
+    is_count.then(|| name.map(crate::text::ident))
+}
+
+/// What a point's `ORDER BY` sorts its rows by (`Point::order`): each item a column, bare (an answer's column of that name
+/// first, as SQL reads it, else the table's) or after the table's name; `ASC` or `DESC`, and `NULLS FIRST` or `LAST` where
+/// the statement says it. Unsaid, NULLs are last ascending and first descending, as SQL sorts them. None for anything else
+/// (a number, an expression, `ORDER BY ALL`, `WITH FILL`, `INTERPOLATE`), and for a column whose stored order isn't its
+/// value's (`ordered_by_value`).
+fn order_of(meta: &TableMeta, from: &[String], names: &[String], shown: &[String], by: Option<&datafusion::sql::sqlparser::ast::OrderBy>) -> Option<Vec<(String, SortOptions, bool)>> {
+    use datafusion::sql::sqlparser::ast::{Expr, OrderByKind};
+    let Some(by) = by else { return Some(vec![]) };
+    let OrderByKind::Expressions(items) = &by.kind else { return None };
+    if by.interpolate.is_some() {
+        return None;
+    }
+    items.iter().map(|i| {
+        if i.with_fill.is_some() {
+            return None;
+        }
+        let col = match &i.expr {
+            Expr::Identifier(n) => {
+                let n = crate::text::ident(n);
+                shown.iter().position(|s| *s == n).map(|p| names[p].clone()).unwrap_or(n)
+            }
+            Expr::CompoundIdentifier(_) => column(from, &i.expr)?,
+            _ => return None,
+        };
+        let stored = meta.columns().any(|(c, _)| c == col) && !crate::text::NAMES.contains(&col.as_str()) && !meta.marker(&col);
+        if !stored || !ordered_by_value(meta, &col) {
+            return None;
+        }
+        let descending = i.options.asc == Some(false);
+        let nulls_first = i.options.nulls_first.unwrap_or(descending);
+        Some((col, SortOptions { descending, nulls_first }, i.options.nulls_first.is_some()))
+    }).collect()
+}
+
+/// Is a column's stored order its value's order, so a sort of its rows (`ordered`) is SQL's: a whole number, a decimal, a
+/// boolean, a date, a timestamp, or a text that is plain or a varchar. Not a uuid, a jsonb, an enum or a float: their stored
+/// order is not the order SQL sorts them by (a float's NaN and -0 sort another way).
+fn ordered_by_value(meta: &TableMeta, c: &str) -> bool {
+    let Some(t) = meta.columns().find(|(n, _)| *n == c).map(|(_, t)| t) else { return false };
+    let typed = whole(meta, c) || t == "Boolean" || t.starts_with("Decimal") || t.starts_with("Date") || t.starts_with("Timestamp") || text(meta, c);
+    typed && meta.held_of(c).map_or(true, |h| h.starts_with("varchar"))
+}
+
+/// A lookup's LIMIT and OFFSET (None: it has none). A sent one is any whole number, and a negative one is SQL's to refuse (`cut`).
+/// A literal one a key lookup leaves to SQL unless it keeps every row (`Point::sought`: a LIMIT past none, an OFFSET of none);
+/// a by-column point, `by_column`, answers any (`cut`).
+fn page(clause: Option<&datafusion::sql::sqlparser::ast::LimitClause>, by_column: bool) -> Option<(Option<Said>, Option<Said>)> {
     use datafusion::sql::sqlparser::ast::{Expr, LimitClause, Value};
-    let part = |e: Option<&Expr>, leaves: fn(i64) -> bool| match e {
+    let part = |e: Option<&Expr>, whole: fn(i64) -> bool| match e {
         None => Some(None),
         Some(Expr::Value(v)) => match &v.value {
             Value::Placeholder(p) => Some(Some(Said::Sent { name: p.trim_start_matches('$').to_string(), cast: None, each: false })),
-            Value::Number(n, false) if n.parse().is_ok_and(leaves) => Some(Some(Said::Is(n.clone()))),
+            Value::Number(n, false) if by_column || n.parse().is_ok_and(whole) => Some(Some(Said::Is(n.clone()))),
             _ => None,
         },
         Some(_) => None,
@@ -845,6 +1001,33 @@ fn compared(meta: &TableMeta, c: &str) -> bool {
 /// `id = ANY($1)`); and of its other columns that they hold no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
 /// `NOT archived`). None: any other condition.
 fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
+    let (mut key, rest, made) = conditions(meta, from, filter)?;
+    Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, made })
+}
+
+/// What a point's condition asks (`point_of`): the key's values, when it names every key column; else what it asks by another
+/// column. Then the key columns it names are compared as the rest are (`compared`), and at least one of the rest must hold
+/// a value (`Asks::Any`): a condition that is only NULL tests is SQL's. None when SQL answers it.
+fn point_asked(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
+    let (mut key, mut rest, made) = conditions(meta, from, filter)?;
+    if meta.key.iter().all(|k| key.contains_key(k)) {
+        let key = meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?;
+        return Some(Asked { key, rest, made });
+    }
+    for k in &meta.key {
+        if let Some(values) = key.remove(k) {
+            if !compared(meta, k) {
+                return None;
+            }
+            rest.push((k.clone(), Asks::Any(values)));
+        }
+    }
+    rest.iter().any(|(_, a)| matches!(a, Asks::Any(_))).then(|| Asked { key: vec![], rest, made })
+}
+
+/// The conditions of `filter` (`asked_of`), each as the key's column or the rest's: the key's values by column, the rest's
+/// asks, and whether a value is cast or worked out. None: a condition that is none of these.
+fn conditions(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<(HashMap<String, Vec<Said>>, Vec<(String, Asks)>, bool)> {
     use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
     let (mut key, mut rest, mut made): (HashMap<String, Vec<Said>>, Vec<(String, Asks)>, bool) = Default::default();
     let held = |e: &Expr| column(from, e).filter(|c| c != "_deleted" && meta.columns().any(|(n, _)| n == c));
@@ -893,7 +1076,7 @@ fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpars
             return None;
         }
     }
-    Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, made })
+    Some((key, rest, made))
 }
 
 /// What a schema kept with a plan holds, as the node's line counts it.
@@ -1708,7 +1891,7 @@ mod tests {
         assert!(full - empty <= 100_000 * 24 * 3, "not wildly more: {full}");
 
         let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]); entry.key = vec!["b".into()]; Arc::new(entry) };
-        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], Asked { key: vec![vec![Said::Is(b.into())]], rest: vec![], made: false }).unwrap();
+        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], Asked { key: vec![vec![Said::Is(b.into())]], rest: vec![], made: false }, vec![]).unwrap();
         assert_eq!(p(&"x".repeat(1000)).bytes() - p("").bytes(), 1000, "its key's text");
         assert!(p("").bytes() < 1024, "its table's columns aren't its own");
     }

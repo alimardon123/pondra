@@ -699,6 +699,61 @@ pub(crate) fn leads_first(sql: &str) -> bool {
     guest_for(sql) == crate::lifecycle::Guest::Writes || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
+/// A point by another column than a key (`serve::by_column`), answered with no plan: `sql`'s rows as of the commit a plan
+/// would read them at. None where the plan answers: a statement that isn't one, a limit or a sort that can't be answered
+/// here, a transaction that has the table of its own, a row filter, or a number that is not a value.
+pub(crate) async fn by_column(lake: &crate::store::Lake, sql: &str, params: &crate::engine::Params, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
+    if crate::query::sent() || scope.max_rows().is_some() {
+        return Ok(None); // (a request's own tables come before the lake's: SQL reads them; a cut answer says so each time: `answer::cut`)
+    }
+    let Some(p) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
+    if !p.by_column() || scope.filtered(&p.table) || (p.unsure() && crate::set::any()) {
+        return Ok(None);
+    }
+    let values = asked_values(params);
+    let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
+    let Some(upto) = read_point(lake, &p.table).await? else { return Ok(None) };
+    crate::serve::by_column::rows(lake, &p, &checks, cut, upto).await
+}
+
+/// The values a query is bound with, as the JSON values a point's checks and cut take (`Point::checks`): whole numbers, texts and
+/// booleans. Any other type, or a NULL, is left out, so the checks it is in are SQL's.
+fn asked_values(params: &crate::engine::Params) -> HashMap<String, serde_json::Value> {
+    use datafusion::scalar::ScalarValue as S;
+    use serde_json::Value;
+    params.iter().filter_map(|(name, v)| {
+        let value = match v {
+            S::Int8(Some(n)) => Value::from(*n),
+            S::Int16(Some(n)) => Value::from(*n),
+            S::Int32(Some(n)) => Value::from(*n),
+            S::Int64(Some(n)) => Value::from(*n),
+            S::UInt8(Some(n)) => Value::from(*n),
+            S::UInt16(Some(n)) => Value::from(*n),
+            S::UInt32(Some(n)) => Value::from(*n),
+            S::UInt64(Some(n)) => Value::from(*n),
+            S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s)) => Value::from(s.clone()),
+            S::Boolean(Some(b)) => Value::from(*b),
+            _ => return None,
+        };
+        Some((name.clone(), value))
+    }).collect()
+}
+
+/// The commit a plan of a read of `table` would read at (`query::sources_body`), for a point by another column: outside a
+/// transaction, the lake's newest, with the log read as far as the catalog's entries say. In a transaction, its snapshot, for
+/// READ COMMITTED and a table the transaction has nothing of its own in (no write, no change). None: a plan reads it.
+async fn read_point(lake: &crate::store::Lake, table: &str) -> Result<Option<u64>> {
+    if !crate::txn::open() {
+        lake.cat.settle().await?;
+        return Ok(Some(lake.visible()));
+    }
+    let own = crate::txn::own_in(lake, table).is_some() || crate::txn::touched(table);
+    if own || crate::txn::repeatable().is_some() {
+        return Ok(None);
+    }
+    Ok(crate::txn::snapshot())
+}
+
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
@@ -781,6 +836,9 @@ pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMa
         return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys, checks)| Lookup { point, by: By::Txn(keys, checks) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
     }
     let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
+    if point.unsure() && crate::set::any() {
+        return Ok(None); // (the session may sort NULLs its own way: SQL sorts them)
+    }
     let Some(sought) = point.sought(params) else { return Ok(None) };
     Ok(Some(Lookup { point, by: By::Lake(sought) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)))
 }
@@ -1069,6 +1127,9 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
             if let Some(row) = l.rows(&app.lake).await? {
                 return Ok(Some(pointed(app, takes, row, "a key lookup, as the front wrote it")?)); // a key lookup: no planning (phase 0)
             }
+        }
+        if let Some(row) = by_column(&app.lake, one, params, scope).await? {
+            return Ok(Some(pointed(app, takes, row, "a lookup by a column's value")?)); // rows by another column: no planning either
         }
     }
     // (the Postgres door's rows, `KeptRows`, past `query::stream_bytes`, go to `told` as the plan makes them: each waits

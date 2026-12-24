@@ -451,15 +451,39 @@ fn slice_rows(rows: &[RecordBatch], mut from: usize, mut len: usize) -> Vec<Reco
 /// A GROUP BY over joins' weighing spans its change's log part so (`rerun::by_steps`, J8 P9).
 pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
     let meta = &*meta.reading();
+    let (s, keyed, sys) = log_form(meta)?;
+    let of = (meta.tiered, (keyed, sys, s.fields().clone()));
+    Ok(tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of && t.through >= upto).map(|t| t.between(after, upto))))
+}
+
+/// The form a query reads a table's log in (`Tail::of`): its read schema, a keyed table's with `_ord` last, whether it is keyed,
+/// and whether it has the system columns. `kept_tail`, `log_rows` and `sources_body` all take it from here, so one kept tail
+/// serves each of them.
+pub(crate) fn log_form(meta: &TableMeta) -> Result<(SchemaRef, bool, bool)> {
     let (schema, keyed) = (meta.read_schema()?, !meta.key.is_empty());
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
     let mut fields = schema.fields().to_vec();
     if keyed {
         fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
     }
-    let s = Schema::new(fields);
+    Ok((Arc::new(Schema::new(fields)), keyed, sys))
+}
+
+/// A keyed table's log rows past its files, up to segment `upto`, oldest first (so the newest is last), from the tail a node
+/// keeps of it in the form a query reads (`log_form`). Nothing is read here but the catalog's list of the table's segments: a
+/// tail whose mark is before `upto` serves as far as no segment naming the table lies between, and any such segment is read by
+/// the plan. None where the node keeps no tail of that form or one is short. Some(empty) when there are none.
+pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
+    if upto <= meta.tiered {
+        return Ok(Some(vec![]));
+    }
+    let (s, keyed, sys) = log_form(meta)?;
     let of = (meta.tiered, (keyed, sys, s.fields().clone()));
-    Ok(tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of && t.through >= upto).map(|t| t.between(after, upto))))
+    let Some(kept) = tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of).cloned()) else { return Ok(None) };
+    if kept.through < upto && !listed(lake, name, kept.through, Some(upto), false).await?.segs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(kept.between(meta.tiered, upto)))
 }
 
 /// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes), as its queries read
@@ -702,12 +726,8 @@ async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Tabl
         let df = read_files(lake, ctx, meta.files.iter().collect(), meta, &schema).await?;
         files.push(if keyed { df.with_column("_ord", lit(0u64))? } else { df });
     }
-    let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID); // (`sys::with_sys`)
-    let mut fields = schema.fields().to_vec(); // the table's own schema, so every batch agrees
-    if keyed {
-        fields.push(Arc::new(Field::new("_ord", DataType::UInt64, false)));
-    }
-    let Some((batches, _, tail)) = tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &Arc::new(Schema::new(fields)), None).await? else { return Ok((None, files)) };
+    let (form, _, sys) = log_form(meta)?; // (`sys`: `sys::with_sys`; the table's own schema, so every batch agrees)
+    let Some((batches, _, tail)) = tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &form, None).await? else { return Ok((None, files)) };
     debug_assert!(tail.pieces.is_empty(), "a whole read of the log has no pieces (`only` is not set)");
     Ok((Some(ctx.read_table(Arc::new(LogRows { schema: batches[0].schema(), batches, tail, known: known_in(ctx) }))?), files))
 }

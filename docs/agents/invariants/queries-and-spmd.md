@@ -147,6 +147,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    lookup of them all (`serve::found_many`, up to `serve::BATCH`), each key once and in their order. A lookup
    finds what `=` finds: each takes only a value one stored value equals as it is written (`serve::exact`), and SQL compares any other
    ('24 hours' for a stored '1 day', 1.005 for a `NUMERIC(10, 2)`: `tests/forms/key_equals.slt`).
+   A point by another column (`WHERE customer = 77 ORDER BY id DESC LIMIT 10`, `SELECT count(*)` of it) is answered with no plan too,
+   from the held columns and the log's kept tail, by `serve::by_column` only where that is small, and only for what its statement
+   says: the row is the newest version of its key (a row moved, deleted or written again in a newer part is not answered), an ORDER
+   BY of stored values, a count with no page or sort; a key lookup takes an ORDER BY of its key's columns only. Each answer is the
+   plan's (`a_point_by_another_column_answers_what_the_plan_answers`, which fails without the newest-version check).
 199. **A query's session is a copy, and only its functions are shared** (`Lake::session_with`):
    the functions, planners and rules every session has are made once a partition count and
    copied; each copy gets catalogs of its own, so the tables, views and temporary tables a query

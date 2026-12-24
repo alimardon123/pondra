@@ -179,10 +179,10 @@ fn buffers(d: &ArrayData, f: &mut dyn FnMut(&datafusion::arrow::buffer::Buffer))
 /// ranges of the columns that have them. A batch is put together only when the scan reads it (`HotSource::open`),
 /// so planning costs a few steps a file, not a step a batch.
 #[derive(Clone)]
-struct Held {
+pub(crate) struct Held {
     columns: Vec<Arc<Column>>,
-    rows: Arc<Vec<usize>>,
-    ranges: Arc<HashMap<String, crate::scan::Bounds>>,
+    pub(crate) rows: Arc<Vec<usize>>,
+    pub(crate) ranges: Arc<HashMap<String, crate::scan::Bounds>>,
 }
 
 impl Held {
@@ -195,7 +195,7 @@ impl Held {
     }
 
     /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
-    fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
+    pub(crate) fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
 
     /// Held columns `columns` (one per field of `fields`, in its order), with each one's ranges by its field's name.
     fn new(fields: &[FieldRef], rows: Arc<Vec<usize>>, columns: Vec<Arc<Column>>) -> Held {
@@ -413,6 +413,10 @@ impl Hot {
         });
         rows.retain(|k, _| !gone.contains(base(k)));
     }
+
+    /// `file`'s columns of `schema` as they are held, if all of them are (`get`), marked as read by a query's scan, so the
+    /// cache keeps them as a query's. Nothing is loaded here: a column that isn't held is None, and the plan loads it.
+    pub(crate) fn whole(&self, f: &DataFile, schema: &SchemaRef) -> Option<Held> { self.get(&f.path, schema, true) }
 
     /// `file`'s columns of `schema`, if all of them are here, as a `Held`. None when a column's arrays aren't of the
     /// field's type, or a field that can't be null holds one: the checks a batch's build made, made once here (all of
