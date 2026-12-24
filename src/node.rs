@@ -6676,7 +6676,7 @@ mod tests {
             let id_of = |name: &str| fields.iter().find(|f| f["name"] == name).map(|f| f["id"].as_i64().unwrap());
             assert_eq!(fields.iter().find(|f| f["name"] == "c").unwrap()["type"], "string", "the new type");
             assert!(after["snapshots"].as_array().unwrap().iter().all(|s| s["snapshot-id"] != was_snapshot), "no snapshot from before");
-            assert!(id_of("c").unwrap() > id_of("a").unwrap() + 1, "the id of c keeps the gap b left");
+            assert_eq!((id_of("a"), id_of("c")), (Some(1), Some(2)), "numbered as a table made anew, as CREATE OR REPLACE's is: no file from before is in it");
             let (mut checked, mut files) = (0, 0);
             for f in &pm.files {
                 files += 1;
@@ -6734,13 +6734,16 @@ mod tests {
             run("ALTER TABLE q ALTER COLUMN v TYPE INT USING v::int").await;
             assert_eq!(read("SELECT id, v + 1 FROM q ORDER BY id").await, "1 2\n2 3", "sent again, every row in the new type");
 
-            // In a transaction DDL runs at once and ROLLBACK won't undo it: a widening keeps its type, and an ALTER that writes the rows
-            // again runs at once with the notice ADD PRIMARY KEY gives.
+            // In a transaction a widening is the transaction's own, gone with its ROLLBACK and there after its COMMIT, and an ALTER that
+            // writes the rows again runs at once with the notice ADD PRIMARY KEY gives.
             run("CREATE TABLE x (id BIGINT, n INT)").await;
             run("INSERT INTO x VALUES (1, 10)").await;
-            let (out, _) = crate::routines::with_notices(run_sql(&app, &node, "BEGIN; ALTER TABLE x ALTER COLUMN n TYPE BIGINT USING n::bigint; ROLLBACK")).await;
-            out.unwrap_or_else(|e| panic!("{e:#}"));
-            assert_eq!(dtype("x", "n").await, dtype("tb", "n").await, "the widening is kept after ROLLBACK");
+            let was = dtype("x", "n").await;
+            for (end, now) in [("ROLLBACK", was), ("COMMIT", dtype("tb", "n").await)] {
+                let (out, _) = crate::routines::with_notices(run_sql(&app, &node, &format!("BEGIN; ALTER TABLE x ALTER COLUMN n TYPE BIGINT USING n::bigint; {end}"))).await;
+                out.unwrap_or_else(|e| panic!("{e:#}"));
+                assert_eq!(dtype("x", "n").await, now, "the widening after {end}");
+            }
             let (out, heard) = crate::routines::with_notices(run_sql(&app, &node, "BEGIN; ALTER TABLE x ALTER COLUMN n TYPE TEXT; ROLLBACK")).await;
             out.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(dtype("x", "n").await, dtype("tt", "v").await, "and the rewrite is kept too");

@@ -3841,16 +3841,6 @@ pub(crate) async fn readers_refuse(lake: &Lake, name: &str, m: &TableMeta, colum
     Ok(())
 }
 
-/// The type a column of `sql_type` is stored as, as `column_changed` plans it: a moment's plain type, with its digits kept by the
-/// column (`rules::create::plain_moment`).
-async fn stored_type(sql_type: &str) -> Result<datafusion::arrow::datatypes::DataType> {
-    let declared = crate::types::declared(sql_type)?;
-    let plain = declared.as_deref().and_then(crate::rules::create::plain_moment).map_or_else(|| sql_type.to_string(), |t| t.to_string());
-    let ctx = crate::column_sql::reads_types(Default::default());
-    ctx.sql(&format!("CREATE TABLE t (c {plain})")).await?;
-    Ok(crate::answer::stored(ctx.table("t").await?.schema().field(0).data_type()))
-}
-
 /// Do the rows there already read as `sql_type`, so that the column's entry alone changes and no row is written (`Retype`)? True
 /// where the stored type is the column's own or widens (`widens`), and no other check of the rows is needed: false for an enum;
 /// a type the lake checks as it is written (uuid, JSON, JSONB, one `column_types::stored` knows) when the column doesn't hold
@@ -3858,7 +3848,7 @@ async fn stored_type(sql_type: &str) -> Result<datafusion::arrow::datatypes::Dat
 /// column a partition, a spec or a whole-table rule reads.
 pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type: &str) -> Result<bool> {
     let Some(stored) = m.stored(column).map(str::to_string) else { return Ok(false) };
-    let (_, held, enumerated) = crate::write::column_type(lake, sql_type).await?;
+    let (planned, held, enumerated) = crate::write::column_type(lake, sql_type).await?;
     let own = m.col(&stored).and_then(|c| c.held.clone());
     let checked = |h: &str| matches!(h, "uuid" | "json" | "jsonb") || crate::column_types::stored(h).is_some();
     if enumerated.is_some() || (held != own && (held.as_deref().is_some_and(checked) || own.as_deref().is_some_and(checked))) {
@@ -3872,7 +3862,7 @@ pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type:
     if partition || whole {
         return Ok(false);
     }
-    let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, stored_type(sql_type).await?);
+    let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, crate::answer::dtype(&planned)?);
     Ok(old == new || widens(&old, &new))
 }
 
@@ -3900,8 +3890,7 @@ pub(crate) async fn retypable(lake: &Lake, name: &str, m: &TableMeta, r: &Retype
         return Err(crate::codes::coded("0A000", format!("{name} merges its columns by key: a table that merges can't have {column}'s type changed by a copy: change the table's merge first")));
     }
     use datafusion::arrow::datatypes::DataType as Arrow;
-    // (only its own type is asked: an enum's name plans none)
-    if m.col(&stored).is_some_and(|c| c.identity.is_some()) && !matches!(stored_type(&r.sql_type).await, Ok(Arrow::Int16 | Arrow::Int32 | Arrow::Int64)) {
+    if m.col(&stored).is_some_and(|c| c.identity.is_some()) && !matches!(crate::answer::dtype(&crate::write::column_type(lake, &r.sql_type).await?.0)?, Arrow::Int16 | Arrow::Int32 | Arrow::Int64) {
         return Err(crate::codes::coded("22023", "identity column type must be smallint, integer, or bigint"));
     }
     Ok(())

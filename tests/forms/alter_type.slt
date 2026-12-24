@@ -839,3 +839,33 @@ SELECT "Mixed", "order", v FROM sx.tq ORDER BY "order"
 statement ok
 DROP SCHEMA sx CASCADE
 
+
+# A column's own type is no change, one held as text a way (UUID, JSONB, INET, VARCHAR(n)) too: no row is written again.
+statement ok
+CREATE TABLE same_t (u UUID, j JSONB, i INET, v VARCHAR(4), m TIMESTAMP(3))
+
+statement ok
+INSERT INTO same_t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": 1}', '10.0.0.1', 'four', '2024-01-01 10:11:12.123')
+
+statement ok
+ALTER TABLE same_t ALTER COLUMN u TYPE UUID
+
+statement ok
+ALTER TABLE same_t ALTER COLUMN j TYPE JSONB
+
+statement ok
+ALTER TABLE same_t ALTER COLUMN i TYPE INET
+
+statement ok
+ALTER TABLE same_t ALTER COLUMN v TYPE VARCHAR(4)
+
+statement ok
+ALTER TABLE same_t ALTER COLUMN m TYPE TIMESTAMP(3)
+
+query TTTTT
+SELECT u::text, j::text, i::text, v, m::text FROM same_t
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 1} 10.0.0.1 four 2024-01-01 10:11:12.123
+
+statement ok
+DROP TABLE same_t

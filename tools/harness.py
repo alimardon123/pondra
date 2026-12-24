@@ -27866,7 +27866,7 @@ def uuids():
         check("ALTER TABLE ADD COLUMN other UUID: upper case refused, a canonical value taken and read back", add_column)
         check("RENAME COLUMN ref TO parent keeps it a uuid: 'nope' refused, psycopg returns uuid.UUID", rename_column)
         check("CREATE OR ALTER TABLE turning the VARCHAR name into UUID is refused 42804, and the column stays text", create_or_alter)
-        check("ALTER COLUMN … TYPE: VARCHAR to UUID refused 42804, UUID to UUID no change, UUID to TEXT is text from then on "
+        check("ALTER COLUMN … TYPE: VARCHAR to UUID refused 22P02 while a text is no uuid and taken once each is one, UUID to UUID no change, UUID to TEXT is text from then on "
               "(psycopg 25, 'nope' taken), as is CREATE OR ALTER's VARCHAR", alter_type)
         check("a table's uuid, json and jsonb columns go out in an Arrow answer named by their Arrow extension types (pondra.uuid, "
               "arrow.json, pondra.jsonb); a Parquet file of it with the names reads as the table's rows through Pondra, DuckDB and pyarrow", types_go_out)
