@@ -128,6 +128,7 @@ mod asks;
 mod friendly;
 mod sort_names;
 mod mixed;
+mod moment_format; // (a format of digits, names and plain text: read once, a column written or read by it)
 mod moment_text; // (a column of timestamps or times written as text at once)
 mod meant;
 mod series_rows;
