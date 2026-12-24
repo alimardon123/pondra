@@ -14,8 +14,8 @@ case $how in
     shift
     export RUSTFLAGS="${RUSTFLAGS:-} -Cprofile-use=$profile -Clinker-plugin-lto -Cembed-bitcode=yes"
     export RUSTC_WRAPPER=$(realpath "$(dirname "$0")")/rustc.sh PROFILED_LTO=${CARGO_PROFILE_DIST_LTO:-thin}
-    # (a function the profile saw run often gets a section of another name: tools/startup_layout.rs)
-    if [ -n "${PONDRA_STARTUP_LAYOUT:-}" ]; then export PONDRA_STARTUP_LAYOUT=profiled; fi
+    # (what a start of the program that counted ran, which train.py wrote beside the profile: tools/startup_layout.rs)
+    if [ -n "${PONDRA_STARTUP_LAYOUT:-}" ]; then export PONDRA_STARTUP_LAYOUT=$profile.start; fi
     ;;
   *) echo "build.sh count COMMAND… | use PROFILE COMMAND…" >&2 && exit 2 ;;
 esac

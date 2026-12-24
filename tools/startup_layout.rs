@@ -5,7 +5,8 @@
 //! `PONDRA_STARTUP_LAYOUT` set, a Linux build puts the functions listed in `tools/startup.txt` (written by
 //! `tools/startup_order.py`) next to each other ahead of the rest, and keeps 16–20 MB. lld matches every
 //! section against every name, which makes the link about 45 s longer, so builds that nobody ships leave it out.
-//! `profiled` is a build from a profile (`tools/pgo/build.sh`), where any function may be marked as run often or cold.
+//! A value other than `1` is a build from a profile (`tools/pgo/build.sh`), and names the file of the functions its start
+//! runs that the list lacks (`startup_order.py counted`). There any function may be marked as run often or cold.
 use std::{env, fs, path::PathBuf};
 
 /// The linker script for this build, from the list at `list`, or None when the layout isn't asked for or the
@@ -17,10 +18,14 @@ pub fn script(list: &str) -> Option<PathBuf> {
     if asked.is_empty() || env::var("CARGO_CFG_TARGET_OS").ok()? != "linux" {
         return None;
     }
-    let profiled = asked == "profiled";
-    println!("cargo:rerun-if-changed={list}");
+    let profiled = asked != "1";
+    let mut names = String::new();
+    for file in [list].into_iter().chain(profiled.then_some(asked.as_str())) {
+        println!("cargo:rerun-if-changed={file}");
+        names += &fs::read_to_string(file).expect(file);
+    }
     let mut out = String::from("SECTIONS {\n  .text.startup : {\n    *(\n");
-    for line in fs::read_to_string(list).expect(list).lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    for line in names.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         // A function LLVM took for cold (`unlikely.` in the list) has its section under `.text.unlikely.`; it
         // may not be cold in the next build, so both. Both for every function made the link twice as long.
         let name = line.strip_prefix("unlikely.").unwrap_or(line);

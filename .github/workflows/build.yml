@@ -506,7 +506,7 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: linux-x64-profile
-          path: pondra.profdata
+          path: pondra.profdata* # (and the functions a start runs, beside it: tools/startup_layout.rs)
           retention-days: 30
 
   # linux-x64 first, on its own: the suite and the tests after the build need its packages alone,

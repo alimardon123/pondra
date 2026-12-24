@@ -3,6 +3,8 @@
 
   train.py COUNTING_PROGRAM OUT.profdata [--only hot,every] [--logs DIR]
 
+Beside the profile it writes OUT.profdata.start: the functions a start of that program runs (tools/startup_order.py counted).
+
 COUNTING_PROGRAM is built with `-Cprofile-generate` (tools/pgo/build.sh count). The jobs are the repository's own benches
 and checks, with no list of queries kept here: TPC-H from memory, from files, with too little memory and across three nodes,
 TPC-DS, shuffles that spill or meet a hot key, short statements, transactions, streams, a kept view, files merged under a
@@ -14,6 +16,8 @@ import argparse, os, runpy, shutil, subprocess, sys, tempfile, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
+sys.path.insert(0, TOOLS)
+import cover  # (the toolchain's llvm-profdata)
 
 # Three lines of work, about as long as each other: (name, tool, arguments), `{data}` a folder of this run's own. Ports are each its own.
 LINES = [
@@ -27,7 +31,8 @@ LINES = [
       " --b-env PONDRA_MEMORY_GB=0.3 --out {data}/cold.json"),
      ("tpcds", "tpcds_check.py", "run --hot --data {data}/tpcds --port 22600"),
      ("skew", "skew_check.py", "--port 24500")],
-    [("short", "bench/statement_overhead.py", "--rounds 1 --port 20790"),
+    [("start", "startup_order.py", "counted --bin {bin} --out {out}.start"),
+     ("short", "bench/statement_overhead.py", "--rounds 1 --port 20790"),
      ("pgbench", "bench/pgbench.py", "--secs 8 --port 28800"),
      ("nexmark", "bench/nexmark.py", "--engines pondra --events 1000000"),
      ("kept", "bench/ivm_batches.py", "--sf 1 --batches 1000 --first 990 --data {data}/parts --engines pondra --modes kept"),
@@ -38,7 +43,6 @@ LINES = [
 
 def bench(tool, args):
     """In a process of its own: a bench as it is, its nodes asked to stop where it kills them."""
-    sys.path.insert(0, TOOLS)
     import harness
     harness.Node.kill = lambda node: node.alive() and (node.stop(), True)[1] if node.p else False
     sys.argv = [tool, *args]
@@ -55,7 +59,7 @@ def main():
     ap.add_argument("--data", help="a folder that holds `tpch` and `tpcds` already, or keeps them (default: a new one, deleted at the end)")
     a = ap.parse_args()
     only = set(a.only.split(",")) if a.only else {name for line in LINES for name, *_ in line}
-    binary, data = os.path.abspath(a.bin), os.path.abspath(a.data or tempfile.mkdtemp(prefix="pondra-pgo-"))
+    binary, out, data = os.path.abspath(a.bin), os.path.abspath(a.out), os.path.abspath(a.data or tempfile.mkdtemp(prefix="pondra-pgo-"))
     counts = tempfile.mkdtemp(prefix="counts-", dir=data)
     os.makedirs(a.logs, exist_ok=True)
     # (%4m: four files the processes merge their counts into, not one a process: each is 50 MB)
@@ -72,7 +76,7 @@ def main():
             print(open(os.path.join(a.logs, f"{name}.log")).read()[-3000:], flush=True)
 
     def job(name, tool, args):
-        run(name, sys.executable, os.path.abspath(__file__), "bench", tool, *args.format(bin=binary, data=data, tools=TOOLS).split())
+        run(name, sys.executable, os.path.abspath(__file__), "bench", tool, *args.format(bin=binary, out=out, data=data, tools=TOOLS).split())
 
     def work(line):
         for of in line:
@@ -94,11 +98,9 @@ def main():
             failed.remove(of[0])
             job(*of)
     if not failed:
-        sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True).stdout.strip()
-        host = next(line.split()[1] for line in subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout.splitlines() if line.startswith("host: "))
-        merge = os.path.join(sysroot, "lib/rustlib", host, "bin/llvm-profdata")  # (`rustup component add llvm-tools`)
-        subprocess.run([merge, "merge", "-o", a.out, *(os.path.join(counts, f) for f in os.listdir(counts))], check=True)
-        subprocess.run([merge, "show", "--topn=3", a.out], check=True)
+        merge = cover.tool("llvm-profdata")
+        subprocess.run([merge, "merge", "-o", out, *(os.path.join(counts, f) for f in os.listdir(counts))], check=True)
+        subprocess.run([merge, "show", "--topn=3", out], check=True)
     shutil.rmtree(counts if a.data else data, ignore_errors=True)
     sys.exit(f"the training failed: {', '.join(failed)}" if failed else 0)
 

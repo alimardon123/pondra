@@ -26,6 +26,11 @@ profile is made in the release's own run, from the same commit. Cargo's LTO sett
 that counts, so `tools/pgo/rustc.sh` asks for LTO where Cargo can't see it. And cargo-zigbuild, which links a release, has Cargo
 hash build scripts another way than a plain `cargo build` does, so `tools/pgo/build.sh` says that for both.
 
+A start has a list of its own too. The linker puts the functions a node starts with next to each other (`tools/startup.txt`), and
+that list is of an ordinary build. One from a profile inlines otherwise, and starts through about 2,000 functions the list lacks:
+2 MB of code spread over 33 MB, all of which the kernel kept in memory. So the training also counts a start, and
+`tools/startup_order.py counted` writes what the list lacks beside the profile, by the names the build from it gives them.
+
 A release takes about 45 minutes longer. Every other build is as it was: a pull request, a merge and main have no profile. A pull
 request that changes `tools/pgo/` makes one, so that the whole of it is tried before main has it. When the job fails in a release,
 the program is built without a profile and the run says so.
