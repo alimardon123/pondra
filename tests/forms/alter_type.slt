@@ -276,7 +276,7 @@ CREATE TABLE t14 (a TEXT CHECK (a <> ''))
 statement ok
 INSERT INTO t14 VALUES ('1')
 
-statement error 42883
+statement error 22P02
 ALTER TABLE t14 ALTER COLUMN a TYPE int USING a::int
 
 statement ok
@@ -765,6 +765,7 @@ DROP TABLE te
 
 statement ok
 DROP TYPE mood_t
+
 # A column that a grant's row filter reads is not written again (0A000); another column of the same table is.
 statement ok
 CREATE TABLE gf (id INT, note TEXT, v INT)

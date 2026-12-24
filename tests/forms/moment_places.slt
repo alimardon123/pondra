@@ -169,7 +169,7 @@ statement ok
 ALTER TABLE mp_alter ALTER COLUMN a TYPE TIMESTAMP(3)
 
 query T
-SELECT a FROM mp_alter
+SELECT a::text FROM mp_alter
 ----
 2024-01-01 10:11:12.124
 

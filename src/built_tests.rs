@@ -104,12 +104,12 @@ mod dialect {
     #[test]
     fn the_fronts_generic_reads_every_text_as_generic_does() {
         let corpus = crate::passes::tests::corpus();
-        // (a change of type with a USING, which GenericDialect refuses: `an_alters_using_is_kept_as_it_is`)
-        let retypes = |read: &Result<Vec<Statement>, ParserError>| matches!(read, Ok(s) if s.iter().any(|s| matches!(s, Statement::AlterTable(_)) && s.to_string().contains(" USING ")));
+        // (an ALTER with a USING, which GenericDialect refuses at that word: `an_alters_using_is_kept_as_it_is`)
+        let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
-            let read = Parser::parse_sql(&Generic, sql);
-            if !retypes(&read) {
-                assert_eq!(read, generic(sql), "Generic reads otherwise: {sql}");
+            let want = generic(sql);
+            if !using(&want, sql) {
+                assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());
