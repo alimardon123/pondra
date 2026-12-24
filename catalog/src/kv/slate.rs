@@ -297,7 +297,7 @@ pub(crate) struct Writer {
     upkeep: Upkeep,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
-    fence: u64, // the log's last file as SlateDB's open left it: its own empty file (`snapshot`)
+    fence: u64, // the log's last file as its open left it: its own empty one (`snapshot`)
     snapshotted: Arc<AtomicU64>, // the log's last file the last snapshot written holds (0 at the open: `unsnapshotted`)
     local: bool, // a folder on this machine: its log is as cheap to read as a snapshot, so no snapshot is due for it
     node: Arc<crate::node_state::NodeState>, // whose: its flushes and upkeep are on its list, and end with it (its `serving` says the upkeep may start)
@@ -333,7 +333,7 @@ impl Writer {
         // its statement, and runs the compactor only when it tidies (`Catalog::checkpoint_last`, a CHECKPOINT), and waits
         // for it: there each of a compaction's steps (scheduled, picked up by the worker, committed) is looked for
         // every 100 ms, not every 5 s, 5 s and 1 s, so a tidy takes about a second, not 20 (a few dozen more
-        // requests, once in `FOLD` writes).
+        // requests, once in 256 writes).
         let compactor_options = Some(match life.one_off() {
             true => {
                 let soon = Duration::from_millis(100);
@@ -350,7 +350,7 @@ impl Writer {
         let (cache, blocks) = caches();
         let wal = WholeWal::over_telling(store.clone(), published);
         let db = wal.opening(async { Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await }).await?;
-        let fence = wal.put.last(); // (SlateDB's open put its fence last)
+        let fence = wal.put.last();
         wal.publish(db.manifest().id());
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
         // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
@@ -461,9 +461,8 @@ impl Kv for Writer {
     }
 
     async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> {
-        // (when the log's last file is still this writer's fence, the commit's own record goes in again, the same value: the flush
-        // below puts it in the log as its next file, so the log ends with a commit, the seed of the next one-off writer. No commit
-        // is taken and no reader sees a change. Not in `checkpoint` or `close`: neither holds the commit turn)
+        // (a log that ends with this writer's fence, an empty file, gets the last commit's record again, as it is: the next one-off writer
+        // goes on from the log's last commit (`log_writer`'s seed), and the collector takes all before the fence)
         if self.wal.put.last() == self.fence {
             if let Some(record) = self.get("c", false).await? {
                 self.write(&[("c".to_string(), record)], &[]).await?;
@@ -744,8 +743,7 @@ async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>,
 /// It also carries what the leader's stream says of the catalog's manifests (`Told`), and, on the leader, the newest
 /// manifest written (`published`).
 ///
-/// A whole open of the store (`opening`) replays the log, and reads ahead of that replay: the files from the first one
-/// SlateDB asks the size of, on, are read whole beside it, so that the replay finds them kept (`read_ahead`).
+/// While SlateDB opens the store (`opening`), the log is read ahead of its replay (`read_ahead`), and a file read so says its own size.
 #[derive(Debug)]
 struct WholeWal {
     store: Store,
@@ -754,8 +752,8 @@ struct WholeWal {
     told: Told,
     own: Arc<Own>,
     published: Arc<tokio::sync::watch::Sender<u64>>, // (shared: a log writer keeps its own, and hands it to the store it opens)
-    opening: std::sync::atomic::AtomicBool, // a whole open is under way: its heads are answered from `kept`, and `keep` holds `AHEAD` more
-    asked: tokio::sync::SetOnce<u64>, // the first log file whose size SlateDB asked for, while it opened (its replay point + 1)
+    opening: std::sync::atomic::AtomicBool, // SlateDB's open is under way: a size is answered from `kept` too, which holds `AHEAD` more
+    asked: tokio::sync::SetOnce<u64>, // the first log file whose size that open asked for: where its replay begins
 }
 
 /// A follower's reader polls the bucket every `store::FOLLOWER_POLL` for the manifest after its newest, and reads SlateDB's
@@ -909,7 +907,7 @@ struct Kept {
 const WHOLE_FILE: u64 = 1 << 20; // a WAL file read whole at most this big (`WholeWal`)…
 const WHOLE_KEPT: usize = 8 << 20; // …those kept, this many bytes at most…
 const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a replay reads a file's parts within a second
-const AHEAD: usize = 16 << 20; // while a whole open runs, the log files read ahead of its replay, in all at most (`read_ahead`)
+const AHEAD: usize = 16 << 20; // the log files read ahead of a replay: this many bytes at most (`read_ahead`)
 
 impl WholeWal {
     fn over(store: Store) -> Arc<WholeWal> { Self::over_telling(store, Arc::new(tokio::sync::watch::Sender::new(0))) }
@@ -1018,56 +1016,43 @@ impl WholeWal {
         let mut kept = self.kept.lock().unwrap();
         kept.retain(|k| k.at != *at && k.when.elapsed() < WHOLE_FOR);
         kept.push_back(Kept { at: at.clone(), meta, attributes, bytes, when: crate::clock::now() });
-        let most = WHOLE_KEPT + if self.opening.load(Relaxed) { AHEAD } else { 0 }; // (nothing read ahead is let go before its replay)
+        let most = if self.opening.load(Relaxed) { WHOLE_KEPT + AHEAD } else { WHOLE_KEPT }; // (nothing read ahead is let go before its replay)
         while kept.iter().map(|k| k.bytes.len()).sum::<usize>() > most {
             kept.pop_front();
         }
     }
 
-    /// A WAL file read whole from the bucket, as `opts` asks it, and kept (`keep`) when it is at most `WHOLE_FILE`. Its answer's meta,
-    /// attributes and extensions, with its bytes: a bigger file's answer is returned unread, for its parts to be read as asked.
-    async fn whole_wal(&self, at: &object_store::path::Path, extensions: object_store::Extensions) -> object_store::Result<object_store::GetResult> {
-        let whole = self.store.get_opts(at, object_store::GetOptions { extensions, ..Default::default() }).await?;
-        let (meta, attributes, extensions) = (whole.meta.clone(), whole.attributes.clone(), whole.extensions.clone());
-        if meta.size > WHOLE_FILE {
-            return Ok(whole);
-        }
-        let bytes = whole.bytes().await?;
-        self.keep(at, meta.clone(), attributes.clone(), bytes.clone());
-        Ok(object_store::GetResult { extensions, ..answer(meta, attributes, bytes) })
-    }
-
-    /// While a whole open runs (`opening`), the log files from the first one SlateDB asked the size of on (`asked`), in order, are
-    /// read whole and kept (`whole_wal`), while their sizes sum to at most `AHEAD`: its replay then finds them kept. Empty files
-    /// and bigger ones are left to it, as is one that can't be read (no error, nothing printed), and a listing that fails.
+    /// Asks the sizes of the log files from the first one SlateDB's open asked about (`asked`) on, `LOG_IN_FLIGHT` at once, so that they
+    /// are read whole and kept before its replay comes to them, four at a time. `AHEAD` bytes of them at most; empty files, big ones, and any
+    /// that can't be read are left to the replay.
     async fn read_ahead(&self) {
         use futures::{StreamExt, TryStreamExt};
+        use object_store::ObjectStoreExt;
         let dir = object_store::path::Path::from(WAL);
         let (listed, first) = tokio::join!(self.store.list(Some(&dir)).try_collect::<Vec<_>>(), self.asked.wait());
-        let Ok(listed) = listed else { return };
-        let mut sized: Vec<(u64, u64)> = listed.iter().filter_map(|m| Some((wal_id(&m.location)?, m.size))).collect();
-        sized.sort_unstable(); // (a folder lists in no order: by number, which is the order the files were written in)
-        let mut sum = 0;
-        let ids: Vec<u64> = sized.into_iter().filter(|&(id, size)| id >= *first && size > 0 && size <= WHOLE_FILE).take_while(|&(_, size)| { sum += size; sum <= AHEAD as u64 }).map(|(id, _)| id).collect();
-        futures::stream::iter(ids).map(|id| async move { self.whole_wal(&wal_path(id), Default::default()).await }).buffered(LOG_IN_FLIGHT).for_each(|_| async {}).await;
+        let mut files: Vec<(u64, u64)> = listed.unwrap_or_default().iter().filter_map(|m| Some((wal_id(&m.location)?, m.size))).filter(|(id, size)| id >= first && (1..=WHOLE_FILE).contains(size)).collect();
+        files.sort_unstable(); // (a folder lists in no order)
+        let mut bytes = 0;
+        let ahead = files.into_iter().take_while(|(_, size)| {
+            bytes += size;
+            bytes <= AHEAD as u64
+        });
+        futures::stream::iter(ahead).for_each_concurrent(LOG_IN_FLIGHT, |(id, _)| async move { drop(self.head(&wal_path(id)).await) }).await;
     }
 
-    /// `open`, a whole open of the store (SlateDB's replay of its log, or a leader's own open), with the log read ahead beside it
-    /// (`read_ahead`). It is biased to the read-ahead, so that a file both have at the same instant is kept first. It returns as soon
-    /// as `open` does; if the read-ahead ends first, `open` goes on alone. Then nothing is kept, and a size is the bucket's again.
+    /// `open`, one of SlateDB's opens of the store, with the log read ahead of its replay (`read_ahead`). Done when `open` is; then nothing
+    /// is kept, and a file's size is the bucket's to say again.
     async fn opening<T>(&self, open: impl std::future::Future<Output = T>) -> T {
         self.opening.store(true, Relaxed);
-        let out = {
-            let (mut open, mut ahead) = (std::pin::pin!(open), std::pin::pin!(self.read_ahead()));
-            tokio::select! {
-                biased;
-                _ = &mut ahead => open.await,
-                out = &mut open => out,
-            }
+        let mut open = std::pin::pin!(open);
+        let opened = tokio::select! {
+            biased; // (a file that both have at the same instant is kept first)
+            () = self.read_ahead() => open.await,
+            opened = &mut open => opened,
         };
         self.opening.store(false, Relaxed);
         self.kept.lock().unwrap().clear();
-        out
+        opened
     }
 }
 
@@ -1117,11 +1102,6 @@ impl object_store::ObjectStore for WholeWal {
         if !plain(&opts) || !WholeWal::wal(at) {
             return self.store.get_opts(at, opts).await;
         }
-        let opening = self.opening.load(Relaxed);
-        if let (true, true, Some(id)) = (opening, opts.head, wal_id(at)) {
-            // (SlateDB's first size asked while it opens is its replay point's next file: the probes go out in order, so this is the first)
-            let _ = self.asked.set(id);
-        }
         if !opts.head {
             // (a part of a file read whole, or as asked)
             let Some((meta, attributes, bytes)) = self.kept(at) else { return self.store.get_opts(at, opts).await };
@@ -1134,14 +1114,23 @@ impl object_store::ObjectStore for WholeWal {
             let payload = object_store::GetResultPayload::Stream(futures::stream::once(async move { Ok(part) }).boxed());
             return Ok(object_store::GetResult { payload, meta, range, attributes, extensions: Default::default() });
         }
-        // Its size: while it opens, from the file kept if it is there (`read_ahead`); else the whole file in its place (a bigger one,
-        // its answer's meta, with the rest left unread).
-        if let Some((meta, attributes, _)) = opening.then(|| self.kept(at)).flatten() {
-            let payload = object_store::GetResultPayload::Stream(futures::stream::empty().boxed());
-            return Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions: Default::default() });
+        // Its size: the whole file in its place (a bigger one, its answer's meta, with the rest left unread). While the store opens, a
+        // file already read says its own (`read_ahead`).
+        let opening = self.opening.load(Relaxed);
+        if let Some(id) = wal_id(at).filter(|_| opening) {
+            let _ = self.asked.set(id); // (before any wait: the open looks for the log's end from the replay's first file on, in order)
         }
-        let whole = self.whole_wal(at, opts.extensions).await?;
-        let (meta, attributes, extensions) = (whole.meta, whole.attributes, whole.extensions);
+        let (meta, attributes, extensions) = match opening.then(|| self.kept(at)).flatten() {
+            Some((meta, attributes, _)) => (meta, attributes, Default::default()),
+            None => {
+                let whole = self.store.get_opts(at, object_store::GetOptions { extensions: opts.extensions, ..Default::default() }).await?;
+                let (meta, attributes, extensions) = (whole.meta.clone(), whole.attributes.clone(), whole.extensions.clone());
+                if meta.size <= WHOLE_FILE {
+                    self.keep(at, meta.clone(), attributes.clone(), whole.bytes().await?);
+                }
+                (meta, attributes, extensions)
+            }
+        };
         let payload = object_store::GetResultPayload::Stream(futures::stream::empty().boxed());
         Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions })
     }
@@ -1864,23 +1853,22 @@ mod tests {
         Ok(())
     }
 
+    /// `size` bytes that don't compress, others for each `seed`.
+    pub(super) fn noise(seed: u64, size: usize) -> Bytes {
+        let mut x = seed + 1;
+        (0..size).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+    }
+
     /// A log of `files` commits of `size` bytes each, none of them folded into the store: written by a writer that is left open, since
     /// its close would flush the log into the store. The next open of the lake fences that writer out and replays the log. Its model.
     async fn unfolded_log(store: &Store, files: u64, size: usize) -> anyhow::Result<BTreeMap<String, Bytes>> {
         let w = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
         let mut want = BTreeMap::new();
-        let mut noise = 0x2545_f491_4f6c_dd1du64; // (xorshift: the bytes don't compress)
         for i in 0..files {
-            let value: Vec<u8> = (0..size)
-                .map(|_| {
-                    noise ^= noise << 13;
-                    noise ^= noise >> 7;
-                    noise ^= noise << 17;
-                    noise as u8
-                })
-                .collect();
-            let (key, value) = (format!("k{i:03}"), Bytes::from(value));
-            w.write(&[(key.clone(), value.clone())], &[]).await?.durable().await?;
+            let (key, value) = (format!("k{i:03}"), noise(i, size));
+            let written = w.write(&[(key.clone(), value.clone())], &[]).await?;
+            w.hurry();
+            written.durable().await?;
             want.insert(key, value);
         }
         std::mem::forget(w);

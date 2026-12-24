@@ -29,13 +29,11 @@ use std::time::Duration;
 /// What a read finds when the state is let go and the store is not open: a bug of this file, not of the store.
 const LET_GO: &str = "the catalog's state is let go, and its store is not open";
 
-/// Every this many of the log's files, a one-off writer opens the whole store (`Kv::crowded`): a replay of at most this many
-/// files, where the store's own open replays them all (ADR-094, point 6; ADR-112). One number for a short program and for a
-/// server that leads on its log.
+/// Every this many of the log's files, a writer on the log opens the whole store (`Kv::crowded`), which folds them in: so a whole open replays
+/// a few hundred files at most, read ahead of it (`slate::WholeWal`), and no read lists many more (ADR-112).
 pub(crate) const FOLD: u64 = 256;
 
-/// A one-off writer's log files of this many bytes open the whole store too (`Kv::crowded`), however few they are: a server
-/// on its log has no other bound on it, and a load of big commits would replay many megabytes at each open (ADR-112).
+/// Or once it wrote this many bytes of them: a server's log of big commits is held in memory until then, and replayed after a crash.
 const FOLD_BYTES: u64 = 4 << 20;
 
 /// The number of the first WAL file SlateDB writes in the staged database: after the seed (1) and the fence of its open (2).
@@ -967,19 +965,11 @@ mod tests {
         leader(&store, &[("a", "0")]).await?;
         let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         let mut want = model(&[("a", "0")]);
-        let mut noise = 0x9e37_79b9_7f4a_7c15u64; // (xorshift: the bytes don't compress)
         let mut opened = None;
         for i in 0..5u64 {
-            let value: Vec<u8> = (0..1usize << 20)
-                .map(|_| {
-                    noise ^= noise << 13;
-                    noise ^= noise >> 7;
-                    noise ^= noise << 17;
-                    noise as u8
-                })
-                .collect();
-            want.insert(format!("big{i}").into_bytes(), Bytes::from(value.clone()));
-            durable_now(&*kv, kv.write(&[(format!("big{i}"), Bytes::from(value))], &[]).await?).await?;
+            let value = slate::tests::noise(i, 1 << 20);
+            want.insert(format!("big{i}").into_bytes(), value.clone());
+            durable_now(&*kv, kv.write(&[(format!("big{i}"), value)], &[]).await?).await?;
             let before = kv.whole.get().is_none();
             kv.tend().await?;
             if before && kv.whole.get().is_some() {

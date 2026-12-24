@@ -2353,12 +2353,9 @@ async fn newest_under(c: &Cluster, dir: &str) -> u64 {
     c.bucket().paths(dir).await.iter().filter_map(|p| p.rsplit('/').next()?.split('.').next()?.parse::<u64>().ok()).max().unwrap_or(0)
 }
 
-/// One-off writers fold the log into the store now and then: once the log passes a multiple of 256 files (`FOLD`; the sim can't name
-/// the constant, so the number is written here), the writer that passes it opens the store whole, and no guest reads the store before that. A text of many
-/// INSERTs is a commit, so a file of the log, each. Rows then come one at a time until the log's last file is one short of the fold;
-/// 90 s later (so that the collector takes the older files) one INSERT crosses it, and the newest manifest's number grows. The INSERT
-/// after that reads nothing under `lake/catalog/manifest`: the crossing writer's stop left a snapshot that ends the log with a
-/// commit. Every row is there once, for a guest's read and for a node's.
+/// One-off writers fold the log into the store now and then: none reads the store until the log has 255 files (many of them by texts of
+/// INSERTs, each its own commit and file), the one whose file is the 256th (the log's `FOLD`) opens it, and the one after that reads none of its
+/// manifests, though the collector took the older files: the log ends with a commit. Every row is there once.
 #[tokio::test(start_paused = true)]
 async fn one_off_writers_fold_the_log_now_and_then() {
     for seed in seeds() {
@@ -2370,8 +2367,8 @@ async fn one_off_writers_fold_the_log_now_and_then() {
         let began = crate::clock::now();
         let mut rows = 0i64;
         for g in 1..=3 {
-            let text: String = (0..20).map(|_| { rows += 1; format!("INSERT INTO t VALUES ({rows}); ") }).collect();
-            c.guest(g, &text, &format!("twenty rows, guest {g}")).await.unwrap_or_else(|e| panic!("seed {seed}: guest {g}: {e:#}"));
+            let text: String = (0..80).map(|_| { rows += 1; format!("INSERT INTO t VALUES ({rows}); ") }).collect();
+            c.guest(g, &text, &format!("eighty rows, guest {g}")).await.unwrap_or_else(|e| panic!("seed {seed}: guest {g}: {e:#}"));
         }
         while newest_under(&c, "lake/catalog/wal/").await < 255 {
             rows += 1;
@@ -2397,6 +2394,37 @@ async fn one_off_writers_fold_the_log_now_and_then() {
         let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
         assert_eq!(ids_of(&all), want, "seed {seed}: a node's read\n{}", c.met());
         println!("seed {seed}: {rows} one-off inserts: the newest manifest {manifests_before} -> {manifests}");
+    }
+}
+
+/// A leader on the log that wrote its snapshot, and then opened the store since a node follows it, leaves a log that ends with a commit, not with the
+/// store's empty fence, though no commit came since: the next one-off INSERT opens no store.
+#[tokio::test(start_paused = true)]
+async fn a_leader_that_opened_its_store_for_a_follower_leaves_a_commit_at_the_logs_end() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(70)).await; // (the snapshot of that commit)
+        c.start(1).await.unwrap();
+        c.until("the follower hears its leader", Duration::from_secs(30), || async { c.known(1).await == 2 }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await; // (the store opened)
+        for m in [1, 0] {
+            c.stop(m);
+            c.until("it stopped", Duration::from_secs(60), || async { !c.up(m) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", c.met()));
+        }
+        let mut log = c.bucket().sizes("lake/catalog/wal/").await;
+        log.sort();
+        assert!(log.iter().filter(|e| e.1 == 0).count() >= 2, "seed {seed}: the store was opened again: {log:?}");
+        assert!(log.last().unwrap().1 > 0, "seed {seed}: the log ends with a fence: {log:?}");
+        c.guest_faults(1).far(TRIP);
+        let began = crate::clock::now();
+        c.guest(1, "INSERT INTO t VALUES (2)", "after them").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest")), "seed {seed}: the write after them read the store's manifests\n{}", calls.join("\n"));
+        let all = c.guest(0, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2], "seed {seed}: the rows\n{}", c.met());
     }
 }
 

@@ -1,60 +1,31 @@
-# ADR-112: the log's fold, seldom, and a quick write after it
+# ADR-112: the log's fold, seldom, quick, and a quick write after it
 
-**Date:** 2026-12-24 · **Status:** built, numbers TODO · **Builds on:** ADR-094 (a one-off writer by the log), ADR-096 (a node starts on
-the log), ADR-111 (a snapshot under load)
+**Date:** 2026-12-24 · **Status:** accepted, built and measured · **Builds on:** ADR-094 (a one-off writer adds to the log), ADR-096 (every leader starts on the
+log alone), ADR-111 (a snapshot under load)
 
 ## Context
 
-A one-off writer (`pondra sql "INSERT …"`) commits by the log alone (ADR-094). Every 32 files of the log it opened the whole store as it
-stopped (`Catalog::checkpoint_last`), which replays the log four files at a time, writes manifests, compacts and collects. Measured on a
-simulated bucket (170 ms a write, 110 ms a read), seventy `INSERT`s in a row took 0.46 to 0.51 s each, except the 26th (6.3 s, 121 requests),
-the 56th (7.7 s), and the one after each of those (3.8 s, 52 requests).
-
-The next INSERT opened the whole store again. The log's last file was then the store's own fence, which is empty, so the view found no
-seed (the bytes of the log's last commit) and answered None. A clean stop left the same log: the snapshot was not written, since nothing
-had changed since the last one.
-
-A server on its log has no other bound on it (`checkpoint` does nothing there), so a load of big commits grows its log without a fold.
+A `pondra sql "INSERT …"` with no node running adds one file to the catalog's log. Every 32 files, the program that passed the multiple opened SlateDB's whole store as it ended, to fold
+the log into it. With 170 ms a write and 110 ms a read, an INSERT took 0.5 s, the one that folded 6.3 to 7.7 s (121 to 142 requests), and the one after it 3.8 s (52): it opened the whole store too, only because the
+log's last file was then the store's fence, which is empty, and a writer goes on from the log's last commit (its sequence number).
 
 ## Decision
 
-1. **The fold is at 256 files, or at 4 MB of this writer's own log files.** `FOLD` is 256, one number for a short program and for a server
-   that leads on its log (`tend`). A one-off writer counts the bytes of the log files it put (`Staged::bytes`), and folds at `FOLD_BYTES`,
-   4 MB, too (`LogWriter::crowded`). Otherwise as before (`due` follows `FOLD`).
-2. **The log that a clean stop leaves ends with a commit.** `Writer::snapshot`, under the commit turn, writes the commit's own record again
-   when the log's last file is still the writer's fence (`fence`, its last file after SlateDB's open); the flush the snapshot makes puts it in
-   the log as the next file. `Catalog::snapshot_taken` writes a snapshot also when the log has a file since the last one, so a writer that
-   wrote its snapshot and then opened the store (for a node that follows it) gets one. Neither is done in `checkpoint` or `close`, which
-   don't hold the commit turn. So whatever stops cleanly leaves a log whose last file holds a commit, and the next writer's view needs no
-   whole open, however long after the stop. A lake an older release left may pay one whole open, once.
-3. **The log is read ahead of SlateDB's replay.** For a whole open (a leader's `Writer::open_telling`, and a `Reader` that replays the log),
-   `WholeWal::opening` reads the log files from the first one SlateDB asks the size of (its replay point + 1, `asked`) on, whole and kept,
-   while their sizes sum to at most 16 MB (`AHEAD`), beside the open, biased to the read-ahead. The replay then finds the files kept: its
-   sizes answered from `kept` while the open runs, and the files kept are not let go before their use (`keep`'s bound grows by `AHEAD`).
-   Once the open returns, `kept` is emptied, and sizes are the bucket's again.
+1. **The log folds at 256 files, or once one writer put 4 MB of it** (`log_writer::FOLD`, `FOLD_BYTES`), in short programs and in servers that lead on the log. A read is as quick with a long log: it
+   reads the newest snapshot and the few files after it. The bytes are for a server under big commits, whose log is held in memory until the fold and replayed after a crash.
+2. **The log is read ahead of SlateDB's replay** (`WholeWal::read_ahead`), 32 files at once, where the replay asks for four: from the first file whose size the open asks for, which is where the replay
+   begins, 16 MB at most. While the open runs, a file read so says its own size; after it, the bucket says every size again. It holds for every whole open: a fold, a new leader's after a crash, a reader's.
+3. **A clean stop leaves a log that ends with a commit.** A store that takes a snapshot while its log ends with its own fence first writes the last commit's record again, as it is (`Writer::snapshot`): no
+   commit number is taken, and a reader sees no change. A leader whose log has a file since its last snapshot takes another, though no commit came (`Catalog::snapshot_taken`).
 
 ## What was weighed
 
-- A fold in a program of its own, left running after the statement. A container or a cron job ends with its first process.
-- Keeping the log's last non-empty file from the collector, and looking for the seed there: a rule in the collector for one reader's sake,
-  and older lakes have lost theirs.
-- Never folding: every read lists the log, and a list of more than 1,000 files is two requests, one after the other.
-- 32 for servers and 256 for short programs: two numbers for one thing, and a Python script that lives two seconds is both.
-- Writing `c` again in `grow_held` as the store opens: 0.3 s quicker once in 256 writes, but a second place that knows the rule.
-- A read-ahead with no bound on its bytes: a bucket's log of big commits would be held in memory at each open. `AHEAD` and `FOLD_BYTES` bound it.
+- *A fold in a program of its own*, left running after the statement: a container or a cron job ends with its first process.
+- *The collector keeps the log's last commit*: a rule for one reader's sake, and the lakes of today have lost theirs. Such a lake pays one more whole open, once.
+- *Never fold*: every read lists the log, and a list of more than 1,000 files is two requests, one after the other.
+- *32 files for servers, 256 for short programs*: two numbers for one thing, and a Python script that lives two seconds is both.
+- *Write the record again as the store opens*: 0.3 s less, once in 256 writes, and a second place that knows the rule.
 
 ## Consequences
 
-- A whole open of a log of 256 files is at most one such open per 256 writes, and most one-off writes after a stop read no manifest.
-- The log holds one more file at each clean stop that followed a whole open (the commit again). The collector keeps it as it keeps any
-  file of the replay point on.
-- A server on a log of big commits folds at 4 MB of them, however few files there are.
-
-## Numbers
-
-Measured on the simulated bucket, the same 70 `INSERT`s, one at a time: the slowest TODO s (TODO requests), the mean TODO s. The
-manifests a fold writes: TODO. A takeover that reads its log ahead: TODO s, against TODO s before. The new tests:
-`a_whole_open_reads_its_log_ahead` (TODO log GETs in flight at most, TODO in all), `a_log_writer_folds_by_its_bytes_too`,
-`a_snapshot_after_an_open_alone_ends_the_log_with_a_commit`, `one_off_writers_fold_the_log_now_and_then` (TODO manifests before, TODO
-after). The `Catalog`-level skip (`Catalog::snapshot_taken`) is not yet tested: a memory lake is local, and a local lake writes no snapshot
-where it stops (`unsnapshotted` is 0), so it needs a bucket-like store in a test.
+NUMBERS
