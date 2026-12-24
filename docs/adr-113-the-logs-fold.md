@@ -17,6 +17,8 @@ log's last file was then the store's fence, which is empty, and a writer goes on
    begins, 16 MB at most. While the open runs, a file read so says its own size; after it, the bucket says every size again. It holds for every whole open: a fold, a new leader's after a crash, a reader's.
 3. **A clean stop leaves a log that ends with a commit.** A store that takes a snapshot while its log ends with its own fence first writes the last commit's record again, as it is (`Writer::snapshot`): no
    commit number is taken, and a reader sees no change. A leader whose log has a file since its last snapshot takes another, though no commit came (`Catalog::snapshot_taken`).
+4. **The fold waits for nothing it doesn't need.** It starts no compactor while level 0 is short (`Writer::compact`), its close flushes the log alone, as what the store took since its checkpoint is in the log's last file
+   (`Writer::close`), and the collector's deletes, which SlateDB asks for one by one, go out as one request once it is through (`WholeWal::hold_deletes`).
 
 ## What was weighed
 
