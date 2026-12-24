@@ -936,11 +936,14 @@ fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpars
         let c = held(c)?;
         cast |= values.iter().any(|v| matches!(v, Expr::Cast { .. }));
         let values = values.iter().map(|v| value(meta, &c, v, each)).collect::<Option<Vec<Said>>>()?;
-        match meta.key.contains(&c) {
-            true if key.insert(c, values).is_some() => return None,
-            true => {}
-            false if compared(meta, &c) => rest.push((c, Asks::Any(values))),
-            false => return None,
+        if meta.key.contains(&c) {
+            if key.insert(c, values).is_some() {
+                return None;
+            }
+        } else if compared(meta, &c) {
+            rest.push((c, Asks::Any(values)));
+        } else {
+            return None;
         }
     }
     Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, cast })
@@ -2277,7 +2280,7 @@ mod tests {
 
     #[test]
     fn a_writes_where_names_its_key_as_a_lookup_does() {
-        let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into()), ("v".into(), "Int64".into()), ("u".into(), "Utf8".into())]); entry.key = vec!["a".into(), "b".into()]; entry };
+        let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into()), ("v".into(), "Int64".into()), ("u".into(), "Utf8".into())]); entry.key = vec!["a".into(), "b".into()]; entry.ids = true; entry };
         let key_where = |meta: &TableMeta, name: &str, cond: &str| sought_where(meta, name, cond).filter(|s| s.keys.len() == 1 && s.checks.is_empty()).map(|s| s.keys[0].text.clone());
         let key = |cond: &str| key_where(&meta, "s.t", cond);
         let k = |a: &str, b: &str| Some(vec![a.to_string(), b.to_string()]);

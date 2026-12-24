@@ -19546,6 +19546,15 @@ mod tests {
                 ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "16", "1 16"),
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "DELETE FROM t WHERE id = 1 RETURNING v", "10", ""),
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "INSERT INTO t VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v RETURNING v", "13", "1 13"),
+                // (more asked of the row: it is looked at again once the lock is granted, and one that meets it no more is left alone)
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "UPDATE t SET v = v + 5 WHERE id = 1 AND v = 10 RETURNING v", "15", "1 15"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id = 1 AND v = 10 RETURNING v", "", "1 11"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "DELETE FROM t WHERE v = 10 AND id = 1 RETURNING v", "", "1 11"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "SELECT * FROM t WHERE id = 1 AND v = 10 FOR UPDATE", "", "1 11"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "SELECT * FROM t WHERE id = 1 AND v IS NOT NULL FOR UPDATE", "1 11", "1 11"),
+                // (and a few keys', one of them held)
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id IN (1, 2) AND v IS NOT NULL RETURNING v", "16", "1 16"),
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "DELETE FROM t WHERE id IN (0, 1) RETURNING v", "10", ""),
                 ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", of_one, "1 10 7", "1 10 7"),
                 ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 15 7"),
             ]
