@@ -2,12 +2,12 @@
 //! over a window's frame whose first row moves. DataFusion's `corr` in a GROUP BY subtracts plain sums of squares, which cancels every
 //! digit of values far from 0 (0.0002 for a correlation of 0.11 with a time in seconds since 1970), and over a moving frame a row is
 //! taken back out of rounded sums, where what a large value left behind stayed in every later answer, a correlation of 2 or NaN. Here
-//! the sums are of distances from the averages (`Pairs`), and nothing is taken back (`slides::Halves`). The answers are Postgres's at
+//! the sums are of distances from the averages (`Pairs`), and nothing is taken back (`slides::Frame`). The answers are Postgres's at
 //! every edge: 1 for the `regr_r2` of a `y` that is one value, NaN for the `corr` of values with a NaN.
-use crate::slides::{Halves, Tally};
+use crate::slides::{Frame, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
-use datafusion::common::{internal_err, Result, ScalarValue};
+use datafusion::common::{Result, ScalarValue};
 use datafusion::functions_aggregate::{correlation, covariance, regr};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
@@ -60,7 +60,7 @@ impl AggregateUDFImpl for Paired {
     fn create_groups_accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> { Ok(Box::new(Many { of: self.of, all: vec![] })) }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        if args.is_distinct { self.inner.create_sliding_accumulator(args) } else { Ok(Box::new(Frame { of: self.of, rows: Halves::default() })) }
+        if args.is_distinct { self.inner.create_sliding_accumulator(args) } else { Ok(Box::new(Frame::<Pairs>::new(self.of))) }
     }
 
     fn reverse_expr(&self) -> ReversedUDAF { self.inner.reverse_udf() }
@@ -111,13 +111,13 @@ impl Pairs {
     }
 }
 
-/// The pairs `(y, x)` of the arguments' rows: None for one with a NULL in it.
-fn pairs(values: &[ArrayRef]) -> impl Iterator<Item = Option<(f64, f64)>> + '_ {
-    values[0].as_primitive::<Float64Type>().iter().zip(values[1].as_primitive::<Float64Type>()).map(|(y, x)| y.zip(x))
-}
-
 impl Tally for Pairs {
-    type Row = (f64, f64);
+    type Row = (f64, f64); // (`y` first, as the arguments are)
+    type Of = Of;
+
+    fn rows(values: &[ArrayRef]) -> impl Iterator<Item = Option<(f64, f64)>> + '_ {
+        values[0].as_primitive::<Float64Type>().iter().zip(values[1].as_primitive::<Float64Type>()).map(|(y, x)| y.zip(x))
+    }
 
     fn put(&mut self, (y, x): (f64, f64)) {
         // (an infinity has no distance from an average: NaN in every sum it is part of)
@@ -151,11 +151,29 @@ impl Tally for Pairs {
         self.y += dy * o.n / n;
         self.n = n;
     }
+
+    fn answer(&self, of: Of) -> Option<f64> {
+        let slope = || (self.xx != 0.0).then(|| self.xy / self.xx);
+        match of {
+            _ if self.n == 0.0 => None,
+            Of::Corr => (self.xx != 0.0 && self.yy != 0.0).then(|| (self.xy / self.xx.sqrt() / self.yy.sqrt()).clamp(-1.0, 1.0)),
+            Of::CovarSamp => (self.n > 1.0).then(|| self.xy / (self.n - 1.0)),
+            Of::CovarPop => Some(self.xy / self.n),
+            Of::Slope => slope(),
+            Of::Intercept => slope().map(|slope| self.y0 + self.y - slope * (self.x0 + self.x)),
+            Of::R2 if self.xx == 0.0 => None,
+            Of::R2 if self.yy == 0.0 => Some(1.0),
+            Of::R2 => Some((self.xy / self.xx) * (self.xy / self.yy)),
+            Of::Sxx => Some(self.xx),
+            Of::Syy => Some(self.yy),
+            Of::Sxy => Some(self.xy),
+        }
+    }
 }
 
 /// What is worked out of the pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Of {
+pub(crate) enum Of {
     Corr,
     CovarSamp,
     CovarPop,
@@ -167,26 +185,6 @@ enum Of {
     Sxy,
 }
 
-impl Of {
-    fn answer(self, p: &Pairs) -> Option<f64> {
-        let slope = || (p.xx != 0.0).then(|| p.xy / p.xx);
-        match self {
-            _ if p.n == 0.0 => None,
-            Of::Corr => (p.xx != 0.0 && p.yy != 0.0).then(|| (p.xy / p.xx.sqrt() / p.yy.sqrt()).clamp(-1.0, 1.0)),
-            Of::CovarSamp => (p.n > 1.0).then(|| p.xy / (p.n - 1.0)),
-            Of::CovarPop => Some(p.xy / p.n),
-            Of::Slope => slope(),
-            Of::Intercept => slope().map(|slope| p.y0 + p.y - slope * (p.x0 + p.x)),
-            Of::R2 if p.xx == 0.0 => None,
-            Of::R2 if p.yy == 0.0 => Some(1.0),
-            Of::R2 => Some((p.xy / p.xx) * (p.xy / p.yy)),
-            Of::Sxx => Some(p.xx),
-            Of::Syy => Some(p.yy),
-            Of::Sxy => Some(p.xy),
-        }
-    }
-}
-
 /// Over rows with no GROUP BY, and a window's frame that only grows.
 #[derive(Debug)]
 struct One {
@@ -196,7 +194,7 @@ struct One {
 
 impl Accumulator for One {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        pairs(values).flatten().for_each(|pair| self.all.put(pair));
+        Pairs::rows(values).flatten().for_each(|pair| self.all.put(pair));
         Ok(())
     }
 
@@ -206,7 +204,7 @@ impl Accumulator for One {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> { Pairs::states(&[self.all]).iter().map(|part| ScalarValue::try_from_array(part, 0)).collect() }
-    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.of.answer(&self.all))) }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.all.answer(self.of))) }
     fn size(&self) -> usize { size_of::<Self>() }
 }
 
@@ -219,7 +217,7 @@ struct Many {
 impl GroupsAccumulator for Many {
     fn update_batch(&mut self, values: &[ArrayRef], groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> Result<()> {
         self.all.resize(total, Pairs::default());
-        for (i, (pair, g)) in pairs(values).zip(groups).enumerate() {
+        for (i, (pair, g)) in Pairs::rows(values).zip(groups).enumerate() {
             if let Some(pair) = pair.filter(|_| filter.is_none_or(|f| f.is_valid(i) && f.value(i))) {
                 self.all[*g].put(pair);
             }
@@ -238,7 +236,7 @@ impl GroupsAccumulator for Many {
     fn state(&mut self, emit: EmitTo) -> Result<Vec<ArrayRef>> { Ok(Pairs::states(&emit.take_needed(&mut self.all))) }
 
     fn evaluate(&mut self, emit: EmitTo) -> Result<ArrayRef> {
-        Ok(Arc::new(emit.take_needed(&mut self.all).iter().map(|p| self.of.answer(p)).collect::<Float64Array>()))
+        Ok(Arc::new(emit.take_needed(&mut self.all).iter().map(|p| p.answer(self.of)).collect::<Float64Array>()))
     }
 
     /// Rows as states of one pair each (when grouping first doesn't pay).
@@ -250,27 +248,6 @@ impl GroupsAccumulator for Many {
     }
 
     fn size(&self) -> usize { self.all.capacity() * size_of::<Pairs>() }
-}
-
-/// Over a moving frame.
-#[derive(Debug)]
-struct Frame {
-    of: Of,
-    rows: Halves<Pairs>,
-}
-
-impl Accumulator for Frame {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        pairs(values).for_each(|pair| self.rows.put(pair));
-        Ok(())
-    }
-
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.rows.leave(values[0].len()) }
-    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.of.answer(&self.rows.all()))) }
-    fn supports_retract_batch(&self) -> bool { true }
-    fn size(&self) -> usize { size_of::<Self>() + self.rows.size() }
-    fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
-    fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
 }
 
 #[cfg(test)]
@@ -289,7 +266,7 @@ mod tests {
         let columns: [ArrayRef; 2] = [Arc::new(Float64Array::from(ys.clone())), Arc::new(Float64Array::from(xs.clone()))];
         for of in [Of::Corr, Of::CovarSamp, Of::CovarPop, Of::Slope, Of::Intercept, Of::R2, Of::Sxx, Of::Syy, Of::Sxy] {
             for width in [1, 2, 3, 20, 90] {
-                let mut frame = Frame { of, rows: Halves::default() };
+                let mut frame = Frame::<Pairs>::new(of);
                 for to in 0..700usize {
                     let from = (to + 1).saturating_sub(width);
                     if to >= width {
@@ -309,7 +286,7 @@ mod tests {
                         }
                     }
                     let ScalarValue::Float64(got) = frame.evaluate().unwrap() else { panic!("a DOUBLE") };
-                    let want = of.answer(&p);
+                    let want = p.answer(of);
                     let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * (1.0 + a.abs().max(b.abs()));
                     assert!(match (got, want) { (Some(a), Some(b)) => near(a, b), (a, b) => a == b }, "{of:?} over {width} rows at {to}: {got:?}, {want:?}");
                 }
