@@ -18738,7 +18738,7 @@ mod tests {
                 w.put_sent(batch, crate::rules::LeftOut::None, "door-big".into(), seq as u64, None).await.map_err(anyhow::Error::from).unwrap().ack.await.unwrap();
                 node_write(&app, &node, "INSERT INTO big VALUES (-1, 'one'), (-2, NULL)", None).await.unwrap();
             }
-            let upto = *app.lake.hwm.borrow();
+            let upto = app.lake.visible();
             let slices: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", 0, upto).await.unwrap().try_collect().await.unwrap();
             let sizes: Vec<usize> = slices.iter().map(|b| b.num_rows()).collect();
             assert!(sizes.len() > 4 && sizes.iter().max() < Some(&400_000), "four commits, the big ones in slices: {sizes:?}");
@@ -18754,7 +18754,7 @@ mod tests {
             for i in 0..5 {
                 node_write(&app, &node, &format!("INSERT INTO big VALUES ({i}, 'few')"), None).await.unwrap();
             }
-            let few: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", upto, *app.lake.hwm.borrow()).await.unwrap().try_collect().await.unwrap();
+            let few: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", upto, app.lake.visible()).await.unwrap().try_collect().await.unwrap();
             let whole = crate::query::tail_of(&app.lake, "big", upto, None, false, true, false).await.unwrap();
             assert_eq!((few.len(), few[0].num_rows()), (1, 5));
             assert!(few[0] == datafusion::arrow::compute::concat_batches(&whole[0].schema(), &whole).unwrap(), "in the log's order");
