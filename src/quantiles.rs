@@ -87,7 +87,7 @@ impl AggregateUDFImpl for PercentileDisc {
             (_, true) => Rule::Duck,
             _ => Rule::Nearest,
         };
-        Ok(Box::new(Discrete { percentiles, list, descending, rule, distinct: args.is_distinct, field: args.expr_fields[0].clone(), ty: args.expr_fields[0].data_type().clone(), out: args.return_field.data_type().clone(), values: vec![] }))
+        Ok(Box::new(Discrete { percentiles, list, descending, rule, distinct: args.is_distinct, field: args.expr_fields[0].clone(), ty: args.expr_fields[0].data_type().clone(), out: args.return_field.data_type().clone(), values: vec![], bytes: 0 }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         Ok(vec![values_state(args.name, args.input_fields[0].data_type())])
@@ -158,9 +158,17 @@ struct Discrete {
     ty: DataType,
     out: DataType,
     values: Vec<ArrayRef>,
+    /// What `values` hold, counted as they come: it is asked for after every batch.
+    bytes: usize,
 }
 
 impl Discrete {
+    fn hold(&mut self, a: ArrayRef) {
+        // (a merged state's value is a slice of its batch's buffer, which the groups share: its own length is what it holds)
+        self.bytes += a.to_data().get_slice_memory_size().unwrap_or(0);
+        self.values.push(a);
+    }
+
     /// Every value so far in one array (the type's empty array when there are none).
     fn joined(&self) -> Result<ArrayRef> {
         if self.values.is_empty() {
@@ -262,7 +270,7 @@ impl Accumulator for Discrete {
         }
         let v = values[0].as_ref();
         let keep: BooleanArray = (0..v.len()).map(|i| Some(v.is_valid(i))).collect();
-        self.values.push(filter(v, &keep)?);
+        self.hold(filter(v, &keep)?);
         Ok(())
     }
 
@@ -270,7 +278,7 @@ impl Accumulator for Discrete {
         let lists = states[0].as_list::<i32>();
         for row in 0..lists.len() {
             if lists.is_valid(row) {
-                self.values.push(lists.value(row));
+                self.hold(lists.value(row));
             }
         }
         Ok(())
@@ -349,7 +357,8 @@ impl Accumulator for Discrete {
         if keep.iter().all(|k| *k) {
             return Ok(());
         }
-        self.values = vec![filter(held.as_ref(), &BooleanArray::from(keep))?];
+        (self.values, self.bytes) = (vec![], 0);
+        self.hold(filter(held.as_ref(), &BooleanArray::from(keep))?);
         Ok(())
     }
 
@@ -357,10 +366,7 @@ impl Accumulator for Discrete {
         true
     }
 
-    fn size(&self) -> usize {
-        // (a merged state's value is a slice of its batch's buffer, which the groups share: its own length is what it holds)
-        size_of::<Self>() + self.values.iter().map(|a| a.to_data().get_slice_memory_size().unwrap_or(0)).sum::<usize>()
-    }
+    fn size(&self) -> usize { size_of::<Self>() + self.values.capacity() * size_of::<ArrayRef>() + self.bytes }
 }
 
 /// `percentile_cont` and `median` (DataFusion's, under the same names): a number with one fraction is DataFusion's, as it was.
@@ -484,7 +490,7 @@ impl AggregateUDFImpl for Continuous {
             return exact(inner, &args);
         }
         let descending = descending_of(&args);
-        Ok(Box::new(Discrete { percentiles, list, descending, rule: Rule::Between, distinct: args.is_distinct, field: args.expr_fields[0].clone(), ty: types[0].clone(), out: args.return_field.data_type().clone(), values: vec![] }))
+        Ok(Box::new(Discrete { percentiles, list, descending, rule: Rule::Between, distinct: args.is_distinct, field: args.expr_fields[0].clone(), ty: types[0].clone(), out: args.return_field.data_type().clone(), values: vec![], bytes: 0 }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let types: Vec<DataType> = args.input_fields.iter().map(|f| f.data_type().clone()).collect();
@@ -927,6 +933,7 @@ impl AggregateUDFImpl for Mode {
             _ => plan_err!("mode takes 1 or 2 arguments: mode(x[, deterministic])"),
         }
     }
+    fn return_field(&self, args: &[FieldRef]) -> Result<FieldRef> { pondra_base::extremes::of_its_kind(self, args) }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         Ok(types[0].clone())
     }
