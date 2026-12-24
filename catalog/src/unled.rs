@@ -83,13 +83,13 @@ impl Gate {
         Ok(true)
     }
 
-    /// What the bucket said of file `id` (`put`). It is there where it took it, or has one already: the store asks whose next, and takes its own for written.
-    pub(crate) async fn after_a_file<T>(&self, id: u64, put: &object_store::Result<T>) {
+    /// What the bucket said of file `id`, put as `name` (`slate::put_name`). It is there where it took it, or has one already, another's.
+    pub(crate) async fn after_a_file<T>(&self, id: u64, name: Option<String>, put: &object_store::Result<T>) {
         let there = matches!(put, Ok(_) | Err(object_store::Error::AlreadyExists { .. }));
         match self {
             Gate::Led(first) if there => first.holds(id, SURE).await,
             Gate::Led(_) => {}
-            Gate::Unled(unled) => unled.after_a_file(id, put.is_ok(), there).await,
+            Gate::Unled(unled) => unled.after_a_file(id, name, put.is_ok(), there).await,
         }
     }
 
@@ -132,6 +132,8 @@ pub struct Unled {
     /// The log's files of this writer: the last one sent, and the last one that landed. Both start at `last`. Its own, not
     /// `slate::Put`'s, since it has to wake whoever waits for a file to land.
     files: watch::Sender<(u64, u64)>,
+    /// Its last file whose answer was lost, by the name of its put: it may be there all the same (`next`).
+    lost: std::sync::Mutex<Option<(u64, String)>>,
     wanted: Notify,                        // someone asks for the lake to be led (`asked`, `leads`)
     ruled: watch::Sender<bool>,            // the late start is over: the lake's log is this node's whole (`rule`)
     ending: AtomicBool,                    // the node is stopping: a file of its own claims no term from here
@@ -143,6 +145,13 @@ enum Led {
     Not,
     Term(Term, First),
     Over, // its end came: it claims none from here
+}
+
+/// The log's file after the last that landed (`Unled::next`): none, one of this writer's, or another writer's.
+enum Next {
+    Nothing,
+    Own,
+    Others,
 }
 
 /// How a claim ended: it won, the term was taken before, or none is claimed from here (`over`).
@@ -163,6 +172,7 @@ impl Unled {
             last,
             addr: addr.to_string(),
             files: watch::Sender::new((last, last)),
+            lost: Default::default(),
             wanted: Notify::new(),
             ruled: watch::Sender::new(false),
             ending: AtomicBool::new(false),
@@ -204,11 +214,10 @@ impl Unled {
                 Led::Not => {}
             }
             let (landed, seen) = (self.landed().await, Began::now());
-            match self.store.head(&crate::kv::wal_path(landed + 1)).await {
-                Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
-                Ok(_) => return Ok(Claim::Lost("another writer was first")),
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e.into()),
+            match self.next(landed).await? {
+                Next::Own => continue,
+                Next::Others => return Ok(Claim::Lost("another writer was first")),
+                Next::Nothing => {}
             }
             let Some(term) = terms::claim(&self.store, self.after + 1, &self.addr, self.node.at(&self.lake)).await? else {
                 return Ok(Claim::Lost("the lake was led since this writer looked at it"));
@@ -229,6 +238,26 @@ impl Unled {
         let mut files = self.files.subscribe();
         let landed = files.wait_for(|&(sent, landed)| sent == landed).await.map(|f| f.1);
         landed.unwrap_or(self.last)
+    }
+
+    /// Whose is the log's file after `landed`? This writer's when it was sent meanwhile (its own, once it has landed), or when it is the
+    /// one whose answer was lost: the bucket took it, and no try has heard so yet. It has landed then.
+    async fn next(&self, landed: u64) -> object_store::Result<Next> {
+        let (id, at) = (landed + 1, crate::kv::wal_path(landed + 1));
+        match self.store.head(&at).await {
+            Err(object_store::Error::NotFound { .. }) => return Ok(Next::Nothing),
+            Err(e) => return Err(e),
+            Ok(_) if self.files.borrow().0 > landed => return Ok(Next::Own),
+            Ok(_) => {}
+        }
+        let lost = self.lost.lock().unwrap().clone();
+        match lost {
+            Some((n, name)) if n == id && crate::kv::put_as(&self.store, &at, &name).await?.is_some() => {
+                self.files.send_modify(|f| *f = (f.0.max(id), f.1.max(id)));
+                Ok(Next::Own)
+            }
+            _ => Ok(Next::Others),
+        }
     }
 
     /// `statement` run, and once it has taken `LONG`, the next term claimed beside it, with a file of its own in the log.
@@ -289,9 +318,13 @@ impl Unled {
         matches!(*led, Led::Term(..))
     }
 
-    /// The bucket took file `id` (`took`), or has one there (`there`), or it isn't known to: it may or may not be in the log, and nobody waits
-    /// for it. An answer too late to be believed sends the statement back to run again: its job says whether it is in.
-    async fn after_a_file(&self, id: u64, took: bool, there: bool) {
+    /// The bucket took file `id` (`took`), or has another's there (`there`), or it isn't known to: it may or may not be in the log, and nobody
+    /// waits for it (`next` tells by `name`, its put's, whose it is). An answer too late to be believed sends the statement back to run
+    /// again: its job says whether it is in.
+    async fn after_a_file(&self, id: u64, name: Option<String>, took: bool, there: bool) {
+        if !there {
+            *self.lost.lock().unwrap() = name.map(|name| (id, name));
+        }
         self.files.send_modify(|f| match took {
             true => f.1 = id,
             false => f.0 = f.1,
@@ -315,10 +348,10 @@ impl Unled {
             if landed > before {
                 return Ok(true);
             }
-            match self.store.head(&crate::kv::wal_path(landed + 1)).await {
-                Ok(_) if self.files.borrow().0 > landed => continue, // (sent meanwhile: its own, once it has landed)
-                Ok(_) => return Ok(false),
-                Err(object_store::Error::NotFound { .. }) => {
+            match self.next(landed).await {
+                Ok(Next::Own) => continue,
+                Ok(Next::Others) => return Ok(false),
+                Ok(Next::Nothing) => {
                     if self.began.age() < FRESH || self.holds(landed + 1, FRESH).await {
                         return Ok(true);
                     }
@@ -416,7 +449,7 @@ mod tests {
         for id in [6, 7] {
             store.put(&crate::kv::wal_path(id), object_store::PutPayload::new()).await?; // (its own, and another writer's after it)
         }
-        unled.after_a_file(6, true, true).await;
+        unled.after_a_file(6, None, true, true).await;
         assert!(asked.await??, "nobody else had its file's number");
         assert!(!unled.current().await?, "another writer's file is there since");
         Ok(())

@@ -24,6 +24,16 @@ pub(crate) const WAL: &str = "catalog/wal";
 /// The path of the log's file `id`: `catalog/wal/{id:020}.sst`.
 pub(crate) fn wal_path(id: u64) -> object_store::path::Path { object_store::path::Path::from(format!("{WAL}/{id:020}.sst")) }
 
+/// The attribute SlateDB names each of its puts by, the same at every try of it.
+pub(crate) const PUT_NAME: object_store::Attribute = object_store::Attribute::Metadata(std::borrow::Cow::Borrowed("slatedbputid"));
+
+/// The object at `at` when the put named `name` made it, None when another did. A try whose answer was lost may have made its file, and
+/// the next is then refused as one that met another's: this tells them apart, as SlateDB does.
+pub(crate) async fn put_as(store: &crate::store::Store, at: &object_store::path::Path, name: &str) -> object_store::Result<Option<object_store::ObjectMeta>> {
+    let there = store.get_opts(at, object_store::GetOptions { head: true, ..Default::default() }).await?;
+    Ok(there.attributes.get(&PUT_NAME).is_some_and(|n| n.as_ref() == name).then_some(there.meta))
+}
+
 /// The catalog's stores, by name: "slatedb" on a node (`kv::slate`), "log" on a page (`kv::page`). A lake's catalog opens
 /// in `DEFAULT`'s. Another store is a file of `kv/` that implements `Kv`, and a line here: nothing else in the catalog
 /// names a store (l1-wip/catalog-plan.md, piece 1b).

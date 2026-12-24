@@ -30,6 +30,8 @@ impl From<slatedb::Error> for Error {
 /// "detected newer DB client".
 mod log_writer;
 mod log_reader;
+#[cfg(test)]
+pub(crate) use log_writer::FOLD; // (the log's fold, named by the tests of the catalog's log)
 
 pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, view: log_writer::seen, fenced: "newer DB client" };
 
@@ -60,6 +62,23 @@ fn open_reader(store: Store, streamed: bool, folder: bool, cache_dir: Option<Pat
 pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {
     let id = at.filename()?.strip_suffix(".sst")?.parse::<u64>().ok()?;
     (*at == wal_path(id)).then_some(id)
+}
+
+/// The name of the put these options are for, if it has one.
+fn put_name(opts: &object_store::PutOptions) -> Option<String> { Some(opts.attributes.get(&super::PUT_NAME)?.to_string()) }
+
+/// Puts a file of the log, which only makes one that isn't there. One that is there and is this put's own, by an earlier try whose answer
+/// was lost, is the put done: whoever counts the files (`Put`, `Gate`) hears of it as the store does.
+async fn put_log(store: &Store, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+    let name = put_name(&opts);
+    let put = store.put_opts(at, body, opts).await;
+    if let (Err(object_store::Error::AlreadyExists { .. }), Some(name)) = (&put, name) {
+        // (one that can't be looked at stays refused, and the store looks at it again itself)
+        if let Ok(Some(own)) = super::put_as(store, at, &name).await {
+            return Ok(object_store::PutResult { e_tag: own.e_tag, version: own.version, extensions: Default::default() });
+        }
+    }
+    put
 }
 
 /// The WAL files a writer put, by number: its catalog's snapshot's mark (`last`), and where its log ends (`end`).
@@ -296,6 +315,7 @@ pub(crate) struct Writer {
     upkeep: Upkeep,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
+    fence: u64, // the log's last file as its open left it: its own empty one (`snapshot`)
     snapshotted: Arc<AtomicU64>, // the log's last file the last snapshot written holds (0 at the open: `unsnapshotted`)
     local: bool, // a folder on this machine: its log is as cheap to read as a snapshot, so no snapshot is due for it
     node: Arc<crate::node_state::NodeState>, // whose: its flushes and upkeep are on its list, and end with it (its `serving` says the upkeep may start)
@@ -331,7 +351,7 @@ impl Writer {
         // its statement, and runs the compactor only when it tidies (`Catalog::checkpoint_last`, a CHECKPOINT), and waits
         // for it: there each of a compaction's steps (scheduled, picked up by the worker, committed) is looked for
         // every 100 ms, not every 5 s, 5 s and 1 s, so a tidy takes about a second, not 20 (a few dozen more
-        // requests, once in 32 writes).
+        // requests, once in 256 writes).
         let compactor_options = Some(match life.one_off() {
             true => {
                 let soon = Duration::from_millis(100);
@@ -347,12 +367,13 @@ impl Writer {
         let flushed = slatedb::BlockCachePolicy::default().with_flush_targets(&[slatedb::CacheTarget::Index, slatedb::CacheTarget::Filters]);
         let (cache, blocks) = caches();
         let wal = WholeWal::over_telling(store.clone(), published);
-        let db = Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await?;
+        let db = wal.opening(async { Db::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache(cache).with_block_cache_policy(flushed).build().await }).await?;
+        let fence = wal.put.last();
         wal.publish(db.manifest().id());
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
         // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
         let upkeep = upkeep(wal.clone() as Store, lake, compactor_options.unwrap_or_default(), collector(local), local, &node);
-        Ok(Writer { db, hurried: Default::default(), upkeep, blocks, wal, snapshotted: Default::default(), local, node, tasks: tokio::runtime::Handle::current() })
+        Ok(Writer { db, hurried: Default::default(), upkeep, blocks, wal, fence, snapshotted: Default::default(), local, node, tasks: tokio::runtime::Handle::current() })
     }
 }
 
@@ -364,7 +385,12 @@ impl Reader {
         // FollowLatest writes nothing, so readers work with read-only bucket credentials.
         let (cache, blocks) = caches();
         let wal = WholeWal::over(store);
-        let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
+        let open = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build();
+        // (a streamed view replays no log: nothing to read ahead)
+        let r = match streamed {
+            true => open.await?,
+            false => wal.opening(open).await?,
+        };
         Ok(Reader { r, streamed, ahead: Mutex::new(None), blocks, wal, tasks: tokio::runtime::Handle::current() })
     }
 
@@ -436,6 +462,9 @@ impl Kv for Writer {
     }
 
     async fn compact(&self, below: usize, cap: Duration) -> Result<(), Error> {
+        if self.db.manifest().l0().len() < below {
+            return Ok(()); // (nothing to wait for: the compactor's start and its stop are a second of a far bucket's)
+        }
         self.node.serving.send_replace(true); // (the upkeep starts now: `upkeep`)
         let deadline = tokio::time::Instant::now() + cap;
         while tokio::time::Instant::now() < deadline {
@@ -449,10 +478,22 @@ impl Kv for Writer {
     }
 
     async fn collect(&self) {
+        use futures::StreamExt;
+        // (the collector asks for each file's delete by itself, a few at a time: they are held back, and asked for at once)
+        let held = self.wal.hold_deletes();
         (self.upkeep.1)().await;
+        let gone: Vec<_> = held.taken().into_iter().map(Ok).collect();
+        let _ = self.wal.store.delete_stream(futures::stream::iter(gone).boxed()).collect::<Vec<_>>().await; // (one that stays goes the next time)
     }
 
     async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> {
+        // (a log that ends with this writer's fence, an empty file, gets the last commit's record again, as it is: the next one-off writer
+        // goes on from the log's last commit (`log_writer`'s seed), and the collector takes all before the fence)
+        if self.wal.put.last() == self.fence {
+            if let Some(record) = self.get("c", false).await? {
+                self.write(&[("c".to_string(), record)], &[]).await?;
+            }
+        }
         // (the last WAL file this writer put: the store's snapshot holds the commits made before the turn is let go, and the
         // log's files after this mark are laid over it, so a commit it holds is neither missed nor taken twice)
         let mark = self.wal.put.last();
@@ -484,7 +525,8 @@ impl Kv for Writer {
             return Err(stopped_unclosed()); // (nothing to stop or flush: its tasks are gone, and SlateDB's close would wait for them forever)
         }
         self.upkeep.stop().await;
-        Ok(guarded(self.db.close()).await?)
+        // (its commits are in the log: what it made since its last `checkpoint` is the next opener's to read there)
+        Ok(guarded(self.db.close_with_options(CloseOptions { flush_type: Some(FlushType::Wal) })).await?)
     }
 
     fn log_end(&self) -> Option<u64> { self.wal.put.end() }
@@ -747,6 +789,8 @@ async fn collect(mut it: slatedb::DbIterator) -> Result<BTreeMap<String, Bytes>,
 ///
 /// It also carries what the leader's stream says of the catalog's manifests (`Told`), and, on the leader, the newest
 /// manifest written (`published`).
+///
+/// While SlateDB opens the store (`opening`), the log is read ahead of its replay (`read_ahead`), and a file read so says its own size.
 #[derive(Debug)]
 struct WholeWal {
     store: Store,
@@ -755,6 +799,20 @@ struct WholeWal {
     told: Told,
     own: Arc<Own>,
     published: Arc<tokio::sync::watch::Sender<u64>>, // (shared: a log writer keeps its own, and hands it to the store it opens)
+    opening: std::sync::atomic::AtomicBool, // SlateDB's open is under way: a size is answered from `kept` too, which holds `AHEAD` more
+    asked: tokio::sync::SetOnce<u64>, // the first log file whose size that open asked for: where its replay begins
+    deletes: Arc<Mutex<Option<Vec<object_store::path::Path>>>>, // those held back, while they are (`hold_deletes`)
+}
+
+/// The deletes asked of `WholeWal` are held back while this lives: answered as done, and `taken` by who asks the bucket for them.
+struct Held<'a>(&'a WholeWal);
+
+impl Held<'_> {
+    fn taken(self) -> Vec<object_store::path::Path> { self.0.deletes.lock().unwrap().take().unwrap_or_default() }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) { *self.0.deletes.lock().unwrap() = None; }
 }
 
 /// A follower's reader polls the bucket every `store::FOLLOWER_POLL` for the manifest after its newest, and reads SlateDB's
@@ -908,13 +966,20 @@ struct Kept {
 const WHOLE_FILE: u64 = 1 << 20; // a WAL file read whole at most this big (`WholeWal`)…
 const WHOLE_KEPT: usize = 8 << 20; // …those kept, this many bytes at most…
 const WHOLE_FOR: Duration = Duration::from_secs(30); // …each this long: a replay reads a file's parts within a second
+const AHEAD: usize = 16 << 20; // the log files read ahead of a replay: this many bytes at most (`read_ahead`)
 
 impl WholeWal {
     fn over(store: Store) -> Arc<WholeWal> { Self::over_telling(store, Arc::new(tokio::sync::watch::Sender::new(0))) }
 
     /// `over`, telling `published` the newest manifest it writes.
     fn over_telling(store: Store, published: Arc<tokio::sync::watch::Sender<u64>>) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published })
+        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published, opening: Default::default(), asked: tokio::sync::SetOnce::new(), deletes: Default::default() })
+    }
+
+    /// Holds back the deletes asked of it, for as long as what this gives lives.
+    fn hold_deletes(&self) -> Held<'_> {
+        *self.deletes.lock().unwrap() = Some(Vec::new());
+        Held(self)
     }
 
     /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.
@@ -1016,9 +1081,43 @@ impl WholeWal {
         let mut kept = self.kept.lock().unwrap();
         kept.retain(|k| k.at != *at && k.when.elapsed() < WHOLE_FOR);
         kept.push_back(Kept { at: at.clone(), meta, attributes, bytes, when: crate::clock::now() });
-        while kept.iter().map(|k| k.bytes.len()).sum::<usize>() > WHOLE_KEPT {
+        let most = if self.opening.load(Relaxed) { WHOLE_KEPT + AHEAD } else { WHOLE_KEPT }; // (nothing read ahead is let go before its replay)
+        while kept.iter().map(|k| k.bytes.len()).sum::<usize>() > most {
             kept.pop_front();
         }
+    }
+
+    /// Asks the sizes of the log files from the first one SlateDB's open asked about (`asked`) on, `LOG_IN_FLIGHT` at once, so that they
+    /// are read whole and kept before its replay comes to them, four at a time. `AHEAD` bytes of them at most; empty files, big ones, and any
+    /// that can't be read are left to the replay.
+    async fn read_ahead(&self) {
+        use futures::{StreamExt, TryStreamExt};
+        use object_store::ObjectStoreExt;
+        let dir = object_store::path::Path::from(WAL);
+        let (listed, first) = tokio::join!(self.store.list(Some(&dir)).try_collect::<Vec<_>>(), self.asked.wait());
+        let mut files: Vec<(u64, u64)> = listed.unwrap_or_default().iter().filter_map(|m| Some((wal_id(&m.location)?, m.size))).filter(|(id, size)| id >= first && (1..=WHOLE_FILE).contains(size)).collect();
+        files.sort_unstable(); // (a folder lists in no order)
+        let mut bytes = 0;
+        let ahead = files.into_iter().take_while(|(_, size)| {
+            bytes += size;
+            bytes <= AHEAD as u64
+        });
+        futures::stream::iter(ahead).for_each_concurrent(LOG_IN_FLIGHT, |(id, _)| async move { drop(self.head(&wal_path(id)).await) }).await;
+    }
+
+    /// `open`, one of SlateDB's opens of the store, with the log read ahead of its replay (`read_ahead`). Done when `open` is; then nothing
+    /// is kept, and a file's size is the bucket's to say again.
+    async fn opening<T>(&self, open: impl std::future::Future<Output = T>) -> T {
+        self.opening.store(true, Relaxed);
+        let mut open = std::pin::pin!(open);
+        let opened = tokio::select! {
+            biased; // (a file that both have at the same instant is kept first)
+            () = self.read_ahead() => open.await,
+            opened = &mut open => opened,
+        };
+        self.opening.store(false, Relaxed);
+        self.kept.lock().unwrap().clear();
+        opened
     }
 }
 
@@ -1080,19 +1179,33 @@ impl object_store::ObjectStore for WholeWal {
             let payload = object_store::GetResultPayload::Stream(futures::stream::once(async move { Ok(part) }).boxed());
             return Ok(object_store::GetResult { payload, meta, range, attributes, extensions: Default::default() });
         }
-        // Its size: the whole file in its place (a bigger one, its answer's meta, with the rest left unread).
-        let whole = self.store.get_opts(at, object_store::GetOptions { extensions: opts.extensions, ..Default::default() }).await?;
-        let (meta, attributes, extensions) = (whole.meta.clone(), whole.attributes.clone(), whole.extensions.clone());
-        if meta.size <= WHOLE_FILE {
-            self.keep(at, meta.clone(), attributes.clone(), whole.bytes().await?);
+        // Its size: the whole file in its place (a bigger one, its answer's meta, with the rest left unread). While the store opens, a
+        // file already read says its own (`read_ahead`).
+        let opening = self.opening.load(Relaxed);
+        if let Some(id) = wal_id(at).filter(|_| opening) {
+            let _ = self.asked.set(id); // (before any wait: the open looks for the log's end from the replay's first file on, in order)
         }
+        let (meta, attributes, extensions) = match opening.then(|| self.kept(at)).flatten() {
+            Some((meta, attributes, _)) => (meta, attributes, Default::default()),
+            None => {
+                let whole = self.store.get_opts(at, object_store::GetOptions { extensions: opts.extensions, ..Default::default() }).await?;
+                let (meta, attributes, extensions) = (whole.meta.clone(), whole.attributes.clone(), whole.extensions.clone());
+                if meta.size <= WHOLE_FILE {
+                    self.keep(at, meta.clone(), attributes.clone(), whole.bytes().await?);
+                }
+                (meta, attributes, extensions)
+            }
+        };
         let payload = object_store::GetResultPayload::Stream(futures::stream::empty().boxed());
         Ok(object_store::GetResult { payload, meta, range: 0..0, attributes, extensions })
     }
     async fn put_opts(&self, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
         let log = wal_id(at);
         log.inspect(|&id| self.put.trying(id));
-        let put = self.store.put_opts(at, body, opts).await;
+        let put = match log {
+            Some(_) => put_log(&self.store, at, body, opts).await,
+            None => self.store.put_opts(at, body, opts).await,
+        };
         if put.is_err() {
             log.inspect(|&id| self.put.refused(id)); // (an answer lost: it may have landed)
         }
@@ -1117,7 +1230,18 @@ impl object_store::ObjectStore for WholeWal {
         self.store.put_multipart_opts(at, opts).await
     }
     fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
-        self.store.delete_stream(at)
+        use futures::StreamExt;
+        if self.deletes.lock().unwrap().is_none() {
+            return self.store.delete_stream(at);
+        }
+        let deletes = self.deletes.clone();
+        at.map(move |at| {
+            if let (Ok(at), Some(held)) = (&at, &mut *deletes.lock().unwrap()) {
+                held.push(at.clone());
+            }
+            at
+        })
+        .boxed()
     }
     // (a file listed is found: `Own`)
     fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
@@ -1572,13 +1696,18 @@ mod tests {
     use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions, PutOptions, PutPayload, PutResult};
 
     /// A store whose log PUTs take `pause` each, and whose answer to the `lose`th one is an error once its file has landed (0: none
-    /// is lost): SlateDB's retry would find its own file there.
+    /// is lost): SlateDB's retry would find its own file there. Its log GETs take `get_pause` each, and are counted: in all, and the
+    /// most in flight at once.
     #[derive(Debug)]
     struct Wal {
         inner: InMemory,
         pause: Duration,
         puts: AtomicU64,
         lose: u64,
+        get_pause: Duration,
+        gets: AtomicU64,
+        flight: AtomicU64,
+        most: AtomicU64,
     }
 
     impl std::fmt::Display for Wal {
@@ -1600,7 +1729,18 @@ mod tests {
             }
         }
         async fn put_multipart_opts(&self, at: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> { self.inner.put_multipart_opts(at, opts).await }
-        async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> { self.inner.get_opts(at, opts).await }
+        async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+            if wal_id(at).is_none() {
+                return self.inner.get_opts(at, opts).await;
+            }
+            self.gets.fetch_add(1, Relaxed);
+            let now = self.flight.fetch_add(1, Relaxed) + 1;
+            self.most.fetch_max(now, Relaxed);
+            tokio::time::sleep(self.get_pause).await;
+            let got = self.inner.get_opts(at, opts).await;
+            self.flight.fetch_sub(1, Relaxed);
+            got
+        }
         fn delete_stream(&self, at: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> { self.inner.delete_stream(at) }
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> { self.inner.list(prefix) }
         fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<ObjectMeta>> { self.inner.list_with_offset(prefix, offset) }
@@ -1608,7 +1748,20 @@ mod tests {
         async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> object_store::Result<()> { self.inner.copy_opts(from, to, opts).await }
     }
 
-    fn slow_log(pause: Duration, lose: u64) -> Store { Arc::new(Wal { inner: InMemory::new(), pause, puts: AtomicU64::new(0), lose }) }
+    fn counted_log(pause: Duration, lose: u64, get_pause: Duration) -> Arc<Wal> {
+        Arc::new(Wal { inner: InMemory::new(), pause, puts: AtomicU64::new(0), lose, get_pause, gets: AtomicU64::new(0), flight: AtomicU64::new(0), most: AtomicU64::new(0) })
+    }
+
+    fn slow_log(pause: Duration, lose: u64) -> Store { counted_log(pause, lose, Duration::ZERO) }
+
+    /// The log's files in the bucket, by number, each with its size.
+    async fn wal_files(store: &Store) -> anyhow::Result<Vec<(u64, u64)>> {
+        use futures::TryStreamExt;
+        let listed: Vec<ObjectMeta> = store.list(Some(&Path::from(WAL))).try_collect().await?;
+        let mut files: Vec<(u64, u64)> = listed.iter().filter_map(|m| Some((wal_id(&m.location)?, m.size))).collect();
+        files.sort_unstable();
+        Ok(files)
+    }
 
     /// The snapshots there, by mark, newest last, each with its object's bytes.
     async fn snapshots_by_mark(store: &Store) -> anyhow::Result<Vec<(u64, Bytes)>> {
@@ -1748,6 +1901,94 @@ mod tests {
             }
             for (mark, bytes) in snapshots_by_mark(&store).await? {
                 assert_eq!(snapshot::decode(&bytes).expect("reads back"), log_at(&store, mark).await?, "a snapshot at mark {mark} is the log at its mark");
+            }
+        }
+        Ok(())
+    }
+
+    /// A writer that opens a lake alone and snapshots ends the log with a commit: the snapshot's mark is the log's last file, that file
+    /// is not empty (the commit's own record, written again), and a view of the lake reads the lake's state from it. A second snapshot
+    /// adds no file to the log.
+    #[tokio::test]
+    async fn a_snapshot_after_an_open_alone_ends_the_log_with_a_commit() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        let first = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+        first.write(&[("c".to_string(), Bytes::from_static(b"1")), ("a".to_string(), Bytes::from_static(b"x"))], &[]).await?.durable().await?;
+        first.write(&[("c".to_string(), Bytes::from_static(b"2")), ("b".to_string(), Bytes::from_static(b"y"))], &[]).await?.durable().await?;
+        first.close().await?;
+        let second = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+        let all = b"".to_vec()..vec![0xff];
+        let want = second.scan_whole(all.clone()).await?;
+        second.snapshot(2, 1).await?.expect("a snapshot").await?;
+        let files = wal_files(&store).await?;
+        let (last, size) = *files.last().expect("a log");
+        assert!(size > 0, "the log's last file is not the store's empty fence: {files:?}");
+        let (mark, _) = snapshots_by_mark(&store).await?.pop().expect("the snapshot");
+        assert_eq!(mark, last, "the snapshot's mark is the log's last file");
+        let view = crate::kv::view(&store).await.expect("a view of the lake, from its log");
+        let read = view.open(store.clone(), "memory://t".to_string(), None, false, crate::node_state::NodeState::unhosted()).await?;
+        assert_eq!(read.scan_whole(all.clone()).await?, want, "the lake's state");
+        second.snapshot(2, 1).await?.expect("a snapshot, nothing new").await?;
+        assert_eq!(wal_files(&store).await?, files, "a second snapshot adds no file to the log");
+        second.close().await?;
+        Ok(())
+    }
+
+    /// `size` bytes that don't compress, others for each `seed`.
+    pub(super) fn noise(seed: u64, size: usize) -> Bytes {
+        let mut x = seed + 1;
+        (0..size).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+    }
+
+    /// A log of `files` commits of `size` bytes each, none of them folded into the store: written by a writer that is left open, since
+    /// its close would flush the log into the store. The next open of the lake fences that writer out and replays the log. Its model.
+    async fn unfolded_log(store: &Store, files: u64, size: usize) -> anyhow::Result<BTreeMap<String, Bytes>> {
+        let w = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+        let mut want = BTreeMap::new();
+        for i in 0..files {
+            let (key, value) = (format!("k{i:03}"), noise(i, size));
+            let written = w.write(&[(key.clone(), value.clone())], &[]).await?;
+            w.hurry();
+            written.durable().await?;
+            want.insert(key, value);
+        }
+        std::mem::forget(w);
+        Ok(want)
+    }
+
+    /// A whole open reads its log ahead of the replay (`WholeWal::opening`): over a store that takes 20 ms a log GET, a writer or a
+    /// reader opened over a log of 100 files, none folded, has more than 8 log GETs in flight at once, makes at most 100 + 16 of them
+    /// in all, and holds the model. Then again with files of 100 KB each: 10 MB in all.
+    #[tokio::test]
+    async fn a_whole_open_reads_its_log_ahead() -> anyhow::Result<()> {
+        let all = b"".to_vec()..vec![0xff];
+        for size in [16usize, 100 << 10] {
+            for reader in [false, true] {
+                let wal = counted_log(Duration::ZERO, 0, Duration::from_millis(20));
+                let store: Store = wal.clone();
+                let want = unfolded_log(&store, 100, size).await?;
+                wal.gets.store(0, Relaxed);
+                wal.most.store(0, Relaxed);
+                let (got, gets, most) = match reader {
+                    true => {
+                        let r = Reader::open(store.clone(), false, None, Duration::from_secs(1)).await?;
+                        let (gets, most) = (wal.gets.load(Relaxed), wal.most.load(Relaxed));
+                        let got = r.scan_whole(all.clone()).await?;
+                        r.close().await?;
+                        (got, gets, most)
+                    }
+                    false => {
+                        let w = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+                        let (gets, most) = (wal.gets.load(Relaxed), wal.most.load(Relaxed));
+                        let got = w.scan_whole(all.clone()).await?;
+                        w.close().await?;
+                        (got, gets, most)
+                    }
+                };
+                let who = format!("size {size}, reader {reader}");
+                assert_eq!(got, want, "{who}: the model");
+                assert!(most > 8, "{who}: {most} log GETs in flight at once");
+                assert!(gets <= 100 + 16, "{who}: {gets} log GETs in all");
             }
         }
         Ok(())
