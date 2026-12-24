@@ -104,10 +104,11 @@ def binary(v, url, cache):
         data = fetched(url)
         with tarfile.open(fileobj=io.BytesIO(data)) as t:
             member = next(m for m in t.getmembers() if os.path.basename(m.name) == exe and m.isfile())
-            with open(path + ".part", "wb") as f:
+            part = f"{path}.{os.getpid()}.part"  # (this process's: checks side by side may fetch one release at once)
+            with open(part, "wb") as f:
                 f.write(t.extractfile(member).read())
-        os.chmod(path + ".part", 0o755)
-        os.replace(path + ".part", path)
+        os.chmod(part, 0o755)
+        os.replace(part, path)
     return path
 
 
