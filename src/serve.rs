@@ -1502,6 +1502,14 @@ const WHOLE: u64 = 8 << 20;
 /// Whether block `g` is small enough to keep whole (`WHOLE`), or its index doesn't say how big it is (then whole too).
 fn kept_whole(index: &dyn BlockIndex, g: usize) -> bool { index.decoded(g).is_none_or(|b| b <= WHOLE) }
 
+/// Does a plan read `keys` rows of `meta`'s table sooner than a lookup of them? More than a block's worth of slabs (`rows_at` then
+/// reads the rows alone and keeps none), in files of big blocks of a table that queries may hold in memory (`hot`): 200 of 200,000 rows
+/// of 400 bytes take 4.9 ms planned there and 19 looked up; and 46 planned where it is too big to hold, so those are looked up.
+pub(crate) fn planned_sooner(lake: &Lake, meta: &TableMeta, keys: usize) -> bool {
+    let big = |f: &DataFile| f.rows > 0 && groups(lake).indexes.lock().unwrap().get(&f.path).is_some_and(|index| !kept_whole(index.as_ref(), 0));
+    keys as u64 * SLAB > WHOLE && crate::hot::of(lake).may_hold(meta.files.iter().map(|f| f.bytes).sum()) && meta.files.iter().any(big)
+}
+
 /// Whether a batch is sorted by its column `key` (the first of a key's columns): a block's or a page's check. Files are written
 /// sorted by key, but older ones may not be.
 fn sorted_by_first(batch: &RecordBatch, key: &str) -> Result<bool> {
@@ -2215,6 +2223,9 @@ mod tests {
             assert_eq!(one.0.column_by_name("body").unwrap().as_string::<i32>().value(0), body(*k));
             assert_eq!(rows.column_by_name("_version").unwrap().as_primitive::<Int64Type>().value(p), one.1 as i64);
         }
+        // (a longer list than its slabs are kept for is a plan's, of a table queries may hold in memory: `hot`)
+        let huge = { let mut huge = meta.clone(); huge.files[0].bytes = u64::MAX; huge };
+        assert_eq!([(&meta, 32), (&meta, 33), (&huge, 33)].map(|(meta, keys)| planned_sooner(&lake, meta, keys)), [false, true, false]);
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
