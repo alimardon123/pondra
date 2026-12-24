@@ -25624,13 +25624,36 @@ def colnames():
             """HTTP heads the same columns as they were written, a second of one name apart (its rows are keyed by them)."""
             want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["1"], "SELECT 1, 1": ["1", "1_1"],
                     "SELECT a + b, sum(a) FROM t GROUP BY 1": ["a + b", "sum(a)"], "SELECT CASE WHEN a > 1 THEN b ELSE x END FROM t": ["CASE WHEN a > 1 THEN b ELSE x END"],
-                    "SELECT 'x' || c, arr[1], a::text FROM t": ["'x' || c", "arr[1]", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"]}
+                    "SELECT 'x' || c, arr[1] IS NULL, a::text FROM t": ["'x' || c", "arr[1] IS NULL", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"]}
             got = {s: list(q(s)[0].keys()) for s in want}
             if got != want:
                 info["HTTP names that differ"] = {"want": want, "got": got}
             return got == want
 
-        check("HTTP heads a column with no name as it was written: count(*), 1, a + b, arr[1]; a and a_1 for a column twice", http_names)
+        check("HTTP heads a column with no name as it was written: count(*), 1, a + b, arr[1] IS NULL; a and a_1 for a column twice", http_names)
+
+        def made_names():
+            """A table and a view made of a query have the names its door heads the query with (Postgres 16 refuses the second `?column?`)."""
+            query = "SELECT a, count(*), sum(b), 1 + 1, a + 1 FROM t GROUP BY a"
+            with psycopg.connect(url, autocommit=True) as conn:
+                conn.execute(f"CREATE TABLE made_pg AS {query}")
+                conn.execute(f"CREATE VIEW made_pg_view AS {query}")
+            q(f"CREATE TABLE made_http AS {query}")
+            q(f"CREATE VIEW made_http_view AS {query}")
+            written, postgres = ["a", "count(*)", "sum(b)", "1 + 1", "a + 1"], ["a", "count", "sum", "?column?", "?column?_1"]
+            want = {"made_http": written, "made_http_view": written, "made_pg": postgres, "made_pg_view": postgres}
+            # (a view's text makes it again at any door: one that Postgres's names are in says them)
+            shown = {t: q(f"SHOW CREATE VIEW {t}")[0]["definition"] for t in ("made_http_view", "made_pg_view")}
+            again = q(shown["made_pg_view"].replace("made_pg_view", "made_again")) and list(q("SELECT * FROM made_again")[0].keys()) == postgres
+            got = {t: list(q(f"SELECT * FROM {t}")[0].keys()) for t in want}
+            if not again or " AS " in shown["made_http_view"].split("\n", 1)[1]:
+                info["a view's text"] = shown
+                return False
+            if got != want:
+                info["made names that differ"] = {"want": want, "got": got}
+            return got == want
+
+        check("a table's and a view's columns made of a query are headed as the query is: sum(b) and 1 + 1 over HTTP, sum and ?column? over Postgres", made_names)
     finally:
         if node is not None:
             node.kill()

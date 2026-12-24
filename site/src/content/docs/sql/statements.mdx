@@ -236,8 +236,9 @@ An answer's columns are named as other engines name them:
 
 - an expression without a name is headed as it was written: `SELECT 1 + 1, sum(amount) FROM orders`
   answers `1 + 1` and `sum(amount)`, as in DuckDB. (A Postgres client gets Postgres's names,
-  `?column?` and `sum`.) A table or a view made of a query names such a column otherwise: write
-  `AS` there;
+  `?column?` and `sum`.) A table or a view made of a query has the names its query is headed by:
+  `CREATE TABLE s AS SELECT sum(amount) FROM orders` has the column `"sum(amount)"`, and `sum` made
+  by a Postgres client;
 - a column cast without a name (`ts::date`, `CAST(ts AS DATE)`) is named as the column, `ts`, as
   Postgres names it; when the `SELECT` has another column that may be named so (a `*`, or the
   column itself), it is named as written, `ts::DATE`, as Snowflake and DuckDB name every cast;
