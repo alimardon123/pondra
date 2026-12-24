@@ -2137,6 +2137,33 @@ mod tests {
         .await
     }
 
+    /// An answer is kept under a version no newer than what it read: a commit between the two, while a transaction's statement begins,
+    /// is in it, or in the next one asked for, whoever asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_is_kept_under_no_newer_version_than_it_read() {
+        async {
+            let (app, marks) = lake_app().await;
+            let alone = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE a (v BIGINT)", "INSERT INTO a VALUES (1)"] {
+                run_sql(&app, &alone, sql).await.unwrap();
+            }
+            const N: &str = "SELECT count(*) AS n FROM a";
+            in_session(&app, "reads", "BEGIN").await.unwrap();
+            let writer = app.clone();
+            let commit: std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync> = std::sync::Arc::new(move || {
+                let (app, by) = (writer.clone(), crate::auth::Principal::node());
+                // (as another client's: outside this task, whose session is in a transaction)
+                Box::pin(async move { drop(tokio::spawn(async move { run_sql(&app, &by, "INSERT INTO a VALUES (2)").await.unwrap() }).await.unwrap()) })
+            });
+            let (first, _) = crate::app::MEANWHILE.scope(commit, by_json(&app, "reads", N)).await;
+            let (next, kept) = by_json(&app, "alone", N).await;
+            assert!(next.contains("\"n\":2"), "both rows were committed before it asked: {next} (remembered: {kept}; the transaction's: {first})");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// No remembered answer misses a commit that was acknowledged before its statement, whoever made it: transactions that only
     /// read ask the count of a table again and again while rows go in, beside statements alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2938,6 +2965,39 @@ mod tests {
         .await
     }
 
+    /// A count and a number read with no plan are headed as a plan's are, by their own text (`headings`), in an answer's JSON and in the
+    /// columns a door announces before it (Flight's), by a key and by another column.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_with_no_plan_is_headed_as_it_was_written() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE o (id BIGINT PRIMARY KEY, customer INT)", "INSERT INTO o VALUES (1, 77), (2, 77), (3, 5)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for (sql, said, short) in [
+                ("SELECT COUNT(*) FROM o WHERE customer = 77", r#"[{"COUNT(*)":2}]"#, true),
+                ("SELECT Count( * ) FROM o WHERE customer = 5", r#"[{"Count(*)":1}]"#, true),
+                ("SELECT count(*) FROM o WHERE customer = 77", r#"[{"count(*)":2}]"#, true),
+                ("SELECT count(*) AS N FROM o WHERE customer = 77", r#"[{"n":2}]"#, true),
+                ("SELECT 1 FROM o WHERE customer = 5", r#"[{"1":1}]"#, true),
+                ("SELECT 1 FROM o WHERE id = 3", r#"[{"1":1}]"#, true),
+                ("SELECT 7 FROM o WHERE id = 3", r#"[{"7":7}]"#, true),
+                ("SELECT 1 AS one FROM o WHERE id = 3", r#"[{"one":1}]"#, true),
+                ("SELECT COUNT(*) FROM o WHERE customer + 0 = 77", r#"[{"COUNT(*)":2}]"#, false),
+                ("SELECT 1 FROM o WHERE id + 0 = 3", r#"[{"1":1}]"#, false),
+            ] {
+                assert_eq!(crate::serve::plan(&app.lake, sql, &node.scope).await.unwrap().is_some(), short, "{sql}: with no plan");
+                assert_eq!(by_json(&app, "heads", sql).await.0, said, "{sql}");
+                let Ok(crate::statement::Described::Rows(columns)) = crate::statement::describe(&app, sql, None, &node.scope).await else { panic!("{sql}: a query's columns") };
+                assert!(said.starts_with(&format!("[{{{:?}:", columns.field(0).name())), "{sql}: announced as {columns:?}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A point by another column than a key (`serve::by_column`) answers what the plan answers, in every part of a keyed table:
     /// the log alone, one file, several files and the log, and files alone (a table all in files), with rows moved to another
     /// parent, deleted and written again in each part (`by_column::newest`). Each statement is answered the same at the table's
@@ -2957,6 +3017,8 @@ mod tests {
                     (format!("SELECT count(*) FROM {t} WHERE customer = 77"), true),
                     (format!("SELECT count(*) AS n FROM {t} WHERE customer = 5"), true),
                     (format!("SELECT count(*) FROM {t} WHERE customer = 999"), true),
+                    (format!("SELECT COUNT( * ) FROM {t} WHERE customer = 77"), true), // (headed as it is written: `COUNT(*)`, and `1`)
+                    (format!("SELECT 1 FROM {t} WHERE customer = 77 LIMIT 1"), true),
                     (format!("SELECT 1 AS one FROM {t} WHERE customer = 77 LIMIT 1"), true),
                     (format!("SELECT * FROM {t} WHERE customer = 5 ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND flag = true ORDER BY id"), true),

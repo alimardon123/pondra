@@ -1269,7 +1269,8 @@ fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arr
 async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, params: &crate::engine::Params, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
     let batches = if let Some(rows) = unplanned(&app.lake, &front.text, params, scope).await? {
         crate::metrics::add(&app.lake.node.metrics.begun, 1);
-        match &front.headings { Some(h) => h.on(vec![rows]), None => vec![rows] } // (headed as it was written, where the front wrote its text)
+        // (its text's own headings, unless the front wrote that text otherwise: then those of the one that was sent)
+        match &front.headings { Some(h) => h.on(vec![rows]), None => vec![rows] }
     } else {
         // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
         // EXPLAIN's is collected)

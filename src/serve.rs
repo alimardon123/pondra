@@ -536,18 +536,14 @@ impl Point {
         Ok(Point { uses: Arc::new(uses), ..p })
     }
 
-    /// It, asking for the number `n`, called `name` (None: as SQL names one), in place of columns.
-    fn asking(self, n: i64, name: Option<String>) -> Point {
-        let named = name.is_some();
-        let name = name.unwrap_or_else(|| datafusion::prelude::lit(n).schema_name().to_string());
+    /// It, asking for the number `n`, called `name` (`alone`), in place of columns.
+    fn asking(self, n: i64, (named, name): (bool, String)) -> Point {
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new(&name, DataType::Int64, false)]));
         Point { gives: Gives::Number(n, named), schema, shown: vec![name], places: Arc::new([None]), ..self }
     }
 
-    /// It, counting its rows, called `name` (None: `count(*)`, as SQL names it), in place of columns.
-    fn counting(self, name: Option<String>) -> Point {
-        let named = name.is_some();
-        let name = name.unwrap_or_else(|| "count(*)".to_string());
+    /// It, counting its rows, called `name` (`alone`), in place of columns.
+    fn counting(self, (named, name): (bool, String)) -> Point {
         let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new(&name, DataType::Int64, false)]));
         Point { gives: Gives::Count(named), schema, shown: vec![name], places: Arc::new([None]), ..self }
     }
@@ -1044,16 +1040,22 @@ pub(super) fn place_in(table: &str, meta: &TableMeta) -> impl Fn(&str) -> Option
     move |n| Some((oid, listed.iter().position(|c| c == n)? as i16 + 1))
 }
 
-/// The count a SELECT list is, `count(*)` or `count(*) AS n` (its name, None if it has none). None for any other list.
-fn counting(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<Option<String>> {
-    use datafusion::sql::sqlparser::ast::{Expr, SelectItem};
-    let (e, name) = match items {
-        [SelectItem::UnnamedExpr(e)] => (e, None),
-        [SelectItem::ExprWithAlias { expr, alias }] => (expr, Some(alias)),
-        _ => return None,
-    };
-    let is_count = matches!(e, Expr::Function(_)) && e.to_string().eq_ignore_ascii_case("count(*)");
-    is_count.then(|| name.map(crate::text::ident))
+/// The name of the count a SELECT list is, `count(*)` or `count(*) AS n` (`alone`). None for any other list.
+fn counting(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(bool, String)> {
+    let (e, name) = alone(items)?;
+    let is_count = matches!(e, datafusion::sql::sqlparser::ast::Expr::Function(_)) && e.to_string().eq_ignore_ascii_case("count(*)");
+    is_count.then_some(name)
+}
+
+/// The one item of a list: what it is, and its name in the answer, after whether an AS gives it. With none it is headed by its own text, as
+/// a plan's answer is (`headings`): `COUNT(*)`, `1`.
+fn alone(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(&datafusion::sql::sqlparser::ast::Expr, (bool, String))> {
+    use datafusion::sql::sqlparser::ast::SelectItem;
+    match items {
+        [SelectItem::UnnamedExpr(e)] => Some((e, (false, crate::text::print(e)))),
+        [SelectItem::ExprWithAlias { expr, alias }] => Some((expr, (true, crate::text::ident(alias)))),
+        _ => None,
+    }
 }
 
 /// What a point's `ORDER BY` sorts its rows by (`Point::order`): each item a column, bare (an answer's column of that name
@@ -1171,20 +1173,14 @@ fn answered(meta: &TableMeta, from: &[String], items: &[datafusion::sql::sqlpars
     (!names.is_empty() && unique).then_some((names, shown))
 }
 
-/// The one number a SELECT list is, and the name it gives it: `SELECT 1 AS one`, which an ORM's `exists` sends.
-fn numeral(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64, Option<String>)> {
+/// The one number a SELECT list is, and its name (`alone`): `SELECT 1 AS one`, which an ORM's `exists` sends.
+fn numeral(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64, (bool, String))> {
     use datafusion::sql::sqlparser::ast::{Expr, SelectItem, Value};
-    let (e, name) = match items {
-        [SelectItem::UnnamedExpr(e)] => (e, None),
-        [SelectItem::ExprWithAlias { expr, alias }] => (expr, Some(alias)),
-        _ => return None,
-    };
-    match e {
-        Expr::Value(v) => match &v.value {
-            // (a name that begins where the number ends is the rest of it: `1_000`, `0b11`)
-            Value::Number(n, false) if name.is_none_or(|name| name.span.start != v.span.end) => Some((n.parse().ok()?, name.map(crate::text::ident))),
-            _ => None,
-        },
+    let (Expr::Value(v), name) = alone(items)? else { return None };
+    // (a name that begins where the number ends is the rest of it: `1_000`, `0b11`)
+    let whole = !matches!(items, [SelectItem::ExprWithAlias { alias, .. }] if alias.span.start == v.span.end);
+    match &v.value {
+        Value::Number(n, false) if whole => Some((n.parse().ok()?, name)),
         _ => None,
     }
 }
