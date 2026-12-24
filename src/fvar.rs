@@ -10,10 +10,10 @@
 //! scaled by 2⁻⁶⁰⁰, exactly, so their squares don't overflow. An average is the sum over the count, divided in
 //! double-double. Integers of 32 bits or fewer are taken as they are (`with_wholes`), and their sums are integers,
 //! exact and as quick as a plain sum, in the same state columns (`Wholes`). DISTINCT stays DataFusion's own. A window whose
-//! frame's first row moves never takes a value back out of its sums (`Frame`; an average's is `fsum::Frame`): a large one would
+//! frame's first row moves never takes a value back out of its sums (`slides::Frame`; an average's are `fsum`'s): a large one would
 //! leave its rounding behind.
 use crate::fsum::{add, add_partial, error_of};
-use crate::slides::{Halves, Tally};
+use crate::slides::{Frame, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
@@ -159,7 +159,7 @@ impl AggregateUDFImpl for Steady {
     }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        as_double(args, |a| if a.is_distinct { self.inner.create_sliding_accumulator(a) } else { Ok(Box::new(Frame::new(self.of))) })
+        as_double(args, |a| if a.is_distinct { self.inner.create_sliding_accumulator(a) } else { Ok(Box::new(Frame::<Moments>::new(self.of))) })
     }
 
     fn reverse_expr(&self) -> ReversedUDAF { self.inner.inner().reverse_expr() }
@@ -400,37 +400,14 @@ impl Accumulator for One {
     fn size(&self) -> usize { size_of::<Self>() }
 }
 
+/// Over a moving frame.
 impl Tally for Moments {
     type Row = f64;
+    type Of = Of;
+    fn rows(values: &[ArrayRef]) -> impl Iterator<Item = Option<f64>> + '_ { values[0].as_primitive::<Float64Type>().iter() }
     fn put(&mut self, x: f64) { Moments::put(self, x, true) }
     fn merge(&mut self, o: &Moments) { Moments::merge(self, o) }
-}
-
-/// Those of a window's frame whose first row moves (`Halves`).
-#[derive(Debug)]
-struct Frame {
-    of: Of,
-    rows: Halves<Moments>,
-}
-
-impl Frame {
-    fn new(of: Of) -> Frame { Frame { of, rows: Halves::default() } }
-}
-
-impl Accumulator for Frame {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for x in values[0].as_primitive::<Float64Type>() {
-            self.rows.put(x);
-        }
-        Ok(())
-    }
-
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.rows.leave(values[0].len()) }
-    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.rows.all().answer(self.of))) }
-    fn supports_retract_batch(&self) -> bool { true }
-    fn size(&self) -> usize { size_of::<Self>() + self.rows.size() }
-    fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
-    fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
+    fn answer(&self, of: Of) -> Option<f64> { Moments::answer(self, of) }
 }
 
 /// Each group's (GROUP BY).
@@ -1319,7 +1296,7 @@ mod tests {
         xs[160..180].fill(Some(0.1));
         for of in [Of::Var { sample: true, root: false }, Of::Var { sample: false, root: true }] {
             for (wide, step) in [(2, 1), (7, 3), (100, 1), (5, 5)] {
-                let (mut frame, mut from, mut to) = (Frame::new(of), 0, 0);
+                let (mut frame, mut from, mut to) = (Frame::<Moments>::new(of), 0, 0);
                 let part = |from: usize, to: usize| -> Vec<ArrayRef> { vec![Arc::new(Float64Array::from(xs[from..to].to_vec()))] };
                 while to < xs.len() {
                     let (next, start) = ((to + step).min(xs.len()), (to + step).min(xs.len()).saturating_sub(wide));

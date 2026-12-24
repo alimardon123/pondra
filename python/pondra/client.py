@@ -1294,8 +1294,6 @@ def _child(dir="lake", port=None, token=None, flags=(), timeout=120, python=True
     `["--memory-gb", "2"]`; `env`: settings by their variables' names."""
     import subprocess, tempfile
     port, owner = port or _free_port(), uuid.uuid4().hex
-    if "://" not in dir and dir != ":memory:":
-        os.makedirs(dir, exist_ok=True)
     log = os.path.join(tempfile.gettempdir(), f"pondra-{port}.log")
     with open(log, "ab") as err:
         args = [binary(), "serve", "--dir", dir, "--addr", f"127.0.0.1:{port}", "--stop-with-stdin", *(["--python", sys.executable] if python else []), *flags]

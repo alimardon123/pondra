@@ -411,7 +411,7 @@ impl AggregateUDFImpl for RoundedAvg {
     }
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        if crate::fvar::steady(&args) { crate::fvar::as_double(args, |_| Ok(Box::new(crate::fsum::Frame::new(true)))) } else { self.accumulator(args) }
+        if crate::fvar::steady(&args) { crate::fvar::as_double(args, |_| Ok(Box::new(crate::slides::Frame::<crate::fsum::Exact>::new(true)))) } else { self.accumulator(args) }
     }
 
     // The rest as DataFusion's `avg`.

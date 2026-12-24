@@ -56,9 +56,25 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           ADR-056, ADR-059):
           finish.rs (a grouped view's last step, applied as it is read: invariant 252) and rerun.rs (a
           view that runs its query again, by key or whole: invariant 253); held.rs (what a window holds
-          counts in the query memory: invariant 414); slides.rs (an aggregate that can't take a row back, over a frame whose first row moves); pairs.rs (corr, covar_samp, regr_slope and kin over one); keys_below.rs (a join's keys cut the rows an aggregate under it
-          groups: invariant 437); reuse.rs (a subplan that appears more than once alike runs once: invariant 477); eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478); undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479); few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481); first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571); packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573); windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574), window_frames.rs (where each row's frame starts and ends, and the aggregate over it); moment_text.rs (a column of timestamps or times written as text in one buffer); sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579); moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time); or_ranges.rs (an OR of ranges of one column that meet as one
-          range: invariant 438); in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480); zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
+          counts in the query memory: invariant 414);
+          slides.rs (an aggregate that can't take a row back, over a frame whose first row moves);
+          pairs.rs (corr, covar_samp, regr_slope and kin, over one too);
+          keys_below.rs (a join's keys cut the rows an aggregate under it groups: invariant 437);
+          reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
+          eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
+          undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
+          few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481);
+          first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571);
+          packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
+          windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
+          windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
+          window_frames.rs (where each row's frame starts and ends, and the aggregate over it);
+          moment_text.rs (a column of timestamps or times written as text in one buffer);
+          sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579);
+          moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time);
+          or_ranges.rs (an OR of ranges of one column that meet as one range: invariant 438);
+          in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480);
+          zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
           pondra://host:port, ADR-072 §8, invariant 299); replace.rs (CREATE OR REPLACE TABLE: a staged table filled, then put
           in the old one's place in one commit: invariant 425); round 36 statement.rs (one statement's
           path behind every door: a door reads its wire into a request and writes the answer back in
@@ -105,7 +121,7 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 - `docs/agents/invariants/queries-and-spmd.md` (44): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
 - `docs/agents/invariants/sql-where-it-comes-in.md` (15): what is rewritten before planning: macros, statements split, DuckDB's and Spark's spellings, the search path, variables, scripts (`routines.rs`, `friendly.rs`, `sparksql/`, `path.rs`, `vars.rs`, `script.rs`)
 - `docs/agents/invariants/sql-and-optimizer.md` (31): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
-- `docs/agents/invariants/views.md` (26): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
+- `docs/agents/invariants/views.md` (27): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
 - `docs/agents/invariants/writes-and-ddl.md` (38): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
 - `docs/agents/invariants/sessions-and-transactions.md` (11): a session's settings and temporary tables, transactions, row locks and advisory locks (`txn.rs`, `locks.rs`, `advisory.rs`, `set.rs`, `temp.rs`)
 - `docs/agents/invariants/types-and-values.md` (6): enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`)
