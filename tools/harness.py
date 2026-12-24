@@ -25624,13 +25624,13 @@ def colnames():
             """HTTP heads the same columns as they were written, a second of one name apart (its rows are keyed by them)."""
             want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["1"], "SELECT 1, 1": ["1", "1_1"],
                     "SELECT a + b, sum(a) FROM t GROUP BY 1": ["a + b", "sum(a)"], "SELECT CASE WHEN a > 1 THEN b ELSE x END FROM t": ["CASE WHEN a > 1 THEN b ELSE x END"],
-                    "SELECT 'x' || c, arr[1], a::text FROM t": ["'x' || c", "arr[1]", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"]}
-            got = {s: list(max(q(s), key=len).keys()) for s in want}  # (a JSON row leaves its NULLs out)
+                    "SELECT 'x' || c, arr[1] IS NULL, a::text FROM t": ["'x' || c", "arr[1] IS NULL", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"]}
+            got = {s: list(q(s)[0].keys()) for s in want}
             if got != want:
                 info["HTTP names that differ"] = {"want": want, "got": got}
             return got == want
 
-        check("HTTP heads a column with no name as it was written: count(*), 1, a + b, arr[1]; a and a_1 for a column twice", http_names)
+        check("HTTP heads a column with no name as it was written: count(*), 1, a + b, arr[1] IS NULL; a and a_1 for a column twice", http_names)
 
         def made_names():
             """A table and a view made of a query have the names its door heads the query with (Postgres 16 refuses the second `?column?`)."""
