@@ -58,12 +58,9 @@ impl Headings {
         let wanted: Vec<Option<&String>> = schema.fields().iter().zip(places).map(|(f, place)| match &self.0[place?] {
             // (a field, which the plan names by its whole path: `t.s[f]`, `(s).f`)
             Heading::Column(name) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name),
-            Heading::Text(text) => (f.name() != text).then_some(text),
+            Heading::Text(text) => Some(text),
             Heading::Plan | Heading::Spread => None,
         }).collect();
-        if wanted.iter().all(Option::is_none) {
-            return None;
-        }
         let mut taken: HashSet<String> = schema.fields().iter().zip(&wanted).filter(|(_, w)| w.is_none()).map(|(f, _)| f.name().clone()).collect();
         let fields: Vec<Arc<Field>> = schema.fields().iter().zip(wanted).map(|(f, wanted)| {
             let Some(name) = wanted else { return f.clone() };
@@ -71,7 +68,8 @@ impl Headings {
             taken.insert(free.clone());
             Arc::new(f.as_ref().clone().with_name(free))
         }).collect();
-        Some(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+        let same = fields.iter().zip(schema.fields()).all(|(new, old)| new.name() == old.name());
+        (!same).then(|| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
     }
 
     /// An answer's batches under these headings.
