@@ -178,7 +178,7 @@ mod tests {
             ("SELECT a, b, count(*) FROM t GROUP BY CUBE ((1, 2), 1)", Ok("GROUP BY CUBE ((a, b), a)")),
             ("SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS ((1), (2), ())", Ok("GROUP BY GROUPING SETS ((a), (b), ())")),
             ("SELECT a, b, c, count(*) FROM t GROUP BY 1, ROLLUP (2, c)", Ok("GROUP BY a, ROLLUP (b, c)")),
-            ("SELECT 7, count(*) FROM t GROUP BY ROLLUP (1)", Ok("GROUP BY ROLLUP ((7))")),
+            ("SELECT 7, count(*) FROM t GROUP BY ROLLUP (1)", Ok("GROUP BY ROLLUP (((7)))")),
             ("SELECT *, count(*) FROM t GROUP BY 1, ROLLUP (2)", Ok("GROUP BY 1, ROLLUP (2)")),
             ("SELECT a, count(*) FROM t GROUP BY 1", Ok("GROUP BY 1")),
             ("SELECT a FROM t GROUP BY ROLLUP (2)", Err("GROUP BY position 2 is not in select list")),

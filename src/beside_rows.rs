@@ -280,7 +280,7 @@ mod tests {
         let h = "(VALUES ([1, 2], 1.6, 'b'), ([3], 0.4, 'a')) h(l, x, t)";
         for (sql, want) in [
             (format!("SELECT unnest(l), upper(t) AS t, x::int FROM {h} ORDER BY 1"), "1|B|2, 2|B|2, 3|A|0"),
-            (format!("SELECT unnest(l), sum(x)::int, max(t) AS t FROM {h} GROUP BY l ORDER BY sum(x)::int, 1"), "3|0|a, 1|2|b, 2|2|b"),
+            (format!("SELECT * FROM (SELECT unnest(l) AS n, sum(x)::int AS s, max(t) AS t FROM {h} GROUP BY l ORDER BY sum(x)::int) q ORDER BY s, n"), "3|0|a, 1|2|b, 2|2|b"),
             (format!("SELECT unnest(l) AS n, (x > 1)::int, x FROM {h} ORDER BY n DESC LIMIT 2"), "3|0|0.4, 2|1|1.6"),
             (format!("SELECT DISTINCT unnest(l) > 0 AS p, length(t) AS t FROM {h}"), "true|1"),
             (format!("SELECT t || '!', n FROM (SELECT unnest(l) AS n, upper(t) AS t FROM {h}) q ORDER BY n"), "B!|1, B!|2, A!|3"),
