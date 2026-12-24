@@ -226,7 +226,7 @@ impl Disk {
     /// `WHOLE_PUT` bytes it is written here and now, so a program that ends right after its answer has kept it; a bigger one
     /// in the background. True when it started to keep it; false when it is there, or on its way (as `fetch_later`).
     pub fn keep_later(self: &Arc<Self>, key: String, bytes: Bytes) -> bool {
-        if self.get(&key).is_some() || !self.busy.lock().unwrap().insert(key.clone()) {
+        if !self.claim(&key) {
             return false;
         }
         match bytes.len() <= WHOLE_PUT {
@@ -239,6 +239,19 @@ impl Disk {
         true
     }
 
+    /// Claims `key` for the one that fetches or keeps it now; false when it is there, or on its way. Claimed first and looked for
+    /// after: one that was on its way until a moment ago is there by then, and isn't fetched twice.
+    fn claim(&self, key: &str) -> bool {
+        if !self.busy.lock().unwrap().insert(key.into()) {
+            return false;
+        }
+        let there = self.get(key).is_some();
+        if there {
+            self.busy.lock().unwrap().remove(key);
+        }
+        !there
+    }
+
     /// `put` of a key that `keep_later` has claimed: the claim is let go of once the bytes are written.
     fn put_claimed(&self, key: &str, bytes: &[u8]) {
         self.put(key, bytes);
@@ -248,7 +261,7 @@ impl Disk {
     /// Fetch a whole object into the tier, one slot of the 4 while it comes, unless it is already here or on its way; the
     /// bytes fetched (none where it was there already). Both the background fetches and the warm-up use it.
     pub async fn fetch_now(&self, key: String) -> u64 {
-        if self.get(&key).is_some() || !self.busy.lock().unwrap().insert(key.clone()) {
+        if !self.claim(&key) {
             return 0;
         }
         let _slot = self.slots.clone().acquire_owned().await;
@@ -1189,8 +1202,15 @@ mod tests {
             }
             assert_eq!(disk.fetch_later("data/t/other.parquet".into()), room > 0);
             assert_eq!(on_tier(&disk, "data/t/f.parquet").await, fetched > 0, "a tier of {room} bytes");
-            let asked = metrics.object_reads.load(Ordering::Relaxed);
-            assert_eq!(asked, fetched + u64::from(room > 0), "a tier of {room} bytes: the file's fetches, and the other's");
+            // (the other's fetch may not have asked yet as the file's ends: both run in the background)
+            let (asked, expected) = (|| metrics.object_reads.load(Ordering::Relaxed), fetched + u64::from(room > 0));
+            for _ in 0..500 {
+                if asked() >= expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(asked(), expected, "a tier of {room} bytes: the file's fetches, and the other's");
             std::fs::remove_dir_all(&dir).ok();
         }
     }

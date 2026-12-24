@@ -699,6 +699,66 @@ pub(crate) fn leads_first(sql: &str) -> bool {
     guest_for(sql) == crate::lifecycle::Guest::Writes || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
+/// A point by another column than a key (`serve::by_column`), answered with no plan: `sql`'s rows as of the commit a plan
+/// would read them at. None where a plan answers it: a statement that isn't one, a table that isn't the lake's or that the
+/// transaction changed, a reader its rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
+pub(crate) async fn by_column(lake: &crate::store::Lake, sql: &str, params: &crate::engine::Params, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
+    if temp::mentioned(sql) || crate::query::sent() || scope.max_rows().is_some() {
+        return Ok(None); // (a session's own tables and a request's come before the lake's; a cut answer says so: `answer::cut`)
+    }
+    let Some(p) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
+    if !p.by_column() || scope.filtered(&p.table) || (p.unsure() && crate::set::any()) {
+        return Ok(None);
+    }
+    let values = asked_values(params);
+    let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
+    let Some(upto) = read_point(lake, &p.table).await? else { return Ok(None) };
+    let rows = crate::serve::by_column::rows(lake, &p, &checks, cut, upto).await?;
+    if rows.is_some() {
+        crate::query::read_whole(&p.table);
+        crate::history::looked_up(&p.uses, upto);
+    }
+    Ok(rows)
+}
+
+/// The values a query is bound with, as the JSON values a point's checks and cut take (`Point::checks`): whole numbers, texts and
+/// booleans. Any other type, or a NULL, is left out, so the checks it is in are SQL's.
+fn asked_values(params: &crate::engine::Params) -> HashMap<String, serde_json::Value> {
+    use datafusion::scalar::ScalarValue as S;
+    use serde_json::Value;
+    params.iter().filter_map(|(name, v)| {
+        let value = match v {
+            S::Int8(Some(n)) => Value::from(*n),
+            S::Int16(Some(n)) => Value::from(*n),
+            S::Int32(Some(n)) => Value::from(*n),
+            S::Int64(Some(n)) => Value::from(*n),
+            S::UInt8(Some(n)) => Value::from(*n),
+            S::UInt16(Some(n)) => Value::from(*n),
+            S::UInt32(Some(n)) => Value::from(*n),
+            S::UInt64(Some(n)) => Value::from(*n),
+            S::Utf8(Some(s)) | S::LargeUtf8(Some(s)) | S::Utf8View(Some(s)) => Value::from(s.clone()),
+            S::Boolean(Some(b)) => Value::from(*b),
+            _ => return None,
+        };
+        Some((name.clone(), value))
+    }).collect()
+}
+
+/// The commit a plan of a read of `table` would read at (`query::sources_body`), for a point by another column: outside a
+/// transaction, the lake's newest, with the log read as far as the catalog's entries say. In a transaction, its snapshot, for
+/// READ COMMITTED and a table the transaction has nothing of its own in (no write, no change). None: a plan reads it.
+async fn read_point(lake: &crate::store::Lake, table: &str) -> Result<Option<u64>> {
+    if !crate::txn::open() {
+        lake.cat.settle().await?;
+        return Ok(Some(lake.visible()));
+    }
+    let own = crate::txn::own_in(lake, table).is_some() || crate::txn::touched(table);
+    if own || crate::txn::repeatable().is_some() {
+        return Ok(None);
+    }
+    Ok(crate::txn::snapshot())
+}
+
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
@@ -781,6 +841,9 @@ pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMa
         return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys, checks)| Lookup { point, by: By::Txn(keys, checks) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
     }
     let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
+    if point.unsure() && crate::set::any() {
+        return Ok(None); // (the session may sort NULLs its own way: SQL sorts them)
+    }
     let Some(sought) = point.sought(params) else { return Ok(None) };
     Ok(Some(Lookup { point, by: By::Lake(sought) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)))
 }
@@ -803,6 +866,7 @@ impl Lookup {
     /// Its rows there are, as its point's columns. None: SQL answers it after all (in a transaction, a row changed since its
     /// snapshot).
     pub(crate) async fn rows(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
+        crate::history::looked_up(&self.point.uses, crate::txn::snapshot().unwrap_or_else(|| lake.visible()));
         match &self.by {
             By::Lake(sought) => self.point.rows(lake, sought).await.map(Some),
             By::Txn(keys, checks) => crate::txn::lookup_rows(lake, &self.point, keys, checks).await,
@@ -1127,7 +1191,11 @@ fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arr
 /// it (inside the statement's audit), with the bytes to keep when it has them; None when the plan already handed the
 /// answer to the door.
 async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, params: &crate::engine::Params, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
-    let batches = {
+    let batches = if let Some(rows) = by_column(&app.lake, &front.text, params, scope).await? {
+        crate::chosen::note(|| "a lookup by a column's value".into());
+        crate::metrics::add(&app.lake.node.metrics.begun, 1);
+        vec![rows]
+    } else {
         // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
         // EXPLAIN's is collected)
         let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);
@@ -1166,8 +1234,9 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
 /// json column is named so at every door. Metadata only: the same arrays. A kept typed answer's later pages
 /// (`pages::keep`) and the remembered bytes say the same.
 async fn stamp(app: &App, front: &crate::front::Expanded, scope: &crate::rights::Scope, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
-    // (the front's tree, or the parse the statement's plan made of its text (`context::already`): none is made here)
-    let Some(parsed) = front.tree.clone().or_else(|| crate::context::already(&front.text)) else { return batches };
+    // (the front's tree, or the parse the statement's plan made of its text (`context::already`); rows found with no plan
+    // had none, so one is made)
+    let parsed = front.tree.clone().or_else(|| crate::context::already(&front.text)).unwrap_or_else(|| crate::parsed::shared(&front.text));
     let (Some(first), Ok(tree)) = (batches.first(), parsed.as_ref()) else { return batches };
     let [stmt] = tree.as_slice() else { return batches };
     let mut schema = first.schema();
