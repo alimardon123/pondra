@@ -129,7 +129,7 @@ pub fn schemas_here(lake: &Lake, attached: Option<&str>, scope: &Scope) -> Vec<S
 
 /// Is `sql` a `USE`? The session's to set (`set.rs` checks for one first).
 pub fn is_use(sql: &str) -> bool {
-    static USE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^use\s").expect("a regex"));
+    static USE: crate::text::Look = crate::text::Look::new(&["use"], || Regex::new(r"(?i)^use\s").expect("a regex"));
     USE.is_match(crate::text::first_word(sql))
 }
 
@@ -137,8 +137,8 @@ pub fn is_use(sql: &str) -> bool {
 /// and `USE SCHEMA dev.sales`: the database it puts the session in, and the `search_path` text, a schema of it. A name that is
 /// neither a database nor a schema here is refused by name, and so is one that is both.
 pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<(String, String)> {
-    static USE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?is)^\s*use\s+(?:(database|catalog|schema)\s+)?({NAME})(?:\s*\.\s*({NAME}))?\s*;?\s*$")).expect("a regex"));
-    static WAREHOUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*use\s+warehouse\s+\S").expect("a regex"));
+    static USE: crate::text::Look = crate::text::Look::new(&["use"], || Regex::new(&format!(r"(?is)^\s*use\s+(?:(database|catalog|schema)\s+)?({NAME})(?:\s*\.\s*({NAME}))?\s*;?\s*$")).expect("a regex"));
+    static WAREHOUSE: crate::text::Look = crate::text::Look::new(&["use"], || Regex::new(r"(?i)^\s*use\s+warehouse\s+\S").expect("a regex"));
     if WAREHOUSE.is_match(sql) {
         return Err(crate::codes::coded("0A000", "USE WAREHOUSE is Snowflake's: a Pondra node is its own compute; USE takes a database, a schema or database.schema"));
     }
@@ -177,7 +177,7 @@ pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<(String, St
 
 /// `SET SCHEMA 'x'` (Postgres's alias of `SET search_path TO x`, which sqlparser doesn't read): x.
 pub fn set_schema(sql: &str) -> Option<String> {
-    static SET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*set\s+schema\s+(?:'((?:[^']|'')*)'|(\S+?))\s*;?\s*$").expect("a regex"));
+    static SET: crate::text::Look = crate::text::Look::new(&["schema"], || Regex::new(r"(?is)^\s*set\s+schema\s+(?:'((?:[^']|'')*)'|(\S+?))\s*;?\s*$").expect("a regex"));
     let m = SET.captures(sql)?;
     Some(match m.get(1) {
         Some(q) => q.as_str().replace("''", "'"),
@@ -676,7 +676,7 @@ async fn head(lake: &Lake, path: &Path, sql: &str, heads: &[Head], scope: &Scope
 /// and its body placed as the path says (the body is kept and run later, with no session), and the
 /// statement printed again. None: not a task.
 async fn create_task(lake: &Lake, path: &Path, skip: &HashSet<String>, sql: &str, scope: &Scope) -> Result<Option<String>> {
-    static TASK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?task\b").expect("a regex"));
+    static TASK: crate::text::Look = crate::text::Look::new(&["task"], || Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?task\b").expect("a regex"));
     if !TASK.is_match(sql) {
         return Ok(None);
     }

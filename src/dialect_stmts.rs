@@ -198,7 +198,7 @@ fn refusal(sql: &str) -> Option<String> {
 
 /// `refusal`, its looks for a clause, a `;` and a comment read in `code` (the text's shape, or the text).
 fn refusal_in(sql: &str, code: &str) -> Option<String> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| {
+    static LOOK: crate::text::Look = crate::text::Look::new(&["delete", "update", "alter", "apply", "[", "]", "output", "flatten", "database", "schema", "user", "option", "pivot"], || {
         Regex::new(concat!(
             r"(?is)\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify|using)\b|\b(?:cross|outer)\s+apply\b",
             r"|\]\s*\.|\.\s*\[|\[dbo\]|\b(?:from|join|into|update|table)\s+\[",

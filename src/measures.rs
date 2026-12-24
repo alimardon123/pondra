@@ -1245,7 +1245,7 @@ fn asked_look() -> crate::passes::Pass {
 
 /// Does `sql` call `pondra.measures(…)`, `pondra.rows_behind(…)` or `pondra.from_ossie(…)`?
 fn asked(sql: &str) -> bool {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie|calendar|bus_matrix)\s*\(").expect("a regex"));
+    static CALL: crate::text::Look = crate::text::Look::new(&["pondra"], || regex::Regex::new(r"(?i)\bpondra\s*\.\s*(measures|rows_behind|from_ossie|calendar|bus_matrix)\s*\(").expect("a regex"));
     CALL.is_match(sql)
 }
 

@@ -2089,6 +2089,52 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_its_log_never_the_stor
     }
 }
 
+/// A reader node that starts over a lake nobody leads answers its first count in at most 20 bucket requests; idle for 20 s it asks
+/// at most 5 a second; and another program's one-off INSERT shows to it within 2 s (ADR-106).
+#[tokio::test(start_paused = true)]
+async fn a_reader_node_opens_a_lake_nobody_leads_in_few_requests() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 2);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(0, "INSERT INTO t VALUES (1), (2), (3)", "rows").await.unwrap();
+        c.set_start(|s| s.reader = true);
+        c.start(1).await.unwrap();
+        c.set_start(|s| s.reader = false);
+        c.faults(1).far(TRIP); // (each call listed: `Faults::trips`)
+        let began = crate::clock::now();
+        assert_eq!(count(&c, 1, "t").await, Some(3), "seed {seed}\n{}", c.met());
+        let first = c.faults(1).trips(began);
+        assert!(first.len() <= 20, "seed {seed}: the first answer took {} requests\n{}", first.len(), first.join("\n"));
+        let began = crate::clock::now();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let idle = c.faults(1).trips(began);
+        assert!(idle.len() <= 100, "seed {seed}: {} requests in 20 s idle\n{}", idle.len(), idle.join("\n"));
+        c.guest(0, "INSERT INTO t VALUES (4)", "four").await.unwrap();
+        c.until("the reader sees row 4", Duration::from_secs(2), || async { count(&c, 1, "t").await == Some(4) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
+/// A node with another lake attached, which nobody leads, asks that lake's bucket at most 5 times a second while it is idle, and reads
+/// what another program writes there within 2 s (ADR-106).
+#[tokio::test(start_paused = true)]
+async fn an_attached_lake_asks_little_while_idle() {
+    for seed in seeds() {
+        let (c, other) = (Cluster::new(seed, 1), Cluster::new(seed + 1_000, 1));
+        other.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        other.guest(0, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, &format!("ATTACH '{}' AS other", other.dir(0))).await.unwrap();
+        assert_eq!(count(&c, 0, "other.t").await, Some(1), "seed {seed}\n{}", c.met());
+        other.faults(0).far(TRIP); // (each call listed: `Faults::trips`)
+        let began = crate::clock::now();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let idle = other.faults(0).trips(began);
+        assert!((20..=100).contains(&idle.len()), "seed {seed}: {} requests in 20 s idle\n{}", idle.len(), idle.join("\n"));
+        other.guest(0, "INSERT INTO t VALUES (2)", "two").await.unwrap();
+        c.until("the attached lake's new row", Duration::from_secs(2), || async { count(&c, 0, "other.t").await == Some(2) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
 /// The ids of the rows of `answer`, in its order (a `SELECT id FROM t ORDER BY id`).
 fn ids_of(answer: &serde_json::Value) -> Vec<i64> { rows(answer).iter().filter_map(|r| r["id"].as_i64()).collect() }
 

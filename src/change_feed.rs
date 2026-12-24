@@ -17,7 +17,7 @@ const SHAPE: &str = "changes(t) takes a table's name, written bare: changes(shop
 
 /// Whether `sql` may call `changes(…)`: the front then expands it (`front::expand_front`).
 pub(crate) fn mentioned(sql: &str) -> bool {
-    static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bchanges\s*\(").expect("a regex"));
+    static CALL: crate::text::Look = crate::text::Look::new(&["changes"], || regex::Regex::new(r"(?i)\bchanges\s*\(").expect("a regex"));
     crate::text::contains_any_ci(sql, &["changes", "change\u{17f}"]) && CALL.is_match(sql) // (the regex only on a text with the word: its Unicode `(?i)` reads `ſ` as `s`, so that spelling is looked for too)
 }
 
@@ -57,7 +57,7 @@ pub fn read(sql: &str) -> bool { sql.contains("\"changes:") || mentioned(sql) } 
 /// The tables of changes `sql` (expanded) reads, by their names in it.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's: a page keeps no changes)
 pub fn names(sql: &str) -> Vec<String> {
-    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(changes:[^"]+)""#).expect("a regex"));
+    static NAMES: crate::text::Look = crate::text::Look::new(&["changes"], || regex::Regex::new(r#""(changes:[^"]+)""#).expect("a regex"));
     let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].to_string()).collect();
     out.sort();
     out.dedup();

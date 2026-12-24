@@ -29,6 +29,7 @@ impl From<slatedb::Error> for Error {
 /// SlateDB, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error says it
 /// "detected newer DB client".
 mod log_writer;
+mod log_reader;
 
 pub(crate) const STORE: super::Backend = super::Backend { name: "slatedb", writer: open_writer, reader: open_reader, view: log_writer::seen, fenced: "newer DB client" };
 
@@ -36,12 +37,18 @@ fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bo
     Box::pin(async move { Ok(Arc::new(Writer::open(store, &lake, cache_dir, local, node).await?) as Arc<dyn Kv>) })
 }
 
-fn open_reader(store: Store, streamed: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
+fn open_reader(store: Store, streamed: bool, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
     Box::pin(async move {
         // (a reader of one view, which never polls, reads the catalog's snapshot and the log after it: three requests, and
         // one a log file since, where SlateDB's open is about 25, mostly one after another)
         if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
             if let Some(kv) = super::snapshot::opened(&store).await {
+                return Ok(kv);
+            }
+        }
+        // (a reader that lives follows the log by itself, and asks the bucket for the next file only: `log_reader`)
+        if !streamed && poll < crate::store::READER_ONE_SNAPSHOT {
+            if let Some(kv) = log_reader::open(store.clone(), folder, cache_dir.clone(), poll).await {
                 return Ok(kv);
             }
         }
@@ -91,7 +98,14 @@ pub struct Log {
     pub last: u64,
     /// The bytes of the last file after the mark that isn't empty: None when none came after it.
     pub seed: Option<Bytes>,
+    /// The ETag of the file `last` is, as the listing gave it (the mark's own when none came after it; None when the listing
+    /// doesn't hold it). A reader checks it, where the file is still the same (`log_reader`).
+    pub tag: Option<String>,
 }
+
+/// A log file stays in a bucket this long after it was written; readers and writers with no term count on it (ADR-098 point 6,
+/// ADR-106 point 2): never to be made shorter.
+pub(super) const LOG_KEPT: Duration = Duration::from_secs(60);
 
 /// Most WAL files `log_after` reads: past this many after a snapshot, a reader opens the store instead.
 pub const LOG_FILES: usize = 64;
@@ -124,17 +138,20 @@ pub async fn log_files(store: &Store, told: Option<super::Listed>) -> Result<Fil
 /// What the catalog's log changed after WAL file `mark`, in order: each file a flush or a writer's open made, from the file
 /// after `mark` on, read whole (`WholeWal`). None when the log cannot be laid over the snapshot: a file after `mark` is
 /// missing (SlateDB's collector takes the log's files before the newest manifest's replay point and keeps the one at it,
-/// so a file it took after `mark` shows as a hole here), there are more than `LOG_FILES` files or more than `WHOLE_KEPT` bytes of them, or an
+/// so a file it took after `mark` shows as a hole here), there are more than `LOG_FILES` files or more than `WHOLE_KEPT` bytes of them
+/// (`capped`: a reader of one statement, and `log_writer::view`; a reader that keeps its view lists the whole log), or an
 /// entry is a merge (the catalog writes none). Errors when a file cannot be read (one collected meanwhile). A log listed just before
 /// a snapshot was may lack files the snapshot holds: nothing is after the mark then, and the snapshot is newer than the listing.
-pub fn log_after(store: Store, files: Files, mark: u64) -> BoxFuture<'static, Result<Option<Log>, Error>> {
+pub fn log_after(store: Store, files: Files, mark: u64, capped: bool) -> BoxFuture<'static, Result<Option<Log>, Error>> {
     Box::pin(async move {
         use futures::{StreamExt, TryStreamExt};
         use object_store::ObjectStoreExt;
         let Files { found, told } = files;
+        // (the mark's own file, if the listing holds it: the tag of the last file is its own when none came after the mark)
+        let mark_tag = found.iter().find(|m| wal_id(&m.location) == Some(mark)).and_then(|m| m.e_tag.clone());
         let listed: Vec<object_store::ObjectMeta> = match found.len() < PAGE {
             true => found.into_iter().filter(|m| wal_id(&m.location).is_none_or(|id| id > mark)).collect(),
-            false => store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(LOG_FILES + 1).try_collect().await.map_err(|e| Error::new(false, e))?,
+            false => store.list_with_offset(Some(&object_store::path::Path::from(WAL)), &wal_path(mark)).take(if capped { LOG_FILES + 1 } else { usize::MAX }).try_collect().await.map_err(|e| Error::new(false, e))?,
         };
         if let Some(told) = told {
             let _ = told.send(()); // (nobody waits any more: as well)
@@ -147,9 +164,13 @@ pub fn log_after(store: Store, files: Files, mark: u64) -> BoxFuture<'static, Re
                 None => return Ok(None),
             }
         }
+        let tag = match listed.iter().max_by_key(|m| wal_id(&m.location)) {
+            Some(m) => m.e_tag.clone(),
+            None => mark_tag,
+        };
         // (a folder lists in no order: by id, which is the order the files were written in)
         files.sort_unstable();
-        if files.len() > LOG_FILES || files.iter().map(|(_, size)| *size).sum::<u64>() > WHOLE_KEPT as u64 {
+        if capped && (files.len() > LOG_FILES || files.iter().map(|(_, size)| *size).sum::<u64>() > WHOLE_KEPT as u64) {
             return Ok(None);
         }
         if files.iter().enumerate().any(|(i, (id, _))| *id != mark + 1 + i as u64) {
@@ -170,42 +191,72 @@ pub fn log_after(store: Store, files: Files, mark: u64) -> BoxFuture<'static, Re
             .buffered(LOG_IN_FLIGHT)
             .try_collect()
             .await?;
-        // (SlateDB's reader reads the files from a store of their own, holding them under their names)
-        let mem: Store = Arc::new(object_store::memory::InMemory::new());
-        let ids: Vec<u64> = fetched.iter().filter(|(_, bytes)| !bytes.is_empty()).map(|(id, _)| *id).collect();
-        for (id, bytes) in fetched.iter().filter(|(_, bytes)| !bytes.is_empty()) {
-            mem.put(&wal_path(*id), bytes.clone().into()).await.map_err(|e| Error::new(false, e))?;
-        }
-        let reader = Arc::new(slatedb::WalReader::new("catalog", mem));
-        let read: Vec<Vec<slatedb::RowEntry>> = futures::stream::iter(ids)
-            .map(|id| {
-                let reader = reader.clone();
-                async move {
-                    let mut it = reader.get(id).iterator().await.map_err(|e| Error::new(false, e))?;
-                    let mut entries = Vec::new();
-                    while let Some(entry) = it.next().await.map_err(|e| Error::new(false, e))? {
-                        entries.push(entry);
-                    }
-                    // (the entries of one file come in the order they were written; by sequence number all the same)
-                    entries.sort_by_key(|e| e.seq);
-                    Ok::<_, Error>(entries)
-                }
-            })
-            .buffered(LOG_IN_FLIGHT)
-            .try_collect()
-            .await?;
-        let mut changes = Vec::new();
-        for entry in read.into_iter().flatten() {
-            match entry.value {
-                slatedb::ValueDeletable::Value(v) => changes.push((entry.key, Some(v))),
-                slatedb::ValueDeletable::Tombstone => changes.push((entry.key, None)),
-                slatedb::ValueDeletable::Merge(_) => return Ok(None),
-            }
-        }
+        let Some(changes) = changes_in(&fetched).await? else { return Ok(None) };
         let last = fetched.last().map_or(mark, |(id, _)| *id);
         let seed = fetched.iter().rev().find(|(_, bytes)| !bytes.is_empty()).map(|(_, bytes)| bytes.clone());
-        Ok(Some(Log { changes, last, seed }))
+        Ok(Some(Log { changes, last, seed, tag }))
     })
+}
+
+/// What the log files `files` (each's number and bytes, in order) change, as `log_after` lays them: None when one entry is a
+/// merge (the catalog writes none). An empty file adds nothing.
+pub(super) async fn changes_in(files: &[(u64, Bytes)]) -> Result<Option<Changes>, Error> {
+    use futures::{StreamExt, TryStreamExt};
+    use object_store::ObjectStoreExt;
+    // (SlateDB's reader reads the files from a store of their own, holding them under their names)
+    let mem: Store = Arc::new(object_store::memory::InMemory::new());
+    let ids: Vec<u64> = files.iter().filter(|(_, bytes)| !bytes.is_empty()).map(|(id, _)| *id).collect();
+    for (id, bytes) in files.iter().filter(|(_, bytes)| !bytes.is_empty()) {
+        mem.put(&wal_path(*id), bytes.clone().into()).await.map_err(|e| Error::new(false, e))?;
+    }
+    let reader = Arc::new(slatedb::WalReader::new("catalog", mem));
+    let read: Vec<Vec<slatedb::RowEntry>> = futures::stream::iter(ids)
+        .map(|id| {
+            let reader = reader.clone();
+            async move {
+                let mut it = reader.get(id).iterator().await.map_err(|e| Error::new(false, e))?;
+                let mut entries = Vec::new();
+                while let Some(entry) = it.next().await.map_err(|e| Error::new(false, e))? {
+                    entries.push(entry);
+                }
+                // (the entries of one file come in the order they were written; by sequence number all the same)
+                entries.sort_by_key(|e| e.seq);
+                Ok::<_, Error>(entries)
+            }
+        })
+        .buffered(LOG_IN_FLIGHT)
+        .try_collect()
+        .await?;
+    let mut changes = Vec::new();
+    for entry in read.into_iter().flatten() {
+        match entry.value {
+            slatedb::ValueDeletable::Value(v) => changes.push((entry.key, Some(v))),
+            slatedb::ValueDeletable::Tombstone => changes.push((entry.key, None)),
+            slatedb::ValueDeletable::Merge(_) => return Ok(None),
+        }
+    }
+    Ok(Some(changes))
+}
+
+/// The catalog as of the store's own files, with no log: SlateDB's reader opens the store and reads all of it (its log
+/// left out, as `streamed` readers have it), with the mark its manifest's replay point is at. The caller lays the log after the
+/// mark over it. None when its files hold more than `most` (estimated). What it gives may hold part of
+/// the log already, so the log is always listed after it.
+pub(super) async fn folded(store: &Store, cache_dir: Option<PathBuf>, most: u64) -> Result<Option<(BTreeMap<Vec<u8>, Bytes>, u64)>, Error> {
+    let reader = Reader::open(store.clone(), true, cache_dir, crate::store::READER_ONE_SNAPSHOT).await?;
+    let read = async {
+        let manifest = reader.r.manifest();
+        let mark = manifest.replay_after_wal_id();
+        let size: u64 = manifest.l0().iter().map(|f| f.estimate_size()).sum::<u64>() + manifest.compacted().iter().map(|run| run.estimate_size()).sum::<u64>();
+        if size > most {
+            return Ok::<_, Error>(None);
+        }
+        let all: BTreeMap<Vec<u8>, Bytes> = collect(reader.r.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await?.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect();
+        Ok(Some((all, mark)))
+    };
+    let got = read.await;
+    reader.close().await?;
+    got
 }
 
 /// The level-0 files a flush waits at, and past which a one-off writer compacts before it lets go (`Kv::crowded`): half.
@@ -230,6 +281,7 @@ pub(crate) struct Writer {
 /// A follower's view of the bucket: SlateDB's reader, which follows the manifest and never writes.
 pub(crate) struct Reader {
     r: DbReader,
+    streamed: bool, // whether its view leaves the log out (`ahead` is for that only)
     /// The whole catalog at a commit the store's manifest doesn't have yet, read from its snapshot and its log (`Kv::ahead`), with
     /// that commit: every read is answered from it until the manifest has the commit.
     pub(super) ahead: Mutex<Option<(u64, Arc<dyn Kv>)>>,
@@ -289,7 +341,7 @@ impl Reader {
         let (cache, blocks) = caches();
         let wal = WholeWal::over(store);
         let r = DbReader::builder("catalog", wal.clone() as Store).with_system_clock(Clock::started(crate::clock::wall_us())).with_reader_mode(DbReaderMode::FollowLatest).with_options(opts).with_db_cache(cache).build().await?;
-        Ok(Reader { r, ahead: Mutex::new(None), blocks, wal, tasks: tokio::runtime::Handle::current() })
+        Ok(Reader { r, streamed, ahead: Mutex::new(None), blocks, wal, tasks: tokio::runtime::Handle::current() })
     }
 
     /// What answers a read now, where that isn't the store's manifest (`ahead`).
@@ -412,6 +464,10 @@ impl Kv for Reader {
     }
 
     async fn ahead(&self) -> Result<(), Error> {
+        // (a view that reads the log has what the bucket has: nothing to move to)
+        if !self.streamed {
+            return Ok(());
+        }
         let Some(all) = super::snapshot::opened(&self.wal.store).await else { return Ok(()) };
         let c = commit_of(all.get("c", false).await?)?;
         let mut ahead = self.ahead.lock().unwrap();
@@ -498,7 +554,7 @@ fn collector_of(local: bool, gc: Option<Duration>) -> GarbageCollectorOptions {
     let every = |interval: Duration, min_age: Duration| Some(GarbageCollectorDirectoryOptions { interval: Some(interval), min_age, dry_run: false });
     let s = Duration::from_secs;
     let (wal, secs) = (gc.unwrap_or(s(if local { 5 } else { 60 })), gc.unwrap_or(s(60)));
-    let wal_age = if local { wal } else { wal.max(s(60)) };
+    let wal_age = if local { wal } else { wal.max(LOG_KEPT) };
     let compacted = if local { every(s(10), s(60)) } else { GarbageCollectorOptions::default().compacted_options };
     GarbageCollectorOptions { wal_options: every(wal, wal_age), wal_fence_options: None, manifest_options: every(secs, secs), compactions_options: every(secs, secs), compacted_options: compacted, ..Default::default() }
 }
