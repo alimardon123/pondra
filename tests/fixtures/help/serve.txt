@@ -93,7 +93,7 @@ Options:
           [default: ""]
 
       --default-table-format <DEFAULT_TABLE_FORMAT>
-          The table format a new table is made in when its CREATE TABLE names none (`USING`): `pondra` (also PONDRA_DEFAULT_TABLE_FORMAT; default: pondra; `iceberg` comes with this lake's own Iceberg tables). A session's `SET default_table_format` comes first. A table keeps the format it was made in
+          The table format a new table is made in when its CREATE TABLE names none (`USING`): `pondra`, or `iceberg` for tables whose versions Iceberg keeps (also PONDRA_DEFAULT_TABLE_FORMAT; default: pondra). A session's `SET default_table_format` comes first. A table keeps the format it was made in
           
           [default: pondra]
 

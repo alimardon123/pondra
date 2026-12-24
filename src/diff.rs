@@ -427,50 +427,51 @@ fn alike(a: &Side, of_a: &[(String, DataType)], b: &Side, of_b: &[(String, DataT
     Ok(of_b.iter().map(|(c, _)| c.clone()).collect())
 }
 
-/// The answer over `a` and `b` (what a FROM reads), of the columns `cols`, matched as `how` says.
+/// The answer over `a` and `b` (what a FROM reads), of the columns `cols`, matched as `how` says. The two sides are called
+/// `__x` and `__y`, as no column is: `x._row_id` of a table with a column `x` was read as that column's field.
 fn answer(a: &str, b: &str, cols: &[String], how: &Match) -> String {
     let q = |c: &String| crate::text::quoted(c);
     let list = |t: &str| cols.iter().map(|c| format!("{t}{}", q(c))).collect::<Vec<_>>().join(", ");
     let none = "CAST(NULL AS VARCHAR[])";
     // (each named column's name in a one-name list when its two values differ, an empty one when not, all put together)
     let changed = |of: &[&String]| {
-        let each: Vec<String> = of.iter().map(|c| format!("CASE WHEN x.{0} IS DISTINCT FROM y.{0} THEN [{1}] ELSE CAST([] AS VARCHAR[]) END", q(c), crate::text::plain_lit(c))).collect();
+        let each: Vec<String> = of.iter().map(|c| format!("CASE WHEN __x.{0} IS DISTINCT FROM __y.{0} THEN [{1}] ELSE CAST([] AS VARCHAR[]) END", q(c), crate::text::plain_lit(c))).collect();
         match each.len() {
             1 => each[0].clone(),
             _ => format!("array_concat({})", each.join(", ")),
         }
     };
-    let (x, y) = (list("x."), list("y."));
+    let (x, y) = (list("__x."), list("__y."));
     let key = match how {
         Match::Whole => {
-            let (l, ins, del) = (list(""), format!("SELECT {y} FROM {b} y EXCEPT ALL SELECT {x} FROM {a} x"), format!("SELECT {x} FROM {a} x EXCEPT ALL SELECT {y} FROM {b} y"));
+            let (l, ins, del) = (list(""), format!("SELECT {y} FROM {b} __y EXCEPT ALL SELECT {x} FROM {a} __x"), format!("SELECT {x} FROM {a} __x EXCEPT ALL SELECT {y} FROM {b} __y"));
             return format!("SELECT 'insert' AS _change_type, {l}, {none} AS _changed FROM ({ins}) d UNION ALL SELECT 'delete', {l}, {none} FROM ({del}) d");
         }
         Match::Key(key) => key,
         Match::Rows => {
             let changed = changed(&cols.iter().collect::<Vec<_>>());
-            let moved = format!("FROM {a} x JOIN {b} y ON x._row_id = y._row_id AND x._version <> y._version");
+            let moved = format!("FROM {a} __x JOIN {b} __y ON __x._row_id = __y._row_id AND __x._version <> __y._version");
             return format!(
-                "SELECT 'insert' AS _change_type, {y}, y._row_id, y._version, {none} AS _changed FROM {b} y WHERE NOT EXISTS (SELECT 1 FROM {a} x WHERE x._row_id = y._row_id) \
-                 UNION ALL SELECT 'update_preimage', {x}, x._row_id, x._version, {changed} {moved} \
-                 UNION ALL SELECT 'update_postimage', {y}, y._row_id, y._version, {changed} {moved} \
-                 UNION ALL SELECT 'delete', {x}, x._row_id, x._version, {none} FROM {a} x WHERE NOT EXISTS (SELECT 1 FROM {b} y WHERE y._row_id = x._row_id)"
+                "SELECT 'insert' AS _change_type, {y}, __y._row_id, __y._version, {none} AS _changed FROM {b} __y WHERE NOT EXISTS (SELECT 1 FROM {a} __x WHERE __x._row_id = __y._row_id) \
+                 UNION ALL SELECT 'update_preimage', {x}, __x._row_id, __x._version, {changed} {moved} \
+                 UNION ALL SELECT 'update_postimage', {y}, __y._row_id, __y._version, {changed} {moved} \
+                 UNION ALL SELECT 'delete', {x}, __x._row_id, __x._version, {none} FROM {a} __x WHERE NOT EXISTS (SELECT 1 FROM {b} __y WHERE __y._row_id = __x._row_id)"
             );
         }
     };
     // (a key one side lacks: its rows joined to the other's keys, each with a mark, find no mark; keys match NULL to NULL)
-    let on = key.iter().map(|k| format!("(x.{0} IS NOT DISTINCT FROM y.{0})", q(k))).collect::<Vec<_>>().join(" AND ");
+    let on = key.iter().map(|k| format!("(__x.{0} IS NOT DISTINCT FROM __y.{0})", q(k))).collect::<Vec<_>>().join(" AND ");
     let keys = |t: &str| key.iter().map(|k| format!("{t}.{}", q(k))).collect::<Vec<_>>().join(", ");
-    let (keys_a, keys_b) = (format!("(SELECT {}, true AS __diff_m FROM {a} x0) x", keys("x0")), format!("(SELECT {}, true AS __diff_m FROM {b} y0) y", keys("y0")));
-    let mut arms = vec![format!("SELECT 'insert' AS _change_type, {y}, {none} AS _changed FROM {b} y LEFT JOIN {keys_a} ON {on} WHERE x.__diff_m IS NULL")];
+    let (keys_a, keys_b) = (format!("(SELECT {}, true AS __diff_m FROM {a} __x0) __x", keys("__x0")), format!("(SELECT {}, true AS __diff_m FROM {b} __y0) __y", keys("__y0")));
+    let mut arms = vec![format!("SELECT 'insert' AS _change_type, {y}, {none} AS _changed FROM {b} __y LEFT JOIN {keys_a} ON {on} WHERE __x.__diff_m IS NULL")];
     let rest: Vec<&String> = cols.iter().filter(|c| !key.contains(c)).collect();
     if !rest.is_empty() {
-        let (changed, differs) = (changed(&rest), rest.iter().map(|c| format!("(x.{0} IS DISTINCT FROM y.{0})", q(c))).collect::<Vec<_>>().join(" OR "));
-        let both = format!("FROM {a} x JOIN {b} y ON {on} WHERE {differs}");
+        let (changed, differs) = (changed(&rest), rest.iter().map(|c| format!("(__x.{0} IS DISTINCT FROM __y.{0})", q(c))).collect::<Vec<_>>().join(" OR "));
+        let both = format!("FROM {a} __x JOIN {b} __y ON {on} WHERE {differs}");
         arms.push(format!("SELECT 'update_preimage', {x}, {changed} {both}"));
         arms.push(format!("SELECT 'update_postimage', {y}, {changed} {both}"));
     }
-    arms.push(format!("SELECT 'delete', {x}, {none} FROM {a} x LEFT JOIN {keys_b} ON {on} WHERE y.__diff_m IS NULL"));
+    arms.push(format!("SELECT 'delete', {x}, {none} FROM {a} __x LEFT JOIN {keys_b} ON {on} WHERE __y.__diff_m IS NULL"));
     arms.join(" UNION ALL ")
 }
 

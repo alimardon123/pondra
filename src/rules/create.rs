@@ -577,6 +577,22 @@ pub(crate) fn option_text(v: &ast::Expr) -> String {
     }
 }
 
+/// An option as it is written, `(name, value)`. A partition may be written as SQL (`partition_by = (days(ts), truncate(2, s))`),
+/// and is then read as `PARTITION BY`'s own fields are.
+pub(crate) fn option(key: &ast::Ident, value: &ast::Expr) -> (String, String) {
+    fn fields(v: &ast::Expr) -> String {
+        match v {
+            ast::Expr::Tuple(t) => t.iter().map(fields).collect::<Vec<_>>().join(", "),
+            ast::Expr::Nested(e) => fields(e),
+            ast::Expr::Value(_) => option_text(v),
+            e => crate::write::partition_text(e),
+        }
+    }
+    let key = key.value.to_lowercase();
+    let value = if key == "partition_by" { fields(value) } else { option_text(value) };
+    (key, value)
+}
+
 /// The WITH options a table takes.
 const OPTIONS: [&str; 10] = ["publish", "cluster_by", "partition_by", "ttl", "order_by", "merge", "retention", "file_format", "table_format", "metadata_file"];
 
@@ -796,7 +812,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         for o in o {
             if let ast::SqlOption::KeyValue { key, value } = o {
                 if key.value != CARRIED {
-                    opts.insert(key.value.to_lowercase(), option_text(value));
+                    opts.extend([option(key, value)]);
                 }
             }
         }
@@ -1395,6 +1411,19 @@ mod tests {
     use crate::write::Stmt;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use std::sync::Arc;
+
+    /// `partition_by` in a table's own options is read as `PARTITION BY` is, quoted or not; any other option is its text.
+    #[test]
+    fn a_partition_option_is_read_as_its_clause() {
+        let said = |set: &str| match crate::write::parse(&format!("ALTER TABLE t SET ({set})")) {
+            Some(Stmt::SetOptions(_, options, _)) => options.into_iter().map(|(_, v)| v).collect::<Vec<_>>().join(" | "),
+            _ => panic!("not an ALTER TABLE … SET: {set}"),
+        };
+        assert_eq!(said("partition_by = (trunc(2, s), at::DATE, days(at), bucket(4, id), \"Reg ion\")"), "truncate(2, s), day(at), day(at), bucket(4, id), \"Reg ion\"");
+        assert_eq!(said("partition_by = trunc(2, s)"), "truncate(2, s)");
+        assert_eq!(said("partition_by = 'truncate(2, s), day(at)'"), "truncate(2, s), day(at)");
+        assert_eq!(said("partition_by = '', cluster_by = (a, b)"), " | a, b");
+    }
 
     /// The statement's CREATE TABLE, as a node parses it.
     fn create(sql: &str) -> ast::CreateTable {

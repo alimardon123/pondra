@@ -116,13 +116,16 @@ pub const PLACED: &str = "__row_";
 
 /// The rank a view of each key's newest row keeps the first of.
 const NEWEST: &str = "__newest";
+/// How many of a key's rows from this one on delete it (`scd = 0` with `delete_when`).
+const ENDED: &str = "__ended";
 
 impl Newest {
     /// The query that keeps each key's newest row of `sql` (the view's query, its columns `columns`), as the view's table
     /// keeps it: `sql`'s rows ranked within each key, newest first, the first of each kept, without its `delete_when`
     /// column. `changed`: `sql` with `CHANGED` and each table's `PLACED` added, and how many tables it reads
-    /// (`with_changed`), when there is no `sequence_by`.
-    pub fn query(&self, sql: &str, columns: &[String], changed: Option<(&str, usize)>) -> String {
+    /// (`with_changed`), when there is no `sequence_by`. `first` (`scd = 0`): each key's first row instead, of those since
+    /// `delete_when` last held for it.
+    pub fn query(&self, sql: &str, columns: &[String], changed: Option<(&str, usize)>, first: bool) -> String {
         let q = |c: &str| crate::objects::ident(c);
         let gone = self.delete_when.as_deref().map(|d| d.trim());
         // (a column of the query isn't kept; a condition keeps every column)
@@ -133,13 +136,24 @@ impl Newest {
             (None, None) => sql.to_string(),
         };
         let by = self.key.iter().map(|k| format!("\"__rows\".{}", q(k))).collect::<Vec<_>>().join(", ");
-        let order = match (&self.sequence_by, changed) {
-            (Some(s), _) => format!(" ORDER BY \"__rows\".{} DESC NULLS LAST", q(s)),
-            (None, Some((_, tables))) => format!(" ORDER BY \"__rows\".\"{CHANGED}\" DESC{}", (1..=tables).map(|i| format!(", \"__rows\".\"{PLACED}{i}\" DESC")).collect::<String>()),
+        let order = |way: &str| match (&self.sequence_by, changed) {
+            // (a row without its value is neither the newest nor the first while another has one)
+            (Some(s), _) => format!(" ORDER BY \"__rows\".{} {way} NULLS LAST", q(s)),
+            (None, Some((_, tables))) => format!(" ORDER BY \"__rows\".\"{CHANGED}\" {way}{}", (1..=tables).map(|i| format!(", \"__rows\".\"{PLACED}{i}\" {way}")).collect::<String>()),
             (None, None) => String::new(),
         };
-        let gone = if gone.is_some() { " AND NOT \"__keyed\".\"__delete\"" } else { "" };
-        format!("SELECT {} FROM (SELECT *, row_number() OVER (PARTITION BY {by}{order}) AS \"{NEWEST}\" FROM ({inner}) AS \"__rows\") AS \"__keyed\" WHERE \"__keyed\".\"{NEWEST}\" = 1{gone}", kept.join(", "))
+        let ranked = |rows: &str, way: &str| format!("SELECT *, row_number() OVER (PARTITION BY {by}{}) AS \"{NEWEST}\" FROM ({rows}) AS \"__rows\"", order(way));
+        let (rows, but) = match (first, gone.is_some()) {
+            (false, false) => (ranked(&inner, "DESC"), ""),
+            (false, true) => (ranked(&inner, "DESC"), " AND NOT \"__keyed\".\"__delete\""),
+            (true, false) => (ranked(&inner, "ASC"), ""),
+            // (the rows with none deleting their key from them on)
+            (true, true) => {
+                let since = format!("SELECT *, count(*) FILTER (WHERE \"__rows\".\"__delete\") OVER (PARTITION BY {by}{} ROWS UNBOUNDED PRECEDING) AS \"{ENDED}\" FROM ({inner}) AS \"__rows\"", order("DESC"));
+                (ranked(&format!("SELECT * FROM ({since}) AS \"__since\" WHERE \"{ENDED}\" = 0"), "ASC"), "")
+            }
+        };
+        format!("SELECT {} FROM ({rows}) AS \"__keyed\" WHERE \"__keyed\".\"{NEWEST}\" = 1{but}", kept.join(", "))
     }
 
     /// `WITH (…)` as `SHOW CREATE` says it (scd = 1 is the default with a key): none for neither option.
@@ -155,10 +169,11 @@ impl Newest {
 }
 
 /// `sql` (a view's query) with the commit that changed each of its rows as one more column, `CHANGED`: the greatest
-/// `_version` of the tables its FROM names; then each table's `_row_id` (`PLACED`); and how many tables those are. None when
+/// `_version` of the tables its FROM names, or with `first` when the row came to be, the greatest `_created_at`, which an
+/// UPDATE of it leaves; then each table's `_row_id` (`PLACED`); and how many tables those are. None when
 /// it is not one SELECT of rows (a UNION, a GROUP BY, DISTINCT: each of its keys has one row, or no commit says which is
 /// newer) or names no table.
-pub fn with_changed(sql: &str) -> Option<(String, usize)> {
+pub fn with_changed(sql: &str, first: bool) -> Option<(String, usize)> {
     use datafusion::sql::sqlparser::ast::{Expr as AstExpr, Ident, ObjectName, SelectItem, SetExpr, TableFactor};
     let mut stmts = crate::parsed::once(sql).ok()?;
     let [datafusion::sql::sqlparser::ast::Statement::Query(q)] = &mut stmts[..] else { return None };
@@ -188,7 +203,7 @@ pub fn with_changed(sql: &str) -> Option<(String, usize)> {
         parts.push(Ident::with_quote('"', column));
         AstExpr::CompoundIdentifier(parts)
     };
-    let versions: Vec<AstExpr> = named.iter().map(|n| of(n, VERSION)).collect();
+    let versions: Vec<AstExpr> = named.iter().map(|n| of(n, if first { CREATED } else { VERSION })).collect();
     let changed = match versions.len() {
         0 => return None,
         1 => versions.into_iter().next()?,
@@ -5292,15 +5307,19 @@ mod tests {
     /// `_version` of the tables its FROM names. A query that isn't one SELECT of rows has none.
     #[test]
     fn a_rows_commit_is_its_tables_newest_version() {
-        assert_eq!(with_changed("SELECT u, page FROM clicks WHERE page <> 'x'").unwrap(), ("SELECT u, page, clicks.\"_version\" AS \"__changed\", clicks.\"_row_id\" AS \"__row_1\" FROM clicks WHERE page <> 'x'".to_string(), 1));
-        assert_eq!(with_changed("SELECT c.id, a.city FROM s.customers c JOIN addresses AS a ON a.customer_id = c.id").unwrap(),
+        assert_eq!(with_changed("SELECT u, page FROM clicks WHERE page <> 'x'", false).unwrap(), ("SELECT u, page, clicks.\"_version\" AS \"__changed\", clicks.\"_row_id\" AS \"__row_1\" FROM clicks WHERE page <> 'x'".to_string(), 1));
+        assert_eq!(with_changed("SELECT c.id, a.city FROM s.customers c JOIN addresses AS a ON a.customer_id = c.id", false).unwrap(),
             ("SELECT c.id, a.city, greatest(c.\"_version\", a.\"_version\") AS \"__changed\", c.\"_row_id\" AS \"__row_1\", a.\"_row_id\" AS \"__row_2\" FROM s.customers c JOIN addresses AS a ON a.customer_id = c.id".to_string(), 2));
         for none in ["SELECT g, count(*) FROM t GROUP BY g", "SELECT DISTINCT g FROM t", "SELECT 1 UNION ALL SELECT 2", "SELECT * FROM (SELECT 1 AS x) AS s", "SELECT * FROM t LIMIT 3"] {
-            assert_eq!(with_changed(none), None, "{none}");
+            assert_eq!(with_changed(none, false), None, "{none}");
         }
         let n = Newest { key: vec!["u".into()], sequence_by: None, delete_when: Some("gone".into()) };
-        let q = n.query("Q", &["u".into(), "page".into(), "gone".into()], Some(("Q2", 1)));
+        let q = n.query("Q", &["u".into(), "page".into(), "gone".into()], Some(("Q2", 1)), false);
         assert_eq!(q, "SELECT \"__keyed\".u, \"__keyed\".page FROM (SELECT *, row_number() OVER (PARTITION BY \"__rows\".u ORDER BY \"__rows\".\"__changed\" DESC, \"__rows\".\"__row_1\" DESC) AS \"__newest\" FROM (SELECT *, coalesce((gone), false) AS \"__delete\" FROM (Q2) AS __history) AS \"__rows\") AS \"__keyed\" WHERE \"__keyed\".\"__newest\" = 1 AND NOT \"__keyed\".\"__delete\"");
+        // (scd = 0: its first row, of those since it was last deleted)
+        let q = n.query("Q", &["u".into(), "gone".into()], Some(("Q2", 1)), true);
+        assert!(q.contains("count(*) FILTER (WHERE \"__rows\".\"__delete\") OVER (PARTITION BY \"__rows\".u ORDER BY \"__rows\".\"__changed\" DESC, \"__rows\".\"__row_1\" DESC ROWS UNBOUNDED PRECEDING) AS \"__ended\""), "{q}");
+        assert!(q.contains("row_number() OVER (PARTITION BY \"__rows\".u ORDER BY \"__rows\".\"__changed\" ASC, \"__rows\".\"__row_1\" ASC) AS \"__newest\"") && !q.contains("NOT \"__keyed\""), "{q}");
         assert_eq!(n.with(), ["delete_when = gone"]);
     }
 

@@ -1,0 +1,27 @@
+# A session's language is Spark SQL's once it says so, whoever is signed in (a server's first user has its admin token):
+# `/` gives a fraction, and `div` a whole number.
+query I
+SELECT 7 / 2
+----
+3
+
+statement ok
+SET language = 'spark'
+
+query RI
+SELECT 7 / 2, 7 div 2
+----
+3.5 3
+
+query T
+SELECT substring('Spark SQL', -3)
+----
+SQL
+
+statement ok
+RESET language
+
+query I
+SELECT 7 / 2
+----
+3

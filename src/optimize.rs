@@ -1826,6 +1826,17 @@ impl OptimizerRule for DecimalIdentities {
     }
 }
 
+/// `e` over `schema` as a query's optimizer has it once `simplifier` ran, for an expression worked out with no query around it (a
+/// SET of one row, a DEFAULT, a CHECK): what the simplifier does wrongly is mended first here too (`rules`: `checked::Constants`,
+/// `DecimalIdentities`), or `COALESCE(n, 0) % 1` is 0 and a constant past its type wraps.
+pub(crate) fn simplified(e: Expr, schema: &DFSchema, simplifier: &datafusion::optimizer::simplify_expressions::ExprSimplifier) -> Result<Expr> {
+    let mended = expr_up(e, &mut |e| match crate::checked::overflowed(&e, schema).or_else(|| decimal_identity(&e, schema)) {
+        Some(new) => Ok(Transformed::yes(new)),
+        None => Ok(Transformed::no(e)),
+    })?;
+    simplifier.simplify(mended.data)
+}
+
 /// A product with a constant on one side, or a remainder by a constant: the only expressions `DecimalIdentities` looks at.
 fn with_a_constant(e: &Expr) -> bool {
     let Expr::BinaryExpr(b) = e else { return false };

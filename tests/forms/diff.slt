@@ -1,0 +1,33 @@
+# pondra.diff(a, b): the rows of b that differ from a's. Its sides' columns may have any name, `x` and `y` too.
+statement ok
+CREATE TABLE da (x INT, y TEXT)
+
+statement ok
+INSERT INTO da VALUES (1, 'a'), (2, 'b')
+
+statement ok
+CREATE TABLE db (x INT, y TEXT)
+
+statement ok
+INSERT INTO db VALUES (2, 'c'), (3, 'd')
+
+query TIT
+SELECT _change_type, x, y FROM pondra.diff('da', 'db') ORDER BY 1, 2
+----
+delete 1 a
+delete 2 b
+insert 2 c
+insert 3 d
+
+query TIT
+SELECT _change_type, x, y FROM pondra.diff('da', 'db', key => 'x') ORDER BY 2, 1
+----
+delete 1 a
+update_postimage 2 c
+update_preimage 2 b
+insert 3 d
+
+query TIT
+SELECT _change_type, x, y FROM pondra.diff((SELECT x, y FROM da), (SELECT 2::INT AS x, 'b' AS y)) ORDER BY 2, 1
+----
+delete 1 a

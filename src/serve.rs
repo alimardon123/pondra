@@ -185,9 +185,12 @@ async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, keys: &[(&str, Sc
     Ok((!gone(meta, &hit, now)?).then_some(hit))
 }
 
-/// A SQL point query: exactly `SELECT <columns or *> FROM <upsert table> WHERE <key> = <value>
-/// [AND …]` naming every key column, and nothing else. The value may be a literal or a parameter
-/// (`$1`: a prepared statement's, whose columns and parameter types are known without planning).
+/// The key columns a parameter stands for, each with its name (`$1`: "1", `$id`: "id") and the cast on it.
+type Stands = HashMap<String, (String, Option<Cast>)>;
+
+/// A SQL point query: exactly `SELECT <columns or *> FROM <upsert table> [alias] WHERE <key> = <value>
+/// [AND …] [LIMIT n]` naming every key column, and nothing else, a column by its name alone or after its table's. The value may be
+/// a literal or a parameter (`$1`: a prepared statement's, whose columns and parameter types are known without planning).
 #[derive(Clone)]
 pub struct Point {
     pub table: String,
@@ -195,7 +198,10 @@ pub struct Point {
     pub names: Vec<String>,      // the columns it returns
     pub shown: Vec<String>,      // what its answer calls them (`SELECT name AS n`: n)
     pub key: Vec<Option<String>>, // each key column's value, in key order (None: a parameter)
-    params: HashMap<String, String>, // a key column a parameter stands for -> its name (`$1`: "1", `$id`: "id")
+    params: Stands,
+    limit: Option<String>,       // the parameter its LIMIT is, by name (a number written there is looked at once: `page`)
+    offset: Option<String>,      // its OFFSET's
+    cast: bool,                  // its text casts a key's value (`CAST('5' AS INT)`): each text's own to look at (`key_slots`)
     schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
     read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types
     places: crate::pg_types::Places, // which of its table's columns each is, as Postgres's catalog numbers them
@@ -204,7 +210,7 @@ pub struct Point {
 impl Point {
     /// A point query's plan, with its answer's and read columns made now, so a lookup builds its answer with no schema to
     /// make. An error means SQL answers the statement (`point_of`).
-    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, key: Vec<Option<String>>, params: HashMap<String, String>) -> Result<Point> {
+    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, key: Vec<Option<String>>, params: Stands) -> Result<Point> {
         let types: HashMap<&str, &str> = meta.columns().collect();
         let schema_of = |labels: &[String]| -> Result<datafusion::arrow::datatypes::SchemaRef> {
             let columns = names.iter().zip(labels).map(|(c, n)| Ok((n.clone(), types.get(c.as_str()).with_context(|| format!("column {c} isn't in its table"))?.to_string())))
@@ -217,7 +223,7 @@ impl Point {
         let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
         let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
         let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
-        Ok(Point { table, meta, names, shown, key, params, schema, read, places })
+        Ok(Point { table, meta, names, shown, key, params, limit: None, offset: None, cast: false, schema, read, places })
     }
 
     /// Its answer's columns.
@@ -228,7 +234,7 @@ impl Point {
         let text = |s: &String| 24 + s.len();
         std::mem::size_of::<Point>() + self.table.len() + self.names.iter().chain(&self.shown).map(text).sum::<usize>()
             + self.key.iter().map(|k| 24 + k.as_ref().map_or(0, |k| k.len())).sum::<usize>()
-            + self.params.iter().map(|(k, v)| text(k) + text(v)).sum::<usize>()
+            + self.params.iter().map(|(k, (v, _))| text(k) + text(v)).sum::<usize>()
             + self.schema.fields().iter().chain(self.read.fields().iter()).map(|f| 64 + f.name().len()).sum::<usize>()
             + std::mem::size_of_val(&*self.places)
     }
@@ -243,16 +249,16 @@ impl Point {
         crate::pg_types::Shape::unnamed(self.types(), places)
     }
 
-    /// Its parameters' types (`$1`…, in order), as the key columns they stand for.
+    /// Its parameters' types (`$1`…, in order), as the key columns they stand for, a LIMIT's and an OFFSET's as a whole number's.
     pub fn parameters(&self, sql: &str) -> Vec<datafusion::arrow::datatypes::DataType> {
         let n = (1..).take_while(|i| sql.contains(&format!("${i}"))).count();
         let types: HashMap<&str, &str> = self.meta.columns().collect();
         let mut out = vec![datafusion::arrow::datatypes::DataType::Utf8; n];
-        for (k, v) in self.meta.key.iter().zip(&self.key) {
-            if v.is_none() {
-                if let Some(i) = self.params.get(k).and_then(|p| p.parse::<usize>().ok()).filter(|i| (1..=n).contains(i)) {
-                    out[i - 1] = crate::answer::dtype(types[k.as_str()]).unwrap_or(datafusion::arrow::datatypes::DataType::Utf8);
-                }
+        let keys = self.params.iter().map(|(k, (p, _))| (p, crate::answer::dtype(types[k.as_str()]).unwrap_or(datafusion::arrow::datatypes::DataType::Utf8)));
+        let pages = [&self.limit, &self.offset].into_iter().flatten().map(|p| (p, datafusion::arrow::datatypes::DataType::Int64));
+        for (p, t) in pages.chain(keys) {
+            if let Some(slot) = p.parse::<usize>().ok().and_then(|i| out.get_mut(i.checked_sub(1)?)) {
+                *slot = t;
             }
         }
         out
@@ -261,22 +267,42 @@ impl Point {
     /// Its key's values in key order, as its columns' types, each parameter's taken from `params` (a request's, by name: a
     /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a parameter with no value there (a session's
     /// variable, say), one SQL reads otherwise than the same text written in its place (NULL, an expression but a whole-number
-    /// constant, a list, a number for a text key: `key_of`), or a value its column doesn't hold as written (`exact`).
+    /// constant, a list, a number for a text key: `key_of`), a value its column doesn't hold as written (`exact`), or one its
+    /// cast changes or refuses; or a LIMIT or an OFFSET that leaves the row out.
     pub fn key_by(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<(&str, ScalarValue)>> {
         use serde_json::Value;
-        let text = |c: &str| self.meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
+        let count = |p: &String| match params.get(p)? {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.parse().ok(),
+            _ => None,
+        };
+        if self.limit.as_ref().is_some_and(|p| !count(p).is_some_and(|n| n > 0)) || self.offset.as_ref().is_some_and(|p| count(p) != Some(0)) {
+            return None;
+        }
         let parts = self.meta.key.iter().zip(&self.key).map(|(k, v)| match v {
             Some(v) => Some(v.clone()),
-            None => match params.get(self.params.get(k)?)? {
-                Value::String(s) => Some(spelled(&self.meta, k, s.clone())),
-                Value::Number(n) if !text(k) => Some(n.to_string()),
-                Value::Bool(b) => Some(b.to_string()),
-                _ => None,
-            },
+            None => {
+                let (name, cast) = self.params.get(k)?;
+                let value = match params.get(name)? {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) if number(&self.meta, k) => n.to_string(),
+                    Value::Bool(b) if boolean(&self.meta, k) => b.to_string(),
+                    _ => return None,
+                };
+                cast.map_or(true, |c| c.keeps(&value)).then(|| spelled(&self.meta, k, value))
+            }
         });
         let parts = parts.collect::<Option<Vec<String>>>()?;
         let types = self.meta.key.iter().map(|k| self.meta.columns().find(|(c, _)| c == k).map(|(_, t)| t));
         types.zip(&parts).all(|(t, v)| t.is_some_and(|t| exact(t, v))).then(|| typed(&self.meta, &parts).ok()).flatten()
+    }
+
+    /// Its key's values as its text gives them, in key order. None where a parameter stands for one, or for its LIMIT or OFFSET.
+    pub fn written(&self) -> Option<Vec<String>> {
+        if self.limit.is_some() || self.offset.is_some() {
+            return None;
+        }
+        self.key.iter().cloned().collect()
     }
 
     /// A row of its table (its columns by the table's names, as `lookup_versioned` or a transaction gives it) as its answer: its
@@ -358,9 +384,9 @@ fn by_form(lake: &Lake, forms: &PointForms, form: &str, lits: &[&str], now: u64)
 
 /// Which literal of `lits` holds each of `p`'s key values, in key order, when each is exactly one literal's and no literal
 /// serves two keys. None otherwise, so the text is parsed each time: `id = 2*3` folds to 6, which is none of its literals;
-/// `k1 = 5 AND k2 = 5` could be either. The count must match too: then the literals are the key's and nothing else.
+/// `k1 = 5 AND k2 = 5` could be either; a cast may refuse the next text's value. The count must match too: then the literals are the key's and nothing else.
 fn key_slots(p: &Point, lits: &[&str]) -> Option<Vec<usize>> {
-    if !p.params.is_empty() || lits.len() != p.key.len() {
+    if p.cast || !p.params.is_empty() || lits.len() != p.key.len() {
         return None;
     }
     let mut used = vec![false; lits.len()];
@@ -374,7 +400,8 @@ fn key_slots(p: &Point, lits: &[&str]) -> Option<Vec<usize>> {
 
 /// A text's form: the text with each number and plain string literal taken out (`\u{1}n` for a number, `\u{1}s` for a
 /// string), and each literal's text in order. Two texts of one form parse to the same tree but for their literals' values,
-/// so a plan worked out for one serves the other (`by_form`). The kind of each literal is in the form. This is an allow
+/// so a plan worked out for one serves the other (`by_form`). The kind of each literal is in the form; a LIMIT's and an OFFSET's
+/// number stays as written, since whether the row is answered is its to say (`page`). This is an allow
 /// list, and conservative: None for anything it doesn't read as plain SQL (a `$`, a sign, a comment, a backtick, a
 /// backslash, a non-ASCII byte outside quotes), so such a text is parsed as before. It is its own pass over the bytes,
 /// not `text::tokens`: a pass over a short text's bytes costs far less than the tokenizer, which the profile names
@@ -385,6 +412,10 @@ fn form(sql: &str) -> Option<(String, Vec<&str>)> {
     }
     let b = sql.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let pages = |before: &[u8]| {
+        let word = before.trim_ascii_end();
+        [&b"limit"[..], b"offset"].iter().any(|w| word.len() >= w.len() && word[word.len() - w.len()..].eq_ignore_ascii_case(w))
+    };
     let (mut out, mut lits, mut copied, mut i) = (String::with_capacity(sql.len()), vec![], 0, 0);
     while i < b.len() {
         match b[i] {
@@ -409,6 +440,10 @@ fn form(sql: &str) -> Option<(String, Vec<&str>)> {
                 let end = i + b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
                 if b.get(end).is_some_and(|&c| c == b'.' || ident(c)) {
                     return None; // (`1.5`, `1e3`, `0x1F`, `5abc`)
+                }
+                if pages(&b[..i]) {
+                    i = end;
+                    continue;
                 }
                 out.push_str(sql.get(copied..i)?);
                 out.push_str("\u{1}n");
@@ -484,47 +519,99 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
     let (Some(stmt), true) = (stmts.pop(), stmts.is_empty()) else { return Ok(None) };
     let Statement::Query(q) = &stmt else { return Ok(None) };
     let SetExpr::Select(s) = q.body.as_ref() else { return Ok(None) };
-    let (Some(TableWithJoins { relation: TableFactor::Table { name, .. }, .. }), Some(filter)) = (s.from.first(), &s.selection) else { return Ok(None) };
+    let (Some(TableWithJoins { relation: TableFactor::Table { name, alias, .. }, .. }), Some(filter)) = (s.from.first(), &s.selection) else { return Ok(None) };
     // Nothing but these parts: the statement must print back as exactly them.
     let items = s.projection.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-    if stmt.to_string() != format!("SELECT {items} FROM {name} WHERE {filter}") {
+    let called = alias.as_ref().map(|a| format!(" {a}")).unwrap_or_default();
+    let paged = q.limit_clause.as_ref().map(|l| l.to_string()).unwrap_or_default();
+    if stmt.to_string() != format!("SELECT {items} FROM {name}{called} WHERE {filter}{paged}") {
         return Ok(None);
     }
-    let table = crate::text::object(name);
+    // (a table's name, its schema's before it or not, `public.t` being t as everywhere: `ddl::resolve`)
+    let table = match parts(name).as_deref() {
+        Some(by) if by.iter().any(|p| p.contains('.')) => return Ok(None), // (`"s.t"` is one name, and no table's)
+        Some([t]) => t.clone(),
+        Some([s, t]) => crate::text::join(s, t),
+        _ => return Ok(None),
+    };
+    let (Some(from), Some((limit, offset))) = (known_as(&table, alias.as_ref()), page(q.limit_clause.as_ref())) else { return Ok(None) };
     let Some(meta) = lake.cat.meta(&table_key(&table)).await? else { return Ok(None) };
     if !pointable(&meta) {
         return Ok(None);
     }
-    let Some((key, params)) = key_of(&meta, filter) else { return Ok(None) };
-    let Some((names, shown)) = answered(&meta, name, &s.projection) else { return Ok(None) };
-    Ok(Point::new(table, meta, names, shown, key, params).ok())
+    let Some(Keyed { key, params, cast }) = key_of(&meta, &from, filter) else { return Ok(None) };
+    // (one parameter for a key and a page has the type of one of them: SQL says which)
+    if params.values().any(|(p, _)| [&limit, &offset].into_iter().flatten().any(|page| page == p)) {
+        return Ok(None);
+    }
+    let Some((names, shown)) = answered(&meta, &from, &s.projection) else { return Ok(None) };
+    Ok(Point::new(table, meta, names, shown, key, params).ok().map(|p| Point { limit, offset, cast, ..p }))
 }
 
-/// The columns a lookup's `SELECT` list reads, and what its answer calls each: `*`, or columns of `from` by name, bare
-/// or qualified by the table (`kv.name`), each with an alias or none (`name AS n`), as SQL would answer them. None for
-/// anything else, or two answer columns with one name: SQL answers those.
-fn answered(meta: &TableMeta, from: &datafusion::sql::sqlparser::ast::ObjectName, items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(Vec<String>, Vec<String>)> {
+/// The parameters a lookup's LIMIT and OFFSET are, by name (`LIMIT $2 OFFSET $3`: "2" and "3"; None for one not there, or written
+/// as a number that leaves its one row in: `LIMIT 21`, `OFFSET 0`). None: a page that may leave it out, which SQL answers.
+fn page(clause: Option<&datafusion::sql::sqlparser::ast::LimitClause>) -> Option<(Option<String>, Option<String>)> {
+    use datafusion::sql::sqlparser::ast::{Expr, LimitClause, Value};
+    let part = |e: Option<&Expr>, leaves: fn(i64) -> bool| match e {
+        None => Some(None),
+        Some(Expr::Value(v)) => match &v.value {
+            Value::Placeholder(p) => Some(Some(p.trim_start_matches('$').to_string())),
+            Value::Number(n, false) if n.parse().is_ok_and(leaves) => Some(None),
+            _ => None,
+        },
+        Some(_) => None,
+    };
+    match clause {
+        None => Some((None, None)),
+        Some(LimitClause::LimitOffset { limit, offset, limit_by }) if limit_by.is_empty() => Some((part(limit.as_ref(), |n| n > 0)?, part(offset.as_ref().map(|o| &o.value), |n| n == 0)?)),
+        Some(_) => None,
+    }
+}
+
+/// A name's parts as SQL resolves them. None: one with a part that is no name.
+fn parts(name: &datafusion::sql::sqlparser::ast::ObjectName) -> Option<Vec<String>> { name.0.iter().map(|p| p.as_ident().map(crate::text::ident)).collect() }
+
+/// What the columns of a statement that reads `table` alone may be named after (`column`): its alias where it has one, and only
+/// that, as SQL reads them; else its schema and its name. None: an alias that names its columns anew.
+fn known_as(table: &str, alias: Option<&datafusion::sql::sqlparser::ast::TableAlias>) -> Option<Vec<String>> {
+    match alias {
+        Some(a) => (a.columns.is_empty() && a.at.is_none()).then(|| vec![crate::text::ident(&a.name)]),
+        None => Some(<[&str; 2]>::from(crate::text::split(table)).map(str::to_string).to_vec()),
+    }
+}
+
+/// The column `e` names of the one relation a statement reads, bare or after that relation's name (`from`: `known_as`, whose
+/// last part may stand alone: `kv.name`, `sales.kv.name`). None: another expression, or another relation's.
+fn column(from: &[String], e: &datafusion::sql::sqlparser::ast::Expr) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::Expr;
+    match e {
+        Expr::Identifier(c) => Some(crate::text::ident(c)),
+        Expr::CompoundIdentifier(parts) => {
+            let (c, by) = parts.split_last()?;
+            let by: Vec<String> = by.iter().map(crate::text::ident).collect();
+            (!by.is_empty() && from.ends_with(&by)).then(|| crate::text::ident(c))
+        }
+        _ => None,
+    }
+}
+
+/// The columns a lookup's `SELECT` list reads, and what its answer calls each: `*` or `kv.*`, or columns of `from` by name, bare
+/// or qualified by it (`column`), each with an alias or none (`name AS n`), as SQL would answer them. None for
+/// anything else (`* EXCLUDE (…)`), or two answer columns with one name: SQL answers those.
+fn answered(meta: &TableMeta, from: &[String], items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(Vec<String>, Vec<String>)> {
     use datafusion::sql::sqlparser::ast::*;
-    if let [SelectItem::Wildcard(_)] = items {
+    let whole = match items {
+        [SelectItem::Wildcard(o)] => o.to_string().is_empty(),
+        [SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o)] => {
+            o.to_string().is_empty() && parts(n).is_some_and(|by| from.ends_with(&by))
+        }
+        _ => false,
+    };
+    if whole {
         let all: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| c != "_deleted").collect(); // (as `SELECT *` shows it)
         return Some((all.clone(), all));
     }
-    let table: Vec<String> = from.0.iter().filter_map(|p| p.as_ident()).map(crate::text::ident).collect();
-    let column = |e: &Expr| -> Option<String> {
-        let c = match e {
-            Expr::Identifier(c) => crate::text::ident(c),
-            Expr::CompoundIdentifier(parts) => {
-                let (c, by) = parts.split_last()?;
-                let by: Vec<String> = by.iter().map(crate::text::ident).collect();
-                if by.is_empty() || !table.ends_with(&by) {
-                    return None;
-                }
-                crate::text::ident(c)
-            }
-            _ => return None,
-        };
-        (c != "_deleted" && meta.columns().any(|(n, _)| n == c)).then_some(c)
-    };
+    let column = |e: &Expr| column(from, e).filter(|c| c != "_deleted" && meta.columns().any(|(n, _)| n == c));
     let (mut names, mut shown) = (vec![], vec![]);
     for i in items {
         let (c, n) = match i {
@@ -545,38 +632,106 @@ fn pointable(meta: &TableMeta) -> bool {
     !meta.key.is_empty() && meta.merge.is_empty() && !meta.mapped() && !meta.moved() && meta.order.is_none() && meta.ttl.is_none()
 }
 
-/// The key `filter` names: `<key> = <value> [AND …]`, each of `meta`'s key columns once and no other column. Its values in
-/// key order (None: a parameter, whose name the map gives). None: any other condition.
-fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<(Vec<Option<String>>, HashMap<String, String>)> {
-    use datafusion::sql::sqlparser::ast::{BinaryOperator, DollarQuotedString, Expr, Value};
-    let text = |c: &str| meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
-    let whole = |c: &str| meta.columns().any(|(n, t)| n == c && matches!(t, "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"));
-    let (mut eqs, mut params) = (vec![], HashMap::new());
+/// What a cast on a key's value leaves as it is (`$1::INTEGER`, which SQLAlchemy sends its drivers; `'…'::uuid`, psycopg's): a whole
+/// number of so many bits, a text, or a uuid. Any other value is SQL's to change or refuse.
+#[derive(Clone, Copy)]
+pub enum Cast { Whole(u32), Text, Uuid }
+
+impl Cast {
+    /// The cast to `t` of a value compared with key column `c`, where the two are of one kind. None: SQL compares them.
+    fn of(meta: &TableMeta, c: &str, t: &datafusion::sql::sqlparser::ast::DataType) -> Option<Cast> {
+        use datafusion::sql::sqlparser::ast::DataType as D;
+        let held = meta.held_of(c);
+        match t {
+            D::SmallInt(None) | D::Int2(None) if whole(meta, c) => Some(Cast::Whole(16)),
+            D::Int(None) | D::Integer(None) | D::Int4(None) if whole(meta, c) => Some(Cast::Whole(32)),
+            D::BigInt(None) | D::Int8(None) if whole(meta, c) => Some(Cast::Whole(64)),
+            D::Text | D::Varchar(None) | D::CharacterVarying(None) if text(meta, c) && held.map_or(true, |h| h.starts_with("varchar")) => Some(Cast::Text),
+            D::Uuid if held == Some("uuid") => Some(Cast::Uuid),
+            _ => None,
+        }
+    }
+
+    /// Is `v`, as it is written, what the cast makes of it?
+    fn keeps(self, v: &str) -> bool {
+        match self {
+            Cast::Whole(bits) => v.parse::<i64>().is_ok_and(|n| n << (64 - bits) >> (64 - bits) == n),
+            Cast::Text => true,
+            Cast::Uuid => crate::pg_casts::uuid_spelled(v).is_some(),
+        }
+    }
+}
+
+/// Is column `c` one of text, as it is stored? And of booleans, of whole numbers, of any numbers?
+fn text(meta: &TableMeta, c: &str) -> bool { meta.columns().any(|(n, t)| n == c && t.contains("Utf8")) }
+
+fn boolean(meta: &TableMeta, c: &str) -> bool { meta.columns().any(|(n, t)| n == c && t == "Boolean") }
+
+fn number(meta: &TableMeta, c: &str) -> bool { whole(meta, c) || meta.columns().any(|(n, t)| n == c && (t.starts_with("Float") || t.starts_with("Decimal"))) }
+
+fn whole(meta: &TableMeta, c: &str) -> bool {
+    meta.columns().any(|(n, t)| n == c && matches!(t, "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"))
+}
+
+/// What a condition names of a key (`key_of`): each column's value in key order (None: a parameter, which `params` names), and
+/// whether a value written there is cast.
+struct Keyed { key: Vec<Option<String>>, params: Stands, cast: bool }
+
+/// The key `filter` names on the relation called `from` (`column`): `<key> = <value> [AND …]`, each of `meta`'s key columns once and no
+/// other column, in the spellings applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`). Its values in
+/// key order. None: any other condition.
+fn key_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Keyed> {
+    use datafusion::sql::sqlparser::ast::{BinaryOperator, CastKind, DollarQuotedString, Expr, Value};
+    let (mut eqs, mut params, mut casts) = (vec![], HashMap::new(), false);
     let mut stack = vec![filter];
     while let Some(e) = stack.pop() {
-        match e {
-            Expr::BinaryOp { left, op: BinaryOperator::And, right } => stack.extend([left.as_ref(), right.as_ref()]),
+        let (c, e) = match e {
+            Expr::Nested(e) => {
+                stack.push(e);
+                continue;
+            }
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                stack.extend([left.as_ref(), right.as_ref()]);
+                continue;
+            }
             Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => match (left.as_ref(), right.as_ref()) {
-                (Expr::Identifier(c), Expr::Value(v)) => match &v.value {
-                    Value::Placeholder(p) => {
-                        params.insert(c.value.clone(), p.trim_start_matches('$').to_string());
-                        eqs.push((c.value.clone(), None));
-                    }
-                    // (a string's value, not the text it was typed as: `'O''Brien'`, `E'O\'Brien'`, `$$O'Brien$$` and
-                    // `N'O''Brien'` are all `O'Brien`)
-                    Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::NationalStringLiteral(s) | Value::DollarQuotedString(DollarQuotedString { value: s, .. }) => eqs.push((c.value.clone(), Some(s.clone()))),
-                    // (a number for a text key is compared as SQL converts the two: SQL answers it)
-                    Value::Number(n, false) if !text(&c.value) => eqs.push((c.value.clone(), Some(n.clone()))),
-                    Value::Boolean(b) => eqs.push((c.value.clone(), Some(b.to_string()))),
-                    _ => return None, // (NULL, X'…', b'…', U&'…' and the like: SQL answers them)
-                },
-                // (a whole-number constant for an integer key, `id = 7 * 12345` or `id = -5`: its value; a value its column's
-                // type can't hold is SQL's, `Point::key_by`)
-                (Expr::Identifier(c), e) if whole(&c.value) => eqs.push((c.value.clone(), Some(folded(e)?.to_string()))),
-                _ => return None,
+                (Expr::Value(l), Expr::Value(r)) if l.value == r.value && matches!(l.value, Value::Number(..)) => continue, // (`1=1`)
+                sides => sides,
             },
+            Expr::InList { expr, list, negated: false } if list.len() == 1 => (expr.as_ref(), &list[0]),
             _ => return None,
+        };
+        let c = column(from, c)?;
+        let (e, cast) = match e {
+            Expr::Cast { kind: CastKind::Cast | CastKind::DoubleColon, expr, data_type, array: false, format: None } => (expr.as_ref(), Some(Cast::of(meta, &c, data_type)?)),
+            e => (e, None),
+        };
+        let value = match e {
+            Expr::Value(v) => match &v.value {
+                Value::Placeholder(p) => {
+                    params.insert(c.clone(), (p.trim_start_matches('$').to_string(), cast));
+                    None
+                }
+                // (a string's value, not the text it was typed as: `'O''Brien'`, `E'O\'Brien'`, `$$O'Brien$$` and
+                // `N'O''Brien'` are all `O'Brien`)
+                Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::NationalStringLiteral(s) | Value::DollarQuotedString(DollarQuotedString { value: s, .. }) => Some(s.clone()),
+                // (a number for a text key is compared as SQL converts the two: SQL answers it)
+                Value::Number(n, false) if number(meta, &c) => Some(n.clone()),
+                Value::Boolean(b) if boolean(meta, &c) => Some(b.to_string()),
+                _ => return None, // (NULL, X'…', b'…', U&'…' and the like: SQL answers them)
+            },
+            // (a whole-number constant for an integer key, `id = 7 * 12345` or `id = -5`: its value; a value its column's
+            // type can't hold is SQL's, `Point::key_by`)
+            e if whole(meta, &c) => Some(folded(e)?.to_string()),
+            _ => return None,
+        };
+        if let Some((v, cast)) = value.as_ref().zip(cast) {
+            if !cast.keeps(v) {
+                return None;
+            }
+            casts = true;
         }
+        eqs.push((c, value));
     }
     let mut cols: Vec<&String> = eqs.iter().map(|(c, _)| c).collect();
     cols.sort();
@@ -587,7 +742,7 @@ fn key_of(meta: &TableMeta, filter: &datafusion::sql::sqlparser::ast::Expr) -> O
     }
     // (a uuid key written another way Postgres takes, `'A0EE…'`, is looked up as the column holds it)
     let key = meta.key.iter().map(|k| eqs.iter().find(|(c, _)| c == k).and_then(|(_, v)| v.clone()).map(|v| spelled(meta, k, v))).collect();
-    Some((key, params))
+    Some(Keyed { key, params, cast: casts })
 }
 
 /// The whole number a constant `e` comes to: whole-number literals with unary `-` and `+`, `+`, `-` and `*`, in parentheses or
@@ -624,9 +779,9 @@ pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> String {
     }
 }
 
-/// The key a write's `WHERE` names on `meta`'s table, as a key lookup's (`point`) would: from the condition alone, with no
-/// statement around it to parse (an UPDATE's or a DELETE's, `txn::point_change`). None: not one key's, or a parameter in it.
-pub fn key_where(meta: &TableMeta, cond: &str) -> Option<Vec<String>> {
+/// The key a write's `WHERE` names on `meta`'s table, `name` in the lake, as a key lookup's (`point`) would: from the condition alone, with
+/// no statement around it to parse (an UPDATE's or a DELETE's, `txn::point_change`). None: not one key's, or a parameter in it.
+pub fn key_where(meta: &TableMeta, name: &str, cond: &str) -> Option<Vec<String>> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
     if !pointable(meta) {
         return None;
@@ -636,7 +791,7 @@ pub fn key_where(meta: &TableMeta, cond: &str) -> Option<Vec<String>> {
     if p.peek_token().token != Token::EOF {
         return None;
     }
-    key_of(meta, &filter)?.0.into_iter().collect()
+    key_of(meta, &known_as(name, None)?, &filter)?.key.into_iter().collect()
 }
 
 /// The log tail's rows of one table by the hash of their key, each hash to its newest row
@@ -1421,16 +1576,21 @@ mod tests {
         let read = |sql: &str| {
             let Statement::Query(q) = crate::parsed::generic(sql).unwrap().pop().unwrap() else { panic!("a query") };
             let SetExpr::Select(s) = *q.body else { panic!("a select") };
-            let datafusion::sql::sqlparser::ast::TableFactor::Table { name, .. } = &s.from[0].relation else { panic!("a table") };
-            answered(&meta, name, &s.projection)
+            let datafusion::sql::sqlparser::ast::TableFactor::Table { name, alias, .. } = &s.from[0].relation else { panic!("a table") };
+            answered(&meta, &known_as(&crate::text::object(name), alias.as_ref())?, &s.projection)
         };
         let both = |n: &[&str], s: &[&str]| Some((n.iter().map(|x| x.to_string()).collect(), s.iter().map(|x| x.to_string()).collect()));
         assert_eq!(read("SELECT * FROM kv WHERE id = 1"), both(&["id", "name"], &["id", "name"]));
         assert_eq!(read("SELECT name, id FROM kv WHERE id = 1"), both(&["name", "id"], &["name", "id"]));
         assert_eq!(read("SELECT name AS n, kv.id FROM kv WHERE id = 1"), both(&["name", "id"], &["n", "id"]));
         assert_eq!(read("SELECT public.kv.name AS \"N\", Name FROM public.kv WHERE id = 1"), both(&["name", "name"], &["N", "name"]));
-        for other in ["SELECT other.name FROM kv WHERE id = 1", "SELECT name AS n, id AS n FROM kv WHERE id = 1", "SELECT name, name FROM kv WHERE id = 1",
-                      "SELECT \"Name\" FROM kv WHERE id = 1", "SELECT _deleted FROM kv WHERE id = 1", "SELECT name || 'x' AS n FROM kv WHERE id = 1", "SELECT kv.* FROM kv WHERE id = 1"] {
+        for whole in ["SELECT kv.* FROM kv WHERE id = 1", "SELECT kv.* FROM public.kv WHERE id = 1", "SELECT k.* FROM kv AS k WHERE k.id = 1"] {
+            assert_eq!(read(whole), both(&["id", "name"], &["id", "name"]), "{whole}");
+        }
+        assert_eq!(read("SELECT k.name, id FROM kv k WHERE k.id = 1"), both(&["name", "id"], &["name", "id"]));
+        for other in ["SELECT * EXCLUDE (name) FROM kv WHERE id = 1", "SELECT kv.* EXCLUDE (name) FROM kv WHERE id = 1", "SELECT * REPLACE (id + 1 AS id) FROM kv WHERE id = 1",
+                      "SELECT kv.name FROM kv k WHERE k.id = 1", "SELECT other.* FROM kv WHERE id = 1", "SELECT k.name FROM kv AS k (name, id) WHERE k.id = 1", "SELECT other.name FROM kv WHERE id = 1", "SELECT name AS n, id AS n FROM kv WHERE id = 1", "SELECT name, name FROM kv WHERE id = 1",
+                      "SELECT \"Name\" FROM kv WHERE id = 1", "SELECT _deleted FROM kv WHERE id = 1", "SELECT name || 'x' AS n FROM kv WHERE id = 1"] {
             assert_eq!(read(other), None, "{other}");
         }
     }
@@ -1840,11 +2000,19 @@ mod tests {
     #[test]
     fn a_writes_where_names_its_key_as_a_lookup_does() {
         let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into()), ("v".into(), "Int64".into()), ("u".into(), "Utf8".into())]); entry.key = vec!["a".into(), "b".into()]; entry };
-        let key = |cond: &str| key_where(&meta, cond);
+        let key = |cond: &str| key_where(&meta, "s.t", cond);
         let k = |a: &str, b: &str| Some(vec![a.to_string(), b.to_string()]);
         assert_eq!(key("a = 1 AND b = 'x'"), k("1", "x"));
         assert_eq!(key("b = 'O''Brien' AND a = 2"), k("2", "O'Brien"), "in key order, a string as its value");
-        assert_eq!(key("(a = 1) AND b = 'x'"), None, "the shapes a lookup takes, no others");
+        // (as an application's library spells it: each column after its table's name, in parentheses, a list of one, a cast to its
+        // column's kind that leaves the value as it is, and Prisma's `1=1`)
+        for spelled in ["(a = 1) AND b = 'x'", "(t.a = 1 AND \"t\".\"b\" = 'x')", "s.t.a IN (1) AND B = 'x' AND 1=1", "a = 1::INTEGER AND b = 'x'::VARCHAR", "a = CAST('1' AS BIGINT) AND b = 'x'::text"] {
+            assert_eq!(key(spelled), k("1", "x"), "{spelled}");
+        }
+        for other in ["x.a = 1 AND b = 'x'", "s.a = 1 AND b = 'x'", "\"A\" = 1 AND b = 'x'", "a IN (1, 2) AND b = 'x'", "a NOT IN (1) AND b = 'x'", "a = 1 AND b = 'x' AND 1=2", "a = 1 AND b = 'x' AND 'y' = 'y'",
+                      "a = 70000::SMALLINT AND b = 'x'", "a = 1.5::INT AND b = 'x'", "a = 1::DOUBLE AND b = 'x'", "a = 1::TEXT AND b = 'x'", "a = 1 AND b = 'xyz'::VARCHAR(2)", "a = 1 AND b = 5::TEXT", "a = TRY_CAST('1' AS INT) AND b = 'x'"] {
+            assert_eq!(key(other), None, "{other}");
+        }
         for other in ["a = 1", "a = 1 AND b = 'x' AND v = 3", "a = 1 AND a = 2", "a = 1 OR b = 'x'", "a > 1 AND b = 'x'", "a = NULL AND b = 'x'", "a = $1 AND b = 'x'", "a = 1 AND b = 'x' x", ""] {
             assert_eq!(key(other), None, "{other}");
         }
@@ -1861,14 +2029,19 @@ mod tests {
             assert_eq!(key(spelled), k("2", "O'Brien"), "{spelled}");
         }
         assert_eq!(key("b = E'a\\tb' AND a = 2"), k("2", "a\tb"), "an escape as the character it stands for");
-        for other in ["a = 1 AND b = X'61'", "a = 1 AND b = 5", "a = 1.5L AND b = 'x'", "a = 1 AND b = U&'x'"] {
+        for other in ["a = 1 AND b = X'61'", "a = 1 AND b = 5", "a = 1.5L AND b = 'x'", "a = 1 AND b = U&'x'", "a = true AND b = 'x'", "a = 1 AND b = true"] {
             assert_eq!(key(other), None, "{other}");
         }
-        assert_eq!(key("a = true AND b = 'x'"), k("true", "x"), "a boolean as before (its key's type converts it or SQL answers)");
+        let flag = { let mut entry = TableMeta::with_columns(vec![("f".into(), "Boolean".into())]); entry.key = vec!["f".into()]; entry };
+        assert_eq!([key_where(&flag, "t", "f = true"), key_where(&flag, "t", "f = 1")], [Some(vec!["true".to_string()]), None], "a boolean for a boolean's key alone, and no number for it");
         let uuid = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("u".into(), "Utf8".into())], sql_types: [("u".to_string(), "uuid".to_string())].into(), ..Default::default() }); entry.key = vec!["u".into()]; entry };
-        assert_eq!(key_where(&uuid, "u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'"), Some(vec!["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_string()]), "a uuid as the column holds it");
+        assert_eq!(key_where(&uuid, "t", "u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'"), Some(vec!["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_string()]), "a uuid as the column holds it");
+        assert_eq!(key_where(&uuid, "t", "t.u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid"), Some(vec!["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_string()]), "and one cast to it");
+        for other in ["u = 'junk'::uuid", "u = 'junk'::text"] {
+            assert_eq!(key_where(&uuid, "t", other), None, "SQL refuses it: {other}");
+        }
         let ttl = { let mut entry = meta.clone(); entry.ttl = Some(("v".into(), 60)); entry };
-        assert_eq!(key_where(&ttl, "a = 1 AND b = 'x'"), None, "a TTL's table: SQL answers it");
+        assert_eq!(key_where(&ttl, "t", "a = 1 AND b = 'x'"), None, "a TTL's table: SQL answers it");
     }
 }
 

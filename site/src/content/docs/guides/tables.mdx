@@ -116,7 +116,7 @@ SELECT * FROM users;
 ```
 
 Keyed tables answer a lookup of one key without planning a query: `db.lookup("users", 2)` in Python and
-JavaScript, `GET /lookup/users/2` over HTTP. `WITH (key = 'id')` says the same as `PRIMARY KEY`.
+JavaScript, `GET /lookup/users/2` over HTTP. `WITH (key = 'id')` is refused: write `PRIMARY KEY`.
 
 ### A merge table: `merge`
 
@@ -347,7 +347,7 @@ Some changes aren't possible, and the error says what to do instead:
 
 - A column's type can only widen: a smaller integer to a bigger one, `REAL` to `DOUBLE`, a `DECIMAL`
   to more digits.
-- `partition_by` can't change, because each file holds one partition.
+- `partition_by` can't change on a keyed table, since its newer rows shadow older ones file by file (an append table's can).
 - `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused while the table has rows, which would have no value for it. With a
   `DEFAULT` it is taken, and [the rows are written again with it](/pondra/sql/statements/#a-column-with-a-value-for-the-rows-there).
 
