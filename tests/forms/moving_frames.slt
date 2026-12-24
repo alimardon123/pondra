@@ -132,6 +132,17 @@ SELECT id, arg_max(s, x) OVER (PARTITION BY g), min_by(id, x) OVER (), arg_max_n
 11 s1 11 0 NULL s1 NULL
 12 s2 11 5 NULL NULL NULL
 
+# a list and a joined text go by their own window's order beside one that goes the other way
+query ITTTTI
+SELECT id, array_agg(x) OVER (PARTITION BY g ORDER BY id), string_agg(s, '') OVER (PARTITION BY g ORDER BY id), string_agg(s, '') OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), string_agg(s, '') OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), sum(id) OVER (PARTITION BY g ORDER BY id DESC) FROM mf WHERE id < 7 ORDER BY id
+----
+1 [5] s1 s1s3s5 s1s3s5 9
+2 [10] s2 s2s4s6 s2s4s6 12
+3 [5, 4] s1s3 s3s5 s1s3s5 8
+4 [10, 9] s2s4 s4s6 s2s4s6 10
+5 [5, 4, 3] s1s3s5 s5 s1s3s5 5
+6 [10, 9, 8] s2s4s6 s6 s2s4s6 6
+
 statement error 0A000 is the window's form
 SELECT arg_max(s, x) OVER (ORDER BY id) FROM mf
 

@@ -3947,7 +3947,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                             [] => String::new(),
                             by => format!("PARTITION BY {}", by.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
                         }),
-                        Some(_) => bail!("{n}(…) OVER (…): {window}"),
+                        Some(_) => return Err(crate::codes::coded("0A000", format!("{n}(…) OVER (…): {window}"))),
                     };
                     let once = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
                     ensure!(!once || a.len() == 2, "{n}(DISTINCT …, n): take the distinct rows in a subquery");

@@ -21,10 +21,14 @@ use std::sync::Arc;
 /// Aggregates left as they are: those that take rows back in every form, and are asked for by their type or by a frame's own step.
 const TAKE_BACK: [&str; 5] = ["avg", "count", "max", "min", "sum"];
 
-/// Whether `w` is an aggregate over a frame whose first row moves, not made a `Slides` yet.
+/// Aggregates that tell their rows in the frame's order. DataFusion runs a window backwards to save a sort (beside one that goes by
+/// the same key the other way), and lets these too: the list, or the text, came out backwards.
+const IN_TURN: [&str; 2] = ["array_agg", "string_agg"];
+
+/// Whether `w` is an aggregate over a frame whose first row moves, or one that goes by its rows' order, not made a `Slides` yet.
 pub(crate) fn moves(w: &WindowFunction) -> bool {
     let WindowFunctionDefinition::AggregateUDF(f) = &w.fun else { return false };
-    let stays = matches!(&w.params.window_frame.start_bound, WindowFrameBound::Preceding(n) if n.is_null());
+    let stays = matches!(&w.params.window_frame.start_bound, WindowFrameBound::Preceding(n) if n.is_null()) && !IN_TURN.contains(&f.name());
     !stays && !TAKE_BACK.contains(&f.name()) && !f.inner().is::<Slides>()
 }
 
@@ -36,7 +40,8 @@ pub(crate) fn sliding(mut w: WindowFunction) -> WindowFunction {
     w
 }
 
-/// An aggregate that answers over a moving frame: by its own way where it has one, else by `Folded`.
+/// An aggregate that answers over a moving frame: by its own way where it has one, else by `Folded`. One of `IN_TURN` never runs
+/// backwards.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Slides(AggregateUDF);
 
@@ -52,6 +57,7 @@ impl AggregateUDFImpl for Slides {
 
     fn reverse_expr(&self) -> ReversedUDAF {
         match self.0.reverse_udf() {
+            _ if IN_TURN.contains(&self.name()) => ReversedUDAF::NotSupported,
             ReversedUDAF::Reversed(f) => ReversedUDAF::Reversed(Arc::new(AggregateUDF::from(Slides(f.as_ref().clone())))),
             same => same,
         }
