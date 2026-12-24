@@ -6,11 +6,12 @@
 //! total of all the rows before it, a frame's sum is the difference of two. The aggregate then finishes them all at once, from
 //! the partial states it would merge from another node, so a sum past a BIGINT is refused in its own words. A max or a min of
 //! numbers, dates and moments keeps the values that may yet be a frame's (`Best`). Any other aggregate is DataFusion's own accumulator, given the same rows as DataFusion's window gives it (`Fold::Each`).
+use crate::answer::values_size;
 use crate::checked::unfiltered;
 use crate::order_keys::one_nan;
 use crate::packed_sort::{placed, places, Places};
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, Scalar};
-use datafusion::arrow::compute::{cast, SortOptions};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, Scalar, UInt32Array, UInt64Array};
+use datafusion::arrow::compute::{cast, take, SortOptions};
 use datafusion::arrow::compute::kernels::numeric::{add, sub};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Int64Type, Schema};
 use datafusion::common::{internal_err, Result, ScalarValue};
@@ -198,9 +199,9 @@ pub(crate) struct Frame {
 enum Fold {
     Exact(Exact),
     Best(Best),
-    /// The accumulator over the frame at hand, the arguments of the rows still to be added or taken out, each batch's with the
-    /// row it starts at, what the accumulator said last, and the values for the batch at hand.
-    Each { all: Option<Box<dyn Accumulator>>, rows: VecDeque<(u64, Vec<ArrayRef>)>, said: ScalarValue, out: Vec<ScalarValue> },
+    /// The accumulator over the frame at hand, the arguments of the rows still to be added or taken out, what the accumulator said
+    /// last, and the values for the batch at hand.
+    Each { all: Option<Box<dyn Accumulator>>, rows: VecDeque<Kept>, said: ScalarValue, out: Vec<ScalarValue> },
 }
 
 /// How many values and their sum before row `at`, before the next, and so on to the last taken in; the group's first row's, for a
@@ -260,7 +261,7 @@ impl Frame {
         let n = batch.num_rows();
         let args: Vec<ArrayRef> = self.plan.of.expressions().iter().map(|e| e.evaluate(batch)?.into_array(n)).collect::<Result<_>>()?;
         match &mut self.fold {
-            Fold::Each { rows, .. } => rows.push_back((at, args)),
+            Fold::Each { rows, .. } => rows.push_back(Kept::new(at, args, batch)),
             Fold::Best(best) => best.places.extend(best.key.of_values(&one_nan(&args[0]))?),
             Fold::Exact(exact) => {
                 let (mut count, mut sum) = *exact.before.back().unwrap_or(&(0, 0));
@@ -379,8 +380,9 @@ impl Frame {
         Ok(())
     }
 
-    /// The answers noted for a batch, now that all its rows have theirs, and lets go of the rows no frame still to come reads.
-    pub(crate) fn answers(&mut self) -> Result<ArrayRef> {
+    /// The answers noted for a batch, now that all its rows have theirs, up to row `next`, and lets go of the rows no frame still to
+    /// come reads.
+    pub(crate) fn answers(&mut self, next: u64) -> Result<ArrayRef> {
         let need = if matches!(self.plan.from, Edge::Group) { self.to } else { self.from };
         self.edges.pop_front();
         if self.plan.key.is_some() {
@@ -398,21 +400,19 @@ impl Frame {
                 Ok(placed(&best.of, best.picks.drain(..).map(|p| p.map(|p| if least { !p } else { p })))?)
             }
             Fold::Each { rows, out, .. } => {
-                while rows.front().is_some_and(|(at, args)| at + args.first().map_or(0, |a| a.len() as u64) <= need) {
-                    rows.pop_front();
-                }
+                let_go(rows, need, next)?;
                 ScalarValue::iter_to_array(std::mem::take(out))
             }
         }
     }
 
-    /// The bytes of the rows held.
-    pub(crate) fn size(&self) -> usize {
+    /// The bytes held beside those of the batches from row `queued` on.
+    pub(crate) fn size(&self, queued: u64) -> usize {
         let keys = self.keys.capacity() + self.edges.iter().flatten().map(Vec::capacity).sum::<usize>();
         keys * size_of::<i128>() + match &self.fold {
             Fold::Exact(exact) => exact.before.capacity() * size_of::<(i64, i128)>(),
             Fold::Best(best) => best.places.capacity() * size_of::<i128>() + best.stand.capacity() * size_of::<(u64, i128)>(),
-            Fold::Each { rows, .. } => rows.iter().flat_map(|(_, args)| args).map(crate::answer::values_size).sum(),
+            Fold::Each { rows, .. } => rows.iter().map(|k| k.bytes(queued)).sum(),
         }
     }
 }
@@ -443,18 +443,61 @@ impl Key {
     }
 }
 
+/// The columns a function reads of the rows from `at` on, which may stay when the batch they came with is answered, and their bytes:
+/// `all`, and `more`, those of the columns that aren't the batch's own.
+pub(crate) struct Kept {
+    pub(crate) at: u64,
+    pub(crate) columns: Vec<ArrayRef>,
+    all: usize,
+    more: usize,
+}
+
+impl Kept {
+    pub(crate) fn new(at: u64, columns: Vec<ArrayRef>, batch: &RecordBatch) -> Kept {
+        let sizes: Vec<(usize, bool)> = columns.iter().map(|c| (values_size(c), batch.columns().iter().any(|own| Arc::ptr_eq(own, c)))).collect();
+        let of = |theirs: bool| sizes.iter().filter(|(_, own)| theirs || !own).map(|(bytes, _)| bytes).sum();
+        Kept { at, all: of(true), more: of(false), columns }
+    }
+
+    /// The row after its last.
+    pub(crate) fn end(&self) -> u64 { self.at + self.columns.first().map_or(0, |c| c.len() as u64) }
+
+    /// What it adds to the bytes of the batches from row `queued` on.
+    pub(crate) fn bytes(&self, queued: u64) -> usize { if self.at < queued { self.all } else { self.more } }
+}
+
+/// Lets go of the rows before `need`, where the batches up to row `next` are answered. Of the oldest batch that stays, a few rows
+/// are copied out (the one row a `lag(x)` still reads), so that the others' strings go.
+pub(crate) fn let_go(kept: &mut VecDeque<Kept>, need: u64, next: u64) -> Result<()> {
+    while kept.front().is_some_and(|k| k.end() <= need) {
+        kept.pop_front();
+    }
+    if let Some(k) = kept.front_mut().filter(|k| k.at < need && k.end() <= next && (k.end() - need) * 4 <= k.end() - k.at) {
+        let rows = UInt64Array::from_iter_values(need - k.at..k.end() - k.at);
+        for c in &mut k.columns {
+            let few = take(c, &rows, None)?;
+            *c = match few.data_type() {
+                DataType::Utf8View => Arc::new(few.as_string_view().gc()),
+                DataType::BinaryView => Arc::new(few.as_binary_view().gc()),
+                _ => few,
+            };
+        }
+        (k.at, k.all) = (need, k.columns.iter().map(values_size).sum());
+    }
+    Ok(())
+}
+
 /// Hands `f` the arguments of rows `from..to`, a batch's part at a time.
-fn each_part(rows: &VecDeque<(u64, Vec<ArrayRef>)>, from: u64, to: u64, f: &mut dyn FnMut(&[ArrayRef]) -> Result<()>) -> Result<()> {
+fn each_part(rows: &VecDeque<Kept>, from: u64, to: u64, f: &mut dyn FnMut(&[ArrayRef]) -> Result<()>) -> Result<()> {
     if from >= to {
         return Ok(());
     }
-    for (at, args) in rows.range(rows.partition_point(|(at, _)| *at <= from).saturating_sub(1)..) {
-        let end = at + args.first().map_or(0, |a| a.len() as u64);
-        let (a, b) = (from.max(*at), to.min(end));
+    for k in rows.range(rows.partition_point(|k| k.at <= from).saturating_sub(1)..) {
+        let (a, b) = (from.max(k.at), to.min(k.end()));
         if a < b {
-            f(&args.iter().map(|x| x.slice((a - at) as usize, (b - a) as usize)).collect::<Vec<_>>())?;
+            f(&k.columns.iter().map(|x| x.slice((a - k.at) as usize, (b - a) as usize)).collect::<Vec<_>>())?;
         }
-        if end >= to {
+        if k.end() >= to {
             return Ok(());
         }
     }
@@ -484,6 +527,6 @@ pub(crate) fn repeated(values: ArrayRef, lens: &[usize]) -> Result<ArrayRef> {
     if lens.iter().all(|len| *len == 1) {
         return Ok(values);
     }
-    let rows = datafusion::arrow::array::UInt32Array::from_iter_values(lens.iter().enumerate().flat_map(|(i, len)| repeat_n(i as u32, *len)));
-    Ok(datafusion::arrow::compute::take(&values, &rows, None)?)
+    let rows = UInt32Array::from_iter_values(lens.iter().enumerate().flat_map(|(i, len)| repeat_n(i as u32, *len)));
+    Ok(take(&values, &rows, None)?)
 }

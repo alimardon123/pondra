@@ -12,7 +12,7 @@
 use crate::checked::window_flags;
 use crate::held::refusal;
 use crate::optimize::execs_up;
-use crate::window_frames::{repeated, Frame, Framed, Ties};
+use crate::window_frames::{let_go, repeated, Frame, Framed, Kept, Ties};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::compute::{interleave, partition};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
@@ -246,6 +246,7 @@ impl ExecutionPlan for ByBatchExec {
             look,
             peers: self.kinds.iter().any(|k| matches!(k, Kind::Framed(f) if f.to_peers())),
             queue: VecDeque::new(),
+            queued: 0,
             last: None,
             received: 0,
             group_at: 0,
@@ -279,12 +280,11 @@ async fn pull(mut input: SendableRecordBatchStream, mut run: Run) -> Result<Opti
     }
 }
 
-/// One function of the window: its kind, and for a lag or a lead the `x` arrays of the batches it may still read, each with the
-/// row it starts at, oldest first; for a `first_value`, the first `x` of the group the last batch was in; for an aggregate, its
+/// One function of the window: its kind, and for a lag or a lead the `x` arrays of the batches it may still read, oldest first; for a `first_value`, the first `x` of the group the last batch was in; for an aggregate, its
 /// frame.
 struct Slot {
     kind: Kind,
-    entries: VecDeque<(u64, ArrayRef)>,
+    entries: VecDeque<Kept>,
     kept: Option<ArrayRef>,
     frame: Option<Frame>,
 }
@@ -301,6 +301,7 @@ impl Slot {
 struct Pending {
     at: u64,
     batch: RecordBatch,
+    bytes: usize,
     xs: Vec<Option<ArrayRef>>,
     starts: Vec<usize>,
     ties: Vec<usize>,
@@ -331,6 +332,8 @@ struct Run {
     /// Whether an aggregate reads the peers of a batch's last row: its answer waits until the last of them has come.
     peers: bool,
     queue: VecDeque<Pending>,
+    /// The bytes of the batches in the queue.
+    queued: usize,
     /// The group and order keys of the last row taken in.
     last: Option<Vec<ScalarValue>>,
     /// The rows taken in.
@@ -373,13 +376,15 @@ impl Run {
             }
             if let (Kind::Shift { shift, .. }, Some(x)) = (&slot.kind, &x) {
                 if *shift != 0 {
-                    slot.entries.push_back((self.received, Arc::clone(x)));
+                    slot.entries.push_back(Kept::new(self.received, vec![Arc::clone(x)], &batch));
                 }
             }
             xs.push(x);
         }
         self.last = Some(last);
-        self.queue.push_back(Pending { at: self.received, xs, starts, ties: ties_at, batch });
+        let bytes = if self.reservation.is_some() { crate::answer::size(&batch) } else { 0 };
+        self.queued += bytes;
+        self.queue.push_back(Pending { at: self.received, bytes, xs, starts, ties: ties_at, batch });
         self.received += n as u64;
         self.reserve()
     }
@@ -403,6 +408,8 @@ impl Run {
     fn answer(&mut self, p: Pending) -> Result<RecordBatch> {
         let _timer = self.elapsed.timer();
         let (n, base) = (p.batch.num_rows(), p.at);
+        let end = base + n as u64;
+        self.queued -= p.bytes;
         let later = |at: fn(&Pending) -> &Vec<usize>| self.queue.iter().find_map(|q| at(q).first().map(|s| q.at + *s as u64)).unwrap_or(self.received);
         let (beyond, tied) = (later(|q| &q.starts), later(|q| &q.ties));
         let mut outs: Vec<Out> = self.slots.iter().map(|_| Out::default()).collect();
@@ -450,7 +457,7 @@ impl Run {
                 (Kind::Shift { shift: 0, .. }, Some(x)) => Arc::clone(x),
                 (Kind::Shift { default, .. }, _) => {
                     let fill = default.to_array()?;
-                    let arrays: Vec<&dyn Array> = slot.entries.iter().map(|(_, a)| a.as_ref()).chain(once(fill.as_ref())).collect();
+                    let arrays: Vec<&dyn Array> = slot.entries.iter().map(|k| k.columns[0].as_ref()).chain(once(fill.as_ref())).collect();
                     interleave(&arrays, &out.picks)?
                 }
                 (Kind::First(_), Some(x)) => {
@@ -458,7 +465,7 @@ impl Run {
                     interleave(&[kept.as_ref(), x.as_ref()], &out.picks)?
                 }
                 (Kind::Framed(_), _) => match &mut slot.frame {
-                    Some(frame) => repeated(frame.answers()?, &out.lens)?,
+                    Some(frame) => repeated(frame.answers(end)?, &out.lens)?,
                     None => return internal_err!("an aggregate's frame is missing"),
                 },
                 _ => return internal_err!("a window function's input is missing"),
@@ -468,11 +475,8 @@ impl Run {
                 slot.kept = Some(ScalarValue::try_from_array(x.as_ref(), at)?.to_array()?);
             }
             if let Kind::Shift { shift, .. } = &slot.kind {
-                // (an array no row still to come can reach: its last row plus the shift is behind the next row)
-                let next = (base + n as u64) as i128;
-                while slot.entries.front().is_some_and(|(at, a)| *at as i128 + a.len() as i128 + *shift as i128 <= next) {
-                    slot.entries.pop_front();
-                }
+                // (row `end`, the next to be answered, reads the one so many before it)
+                let_go(&mut slot.entries, (i128::from(end) - i128::from(*shift)).max(0) as u64, end)?;
             }
         }
         self.baseline.record_output(n);
@@ -483,10 +487,9 @@ impl Run {
     /// Sets the reservation to what the queue, the lags' arrays and the frames hold; where the pool refuses it, the statement is out of memory.
     fn reserve(&self) -> Result<()> {
         let Some(r) = &self.reservation else { return Ok(()) };
-        let queued: usize = self.queue.iter().map(|p| crate::answer::size(&p.batch)).sum();
-        let arrays: usize = self.slots.iter().flat_map(|s| s.entries.iter()).map(|(_, a)| crate::answer::values_size(a)).sum();
-        let frames: usize = self.slots.iter().filter_map(|s| s.frame.as_ref()).map(Frame::size).sum();
-        r.try_resize(queued + arrays + frames).map_err(|_| refusal(self.pool.as_ref(), false))
+        let queued = self.queue.front().map_or(self.received, |p| p.at);
+        let slot = |s: &Slot| s.entries.iter().map(|k| k.bytes(queued)).sum::<usize>() + s.frame.as_ref().map_or(0, |f| f.size(queued));
+        r.try_resize(self.queued + self.slots.iter().map(slot).sum::<usize>()).map_err(|_| refusal(self.pool.as_ref(), false))
     }
 }
 
@@ -507,14 +510,13 @@ fn shift_picks(slot: &Slot, out: &mut Out, shift: i64, (r0, r1): (u64, u64), (gb
 }
 
 /// Picks rows `from..to` from `entries`' arrays, each starting at its row: the array's index and the row in it.
-fn lookup(entries: &VecDeque<(u64, ArrayRef)>, from: u64, to: u64, picks: &mut Vec<(usize, usize)>) -> Result<()> {
+fn lookup(entries: &VecDeque<Kept>, from: u64, to: u64, picks: &mut Vec<(usize, usize)>) -> Result<()> {
     let mut at = from;
     while at < to {
-        let i = entries.partition_point(|(start, _)| *start <= at);
-        let held = i.checked_sub(1).and_then(|i| entries.get(i).map(|(start, arr)| (i, *start, arr.len() as u64)));
-        let Some((i, start, len)) = held.filter(|(_, start, len)| at < start + len) else { return internal_err!("a row's `x` is not held") };
-        let stop = (start + len).min(to);
-        picks.extend((at..stop).map(|t| (i, (t - start) as usize)));
+        let held = entries.partition_point(|k| k.at <= at).checked_sub(1).map(|i| (i, &entries[i]));
+        let Some((i, k)) = held.filter(|(_, k)| at < k.end()) else { return internal_err!("a row's `x` is not held") };
+        let stop = k.end().min(to);
+        picks.extend((at..stop).map(|t| (i, (t - k.at) as usize)));
         at = stop;
     }
     Ok(())
@@ -742,6 +744,26 @@ mod tests {
             let (_, by_batch) = same(sql, rows, batch, 1, None).await;
             assert!(!by_batch, "{sql}");
         }
+    }
+
+    /// A row is counted once while its batch waits for its answers, and of an answered batch only the rows a lag still reads stay.
+    #[test]
+    fn a_lag_keeps_the_rows_it_reads() {
+        let text: ArrayRef = Arc::new((0..1000).map(|i| Some(format!("{i:0100}"))).collect::<StringViewArray>());
+        let other: ArrayRef = Arc::new((0..1000).map(|i| Some(format!("{i:0200}"))).collect::<StringViewArray>());
+        let batch = RecordBatch::try_from_iter([("t", Arc::clone(&text))]).unwrap();
+        let size = crate::answer::size(&batch);
+        let kept = |x: &ArrayRef| Kept::new(5000, vec![Arc::clone(x)], &batch);
+        assert_eq!((kept(&text).bytes(5000), kept(&text).bytes(6000)), (0, size));
+        assert!(kept(&other).bytes(5000) > 200_000);
+        let mut all = VecDeque::from([Kept::new(4000, vec![Arc::clone(&text)], &batch), kept(&text)]);
+        let_go(&mut all, 5999, 5000).unwrap(); // (its batch is not answered: copying its rows would only add to it)
+        assert_eq!((all.len(), all[0].at), (1, 5000));
+        let_go(&mut all, 5500, 6000).unwrap();
+        assert_eq!(all[0].at, 5000);
+        let_go(&mut all, 5998, 6000).unwrap();
+        assert_eq!((all[0].at, all[0].end(), all[0].columns[0].as_ref()), (5998, 6000, text.slice(998, 2).as_ref()));
+        assert!(all[0].bytes(6000) < 300 && all[0].columns[0].get_array_memory_size() < 1000);
     }
 
     /// Four partitions, a unique order and an outer ORDER BY; a lead over a sort that spills in a small pool.
