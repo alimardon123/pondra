@@ -186,9 +186,9 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
         }
     }
     // (bound typed, a query runs here only, since the other members are sent its text: so only where it would run here
-    // anyway, `spread` "0", a lake of one node or a transaction; and where `point_first` looked its key up already, its names placed by
+    // anyway, `spread` "0" or a lake of one node; and where `point_first` looked its key up already, its names placed by
     // the session's search path or no path to place them by)
-    let here = || (how.spread == Some("0") || crate::txn::open() || app.members.nodes().len() < 2) && (how.placed || crate::path::current(&app.lake, &who.scope).is_none());
+    let here = || (how.spread == Some("0") || app.members.nodes().len() < 2) && (how.placed || crate::path::current(&app.lake, &who.scope).is_none());
     if let Some(params) = typed_params(&req, who.files).filter(|p| p.is_empty() || here()) {
         // (boxed: its 30 KB held inline was copied with every key lookup's future, which `point_first` answered)
         if let Some(ran) = Box::pin(one_statement(app, &req.sql, &params, &req.params, &how, &who, takes, as_sent)).await? {
@@ -242,7 +242,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
 /// A request's parameters as `one_statement` binds them: typed, in the plan (`engine::bound`, phase 6), where that answers
 /// as the script runner's binding them into the text does (`routines::bind_as`): one query, each `$name` it says sent with
 /// it, each placeholder an operand of a comparison (`routines::binds_typed`), each value a literal (`routines::typed`); and
-/// nothing that reads the text as bound (a session's DataFusion settings, a language's call, `getvariable`,
+/// nothing that reads the text as bound (a session's DataFusion settings, a transaction, a language's call, `getvariable`,
 /// the node's owner's files). None sent: none. None: bound into the text (`ran_body`), or the script runner's for several
 /// statements and a request with rows or frames of its own.
 fn typed_params(req: &Request, files: bool) -> Option<Vec<(String, datafusion::scalar::ScalarValue)>> {
@@ -252,7 +252,7 @@ fn typed_params(req: &Request, files: bool) -> Option<Vec<(String, datafusion::s
     if req.params.is_empty() {
         return Some(vec![]);
     }
-    if files || crate::set::any() || crate::languages::calls(&req.sql) || crate::vars::calls_getvariable(&req.sql) {
+    if files || crate::txn::open() || crate::set::any() || crate::languages::calls(&req.sql) || crate::vars::calls_getvariable(&req.sql) {
         return None;
     }
     let sent = single_statement(&req.sql)?;
@@ -331,7 +331,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
     };
     let plain = plain_statement(&one.text);
     let locks = crate::txn::may_lock(&one.text); // (outside a transaction it is one of its own: run as a statement in one is)
-    if !params.is_empty() && (!plain || crate::app::postgres_catalog(&one.text) || !routines::binds_typed(&one.text) || placeholders(&one.text) != placeholders(&sent)) {
+    if !params.is_empty() && (!plain || locks || crate::app::postgres_catalog(&one.text) || !routines::binds_typed(&one.text) || placeholders(&one.text) != placeholders(&sent)) {
         return Ok(None);
     }
     crate::query::mark("classified");
@@ -342,18 +342,17 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
         true => spanned(sql, &sent, places, e),
         false => e,
     };
-    // (the audit log and history keep it as it was sent, any values sent with it bound into its text, as the script
-    // runner keeps them)
-    let said = match params.is_empty() {
-        true => Cow::Borrowed(sent.as_str()),
-        false => match routines::bind(&sent, sent_params) {
-            Ok(said) => Cow::Owned(said),
-            Err(_) => return Ok(None), // (said by the script runner, which binds it so)
-        },
-    };
     if plain && !locks && !crate::txn::open() {
         crate::query::mark("request read and checked");
-        // (`query` boxed where made, as each layer that takes a future holds it)
+        // (the audit log and history keep it as it was sent, any values sent with it bound into its text, as the script
+        // runner keeps them; `query` boxed where made, as each layer that takes a future holds it)
+        let said = match params.is_empty() {
+            true => Cow::Borrowed(sent.as_str()),
+            false => match routines::bind(&sent, sent_params) {
+                Ok(said) => Cow::Owned(said),
+                Err(_) => return Ok(None), // (said by the script runner, which binds it so)
+            },
+        };
         let answer = audit::statement(app, who.by.as_ref(), &said, Box::pin(query_bound(app, &one, params, how, who.files, &who.scope, takes))).await;
         return answer.map(|a| Some(Ran::Plain(a))).map_err(place);
     }
@@ -361,13 +360,13 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
     if plain {
         // (a `dyn` future, as `routines::one_boxed` is: its locking read's and plan's drop glue made once, here)
         let read: futures::future::BoxFuture<'_, Result<Option<crate::answer::Answer>>> = Box::pin(async {
-            match crate::txn::locked_read(app, &one.text, sent_params, who).await? {
+            match crate::txn::locked_read(app, &one.text, &who).await? {
                 Some(rows) => Ok(Some(written(crate::app::cut(rows, who.scope.max_rows())?.0, takes, &app.lake, &who.scope)?.1)), // (`MAX_ROWS`: a door's answer, cut as a query's is)
-                None => query_bound(app, &one, params, how, who.files, &who.scope, takes).await,
+                None => query(app, &one, how, who.files, &who.scope, takes).await,
             }
         });
-        let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &said, read);
-        return crate::authored::sent(&said, read).await.map(|a| Some(Ran::Plain(a))).map_err(place);
+        let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), &sent, read);
+        return crate::authored::sent(&sent, read).await.map(|a| Some(Ran::Plain(a))).map_err(place);
     }
     // (from its first word, as a script's statement is: its leading comment is no part of what is audited and kept in
     // history; a read keeps it, as the plain path's does)

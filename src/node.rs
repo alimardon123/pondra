@@ -16769,7 +16769,7 @@ mod tests {
             for sql in ["SELECT * FROM kv WHERE id = 1 FOR UPDATE", "SELECT kv.id, kv.c FROM kv WHERE kv.id = 1 FOR UPDATE NOWAIT", "SELECT \"kv\".* FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1 FOR UPDATE"] {
                 let stmts = crate::parsed::once(sql).unwrap();
                 let datafusion::sql::sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!("{sql}: a query") };
-                let (p, key, _) = in_named(&app, "s", crate::txn::locked_key(&app.lake, crate::txn::locking_one(q).as_deref(), &Default::default(), "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
+                let (p, key, _) = in_named(&app, "s", crate::txn::locked_key(&app.lake, crate::txn::locking_one(q).as_deref(), "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
                 assert_eq!((p.table.as_str(), key), ("kv", vec!["1".to_string()]), "{sql}");
             }
             in_session(&app, "s", "ROLLBACK").await.unwrap();
@@ -22681,7 +22681,7 @@ mod tests {
                     match crate::write::parse(sql) {
                         _ if sql.is_empty() => Box::pin(crate::txn::as_one(&app, None, false, || async { anyhow::Ok(()) })).await.map(drop),
                         Some(stmt) => crate::write::on_node(&app, stmt, None, &node).await.map(drop),
-                        None => Box::pin(crate::txn::locked_read(&app, sql, &Default::default(), &who)).await.map(drop),
+                        None => Box::pin(crate::txn::locked_read(&app, sql, &who)).await.map(drop),
                     }
                 });
                 let e = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("txn-1".into())), Box::pin(run)).await.expect_err(sql);
