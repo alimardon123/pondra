@@ -890,6 +890,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::letter_case::register(ctx); // upper, lower and initcap: each letter on its own, as Postgres maps it
     ctx.register_udf(crate::div::udf()); // div(y, x): Postgres's whole quotient
     crate::radix::register(ctx); // pondra_whole_text(x): what `radix::WholeTexts` puts under a text's cast to an integer
+    crate::first_values::register(ctx); // first_value and last_value of each group, by packed keys (`arg_max`)
     crate::quantiles::register(ctx);
     ctx.register_udaf(crate::modes::mode()); // spark_mode(x): the most frequent value, `mode` of every door
     crate::duck_aggs::register(ctx);

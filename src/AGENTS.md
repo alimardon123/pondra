@@ -66,6 +66,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
           few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481);
           first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571);
+          first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
           windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
