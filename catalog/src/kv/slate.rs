@@ -488,7 +488,8 @@ impl Kv for Writer {
 
     async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> {
         // (a log that ends with this writer's fence, an empty file, gets the last commit's record again, as it is: the next one-off writer
-        // goes on from the log's last commit (`log_writer`'s seed), and the collector takes all before the fence)
+        // goes on from the log's last commit (`log_writer`'s seed), and the collector takes all before the fence. The caller holds the
+        // commit turn, so no commit lands between the read and the write, for the old record to go over)
         if self.wal.put.last() == self.fence {
             if let Some(record) = self.get("c", false).await? {
                 self.write(&[("c".to_string(), record)], &[]).await?;
@@ -1940,8 +1941,8 @@ mod tests {
         (0..size).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
     }
 
-    /// A log of `files` commits of `size` bytes each, none of them folded into the store: written by a writer that is left open, since
-    /// its close would flush the log into the store. The next open of the lake fences that writer out and replays the log. Its model.
+    /// A log of `files` commits of `size` bytes each, none of them folded into the store: written by a writer that is left open, as
+    /// one that crashed. The next open of the lake fences that writer out and replays the log. Its model.
     async fn unfolded_log(store: &Store, files: u64, size: usize) -> anyhow::Result<BTreeMap<String, Bytes>> {
         let w = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
         let mut want = BTreeMap::new();
