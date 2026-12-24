@@ -3104,7 +3104,8 @@ mod tests {
     }
 
     /// A part's slices, each read by itself and the last first, are the batches the part gives whole: the row ids of each, some
-    /// columns or all. A part with a dictionary, which its second batch reads too, is one slice, and one cut short is refused.
+    /// columns or all. A part with a dictionary, which its second batch reads too, is one slice, and one cut short is refused as
+    /// it is cut or read.
     #[test]
     fn a_parts_slices_are_read_each_by_itself() {
         let logged = crate::row_stamps::compact(&crate::row_stamps::stamp(&mixed(1003), 7 << 32).unwrap()).unwrap();
@@ -3121,7 +3122,8 @@ mod tests {
                 read.reverse();
                 assert_eq!(read.concat(), decode_part(part, only).unwrap());
             }
-            assert!(cut(part.slice(..part.len() / 2)).is_err(), "cut short");
+            let read = |part| cut(part)?.into_iter().map(|s| s.batches(None)?.collect::<Result<Vec<_>>>()).collect::<Result<Vec<_>>>();
+            assert!(read(part.slice(..part.len() / 2)).is_err(), "cut short");
         }
     }
 
