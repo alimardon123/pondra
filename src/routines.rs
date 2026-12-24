@@ -1169,14 +1169,12 @@ pub(crate) fn show(sql: &str) -> Option<String> {
             }
         });
     }
-    if let Some(q) = crate::set::show(sql) {
-        return Some(q); // (`SHOW search_path`, `SHOW application_name`: the session's)
-    }
     static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^\s*show\s+(user\s+functions|functions|procedures|tasks|materialized\s+views|views|schemas|databases|secrets|extensions|users|roles|grants)(?:\s+like\s+('(?:[^']|'')*'))?\s*;?\s*$").expect("a regex"));
     if let Some(q) = show_shares(sql) {
         return Some(q);
     }
-    let Some(m) = SHOW.captures(sql) else { return show_defined(sql) };
+    // (the lake's own first: `procedures` is a node's setting too; then `SHOW search_path`, `SHOW application_name`, a setting)
+    let Some(m) = SHOW.captures(sql) else { return crate::set::show(sql).or_else(|| show_defined(sql)) };
     let what = m[1].split_whitespace().map(str::to_lowercase).collect::<Vec<_>>().join(" ");
     let named = match what.as_str() { "schemas" => "schema_name", "databases" => "catalog_name", "grants" => "grantee", "functions" => "function_name", _ => "name" };
     let like = m.get(2).map(|l| format!(" AND {named} LIKE {}", l.as_str())).unwrap_or_default();
@@ -2172,6 +2170,9 @@ pub fn exact(col: &dyn datafusion::arrow::array::Array, i: usize) -> Result<Stri
     use datafusion::arrow::datatypes::DataType as T;
     use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
     let ty = col.data_type();
+    if *ty == T::Null {
+        return Ok("NULL".into()); // (of no type yet, `DECLARE $a`: an array of these says none of its values is null)
+    }
     let shown = || -> Result<String> { Ok(ArrayFormatter::try_new(col, &FormatOptions::default())?.value(i).to_string()) };
     let items = |items: datafusion::arrow::array::ArrayRef| -> Result<String> {
         Ok(format!("make_array({})", (0..items.len()).map(|j| exact(items.as_ref(), j)).collect::<Result<Vec<_>>>()?.join(", ")))

@@ -1,0 +1,16 @@
+# SHOW and a kind of object lists the lake's own, also where a setting has the kind's name (`procedures`, how many run at once).
+statement ok
+CREATE PROCEDURE sl_add($v BIGINT) LANGUAGE sql AS $$ SELECT $v + 1 $$
+
+query TTT
+SHOW PROCEDURES
+----
+sl_add sql v bigint
+
+query TTT
+SHOW PROCEDURES LIKE 'sl%'
+----
+sl_add sql v bigint
+
+statement error a generic secret has no SCOPE
+CREATE SECRET sl_secret (TYPE generic, KEY 'x', SCOPE 'https://example.com')

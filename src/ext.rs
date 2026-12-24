@@ -1778,6 +1778,7 @@ fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
     ensure!(t != "git" || scope.is_some(), "a git secret says where its token may go: SCOPE 'https://github.com/acme'");
     if let Some(s) = &scope {
         ensure!(!is_blob(s), crate::codes::coded("0A000", format!("{s}: a blob: URL is a browser tab's own file: only that tab's page reads it, so no secret's SCOPE may be one: give the secret a URL the node reaches")));
+        ensure!(!schemes.is_empty(), "a {t} secret has no SCOPE: it is sent to no URL by itself, what names it (a procedure's pondra.secret, a connection's or a channel's SECRET) reads its values");
         ensure!(scheme(s).is_some_and(|x| schemes.contains(&x)), "a {t} secret's SCOPE is a URL of {}", schemes.iter().map(|s| format!("{s}://")).collect::<Vec<_>>().join(" or "));
     }
     let (sealed, key) = seal_new(&serde_json::to_vec(&params)?)?;
