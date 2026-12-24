@@ -31,7 +31,20 @@ order of versions (`merge`, `order`) works its rows out as before, and writes th
 
 ## What it gives
 
-**MEASURED**
+The program before and after on 4 cores and 16 GB, one at a time, in turns. The table's rows are written, folded, merged and compacted; the CPU
+is the node's, all of it, and the peak is what the node holds.
+
+| | before | after |
+|---|---|---|
+| 8 million wide rows in four INSERTs: CPU | 114 s | 39 s |
+| The peak | 5.1 GB | 1.9 GB |
+| 3 million rows in twelve INSERTs, every key new: CPU | 21.5 and 22.5 s | 7.5 and 7.6 s |
+| The peak | 2.7 GB | 1.2 GB |
+| 3 million rows in fifteen, 200,000 keys written again each time: CPU | 15.2 and 15.3 s | 10.3 and 10.9 s |
+| The peak | 1.8 GB | 1.2 and 1.3 GB |
+| 3 million rows over a million keys, the table clustered by a time: CPU | 26.0 and 27.6 s | 11.9 and 12.6 s |
+| The peak | 2.5 GB | 1.8 and 2.0 GB |
+| The twelve INSERTs of new keys, while their folds run beside them | 5.2 and 5.3 s | 2.6 and 2.7 s |
 
 ## What was considered
 
