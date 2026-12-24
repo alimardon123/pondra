@@ -13939,11 +13939,11 @@ mod tests {
             ("INSERT INTO k VALUES (CAST('7' AS DOUBLE), 5)", &[("7", Some(5))]),
         ];
         const JSONS: &[Step] = &[
-            ("INSERT INTO k VALUES (CAST('1' AS JSONB), 10), (CAST('2' AS JSONB), 20)", &[("1", Some(10)), ("2", Some(20))]),
-            ("DELETE FROM k WHERE j = CAST('1' AS JSONB)", &[("1", None)]),
-            ("INSERT INTO k VALUES (CAST('1.0' AS JSONB), 30)", &[("1", Some(30))]),
-            ("UPDATE k SET v = 31 WHERE j = CAST('1' AS JSONB)", &[("1", Some(31))]),
-            ("INSERT INTO k VALUES (CAST('3' AS JSONB), 40)", &[("3", Some(40))]),
+            ("INSERT INTO k VALUES ('1', 10), ('2', 20)", &[("1", Some(10)), ("2", Some(20))]),
+            ("DELETE FROM k WHERE j = '1'", &[("1", None)]),
+            ("INSERT INTO k VALUES ('1.0', 30)", &[("1", Some(30))]),
+            ("UPDATE k SET v = 31 WHERE j = '1'", &[("1", Some(31))]),
+            ("INSERT INTO k VALUES ('3', 40)", &[("3", Some(40))]),
         ];
         // (the table, its steps, and whether it is clustered)
         let cases: [(&str, &[Step], bool); 4] = [
