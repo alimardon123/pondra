@@ -14,12 +14,10 @@ use crate::codes::coded;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StructArray};
 use datafusion::arrow::compute::{cast, concat_batches, filter_record_batch, interleave_record_batch};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::ScalarValue;
-use datafusion::dataframe::DataFrame;
 use datafusion::datasource::MemTable;
-use datafusion::logical_expr::Expr;
 use datafusion::prelude::{ident, lit, SessionContext};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -771,6 +769,7 @@ fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::arrow::datatypes::TimeUnit;
 
     /// A MATCH_RECOGNIZE view's texts as `matches::create` makes them: its written query ends with EMIT FINAL, which is put back
     /// after the edit, and its inner and outer queries are moved too.
