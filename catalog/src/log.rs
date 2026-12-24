@@ -920,7 +920,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
 /// Whether a flush a leaving node sends its leader is one nobody waits for (`Flush::later`): only its own lines, which are all for
 /// `pondra$` tables. A user's rows are never let go: their statement waits for their commit.
 fn later_ok(lake: &Lake, f: &Flush) -> bool {
-    lake.log.leaving.load(Ordering::Relaxed) && f.parts.iter().filter(|p| p.src.is_some()).all(|p| p.table.starts_with("pondra$"))
+    lake.log.leaving.load(Ordering::Relaxed) && f.parts.iter().all(|p| p.table.starts_with("pondra$"))
 }
 
 /// The leader's answer to a flush sent to it (`peers::commit`). One with `later` is queued and let go, and answered with no
