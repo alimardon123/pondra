@@ -2571,12 +2571,15 @@ pub fn rebase_file(f: &mut DataFile, id: &str) {
 /// new block when one runs out (or after a restart: ids are never reused). The log stamps a commit's
 /// rows with them (`log::commit`), and `sys.rs` says what they are.
 #[derive(Default)]
-pub struct Ids(std::sync::Mutex<Option<(u64, u64)>>); // (block, next n)
+pub struct Ids {
+    held: std::sync::Mutex<Option<(u64, u64)>>, // (block, next n)
+    asked: tokio::sync::Mutex<()>,              // held by who asks the leader for a block (`first`)
+}
 
 impl Ids {
     /// `rows` consecutive ids, if the block has them (else None: reserve a block first).
     pub fn take(&self, rows: u64) -> Option<i64> {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.held.lock().unwrap();
         let (block, next) = (*b)?;
         if next + rows > 1 << 32 {
             *b = None;
@@ -2586,7 +2589,25 @@ impl Ids {
         Some(((block << 32) + next) as i64)
     }
 
-    pub fn refill(&self, block: u64) { *self.0.lock().unwrap() = Some((block, 0)); }
+    pub fn refill(&self, block: u64) { *self.held.lock().unwrap() = Some((block, 0)); }
+
+    /// `rows` consecutive ids, of a new block that `block` reserves when this one hasn't them. Who comes while one is asked for waits
+    /// for it: its answer is a commit's time away, and a block of its own would be a commit more, after that one. Where it brought none,
+    /// each asks for itself.
+    pub async fn first(&self, rows: u64, block: impl AsyncFn() -> Result<u64>) -> Result<i64> {
+        let mut waited = false;
+        loop {
+            if let Some(first) = self.take(rows) {
+                return Ok(first);
+            }
+            let asks = self.asked.try_lock();
+            if asks.is_err() && !std::mem::replace(&mut waited, true) {
+                drop(self.asked.lock().await);
+                continue;
+            }
+            self.refill(block().await?);
+        }
+    }
 }
 
 /// How long a statement on a node that just started waits for it to hold what its leader had committed (`Lake::caught_up`).
@@ -6449,6 +6470,28 @@ pub(crate) mod tests {
     use super::*;
     use object_store::local::LocalFileSystem;
     use pondra_platform::folders::Local;
+
+    /// Rows that come while a block of ids is asked for take theirs from that block: one ask, not one each. Where the ask fails, each
+    /// asks for itself.
+    #[tokio::test]
+    async fn rows_wait_for_the_block_of_ids_already_asked_for() -> Result<()> {
+        let (ids, asked, up) = (Ids::default(), std::cell::Cell::new(0), std::cell::Cell::new(true));
+        let block = async || {
+            asked.set(asked.get() + 1);
+            let n = asked.get();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if up.get() { Ok(n) } else { bail!("no leader") }
+        };
+        let (none, three, two) = tokio::join!(ids.first(0, &block), ids.first(3, &block), ids.first(2, &block));
+        let mut firsts = [none?, three?, two?].map(|id| id - (1 << 32));
+        firsts.sort_unstable();
+        assert!(asked.get() == 1 && (firsts == [0, 0, 2] || firsts == [0, 0, 3]), "{} asks, {firsts:?}", asked.get());
+        up.set(false);
+        let ids = Ids::default();
+        let (a, b) = tokio::join!(ids.first(1, &block), ids.first(1, &block));
+        assert!(a.is_err() && b.is_err() && asked.get() == 3, "each asks for itself");
+        Ok(())
+    }
 
     /// A leader on its log that wrote its snapshot, and has opened the store since (`followed`), writes another as it stops, though it
     /// committed nothing in between: the log then ends with a commit, not with the store's empty file, so the next one goes on from the log.

@@ -675,17 +675,14 @@ fn reserved(o: Outcome) -> Result<Reserved> {
 }
 
 /// `rows` new row ids for rows this process stamps (a new block from `to` when its own runs out: a leader's own costs no
-/// commit, `Sequencer::block`).
+/// commit, `Sequencer::block`). For no rows it only asks for a block where none is held, so that the rows to come find one: a guest
+/// that follows its leader in a bucket asks as it starts (`Node::start`), and the block's commit goes in beside its statement.
 pub async fn ids(lake: &Lake, to: &To, rows: u64) -> Result<i64> {
-    loop {
-        if let Some(first) = lake.ids.take(rows) {
-            return Ok(first);
-        }
-        lake.ids.refill(match to {
-            To::Local(seq) => seq.block().await?,
-            To::Leader(..) => to.block().await?,
-        });
-    }
+    let block = async || match to {
+        To::Local(seq) => seq.block().await,
+        To::Leader(..) => to.block().await,
+    };
+    lake.ids.first(rows, block).await
 }
 
 /// Every row of these appends with its `_row_id`, as they go into the log (`sys.rs`).
@@ -933,19 +930,6 @@ pub async fn answer_flush(seq: &Sequencer, f: Flush) -> Result<Outcome> {
     let parts = f.parts.len();
     seq.enqueue(f).await?.unawaited();
     Ok(Outcome::Acks(vec![Ack::default(); parts]))
-}
-
-/// Asks for a block of row ids when the lake holds none (`Node::start`, for a guest that follows its leader in a bucket): its
-/// commit then goes in beside the guest's statement, not at its end (`ids`). A block already held is left as it is.
-pub async fn ready_ids(lake: &Lake, to: &To) -> Result<()> {
-    if lake.ids.take(0).is_some() {
-        return Ok(()); // (taking no rows only looks)
-    }
-    lake.ids.refill(match to {
-        To::Local(seq) => seq.block().await?,
-        To::Leader(..) => to.block().await?,
-    });
-    Ok(())
 }
 
 /// What rows for a table another format keeps are answered (I9d: its rows never go through Pondra's log).

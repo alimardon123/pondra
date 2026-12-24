@@ -673,7 +673,7 @@ impl Node {
                     if leaving {
                         // (its lines each need a block of row ids, which the leader gives by a commit: asked for now, beside its statement)
                         let (ids, to) = (lake.clone(), crate::log::To::leader(&lake, cluster.leader().addr.clone()));
-                        here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { let _ = crate::log::ready_ids(&ids, &to).await; });
+                        here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { let _ = crate::log::ids(&ids, &to, 0).await; });
                     }
                 }
             }

@@ -18,7 +18,8 @@ requests, mostly one after another, to follow the server's stream from there. Th
 2. **What was opened beside the look for a server is kept** (`Beside::keep`): it was thrown away once a server was found.
 3. **Nobody waits for a guest's own lines.** A guest that stops sends its history and audit lines to its server as `later` (`Flush::later`, `Kept::leaving`): the server answers once they are queued. They were
    never waited for by a statement's answer, only by the program's end. A user's rows are never sent so: a flush with one row for another table waits for its commit (`later_ok`).
-4. **The block of row ids those lines need is asked for beside the statement** (`log::ready_ids`), not after it.
+4. **The block of row ids those lines need is asked for beside the statement** (`log::ids` for no rows), not after it, and rows that come before its answer wait for that one (`Ids::first`)
+   where they asked for a block of their own.
 
 ## What was weighed
 
