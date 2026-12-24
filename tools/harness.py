@@ -2938,6 +2938,18 @@ def serverless_guest(port):
     checks["k 100 one-off writes on a lake no node serves: none waits on the catalog (each under 5 s), the log stays within 64 segments, the rows all there"] = \
         failed == 0 and slowest < 5 and behind is not None and behind <= 66 and shown(out14, 40)
 
+    # l. a branch of that lake, made, refreshed and written by programs that lead its base: the branch's own leader, started for the
+    # moment, can't ask such a program for anything (it waited for it to end, as the program waited for it, for ever)
+    named = subprocess.run([BIN, "sql", "--dir", solo, "--format", "csv", "SELECT current_database() AS d"], capture_output=True, text=True, timeout=120).stdout.split()[-1]
+    LAKES.append(f"{solo}-dev")
+    solo_run(f"CREATE DATABASE solo_dev LOCATION '{solo}-dev' CLONE \"{named}\"")
+    solo_run("INSERT INTO k VALUES (1000, 'new')")
+    try:
+        rc15, out15 = solo_run("ALTER DATABASE solo_dev REFRESH; INSERT INTO solo_dev.public.k VALUES (1001, 'its own'); SELECT count(*) AS n FROM solo_dev.public.k")
+    except subprocess.TimeoutExpired:
+        rc15, out15 = "no end in 300 s", ""
+    checks["l a branch refreshed with no server by a program that leads its base, written and read in the same script"] = rc15 == 0 and shown(out15, 42)
+
     # h. `--dir :memory:`: a lake held in the process's memory for its statements, as DuckDB's `:memory:` is: they answer,
     # and nothing is written where it ran
     there = tempfile.mkdtemp(prefix="pondra-memory-")
