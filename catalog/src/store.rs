@@ -5667,7 +5667,7 @@ impl Catalog {
             };
             let mut s = self.snapshotted.lock().unwrap();
             s.last = Some((held, term));
-            s.wait = SNAPSHOT_WAIT.max(tried.elapsed() * 20); // (a twentieth of the time at most goes into snapshots)
+            s.wait = SNAPSHOT_WAIT.max(tried.elapsed() * 5); // (a fifth of the time at most goes into snapshots)
             Ok(())
         }))
     }
