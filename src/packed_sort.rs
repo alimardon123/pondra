@@ -19,7 +19,7 @@ use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Sc
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Result, Statistics};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{Distribution, LexOrdering, PhysicalExpr, PhysicalSortExpr};
@@ -137,7 +137,8 @@ impl ExecutionPlan for PackedSortExec {
                     continue;
                 }
                 let told = held.take(batch)?;
-                let refused = memory.try_resize(held.bytes + held.rows * size_of::<u128>()).is_err();
+                // (twice that, as DataFusion's sort asks for: half of what a sort may have is left for the steps above it)
+                let refused = memory.try_resize(2 * (held.bytes + held.rows * size_of::<u128>())).is_err();
                 if refused || !told {
                     let (sort, rows) = by_merging(keys, shape, held.batches, input, memory, refused, &ctx)?;
                     others.lock().unwrap().push(sort);
@@ -183,8 +184,9 @@ impl ExecutionPlan for PackedSortExec {
 
 /// `held` and then `input`, sorted by `keys` as DataFusion does it: runs that are merged, and spilled where the memory is
 /// refused. With its step, which tells what it spilled. `memory` is what the rows held take: where more was `refused` the sort
-/// has it as its own till its last row is out. Beside the statement's others, whose merges take what is free, it might not get
-/// its first batch's.
+/// has it as its own. Beside the statement's others, whose merges take what is free, it might not get its first batch's. What
+/// it no longer uses is given back as its rows go out: the merge of what it spilled takes little, and the steps above it (a file
+/// being written) need the rest.
 pub(crate) fn by_merging(
     keys: LexOrdering, shape: SchemaRef, held: Vec<RecordBatch>, input: SendableRecordBatchStream, memory: MemoryReservation, refused: bool, ctx: &Arc<TaskContext>,
 ) -> Result<(Arc<dyn ExecutionPlan>, futures::stream::BoxStream<'static, Result<RecordBatch>>)> {
@@ -197,8 +199,13 @@ pub(crate) fn by_merging(
         memory.resize(bytes);
         let rows = futures::stream::iter(held.into_iter().map(Ok)).chain(input).map_ok(crate::answer::compact); // (a batch's own rows alone: the sort counts what they hold on to)
         let sorted = over(Box::pin(RecordBatchStreamAdapter::new(shape, rows)));
-        let rows = sorted.execute(0, with_its_own(ctx, bytes)?)?;
-        return Ok((sorted, rows.inspect(move |_| _ = &memory).boxed()));
+        let own: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
+        let rows = sorted.execute(0, with_its_own(ctx, &own, bytes)?)?;
+        let given_back = rows.inspect(move |_| {
+            let used = own.reserved();
+            memory.resize(memory.size().min(used + used / 4 + LEAST)); // (a batch read back may be larger than the one before it)
+        });
+        return Ok((sorted, given_back.boxed()));
     }
     let mut left = total;
     let handed = held.into_iter().zip(sizes).map(move |(batch, size)| {
@@ -211,9 +218,9 @@ pub(crate) fn by_merging(
     Ok((sorted, rows.boxed()))
 }
 
-/// `ctx` with `bytes` of memory of its own, which its caller has reserved.
-fn with_its_own(ctx: &TaskContext, bytes: usize) -> Result<Arc<TaskContext>> {
-    let runtime = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env()).with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes))).build_arc()?;
+/// `ctx` with memory of its own: `own`, of `bytes` that its caller has reserved.
+fn with_its_own(ctx: &TaskContext, own: &Arc<dyn MemoryPool>, bytes: usize) -> Result<Arc<TaskContext>> {
+    let runtime = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env()).with_memory_pool(Arc::clone(own)).build_arc()?;
     let config = ctx.session_config().clone().with_sort_spill_reservation_bytes(bytes / 4);
     let (scalar, higher, aggregate, window) = (ctx.scalar_functions().clone(), ctx.higher_order_functions().clone(), ctx.aggregate_functions().clone(), ctx.window_functions().clone());
     Ok(Arc::new(TaskContext::new(ctx.task_id(), ctx.session_id(), config, scalar, higher, aggregate, window, runtime)))
@@ -357,11 +364,16 @@ impl Held {
     /// How many bits a row takes.
     fn width(&self) -> u32 { self.by.iter().map(Key::bits).sum::<u32>() + self.at().0 + self.at().1 }
 
-    /// The runs its rows' numbers are dealt into: empty, with room for an even share and an eighth.
+    /// The runs its rows' numbers are dealt into: empty, with room for an even share and an eighth. The last ones get no row where
+    /// the first key's places don't fill its bits.
     fn runs(&self) -> Vec<Vec<u128>> {
         let deal = runs_of(self.rows);
-        let room = (self.rows >> deal) + (self.rows >> (deal + 3));
-        (0..1 << deal).map(|_| Vec::with_capacity(room)).collect()
+        let met = self.by.iter().find(|k| k.bits() > 0).map_or(1, |k| {
+            let places = u128::from(k.span()) + u128::from(k.nulls) + 1;
+            (places << deal).div_ceil(1 << k.bits()) as usize
+        });
+        let share = self.rows / met;
+        (0..1 << deal).map(|n| Vec::with_capacity(if n < met { share + share / 8 } else { 0 })).collect()
     }
 
     /// Writes the numbers of batch `n`'s rows, each into the run its first bits say.
@@ -748,6 +760,36 @@ mod tests {
         assert_eq!(packed.others.lock().unwrap().len(), 1, "one sort");
         let spills = packed.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
         assert!(spills > 0, "no spill was counted");
+    }
+
+    /// However many rows a sort holds or spills, once its rows go out about half of what it may have is free for the steps above it.
+    #[tokio::test]
+    async fn a_sort_leaves_room_for_the_steps_above() {
+        let mut spilled = vec![];
+        for n in [30_000, 60_000, 90_000, 120_000, 200_000, 400_000] {
+            let mut s: u64 = 0x5851_f42d_4c95_7f2d;
+            let k = Arc::new(Int64Array::from_iter_values((0..n).map(|_| (xorshift(&mut s) % 100_000) as i64))) as ArrayRef;
+            let v = Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef;
+            let batches = (0..n as usize).step_by(8192).map(|at| {
+                let rows = UInt32Array::from_iter_values(at as u32..(n as u32).min(at as u32 + 8192));
+                let taken = |a: &ArrayRef| datafusion::arrow::compute::take(a, &rows, None).unwrap();
+                RecordBatch::try_from_iter([("k", taken(&k)), ("v", taken(&v))]).unwrap()
+            });
+            let input = source(batches.collect());
+            let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(FairSpillPool::new(8 << 20))).build_arc().unwrap();
+            let ctx = crate::engine::session(SessionConfig::new().with_sort_spill_reservation_bytes(1 << 20), Arc::clone(&runtime)).task_ctx();
+            let packed = PackedSortExec::new(sort_of(&input, &[("k", ASC)]));
+            let mut rows = packed.execute(0, ctx).unwrap();
+            let (mut got, mut most) = (0, 0);
+            while let Some(batch) = rows.next().await {
+                got += batch.unwrap().num_rows() as i64;
+                most = most.max(runtime.memory_pool.reserved());
+            }
+            assert_eq!(got, n);
+            assert!(most <= 5 << 20, "{n} rows: {most} bytes of 8 MB held");
+            spilled.push(packed.metrics().and_then(|m| m.spill_count()).unwrap_or(0) > 0);
+        }
+        assert_eq!((spilled[0], spilled[5]), (false, true), "{spilled:?}");
     }
 
     #[test]
