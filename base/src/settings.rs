@@ -384,7 +384,7 @@ pub const CORE: &[Setting] = &[
     // durable acks alone: `set::durable`)
     node("PONDRA_ACK", Text, No).session().only(&["durable"], "22023", "a session may ask for durable acks alone, each write acknowledged once it is in the bucket (SET ack = 'durable'); RESET ack leaves it to the node's --ack")
         .on(Topic::SetByPondra, r#"set by `pondra serve`, from `--ack` (`auto` by default): when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag. A session may ask for durable acks alone: `SET ack = 'durable'`"#),
-    node("PONDRA_ADMIN_TOKEN", Secret, No).flag("write-token", "")
+    node("PONDRA_ADMIN_TOKEN", Secret, No).flag("write-token", "The token that does everything; a node shows it to the others (also PONDRA_ADMIN_TOKEN).")
         .on(Topic::Access, r#"the admin token, when `--admin-token` is not given. A node also sends it when it calls other nodes. With no `PONDRA_SECRET_KEY`, it is the master key too, so every node needs the same one"#),
     node("PONDRA_ADMIN_TOKEN_PREVIOUS", Secret, No)
         .on(Topic::Access, r#"the admin token before it changed, while it is the master key: what it sealed still opens, and the leader rewraps it with the new one when it starts"#),
@@ -408,8 +408,8 @@ pub const CORE: &[Setting] = &[
         objects (default: <temp dir>/pondra-cache-<uid>, the user's own).")
         .on(Topic::Memory, r#"where a node keeps its local SSD copy of a lake's recent objects, what a shuffle spills, and a follower's copy of the log while acks are replicated. The same as `--cache-dir`"#)
         .says_default(r#"`<temp dir>/pondra-cache-<uid>` (0700, the node's user's alone)"#),
-    node("PONDRA_CACHE_GB", Gb, No).flag("cache-dir", "Cap on that SSD tier in GB (0 turns it off; default: the disk's room, up to 80% of \
-        the disk, given back to spills as they grow).")
+    node("PONDRA_CACHE_GB", Gb, No).flag("cache-dir", "Cap on that SSD tier in GB (0 turns it off; default: with a folder of its own (`--cache-dir`), the \
+        disk's room, up to 80% of the disk, given back to spills as they grow; else a quarter of the disk's free room, 20 GB at most).")
         .on(Topic::Memory, r#"the size of that SSD copy. Set, it caps it. `0` turns it off. The same as `--cache-gb`"#)
         .says_default(r#"with its own `PONDRA_CACHE_DIR` (the Docker image sets one), the disk's room, up to 80% of the disk, given back to spills as they grow; without one, or in a program's own process (`connect()`), a quarter of the disk's free room, 20 GB at most"#),
     node("PONDRA_CHANGELOG_SECS", Secs, Is("0")).flag("retain-secs", "Keep the log this many seconds as a change feed: \
@@ -476,7 +476,7 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Housekeeping, r#"how many days a file's versions are kept (its newest always is)"#),
     node("PONDRA_FOLLOW_DRAIN_SECS", Secs, Is("300"))
         .on(Topic::Stopping, r#"how long a node whose leader changed, and that follows the new one, lets the requests and spread parts it is running answer before it restarts, as soon as they have; new ones go to other nodes meanwhile. `0`: it restarts as a node that claimed the term does (`PONDRA_REJOIN_DRAIN_SECS`)"#),
-    node("PONDRA_FSYNC", Bool, No).flag("replicas", "With `--ack replicated`: followers flush each copy to disk before acknowledging \
+    node("PONDRA_FSYNC", Bool, No).flag("replicas", "With `--ack replicated` (or `auto` in a lake of 3 or more nodes): followers flush each copy to disk before acknowledging \
         it, so an acked write survives a power loss of the follower too (costs a disk flush per change).")
         .on(Topic::Housekeeping, r#"with `--ack replicated` (or `auto` in a lake of 3 or more nodes): followers flush each copy to disk before acknowledging it, so an acknowledged write survives a power loss of a follower too. The same as `--fsync`"#)
         .says_default(r#"off"#),
@@ -580,7 +580,8 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Memory, r#"how long a query waits for its turn. Past it, it is refused with SQLSTATE `53300`: try again, or ask another node"#),
     node("PONDRA_READ_TOKEN", Secret, No).flag("flight", "Access tokens (also PONDRA_READ_TOKEN, PONDRA_WRITE_TOKEN, \
         PONDRA_ADMIN_TOKEN): reading needs any, writing rows write or admin, tables/views/tasks admin. Give every node the same \
-        ones; none set = no checks.")
+        ones. None set: a node only this machine can reach (127.0.0.1) asks no one to sign in, and any other makes the lake's first user and \
+        prints its token.")
         .on(Topic::Access, r#"the read token, when `--read-token` is not given. Reading needs any token"#),
     node("PONDRA_REJOIN_DRAIN_SECS", Secs, Is("10"))
         .on(Topic::Stopping, r#"how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. A node that only follows a newer leader waits `PONDRA_FOLLOW_DRAIN_SECS` instead. `0`: it restarts at once"#),
@@ -648,7 +649,7 @@ pub const CORE: &[Setting] = &[
         and its key. Plain connections are then taken only from this machine (PONDRA_TLS=optional: from anywhere), and nodes call \
         each other over HTTPS.")
         .on(Topic::Access, r#"a PEM certificate and its key, when `--tls-cert` and `--tls-key` are not given: every door takes [TLS](/pondra/guides/security/#tls), and nodes call each other over HTTPS"#),
-    node("PONDRA_TLS_KEY", Path, No).flag("tls-cert", "")
+    node("PONDRA_TLS_KEY", Path, No).flag("tls-cert", "The PEM key of `--tls-cert`'s certificate (also PONDRA_TLS_KEY).")
         .on(Topic::Access, r#"the PEM key of `PONDRA_TLS_CERT`'s certificate, when `--tls-key` is not given"#),
     node("PONDRA_TRACE_COMMIT", Switch, No)
         .on(Topic::Debugging, r#"`1`: where the leader's commits spend their time, each stage's p50 and p95 once a minute on stderr"#),
@@ -683,7 +684,7 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Python, r#"a Python worker that has grown past this many MB is stopped after its job. It also governs a session's Python: past it, the session's next cell starts empty, and a notice says so"#),
     node("PONDRA_WORKER_START_SECS", Secs, Is("60"))
         .on(Topic::Finding, r#"how long a new Python worker has to start and answer. Past it, the error says so, with what the worker printed"#),
-    node("PONDRA_WRITE_TOKEN", Secret, No).flag("read-token", "")
+    node("PONDRA_WRITE_TOKEN", Secret, No).flag("read-token", "The token that reads and writes rows (also PONDRA_WRITE_TOKEN).")
         .on(Topic::Access, r#"the write token, when `--write-token` is not given"#),
     command("PONDRA_BROWSER", Text, No)
         .on(Topic::Projects, r#"the program `pondra login` opens its sign-in page with, given the address: a browser of your choice. The address is printed too, to open by hand in a browser on this machine (the sign-in comes back to `127.0.0.1`)"#)

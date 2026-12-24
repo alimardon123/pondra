@@ -71,7 +71,7 @@ Options:
           Lakes on object storage: where this node keeps its local SSD copy of recent objects (default: <temp dir>/pondra-cache-<uid>, the user's own)
 
       --cache-gb <CACHE_GB>
-          Cap on that SSD tier in GB (0 turns it off; default: the disk's room, up to 80% of the disk, given back to spills as they grow)
+          Cap on that SSD tier in GB (0 turns it off; default: with a folder of its own (`--cache-dir`), the disk's room, up to 80% of the disk, given back to spills as they grow; else a quarter of the disk's free room, 20 GB at most)
 
       --ack <ACK>
           When a write is acknowledged. `durable`: once it is in the bucket (one object-store write: a millisecond on local disk, 100s of ms on S3 or R2). `replicated`: once `--replicas` nodes hold it — the leader in memory, followers on local disk — which takes milliseconds on any storage; it reaches the bucket a moment later, and is lost only if every node holding it dies before then. `auto`: replicated once the lake has 3 or more nodes, durable until then. `SHOW ack` says which holds now. Give every node the same setting (any of them may lead)
@@ -85,7 +85,7 @@ Options:
           [default: 2]
 
       --fsync
-          With `--ack replicated`: followers flush each copy to disk before acknowledging it, so an acked write survives a power loss of the follower too (costs a disk flush per change)
+          With `--ack replicated` (or `auto` in a lake of 3 or more nodes): followers flush each copy to disk before acknowledging it, so an acked write survives a power loss of the follower too (costs a disk flush per change)
 
       --publish <PUBLISH>
           Open formats new tables are also published in, for engines that don't know Pondra: `delta`, `iceberg` or `delta,iceberg` (default: none; Pondra and `pondra sql` read the lake natively, fresher). Per table: `"publish"` when creating it
@@ -115,19 +115,19 @@ Options:
           Also speak Arrow Flight and Flight SQL here (e.g. 0.0.0.0:8815): ADBC, JDBC and pyarrow clients, Arrow in and out; a table's log as a columnar stream
 
       --read-token <READ_TOKEN>
-          Access tokens (also PONDRA_READ_TOKEN, PONDRA_WRITE_TOKEN, PONDRA_ADMIN_TOKEN): reading needs any, writing rows write or admin, tables/views/tasks admin. Give every node the same ones; none set = no checks
+          Access tokens (also PONDRA_READ_TOKEN, PONDRA_WRITE_TOKEN, PONDRA_ADMIN_TOKEN): reading needs any, writing rows write or admin, tables/views/tasks admin. Give every node the same ones. None set: a node only this machine can reach (127.0.0.1) asks no one to sign in, and any other makes the lake's first user and prints its token
 
       --write-token <WRITE_TOKEN>
-          
+          The token that reads and writes rows (also PONDRA_WRITE_TOKEN)
 
       --admin-token <ADMIN_TOKEN>
-          
+          The token that does everything; a node shows it to the others (also PONDRA_ADMIN_TOKEN)
 
       --tls-cert <TLS_CERT>
           TLS on every door (also PONDRA_TLS_CERT, PONDRA_TLS_KEY): a PEM certificate and its key. Plain connections are then taken only from this machine (PONDRA_TLS=optional: from anywhere), and nodes call each other over HTTPS
 
       --tls-key <TLS_KEY>
-          
+          The PEM key of `--tls-cert`'s certificate (also PONDRA_TLS_KEY)
 
       --tls-ca <TLS_CA>
           The authority that signs the nodes' certificates (also PONDRA_TLS_CA): nodes show theirs to each other (mutual TLS), and the nodes' key is taken only with one
