@@ -225,6 +225,41 @@ mod tests {
         assert!(left.iter().all(|o| !o.location.as_ref().ends_with(".ddl-once")), "withdrawn: {left:?}");
     }
 
+    /// A write to another lake whose leader takes it and never answers ends once that leader's term is over: it may be in, so it
+    /// isn't left in the inbox too, for the next leader to do again. (It waited for as long as the connection stood.)
+    #[tokio::test(start_paused = true)]
+    async fn a_write_whose_leader_goes_silent_ends_and_is_sent_once() {
+        use crate::calls::{Call, Dial, Reply};
+        use crate::node_state::{Given, NodeState};
+        /// The leader of the lake at the URL: it lets its term go with the write in its hands, and says nothing.
+        struct Silent(String, std::sync::atomic::AtomicUsize);
+        impl Dial for Silent {
+            fn url(&self, to: &str) -> String { to.into() }
+            fn unreached(&self, _: &anyhow::Error) -> bool { false }
+            fn unsent(&self, _: &anyhow::Error) -> bool { false }
+            fn call<'a>(&'a self, node: &'a NodeState, _: &'a str, _: Call) -> futures::future::BoxFuture<'a, Result<Reply>> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    crate::terms::step_down(&crate::memory_lake::store(&self.0), 1, &node.claims, None).await;
+                    std::future::pending().await
+                })
+            }
+        }
+        for (job, code) in [(crate::log::auto_job(), "40003"), ("nightly-7".to_string(), "08006")] {
+            let url = format!("memory://silent-{}", uuid::Uuid::new_v4().simple());
+            let leader = Arc::new(Silent(url.clone(), Default::default()));
+            let given = Given { dial: Some(leader.clone()), ..Default::default() };
+            let (store, node) = (crate::memory_lake::store(&url), NodeState::claiming(crate::lifecycle::unhosted(), crate::settings::Values::now(), Default::default(), &given));
+            crate::terms::claim(&store, 1, "elsewhere:7000", node.at(&url)).await.unwrap().expect("the lake's first term");
+            crate::terms::mark_alive(&store, 1).await.unwrap();
+            let r = Request::Ddl(crate::ddl::Ddl::DropSchema { name: "s".into(), if_exists: false, cascade: false }, Some(job), None);
+            let e = tokio::time::timeout(Duration::from_secs(60), crate::write::send(&url, r, &node)).await.expect("the write ends").unwrap_err();
+            assert_eq!((crate::codes::of(&e), leader.1.load(std::sync::atomic::Ordering::SeqCst)), (code, 1), "{e:#}");
+            assert!(format!("{e:#}").contains("elsewhere:7000"), "{e:#}");
+            assert!(empty(&store).await, "nothing is left for the next leader to do again");
+        }
+    }
+
     #[test]
     fn a_refusal_through_the_inbox_keeps_the_leaders_code() {
         // (a guest's write through the bucket was refused XX000 whatever the leader said: a CHECK, a conflict to retry)

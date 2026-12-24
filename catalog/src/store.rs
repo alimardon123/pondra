@@ -2636,7 +2636,7 @@ pub struct Lake {
     pub store: Store,
     pub cat: Catalog,
     pub hwm: watch::Sender<u64>, // the last committed segment this node knows of
-    pub backlog: std::sync::atomic::AtomicU64, // leader: rows in the log not yet tiered (all tables)
+    pub backlog: crate::log::Backlog, // leader: rows in the log not yet tiered (all tables)
     pub rt: Arc<RuntimeEnv>,         // shared by all queries: object store registry + Parquet metadata cache
     tail: Arc<TailCell>, // decoded log rows
     kept: (Arc<Footers>, Arc<FileStatistics>), // DataFusion's caches of Parquet footers and of files' statistics (`rt`'s)

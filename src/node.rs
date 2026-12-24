@@ -12032,6 +12032,40 @@ mod tests {
         .await
     }
 
+    /// A session view's run far behind goes in steps, each decided up to a time, and gives the sessions one whole run does: those that lie
+    /// across a cut, and those of a key seen first in a later step.
+    #[tokio::test]
+    async fn a_session_views_run_in_steps_gives_what_one_run_does() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let made = "SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k, SESSION(ts, INTERVAL '10 seconds') EMIT FINAL";
+            for sql in [
+                "CREATE TABLE t (k BIGINT, wide VARCHAR, v BIGINT, ts TIMESTAMP)".to_string(),
+                format!("CREATE MATERIALIZED VIEW whole AS {made}"),
+                format!("CREATE MATERIALIZED VIEW steps AS {made}"),
+                "INSERT INTO t SELECT i * 7919 % 23, 'w' || i, i, TIMESTAMP '2026-12-24 10:00:00' + (i + i * i % 5) * INTERVAL '1 second' FROM generate_series(1, 3000) g(i)".into(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let wm: i64 = run_sql(&app, &node, "SELECT epoch_us(max(ts)) FROM t").await.unwrap().parse().unwrap();
+            let mut took = vec![];
+            for (view, most) in [("whole", u64::MAX), ("steps", 100)] {
+                let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == view).unwrap().1;
+                let (before, s) = (app.lake.visible(), v.sessions.clone().unwrap());
+                let (n, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, 0, most).await.unwrap();
+                assert!(n > 300 && reach < wm, "{n} sessions of {view}");
+                took.push(app.lake.visible() - before);
+            }
+            assert!(took[0] == 1 && took[1] >= 20, "commits: {took:?}");
+            let all = async |view: &str| run_sql(&app, &node, &format!("SELECT string_agg(concat_ws(' ', k, s, n), ',' ORDER BY k, s) FROM {view}")).await.unwrap();
+            assert_eq!(all("steps").await, all("whole").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// J8 piece 2 (P0, kept by key from P7 on): a GROUP BY over joins that moves at ticks, kept by key, misses no step.
     /// Step i reads the tables before i as they are now, table i as its change, and those after i as they were at
     /// the last tick, exactly (`query::session_as_of`). Range 1 pins each: rows that meet only now ('g': c0 and its
@@ -20437,6 +20471,39 @@ mod tests {
         .await
     }
 
+    /// Rows still in the log of a table dropped with PURGE, or of a view dropped or made again, are nobody's to fold: the next round counts
+    /// them out (invariant 577). They were counted for good, and after enough of them every write waited.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_of_a_dropped_table_are_not_waited_for() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            app.tier_all(0).await.unwrap();
+            for sql in [
+                "CREATE TABLE t (k BIGINT, v BIGINT)",
+                "CREATE MATERIALIZED VIEW m AS SELECT k, v + 1 AS w FROM t",
+                "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+                "CREATE OR REPLACE MATERIALIZED VIEW m AS SELECT k, v + 2 AS w FROM t",
+                "INSERT INTO t VALUES (4, 4)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM m").await.unwrap(), "4");
+            assert!(app.lake.backlog.rows() >= 7, "{} rows wait", app.lake.backlog.rows());
+            for sql in ["DROP MATERIALIZED VIEW m", "DROP TABLE t PURGE"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            // (the log holds the eight rows of `t` and `m` still, and lines of the lake's own, `pondra$audit`'s and `pondra$runs`'s, some of them newer)
+            let (left, log) = (app.lake.backlog.rows(), crate::tier::backlog(&app.lake, 0, None).await.unwrap());
+            let own: u64 = log.iter().filter(|(t, _)| t.starts_with("pondra$")).map(|(_, rows)| rows).sum();
+            assert!(left <= own, "{left} rows wait, of what the log has: {log:?}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A loading door's row that comes in as a COMMIT is checked is never lost under it (invariant 558): the door waits for no
     /// lock, and COMMIT's checks read what is visible, its flush going in after the door's. One of the COMMIT's own rows: 40001,
     /// or the COMMIT went first. Any other: both are in.
@@ -20460,11 +20527,11 @@ mod tests {
                 in_session(&app, "txn-1", "UPDATE t SET changed = changed + 1 WHERE id = 1").await.unwrap();
                 // (commits wait, as they do for tiering, until a COMMIT has its turn of the lake's lock: the door's row is queued
                 // before the COMMIT's checks begin, and goes in while they run)
-                app.lake.backlog.fetch_add(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                app.lake.backlog.passed(u64::MAX, 1 << 40);
                 let (_, ended) = tokio::join!(load(row, n), async {
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                     let ended = in_session(&app, "txn-1", "COMMIT").await;
-                    app.lake.backlog.fetch_sub(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                    app.lake.backlog.passed(u64::MAX, 0);
                     ended
                 });
                 let rows = run_sql(&app, &node, &format!("SELECT loaded FROM t WHERE id = {row}")).await.unwrap();
@@ -20482,11 +20549,11 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES (3, 0, 0), (4, 0, 0)").await.unwrap();
             for n in 31..=45 {
                 let row = [1, 4][n as usize % 2];
-                app.lake.backlog.fetch_add(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                app.lake.backlog.passed(u64::MAX, 1 << 40);
                 tokio::join!(load(row, n), async {
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                     run_sql(&app, &node, "MERGE INTO t USING (VALUES (1), (2)) s(k) ON t.id = s.k WHEN MATCHED THEN UPDATE SET changed = t.changed + 1").await.unwrap();
-                    app.lake.backlog.fetch_sub(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                    app.lake.backlog.passed(u64::MAX, 0);
                 }, async {
                     tokio::time::sleep(std::time::Duration::from_millis(20 + n as u64)).await;
                     run_sql(&app, &node, "UPDATE t SET changed = changed + 1 WHERE id = 3").await.unwrap();

@@ -57,7 +57,7 @@ async fn left(node: &NodeState, work: &Work) -> bool {
     if !work.leads {
         return work.replica.as_ref().and_then(Weak::upgrade).is_some_and(|r| r.holds()); // (pruned once the leader's flush is in the bucket)
     }
-    if lake.backlog.load(SeqCst) > 0 {
+    if lake.backlog.rows() > 0 {
         return true; // (tiered first: another look next time)
     }
     match crate::runs::tasks(&lake).await {

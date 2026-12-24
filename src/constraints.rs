@@ -1435,6 +1435,8 @@ async fn leader_with(lake: Arc<Lake>, seq: Arc<Sequencer>, table: String, src: S
         }
         // (no lock yet: this process's router isn't made, so the node is still starting; a retry reaches it)
         let lock = lock_of(&lake).ok_or_else(|| anyhow::anyhow!("{table}: the node is still starting, catching up with its leader: try again"))?;
+        let rows = batch.num_rows() + also.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
+        seq.paced(&lake, rows as u64).await;
         let _one = lock.lock().await;
         crate::views::LOCKED.scope(true, append(&lake, &seq, &table, src, batch, also, &by, found)).await // (its views' reworks: `views::derive`)
     });
