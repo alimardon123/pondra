@@ -7706,6 +7706,48 @@ mod tests {
         .await
     }
 
+    /// A view of each key's first row that is far behind takes the rows added in steps (`rerun::step`, 1,000 a step in tests), each a
+    /// commit: the rows are those one run gives, a REFRESH waits for the last step, and one with a row deleted since takes it all at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_rows_far_behind_are_taken_in_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let ran = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            ran("CREATE TABLE t (k BIGINT, v VARCHAR, at BIGINT)".into()).await;
+            ran("INSERT INTO t VALUES (0, 'v0', 0)".into()).await;
+            let first = "SELECT k, v, at FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY at DESC) AS r FROM t) WHERE r = 1";
+            ran(format!("CREATE MATERIALIZED VIEW newest AS {first}")).await;
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            let v: crate::views::View = app.lake.cat.get(&crate::views::view_key("newest")).await.unwrap().unwrap();
+            assert_eq!(v.rerun.as_ref().unwrap().top, Some(true));
+            let id = crate::views::job_id("newest", &v).to_string();
+            for (from, deleted) in [(1, false), (3001, true)] {
+                ran("ALTER MATERIALIZED VIEW newest SUSPEND".into()).await;
+                for i in 0..10 {
+                    ran(format!("INSERT INTO t SELECT n * 7919 % 1700, 'v' || n, n FROM generate_series({0}, {0} + 299) g(n)", from + i * 300)).await;
+                }
+                if deleted {
+                    ran("DELETE FROM t WHERE at = 5000".into()).await;
+                }
+                let done = app.lake.visible();
+                crate::rerun::refresh_here(&app.lake, "newest").await.unwrap();
+                let commits = app.lake.segments_after(done).await.unwrap().iter().filter(|(_, s)| s.rows_of("newest") > 0).count();
+                assert_eq!(commits, if deleted { 1 } else { 3 }, "3,000 rows, {}", if deleted { "one deleted since" } else { "a step the 1,000 or more of four commits, and what is left" });
+                let marked: u64 = app.lake.cat.get(&crate::store::producer_key(&format!("rerun:{id}"))).await.unwrap().unwrap();
+                assert!(marked >= done, "a REFRESH waits for the last step: {marked} of {done}");
+                let all = |of: String| ran(format!("SELECT string_agg(concat_ws(' ', k, v, at), ',' ORDER BY k) FROM ({of}) x"));
+                assert_eq!(all("SELECT * FROM newest".into()).await, all(first.into()).await);
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// What makes a view due without a commit wakes the views' look (`rerun::LOOK`; 12-22: a REFRESH waited for the runner's
     /// next look, up to a second, over a run of 18 ms): with an hour of quiet between looks, a REFRESH runs at once, one asked
     /// while a run goes at its end, a view that follows a task once the task has ended, a view let go by RESUME, a view just
