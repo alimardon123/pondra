@@ -290,6 +290,7 @@ first_values engine
 windows_by_batch engine
 windows_whole engine
 moment_format engine
+decimal_text engine
 moment_text engine
 decimal_sums engine
 undecided engine
