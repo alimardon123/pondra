@@ -21,7 +21,8 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::stats::Precision;
 use datafusion::common::{Result, ScalarValue, Statistics};
-use datafusion::execution::memory_pool::MemoryConsumer;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -326,26 +327,36 @@ impl ExecutionPlan for FirstRowsExec {
                 });
                 return Ok(futures::stream::iter(firsts).boxed());
             }
-            // (all the rows held, those behind another of their group too, each batch let go as it is handed on; a sort of them asks
-            // for its merge's room, and twice the first batch's, before it has any to spill)
-            let (batches, mut left) = (held.batches, held.bytes);
-            let first = batches.iter().map(crate::answer::size).max().unwrap_or(0);
-            let aside = if whole { ctx.session_config().options().execution.sort_spill_reservation_bytes + 2 * first } else { 0 };
-            let handed = futures::stream::iter(batches.into_iter().filter(|b| b.num_rows() > 0).map(move |batch| {
-                left -= crate::answer::size(&batch);
-                memory.resize(left.saturating_sub(aside));
+            // (all the rows held, those behind another of their group too)
+            let (size, mut left, batches) = (held.size(), held.bytes, held.batches);
+            if whole {
+                // (what is held may be next to nothing, where others had taken the memory first: a sort works with some batches)
+                let bytes = size.max(8 * batches.iter().map(crate::answer::size).max().unwrap_or(0));
+                memory.resize(bytes);
+                let rows = futures::stream::iter(batches.into_iter().map(Ok)).chain(input);
+                let firsts = sorted(of, RecordBatchStreamAdapter::new(shape, rows), with_its_own(&ctx, bytes)?)?;
+                return Ok(firsts.inspect(move |_| _ = &memory).boxed()); // (held till the sort's last row is out)
+            }
+            let handed = futures::stream::iter(batches.into_iter().map(move |batch| {
+                left -= crate::answer::size(&batch); // (each batch let go as it is handed on)
+                memory.resize(left);
                 Ok(batch)
-            }))
-            .chain(input);
-            Ok::<_, datafusion::error::DataFusionError>(match whole {
-                false => handed.boxed(),
-                true => sorted(of, RecordBatchStreamAdapter::new(shape, handed), ctx)?.boxed(),
-            })
+            }));
+            Ok::<_, datafusion::error::DataFusionError>(handed.chain(input).boxed())
         })
         .try_flatten()
         .inspect_ok(move |b: &RecordBatch| baseline.record_output(b.num_rows()));
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
     }
+}
+
+/// `ctx` with `bytes` of memory of its own, which its caller has reserved, for a sort that starts when no more is to be had: beside
+/// the statement's others, whose merges take what is free, it might not get its first batch's.
+fn with_its_own(ctx: &TaskContext, bytes: usize) -> Result<Arc<TaskContext>> {
+    let runtime = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env()).with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes))).build_arc()?;
+    let config = ctx.session_config().clone().with_sort_spill_reservation_bytes(bytes / 4);
+    let (scalar, higher, aggregate, window) = (ctx.scalar_functions().clone(), ctx.higher_order_functions().clone(), ctx.aggregate_functions().clone(), ctx.window_functions().clone());
+    Ok(Arc::new(TaskContext::new(ctx.task_id(), ctx.session_id(), config, scalar, higher, aggregate, window, runtime)))
 }
 
 /// Each group's first row of `rows` by a sort of them all, which spills.
@@ -545,9 +556,8 @@ mod tests {
     /// a text past the twelve bytes a view holds itself.
     async fn session(rows: i64, groups: i64, memory: usize) -> SessionContext {
         let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(FairSpillPool::new(memory))).build_arc().unwrap();
-        let mut config = SessionConfig::new().with_target_partitions(4);
-        config.options_mut().execution.sort_spill_reservation_bytes = 1 << 20; // (a merge reserves 10 MB by default)
-        let ctx = crate::engine::session(config, runtime);
+        // (a statement's own ORDER BY reserves 10 MB for its merge by default, on each partition)
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4).with_sort_spill_reservation_bytes(1 << 20), runtime);
         let sql = format!("CREATE TABLE t AS SELECT v, nullif(v * 7919 % {groups}, 3) AS g, nullif(v * 104729 % 997, 5) AS o, 'the text of row ' || v AS s FROM generate_series(0, {}) x(v)", rows - 1);
         ctx.sql(&sql).await.unwrap().collect().await.unwrap();
         ctx
