@@ -2239,7 +2239,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     // them until then; `copy::entries`)
     forget_producers(lake, dropped.iter().filter_map(|k| k.strip_prefix("p/job:").map(|j| format!("job:{j}"))));
     producers.remember(seqs);
-    let (lake, ms, hwm) = (lake.clone(), ms.clone(), *next - 1);
+    let (lake, ms) = (lake.clone(), ms.clone());
     let node = lake.node.clone();
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         let done = durable.await.is_ok();
@@ -2253,7 +2253,6 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             drop(ms);
             lake.cat.stage("commit", t0); // (from `order` to here: the commit /stats times)
             maybe_crash("after_commit", &lake.node);
-            lake.advance(hwm);
             for (reply, outcome) in replies {
                 let _ = reply.send(outcome);
             }
