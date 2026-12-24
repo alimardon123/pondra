@@ -24,12 +24,16 @@ A steady load writes 5 to 25 log files a second, and a reader lays at most 64 of
    and deletes only, so the laying gives the state at the mark. A put whose answer was an error may have landed: the mark stops before
    it until a later file lands.
 2. A snapshot is due 3 s after the last try at the soonest, at once once 32 log files came since, and a minute after the last at most.
-   The wait after a snapshot is 20 times its own time, at least 3 s; after an error it is a minute. The snapshot has its own loop,
+   The wait after a snapshot is five times its own time, at least 3 s; after an error it is a minute. The snapshot has its own loop,
    beside the checkpoint's.
 3. A reader with no snapshot starts from an empty state at mark 0, when the log holds file 1 and at most 256 files, and lays the whole
    log over it. File 1 is the first writer's fence, which the collector never takes, so a hole shows, and then the store is opened as before.
 4. The log may hold 256 files past a snapshot (was 64), so that a reader does eight round trips at most.
 5. The snapshot is encoded off the runtime's threads.
+6. The commits' flushes don't queue. Every commit asked SlateDB for a flush of its log (`Kv::hurry`), which takes flushes in turn and
+   writes a file for each while commits come. So they queued for as long as a load lasted, and a snapshot's own flush waited behind all
+   of them: seven seconds, seven seconds after eight writers began. Now one flush is on its way and one waits, which takes all that is
+   written until it begins (`slate::Hurry`).
 
 ## What was weighed
 

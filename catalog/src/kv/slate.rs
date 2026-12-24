@@ -12,7 +12,7 @@ use slatedb::{Db, DbReader, DbReaderMode, ErrorKind, WriteBatch, WriteHandle};
 use slatedb_common::clock::{SystemClock, SystemClockTicker};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Relaxed}};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -294,6 +294,7 @@ const LOG_EVERY: Duration = Duration::from_secs(1);
 /// The leader's SlateDB writer, with its upkeep: `close` stops the upkeep first, then the writer.
 pub(crate) struct Writer {
     db: Db,
+    hurried: Arc<Hurry>,
     upkeep: Upkeep,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
@@ -355,7 +356,7 @@ impl Writer {
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
         // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
         let upkeep = upkeep(wal.clone() as Store, lake, compactor_options.unwrap_or_default(), collector(local), local, &node);
-        Ok(Writer { db, upkeep, blocks, wal, fence, snapshotted: Default::default(), local, node, tasks: tokio::runtime::Handle::current() })
+        Ok(Writer { db, hurried: Default::default(), upkeep, blocks, wal, fence, snapshotted: Default::default(), local, node, tasks: tokio::runtime::Handle::current() })
     }
 }
 
@@ -422,7 +423,7 @@ impl Kv for Writer {
         Ok(handle)
     }
 
-    fn hurry(&self) { flush_soon(self.db.clone(), &self.node) }
+    fn hurry(&self) { self.hurried.flush(&self.db, &self.node) }
 
     async fn checkpoint(&self) -> Result<(), Error> {
         guarded(self.db.flush_with_options(FlushOptions { flush_type: FlushType::MemTable })).await
@@ -637,13 +638,33 @@ fn batch(puts: &[(String, Bytes)], deletes: &[String]) -> WriteBatch {
 /// to the lake as they are made. It is opened over the lake's store by `staged`, and holds what its statements wrote.
 pub(super) struct Staging {
     db: Db,
+    hurried: Arc<Hurry>,
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
 
-/// Flushes `db`'s WAL now, in a task of the node's (`Kv::hurry`). One file at a time: what is written while one is on its way
-/// goes in the next, all of it, however often this is asked. Its error is dropped: whoever waits for a write hears it there.
-fn flush_soon(db: Db, node: &crate::node_state::NodeState) {
-    node.tasks.spawn_node(crate::spawns::Vital::Own, async move { let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await; }); // (a node stopped in a process ends it: ADR-061)
+/// Writes a database's WAL when a commit asks (`Kv::hurry`), in a task of the node's: one flush on its way, and one behind it that
+/// takes all that is written until it begins, however often it is asked for. SlateDB takes its flushes in turn, and each writes a
+/// file while commits come: with one asked for by every commit they queued for as long as the load lasted, and whoever waits for
+/// one, as a snapshot does, waited behind all of them (under eight writers seven seconds, seven seconds into the load).
+#[derive(Default)]
+struct Hurry {
+    asked: AtomicBool, // one waits for its turn: what is written now goes with it
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl Hurry {
+    /// Its error is dropped: whoever waits for a write hears it there.
+    fn flush(self: &Arc<Self>, db: &Db, node: &crate::node_state::NodeState) {
+        if self.asked.swap(true, AcqRel) {
+            return;
+        }
+        let (me, db) = (self.clone(), db.clone());
+        node.tasks.spawn_node(crate::spawns::Vital::Own, async move { // (a node stopped in a process ends it: ADR-061)
+            let _turn = me.turn.lock().await;
+            me.asked.swap(false, AcqRel); // (what is written from here on may miss this flush, and asks for the next)
+            let _ = guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await;
+        });
+    }
 }
 
 /// The staged database (`Staging`), over `store`, the store that holds its files: the clock as `Writer::open` has it, and
@@ -655,7 +676,7 @@ fn flush_soon(db: Db, node: &crate::node_state::NodeState) {
 pub(super) async fn staged(store: Store, lake: &str, node: &Arc<crate::node_state::NodeState>) -> Result<Staging, Error> {
     let settings = Settings { flush_interval: None, manifest_poll_interval: Duration::from_secs(3600), l0_sst_size_bytes: 64 << 20, l0_max_ssts: 1_000, l0_max_ssts_per_key: 1_000, max_unflushed_bytes: 1 << 30, compactor_options: None, garbage_collector_options: None, ..Default::default() };
     let db = Db::builder("catalog", store).with_system_clock(Clock::started(node.at(lake).bucket_us())).with_settings(settings).with_db_cache_disabled().build().await?;
-    Ok(Staging { db, tasks: tokio::runtime::Handle::current() })
+    Ok(Staging { db, hurried: Default::default(), tasks: tokio::runtime::Handle::current() })
 }
 
 impl Staging {
@@ -665,7 +686,7 @@ impl Staging {
     }
 
     /// What was written goes to the lake now, without waiting for the caller (`Kv::hurry`): `flush`, in a task of the node's.
-    pub(super) fn hurry(&self, node: &Arc<crate::node_state::NodeState>) { flush_soon(self.db.clone(), node) }
+    pub(super) fn hurry(&self, node: &Arc<crate::node_state::NodeState>) { self.hurried.flush(&self.db, node) }
 
     /// Writes the WAL it holds to its store now: everything written so far is in the lake when this returns.
     pub(super) async fn flush(&self) -> Result<(), Error> {
@@ -1737,6 +1758,7 @@ mod tests {
                             _ => puts.push((key, Bytes::from(format!("{t}-{i}")))),
                         }
                         w.write(&puts, &deletes).await?;
+                        w.hurry(); // (as a leader's every commit does)
                         drop(n);
                         i += 1;
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1757,6 +1779,7 @@ mod tests {
             let log = log_at(&store, mark).await?;
             assert_eq!(held, commit_of(log.get(&b"c"[..]).cloned())?, "the commit it says is the one it holds");
             assert_eq!(snapshot::decode(&bytes).expect("reads back"), log, "the snapshot at mark {mark} (commit {held})");
+            assert!(mark <= at_turn + 4, "the snapshot of file {at_turn} waited until {mark}, behind flushes the commits asked for");
             between += usize::from(mark > at_turn);
         }
         over.store(true, Relaxed);
