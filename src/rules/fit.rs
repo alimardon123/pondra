@@ -141,6 +141,7 @@ pub fn fit_with(target: &SchemaRef, all: &RecordBatch) -> Result<(RecordBatch, V
 
 /// `expr` over `rows` (their columns by name), a value for each row; None if it doesn't plan
 /// over them alone (a qualified name, a subquery: SQL works it out instead).
+#[cfg(test)]
 pub fn evaluate(base: &SessionContext, rows: &RecordBatch, expr: &str) -> Result<Option<ArrayRef>> {
     use datafusion::common::DFSchema;
     let schema = DFSchema::try_from(rows.schema().as_ref().clone())?;
