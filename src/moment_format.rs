@@ -24,7 +24,7 @@ pub(crate) struct Format {
 #[derive(Debug, Clone, PartialEq)]
 enum Part {
     Text(String),
-    /// Four digits.
+    /// Four digits, or more past 9999.
     Year,
     /// The year's last two.
     ShortYear,
@@ -117,7 +117,7 @@ impl Format {
         Some(Format { parts })
     }
 
-    /// `a`'s dates or timestamps as this format writes them; `other` writes those of a year past 9999 or before 1. None where `a`
+    /// `a`'s dates or timestamps as this format writes them; `other` writes those of a year before 1. None where `a`
     /// is neither, or has a zone that isn't UTC.
     pub(crate) fn write(&self, a: &ArrayRef, other: &dyn Fn(usize) -> Result<String>) -> Result<Option<ArrayRef>> {
         if matches!(a.data_type(), DataType::Time32(_) | DataType::Time64(_)) {
@@ -126,14 +126,17 @@ impl Format {
         texts(a, other, &|out, seconds, fraction, places| {
             let (days, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
             let (year, month, day) = civil(days);
-            if !(1..=9999).contains(&year) {
+            if year < 1 {
                 return false;
             }
             for part in &self.parts {
                 match part {
                     Part::Text(t) => out.extend_from_slice(t.as_bytes()),
                     Part::Year => {
-                        pair(out, year / 100);
+                        if year > 9999 {
+                            out.extend_from_slice((year / 10_000).to_string().as_bytes());
+                        }
+                        pair(out, year / 100 % 100);
                         pair(out, year % 100);
                     }
                     Part::ShortYear => pair(out, year % 100),
@@ -298,15 +301,16 @@ mod tests {
                 let got = got.as_string::<i32>();
                 assert!(got.is_null(a.len() - 1));
                 for i in 0..a.len() - 1 {
-                    let (text, wanted) = (got.value(i), chronos(i));
+                    let (text, wanted) = (got.value(i), chronos(i).replace('+', "")); // (a year past 9999 is written whole)
                     if let Some(theirs) = text.strip_prefix("other ") {
                         let at = back.value(i);
-                        assert!(theirs == wanted && !(-62_135_596_800_000_000..253_402_300_800_000_000).contains(&at), "{f} {wanted}");
+                        assert!(theirs == chronos(i) && !(-62_135_596_800_000_000..253_402_300_800_000_000).contains(&at), "{f} {wanted}");
                         continue;
                     }
                     assert_eq!(text, wanted, "{f} over {t}");
                     if format.reads() && f.contains("%6f") {
-                        assert_eq!(format.read(text), Some(back.value(i)), "{text}");
+                        let read = (back.value(i) < 253_402_300_800_000_000).then(|| back.value(i)); // (a year has four digits; the caller reads the rest)
+                        assert_eq!(format.read(text), read, "{text}");
                     }
                 }
             }

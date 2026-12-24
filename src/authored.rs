@@ -190,6 +190,9 @@ pub async fn proved(lake: &crate::store::Lake, text: &str, query: &str, material
     if reprint(text).as_deref() == Some(query) {
         return true;
     }
+    if crate::parsed::query(text).is_ok_and(|q| crate::headings::by_door(&q)) {
+        return false; // (its columns are named as a Postgres client expects: the text alone would name them otherwise)
+    }
     use crate::front::Host;
     let host = crate::host::Asking::of(lake, scope);
     let Ok(routines) = host.routines().await else { return false };

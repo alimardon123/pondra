@@ -10,7 +10,7 @@ use postgres_types::Kind;
 use std::borrow::Cow;
 use crate::type_names::VECTOR;
 use crate::pg_bytea;
-use crate::pg_text::{interval_text, time_text};
+use crate::pg_text::interval_text;
 
 // A parameter comes as its bytes, text or binary as the client chose. Binary is first written as the
 // text Postgres would have sent (`binary_text`); then `read` reads that text strictly and writes
@@ -542,13 +542,6 @@ fn clock_micros(word: &str) -> Option<i64> {
     Some(if negative { -total } else { total })
 }
 
-/// A timestamp as Postgres writes it in ISO style: `2026-01-01 00:00:00`, `…12:34:56.5`, and `+00` after
-/// an instant (always in UTC here).
-pub(crate) fn stamp_text(at: chrono::NaiveDateTime, zoned: bool) -> String {
-    let micros = at.time().signed_duration_since(chrono::NaiveTime::MIN).num_microseconds().unwrap_or(0);
-    format!("{} {}{}", at.format("%Y-%m-%d"), time_text(micros), if zoned { "+00" } else { "" })
-}
-
 /// Postgres's binary NUMERIC as its decimal text: base-10000 digits from weight, a sign and the
 /// display scale, each refused as Postgres refuses one it never writes. NaN and the infinities are refused by name, and
 /// a number of more than `most` digits before its point (its weight says up to 131,072 of them in 10 bytes); those past
@@ -982,15 +975,6 @@ mod tests {
         assert!(e.to_string().contains("a point parameter in binary isn't taken: send it as text"));
         assert_eq!(param(&Type::POINT, Some(&b"(1,2)"[..]), false).unwrap(), "(1,2)");
         assert_eq!(param(&Type::TEXT, None, true).unwrap(), serde_json::Value::Null);
-    }
-
-    #[test]
-    fn stamp_text_cuts_the_fraction_and_marks_a_zone_as_postgres_does() {
-        let at = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap();
-        assert_eq!(stamp_text(at("2026-01-01 00:00:00"), false), "2026-01-01 00:00:00");
-        assert_eq!(stamp_text(at("2026-01-07 13:05:09.5"), false), "2026-01-07 13:05:09.5");
-        assert_eq!(stamp_text(at("2026-01-07 13:05:09.123456"), true), "2026-01-07 13:05:09.123456+00");
-        assert_eq!(stamp_text(at("2026-01-01 00:00:00"), true), "2026-01-01 00:00:00+00");
     }
 
     #[test]

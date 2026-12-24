@@ -196,7 +196,7 @@ fn with_nulls(c: &ArrayRef, parent: Option<&NullBuffer>) -> Result<ArrayRef> {
 /// "v")`), or none. The front's pass `sparksql.generators` writes it out as the generator's columns, each a field of the
 /// one `unnest` of `spark_generate(x, kind)` named by the source's type (`columns`): an array's `col` (its `unnest` as it
 /// is, for explode), a map's `key` and `value`, an array of structs' fields, posexplode's `pos` first, stack's `col0`, ….
-pub(crate) const MARKER: &str = "spark_generator";
+pub(crate) const MARKER: &str = crate::headings::GENERATOR;
 
 /// The front's look of the pass: `spark_generator` in the text.
 pub(crate) fn pass() -> crate::passes::Pass {

@@ -66,11 +66,13 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
           few_groups.rs (a partial aggregate's few groups found with a table of its own: invariant 481);
           first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571);
+          first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
+          headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
           windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
           window_frames.rs (where each row's frame starts and ends, and the aggregate over it);
-          moment_text.rs (a column of timestamps or times written as text in one buffer);
+          moment_text.rs (a column of dates, timestamps or times written as text in one buffer, for every door);
           sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579);
           moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time);
           or_ranges.rs (an OR of ranges of one column that meet as one range: invariant 438);

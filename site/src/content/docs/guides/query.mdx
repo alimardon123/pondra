@@ -258,7 +258,8 @@ curl -s -X POST "http://localhost:8080/sql?format=arrow" -d "SELECT item, qty FR
 A node remembers a query's answer until the next commit to the tables it reads, so a dashboard that asks
 the same thing every second costs one computation per change. Queries that ask for the time or randomness
 (`now()`, `random()`), read files outside the lake, call a Python function, or read a temporary table are
-never remembered.
+never remembered. A transaction takes remembered answers while it has only read. Once it writes, or
+under `REPEATABLE READ`, it reads for itself.
 
 If a slightly old answer is fine, say how old with `stale_ms`, and a cached answer up to that many
 milliseconds old is returned even after newer commits:

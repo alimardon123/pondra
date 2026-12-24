@@ -6,6 +6,8 @@
 //! files are merged 8 at a time, and keyed tables are compacted into one file once 8 pile up.
 use pondra_base::sorts::Sorts;
 use crate::query::{latest_sql, raw};
+use crate::by_key::{parted, OutOfOrder, Parting};
+use datafusion::prelude::{DataFrame, SessionContext};
 use crate::answer::schema;
 use crate::store::*;
 use anyhow::{Context, Result};
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
-use futures::{stream::BoxStream, StreamExt};
+use futures::{stream::BoxStream, StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
 
 pub use crate::log::{backlog, waiting};
@@ -1331,35 +1333,34 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
     let (keys, whole) = (file_keys(&meta).to_vec(), first || matches!(kind, Kind::Compact { .. }));
     // (and only in a lake at the format a node from before refuses: the round that set `past_from` moved it there)
     let past = keeps_past(&meta) && crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
-    let mut gone = vec![]; // (the versions a keyed table's fold or merge lets go, while its past is kept: its history)
-    let (batches, ord) = match kind {
+    match kind {
         Kind::Fold { after, upto, rows } if as_they_lie(&meta) => {
             caught_up(lake, &table, after, upto, rows).await?;
-            return logged_file(lake, lake, &table, &meta, after, upto).await;
+            logged_file(lake, lake, &table, &meta, after, upto).await
         }
         Kind::Fold { after, upto, rows } if meta.key.is_empty() => {
             caught_up(lake, &table, after, upto, rows).await?;
             let rows = crate::query::tail_of(lake, &table, after, Some(upto), false, true, false).await?;
-            (in_order(&meta, rows).await?, upto)
+            write_parts(lake, &table, &meta, in_order(&meta, rows).await?, &keys, upto, false).await
         }
         // Keyed tables: one row per key for this range of the log, delete markers included (they
         // still have to shadow what older files hold for that key).
         Kind::Fold { after, upto, rows } => {
             caught_up(lake, &table, after, upto, rows).await?;
             let part = { let mut entry = meta.clone(); entry.files = vec![]; entry.tiered = after; entry };
-            (kept(lake, &table, &part, upto, !first, scope, past.then_some(&mut gone)).await?, upto)
+            keyed_files(lake, lake, &table, &part, upto, upto, whole, !first, past, scope).await
         }
         Kind::Compact { upto, rows } => {
             anyhow::ensure!(!meta.key.is_empty(), "only keyed tables have versions to compact");
             caught_up(lake, &table, meta.tiered, upto, rows).await?;
-            (kept(lake, &table, &meta, upto, false, scope, past.then_some(&mut gone)).await?, upto)
+            keyed_files(lake, lake, &table, &meta, upto, upto, whole, false, past, scope).await
         }
         // Newer versions of some keys: one row per key over just these files, delete markers kept
         // (they still shadow the older files left out), as new as the newest of them.
         Kind::Squash { files } => {
             let ord = files.iter().map(|f| f.ord).max().unwrap_or(0);
             let part = { let mut entry = meta.clone(); entry.files = files; entry };
-            (kept(lake, &table, &part, meta.tiered, true, scope, past.then_some(&mut gone)).await?, ord)
+            keyed_files(lake, lake, &table, &part, meta.tiered, ord, whole, true, past, scope).await
         }
         // The places of the old versions these files hold, in one delete file.
         Kind::Positions { files, gone, after, upto } => {
@@ -1375,11 +1376,11 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
                 return Ok(vec![]);
             }
             let (path, n, bytes) = write_positions(lake, meta.folder(&table), rows).await?;
-            return Ok(found.into_iter().filter(|(_, k)| *k > 0).map(|(mut f, k)| {
+            Ok(found.into_iter().filter(|(_, k)| *k > 0).map(|(mut f, k)| {
                 f.deletes.push(crate::scan::Delete::Positions { path: path.clone(), file: lake.full(&f.path), rows: n, bytes });
                 f.deleted += k;
                 f
-            }).collect());
+            }).collect())
         }
         // A keyed table's history files merged (I2), each version as it was, but those past the table's retention: sorted
         // by key and `_ord`, as `AT` reads them.
@@ -1391,7 +1392,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
             let rows = kept_since(&df.sort(order.collect())?.collect().await?, from)?;
             let ord = files.iter().map(|f| f.ord).max().unwrap_or(0);
             let until = dead_until(&rows)?;
-            return Ok(write_file(lake, &table, &rows, &keys).await?.map(|h| DataFile { ord, until, ..h }).into_iter().collect());
+            Ok(write_file(lake, &table, &rows, &keys).await?.map(|h| DataFile { ord, until, ..h }).into_iter().collect())
         }
         Kind::Merge { files } => {
             let schema = meta.schema()?;
@@ -1428,86 +1429,189 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
                 true => (f.ord, f.spec) = (ord, meta.spec),
                 false => (f.ord, f.part, f.spec) = (ord, part.clone(), spec),
             });
-            return Ok(merged);
-        }
-    };
-    let mut files = write_parts(lake, &table, &meta, batches, &keys, ord, whole).await?;
-    if past {
-        let until = dead_until(&gone)?;
-        if let Some(h) = write_file(lake, &table, &gone, &keys).await? {
-            files.push(DataFile { ord, until, ..h });
+            Ok(merged)
         }
     }
-    Ok(files)
 }
 
-/// What a keyed table's fold or merge keeps as its file: one row per key (`latest`). While its past is kept, `gone`
-/// takes the rest of its versions (`query::versions_sql`), each with its `_ord` and `_dead_at`: the newest of each key
-/// not deleted (unless `keep_deleted`) and not past its TTL stays, everything else goes. (A table's file needs no
-/// `_ord` of its rows: it holds one per key, so its own `ord` orders them, and each row's `_version` and `_updated_at`
-/// say when it was written. Storing it nearly doubled a 2M-key table's base, 12.5 MB to 22.7.)
-async fn kept(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_deleted: bool, scope: &crate::rights::Scope, gone: Option<&mut Vec<RecordBatch>>) -> Result<Vec<RecordBatch>> {
-    use crate::query::{live, raw, versions_sql};
-    use datafusion::arrow::array::Int64Array;
-    use datafusion::arrow::compute::kernels::cmp::gt;
-    use datafusion::arrow::compute::{and, filter_record_batch, is_null, not};
-    let Some(gone) = gone else { return latest(lake, table, meta, upto, keep_deleted, scope).await };
-    anyhow::ensure!(meta.columns().any(|(c, _)| c == crate::text::UPDATED), "{table}: its versions need their system columns");
+/// A keyed table's rows (its files' and its log's up to `upto`) as files of `to`'s: one row a key, and, where `past`, the versions
+/// let go as a history file. `from` reads them and `to` writes them (a branch's REFRESH folds its base's rows into its own files).
+/// An upsert table's are parted in one pass (`by_key`); any other keyed table's are its latest rows (`latest_files`).
+#[allow(clippy::too_many_arguments)]
+async fn keyed_files(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, upto: u64, ord: u64, whole: bool, keep_deleted: bool, past: bool, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
+    if !upsert(meta) {
+        return latest_files(from, to, table, meta, upto, ord, whole, keep_deleted, scope).await;
+    }
+    anyhow::ensure!(!past || meta.columns().any(|(c, _)| c == crate::text::UPDATED), "{table}: its versions need their system columns");
+    if upto <= meta.tiered && !meta.files.is_empty() && meta.cluster.is_empty() && keys_in_order(meta)? {
+        match by_key_files(from, to, table, meta, upto, ord, whole, keep_deleted, past, scope, true).await {
+            Err(e) if e.is::<OutOfOrder>() => {} // (the files aren't in key order as they stand: the log's rows are sorted instead)
+            done => return done,
+        }
+    }
+    by_key_files(from, to, table, meta, upto, ord, whole, keep_deleted, past, scope, false).await
+}
+
+/// Whether a keyed table's key sorts as its files are sorted by it: a key of a type whose order is not its value's (`sql_order::keyed`:
+/// an interval, a list, a jsonb) cannot be merged by its files' order, so its rows are sorted.
+fn keys_in_order(meta: &TableMeta) -> Result<bool> {
+    let schema = meta.read_schema()?;
+    Ok(meta.key.iter().all(|k| schema.field_with_name(k).is_ok_and(|f| !crate::sql_order::keyed(f))))
+}
+
+/// An upsert table's rows as its files (`keyed_files`): `as_filed` reads its files as they stand (`files_in_key_order`), else its log
+/// and files are sorted. Without a cluster column or a partition the rows are written as they are parted (`write_both`); with one,
+/// they are collected, and each file is sorted by the table's own order (`in_order`).
+#[allow(clippy::too_many_arguments)]
+async fn by_key_files(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, upto: u64, ord: u64, whole: bool, keep_deleted: bool, past: bool, scope: &crate::rights::Scope, as_filed: bool) -> Result<Vec<DataFile>> {
+    let by = Parting { key: meta.key.clone(), columns: meta.columns().map(|(c, _)| c.to_string()).collect(), collapse: upto > meta.tiered, past };
+    let rows = in_key_order(from, table, meta, upto, keep_deleted, scope, as_filed).await?;
+    let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
+    let keys = file_keys(meta);
+    if meta.cluster.is_empty() && meta.partition.is_none() {
+        return write_both(to, table, now.as_ref(), meta, rows, by, ord, whole, keys).await;
+    }
+    let pairs: Vec<(RecordBatch, Option<RecordBatch>)> = parted(rows, by).try_collect().await?;
+    let (mut stays, mut goes, mut until) = (vec![], vec![], 0);
+    for (stay, go) in pairs {
+        stays.push(stay);
+        if let Some(go) = go {
+            until = until.max(dead_until(std::slice::from_ref(&go))?);
+            goes.push(go);
+        }
+    }
+    let put = Putting::new(to);
+    put.add(write_parts(to, table, meta, in_order(meta, stays).await?, keys, ord, whole).await?);
+    if !goes.is_empty() {
+        put.add(write_file(to, table, &goes, keys).await?.map(|h| DataFile { ord, until: until.max(1), ..h }));
+    }
+    Ok(put.kept())
+}
+
+/// An upsert table's rows up to `upto` in the order of its key, then of their place (`_ord`), each with whether it may stay
+/// (`__stays`). `as_filed`: its files, read as they stand and merged by key (`files_in_key_order`); else its rows as `raw` has them,
+/// sorted.
+async fn in_key_order(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_deleted: bool, scope: &crate::rights::Scope, as_filed: bool) -> Result<SendableRecordBatchStream> {
+    if as_filed {
+        return files_in_key_order(lake, meta, keep_deleted).await;
+    }
+    let ctx = lake.session();
+    let rows = stays_of(raw(lake, &ctx, table, meta, Some(upto), scope).await?, meta, keep_deleted)?;
+    let order = meta.key.iter().map(|k| datafusion::prelude::ident(k).sort(true, false)).chain([datafusion::prelude::ident("_ord").sort(true, false)]);
+    Ok(rows.sort(order.collect())?.execute_stream().await?)
+}
+
+/// An upsert table's files, oldest first, each read on its own and merged by key. Each file is in key order (`keyed_files` wrote it
+/// so), so the merge needs no sort; keys that two files hold come out oldest file first (the merge's ties), which `parted` checks.
+async fn files_in_key_order(lake: &Lake, meta: &TableMeta, keep_deleted: bool) -> Result<SendableRecordBatchStream> {
+    let (ctx, schema) = (lake.session_with(1), meta.read_schema()?);
+    let mut files: Vec<&DataFile> = meta.files.iter().collect();
+    files.order_by_key(|f| f.ord);
+    let mut each = vec![];
+    for f in files {
+        let df = crate::query::files_once(lake, &ctx, &[f], meta, &schema).await?.with_column("_ord", datafusion::prelude::lit(crate::log::ord(f.ord, 0)))?;
+        each.push(stays_of(df, meta, keep_deleted)?.execute_stream().await?);
+    }
+    // (each file is read ahead while the merge takes the last one's rows, where the node has cores to spare: invariant 488)
+    if crate::pace::partitions(lake.partitions()) > 1 {
+        each = each.into_iter().map(|s| datafusion::physical_plan::common::spawn_buffered(s, 1)).collect();
+    }
+    let of = each.first().context("a file to merge")?.schema();
+    let mut sort = vec![];
+    for k in &meta.key {
+        let expr = datafusion::physical_expr::expressions::col(k, &of)?;
+        sort.push(datafusion::physical_expr::PhysicalSortExpr::new(expr, datafusion::arrow::compute::SortOptions { descending: false, nulls_first: false }));
+    }
+    let by = datafusion::physical_expr::LexOrdering::new(sort).context("a key")?;
+    let rows = datafusion::physical_plan::sorts::streaming_merge::StreamingMergeBuilder::new()
+        .with_streams(each)
+        .with_schema(of)
+        .with_expressions(&by)
+        .with_metrics(datafusion::physical_plan::metrics::BaselineMetrics::new(&datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(), 0))
+        .with_batch_size(ctx.copied_config().batch_size())
+        .with_reservation(MemoryConsumer::new("keyed merge").register(&ctx.runtime_env().memory_pool))
+        .with_round_robin_tie_breaker(false)
+        .build()?;
+    Ok(own_rows(rows))
+}
+
+/// `df` with `__stays`: a row stays where `query::live` keeps it (NULL counts as not), or everywhere where delete markers are kept.
+fn stays_of(df: DataFrame, meta: &TableMeta, keep_deleted: bool) -> Result<DataFrame> {
+    let cond = crate::query::live(meta).strip_prefix(" WHERE ").map(str::to_string);
+    let stays = match (keep_deleted, cond) {
+        (false, Some(cond)) => df.parse_sql_expr(&cond)?,
+        _ => datafusion::prelude::lit(true),
+    };
+    Ok(df.with_column(crate::by_key::STAYS, stays)?)
+}
+
+/// A keyed table's rows, parted as they come (`by_key::parted`), each part written to its file as it grows: the rows that stay to
+/// the table's file, those let go to its history. Both are put once both are whole, one after the other into one `Putting`, so a put
+/// that fails lets the other go. A stream that fails drops both: nothing is put, and an upload under way is aborted.
+#[allow(clippy::too_many_arguments)]
+async fn write_both(to: &Lake, table: &str, now: Option<&TableMeta>, meta: &TableMeta, rows: SendableRecordBatchStream, by: Parting, ord: u64, whole: bool, keys: &[String]) -> Result<Vec<DataFile>> {
+    let mut parts = std::pin::pin!(parted(rows, by));
+    let (mut stays, mut goes, mut until) = (None::<Encoding>, None::<Encoding>, 0u64);
+    let mut next = parts.next().await.transpose()?;
+    while let Some((stay, go)) = next {
+        if let Some(go) = &go {
+            until = until.max(dead_until(std::slice::from_ref(go))?);
+        }
+        // (the rows after these are worked out while these are encoded)
+        let write = async { futures::join!(more(to, table, now, stays.take(), Some(stay), keys), more(to, table, now, goes.take(), go, keys)) };
+        let ((s, g), came) = futures::join!(write, parts.next());
+        (stays, goes, next) = (s?, g?, came.transpose()?);
+    }
+    let put = Putting::new(to);
+    if let Some(file) = stays {
+        put.add([DataFile { ord, whole, spec: meta.spec, ..file.put(to, table, now).await? }]);
+    }
+    if let Some(file) = goes {
+        put.add([DataFile { ord, until: until.max(1), ..file.put(to, table, now).await? }]);
+    }
+    Ok(put.kept())
+}
+
+/// `b` written into `file` (opened at its first row, as `write_until` opens one), and sent on as the file grows (`Encoding::send`).
+async fn more(lake: &Lake, table: &str, meta: Option<&TableMeta>, file: Option<Encoding>, b: Option<RecordBatch>, keys: &[String]) -> Result<Option<Encoding>> {
+    let Some(b) = b.filter(|b| b.num_rows() > 0) else { return Ok(file) };
+    let mut file = match file {
+        Some(file) => file,
+        None => {
+            let hot = crate::hot::of(lake).keeping(lake, meta.map_or(table, |m| m.folder(table)), &b.schema());
+            Encoding::new(meta, &b, keys, hot)?
+        }
+    };
+    let mut file = blocking(move || file.write(&b).map(|_| file)).await?;
+    file.send(lake, table, meta).await?;
+    Ok(Some(file))
+}
+
+/// A keyed table that isn't an upsert one (a merge's or an order's): its latest row of each key (`latest_frame`), as files of `to`'s.
+/// Without a cluster column or a partition its rows stream to the files as the query makes them.
+#[allow(clippy::too_many_arguments)]
+async fn latest_files(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, upto: u64, ord: u64, whole: bool, keep_deleted: bool, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
+    let keys = file_keys(meta);
+    let (_ctx, df) = latest_frame(from, table, meta, upto, keep_deleted, scope).await?;
+    if meta.cluster.is_empty() && meta.partition.is_none() {
+        let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
+        let rows = df.execute_stream().await?.boxed();
+        let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), keys, &Default::default()).await?;
+        return Ok(files.into_iter().map(|f| DataFile { ord, whole, spec: meta.spec, ..f }).collect());
+    }
+    let rows = in_order(meta, df.collect().await?).await?;
+    write_parts(to, table, meta, rows, keys, ord, whole).await
+}
+
+/// The latest row of each key of `meta`'s files and the log up to `upto` (`latest_sql`), as a frame and the session it is made in.
+async fn latest_frame(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_deleted: bool, scope: &crate::rights::Scope) -> Result<(SessionContext, DataFrame)> {
     let ctx = lake.session();
     ctx.register_table("__raw", raw(lake, &ctx, table, meta, Some(upto), scope).await?.into_view())?;
-    let q = |c: &str| crate::text::quoted(c);
-    let cols: Vec<&str> = meta.columns().map(|(c, _)| c).collect();
-    let pick = |b: &RecordBatch, names: &[&str]| -> Result<RecordBatch> { Ok(b.project(&names.iter().map(|n| b.schema().index_of(n)).collect::<std::result::Result<Vec<_>, _>>()?)?) };
-    // (the versions' sorted pass over `source`, split here: the newest of each key that is live stays, the rest go
-    // with their `_ord` and `_dead_at`)
-    let versions = async |source: &str, stays: &str| -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-        let all = ctx.sql(&versions_sql(meta, source, upto > meta.tiered, stays)).await?.collect().await?;
-        let (mut rows, mut later) = (vec![], vec![]);
-        for b in all.iter().filter(|b| b.num_rows() > 0) {
-            let column = |name: &str| b.column_by_name(name).with_context(|| format!("{table}'s versions: no {name}"));
-            let stay = and(&is_null(column("__next")?)?, column("__stays")?.as_any().downcast_ref().context("__stays is a boolean")?)?;
-            rows.push(pick(&filter_record_batch(b, &stay)?, &cols)?);
-            later.push(pick(&filter_record_batch(b, &not(&stay)?)?, &cols.iter().copied().chain(["_ord", "_dead_at", "_dead_in"]).collect::<Vec<_>>())?);
-        }
-        Ok((rows, later))
-    };
-    if keep_deleted && meta.files.is_empty() && meta.cluster.len() <= 1 {
-        // A fold's rows (a round of the log, markers kept): most keys come once a round, so one grouped pass as
-        // `latest`'s, counting each key's rows, gives the file, and only the keys that came twice go through the
-        // versions' pass for what it lets go.
-        let order = meta.cluster.iter().chain(&meta.key).map(|k| q(k)).collect::<Vec<_>>().join(", ");
-        let picked = meta.columns().map(|(c, t)| match meta.key.iter().any(|k| k == c) {
-            true => q(c),
-            false => crate::query::newest(c, t),
-        }).collect::<Vec<_>>().join(", ");
-        let key = meta.key.iter().map(|k| q(k)).collect::<Vec<_>>().join(", ");
-        let once = ctx.sql(&format!("SELECT {picked}, count(*) AS __n FROM \"__raw\" GROUP BY {key} ORDER BY {order}")).await?.collect().await?;
-        let keys: Vec<&str> = meta.key.iter().map(String::as_str).collect();
-        let (mut rows, mut twice) = (vec![], vec![]);
-        for b in once.iter().filter(|b| b.num_rows() > 0) {
-            let n = b.column_by_name("__n").context("__n")?;
-            twice.push(pick(&filter_record_batch(b, &gt(n, &Int64Array::new_scalar(1))?)?, &keys)?);
-            rows.push(pick(b, &cols)?);
-        }
-        twice.retain(|b| b.num_rows() > 0);
-        if let Some(first) = twice.first() {
-            ctx.register_table("__twice", std::sync::Arc::new(datafusion::datasource::MemTable::try_new(first.schema(), vec![twice.clone()])?))?;
-            let on = meta.key.iter().map(|k| format!("r.{} = t.{}", q(k), q(k))).collect::<Vec<_>>().join(" AND ");
-            ctx.register_table("__some", ctx.sql(&format!("SELECT r.* FROM \"__raw\" r JOIN \"__twice\" t ON {on}")).await?.into_view())?;
-            gone.extend(versions("__some", "true").await?.1);
-        }
-        return Ok(rows);
-    }
-    let stays = match (keep_deleted, live(meta).strip_prefix(" WHERE ")) {
-        (false, Some(cond)) => format!("coalesce(({cond}), false)"),
-        _ => "true".to_string(),
-    };
-    let (rows, later) = versions("__raw", &stays).await?;
-    gone.extend(later);
-    in_order(meta, rows).await // (without a cluster column: the pass sorted them by key)
+    let df = ctx.sql(&latest_sql(meta, "__raw", true, keep_deleted)).await?;
+    Ok((ctx, df))
 }
 
-/// A keyed table's history files as they are written (`kept`): its columns, each row's `_ord`, `_dead_at` and `_dead_in`.
+/// A keyed table's history files as they are written (`by_key::parted`'s `goes`): its columns, each row's `_ord`, `_dead_at` and `_dead_in`.
 pub(crate) fn history_schema(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef> {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     let mut fields: Vec<FieldRef> = meta.schema()?.fields().iter().cloned().collect();
@@ -1562,11 +1666,12 @@ pub async fn fold_into(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, af
     if as_they_lie(&meta) {
         return logged_file(from, to, table, &meta, after, upto).await;
     }
-    let (keys, batches) = match meta.key.is_empty() {
-        true => (file_keys(&meta), in_order(&meta, crate::query::tail_of(from, table, after, Some(upto), false, true, false).await?).await?),
-        false => (file_keys(&meta), latest(from, table, &{ let mut entry = meta.clone(); entry.files = vec![]; entry.tiered = after; entry }, upto, true, scope).await?),
-    };
-    write_parts(to, table, &meta, batches, keys, upto, false).await
+    if meta.key.is_empty() {
+        let rows = in_order(&meta, crate::query::tail_of(from, table, after, Some(upto), false, true, false).await?).await?;
+        return write_parts(to, table, &meta, rows, file_keys(&meta), upto, false).await;
+    }
+    let part = { let mut entry = meta.clone(); entry.files = vec![]; entry.tiered = after; entry };
+    keyed_files(from, to, table, &part, upto, upto, false, true, false, scope).await
 }
 
 /// Do a table's files keep its rows as they lie in the log: an append table's, in no order of its own and one partition?
@@ -1607,14 +1712,6 @@ async fn ordered(cluster: Vec<String>, key: Vec<String>, rows: Vec<RecordBatch>)
         true => Ok(rows),
         false => blocking(move || crate::hilbert::ordered(rows, &cluster, &key)).await,
     }
-}
-
-/// One row per key: `meta`'s files plus the log up to `upto`, sorted by key (or, with a cluster column, as `in_order` sorts them).
-async fn latest(lake: &Lake, table: &str, meta: &TableMeta, upto: u64, keep_deleted: bool, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
-    let ctx = lake.session();
-    ctx.register_table("__raw", raw(lake, &ctx, table, meta, Some(upto), scope).await?.into_view())?;
-    let rows = ctx.sql(&latest_sql(meta, "__raw", true, keep_deleted)).await?.collect().await?;
-    in_order(meta, rows).await
 }
 
 /// Wait until this node sees log segment `upto` (a follower's view may lag the leader a bit),
