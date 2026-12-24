@@ -352,7 +352,7 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
         }
         DataType::Date32 => date(out, a.as_primitive::<Date32Type>().value(i).into()),
         DataType::Date64 => date(out, a.as_primitive::<Date64Type>().value(i).div_euclid(86_400_000)),
-        DataType::Timestamp(unit, zone) => stamp(out, a, i, unit, zone.is_some()),
+        DataType::Timestamp(_, zone) => stamp(out, a, i, zone.is_some()),
         DataType::Time32(_) | DataType::Time64(_) => clock(out, a, i),
         DataType::Binary => bytea(out, a.as_binary::<i32>().value(i)),
         DataType::LargeBinary => bytea(out, a.as_binary::<i64>().value(i)),
@@ -457,21 +457,14 @@ pub(crate) fn json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// A date as JSON text. Years 0 to 9999 are written with their four digits here; chrono's `%Y` takes a sign past that,
-/// so other years keep its form.
 /// The day `days` after 1970-01-01 as a cast to text writes it.
 fn date(out: &mut String, days: i64) { json_string(out, &moment_text::text(|text| moment_text::day(text, days, |_| ()))); }
 
 /// A timestamp as JSON writes it: `2024-01-02T03:04:05.5`, to the microsecond, in UTC with `+00:00` when it has a zone.
-fn stamp(out: &mut String, a: &ArrayRef, i: usize, unit: &TimeUnit, zoned: bool) {
-    let (count, second, cut, places) = match unit {
-        TimeUnit::Second => (a.as_primitive::<TimestampSecondType>().value(i), 1, 1, 0),
-        TimeUnit::Millisecond => (a.as_primitive::<TimestampMillisecondType>().value(i), 1_000, 1, 3),
-        TimeUnit::Microsecond => (a.as_primitive::<TimestampMicrosecondType>().value(i), 1_000_000, 1, 6),
-        TimeUnit::Nanosecond => (a.as_primitive::<TimestampNanosecondType>().value(i), 1_000_000_000, 1_000, 6),
-    };
-    let fraction = (count.rem_euclid(second) / cut, places);
-    json_string(out, &moment_text::text(|text| moment_text::stamp(text, count.div_euclid(second), fraction, 'T', if zoned { "+00:00" } else { "" })));
+fn stamp(out: &mut String, a: &ArrayRef, i: usize, zoned: bool) {
+    let Some((seconds, (fraction, places))) = moment_text::moment(a, i) else { return out.push_str("null") };
+    let fraction = if places == 9 { (fraction / 1_000, 6) } else { (fraction, places) };
+    json_string(out, &moment_text::text(|text| moment_text::stamp(text, seconds, fraction, 'T', if zoned { "+00:00" } else { "" })));
 }
 
 fn clock(out: &mut String, a: &ArrayRef, i: usize) {

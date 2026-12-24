@@ -736,8 +736,8 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
         return Ok(format!("\\x{}", f.value(i).try_to_string()?)); // (Arrow's text of bytes is their hex)
     }
     if matches!(a.data_type(), DataType::Date32 | DataType::Timestamp(..)) {
-        if let Some(one) = crate::moment_text::of(&a.slice(i, 1), |_| Ok(String::new()))? {
-            return Ok(one.as_string::<i32>().value(0).into());
+        if let Some(text) = crate::moment_text::one(a, i)? {
+            return Ok(text);
         }
     }
     match crate::interval_text::at(a, i)? {
@@ -1160,9 +1160,9 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if matches!(&e, Expr::AggregateFunction(f) if f.params.args.first().is_some_and(of_bytes)) {
         return Ok(Transformed::no(e));
     }
-    // (Spark's `concat` of bytes and a text joins the text they hold: its own coercion)
+    // (Spark's `concat` of bytes and a text joins the text they hold, and a date has its years there: its own coercion)
     let spark = matches!(&e, Expr::ScalarFunction(f) if f.func.name() == "spark_concat");
-    let said = |t: &DataType| if spark { leaf_written(t) } else { said(t) };
+    let said = |t: &DataType| if spark { leaf_written(t) && *t != DataType::Date32 } else { said(t) };
     let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| said(&t) || lists && in_lists(&t).is_some_and(|t| said(t) || *t == DataType::Boolean));
     let mut any = false;
     let mut write = |e: &mut Expr| {

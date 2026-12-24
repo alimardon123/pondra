@@ -301,10 +301,10 @@ mod tests {
                 let got = got.as_string::<i32>();
                 assert!(got.is_null(a.len() - 1));
                 for i in 0..a.len() - 1 {
-                    let (text, wanted) = (got.value(i), chronos(i));
+                    let (text, wanted) = (got.value(i), chronos(i).replace('+', "")); // (a year past 9999 is written whole)
                     if let Some(theirs) = text.strip_prefix("other ") {
                         let at = back.value(i);
-                        assert!(theirs == wanted && !(-62_135_596_800_000_000..253_402_300_800_000_000).contains(&at), "{f} {wanted}");
+                        assert!(theirs == chronos(i) && !(-62_135_596_800_000_000..253_402_300_800_000_000).contains(&at), "{f} {wanted}");
                         continue;
                     }
                     assert_eq!(text, wanted, "{f} over {t}");

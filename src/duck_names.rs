@@ -41,7 +41,14 @@ struct Printf(Signature);
 impl ScalarUDFImpl for Printf {
     fn name(&self) -> &str { "pondra_printf" }
     fn signature(&self) -> &Signature { &self.0 }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> { datafusion_spark::function::string::format_string().return_type(types) }
+    /// The format's type. (Spark's says it only with whether its answer may be NULL, and this one's may.)
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        match types.first() {
+            Some(DataType::Null) => Ok(DataType::Utf8),
+            Some(t) if crate::leaves::is_text(t) => Ok(t.clone()),
+            _ => Err(refused("42883", "printf takes a format, a text, and the values it names: printf('%s is %d', name, n)")),
+        }
+    }
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let mut nulls = None;
         let mut formats: Option<ArrayRef> = None;
@@ -83,13 +90,14 @@ impl ScalarUDFImpl for Printf {
 /// handed on as one or the other.
 #[cfg(feature = "spark")]
 fn spelled(formats: &ArrayRef, at: usize) -> Result<bool> {
-    static CODES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"%(?:(\d+)\$)?[-#+ 0,(]*\d*(?:\.\d+)?([A-Za-z%])").expect("a pattern"));
+    static CODES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"%(?:(\d+)\$|<)?[-#+ 0,(]*\d*(?:\.\d+)?([A-Za-z%])").expect("a pattern"));
     let (mut text, mut number) = (false, false);
     for format in formats.as_string::<i32>().iter().flatten() {
-        let mut next = 0;
-        for code in CODES.captures_iter(format).filter(|c| &c[2] != "%") {
-            let of = match code.get(1) {
+        let (mut next, mut of) = (0, 0);
+        for code in CODES.captures_iter(format).filter(|c| !matches!(&c[2], "%" | "n")) {
+            of = match code.get(1) {
                 Some(n) => n.as_str().parse().unwrap_or(0),
+                None if code[0].starts_with("%<") => of, // (the one before again)
                 None => {
                     next += 1;
                     next
@@ -487,6 +495,7 @@ mod tests {
     #[cfg(feature = "spark")]
     #[tokio::test]
     async fn printf_writes_each_value_as_its_text() {
+        async fn row(sql: &str) -> Result<Vec<String>, String> { super::row(&sql.replace("printf(", "pondra_printf(")).await } // (as `friendly` names it)
         let moments = row("SELECT printf('%s|%s|%5s|%S', d, ts, true, 'x'), printf('%s', d + 1), printf('%2$s %1$s', TIME '03:04:05', [1, 2]) FROM (VALUES (DATE '2024-01-05', TIMESTAMP '2024-01-05 03:04:05.5')) t(d, ts)").await;
         assert_eq!(moments.unwrap(), ok(&["2024-01-05|2024-01-05 03:04:05.5| true|X", "2024-01-06", "[1, 2] 03:04:05"]));
         assert_eq!(row("SELECT printf('%s', 1.50::decimal(5,2)), printf('%%%.1f %s', 1.50::decimal(5,2), n) FROM (VALUES (2.25::decimal(4,2))) t(n)").await.unwrap(), ok(&["1.50", "%1.5 2.25"]));

@@ -761,10 +761,10 @@ impl AnalyzerRule for InZone {
 }
 
 /// Whether a function hands its arguments on, or says what type one is: it reads no clock, so they keep their label. So
-/// does each of Pondra's own a rule writes (a join's marker, `InZone`'s, which know the zone) but the two that write text.
+/// does each of Pondra's own a rule writes (a join's marker, `InZone`'s, which know the zone) but the three that write text.
 fn hands_on(name: &str) -> bool {
     match name.strip_prefix("pondra_") {
-        Some(own) => !matches!(own, "leaf_text" | "nested_text"),
+        Some(own) => !matches!(own, "leaf_text" | "nested_text" | "printf"),
         None => matches!(
             name,
             "coalesce" | "nullif" | "nvl" | "nvl2" | "greatest" | "least" | "make_array" | "named_struct" | "struct" | "row" | "map" | "make_map" | "get_field" | "array_element" | "arrow_cast" | "arrow_typeof"

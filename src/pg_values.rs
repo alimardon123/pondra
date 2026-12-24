@@ -10,7 +10,7 @@ use postgres_types::Kind;
 use std::borrow::Cow;
 use crate::type_names::VECTOR;
 use crate::pg_bytea;
-use crate::pg_text::{interval_text, time_text};
+use crate::pg_text::interval_text;
 
 // A parameter comes as its bytes, text or binary as the client chose. Binary is first written as the
 // text Postgres would have sent (`binary_text`); then `read` reads that text strictly and writes
