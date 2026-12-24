@@ -368,6 +368,7 @@ pub(crate) fn may_meet(e: &Expr) -> bool {
         Expr::Between(b) => escaped(&b.low) || escaped(&b.high),
         Expr::Case(c) => c.when_then_expr.iter().any(|(w, t)| escaped(w) || escaped(t)) || c.else_expr.as_deref().is_some_and(escaped),
         Expr::ScalarFunction(f) => f.args.iter().any(escaped) && matches!(f.name(), "coalesce" | "nullif" | "greatest" | "least"),
+        Expr::AggregateFunction(f) => f.func.name() == "string_agg" && f.params.args.iter().any(escaped),
         _ => false,
     }
 }

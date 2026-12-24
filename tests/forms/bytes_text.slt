@@ -43,6 +43,38 @@ SELECT string_agg(b, ',' ORDER BY b)::text, string_agg(b::text, ',' ORDER BY b) 
 ----
 \x012c02 \x01,\x02
 
+# (a quoted separator beside bytes is bytes too)
+query T
+SELECT string_agg(b, '\x00' ORDER BY b)::text FROM (VALUES ('\x01'::bytea), ('\x02')) v(b)
+----
+\x010002
+
+# in a VALUES, whose column is of the type its rows have; in a DEFAULT, and in an INSERT of one row
+query T
+SELECT b::text FROM (VALUES ('x' || '\x01'::bytea), ('abc'), (NULL)) v(b)
+----
+\x7801
+\x616263
+NULL
+
+statement ok
+CREATE TABLE byd (i INT, s TEXT DEFAULT '\x6162'::bytea::text, b BYTEA DEFAULT 'x' || '\x01'::bytea)
+
+statement ok
+INSERT INTO byd (i) VALUES (1)
+
+statement ok
+INSERT INTO byd VALUES (2, '\x5c783431'::bytea::text, '\x02'::bytea || 'y')
+
+query ITT
+SELECT i, s, b::text FROM byd ORDER BY i
+----
+1 \x6162 \x7801
+2 \x5c783431 \x0279
+
+statement ok
+DROP TABLE byd
+
 # the text the bytes hold
 query TT
 SELECT convert_from('\x616263'::bytea, 'UTF8'), decode('abc'::bytea)
@@ -79,6 +111,17 @@ query TT
 SELECT * FROM spark_sql('SELECT ''at '' || TIMESTAMP ''2024-01-02 03:04:05.5'' || ''!'' AS x, concat(TIMESTAMP ''2024-01-02 03:04:05'', 1.0D) AS y')
 ----
 at 2024-01-02 03:04:05.5! 2024-01-02 03:04:051.0
+
+# (bytes that make a character only together, a byte that makes none, a number beside bytes, a NULL beside an array)
+query TTTT
+SELECT * FROM spark_sql('SELECT X''C3'' || X''A9'' || ''x'' AS a, hex(X''ff'' || ''x'') AS b, X''6162'' || 1 AS c, array(1) || NULL AS d')
+----
+éx EFBFBD78 ab1 NULL
+
+query TT
+SELECT * FROM spark_sql('SELECT CAST(array(X''6162'', X''63'') AS STRING) AS a, CAST(array(TIMESTAMP ''2024-01-02 03:04:05.25'') AS STRING) AS b')
+----
+[ab, c] [2024-01-02 03:04:05.25]
 
 query TT
 SELECT * FROM spark_sql('SELECT lcase(X''4142'') AS x, btrim(X''202061'') AS y')

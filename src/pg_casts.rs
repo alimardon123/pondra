@@ -632,7 +632,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
         return true;
     }
     // (`uuid '…'`, `jsonb '…'`: the cast `typed_constant` writes)
-    static CONSTANT: crate::text::Look = crate::text::Look::new(&["uuid", "json"], || regex::Regex::new(r"(?i)\b(?:uuid|jsonb?)\s*(?:e?'|\$)").expect("a regex"));
+    static CONSTANT: crate::text::Look = crate::text::Look::new(&["uuid", "json"], || regex::Regex::new(r"(?i)\b(?:uuid|jsonb?)\s*e?'").expect("a regex"));
     if CONSTANT.is_match(code) {
         return true;
     }
