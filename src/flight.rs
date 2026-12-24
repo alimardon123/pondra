@@ -723,16 +723,17 @@ fn bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send 
 
 /// The values of each row a DoPut binds (`bound`), read whole, at most `ROWS_MAX`, and whether it sent a schema at all
 /// (arrow-go's client sends one with no columns and no rows for an `executemany` of none: it binds no rows).
-async fn rows_bound(w: Worded, sent: PeekableFlightDataStream, unpacked: Unpacked) -> Result<(Vec<Given>, bool), Status> {
+async fn rows_bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static, unpacked: Unpacked) -> Result<(Vec<Given>, bool), Status> {
+    let mut room = unpacked.most(); // (for its values, as each row holds them)
     let (mut sent, mut rows, mut schema) = (bound(w, sent, unpacked), vec![], false);
     while let Some(b) = sent.next().await {
         let b = b?;
         schema = true;
-        if rows.len() + b.num_rows() > ROWS_MAX {
+        if rows.len().saturating_add(b.num_rows()) > ROWS_MAX {
             return Err(refused("54000", format!("a prepared statement takes at most {ROWS_MAX} rows of values at once: send them in parts, or load them as a table (ingest)")));
         }
         for at in 0..b.num_rows() {
-            rows.push(statement::arrow_params(&b, at).map_err(w.err())?);
+            rows.push(statement::arrow_params(&b, at, &mut room).map_err(w.err())?);
         }
     }
     Ok((rows, schema))
@@ -1485,6 +1486,55 @@ mod tests {
         for bind in [true, false] {
             assert_eq!(read(&sent, bind).await.expect_err("refused"), "54000");
         }
+    }
+
+    /// The values bound are counted as each row's own copies, since a dictionary or a view sends a text once for however many rows
+    /// hold it: 10,000 rows of one long text took gigabytes, sent by a sign-in that only reads. And no count of rows wraps.
+    #[tokio::test]
+    async fn bound_values_are_counted_as_the_rows_copies() {
+        use datafusion::arrow::array::{Int32Array, NullArray, StringDictionaryBuilder, StringViewArray, StringViewBuilder};
+        use datafusion::arrow::datatypes::Int32Type;
+        let dictionary = |text: &str, rows: usize| {
+            let mut b = StringDictionaryBuilder::<Int32Type>::new();
+            (0..rows).for_each(|_| b.append_value(text));
+            Arc::new(b.finish()) as ArrayRef
+        };
+        let view = |text: &str, rows: usize| -> ArrayRef {
+            let mut b = StringViewBuilder::new();
+            b.append_value(text);
+            let one = b.finish();
+            Arc::new(StringViewArray::new(vec![one.views()[0]; rows].into(), one.data_buffers().to_vec(), None))
+        };
+        let listed = |text: &str, values: usize| -> ArrayRef {
+            let field = Arc::new(Field::new("item", dictionary("", 0).data_type().clone(), true));
+            Arc::new(datafusion::arrow::array::ListArray::new(field, datafusion::arrow::buffer::OffsetBuffer::from_lengths([values]), dictionary(text, values), None))
+        };
+        let read = |column: ArrayRef, lie: bool| async move {
+            let batch = RecordBatch::try_from_iter([("0", column)]).expect("a batch");
+            let first = RecordBatch::try_from_iter([("0", batch.column(0).slice(0, 1))]).expect("a batch");
+            let encoder = FlightDataEncoderBuilder::new().with_dictionary_handling(arrow_flight::encode::DictionaryHandling::Resend);
+            let mut sent: Vec<FlightData> = encoder.build(futures::stream::iter([Ok(first), Ok(batch)])).try_collect().await.expect("encoded");
+            if lie {
+                let head = &mut sent.last_mut().expect("the rows").data_header;
+                let mut said = head.to_vec();
+                while let Some(at) = said.windows(8).position(|w| w == 7_777i64.to_le_bytes()) {
+                    said[at..at + 8].copy_from_slice(&(-1i64).to_le_bytes());
+                }
+                *head = said.into();
+            }
+            let got = rows_bound(PLAIN, futures::stream::iter(sent).map(Ok), Unpacked::within(VALUES_MAX)).await;
+            got.map(|(rows, _)| rows.len()).map_err(|s| s.metadata().get("x-pondra-sqlstate").and_then(|c| c.to_str().ok()).unwrap_or_default().to_string())
+        };
+        let (short, long) = ("a text past twelve bytes", "x".repeat(200 << 10));
+        for (of, make) in [("dictionary", &dictionary as &dyn Fn(&str, usize) -> ArrayRef), ("view", &view)] {
+            assert_eq!(read(make(short, 9_000), false).await, Ok(9_001), "{of}");
+            assert_eq!(read(make(&long, 9_000), false).await, Err("54000".to_string()), "{of}");
+        }
+        assert_eq!(read(listed(short, 9_000), false).await, Ok(2));
+        assert_eq!(read(listed(&long, 9_000), false).await, Err("54000".to_string()), "one row's list");
+        assert_eq!(read(Arc::new(Int32Array::from(vec![1; 10_000])), false).await, Err("54000".to_string()), "a row too many");
+        assert_eq!(read(Arc::new(NullArray::new(7_777)), false).await, Ok(7_778));
+        assert_eq!(read(Arc::new(NullArray::new(7_777)), true).await, Err("22P02".to_string()), "-1 rows");
     }
 
     /// `rows` rows: an integer, and a text of about 40 bytes, so a batch of several pieces of Arrow.

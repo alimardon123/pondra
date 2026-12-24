@@ -15,10 +15,11 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::Arc;
 
-/// What the columns of Arrow messages unpack to, added up before one is. A compressed buffer begins with its length unpacked, as
-/// its sender says, and Arrow's reader sets that much memory aside before it unpacks a byte: a few hundred bytes that say 2^50
-/// stopped the whole process. So every reader of what others send, a door's or an extension's, has its messages pass here
-/// first, and one that says more than there is room for is refused by name (54000).
+/// What Arrow messages say their columns take, added up before one is read. A compressed buffer begins with its length unpacked, and
+/// Arrow's reader sets that much memory aside before it unpacks a byte; a column of no values has no buffer to check its rows by,
+/// and a table's own column is made as long. A few hundred bytes that said 2^50 bytes, or 2^40 rows, stopped the whole process. So
+/// every reader of what others send, a door's or an extension's, has its messages pass here first, and one that says more than
+/// there is room for is refused by name (54000).
 pub struct Unpacked {
     most: usize,
     /// Every message together, as they are held (else each alone, as it is let go before the next).
@@ -33,7 +34,7 @@ pub struct Unpacked {
 }
 
 impl Unpacked {
-    /// Messages that may unpack to `most` bytes, all of them together.
+    /// Messages that may take `most` bytes, all of them together.
     pub fn within(most: usize) -> Self { Self { most, together: true, sum: 0, lengths: VecDeque::new(), at: 0, head: vec![], left: 0 } }
 
     /// Messages of rows for a table: the queries' memory at most, all of them together.
@@ -41,6 +42,8 @@ impl Unpacked {
 
     /// The same, each message alone.
     pub fn each(self) -> Self { Self { together: false, ..self } }
+
+    pub fn most(&self) -> usize { self.most }
 
     /// A message that is here whole.
     pub fn message(&mut self, head: &[u8], body: &[u8]) -> Result<()> {
@@ -85,6 +88,11 @@ impl Unpacked {
         if !self.together {
             self.sum = 0;
         }
+        // (its rows, or a list's values where they are more, at 8 bytes each: what a table's column takes)
+        let nodes = columns.and_then(|c| c.nodes());
+        let rows = columns.iter().map(|c| c.length()).chain(nodes.iter().flatten().map(|n| n.length()));
+        let rows = rows.map(usize::try_from).try_fold(0, |most, n| n.map(|n| most.max(n)));
+        self.add(rows.map_err(|_| crate::codes::coded("22P02", "an Arrow message that says it has fewer than no rows"))?.saturating_mul(8))?;
         Ok(usize::try_from(message.bodyLength())?)
     }
 
@@ -97,18 +105,23 @@ impl Unpacked {
         }
         while let Some((_, length)) = self.lengths.pop_front_if(|(at, _)| at.saturating_add(8) <= to) {
             // (-1: a buffer sent as it is; less, which is none: Arrow's reader says so)
-            self.sum = self.sum.saturating_add(usize::try_from(i64::from_le_bytes(length)).unwrap_or(0));
+            self.add(usize::try_from(i64::from_le_bytes(length)).unwrap_or(0))?;
         }
         self.at = to;
+        Ok(())
+    }
+
+    fn add(&mut self, bytes: usize) -> Result<()> {
+        self.sum = self.sum.saturating_add(bytes);
         if self.sum > self.most {
             let most = self.most >> 20;
-            return Err(crate::codes::coded("54000", format!("compressed columns that say they unpack to {} bytes, more than the {most} MB there is room for: send fewer rows at once", self.sum)));
+            return Err(crate::codes::coded("54000", format!("columns that say they take {} bytes, more than the {most} MB there is room for: send fewer rows at once", self.sum)));
         }
         Ok(())
     }
 }
 
-/// The batches of a stream that is here whole, `ipc`, which may unpack to `most` bytes.
+/// The batches of a stream that is here whole, `ipc`, which may take `most` bytes.
 pub fn batches(ipc: &[u8], most: usize) -> Result<StreamReader<Cursor<&[u8]>>> {
     Unpacked::within(most).stream(ipc)?;
     Ok(StreamReader::try_new(Cursor::new(ipc), None)?)
@@ -283,7 +296,7 @@ fn fitted(mut c: ArrayRef) -> ArrayRef {
 mod tests {
     use super::*;
     use datafusion::arrow::array::{
-        BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int64Array, LargeStringArray, ListArray, NullArray, StringArray, StringViewArray,
+        BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, FixedSizeBinaryArray, Int64Array, LargeListArray, LargeStringArray, ListArray, NullArray, StringArray, StringViewArray,
         TimestampMicrosecondArray,
     };
     use datafusion::arrow::compute::concat_batches;
@@ -356,8 +369,29 @@ mod tests {
             }
             assert_eq!(code(SentReader::whole(honest.clone())), Ok(2));
             let weigh = |mut u: Unpacked| u.stream(&honest).is_ok();
-            assert_eq!([30_000, 20_000].map(|most| weigh(Unpacked::within(most))), [true, false], "two batches of 12,000 bytes and a dictionary");
-            assert!(weigh(Unpacked::within(20_000).each()));
+            assert_eq!([50_000, 30_000].map(|most| weigh(Unpacked::within(most))), [true, false], "two batches of 12,000 bytes and 1,000 rows, and a dictionary");
+            assert!(weigh(Unpacked::within(30_000).each()));
+        }
+    }
+
+    /// A column of no values has no buffer that its rows could be checked by: a stream that says more of them than there is room for,
+    /// in a batch or in a list, is refused, and one that says fewer than none.
+    #[test]
+    fn rows_that_no_buffer_holds_are_counted_as_a_table_would() {
+        let said = 1_234_567;
+        let none: ArrayRef = Arc::new(NullArray::new(said));
+        let field = Arc::new(datafusion::arrow::datatypes::Field::new("item", DataType::Null, true));
+        let list = LargeListArray::new(field, datafusion::arrow::buffer::OffsetBuffer::from_lengths([said]), none.clone(), None);
+        for column in [none, Arc::new(list)] {
+            let honest = sent(&[RecordBatch::try_from_iter([("n", column)]).unwrap()], IpcWriteOptions::default());
+            assert!(SentReader::whole(honest.clone()).is_ok());
+            for (told, code) in [(1i64 << 40, "54000"), (-1, "22P02")] {
+                let mut lie = honest.to_vec();
+                while let Some(at) = lie.windows(8).position(|w| w == (said as i64).to_le_bytes()) {
+                    lie[at..at + 8].copy_from_slice(&told.to_le_bytes());
+                }
+                assert_eq!(SentReader::whole(lie.into()).err().map(|e| crate::codes::of(&e)), Some(code), "{told} rows");
+            }
         }
     }
 
