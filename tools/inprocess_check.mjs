@@ -5,7 +5,7 @@
 //   node tools/inprocess_check.mjs <child>
 //
 // The library is found as connect() finds it: PONDRA_LIBRARY, else the platform's npm package.
-import { mkdtempSync, readdirSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { col, connect, open } from "../js/index.js";
@@ -127,8 +127,11 @@ async function js_reopen() {
     const misspelt = await refusal(join(root, "two"), { memory_gbb: 1 });
     await (await open(join(root, "three"), settings)).close(); // (open() still opens, with a warning)
     const changed = await refusal(join(root, "four"), { memory_gb: 2 });
+    const address = await refusal(join(root, "localhost:8080"), settings);
+    const lakes = readdirSync(root); // (each its user's alone: its catalog and its keys are in it)
+    const openToOthers = process.platform === "win32" ? [] : lakes.filter((n) => statSync(join(root, n)).mode & 0o077);
     await new Promise((r) => setImmediate(r)); // (a warning is emitted on the next tick)
-    return { count, shared, same_count: sameCount, left, beside, other_one: otherOne, misspelt, changed, warned };
+    return { count, shared, same_count: sameCount, left, beside, other_one: otherOne, misspelt, changed, address, lakes, open_to_others: openToOthers, warned };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

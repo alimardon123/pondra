@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval", "regr_avgx", "regr_avgy",
+    "make_interval", "regr_avgx", "regr_avgy", "any_value",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -3939,8 +3939,16 @@ fn expression(e: &mut Expr) -> Result<()> {
                 | ("max_by" | "arg_max" | "argmax" | "min_by" | "arg_min" | "argmin" | "arg_max_nulls_last" | "arg_min_nulls_last", 2 | 3)
                 | ("arg_max_null" | "arg_min_null", 2) => {
                     let many = a.len() == 3 || matches!(n.as_str(), "max" | "min");
-                    let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
-                    ensure!(f.over.is_none(), "{n}(…) OVER (…): {window}");
+                    let hint = if many { "use the n greatest or least in a GROUP BY, and join them to the rows" } else { "use the window's form, first_value(a) OVER (… ORDER BY b DESC)" };
+                    // (over a whole partition it is the first of the partition by the same order)
+                    let whole = match &f.over {
+                        None => None,
+                        Some(WindowType::WindowSpec(w)) if !many && w.window_name.is_none() && w.order_by.is_empty() && w.window_frame.is_none() => Some(match w.partition_by.as_slice() {
+                            [] => String::new(),
+                            by => format!("PARTITION BY {}", by.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
+                        }),
+                        Some(_) => return Err(crate::codes::coded("0A000", format!("{n}(…) OVER (…): {hint}"))),
+                    };
                     let once = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
                     ensure!(!once || a.len() == 2, "{n}(DISTINCT …, n): take the distinct rows in a subquery");
                     let desc = n.starts_with("max") || n.starts_with("arg_max") || n == "argmax";
@@ -3952,16 +3960,25 @@ fn expression(e: &mut Expr) -> Result<()> {
                     if x != by && !n.ends_with("_null") && !n.ends_with("_nulls_last") {
                         only.push(format!("({x}) IS NOT NULL"));
                     }
-                    let only = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", only.join(" AND ")) };
                     let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
-                    *e = grouped(expr(&match many {
-                        true => format!("array_slice(array_agg({}{x} ORDER BY {order}){only}, 1, {})", if once { "DISTINCT " } else { "" }, Printed(a[a.len() - 1])),
-                        false => format!("first_value({x} ORDER BY {order}){only}"),
+                    let only = only.join(" AND ");
+                    let filter = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {only})") };
+                    let counts = if only.is_empty() { "true" } else { &only };
+                    *e = grouped(expr(&match whole {
+                        Some(parts) => format!("first_value(CASE WHEN {counts} THEN {x} END) OVER ({parts} ORDER BY CASE WHEN {counts} THEN 0 END NULLS LAST, {order} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"),
+                        None if many => format!("array_slice(array_agg({}{x} ORDER BY {order}){filter}, 1, {})", if once { "DISTINCT " } else { "" }, Printed(a[a.len() - 1])),
+                        None => format!("first_value({x} ORDER BY {order}){filter}"),
                     })?);
                 }
                 ("split", 2) => f.name = ObjectName::from(vec![Ident::new("string_split")]), // (DuckDB's: `dialect_fns`' string_split)
                 // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
                 ("first" | "arbitrary", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
+                // (`any_value(x ORDER BY y)`, the first x that is not NULL by y, where DataFusion's any_value passes its ORDER BY by)
+                ("any_value", 1) if f.over.is_none() && matches!(&f.args, FunctionArguments::List(l) if l.clauses.iter().any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))) => {
+                    let some = format!("({}) IS NOT NULL", crate::text::print(a[0]));
+                    let only = expr(&f.filter.iter().map(|w| format!("({}) AND ", Printed(w))).chain([some]).collect::<String>())?;
+                    (f.name, f.filter) = (ObjectName::from(vec![Ident::new("first_value")]), Some(Box::new(only)));
+                }
                 ("sum_no_overflow", 1) => f.name = ObjectName::from(vec![Ident::new("sum")]),
                 // (`count_if(x)` is `count` of a CASE that is 1 where x is true, so DISTINCT, FILTER and OVER stay as written)
                 ("count_if" | "countif", 1) if f.name.0.len() == 1 => {
@@ -5352,9 +5369,9 @@ impl VisitorMut for ReadAs<'_> {
 // ---------------------------------------------------------------- DESCRIBE
 
 /// DuckDB's `DESCRIBE t`, `DESCRIBE 'f.csv'` and `DESCRIBE SELECT …` (`DESC` too): a row per column, in order, with its name, its type as SQL
-/// names it and whether it takes a NULL, in DuckDB's six columns (`key`, `default` and `extra` NULL here). DataFusion's
-/// answer named Arrow's types (`Int32`, `Utf8View`) in three (scales1201/D1). Another form (`DESCRIBE SHARE s`, Spark's
-/// `DESCRIBE EXTENDED t`) is left to whoever reads it.
+/// names it, whether it takes a NULL, its key (`PRI`, `UNI`) and its DEFAULT, in DuckDB's six columns (`extra` NULL, as there).
+/// DataFusion's answer named Arrow's types (`Int32`, `Utf8View`) in three (scales1201/D1). Another form (`DESCRIBE SHARE s`,
+/// Spark's `DESCRIBE EXTENDED t`) is left to whoever reads it.
 pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
     let Some(from) = described(sql) else { return Ok(None) };
     let cols = described_columns(host, &from).await?;
@@ -5362,7 +5379,8 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
         return Ok(None);
     }
     let none = "CAST(NULL AS VARCHAR)";
-    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, '{}', {none}, {none}, {none})", quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
+    let said = |v: Option<&str>| v.map_or_else(|| none.to_string(), quote);
+    let rows = cols.iter().enumerate().map(|(i, c)| format!("({i}, {}, {}, '{}', {}, {}, {none})", quote(&c.name), quote(&c.sql_type), c.takes_null(), said(c.key), said(c.default.as_deref())));
     Ok(Some(format!(
         "SELECT column_name, column_type, \"null\", \"key\", \"default\", extra FROM (VALUES {}) AS __describe(n, column_name, column_type, \"null\", \"key\", \"default\", extra) ORDER BY n",
         rows.collect::<Vec<_>>().join(", ")
@@ -5387,25 +5405,39 @@ pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -
         [s, t] => (host.name(), s.to_string(), t.to_string()),
         _ => (host.name(), "public".to_string(), named.clone()),
     };
-    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, {}, {}, {}, '{}')", quote(&catalog), quote(&schema), quote(&table), quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
+    let rows = cols.iter().enumerate().map(|(i, c)| format!("({i}, {}, {}, {}, {}, {}, '{}')", quote(&catalog), quote(&schema), quote(&table), quote(&c.name), quote(&c.sql_type), c.takes_null()));
     Ok(Some(format!(
         "SELECT table_catalog, table_schema, table_name, column_name, data_type, is_nullable FROM (VALUES {}) AS __columns(n, table_catalog, table_schema, table_name, column_name, data_type, is_nullable) ORDER BY n",
         rows.collect::<Vec<_>>().join(", ")
     )))
 }
 
+/// A column as DESCRIBE and SHOW COLUMNS say it.
+struct Described {
+    name: String,
+    sql_type: String,
+    nullable: bool,
+    key: Option<&'static str>,
+    default: Option<String>,
+}
+
+impl Described {
+    fn takes_null(&self) -> &'static str { if self.nullable { "YES" } else { "NO" } }
+}
+
 /// The columns DESCRIBE and SHOW COLUMNS name for `from` (a table's name, a quoted file name or a query in parentheses), in
-/// order, each its asker may read (`asks::showing`): its name, its one name (a table's column by the type it was declared as
-/// where its Arrow type doesn't say it, `Host::declared`, from the catalog; else `type_names::name`) and whether it takes a NULL.
-async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str) -> Result<Vec<(String, String, bool)>> {
+/// order, each its asker may read (`asks::showing`): its name, its type's one name (a table's column by the type it was declared as
+/// where its Arrow type doesn't say it, else `type_names::name`), whether it takes a NULL, its key and its DEFAULT. A table's
+/// say what it was declared with (`Host::declared`, from the catalog: a plan says every stored column may be NULL).
+async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str) -> Result<Vec<Described>> {
     let cols = crate::asks::shown(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))).await?; // (the columns its asker may read: `asks::showing`)
-    let declared = match from.starts_with(['(', '\'']) {
+    let mut declared = match from.starts_with(['(', '\'']) {
         true => Default::default(),
         false => host.declared(&crate::text::object_of(from)).await,
     };
     Ok(cols.into_iter().map(|c| {
-        let t = declared.get(&c.name).cloned().unwrap_or(c.sql_type);
-        (c.name, t, c.nullable)
+        let d = declared.remove(&c.name).unwrap_or_default();
+        Described { name: c.name, sql_type: d.sql_type.unwrap_or(c.sql_type), nullable: c.nullable && !d.not_null, key: d.key, default: d.default }
     }).collect())
 }
 
@@ -6275,10 +6307,14 @@ mod tests {
         assert_eq!(call("arg_max_nulls_last(y, x, 2)").unwrap(), "array_slice(array_agg(y ORDER BY x DESC NULLS LAST), 1, 2)");
         assert_eq!(call("count_star() FILTER (WHERE k > 1)").unwrap(), "count(*) FILTER (WHERE k > 1)");
         assert_eq!(call("arbitrary(k)").unwrap(), "first_value(k)");
+        assert_eq!(call("any_value(k)").unwrap(), "any_value(k)");
+        assert_eq!(call("any_value(k ORDER BY v DESC) FILTER (WHERE a OR b)").unwrap(), "first_value(k ORDER BY v DESC) FILTER (WHERE (a OR b) AND (k) IS NOT NULL)");
         assert_eq!(call("sum_no_overflow(k)").unwrap(), "sum(k)");
         assert_eq!(call("group_concat(DISTINCT s, ';')").unwrap(), "string_agg(DISTINCT s, ';')");
         assert_eq!(call("listagg(s)").unwrap(), "string_agg(s, ',')");
-        assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("not a window's"));
+        assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("use the n greatest or least in a GROUP BY"));
+        assert_eq!(call("arg_max(y, x) OVER (PARTITION BY k)").unwrap(), "first_value(CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN y END) OVER (PARTITION BY k ORDER BY CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN 0 END NULLS LAST, x DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)");
+        assert!(call("arg_max(y, x) OVER (ORDER BY k)").unwrap_err().to_string().contains("use the window's form"));
         assert_eq!(call("max(x)").unwrap(), "max(x)");
         assert_eq!(call("first(id ORDER BY id)").unwrap(), "first_value(id ORDER BY id)");
         assert_eq!(call("last(x) OVER (ORDER BY id)").unwrap(), "last_value(x) OVER (ORDER BY id)");

@@ -505,6 +505,21 @@ pub async fn alive(store: &Store, t: &Term, node: Option<At<'_>>) -> bool {
     marked(store, store.head(&mark_of(t.n)).await, node).await && !stepped_down(store, t.n).await
 }
 
+/// Until the leader of term `t`, which one that never beats waits for an answer of, is gone: looked at every ten seconds
+/// (`alive`: two requests), and once more five seconds after a look that finds it gone, so that an answer it sent as it let
+/// go comes first. A frozen leader is passed so in about 45 s, and one that marks itself is waited for as long as it works.
+pub async fn over(store: &Store, t: &Term, node: Option<At<'_>>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if !alive(store, t, node).await {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if !alive(store, t, node).await {
+                return;
+            }
+        }
+    }
+}
+
 /// Does a term's mark, as read, say that its holder is here (`alive`, past the checks made here, and `stepped_down`)?
 async fn marked(store: &Store, mark: object_store::Result<object_store::ObjectMeta>, node: Option<At<'_>>) -> bool {
     match mark {

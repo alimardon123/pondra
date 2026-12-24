@@ -64,6 +64,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
    anything is read: a DELETE's rows are gone, a TRUNCATE's other tables may hold new ones, a CREATE TABLE … AS's table may
    be gone. `cargo test --lib sent_again`.
+   A write is waited for as long as its leader holds the lake, not longer: a frozen one keeps its connections and answers nothing.
+   A node that lives finds that out by its beats (`Cluster::stop_following`). One that never beats (`pondra sql`), or that
+   writes to another lake (`write::deliver`), looks at the term's mark (`terms::over`). The write then ends as one whose
+   answer was lost, never sent again (`calls::lead`; a query's parts on that node run on). A leader that didn't answer as the
+   program came is written to through the bucket alone, where whoever leads next finds the request. (Not at `pondra://`: the
+   mark there is read through the frozen node itself.) `cargo test --lib leader_that_freezes_ends`.
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed
    (a second on once 32 files of its WAL wait, `Catalog::checkpoint_due`: files, not commits, which share them),
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a
@@ -387,3 +393,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `later`, answered once queued (`log::later_ok`, `log::answer_flush`): one row for any other table in the flush, and it waits for its commit.
    Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, `a_guest_beside_a_leader_reads_its_snapshot_and_log_not_the_stores_files`,
    `a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them`, `a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit`, and the tests of `log_reader.rs`.
+575. **A commit's rows are readable on the leader before its version says the commit is there** (`Lake::readable`: the catalog's entries and what changed (`Catalog::apply`), then the log's end (`Lake::visible`), then `Catalog::version`, then
+   whoever waits for rows is woken). An answer reads the version and then the rows, and is kept by that version (`Catalog::seen`): with the rows last, one that began in between was kept without them until the table's next commit, and a repeated
+   SELECT missed a row whose INSERT had been answered. Followers take a commit's changes under one lock (`Catalog::visible_n`).
+   Test: `a_commits_rows_are_readable_before_the_version_says_it_is_there`.

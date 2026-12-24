@@ -1766,7 +1766,7 @@ async fn brokers(app: &App, me: &Broker) -> Result<Vec<(i32, String, i32)>> {
 }
 
 async fn leader_broker(app: &App) -> Result<(i32, String, i32)> {
-    let b: Value = crate::calls::call(&app.lake.node, &app.members.leader().addr, crate::calls::Call::get("/cluster/kafka")).await?.checked()?.json().await?;
+    let b: Value = crate::calls::lead(&app.lake.node, &app.members.leader().addr, crate::calls::Call::get("/cluster/kafka")).await?.checked()?.json().await?;
     Ok((b["id"].as_i64().ok_or_else(|| anyhow!("the leader doesn't speak Kafka"))? as i32, b["host"].as_str().unwrap_or_default().into(), b["port"].as_i64().unwrap_or(-1) as i32))
 }
 

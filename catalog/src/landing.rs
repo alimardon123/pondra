@@ -96,14 +96,14 @@ impl Landing {
     /// Changes it and those it runs inside: a load alone where `to` leaves one as it is.
     fn set(&self, to: fn(u32) -> u32) {
         for m in self.all() {
-            let _ = m.at.fetch_update(SeqCst, SeqCst, |at| Some(to(at)).filter(|new| *new != at)); // (an error: as it was)
+            let _ = m.at.try_update(SeqCst, SeqCst, |at| Some(to(at)).filter(|new| *new != at)); // (an error: as it was)
         }
     }
 
     /// One more commit on its way, here and in those it runs inside. False, and none is, where one of them was stopped.
     fn more(&self) -> bool {
         let one = |at: u32| (at & STOPPED == 0).then_some(at + 1);
-        if self.at.fetch_update(SeqCst, SeqCst, one).is_err() {
+        if self.at.try_update(SeqCst, SeqCst, one).is_err() {
             return false;
         }
         let all = self.of.as_ref().is_none_or(|of| of.more());
@@ -118,7 +118,7 @@ impl Landing {
 
     /// Marks it stopped, as `may_stop` does, for who looks again soon and waits for nothing: false while it `lands`.
     pub fn stops(&self) -> bool {
-        self.at.fetch_update(SeqCst, SeqCst, |at| (at & (COUNT | LANDED | ENDED) == 0).then_some(at | STOPPED)).is_ok()
+        self.at.try_update(SeqCst, SeqCst, |at| (at & (COUNT | LANDED | ENDED) == 0).then_some(at | STOPPED)).is_ok()
     }
 
     /// Ends once the statement may be stopped, and marks it stopped: with no commit on its way, and none in that it is about to
@@ -254,9 +254,9 @@ pub const NAMED: &str = "x-pondra-named";
 /// the truth here too. Nothing more is sent for a statement nobody stops, but its name.
 pub async fn post(node: &NodeState, to: &str, call: Call) -> Result<Reply> {
     let way = under_way()?;
-    let Some(mark) = way.0.clone() else { return calls::call(node, to, call).await };
+    let Some(mark) = way.0.clone() else { return calls::lead(node, to, call).await };
     let name = uuid::Uuid::new_v4().simple().to_string();
-    let mut sent = std::pin::pin!(calls::call(node, to, call.header(NAMED, name.as_str())));
+    let mut sent = std::pin::pin!(calls::lead(node, to, call.header(NAMED, name.as_str())));
     let (reply, told) = tokio::select! {
         biased;
         reply = &mut sent => (reply?, false),

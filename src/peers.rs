@@ -171,7 +171,7 @@ async fn stats(State(app): State<App>, who: Option<axum::Extension<crate::auth::
     s["offers"] = crate::format::offers_json(&members.offers()); // (each live node's facts that its members may lack: `needs`)
     s["row_locks"] = j!(crate::locks::count(&app.lake)); // (ADR-067 §3: the row locks this lake's leader holds now)
     if let Some(seq) = &app.seq {
-        s["untiered_rows"] = j!(app.lake.backlog.load(std::sync::atomic::Ordering::Relaxed));
+        s["untiered_rows"] = j!(app.lake.backlog.rows());
         let mut ms = seq.commit_ms.lock().unwrap().clone();
         ms.sort_by(f64::total_cmp);
         let pct = |p: f64| ms.get(((ms.len() as f64 * p) as usize).min(ms.len().saturating_sub(1))).copied();

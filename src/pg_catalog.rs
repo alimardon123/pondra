@@ -734,8 +734,7 @@ fn table_columns(l: &TableMeta, read: &mut HashMap<String, DataType>) -> Vec<(St
             Some(t) => t.clone(),
             None => read.entry(c.dtype.clone()).or_insert_with(|| crate::answer::dtype(&c.dtype).unwrap_or(DataType::Utf8)).clone(),
         };
-        // (an identity column's default is its sequence: Postgres keeps no default for it in its catalog, but a serial's)
-        (c.name.clone(), t, c.not_null, c.default.clone().filter(|_| c.identity.as_ref().is_none_or(|i| i.serial)))
+        (c.name.clone(), t, c.not_null, c.shown_default().cloned())
     }).collect()
 }
 

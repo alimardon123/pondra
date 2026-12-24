@@ -205,7 +205,12 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
+mod window_frames; // (an aggregate over a frame of the rows around each, for `windows_by_batch`)
+mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)
+mod first_values; // (`first_value` and `last_value` of each group by packed keys: `arg_max`)
+mod windows_by_batch; // (a window over rows sorted by group, answered a batch at a time: DataFusion's stays for the rest)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;
@@ -258,6 +263,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_catalog::bridge;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_clauses;
+#[cfg(feature = "lake")] mod time_steps;
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
@@ -468,6 +474,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod write_delta; // (the Delta part's writer of its tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod write_iceberg; // (the Iceberg part's writer of its tables and of own tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod workspace;
+mod slides; // (an aggregate over a frame whose first row moves, for those that can't take a row back)
+mod pairs; // (corr, covar_samp, regr_slope and kin, right for values far from 0 and over such a frame)
 mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
 mod ranks; // (row_number, rank and dense_rank as bigints, ntile as an integer)
 

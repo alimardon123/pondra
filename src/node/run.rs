@@ -666,6 +666,12 @@ impl Node {
             if streamed {
                 cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader().addr.clone(), Some(cluster.leader().n), addr.clone(), replica, down.clone()));
                 if !lives {
+                    // (it never beats, `follow`: a leader that goes away without a word, frozen say, is found by its term's mark)
+                    let (its, url, of, this) = (lake.store.clone(), lake.url.clone(), cluster.leader().clone(), here.clone());
+                    here.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+                        crate::terms::over(&its, &of, Some(this.at(&url))).await;
+                        crate::calls::over(&this);
+                    });
                     // (a guest synced the lakes attached in SQL once, in `start_app`, from a view that skips the WAL, and
                     // syncs no more: an ATTACH its leader made in the last few seconds wasn't there yet, and `pondra sql`
                     // found no such table until the leader's next checkpoint. Once it holds what its leader had: again.)
@@ -2497,8 +2503,9 @@ mod tests {
     async fn a_portal_stopped_while_it_waited_says_why_at_a_later_execute() {
         let mut wire = Wire::open().await;
         wire.sql("BEGIN").await;
-        // (past the size an answer is gathered whole up to, `query::stream_bytes`: its rows are made two parts ahead of its client)
-        let sql = "SELECT 1 / (x - 250000) FROM generate_series(1, 5000000) AS g(x)";
+        // (a batch is past the size an answer is gathered whole up to, `query::stream_bytes`: its rows go from the first one, made
+        // two parts ahead of its client, whichever of the plan's parts runs ahead of the others on a busy machine)
+        let sql = "SELECT 1 / (x - 250000), rpad(x::text, 200) FROM generate_series(1, 5000000) AS g(x)";
         let mut sent = vec![parse("", sql, &[]), bind("p", "")];
         let (mut rows, mut unheard) = (0, 0);
         let why = loop {

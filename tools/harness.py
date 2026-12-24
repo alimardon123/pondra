@@ -185,7 +185,9 @@ def where_it_waits(pid, e):
     return "\n".join(out)
 
 
-LAKES, NODES, S3 = [], [], []  # what this run made: removed when it exits, unless --keep or PONDRA_KEEP=1
+# What this run made: its lakes, its nodes and the servers beside them (a bucket's stand-in, a broker), stopped and removed
+# when it exits (`all`: as each section ends), unless --keep or PONDRA_KEEP=1
+LAKES, NODES, BESIDE, S3 = [], [], [], []
 
 
 def new_lake():
@@ -219,12 +221,17 @@ def chromium(pw):
 
 @atexit.register
 def clean_up():
-    """Stop the nodes this run started and delete its lakes (buckets have size limits: R2's free tier is 10 GB)."""
+    """Stop the nodes this run started, and what ran beside them, and delete its lakes (buckets have size limits: R2's free tier is 10 GB)."""
     if getattr(A, "keep", False) or os.environ.get("PONDRA_KEEP") == "1":
         return
-    for n in NODES:
-        n.kill()
-    for lake in LAKES:
+    while NODES:
+        NODES.pop().kill()
+    while BESIDE:
+        p = BESIDE.pop()
+        p.kill()
+        p.wait()
+    while LAKES:
+        lake = LAKES.pop()
         try:
             if not lake.startswith("s3://"):
                 shutil.rmtree(lake, ignore_errors=True)
@@ -916,7 +923,7 @@ def loads():
 
     # (S3 through a local bucket, with a secret that covers it: the same statement loads; without one, refused)
     sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(s3p), "--zero"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    atexit.register(sim.kill)
+    BESIDE.append(sim)
     s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3p}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
     for _ in range(600):
         try:
@@ -1099,7 +1106,7 @@ def outside():
                 raise RuntimeError(f"port {port} is already in use")
     said = tempfile.TemporaryFile()  # (its errors, if it stops: a pipe nobody reads would fill and stop it)
     sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(s3p), "--zero"], stdout=subprocess.DEVNULL, stderr=said)
-    atexit.register(sim.kill)
+    BESIDE.append(sim)
     s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3p}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
     for _ in range(600):  # (a first import of moto on a fresh machine takes a while)
         if sim.poll() is not None:
@@ -1471,7 +1478,7 @@ def _rest_sim(port, flags):
     err = tempfile.TemporaryFile()  # (its errors, if it stops)
     sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_iceberg_rest.py"), "--port", str(port), *flags],
                            stdout=subprocess.DEVNULL, stderr=err)
-    atexit.register(sim.kill)
+    BESIDE.append(sim)
     for _ in range(300):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/_stats", timeout=2).read()
@@ -1506,7 +1513,7 @@ def catalogs():
     said = tempfile.TemporaryFile()
     moto = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(moto_p), "--zero"],
                             stdout=subprocess.DEVNULL, stderr=said)
-    atexit.register(moto.kill)
+    BESIDE.append(moto)
     s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{moto_p}", region_name="us-east-1", aws_access_key_id="admin", aws_secret_access_key="adminsecret")
     for _ in range(600):  # (a first import of moto on a fresh machine takes a while)
         if moto.poll() is not None:
@@ -1665,7 +1672,7 @@ def clouds():
                 raise RuntimeError(f"port {port} is already in use")
     here = os.path.dirname(os.path.abspath(__file__))
     gcs = subprocess.Popen([sys.executable, os.path.join(here, "sim_gcs.py"), "--port", str(gport), "--bucket", "lakes", "--bucket", "ext"])
-    atexit.register(gcs.kill)
+    BESIDE.append(gcs)
     key = json.dumps({"gcs_base_url": f"http://127.0.0.1:{gport}", "disable_oauth": True, "client_email": "", "private_key": "", "private_key_id": ""})
     conn = f"DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey={AZURITE_KEY};BlobEndpoint=http://127.0.0.1:{aport}/devstoreaccount1;"
     owner = uuid.uuid4().hex
@@ -1675,7 +1682,7 @@ def clouds():
     azurite = os.environ.get("AZURITE") or shutil.which("azurite-blob") or next(iter(glob_.glob(os.path.expanduser("~/azurite/node_modules/.bin/azurite-blob"))), None)
     if azurite:
         az = subprocess.Popen([azurite, "--blobHost", "127.0.0.1", "--blobPort", str(aport), "--inMemoryPersistence", "--silent", "--skipApiVersionCheck", "--loose"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        atexit.register(az.kill)
+        BESIDE.append(az)
         from azure.storage.blob import BlobServiceClient
         for _ in range(100):
             try:
@@ -1756,9 +1763,11 @@ def start_kafka(port, root):
     cluster = subprocess.run([f"{home}/bin/kafka-storage.sh", "random-uuid"], capture_output=True, text=True, env=env).stdout.strip().splitlines()[-1]
     subprocess.run([f"{home}/bin/kafka-storage.sh", "format", "--standalone", "-t", cluster, "-c", conf, "--add-scram", "SCRAM-SHA-256=[name=alice,password=alice-secret]"], capture_output=True, env=env, check=True)
     broker = subprocess.Popen([f"{home}/bin/kafka-server-start.sh", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-    atexit.register(broker.kill)
+    BESIDE.append(broker)
     import kafka as kp
     for _ in range(120):
+        if broker.poll() is not None:
+            raise RuntimeError(f"Kafka stopped as it started: {home}/logs/server.log says why")
         try:
             kp.KafkaAdminClient(bootstrap_servers=f"127.0.0.1:{port}").close()
             return broker
@@ -16889,8 +16898,9 @@ def telemetry():
     finally:
         for n in (a, b, c, d, small):
             n.stop()
-        recv.shutdown()
-        ai_srv.shutdown()
+        for stub in (recv, ai_srv):
+            stub.shutdown()
+            stub.server_close()  # (its port free for the next section)
     ok = all(v is True for v in checks.values()) and not info["exceptions"]
     print(json.dumps({"telemetry": checks, "ok": ok, "info": info}, indent=1, default=str))
     if not ok:
@@ -18572,7 +18582,7 @@ def served():
     import boto3, socket
     sim_p, bk_p, ear_p = P + 20, P + 21, P + 22
     sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(sim_p), "--zero"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    atexit.register(sim.kill)
+    BESIDE.append(sim)
     s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{sim_p}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
     for _ in range(600):  # (a first import of moto takes a while)
         try:
@@ -18587,8 +18597,7 @@ def served():
     ear.listen(5)
     ear.settimeout(0.5)
     def listen():  # (whatever dials the node named: its request's first bytes)
-        end = time.monotonic() + 90
-        while time.monotonic() < end:
+        while ear.fileno() >= 0:  # (until it is closed)
             try:
                 c, _ = ear.accept()
             except OSError:
@@ -18622,6 +18631,7 @@ def served():
     }
     time.sleep(3)  # (a node syncs its attachments every second: had one been kept, it would have dialed by now)
     m4["attached"] = as_owner("SELECT name FROM pondra.databases ORDER BY name")
+    ear.close()
     info["M4"] = {k: str(v)[:300] for k, v in m4.items()} | {"heard": [h.decode(errors="replace") for h in heard]}
     refused_m4 = [m4[k] for k in ("owner: a node's lake", "owner: a folder", "admin token: a raw Attach of a node's lake")]
     checks["a database in a bucket attaches no node's lake or folder (ATTACH, the owner's, a raw Attach with the admin token): refused saying --attach; nothing dials the node named; a bucket's lake attaches (11-02 M4)"] = \
@@ -26648,7 +26658,7 @@ def extensions():
         import boto3
         s3p, said = A.port + 77, tempfile.TemporaryFile()
         sim = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "sim_r2.py"), "--port", str(s3p), "--zero"], stdout=subprocess.DEVNULL, stderr=said)
-        atexit.register(sim.kill)
+        BESIDE.append(sim)
         s3 = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3p}", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
         for _ in range(600):  # (a first import of moto on a fresh machine takes a while)
             if sim.poll() is not None:
@@ -38598,8 +38608,8 @@ def friendly():
     share = [count("SELECT count(*) AS n FROM t USING SAMPLE 10%"), count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE SYSTEM (10)) s"),
              count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE (5 ROWS)) s")]
     checks["USING SAMPLE n ROWS / n%, TABLESAMPLE (n) / (n ROWS): samples of those sizes (TABLESAMPLE was ignored)"] = len(ids) == 7 and ids <= set(range(2000)) and 100 < share[0] < 320 and 100 < share[1] < 320 and share[2] == 5
-    refused = [_raises_text(lambda q=q: sql(A.port, q)) for q in ("SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY", "SELECT max_by(id, x) OVER () FROM t")]
-    checks["refused by name: FETCH … PERCENT, max_by(…) OVER"] = "PERCENT" in refused[0] and "first_value" in refused[1]
+    refused = [_raises_text(lambda q=q: sql(A.port, q)) for q in ("SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY", "SELECT max_by(id, x) OVER (ORDER BY id) FROM t")]
+    checks["refused by name: FETCH … PERCENT, max_by(…) OVER (ORDER BY …)"] = "PERCENT" in refused[0] and "first_value" in refused[1]
     # json_extract with a column as its path: g names the key ('a' reads an object, 'b' and 'c' find none), JSON compared as parsed
     jp = "SELECT id, json_extract(j, g) AS v FROM t ORDER BY id LIMIT 20"
     (jcn, jgot), (jdn, jwant) = ours(jp), theirs(jp)
@@ -40795,7 +40805,10 @@ def backpressure():
     again holds that lock while its rows commit, so a commit held back behind tiering stopped every
     write for good (Nexmark's twenty views, now and then). 8,000 rows written fast, 500 a write,
     wait for tiering (never half of them in the log at once; all of them without the wait); then
-    150 writes under two such views each answer in time, and the views == their queries."""
+    150 writes under two such views each answer in time, and the views == their queries. A small write
+    goes on past the line that a load filled the log to, a big one waits for the round (invariant 576),
+    into a table alone and into one that a view looks its rows up in, whose appends take that lock."""
+    import concurrent.futures as cf
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=2, backlog=1000).start()
     q = lambda s: sql(A.port, s)
@@ -40822,6 +40835,27 @@ def backpressure():
             slowest = max(slowest, time.time() - t)
         checks[f"…while views run their queries again: 150 writes, each in time (slowest {slowest:.1f} s{'; ' + stuck if stuck else ''})"] = stuck is None
         checks["…and the views == their queries"] = stuck is None and all(_bykey_same(q, name, query, by) for name, (query, by) in views.items())
+        node.stop()
+        node = Node(lake, A.port, tier_secs=60, backlog=1000).start()
+        for t in ("alone", "joined", "names"):
+            q(f"CREATE TABLE {t} (k BIGINT, v BIGINT)")
+        q("CREATE MATERIALIZED VIEW named AS SELECT n.k, e.v FROM names n JOIN joined e ON n.k = e.k")
+        for t in ("alone", "joined"):
+            call(A.port, "POST", "/tier", timeout=60)
+            put = lambda i, n, t=t: call(A.port, "POST", f"/append/{t}?producer=line&seq={i + 1}", rows(i, n), timeout=60)
+            put(0, 1000)
+            took = []
+            for i in range(1, 11):
+                s = time.time()
+                put(i, 5)
+                took.append(time.time() - s)
+            with cf.ThreadPoolExecutor(1) as pool:
+                big = pool.submit(put, 11, 500)
+                waits = not cf.wait([big], timeout=1).done
+                call(A.port, "POST", "/tier", timeout=60)
+                big.result()
+            what = "a table a view looks up" if t == "joined" else "a table"
+            checks[f"into {what}, past the line: ten small writes go on (slowest {max(took):.1f} s), a big one waits for the round"] = max(took) < 5 and waits
     finally:
         node.kill()
     for name, good in checks.items():
@@ -42425,8 +42459,8 @@ def all_tests():
         if unknown:
             sys.exit(f"--only: no section {', '.join(sorted(unknown))}")
         sections = tuple(t for t in sections if t.__name__ in wanted)
-    out = {}
-    for t in shard(sections, k, n):
+    out, held = {}, listened_on(A.port)
+    for t in taken(shard(sections, k, n)):
         if t is load:
             A.secs = min(A.secs, 20)
         t0 = time.time()
@@ -42441,6 +42475,15 @@ def all_tests():
                 if not cover.DIR:
                     raise
                 traceback.print_exc()  # (the map's run goes on: the section is marked failed, and always run)
+                out[t.__name__] = False
+            clean_up()  # (whichever section comes next finds its ports free: their order is the machine's, `taken`)
+            end = time.time() + 2  # (a socket closed while a thread waits on it ends with that wait)
+            while (left := listened_on(A.port) - held) and time.time() < end:
+                time.sleep(0.1)
+            if left:
+                held |= left  # (said once: of the section that left it)
+                print(f"harness all: {t.__name__} left something listening on {', '.join(map(str, sorted(left)))}: a process it starts goes in BESIDE, "
+                      f"a server in a thread ends with server_close()", file=sys.stderr, flush=True)
                 out[t.__name__] = False
             said["ok"] = out[t.__name__] is not False
         print(f"harness all: {t.__name__} took {time.time() - t0:.0f} s", file=sys.stderr, flush=True)
@@ -42632,6 +42675,32 @@ def shard(sections, k, n):
     return [t for t in sections if t in mine]
 
 
+def listened_on(first, n=3000):
+    """The ports from `first` to `n` past it that something on this machine listens on (Linux; none said elsewhere)."""
+    held = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if os.path.exists(table):
+            with open(table) as f:
+                held |= {int(at.rsplit(":", 1)[1], 16) for _, at, _, state, *_ in map(str.split, f.readlines()[1:]) if state == "0A"}
+    return {p for p in held if first <= p < first + n}
+
+
+def taken(sections):
+    """`sections` as this process runs them: each in its order; or with --beside, where several processes on a machine have
+    the same share and the same folder, the longest that none has taken yet, each time one ends (who makes a section's folder
+    there takes it). So they end about together, whatever a section took."""
+    if not A.beside:
+        yield from sections
+        return
+    os.makedirs(A.beside, exist_ok=True)
+    for t in sorted(sections, key=lambda t: -SECS.get(t.__name__, 5)):
+        try:
+            os.mkdir(os.path.join(A.beside, t.__name__))
+        except FileExistsError:
+            continue
+        yield t
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["crash", "upsert", "deal", "outside", "catalogs", "clouds", "kafkas", "tiering", "tails", "pace", "compacting", "upkeep", "memory", "fence", "reader", "insert", "serverless", "retries", "clients", "kafka", "outbox", "behind", "alter", "windows", "sessions", "finals", "finishes", "bykey", "refreshed", "asof", "sums", "schemas", "changes", "guard", "files", "layouts", "clusters", "copies", "streams", "columns", "colorder", "vieworder", "movereaders", "viewtext", "diffs", "otherviews", "fills", "fills_big", "dedup", "procedures", "functions", "external", "names", "answers", "writes", "adopted", "kept", "ids", "rewrites", "planned", "followers", "transactions", "upserts", "point_upserts", "live", "temps", "across", "attached", "found", "renames", "workspace", "server", "scale", "flight", "first", "users", "row_filters", "read_only", "max_rows", "measure_checks", "max_memory", "agent_branch", "secrets", "sealed", "safety", "guarded", "served", "reached", "owned", "signed", "guesses", "sso", "sso_flow", "sso_pg", "versions", "stopped", "flows", "begin", "doors", "cursors", "fdw", "fkeys", "pooled", "prepared", "returning", "withwrites", "objects", "registry", "connections", "find", "listings", "rejects", "table_checks", "whole_rules", "measures", "rollups", "facts", "sequences", "constraints", "references", "ddlgaps", "sqla", "enums", "uuids", "colnames", "bytea", "vectors", "inets", "filecols", "bi", "remembered", "sparksql", "variables", "use", "scripts", "tasks", "hot", "minmax", "history", "plans", "learn", "friendly", "duckdb_forms", "dialects", "patterns", "matches", "publishing", "backpressure", "answers_big", "load", "loads", "all", "unique_doors", "autocommit", "round7", "waits", "pkey", "keycloak", "memorylake", "jsons", "jsonedits", "lateral", "onerow", "jsonfns", "recursive", "extensions", "synced", "agents", "described", "idle_cost", "formats", "every_table", "files_asked", "own_iceberg", "registered", "telemetry"])
@@ -42645,6 +42714,7 @@ if __name__ == "__main__":
     ap.add_argument("--secs", type=int, default=30)
     ap.add_argument("--flush-ms", type=int, default=250)
     ap.add_argument("--shard", default="1/1", help="all: only the K-th of N shares of its sections, each about as long (CI runs them side by side)")
+    ap.add_argument("--beside", metavar="DIR", help="all: take the --shard's sections in turn with the other processes given this folder, new for each run (CI's four a machine)")
     ap.add_argument("--only", help="all: only these sections (comma-separated), dealt out by --shard as the whole suite is")
     A = ap.parse_args()
     try:

@@ -22,7 +22,7 @@ use crate::lifecycle::Life;
 use crate::node_state::NodeState;
 use crate::records::Of;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex, Weak};
 use crate::clock::Instant;
 use std::time::Duration;
@@ -632,6 +632,10 @@ impl Col {
 
     /// Its Arrow type as SQL reads it: `sql_type`, else its files' (`dtype`).
     pub fn sql_type(&self) -> &str { self.sql_type.as_deref().unwrap_or(&self.dtype) }
+
+    /// Its DEFAULT as a listing shows it: an identity column's is its sequence, and Postgres's catalog keeps none for it, but
+    /// a serial's.
+    pub fn shown_default(&self) -> Option<&String> { self.default.as_ref().filter(|_| self.identity.as_ref().is_none_or(|i| i.serial)) }
 }
 
 /// A table's columns as its entry keeps them in memory (redesign 1b, piece 6b): the list (`Stored`), the one shape the
@@ -2336,7 +2340,7 @@ fn merge_files(partitions: usize) -> usize { (512 / partitions.max(1)).clamp(4, 
 fn merge_fan_in(memory: usize, partitions: usize) -> usize { (memory / partitions.max(1) / (8 << 20)).clamp(4, 64) }
 
 /// `ctx` with the spill disk of the sorts that feed a window (their merges read `merge_fan_in` runs at once) in place of
-/// the lake's; the pool, the caches and the stores as they are. `held::HeldInExec` runs its input on it. The disk is made
+/// the lake's; the pool, the caches and the stores as they are. `held::HeldInExec` and `windows_by_batch` run their input on it. The disk is made
 /// once for the process for each fan-in, as its spill folder is, which the node's memory for queries gives
 /// (`env::NodeMemory`); spills off, a disk that can't be made, or a platform with no disk (a page's, whose spills are its
 /// lake's own file: `Scratch::disk`) leave `ctx` as it is.
@@ -2635,8 +2639,10 @@ pub struct Lake {
     pub url: String, // absolute local dir or "s3://bucket/prefix" (gs://, az://, abfss:// too; memory://id in this process)
     pub store: Store,
     pub cat: Catalog,
-    pub hwm: watch::Sender<u64>, // the last committed segment this node knows of
-    pub backlog: std::sync::atomic::AtomicU64, // leader: rows in the log not yet tiered (all tables)
+    /// The last committed segment this node knows of. Read it through `visible`, and never hold a `borrow()` across an await: the
+    /// commit loop moves it before it answers, so it would wait for that borrow, and every write behind it.
+    pub hwm: watch::Sender<u64>,
+    pub backlog: crate::log::Backlog, // leader: rows in the log not yet tiered (all tables)
     pub rt: Arc<RuntimeEnv>,         // shared by all queries: object store registry + Parquet metadata cache
     tail: Arc<TailCell>, // decoded log rows
     kept: (Arc<Footers>, Arc<FileStatistics>), // DataFusion's caches of Parquet footers and of files' statistics (`rt`'s)
@@ -3289,8 +3295,7 @@ impl Lake {
             if need == 0 {
                 cat.send(Frame::Change(d.clone()));
             }
-            cat.apply(&d); // our in-memory catalog
-            cat.committed.store(d.id, Relaxed);
+            lake.readable(&d);
             cat.send(Frame::Committed(d.id));
             let _ = to_bucket.send((handle, d.id));
             let _ = done.send(());
@@ -3445,6 +3450,26 @@ impl Lake {
         match self.cat.is_writer() {
             true => *self.hwm.borrow(),
             false => self.cat.visible_n().saturating_sub(1),
+        }
+    }
+
+    /// Leader: commit `d` is readable here. Its rows are, in the log (`visible`), before the version says it is there
+    /// (`Catalog::version`): an answer begun at a version has read every commit up to it, and is kept by that. Whoever waits
+    /// for rows is woken after both.
+    fn readable(&self, d: &Delta) {
+        self.cat.apply(d); // our in-memory catalog
+        let more = next_in(&d.puts).is_some_and(|n| {
+            let (last, mut more) = (n.saturating_sub(1), false);
+            self.hwm.send_if_modified(|h| {
+                more = last > *h;
+                *h = last.max(*h);
+                false
+            });
+            more
+        });
+        self.cat.committed.store(d.id, Release);
+        if more {
+            self.hwm.send_modify(|_| ());
         }
     }
 
@@ -4222,6 +4247,9 @@ impl Touched {
         }
     }
 }
+
+/// The log's next segment number (the lake's "n") that a commit's `puts` say, if they say one.
+fn next_in(puts: &[(String, Bytes)]) -> Option<u64> { puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice(v).ok()) }
 
 /// The staged tables (`sys::staged_for`) commit `d` deletes and puts none back: a replace's old one, or a transaction's
 /// staged table once it is renamed to its name (`Touched::forget`).
@@ -5006,8 +5034,8 @@ impl Catalog {
                 tables.extend(d.puts.iter().map(|(k, _)| k.as_str()).chain(d.deletes.iter().map(String::as_str)).filter_map(|k| k.strip_prefix("t/")).map(str::to_string));
             }
         }
-        if let Some((_, v)) = d.puts.iter().find(|(k, _)| k == "n") {
-            self.last_n.fetch_max(serde_json::from_slice(v).unwrap_or(1), Relaxed);
+        if let Some(n) = next_in(&d.puts) {
+            self.last_n.fetch_max(n, Relaxed);
         }
         // (The leader reads inline data from its own store; everyone else keeps it until their
         // view has it. With the whole catalog here, a deleted key is simply gone.)
@@ -5028,7 +5056,7 @@ impl Catalog {
             touched.forget(staged_gone(d));
         }
         if !quiet {
-            self.loud.fetch_max(d.id, Relaxed);
+            self.loud.fetch_max(d.id, Release);
         }
         if moves_rights(self.marks, d) {
             self.rights.fetch_max(d.id, Relaxed);
@@ -5180,7 +5208,7 @@ impl Catalog {
         o.retain(|_, v| v.1.is_some()); // (deleted keys: absent from the whole catalog)
         self.pruned.fetch_max(c, Relaxed); // older streamed commits are in the snapshot
         self.streamed.fetch_max(c, Relaxed);
-        self.loud.fetch_max(c, Relaxed);
+        self.loud.fetch_max(c, Release);
         {
             let mut touched = self.touched.lock().unwrap();
             touched.all(c); // (what changed in it isn't told apart)
@@ -5256,8 +5284,8 @@ impl Catalog {
     /// commits don't count: every read but the history's is the same across them.
     pub fn version(&self) -> Option<u64> {
         match self.kv.is_writer() {
-            true => Some(self.loud.load(Relaxed).min(self.committed.load(Relaxed))), // (`apply` comes just before `committed`)
-            false => self.mirror.load(Relaxed).then(|| self.loud.load(Relaxed)),
+            true => Some(self.loud.load(Acquire).min(self.committed.load(Acquire))), // (`Lake::readable`: `apply` comes just before `committed`)
+            false => self.mirror.load(Relaxed).then(|| self.loud.load(Acquire)),
         }
     }
 
@@ -6065,7 +6093,7 @@ impl Catalog {
     async fn stamped(&self, puts: &mut [(String, Bytes)], c: u64, told: bool, olds: &mut Olds, carried: &mut Carried, minting: &mut Minting) -> Result<()> {
         let now = crate::log::now_ms();
         // (the log's last commit as of this write: the segment it commits, if it commits one, else the last before)
-        let next = puts.iter().find(|(k, _)| k == "n").and_then(|(_, v)| serde_json::from_slice::<u64>(v).ok()).unwrap_or_else(|| self.last_n.load(Relaxed));
+        let next = next_in(puts).unwrap_or_else(|| self.last_n.load(Relaxed));
         let n = next.saturating_sub(1);
         for i in 0..puts.len() {
             if !puts[i].0.starts_with("t/") {
@@ -6555,6 +6583,37 @@ pub(crate) mod tests {
         assert_eq!(lake.inside(&format!("{root}/data/ice/..\\o\\x")), None, "a backslash `..` leaves it too");
         assert_eq!(lake.inside(&format!("{root}/data/./ice")), None);
         assert_eq!(lake.inside("/elsewhere/data/ice/x"), None, "outside the lake");
+        Ok(())
+    }
+
+    /// Whoever reads the leader's version and then its rows has the rows of every commit up to it (invariant 575): an answer kept by
+    /// that version would else be kept without the rows of its last commit, until the table's next one. 300 commits, each of one
+    /// segment, watched from another thread all the while.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_commits_rows_are_readable_before_the_version_says_it_is_there() -> Result<()> {
+        let lake = Lake::open(&format!("memory://seen-{}", uuid::Uuid::new_v4().simple()), true, false, NodeState::unhosted()).await?;
+        let (version, rows) = (lake.cat.version().context("a leader's version")?, lake.visible());
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let (lake, ended) = (lake.clone(), ended.clone());
+            move || {
+                let mut behind = vec![];
+                while !ended.load(Relaxed) {
+                    let commits = lake.cat.version().map_or(0, |v| v - version);
+                    let segments = lake.visible() - rows;
+                    if segments < commits {
+                        behind.push((commits, segments));
+                    }
+                }
+                behind
+            }
+        });
+        for i in 1..=300 {
+            lake.cat.write(vec![("n".into(), json(&(rows + 1 + i)))], &[]).await?.await?;
+            assert_eq!((lake.cat.version(), lake.visible()), (Some(version + i), rows + i), "commit {i}, answered");
+        }
+        ended.store(true, Relaxed);
+        assert_eq!(watcher.join().unwrap(), vec![], "(commits the version says, segments readable) while they landed");
         Ok(())
     }
 

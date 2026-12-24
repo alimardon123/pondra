@@ -10,9 +10,10 @@
 use crate::checked::MOST;
 use crate::codes::coded;
 use crate::fsum;
+use crate::windows_whole::{pieces, rows_of, spans, window, Groups, InGroups};
 use anyhow::{anyhow, bail, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, ListArray, StringArray, StructArray, UInt32Array};
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -25,7 +26,7 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::function::WindowFunctionSimplification;
-use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, PartitionEvaluator, Projection, Signature, Volatility, WindowFunctionDefinition, WindowUDF, WindowUDFImpl};
+use datafusion::logical_expr::{ColumnarValue, EmptyRelation, Expr, LogicalPlan, Projection, Signature, Volatility, WindowFunctionDefinition};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::PhysicalExpr;
@@ -35,7 +36,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -668,8 +669,8 @@ impl<'a> Seen<'a> {
 /// Adds the threads a state reaches at a row (its epsilon closure) to `out`, in priority order (a Split's first target
 /// first). A state holds the first thread to reach it, which is the one preferred (see `Seen`).
 #[allow(clippy::too_many_arguments)]
-fn close(code: &[Inst], out: &mut Vec<Thread>, seen: &mut Seen<'_>, pc: usize, start: usize, path: Path, state: &Rc<State>, at: usize, n: usize) {
-    let mut todo = vec![pc];
+fn close(code: &[Inst], out: &mut Vec<Thread>, todo: &mut Vec<usize>, seen: &mut Seen<'_>, pc: usize, start: usize, path: Path, state: &Rc<State>, at: usize, n: usize) {
+    todo.push(pc);
     while let Some(pc) = todo.pop() {
         if !seen.first(pc, start, state) {
             continue;
@@ -733,6 +734,25 @@ enum Ending {
     Open { low: Option<i64> },
 }
 
+/// What the searches of a call use one after another: which generation of threads reached each state last (`Seen::Stamp`; `last` is
+/// the last generation), the states still to go through (`close`), a row's threads and the next row's, the row's decisions, and
+/// the state a match starts in.
+struct Searches {
+    stamp: Vec<usize>,
+    last: usize,
+    todo: Vec<usize>,
+    now: Vec<Thread>,
+    next: Vec<Thread>,
+    decisions: Vec<Decision>,
+    initial: Rc<State>,
+}
+
+impl Searches {
+    fn of(plan: &Plan) -> Searches {
+        Searches { stamp: vec![0; plan.code.len()], last: 0, todo: vec![], now: vec![], next: vec![], decisions: vec![], initial: Rc::new(start_state(plan)) }
+    }
+}
+
 /// A search's answer: its match, when it is decided, and the resume start of the search when it is open (`open_end`).
 struct Searched {
     found: Option<Found>,
@@ -742,23 +762,20 @@ struct Searched {
 /// The most preferred match that starts at or after `from`: the Pike VM's leftmost answer. A row's threads run in
 /// priority order; a match cuts the threads after it, and a higher-priority thread that matches later replaces it.
 /// No new thread starts once a match is found.
-/// `stamp` and `last` are the partition's, so a search costs its rows, not a clear of every state. With WITHIN a thread that
-/// would take a row too late dies (`within_ok`), and the threads of each start are kept apart (`Seen`).
+/// `s` is every search's (`Searches`), so one costs its rows, not a clear of every state. With WITHIN a thread that would take a
+/// row too late dies (`within_ok`), and the threads of each start are kept apart (`Seen`).
 /// A row is taken in three phases: each thread at a symbol takes the row and decides its row-only conditions (phase 1);
 /// each glue is evaluated once over its batch (phase 2); and the passing threads go on, in the order they came (phase 3).
 /// `m` is MATCH_NUMBER(): the matches so far, plus one. `room` is the partition's budgets, which each row draws on (`Part`).
-fn search(plan: &Plan, part: &Part, from: usize, stamp: &mut [usize], last: &mut usize, m: i64, ending: Ending, room: &mut Room) -> Result<Searched> {
+fn search(plan: &Plan, part: &Part, from: usize, s: &mut Searches, m: i64, ending: Ending, room: &mut Room) -> Result<Searched> {
+    let Searches { stamp, last, todo, now, next, decisions, initial } = s;
     let code = &plan.code;
     let (n, w) = (part.n, part.within);
     let stated = !plan.defines.is_empty();
     let cap = if stated { part.cap } else { MAX_THREADS };
-    let initial: Rc<State> = Rc::new(start_state(plan));
     let glued = part.planned.map_or(0, |p| p.glued.len());
     // the best match so far, as its start, its end and its path (built into a `Found` once, when the search returns)
     let mut best: Option<(usize, usize, Path)> = None;
-    let mut now: Vec<Thread> = vec![];
-    let mut next: Vec<Thread> = vec![];
-    let mut decisions: Vec<Decision> = vec![];
     let mut now_reached = Reached::default();
     let mut gen = *last + 1;
     let mut i = from;
@@ -779,11 +796,11 @@ fn search(plan: &Plan, part: &Part, from: usize, stamp: &mut [usize], last: &mut
         // (a new thread starts at this row last in line, so it is the least preferred)
         if best.is_none() && i < n {
             let mut seen = Seen::of(w, stated, stamp, gen, &mut now_reached);
-            close(code, &mut now, &mut seen, 0, i, None, &initial, i, n);
+            close(code, now, todo, &mut seen, 0, i, None, initial, i, n);
         }
         // phase 1: the threads at a symbol, in order, up to the first that matches (`decisions` is empty: see the end of the row)
         let mut batch: Vec<Vec<usize>> = vec![vec![]; glued];
-        for t in &now {
+        for t in now.iter() {
             match code[t.pc] {
                 Inst::Match => {
                     best = Some((t.start, i, t.path.clone()));
@@ -826,13 +843,13 @@ fn search(plan: &Plan, part: &Part, from: usize, stamp: &mut [usize], last: &mut
         let mut next_reached = Reached::default();
         {
             let mut seen = Seen::of(w, stated, stamp, gen_next, &mut next_reached);
-            for d in &decisions {
+            for d in decisions.iter() {
                 let pass = match d.check {
                     Some((g, pos)) => passed[g][pos],
                     None => true,
                 };
                 if pass {
-                    close(code, &mut next, &mut seen, d.pc, d.start, d.path.clone(), &d.state, i + 1, n);
+                    close(code, next, todo, &mut seen, d.pc, d.start, d.path.clone(), &d.state, i + 1, n);
                 }
             }
         }
@@ -844,7 +861,7 @@ fn search(plan: &Plan, part: &Part, from: usize, stamp: &mut [usize], last: &mut
         }
         // (the row's decisions are freed here, and the threads go on in the buffer the row swapped out, emptied at once)
         decisions.clear();
-        std::mem::swap(&mut now, &mut next);
+        std::mem::swap(now, next);
         next.clear();
         now_reached = next_reached;
         gen = gen_next;
@@ -853,10 +870,14 @@ fn search(plan: &Plan, part: &Part, from: usize, stamp: &mut [usize], last: &mut
     *last = gen + 1;
     // open mode: at the partition's end, a search with a thread still alive can change, so it is open rather than decided
     let resume = match ending {
-        Ending::Open { low } if i == n => open_end(&plan.code, part, &now, low),
+        Ending::Open { low } if i == n => open_end(&plan.code, part, now, low),
         _ => None,
     };
     let found = if resume.is_some() { None } else { best.map(|(start, end, path)| Found::of(start, end, path)) };
+    // (the threads left go now: their steps count against the partition's budget as long as they live)
+    now.clear();
+    next.clear();
+    decisions.clear();
     Ok(Searched { found, resume })
 }
 
@@ -933,16 +954,14 @@ fn check(part: &Part, plan: &Plan, glued: &Glued, types: &[Typed], states: &[&St
     }
     let batch = RecordBatch::try_new(glued.schema.clone(), columns)?;
     let out = glued.expr.evaluate(&batch)?.into_array(len)?;
-    bools(&out)
+    Ok(bools(&out)?.iter().collect())
 }
 
-/// The partition's matches, as each row's memberships (see `search`, with `partition`'s skip rule between them).
-/// Matches go on from the skip rule's place; an empty match goes on one row later.
-fn partition(plan: &Plan, part: &Part) -> Result<Vec<Vec<Mem>>> {
+/// The matches of a partition whose rows begin at row `at` of the call's, as its rows' memberships, put to `out` match by match (see
+/// `search`, with the skip rule between them). Matches go on from the skip rule's place; an empty match goes on one row later.
+fn partition(plan: &Plan, part: &Part, s: &mut Searches, at: usize, out: &mut Vec<(usize, Mem)>) -> Result<()> {
     let n = part.n;
-    let mut rows: Vec<Vec<Mem>> = vec![Vec::new(); n];
     let (mut from, mut m) = (0usize, 0i64);
-    let (mut stamp, mut gen) = (vec![0usize; plan.code.len()], 0usize);
     // (the budgets start here: the live steps now are the base the kept steps are counted from)
     let mut room = Room { live: live_steps(), keep: n + part.keep, reads: READS_PER_ROW * n + part.reads };
     while from < n {
@@ -950,25 +969,23 @@ fn partition(plan: &Plan, part: &Part) -> Result<Vec<Vec<Mem>>> {
             return Err(stopped());
         }
         // (MATCH_NUMBER is the matches so far, plus one: the one this search finds)
-        let Some(f) = search(plan, part, from, &mut stamp, &mut gen, m + 1, Ending::Closed, &mut room)?.found else { break };
+        let Some(f) = search(plan, part, from, s, m + 1, Ending::Closed, &mut room)?.found else { break };
         m += 1;
-        from = record(plan, &mut rows, &f, m, &mut room)?;
+        from = record(plan, at, out, &f, m, &mut room)?;
     }
-    Ok(rows)
+    Ok(())
 }
 
-/// Writes a found match's memberships into `rows`: one for each row of the match, or one for an empty match's row. Returns
-/// where the search goes on, by the skip rule. Each membership is taken from the kept-rows budget (`room.keep`).
-fn record(plan: &Plan, rows: &mut [Vec<Mem>], f: &Found, m: i64, room: &mut Room) -> Result<usize> {
+/// Puts a found match's memberships to `out`: one for each row of the match, or one for an empty match's row. Returns where the
+/// search goes on, by the skip rule. Each membership is taken from the kept-rows budget (`room.keep`).
+fn record(plan: &Plan, at: usize, out: &mut Vec<(usize, Mem)>, f: &Found, m: i64, room: &mut Room) -> Result<usize> {
     if f.start == f.end {
-        rows[f.start].push(Mem { m, sym: None, seq: None, excluded: false });
+        out.push((at + f.start, Mem { m, sym: None, seq: None, excluded: false }));
         room.keep = room.keep.saturating_sub(1);
         return Ok(f.start + 1);
     }
     room.keep = room.keep.saturating_sub(f.steps.len());
-    for (j, &(sym, excluded)) in f.steps.iter().enumerate() {
-        rows[f.start + j].push(Mem { m, sym: Some(sym), seq: Some(j as i64 + 1), excluded });
-    }
+    out.extend(f.steps.iter().enumerate().map(|(j, &(sym, excluded))| (at + f.start + j, Mem { m, sym: Some(sym), seq: Some(j as i64 + 1), excluded })));
     skip(plan, f, m)
 }
 
@@ -994,26 +1011,24 @@ struct Marker {
 
 /// Open mode for one partition. Decided matches are written, and the first open search stops the loop, so nothing from its
 /// resume start on gets a membership. A decided search with no match ends the loop too: the next run starts at the end.
-/// Returns each row's memberships, and the marker.
-fn partition_open(plan: &Plan, part: &Part, args: &OpenArgs) -> Result<(Vec<Vec<Mem>>, Marker)> {
+/// The memberships go to `out`, as `partition`'s do. Returns the marker.
+fn partition_open(plan: &Plan, part: &Part, args: &OpenArgs, s: &mut Searches, at: usize, out: &mut Vec<(usize, Mem)>) -> Result<Marker> {
     let n = part.n;
-    let mut rows: Vec<Vec<Mem>> = vec![Vec::new(); n];
     let (mut from, mut m) = (args.k, args.m);
-    let (mut stamp, mut gen) = (vec![0usize; plan.code.len()], 0usize);
     let mut room = Room { live: live_steps(), keep: n + part.keep, reads: READS_PER_ROW * n + part.reads };
     let mut resume = None;
     while from < n {
         if is_stopped(part) {
             return Err(stopped());
         }
-        let s = search(plan, part, from, &mut stamp, &mut gen, m + 1, Ending::Open { low: args.low }, &mut room)?;
-        if s.resume.is_some() {
-            resume = s.resume;
+        let ended = search(plan, part, from, s, m + 1, Ending::Open { low: args.low }, &mut room)?;
+        if ended.resume.is_some() {
+            resume = ended.resume;
             break;
         }
-        let Some(f) = s.found else { break };
+        let Some(f) = ended.found else { break };
         m += 1;
-        from = record(plan, &mut rows, &f, m, &mut room)?;
+        from = record(plan, at, out, &f, m, &mut room)?;
     }
     // the resume point is the open search's, or the end of the partition when no search is open
     let r = resume.unwrap_or(n);
@@ -1025,8 +1040,7 @@ fn partition_open(plan: &Plan, part: &Part, args: &OpenArgs) -> Result<(Vec<Vec<
         },
         _ => None,
     };
-    let marker = Marker { keep: (n - keep_from) as i64, k: (r - keep_from) as i64, next_m: m, due };
-    Ok((rows, marker))
+    Ok(Marker { keep: (n - keep_from) as i64, k: (r - keep_from) as i64, next_m: m, due })
 }
 
 /// Whether a thread that started at row `start` is alive at the partition's end: under WITHIN its start's time is no earlier
@@ -1050,14 +1064,6 @@ fn open_end(code: &[Inst], part: &Part, now: &[Thread], low: Option<i64>) -> Opt
         }
     }
     resume
-}
-
-/// An open-mode argument that is a whole number (k or m), read from its first row: the same on every row.
-fn open_int(values: &[ArrayRef], at: usize, name: &str) -> Result<i64> {
-    let column = values.get(at).with_context(|| format!("MATCH_RECOGNIZE: pondra_open has no {name}"))?;
-    let ints = cast(column, &DataType::Int64)?;
-    let ints = ints.as_any().downcast_ref::<Int64Array>().context("MATCH_RECOGNIZE: pondra_open's arguments are whole numbers")?;
-    ints.iter().next().flatten().with_context(|| format!("MATCH_RECOGNIZE: pondra_open's {name} is NULL"))
 }
 
 /// The struct fields of an open-mode answer: a match's four, then the marker's four (NULL on a membership).
@@ -1107,21 +1113,51 @@ fn structs_open(items: &[(Option<Mem>, Option<Marker>)], syms: &[String]) -> Res
     Ok(StructArray::try_new(open_fields(), arrays, Some(valid))?)
 }
 
-/// Open mode's answer: each row's memberships, and on the partition's last row the marker after them.
-fn answer_open(rows: &[Vec<Mem>], marker: Option<Marker>, syms: &[String]) -> Result<ArrayRef> {
-    let mut items: Vec<(Option<Mem>, Option<Marker>)> = vec![];
-    let mut lens = vec![];
-    for (i, r) in rows.iter().enumerate() {
-        let before = items.len();
-        items.extend(r.iter().map(|m| (Some(*m), None)));
-        if i + 1 == rows.len() {
-            items.extend(marker.map(|mk| (None, Some(mk))));
-        }
-        lens.push(items.len() - before);
-    }
+/// Open mode's answer for the rows up to each of `cuts`: each row's memberships of `found`, and after them, on a partition's last
+/// row, its marker.
+fn answer_open(found: &[(usize, Mem)], markers: &[(usize, Marker)], cuts: &[usize], syms: &[String]) -> Result<Vec<ArrayRef>> {
+    let placed = Placed::of(found.iter().map(|x| x.0).chain(markers.iter().map(|x| x.0)), rows_of(cuts), false);
+    let one = |i: &usize| match found.get(*i) {
+        Some((_, x)) => (Some(*x), None),
+        None => (None, markers.get(i - found.len()).map(|(_, mk)| *mk)),
+    };
     let item = Arc::new(Field::new("item", open_struct_type(), true));
-    let values: ArrayRef = Arc::new(structs_open(&items, syms)?);
-    Ok(Arc::new(ListArray::try_new(item, OffsetBuffer::from_lengths(lens), values, None)?) as ArrayRef)
+    pieces(cuts).map(|(from, to)| placed.lists(&item, from, to, |at| structs_open(&at.iter().map(one).collect::<Vec<_>>(), syms))).collect()
+}
+
+/// Items put in their rows' order, those of a row as they came: row `r`'s are `at[from[r]..from[r + 1]]`, each its place among the
+/// items, or `NONE`.
+struct Placed {
+    from: Vec<usize>,
+    at: Vec<usize>,
+}
+
+/// The place of no item.
+const NONE: usize = usize::MAX;
+
+impl Placed {
+    /// Of the items whose rows are `rows`, over `n` rows. With `each`, a row that has none has one `NONE`.
+    fn of(rows: impl Iterator<Item = usize> + Clone, n: usize, each: bool) -> Placed {
+        let mut from = vec![0; n + 1];
+        rows.clone().for_each(|r| from[r + 1] += 1);
+        for r in 0..n {
+            from[r + 1] = from[r] + from[r + 1].max(usize::from(each));
+        }
+        let (mut next, mut at) = (from.clone(), vec![NONE; from[n]]);
+        for (i, r) in rows.enumerate() {
+            at[next[r]] = i;
+            next[r] += 1;
+        }
+        Placed { from, at }
+    }
+
+    /// The rows `from..to`, each with the list of its items, which `values` makes of their places.
+    fn lists(&self, item: &FieldRef, from: usize, to: usize, values: impl Fn(&[usize]) -> Result<StructArray>) -> Result<ArrayRef> {
+        let ends = &self.from[from..=to];
+        let values = values(&self.at[ends[0]..ends[to - from]])?;
+        let lens = OffsetBuffer::from_lengths(ends.windows(2).map(|w| w[1] - w[0]));
+        Ok(Arc::new(ListArray::try_new(Arc::clone(item), lens, Arc::new(values), None)?))
+    }
 }
 
 /// A match: its rows `start..end`, and each row's symbol and excluded flag in order.
@@ -1230,48 +1266,50 @@ fn fields() -> Fields {
 fn struct_type() -> DataType { DataType::Struct(fields()) }
 
 /// Memberships as a struct column, NULL for an item that is None (a row in no match).
-fn structs(items: &[Option<Mem>], syms: &[String]) -> Result<StructArray> {
-    let valid = NullBuffer::from(items.iter().map(Option::is_some).collect::<Vec<bool>>());
-    let m: Int64Array = items.iter().map(|x| x.map(|x| x.m)).collect();
-    let sym: StringArray = items.iter().map(|x| x.and_then(|x| x.sym).map(|k| syms[k].as_str())).collect();
-    let seq: Int64Array = items.iter().map(|x| x.and_then(|x| x.seq)).collect();
-    let excluded: BooleanArray = items.iter().map(|x| x.map(|x| x.excluded)).collect();
+fn structs<'a>(items: impl Iterator<Item = Option<&'a Mem>> + Clone, syms: &[String]) -> Result<StructArray> {
+    let valid = NullBuffer::from(items.clone().map(|x| x.is_some()).collect::<Vec<bool>>());
+    let m: Int64Array = items.clone().map(|x| x.map(|x| x.m)).collect();
+    let sym: StringArray = items.clone().map(|x| x.and_then(|x| x.sym).map(|k| syms[k].as_str())).collect();
+    let seq: Int64Array = items.clone().map(|x| x.and_then(|x| x.seq)).collect();
+    let excluded: BooleanArray = items.map(|x| x.map(|x| x.excluded)).collect();
     let arrays: Vec<ArrayRef> = vec![Arc::new(m), Arc::new(sym), Arc::new(seq), Arc::new(excluded)];
     Ok(StructArray::try_new(fields(), arrays, Some(valid))?)
 }
 
-/// The answer for each row: its first membership (`pondra_match`), or all of them (`pondra_matches`, a list per row). With
-/// `unmatched`, a row in no match gives a list of one NULL item, so `unnest` keeps the row with its fields NULL.
-fn answer(rows: &[Vec<Mem>], syms: &[String], all: bool, unmatched: bool) -> Result<ArrayRef> {
+/// The answer for the rows up to each of `cuts`, from the memberships `found` with their rows: each row's first (`pondra_match`), or
+/// all of them (`pondra_matches`, a list per row). With `unmatched`, a row in no match gives a list of one NULL item, so `unnest`
+/// keeps the row with its fields NULL.
+fn answer(found: &[(usize, Mem)], cuts: &[usize], syms: &[String], all: bool, unmatched: bool) -> Result<Vec<ArrayRef>> {
+    let one = |i: &usize| found.get(*i).map(|(_, x)| x);
     if !all {
-        let first: Vec<Option<Mem>> = rows.iter().map(|r| r.first().copied()).collect();
-        return Ok(Arc::new(structs(&first, syms)?) as ArrayRef);
+        let mut first = vec![NONE; rows_of(cuts)];
+        found.iter().enumerate().rev().for_each(|(i, (r, _))| first[*r] = i);
+        return pieces(cuts).map(|(from, to)| Ok(Arc::new(structs(first[from..to].iter().map(one), syms)?) as ArrayRef)).collect();
     }
-    let mut flat: Vec<Option<Mem>> = vec![];
-    let mut lens = vec![];
-    for r in rows {
-        let items: Vec<Option<Mem>> = match r.is_empty() && unmatched {
-            true => vec![None],
-            false => r.iter().map(|m| Some(*m)).collect(),
-        };
-        lens.push(items.len());
-        flat.extend(items);
-    }
+    let placed = Placed::of(found.iter().map(|x| x.0), rows_of(cuts), unmatched);
     let item = Arc::new(Field::new("item", struct_type(), true));
-    let values: ArrayRef = Arc::new(structs(&flat, syms)?);
-    let lists = ListArray::try_new(item, OffsetBuffer::from_lengths(lens), values, None)?;
-    Ok(Arc::new(lists) as ArrayRef)
+    pieces(cuts).map(|(from, to)| placed.lists(&item, from, to, |at| structs(at.iter().map(one), syms))).collect()
 }
 
 /// A condition column as its rows' booleans; NULL is false.
-fn bools(column: &ArrayRef) -> Result<Vec<bool>> {
+fn bools(column: &ArrayRef) -> Result<BooleanBuffer> {
     let b = column.as_any().downcast_ref::<BooleanArray>().context("MATCH_RECOGNIZE: a DEFINE is a condition")?;
-    Ok(b.iter().map(|v| v == Some(true)).collect())
+    Ok(match b.nulls() {
+        Some(valid) => b.values() & valid.inner(),
+        None => b.values().clone(),
+    })
 }
 
-/// The spec's text, from the first row of its column (for a call whose spec is not a literal).
-fn spec_text(column: &ArrayRef) -> Result<String> {
-    let text = cast(column, &DataType::Utf8)?;
+/// A whole number that a call says at `row` (open mode's k and m, `pondra_nav`'s m).
+fn whole_number(column: &ArrayRef, row: usize, name: &str) -> Result<i64> {
+    let ints = cast(&column.slice(row, 1), &DataType::Int64)?;
+    let ints = ints.as_any().downcast_ref::<Int64Array>().with_context(|| format!("MATCH_RECOGNIZE: {name} is a whole number"))?;
+    ints.iter().next().flatten().with_context(|| format!("MATCH_RECOGNIZE: {name} is NULL"))
+}
+
+/// The spec's text (for a call whose spec is not a literal): a column's first row.
+fn spec_text(spec: &ColumnarValue) -> Result<String> {
+    let text = cast(&spec.to_array(1)?.slice(0, 1), &DataType::Utf8)?;
     let text = text.as_any().downcast_ref::<StringArray>().context("MATCH_RECOGNIZE: the spec is text")?;
     Ok(text.value(0).to_string())
 }
@@ -1408,9 +1446,7 @@ fn float_order(x: f64, y: f64) -> Ordering {
     }
 }
 
-/// The evaluator of one partition. The whole partition is matched at once: a match may look at any of its rows, so
-/// the window's frame and a bounded run don't apply.
-#[derive(Debug)]
+/// What answers a call: each partition (a group of the call's rows) is matched whole, as a match may look at any of its rows.
 struct Evaluator {
     all: bool,
     /// `pondra_open`: open mode, with k, m and w after the other values.
@@ -1427,91 +1463,112 @@ struct Evaluator {
     stop: Option<Arc<AtomicBool>>,
 }
 
-impl PartitionEvaluator for Evaluator {
-    fn uses_window_frame(&self) -> bool { false }
-
-    fn supports_bounded_execution(&self) -> bool { false }
-
-    fn evaluate_all(&mut self, values: &[ArrayRef], n: usize) -> DfResult<ArrayRef> {
-        self.run(values, n).map_err(external)
-    }
+impl Groups for Evaluator {
+    fn answer(&mut self, args: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> DfResult<Vec<ArrayRef>> { self.run(args, starts, cuts).map_err(external) }
 }
 
 impl Evaluator {
-    /// The answer for `n` rows. `values[0]` is the spec, then one condition column per symbol, WITHIN's time and interval when
-    /// within, the glue's row-only columns, and its value columns. `pondra_open` takes k, m and w after them, the watermark
-    /// in WITHIN's time's type, and answers in open mode (`partition_open`): the decided matches, and the marker on the last
-    /// row.
-    fn run(&mut self, values: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    /// The answer for rows whose partitions begin at `starts`, cut at `cuts`. `args[0]` is the spec, then one condition column per
+    /// symbol, WITHIN's time and interval when within, the glue's row-only columns, and its value columns. `pondra_open` takes k,
+    /// m and w after them, the watermark in WITHIN's time's type, and answers in open mode (`partition_open`): the decided matches,
+    /// and the marker on each partition's last row.
+    fn run(&mut self, args: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> Result<Vec<ArrayRef>> {
+        let n = rows_of(cuts);
         if n == 0 {
             return match self.open {
-                true => answer_open(&[], None, &[]),
-                false => answer(&[], &[], self.all, false),
+                true => answer_open(&[], &[], cuts, &[]),
+                false => answer(&[], cuts, &[], self.all, false),
             };
         }
-        let plan = self.ready(values)?;
+        let plan = self.ready(args)?;
         if self.open && plan.unmatched {
             return Err(coded("0A000", "MATCH_RECOGNIZE: an open search doesn't take WITH UNMATCHED ROWS"));
         }
-        let mut cond = vec![];
-        for k in 0..plan.syms.len() {
-            cond.push(bools(values.get(k + 1).context("MATCH_RECOGNIZE: a symbol without its condition")?)?);
-        }
+        // (every argument but the spec as a column)
+        let values: Vec<ArrayRef> = args.iter().skip(1).map(|v| Ok(v.to_array(n)?)).collect::<Result<_>>()?;
+        let conds = values.get(..plan.syms.len()).context("MATCH_RECOGNIZE: a symbol without its condition")?.iter().map(bools).collect::<Result<Vec<_>>>()?;
         // WITHIN's time and interval come after the symbols' conditions
         let timed_by = match plan.within {
             true => Some((
-                values.get(plan.syms.len() + 1).context("MATCH_RECOGNIZE: WITHIN has no time")?,
-                values.get(plan.syms.len() + 2).context("MATCH_RECOGNIZE: WITHIN has no interval")?,
+                values.get(plan.syms.len()).context("MATCH_RECOGNIZE: WITHIN has no time")?,
+                values.get(plan.syms.len() + 1).context("MATCH_RECOGNIZE: WITHIN has no interval")?,
             )),
             false => None,
         };
-        let within = timed_by.map(|(time, interval)| within_of(time, interval)).transpose()?;
+        let times = timed_by.map(|(time, interval)| within_of(time, interval)).transpose()?;
         // the glue's row-only columns, then its value columns
-        let first = 1 + plan.syms.len() + if plan.within { 2 } else { 0 };
+        let first = plan.syms.len() + if plan.within { 2 } else { 0 };
         let rows = values.get(first..first + plan.rows).context("MATCH_RECOGNIZE: the glue's row columns are missing")?;
         let columns = values
             .get(first + plan.rows..first + plan.rows + plan.values)
             .context("MATCH_RECOGNIZE: the glue's value columns are missing")?;
-        let (keep, reads) = budgets(plan.longest, n, self.planner.kept);
-        let part = Part {
-            cond: &cond,
-            within: within.as_ref(),
-            n,
-            rows,
-            values: columns,
-            planned: self.planned.as_deref(),
-            cap: STATE_CAP,
-            keep,
-            reads,
-            stop: self.stop.as_deref(),
-        };
-        if !self.open {
-            return answer(&partition(&plan, &part)?, &plan.syms, self.all, plan.unmatched);
-        }
-        // open mode's three arguments: k, m, and the watermark w (unused without WITHIN)
+        // open mode's three arguments: k, m, and the watermark w (unused without WITHIN), each a partition's own
         let at = first + plan.rows + plan.values;
-        let k = usize::try_from(open_int(values, at, "k")?).context("MATCH_RECOGNIZE: pondra_open's k is a count of rows")?;
-        let m = open_int(values, at + 1, "m")?;
-        if k > n {
-            return Err(coded("22000", "MATCH_RECOGNIZE: pondra_open's k is more rows than the partition has"));
-        }
-        let kernel = timed_by.map(|(time, interval)| Kernel::of(time, interval)).transpose()?;
-        let low = match &kernel {
-            Some(kn) => {
-                let w = values.get(at + 2).context("MATCH_RECOGNIZE: pondra_open has no watermark")?;
-                let tick = tick_of(w, &kn.time)?.context("MATCH_RECOGNIZE: pondra_open's watermark is NULL")?;
-                kn.low(tick.checked_add(1).context("MATCH_RECOGNIZE: pondra_open's watermark is out of range")?)?
-            }
-            None => None,
+        let open = |i: usize| values.get(at + i).context("MATCH_RECOGNIZE: pondra_open takes k, m and a watermark");
+        let kernel = match timed_by {
+            Some((time, interval)) if self.open => Some(Kernel::of(time, interval)?),
+            _ => None,
         };
-        let (found, marker) = partition_open(&plan, &part, &OpenArgs { k, m, low, kernel })?;
-        answer_open(&found, Some(marker), &plan.syms)
+        let mut searches = Searches::of(&plan);
+        let (mut found, mut markers) = (vec![], vec![]);
+        // a partition's conditions and times, written over the last one's
+        let mut cond: Vec<Vec<bool>> = vec![vec![]; conds.len()];
+        let mut within = times.as_ref().map(|_| Within { time: vec![], low: vec![] });
+        for (from, to) in spans(starts, n) {
+            let len = to - from;
+            for (own, all) in cond.iter_mut().zip(&conds) {
+                own.clear();
+                own.extend(all.slice(from, len).iter());
+            }
+            if let (Some(own), Some(all)) = (&mut within, &times) {
+                own.time.clear();
+                own.time.extend_from_slice(&all.time[from..to]);
+                own.low.clear();
+                own.low.extend_from_slice(&all.low[from..to]);
+            }
+            let own = |columns: &[ArrayRef]| columns.iter().map(|c| c.slice(from, len)).collect::<Vec<_>>();
+            let (keep, reads) = budgets(plan.longest, len, self.planner.kept);
+            let part = Part {
+                cond: &cond,
+                within: within.as_ref(),
+                n: len,
+                rows: &own(rows),
+                values: &own(columns),
+                planned: self.planned.as_deref(),
+                cap: STATE_CAP,
+                keep,
+                reads,
+                stop: self.stop.as_deref(),
+            };
+            if !self.open {
+                partition(&plan, &part, &mut searches, from, &mut found)?;
+                continue;
+            }
+            let k = usize::try_from(whole_number(open(0)?, from, "pondra_open's k")?).context("MATCH_RECOGNIZE: pondra_open's k is a count of rows")?;
+            let m = whole_number(open(1)?, from, "pondra_open's m")?;
+            if k > len {
+                return Err(coded("22000", "MATCH_RECOGNIZE: pondra_open's k is more rows than the partition has"));
+            }
+            let low = match &kernel {
+                Some(kn) => {
+                    let tick = tick_of(&open(2)?.slice(from, 1), &kn.time)?.context("MATCH_RECOGNIZE: pondra_open's watermark is NULL")?;
+                    kn.low(tick.checked_add(1).context("MATCH_RECOGNIZE: pondra_open's watermark is out of range")?)?
+                }
+                None => None,
+            };
+            let marker = partition_open(&plan, &part, &OpenArgs { k, m, low, kernel: kernel.clone() }, &mut searches, from, &mut found)?;
+            markers.push((to - 1, marker));
+        }
+        match self.open {
+            true => answer_open(&found, &markers, cuts, &plan.syms),
+            false => answer(&found, cuts, &plan.syms, self.all, plan.unmatched),
+        }
     }
 
     /// The spec's plan, read from the call's first value once, and its glue planned when a DEFINE reads the match.
-    fn ready(&mut self, values: &[ArrayRef]) -> Result<Arc<Plan>> {
+    fn ready(&mut self, args: &[ColumnarValue]) -> Result<Arc<Plan>> {
         if self.plan.is_none() {
-            let text = spec_text(values.first().context("MATCH_RECOGNIZE: no spec")?)?;
+            let text = spec_text(args.first().context("MATCH_RECOGNIZE: no spec")?)?;
             self.plan = Some(self.planner.plan(&text)?);
             self.text = text;
         }
@@ -1711,7 +1768,7 @@ fn aggregate_types(base: &SessionState, name: &str, value: &DataType) -> Result<
 
 /// The two window functions: `pondra_match` (a row's first membership) and `pondra_matches` (all of them, for matches
 /// that may share rows). The planner is the session's snapshot, and `stop` the statement's flag once bound (see `simplify`);
-/// neither is part of a function's identity, so the bound and unbound functions are equal.
+/// neither is part of a function's identity (its name is), so the bound and unbound functions are equal.
 #[derive(Debug)]
 struct Matcher {
     all: bool,
@@ -1722,22 +1779,7 @@ struct Matcher {
     stop: Option<Arc<AtomicBool>>,
 }
 
-impl PartialEq for Matcher {
-    fn eq(&self, other: &Self) -> bool {
-        (self.all, self.open) == (other.all, other.open) && self.signature == other.signature
-    }
-}
-
-impl Eq for Matcher {}
-
-impl Hash for Matcher {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self.all, self.open).hash(state);
-        self.signature.hash(state);
-    }
-}
-
-impl WindowUDFImpl for Matcher {
+impl InGroups for Matcher {
     fn name(&self) -> &str {
         match (self.open, self.all) {
             (true, _) => "pondra_open",
@@ -1759,14 +1801,12 @@ impl WindowUDFImpl for Matcher {
         let (all, open, signature, planner) = (self.all, self.open, self.signature.clone(), self.planner.clone());
         Some(Box::new(move |mut wf: WindowFunction, _: &SimplifyContext| -> DfResult<Expr> {
             let bound = Matcher { all, open, signature: signature.clone(), planner: planner.clone(), stop: Some(stop.clone()) };
-            wf.fun = WindowFunctionDefinition::WindowUDF(Arc::new(WindowUDF::from(bound)));
+            wf.fun = WindowFunctionDefinition::WindowUDF(Arc::new(window(bound)));
             Ok(Expr::WindowFunction(Box::new(wf)))
         }))
     }
 
-    fn partition_evaluator(&self, args: PartitionEvaluatorArgs) -> DfResult<Box<dyn PartitionEvaluator>> {
-        Ok(Box::new(evaluator_of(self.all, self.open, &self.planner, &self.stop, args)?))
-    }
+    fn groups(&self, args: PartitionEvaluatorArgs) -> DfResult<Box<dyn Groups>> { Ok(Box::new(evaluator_of(self.all, self.open, &self.planner, &self.stop, args)?)) }
 
     fn field(&self, field_args: WindowUDFFieldArgs) -> DfResult<FieldRef> {
         let t = match (self.open, self.all) {
@@ -1842,81 +1882,75 @@ pub fn register(ctx: &SessionContext) {
     let planner = Arc::new(Planner::new(Arc::new(ctx.state())));
     for (all, open) in [(false, false), (true, false), (true, true)] {
         let signature = Signature::variadic_any(Volatility::Immutable);
-        ctx.register_udwf(WindowUDF::from(Matcher { all, open, signature, planner: planner.clone(), stop: None }));
+        ctx.register_udwf(window(Matcher { all, open, signature, planner: planner.clone(), stop: None }));
     }
-    ctx.register_udwf(WindowUDF::from(Navigate { signature: Signature::any(5, Volatility::Immutable) }));
+    ctx.register_udwf(window(Navigate { signature: Signature::any(5, Volatility::Immutable) }));
 }
 
 /// `pondra_nav(value, keep, m, first, final)`, called over one match's rows in their order: at each row, `value` at the
 /// m-th (from 0) of the rows where `keep` is true, counted from the first (`first`) or from the last, among the rows up to
 /// this one (or all the match's, when `final`). NULL where there are not m+1. DataFusion's own first_value and last_value
 /// refuse a FILTER in a window, which is why this exists.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct Navigate {
     signature: Signature,
 }
 
-impl WindowUDFImpl for Navigate {
+impl InGroups for Navigate {
     fn name(&self) -> &str { "pondra_nav" }
 
     fn signature(&self) -> &Signature { &self.signature }
 
-    fn partition_evaluator(&self, _args: PartitionEvaluatorArgs) -> DfResult<Box<dyn PartitionEvaluator>> {
-        Ok(Box::new(NavEvaluator))
-    }
+    fn groups(&self, _: PartitionEvaluatorArgs) -> DfResult<Box<dyn Groups>> { Ok(Box::new(Navigated)) }
 
     fn field(&self, field_args: WindowUDFFieldArgs) -> DfResult<FieldRef> {
         Ok(Arc::new(argument(&field_args.input_fields()[0]).with_name(field_args.name()))) // (a jsonb measure is a jsonb)
     }
 }
 
-/// The evaluator of `pondra_nav`: the whole partition at once, as `Evaluator` reads its matches.
-#[derive(Debug)]
-struct NavEvaluator;
+/// What answers `pondra_nav`.
+struct Navigated;
 
-impl PartitionEvaluator for NavEvaluator {
-    fn uses_window_frame(&self) -> bool { false }
-
-    fn supports_bounded_execution(&self) -> bool { false }
-
-    fn evaluate_all(&mut self, values: &[ArrayRef], n: usize) -> DfResult<ArrayRef> {
-        nav(values, n).map_err(external)
-    }
+impl Groups for Navigated {
+    fn answer(&mut self, args: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> DfResult<Vec<ArrayRef>> { nav(args, starts, cuts).map_err(external) }
 }
 
-/// `pondra_nav` over `n` rows; `values` are its five columns. The kept rows are listed once, and each row then takes its
-/// answer's place from the list, so a partition costs its rows (`take` moves the values, with no frame scans).
-fn nav(values: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+/// `pondra_nav` over rows whose matches begin at `starts`; `args` are its five arguments. A match's kept rows are listed once, and
+/// each row then takes its answer's place from the list, so a match costs its rows (`take` moves the values, with no frame scans).
+/// An answer names the texts' buffers it reads, and not all those of a long match's batches.
+fn nav(args: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> Result<Vec<ArrayRef>> {
+    let n = rows_of(cuts);
+    let args = args.iter().map(|v| Ok(v.to_array(n)?)).collect::<Result<Vec<_>>>()?;
+    let [x, keep, m, first, last] = args.as_slice() else { bail!("MATCH_RECOGNIZE: pondra_nav takes five arguments") };
     if n == 0 {
-        return Ok(values[0].slice(0, 0));
+        return Ok(vec![x.slice(0, 0)]);
     }
-    let keep = bools(&values[1])?;
-    let m = usize::try_from(first_int(&values[2])?).context("MATCH_RECOGNIZE: pondra_nav's m is a count of rows")?;
-    let first = bools(&values[3])?[0];
-    let fin = bools(&values[4])?[0];
-    let kept: Vec<usize> = (0..n).filter(|&i| keep[i]).collect();
-    let mut up_to = 0;
+    // (the last three are literals, the same in every row)
+    let m = usize::try_from(whole_number(m, 0, "pondra_nav's m")?).context("MATCH_RECOGNIZE: pondra_nav's m is a count of rows")?;
+    let (keep, first, fin) = (bools(keep)?, bools(first)?.value(0), bools(last)?.value(0));
     let mut at: Vec<Option<u32>> = Vec::with_capacity(n);
-    for &kept_here in &keep {
-        up_to += usize::from(kept_here);
-        let count = if fin { kept.len() } else { up_to };
-        let pick = match (m < count, first) {
-            (false, _) => None,
-            (true, true) => kept.get(m).copied(),
-            (true, false) => kept.get(count - 1 - m).copied(),
-        };
-        at.push(pick.map(|j| j as u32));
+    let mut kept: Vec<usize> = vec![];
+    for (from, to) in spans(starts, n) {
+        kept.clear();
+        kept.extend(keep.slice(from, to - from).set_indices().map(|i| from + i));
+        let mut up_to = 0;
+        for i in from..to {
+            up_to += usize::from(keep.value(i));
+            let count = if fin { kept.len() } else { up_to };
+            let pick = match (m < count, first) {
+                (false, _) => None,
+                (true, true) => kept.get(m).copied(),
+                (true, false) => kept.get(count - 1 - m).copied(),
+            };
+            at.push(pick.map(|j| j as u32));
+        }
     }
-    Ok(datafusion::arrow::compute::take(values[0].as_ref(), &UInt32Array::from(at), None)?)
+    let few = |(from, to): (usize, usize)| -> Result<ArrayRef> {
+        let answer = datafusion::arrow::compute::take(x.as_ref(), &UInt32Array::from(at[from..to].to_vec()), None)?;
+        Ok(crate::answer::few_names(RecordBatch::try_from_iter_with_nullable([("x", answer, true)])?).column(0).clone())
+    };
+    pieces(cuts).map(few).collect()
 }
-
-/// A literal argument (the same in every row), read from its first row as a whole number.
-fn first_int(column: &ArrayRef) -> Result<i64> {
-    let ints = cast(column, &DataType::Int64)?;
-    let ints = ints.as_any().downcast_ref::<Int64Array>().context("MATCH_RECOGNIZE: pondra_nav reads a whole number")?;
-    ints.iter().next().flatten().context("MATCH_RECOGNIZE: pondra_nav's m is NULL")
-}
-
 
 /// A PATTERN's text as a pattern, and the symbols it names in the order they first appear (a symbol's number is its place
 /// here: the DEFINE columns go by it, and so do the matcher's conditions). The text is sqlparser's own of the clause's
@@ -2147,7 +2181,7 @@ impl<'a> Pat<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{partition as matched, partition_open as matched_open, *};
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
     use datafusion::arrow::datatypes::{IntervalMonthDayNanoType, TimeUnit};
     use std::time::{Duration, Instant};
@@ -2155,6 +2189,27 @@ mod tests {
     /// The rows' conditions: `rows[r]` lists the symbols row r meets.
     fn conds(rows: &[Vec<usize>], syms: usize) -> Vec<Vec<bool>> {
         (0..syms).map(|k| rows.iter().map(|r| r.contains(&k)).collect()).collect()
+    }
+
+    /// Each row's memberships, of those `found`.
+    fn by_row(n: usize, found: Vec<(usize, Mem)>) -> Vec<Vec<Mem>> {
+        let mut rows = vec![vec![]; n];
+        found.into_iter().for_each(|(r, m)| rows[r].push(m));
+        rows
+    }
+
+    /// The memberships of a partition alone, row by row.
+    fn partition(plan: &Plan, part: &Part) -> Result<Vec<Vec<Mem>>> {
+        let mut found = vec![];
+        matched(plan, part, &mut Searches::of(plan), 0, &mut found)?;
+        Ok(by_row(part.n, found))
+    }
+
+    /// The same in open mode, with the marker.
+    fn partition_open(plan: &Plan, part: &Part, args: &OpenArgs) -> Result<(Vec<Vec<Mem>>, Marker)> {
+        let mut found = vec![];
+        let marker = matched_open(plan, part, args, &mut Searches::of(plan), 0, &mut found)?;
+        Ok((by_row(part.n, found), marker))
     }
 
     /// Each row's memberships as text: `1a2` (match 1, symbol a, place 2), `1-` for an empty match's row.
@@ -2514,18 +2569,20 @@ mod tests {
         assert_eq!(refused("a{-b"), "MATCH_RECOGNIZE: PATTERN (a{-b): expected -} after b");
     }
 
-    /// `pondra_nav` over one partition's rows: the value, the keep flags, then m, first and final for each row.
+    /// `pondra_nav` over one match's rows: the value, the keep flags, then m, first and final. The match is given twice, as two
+    /// matches, and answers the same both times.
     fn nav_of(value: &[Option<i64>], keep: &[Option<bool>], m: i64, first: bool, fin: bool) -> Vec<Option<i64>> {
         let n = value.len();
-        let cols: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from(value.to_vec())),
-            Arc::new(BooleanArray::from(keep.to_vec())),
-            Arc::new(Int64Array::from(vec![m; n])),
-            Arc::new(BooleanArray::from(vec![first; n])),
-            Arc::new(BooleanArray::from(vec![fin; n])),
+        let args = [
+            ColumnarValue::Array(Arc::new(Int64Array::from(value.repeat(2)))),
+            ColumnarValue::Array(Arc::new(BooleanArray::from(keep.repeat(2)))),
+            ScalarValue::from(m).into(),
+            ScalarValue::from(first).into(),
+            ScalarValue::from(fin).into(),
         ];
-        let out = nav(&cols, n).unwrap();
-        out.as_any().downcast_ref::<Int64Array>().unwrap().iter().collect()
+        let out: Vec<Vec<_>> = nav(&args, &[0, n], &[n, 2 * n]).unwrap().iter().map(|a| a.as_any().downcast_ref::<Int64Array>().unwrap().iter().collect()).collect();
+        assert_eq!(out[0], out[1]);
+        out[0].clone()
     }
 
     const VALUE: [Option<i64>; 4] = [Some(10), Some(20), Some(30), Some(40)];
@@ -2564,13 +2621,13 @@ mod tests {
     #[test]
     fn with_unmatched_rows_pondra_matches_gives_a_null_item() {
         let syms = vec!["a".to_string()];
-        let rows = vec![vec![], vec![Mem { m: 1, sym: Some(0), seq: Some(1), excluded: false }]];
-        let out = answer(&rows, &syms, true, true).unwrap();
+        let found = [(1, Mem { m: 1, sym: Some(0), seq: Some(1), excluded: false })];
+        let out = answer(&found, &[2], &syms, true, true).unwrap().remove(0);
         let lists = out.as_any().downcast_ref::<ListArray>().unwrap();
         assert_eq!(lists.value(0).len(), 1);
         assert!(lists.value(0).is_null(0));
         assert!(lists.value(1).is_valid(0));
-        let plain = answer(&rows, &syms, true, false).unwrap();
+        let plain = answer(&found, &[2], &syms, true, false).unwrap().remove(0);
         assert_eq!(plain.as_any().downcast_ref::<ListArray>().unwrap().value(0).len(), 0);
     }
 
@@ -2826,15 +2883,15 @@ mod tests {
     fn a_search_stops_when_its_statement_flag_is_set() {
         // a flag set before the search runs stops it at its first row, with 57014; unset, the same search answers
         let text = spec("a", PAST);
-        let values: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec![text.as_str()])), Arc::new(BooleanArray::from(vec![true; 3]))];
+        let values = [ColumnarValue::from(ScalarValue::from(text.as_str())), ColumnarValue::Array(Arc::new(BooleanArray::from(vec![true; 3])))];
         let stop = Arc::new(AtomicBool::new(true));
         let mut stopped = Evaluator { all: false, open: false, planner: Arc::new(planner()), text: String::new(), plan: None, planned: None, types: vec![], stop: Some(stop.clone()) };
-        let Err(err) = stopped.run(&values, 3) else { panic!("a stopped search answered") };
+        let Err(err) = stopped.run(&values, &[0], &[3]) else { panic!("a stopped search answered") };
         assert_eq!(crate::codes::of(&err), "57014");
         assert!(err.to_string().contains("its MATCH_RECOGNIZE search was stopped"), "{err}");
         stop.store(false, atomic::Ordering::Relaxed);
         let mut free = Evaluator { all: false, open: false, planner: Arc::new(planner()), text: String::new(), plan: None, planned: None, types: vec![], stop: Some(stop) };
-        assert!(free.run(&values, 3).is_ok());
+        assert!(free.run(&values, &[0], &[3]).is_ok());
     }
 
     #[test]
@@ -2878,7 +2935,7 @@ mod tests {
         crate::audit::stoppable(flag.clone(), async {
             let simplify = m.simplify().expect("a statement binds its flag");
             let unbound = Matcher { all: false, open: false, signature: m.signature.clone(), planner: m.planner.clone(), stop: None };
-            let call = WindowFunction::new(WindowFunctionDefinition::WindowUDF(Arc::new(WindowUDF::from(unbound))), vec![]);
+            let call = WindowFunction::new(WindowFunctionDefinition::WindowUDF(Arc::new(window(unbound))), vec![]);
             let Expr::WindowFunction(out) = simplify(call, &SimplifyContext::builder().build()).expect("simplified") else {
                 panic!("a window function")
             };
@@ -2886,6 +2943,40 @@ mod tests {
             assert!(bound.simplify().is_none(), "the bound function has nothing left to simplify");
         })
         .await;
+    }
+
+    /// Many partitions in one call answer as each does alone, over batches that cut them anywhere: every skip, ONE and ALL ROWS,
+    /// WITH UNMATCHED ROWS, WITHIN, and DEFINEs that read the match.
+    #[tokio::test]
+    async fn partitions_together_answer_as_each_alone() -> Result<()> {
+        for batch in [7, 8192] {
+            let ours = crate::engine::session(SessionConfig::new().with_target_partitions(2).with_batch_size(batch), Arc::new(RuntimeEnv::default()));
+            // (partitions of 1 to 12 rows, and one of 3,000)
+            let made = "CREATE TABLE t AS SELECT v AS id, CASE WHEN v BETWEEN 4000 AND 6999 THEN 1000000 ELSE v / (1 + v / 500 % 12) END AS k, v * 7919 % 13 AS x, \
+                        CASE WHEN v % 50 <> 0 THEN TIMESTAMP '2026-01-01' + v * 7919 % 17 * INTERVAL '1 minute' END AS at FROM generate_series(1, 9000) q(v)";
+            ours.sql(made).await?.collect().await?;
+            let rules = ours.state().physical_optimizers().iter().filter(|r| r.name() != "windows_by_batch").cloned().collect();
+            let alone = SessionContext::new_with_state(datafusion::execution::SessionStateBuilder::new_from_existing(ours.state()).with_physical_optimizer_rules(rules).build());
+            for clause in [
+                "ORDER BY id MEASURES first(a.x) AS f, last(b.x) AS l, count(*) AS n, match_number() AS m ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (a b*) DEFINE a AS x > 6, b AS x <= 6",
+                "ORDER BY id MEASURES first(a.x) AS f, last(b.x) AS l, count(*) AS n, match_number() AS m ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (a b? c) DEFINE a AS x > 6, b AS x <= 6, c AS x > 2",
+                "ORDER BY id MEASURES classifier() AS f, match_number() AS l, sum(x) AS n, a.x AS m ALL ROWS PER MATCH WITH UNMATCHED ROWS PATTERN (a b+) DEFINE b AS x < prev(x)",
+                "ORDER BY id MEASURES classifier() AS f, match_number() AS l, avg(x) AS n, a.x AS m ALL ROWS PER MATCH AFTER MATCH SKIP TO LAST b PATTERN (a b+) DEFINE b AS x < last(a.x) AND count(b.x) < 4",
+                "ORDER BY at, id MEASURES classifier() AS f, match_number() AS l, max(x) AS n, min(b.x) AS m ALL ROWS PER MATCH PATTERN (a b+) WITHIN INTERVAL '3 minutes' DEFINE b AS x > 3",
+            ] {
+                let sql = crate::pattern::rewritten(&format!("SELECT k, f, l, n, m FROM t MATCH_RECOGNIZE (PARTITION BY k {clause}) ORDER BY k, m, l, n, f"))?;
+                let mut answers = vec![];
+                for (ctx, together) in [(&ours, true), (&alone, false)] {
+                    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+                    assert_eq!(crate::optimize::any_exec(&plan, &mut |p| crate::shown::ShownExec::is(p).is_some() && p.name() == "WindowAggExec"), together, "{sql}");
+                    let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+                    answers.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows)?.to_string());
+                }
+                assert!(answers[0].lines().count() > 500, "{sql}: few rows");
+                assert!(answers[0] == answers[1], "{sql}: {:?}", answers[0].lines().zip(answers[1].lines()).find(|(a, b)| a != b));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -472,6 +472,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::diff_steps::register(&ctx); // pondra_diff_steps_counted(id): a pondra.diff_steps call's counts, counted as its plan runs
     crate::fsum::register(&ctx); // sum(DOUBLE): the same answer in any order
     crate::fvar::register(&ctx); // var, stddev (and avg, below) over DOUBLE: the same answer in any order
+    crate::pairs::register(&ctx); // corr, covar_samp, regr_slope and kin: Postgres's answers for values far from 0 too
     crate::avg::register(&ctx); // avg(DECIMAL): as sum / count answers it
     crate::hll::register(&ctx); // approx_distinct, hll_accumulate, hll_combine, hll_estimate: Pondra's own, over the stable hash (before dialect_fns: duck_list_aggs copies the session's approx_distinct)
     crate::quantile_sketch::register(&ctx); // approx_percentile_cont and approx_median (over DataFusion's), approx_percentile_accumulate, approx_percentile_combine, approx_percentile_estimate: Pondra's own sketch (before dialect_fns, as hll's)
@@ -479,6 +480,7 @@ fn own(mut ctx: SessionContext) -> SessionContext {
     crate::string_agg::register(&ctx); // string_agg: one group's string held to a share of the query memory
     crate::sql_order::register(&ctx); // max and min whose order is SQL's (a NaN in a group), pondra_order_key(x): what a query compares and sorts by
     pondra_base::any_of::functions().into_iter().for_each(|f| ctx.register_udf(f)); // pondra_any(x, list, op), pondra_all: x op ANY(list) and x op ALL(list)
+    ctx.register_udf(crate::duck_lists::made()); // [a, b, c] (before quoted, which reads its texts)
     crate::quoted::register(&ctx); // coalesce, nullif, greatest and least: a quoted text among their values read as their type
     crate::casts::register(&ctx); // pondra_whole(x): what a cast to an integer rounds by
     ctx.register_udf(crate::pg_regex::substring()); // pondra_substring(x, p): substring(x FROM p), planned in Substrings below

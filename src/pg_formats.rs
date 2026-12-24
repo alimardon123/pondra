@@ -293,7 +293,7 @@ mod postgres16 {
 
     /// Whether `moment_format` writes or reads a case itself: its answer is the server's too.
     fn quickly(case: &[Value], template: &super::Template, want: Option<&str>) -> bool {
-        use datafusion::arrow::array::{Array, ArrayRef, AsArray, TimestampMicrosecondArray};
+        use datafusion::arrow::array::{ArrayRef, AsArray, TimestampMicrosecondArray};
         let Some(format) = crate::moment_format::Format::template(template) else { return false };
         let (kind, input) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
         if kind == "to_char" {

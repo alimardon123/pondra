@@ -699,26 +699,74 @@ pub(crate) fn leads_first(sql: &str) -> bool {
     guest_for(sql) == crate::lifecycle::Guest::Writes || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
 }
 
-/// A point by another column than a key (`serve::by_column`), answered with no plan: `sql`'s rows as of the commit a plan
-/// would read them at. None where a plan answers it: a statement that isn't one, a table that isn't the lake's or that the
-/// transaction changed, a reader its rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
-pub(crate) async fn by_column(lake: &crate::store::Lake, sql: &str, params: &crate::engine::Params, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
+/// `sql`'s answer with no plan: a point by another column than a key (`by_column`), or a row with its parents' columns (`joined`). None
+/// where a plan answers it: a statement that is neither, a table that isn't the lake's or that the transaction changed, a reader its
+/// rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
+pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &crate::engine::Params, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
+    use crate::serve::Plan;
     if temp::mentioned(sql) || crate::query::sent() || scope.max_rows().is_some() {
         return Ok(None); // (a session's own tables and a request's come before the lake's; a cut answer says so: `answer::cut`)
     }
-    let Some(p) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
-    if !p.by_column() || scope.filtered(&p.table) || (p.unsure() && crate::set::any()) {
+    for _ in 0..2 {
+        let at = lake.cat.version(); // (before the plan: a table changed since its entry was read is seen, `joined`)
+        let Some(plan) = crate::serve::plan(lake, sql, scope).await? else { return Ok(None) };
+        if plan.tables().iter().any(|t| scope.filtered(t)) || (plan.first().unsure() && crate::set::any()) {
+            return Ok(None);
+        }
+        match (plan, at) {
+            (Plan::Point(p), _) => return by_column(lake, &p, params).await,
+            (Plan::Joined(j), Some(at)) => match joined(lake, &j, params, at).await? {
+                Tried::Changed => {}
+                Tried::Answer(rows) => return Ok(rows),
+            },
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at.
+async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &crate::engine::Params) -> Result<Option<RecordBatch>> {
+    if !p.by_column() {
         return Ok(None);
     }
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
     let Some(upto) = read_point(lake, &p.table).await? else { return Ok(None) };
-    let rows = crate::serve::by_column::rows(lake, &p, &checks, cut, upto).await?;
+    let rows = crate::serve::by_column::rows(lake, p, &checks, cut, upto).await?;
     if rows.is_some() {
+        crate::chosen::note(|| "a lookup by a column's value".into());
         crate::query::read_whole(&p.table);
         crate::history::looked_up(&p.uses, upto);
     }
     Ok(rows)
+}
+
+/// What came of a join's lookups: its answer (None: a plan's), or one of its tables changed while they were made.
+enum Tried { Answer(Option<RecordBatch>), Changed }
+
+/// A row with its parents' columns (`serve::joined`). Its tables are looked up one after another, each as it is by then, so the
+/// answer counts only where none of them changed since `at`, the catalog's version before the plan was taken: they are then all as of
+/// one commit (invariant 584). In a transaction that may be a later one than its snapshot, which READ COMMITTED takes anew for each statement.
+async fn joined(lake: &crate::store::Lake, j: &crate::serve::joined::Joined, params: &crate::engine::Params, at: u64) -> Result<Tried> {
+    for t in j.tables() {
+        if read_point(lake, t).await?.is_none() {
+            return Ok(Tried::Answer(None));
+        }
+    }
+    let Some(seen) = lake.cat.seen(j.tables().cloned(), crate::store::Part::Rows, at) else { return Ok(Tried::Changed) };
+    let upto = lake.visible();
+    if crate::txn::snapshot().is_some_and(|s| upto < s) {
+        return Ok(Tried::Answer(None));
+    }
+    let Some(rows) = j.rows(lake, &asked_values(params), upto).await? else { return Ok(Tried::Answer(None)) };
+    if !lake.cat.still(&seen) {
+        return Ok(Tried::Changed);
+    }
+    crate::chosen::note(|| "a join by key".into());
+    j.tables().for_each(|t| crate::query::read_whole(t));
+    crate::history::looked_up(&j.uses, upto);
+    Ok(Tried::Answer(Some(rows)))
 }
 
 /// The values a query is bound with, as the JSON values a point's checks and cut take (`Point::checks`): whole numbers, texts and
@@ -1142,7 +1190,9 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
     let remembered = match takes.kept_as() {
-        Some(_) if scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
+        // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes, its snapshot, and in
+        // Postgres's catalog its own state)
+        Some(_) if scope.max_rows().is_some() || !crate::txn::reads_as_anyone() || (crate::txn::open() && crate::app::postgres_catalog(one)) => None,
         Some(kept) => match bound_key(params) {
             Some(values) => app.remembers(one, scope).await.map(|version| (kept, version, values)),
             None => None,
@@ -1191,8 +1241,7 @@ fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arr
 /// it (inside the statement's audit), with the bytes to keep when it has them; None when the plan already handed the
 /// answer to the door.
 async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, params: &crate::engine::Params, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
-    let batches = if let Some(rows) = by_column(&app.lake, &front.text, params, scope).await? {
-        crate::chosen::note(|| "a lookup by a column's value".into());
+    let batches = if let Some(rows) = unplanned(&app.lake, &front.text, params, scope).await? {
         crate::metrics::add(&app.lake.node.metrics.begun, 1);
         vec![rows]
     } else {

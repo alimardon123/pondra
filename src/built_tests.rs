@@ -2044,7 +2044,7 @@ mod log {
         let marks: Vec<u64> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(_, m)| m.tiered).collect();
         assert_eq!(marks, [2, 0], "the entries' marks, parsed whole");
         let leads = Sequencer::start(lake.clone(), None).await?;
-        assert_eq!(lake.backlog.load(Ordering::Relaxed), 2 + 7 + 3, "a's after segment 2, all of b's, none of the dropped table's");
+        assert_eq!(lake.backlog.rows(), 2 + 7 + 3, "a's after segment 2, all of b's, none of the dropped table's");
         drop(leads);
         done(lake, dir).await
     }
