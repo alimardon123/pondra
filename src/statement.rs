@@ -1190,7 +1190,9 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     // rights: a file here it reads is named in the statement as expanded, or in a view it reads, and
     // so never remembered.
     let remembered = match takes.kept_as() {
-        Some(_) if scope.max_rows().is_some() || crate::txn::open() => None, // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes and snapshot)
+        // (a cut answer says so each time it is asked: `answer::cut`; a transaction reads its own writes, its snapshot, and in
+        // Postgres's catalog its own state)
+        Some(_) if scope.max_rows().is_some() || !crate::txn::reads_as_anyone() || (crate::txn::open() && crate::app::postgres_catalog(one)) => None,
         Some(kept) => match bound_key(params) {
             Some(values) => app.remembers(one, scope).await.map(|version| (kept, version, values)),
             None => None,
