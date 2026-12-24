@@ -86,11 +86,9 @@ SELECT c_name, (SELECT count(*) FROM orders WHERE o_customer = c_id) AS n FROM c
 
 SELECT o_id, sum(o_total) OVER (PARTITION BY o_customer ORDER BY o_id) AS running FROM orders WHERE o_customer = 3 ORDER BY o_id LIMIT 3
   here
-  HeldOut
-    BoundedWindowAgg
-      HeldIn
-        sort
-          scan hot (o_id, o_customer, o_total), filtered
+  BoundedWindowAgg
+    sort
+      scan hot (o_id, o_customer, o_total), filtered
 
 SELECT * FROM big_orders ORDER BY o_id LIMIT 2
   here

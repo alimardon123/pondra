@@ -114,6 +114,51 @@ SELECT count(*), sum(s.id) FROM (VALUES ('device 7'), ('device 9'), ('no such'))
 ----
 2 26717
 
+# a table of more files than one, sliced by its key: a node answers the groups of its own slice
+statement ok
+CREATE TABLE by_key (id INT PRIMARY KEY, k INT, v INT, at INT)
+
+statement ok
+INSERT INTO by_key SELECT i, i / 10, i % 3, (i * 7919) % 1000 FROM generate_series(0, 2999) t(i)
+
+statement ok
+CHECKPOINT
+
+statement ok
+INSERT INTO by_key SELECT i, i / 10, i % 3, (i * 7919) % 1000 FROM generate_series(3000, 5999) t(i)
+
+statement ok
+CHECKPOINT
+
+statement ok
+INSERT INTO by_key SELECT i, i / 10, i % 3, (i * 7919) % 1000 FROM generate_series(6000, 8999) t(i)
+
+statement ok
+CHECKPOINT
+
+query III
+SELECT count(*), sum(id), sum(at) FROM (SELECT DISTINCT ON (k, v) k, v, id, at FROM by_key ORDER BY k, v, at DESC, id) q
+----
+2700 12147003 2240757
+
+query IIII
+SELECT k, v, id, at FROM (SELECT *, row_number() OVER (PARTITION BY k, v ORDER BY at DESC, id) AS n FROM by_key) q WHERE n = 1 AND k BETWEEN 299 AND 300 ORDER BY k, v
+----
+299 0 2991 729
+299 1 2992 648
+299 2 2990 810
+300 0 3003 757
+300 1 3001 919
+300 2 3002 838
+
+query III
+SELECT count(*), sum(v), sum(at) FROM (SELECT DISTINCT ON (id, k) id, v, at FROM by_key ORDER BY id, k, at DESC) q
+----
+9000 9000 4495500
+
+statement ok
+DROP TABLE by_key
+
 statement ok
 DROP TABLE nk
 
