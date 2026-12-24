@@ -1445,7 +1445,8 @@ async fn keyed_files(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, upto
     anyhow::ensure!(!past || meta.columns().any(|(c, _)| c == crate::text::UPDATED), "{table}: its versions need their system columns");
     if upto <= meta.tiered && !meta.files.is_empty() && meta.cluster.is_empty() && keys_in_order(meta)? {
         match by_key_files(from, to, table, meta, upto, ord, whole, keep_deleted, past, scope, true).await {
-            Err(e) if e.is::<OutOfOrder>() => {} // (the files aren't in key order as they stand: the log's rows are sorted instead)
+            // (the files aren't in key order as they stand, or the pool has no room for a batch of each: sorted instead, which spills)
+            Err(e) if e.is::<OutOfOrder>() || crate::query::exhausted(&e) => {}
             done => return done,
         }
     }
