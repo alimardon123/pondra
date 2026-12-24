@@ -28,6 +28,14 @@ So a load alone holds in the log what it did. A quarter more waits there where s
 others that take the lock (an UPDATE, a COMMIT, a view run again): while one holds it the pause lets every write by, as it must, and
 tiering's own hold used to stand in the way of that.
 
+## The count itself
+
+The line is held against a count of the rows waiting in the log (`Lake::backlog`), which went up with each commit and down with each fold.
+A table dropped with PURGE, and a view dropped or made again, left the rows no fold had taken counted for good: a lake that makes and drops
+staging tables all day came nearer the line with each, until every write waited for a fold that never came, and only a restart counted
+again. Each tiering round reads what every table there is has waiting, so it now sets the count right (`log::Backlog::passed`, invariant
+577): once a second while writes wait.
+
 ## What stays
 
 - Small writes that outrun tiering for long wait at their own line, as all writes did.

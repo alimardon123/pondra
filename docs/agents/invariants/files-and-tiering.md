@@ -196,6 +196,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    waited for all the load's folds: 3 s for 77,000 rows. A big append waits in the sequencer (with those queued beside it), and one that takes the lake's
    lock waits before it does (`Sequencer::paced`), as under it the pause lets it by. So tiering takes the lock for its folds only
    past the small writes' line (`Sequencer::behind`). `cargo test --lib a_small_write_goes_past`, `harness.py backpressure`
+577. **A tiering round sets the count of waiting rows right** (`log::Backlog::passed`, from `tier::LogPass`). The count that makes writes wait
+   goes up with a commit and down with a fold, and nobody folds what a table dropped with PURGE, or a view dropped or made again,
+   left in the log. So each round's look counts the tables there are, and what a commit adds meanwhile stays.
+   `cargo test --lib rows_of_a_dropped_table`, `a_look_at_the_log_sets`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
    what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
    that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they
