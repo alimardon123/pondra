@@ -19,7 +19,8 @@ round is complete.
 
 ## Where Pondra stands
 
-Rounds 17 to 34 are released (0.34.0).
+0.90.0 is the release this page speaks of: rounds 17 to 36 and the redesign (the one before is 0.33.0; 0.34.0 and 0.80.0 were
+never published).
 One binary is a streaming store, a lakehouse and a SQL engine: exactly-once ingest from eight doors,
 Parquet in your bucket, SQL spread over any number of nodes, flows of views, windows and as-of
 joins, other engines reading and writing its tables, users and grants, TLS, transactions, a
