@@ -200,9 +200,21 @@ numbers (the next page is `AND id < 900`), an `ORDER BY` of stored columns, `LIM
 An order with its customer's name is two lookups by key, and is answered as two, with no planning:
 
 ```sql
+CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR);
+CREATE TABLE orders (id INT PRIMARY KEY, customer INT, total DECIMAL(10, 2));
+INSERT INTO customers VALUES (5, 'Ann');
+INSERT INTO orders VALUES (77, 5, 19.90);
 SELECT o.id, o.total, c.name
 FROM orders o JOIN customers c ON c.id = o.customer
 WHERE o.id = 77;
+```
+
+```text
++----+-------+------+
+| id | total | name |
++----+-------+------+
+| 77 | 19.90 | Ann  |
++----+-------+------+
 ```
 
 The first table's rows are found by its key or by another column, with an `ORDER BY` and a `LIMIT` of its columns. Each table joined
