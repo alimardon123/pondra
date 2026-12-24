@@ -72,6 +72,7 @@ pub(crate) enum Cmd {
         #[arg(long, default_value_t = node::Start::default().retain_secs)]
         retain_secs: u64,
         /// Rows allowed to wait in the log for tiering before commits pause (backpressure).
+        /// Small writes (a hundredth of it or fewer rows) pause a quarter later.
         /// Lower it for less memory, raise it to absorb longer bursts.
         #[arg(long, default_value_t = node::Start::default().backlog)]
         backlog: u64,

@@ -584,7 +584,9 @@ impl Cluster {
 
     /// This node follows its leader no more: its job runner starts no new turn (`Drain::follows`), new requests are turned away
     /// (`Drain::begin`), and its view is emptied, so no shard and no new spread part is placed here (`before_following`, `won`).
+    /// What it still waits for of that leader ends in five seconds (`calls::lead`).
     fn stop_following(&self) {
+        crate::calls::over(&self.node);
         self.node.drain.follows();
         self.node.drain.begin();
         *self.view.lock().unwrap() = vec![];

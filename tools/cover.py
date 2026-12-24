@@ -1,6 +1,6 @@
 """Which code a check runs, for the impact map (tools/impact.py, .github/workflows/impact.yml).
 
-With PONDRA_COVER_DIR set, `unit(name)` points LLVM_PROFILE_FILE at <dir>/<name>/ for every process started inside it
+With PONDRA_COVER_DIR set, `unit(name)` points LLVM_PROFILE_FILE at <dir>/<name>.<pid>/ for every process started inside it
 (the program built with coverage, in continuous mode: a node killed with SIGKILL keeps the counts it had), and when it
 ends merges what they counted into <dir>/<name>.profdata, with <dir>/<name>.json saying how long it took and whether it
 passed. Without PONDRA_COVER_DIR it does nothing, so a check calls it always.
@@ -32,7 +32,7 @@ def unit(name):
     if not DIR:
         yield said
         return
-    d = os.path.join(DIR, name)
+    d = os.path.join(DIR, f"{name}.{os.getpid()}")  # (this process's: two commands of a unit may run side by side, tools/together.py)
     os.makedirs(d, exist_ok=True)
     before = os.environ.get("LLVM_PROFILE_FILE")
     os.environ["LLVM_PROFILE_FILE"] = os.path.join(d, "%c%p.profraw")  # (%c: continuous, the counts are in the file as they go)
@@ -44,13 +44,24 @@ def unit(name):
             os.environ.pop("LLVM_PROFILE_FILE", None)
         else:
             os.environ["LLVM_PROFILE_FILE"] = before
-        merge(d, name, {"secs": round(time.time() - t0, 1), "ok": said["ok"]})
+        status = {"secs": round(time.time() - t0, 1), "ok": said["ok"]}
+        with alone(name):
+            merge(d, os.path.join(DIR, name), status)
 
 
-def merge(d, name, status):
-    """<d>/*.profraw into <d>.profdata (only what ran: -sparse), and the unit's status beside it; the raw files go. A unit
+@contextlib.contextmanager
+def alone(name):
+    """One process at a time adds to unit `name`'s counts."""
+    import fcntl  # (where coverage is counted: Linux)
+    with open(os.path.join(DIR, f".{name}.lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def merge(raw, d, status):
+    """<raw>/*.profraw into <d>.profdata (only what ran: -sparse), and the unit's status beside it; the raw files go. A unit
     run again (a step's second command) adds to what it had."""
-    raws = glob.glob(os.path.join(d, "*.profraw"))
+    raws = glob.glob(os.path.join(raw, "*.profraw"))
     status["processes"] = len(raws)
     if os.path.exists(d + ".json"):
         had = json.load(open(d + ".json"))
@@ -64,8 +75,8 @@ def merge(d, name, status):
         else:
             status["merge"] = r.stderr[-500:]
     with open(d + ".json", "w") as f:
-        json.dump({"unit": name, **status}, f)
-    shutil.rmtree(d, ignore_errors=True)
+        json.dump({"unit": os.path.basename(d), **status}, f)
+    shutil.rmtree(raw, ignore_errors=True)
 
 
 if __name__ == "__main__":

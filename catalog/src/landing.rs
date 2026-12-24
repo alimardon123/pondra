@@ -254,9 +254,9 @@ pub const NAMED: &str = "x-pondra-named";
 /// the truth here too. Nothing more is sent for a statement nobody stops, but its name.
 pub async fn post(node: &NodeState, to: &str, call: Call) -> Result<Reply> {
     let way = under_way()?;
-    let Some(mark) = way.0.clone() else { return calls::call(node, to, call).await };
+    let Some(mark) = way.0.clone() else { return calls::lead(node, to, call).await };
     let name = uuid::Uuid::new_v4().simple().to_string();
-    let mut sent = std::pin::pin!(calls::call(node, to, call.header(NAMED, name.as_str())));
+    let mut sent = std::pin::pin!(calls::lead(node, to, call.header(NAMED, name.as_str())));
     let (reply, told) = tokio::select! {
         biased;
         reply = &mut sent => (reply?, false),
