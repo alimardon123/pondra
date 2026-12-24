@@ -3,6 +3,7 @@ use pondra_base::sorts::Sorts;
 use datafusion::arrow::datatypes::{i256, DataType, Field};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, NullEquality, Result, ScalarValue};
+use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::logical_expr::utils::{can_hash, conjunction, disjunction, find_valid_equijoin_key_pair, split_binary, split_conjunction};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison};
@@ -543,7 +544,7 @@ impl AnalyzerRule for Runnable {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+        use datafusion::logical_expr::simplify::ExprSimplifyResult;
         if !unoptimized(config) {
             return Ok(plan);
         }
@@ -640,11 +641,22 @@ pub(crate) fn constant(e: &Expr) -> Option<ScalarValue> {
     if let Expr::Literal(v, _) = e {
         return Some(v.clone());
     }
-    if e.any_column_refs() || e.is_volatile() {
+    if e.any_column_refs() {
         return None;
     }
-    let simplifier = datafusion::optimizer::simplify_expressions::ExprSimplifier::new(datafusion::logical_expr::simplify::SimplifyContext::builder().build());
-    match simplifier.simplify(e.clone()).ok()? {
+    value_in(e, SimplifyContext::builder().build())
+}
+
+/// `constant`, of an expression that may name `schema`'s columns and be none of their values: `CASE WHEN true THEN 1 ELSE a END`.
+pub(crate) fn constant_over(e: &Expr, schema: &DFSchema) -> Option<ScalarValue> {
+    constant(e).or_else(|| if e.any_column_refs() { value_in(e, SimplifyContext::builder().with_schema(Arc::new(schema.clone())).build()) } else { None })
+}
+
+fn value_in(e: &Expr, context: SimplifyContext) -> Option<ScalarValue> {
+    if e.is_volatile() {
+        return None;
+    }
+    match datafusion::optimizer::simplify_expressions::ExprSimplifier::new(context).simplify(e.clone()).ok()? {
         Expr::Literal(v, _) => Some(v),
         _ => None,
     }

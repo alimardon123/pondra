@@ -283,6 +283,7 @@ oom engine
 checked engine
 first_rows engine
 moment_text engine
+decimal_sums engine
 undecided engine
 optimize engine
 or_ranges engine
