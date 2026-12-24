@@ -1014,7 +1014,10 @@ async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_
         None => {}
     }
     Ok(match plain_of(app, &read, scope).await? {
-        Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
+        Some((_, one)) => {
+            let schema = crate::with_writes::planned(app, &one.text, scope).await?;
+            Described::Rows(match one.headings() { Some(h) => h.of_schema(schema), None => schema }) // (headed as its run's rows are)
+        }
         None => Described::Runs,
     })
 }

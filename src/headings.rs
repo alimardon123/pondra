@@ -72,6 +72,9 @@ impl Headings {
         (!same).then(|| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
     }
 
+    /// An answer's schema under these headings.
+    pub fn of_schema(&self, schema: SchemaRef) -> SchemaRef { self.schema(&schema).unwrap_or(schema) }
+
     /// An answer's batches under these headings.
     pub fn on(&self, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
         let Some(schema) = batches.first().and_then(|b| self.schema(b.schema_ref())) else { return batches };
