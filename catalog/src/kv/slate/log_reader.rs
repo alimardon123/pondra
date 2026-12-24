@@ -875,6 +875,7 @@ mod tests {
         let s2: Store = c2.clone();
         let w2 = writer(&s2).await?;
         durable_now(&w2, w2.write(&puts(&[("a", "1")]), &[]).await?).await?;
+        w2.checkpoint().await?; // (in the store's files)
         w2.close().await?;
         s2.delete(&slate::wal_path(1)).await?;
         assert!(snapshot::opened(&s2, false, None).await.is_none(), "a log without its first file has no state to open from");
