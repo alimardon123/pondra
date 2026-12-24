@@ -1095,6 +1095,12 @@ pub(crate) fn to_list(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(field.data_type(), DataType::List(_)))
 }
 
+/// Whether `e` casts to a list of texts, `text[]`.
+fn to_texts(e: &Expr) -> bool {
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if in_lists(field.data_type()).is_some_and(text))
+}
+
 /// How many lists `t` is nested in, and the type at the bottom of them.
 fn depth(t: &DataType) -> (usize, &DataType) {
     let (mut n, mut at) = (0, t);
@@ -1202,10 +1208,15 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         return joined(e, schema);
     }
     let value = match &e {
-        Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
-        Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
+        Expr::Cast(c) if to_text(&e) || to_texts(&e) => c.expr.as_ref(),
+        Expr::TryCast(c) if to_text(&e) || to_texts(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
+    // (a list's items are written as they are alone, bytes too: every other leaf's text the cast itself knows)
+    if to_texts(&e) {
+        let bytes = value.get_type(schema).is_ok_and(|t| in_lists(&t).is_some_and(|t| crate::engine::bytes(t) && !leaf_written(t)));
+        return Ok(if bytes { Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))) } else { Transformed::no(e) });
+    }
     let of = value.to_field(schema).map(|(_, f)| f);
     if !of.as_ref().is_ok_and(|f| said(f.data_type())) {
         return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f)) { plain_text(e) } else { Transformed::no(e) });

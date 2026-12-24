@@ -175,3 +175,37 @@ at 01:02:03
 
 statement ok
 DROP TABLE byk
+
+# Bytes in a list cast to text[]: each as it is alone, \x and its hex.
+statement ok
+CREATE TABLE bl (i INT, b BYTEA, l BYTEA[])
+
+statement ok
+INSERT INTO bl VALUES (1, '\x61ff', ARRAY['\x61'::bytea, NULL, '\x00ff'::bytea]), (2, NULL, NULL), (3, '\x', ARRAY[]::bytea[])
+
+query TT
+SELECT ARRAY['\x61'::bytea]::text[], ARRAY[ARRAY['\x61ff'::bytea]]::text[]
+----
+['\\x61'] [['\\x61ff']]
+
+query ITT
+SELECT i, l::text[], (l::varchar[])[1] FROM bl ORDER BY i
+----
+1 ['\\x61', None, '\\x00ff'] \x61
+2 NULL NULL
+3 [] NULL
+
+query ITI
+SELECT i, ARRAY[b]::text[] = ARRAY[b::text], array_length(l::text[], 1) FROM bl ORDER BY i
+----
+1 true 3
+2 true NULL
+3 true NULL
+
+query I
+SELECT i FROM bl WHERE '\x61' = ANY(l::text[])
+----
+1
+
+statement ok
+DROP TABLE bl
