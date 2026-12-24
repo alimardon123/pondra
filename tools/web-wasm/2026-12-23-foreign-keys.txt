@@ -1,0 +1,5 @@
++110000
+Foreign keys enforced as Postgres enforces them (ADR-100): the checks of both sides, CASCADE, SET NULL and SET DEFAULT, keys
+that wait for COMMIT, and what the catalog says of each. 366 KB over main's module on CI on 12-23, 104 KB past the room; most
+of it is copies of the parser's and the planner's types in the units that now use them, and no one function is big.
+Allowed for this change by the owner on 12-23. The size pass takes it back.

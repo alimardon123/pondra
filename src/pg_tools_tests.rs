@@ -406,6 +406,43 @@ mod tests {
         .await
     }
 
+    /// A FOREIGN KEY that Pondra enforces is listed as Postgres 16 lists it: its actions, when it is checked and whether its rows have
+    /// been, beside one NOT ENFORCED (its entry is written by hand: no statement makes one yet).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_enforced_foreign_key_is_listed_with_its_actions_and_its_deferral() {
+        use crate::table_record::{Action, Defer, Held, OnViolation};
+        over_the_lake(|app| async move {
+            let app = &app;
+            for sql in ["CREATE TABLE pairs (x INT, y INT, PRIMARY KEY (x, y))", "CREATE TABLE held (a INT, b INT, CONSTRAINT k1 FOREIGN KEY (a, b) REFERENCES pairs (x, y) MATCH FULL NOT ENFORCED,
+                CONSTRAINT k2 FOREIGN KEY (b, a) REFERENCES pairs (x, y) NOT ENFORCED, CONSTRAINT k3 FOREIGN KEY (a, b) REFERENCES pairs (x, y) NOT ENFORCED)"] {
+                run(app, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let key = crate::store::table_key("held");
+            let mut m: crate::store::TableMeta = app.lake.cat.get(&key).await.unwrap().unwrap();
+            let held = [Held { on_delete: Action::SetNull, on_update: Action::Cascade, defer: Defer::Deferred, unproven: false }, Held { on_delete: Action::Restrict, on_update: Action::SetDefault, defer: Defer::Immediate, unproven: true }];
+            for (c, held) in m.constraints.iter_mut().zip(held) {
+                (c.enforced, c.on, c.held) = (true, Some(OnViolation::Fail), held);
+            }
+            app.lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await.unwrap();
+            for (sql, answer) in [
+                ("SELECT conname, condeferrable, condeferred, convalidated, confupdtype, confdeltype, confmatchtype, conenforced FROM pg_constraint WHERE conrelid = 'held'::regclass ORDER BY 1",
+                    ["k1|true|true|true|c|n|f|true", "k2|true|false|false|d|r|s|true", "k3|false|false|false|a|a|s|false"]),
+                ("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'held'::regclass ORDER BY conname", [
+                    "FOREIGN KEY (a, b) REFERENCES pairs(x, y) MATCH FULL ON UPDATE CASCADE ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED",
+                    "FOREIGN KEY (b, a) REFERENCES pairs(x, y) ON UPDATE SET DEFAULT ON DELETE RESTRICT DEFERRABLE NOT VALID",
+                    "FOREIGN KEY (a, b) REFERENCES pairs(x, y) NOT VALID",
+                ]),
+                ("SELECT constraint_name, match_option, update_rule, delete_rule FROM information_schema.referential_constraints WHERE constraint_name LIKE 'k_' ORDER BY 1",
+                    ["k1|FULL|CASCADE|SET NULL", "k2|NONE|SET DEFAULT|RESTRICT", "k3|NONE|NO ACTION|NO ACTION"]),
+                ("SELECT constraint_name, is_deferrable, initially_deferred, enforced FROM information_schema.table_constraints WHERE table_name = 'held' ORDER BY 1",
+                    ["k1|YES|YES|YES", "k2|YES|NO|YES", "k3|NO|NO|NO"]),
+            ] {
+                assert_eq!(rows(app, sql, &[]).await, answer, "{sql}");
+            }
+        })
+        .await
+    }
+
     /// With a schema before public on the path, a name that reads as that schema's is said with its own, as Postgres 16 says it: in a
     /// foreign key, a DEFAULT, a view's query and a `regclass`. The table behind isn't visible, and `pg_depend` knows each sequence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

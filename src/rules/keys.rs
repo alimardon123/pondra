@@ -3,6 +3,7 @@
 use super::Table;
 use anyhow::{bail, ensure, Result};
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::DataType;
 
 pub use crate::table_record::pkey;
 
@@ -109,23 +110,34 @@ fn exactly(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::ar
 
 /// For each row of `of`: is its key (the columns `key`) absent from `among`'s rows? A change uses it to tell which old rows a
 /// new version replaces: by key, so an UPDATE that moves a key frees the old one, and a DELETE and INSERT of one key in one
-/// change keep the key's new row.
-pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> { Held::of(std::slice::from_ref(among), key, of)?.absent(of) }
+/// change keep the key's new row. `among`'s key columns and `of`'s are compared by the wider of their types, as `=` compares
+/// them: a child's INT naming a DOUBLE key holds 5, and 5.7 is not 5.
+pub fn absent(of: &RecordBatch, among: &RecordBatch, key: &[String]) -> Result<datafusion::arrow::array::BooleanArray> {
+    // (by the wider of the two types: cast to the narrower one, 5.7 would be 5)
+    let wider = |(m, t): (DataType, DataType)| if crate::casts::widens(&m, &t) { t } else { m };
+    let types = types_of(of, key)?.into_iter().zip(types_of(among, key)?).map(wider).collect();
+    Held::typed(std::slice::from_ref(among), key, types)?.absent(of)
+}
+
+/// The types `b`'s columns `key` are compared in (`spelled`), of none of its rows.
+fn types_of(b: &RecordBatch, key: &[String]) -> Result<Vec<DataType>> { Ok(spelled(&b.slice(0, 0), key)?.iter().map(|c| c.data_type().clone()).collect()) }
 
 /// The keys (the columns `key`) some rows hold, each value as `=` has it (`spelled`, as in `twice`), to ask of other rows whether
 /// theirs is among them. Made once, however many batches ask: a million rows ask in tens of milliseconds.
 pub struct Held<'a> {
     key: &'a [String],
-    types: Vec<datafusion::arrow::datatypes::DataType>,
+    types: Vec<DataType>,
     converter: datafusion::arrow::row::RowConverter,
     keys: std::collections::HashSet<Box<[u8]>, datafusion::common::hash_utils::RandomState>,
 }
 
 impl<'a> Held<'a> {
     /// The keys `among`'s rows hold, cast to the types `like`'s rows give theirs in.
-    pub fn of(among: &[RecordBatch], key: &'a [String], like: &RecordBatch) -> Result<Held<'a>> {
+    pub fn of(among: &[RecordBatch], key: &'a [String], like: &RecordBatch) -> Result<Held<'a>> { Held::typed(among, key, types_of(like, key)?) }
+
+    /// The keys `among`'s rows hold, cast to `types`, as those they are asked of are (`rows`).
+    fn typed(among: &[RecordBatch], key: &'a [String], types: Vec<DataType>) -> Result<Held<'a>> {
         use datafusion::arrow::row::{RowConverter, SortField};
-        let types: Vec<_> = spelled(like, key)?.iter().map(|a| a.data_type().clone()).collect();
         let converter = RowConverter::new(types.iter().cloned().map(SortField::new).collect())?;
         // (a seed of its own: keys chosen to meet in one slot can't make a lookup under the table's hold slow)
         let seed = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0);
@@ -218,7 +230,7 @@ mod tests {
     fn table(names: &[&str], always: &[&str]) -> Table {
         let column = |n: &&str| Column { name: n.to_string(), stored: n.to_string(), not_null: false, default: None, always: always.contains(n), held: None, labels: None };
         let schema = Arc::new(Schema::empty());
-        Table { schema: schema.clone(), typed: schema, columns: names.iter().map(column).collect(), key: vec![], key_name: String::new(), key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![], filled: None }
+        Table { schema: schema.clone(), typed: schema, columns: names.iter().map(column).collect(), key: vec![], key_name: String::new(), key_checked: false, unique: vec![], checks: vec![], expect: vec![], mapped: false, order: names.iter().map(|n| n.to_string()).collect(), planned: Default::default(), planned_expect: Default::default(), links: vec![], filled: None, kept_for: None }
     }
 
     fn ints(v: &[Option<i64>]) -> ArrayRef {
@@ -304,6 +316,21 @@ mod tests {
         assert!(!absent(&jsonb("[1]"), &jsonb("[1.0]"), &key).unwrap().value(0), "marked: one key");
         let plain = |v: &str| RecordBatch::try_from_iter([("doc", Arc::new(StringArray::from(vec![v])) as ArrayRef)]).unwrap();
         assert!(absent(&plain("[1]"), &plain("[1.0]"), &key).unwrap().value(0), "unmarked: two keys");
+    }
+
+    /// A key is compared by the wider of its two types, as `=` does: an INT 5 is a DOUBLE 5.0, never a 5.7 (not 5 cast down).
+    #[test]
+    fn absent_compares_by_the_wider_type() {
+        use datafusion::arrow::array::Float64Array;
+        let key = ["id".to_string()];
+        let one = |a: ArrayRef| RecordBatch::try_from_iter([("id", a)]).unwrap();
+        let int = |v: i32| one(Arc::new(Int32Array::from(vec![v])));
+        let dbl = |v: f64| one(Arc::new(Float64Array::from(vec![v])));
+        let big = one(Arc::new(Int64Array::from(vec![5, 5_000_000_000])));
+        assert!(absent(&int(5), &dbl(5.7), &key).unwrap().value(0), "5 is not 5.7");
+        assert!(!absent(&int(5), &dbl(5.0), &key).unwrap().value(0), "5 is 5.0");
+        assert!(absent(&dbl(5.7), &int(5), &key).unwrap().value(0), "5.7 is not 5");
+        assert!(!absent(&int(5), &big, &key).unwrap().value(0), "INT 5 is BIGINT 5");
     }
 
     #[test]

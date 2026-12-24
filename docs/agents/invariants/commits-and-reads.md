@@ -281,8 +281,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
    stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
    it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
-   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots, reads the
-   newest, and reads the WAL files after its mark (`kv::slate::log_after`) side by side, then lays their changes over it.
+   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
+   log at once (`kv::slate::log_files`), then reads the newest and the WAL files after its mark (`log_after`) side by side, and lays their changes over it.
    The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered
    one after another, so a one-off writer, an older release or a crashed leader's last commits are in the log whoever
    wrote them. A gap after the mark, more than 64 files, or a merge in the log opens SlateDB as before, as does any
@@ -340,11 +340,23 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop is `Lake::leave`: the snapshot, the close, and `left` with the log's end when the close returned in time; `left` goes out beside a
    snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.
-   What a node reads in its own view before it can follow (the nodes' key) may be in the log alone: `Catalog::from_view` reads it there (`Kv::logged`), and a leader that
-   changes it asks for the store as a follower would (`users::seal_keys`). Without the first, whatever started beside a lake's first node waited 10 s for a key.
+   A node's own view skips the log, and a leader on the log has commits there that neither the store nor its stream has: the nodes' key, and all from before its start. `Kv::ahead` moves the view to the
+   snapshot and the log, for a key not found (`Catalog::from_view`) and for a leader's commit that doesn't come (`cluster::catch_up`); it never goes back. A leader that changes the nodes' key asks for the
+   store as a follower would (`users::seal_keys`). Without these, whatever started beside a lake's first node waited 10 s for a key, then up to 3 s for the store.
    A leader's own block of row ids makes no commit (`Sequencer::block`, `Flush::own`): the counter goes in with the catalog's next write, whoever's (`Catalog::along`), so
    with or before every row that has one of its ids. A block for another node (`To::block`) is committed before it is answered: that node's files may be recorded by a later leader.
    Tests: `a_node_starts_on_the_log_of_a_lake_left_cleanly`, `a_node_that_is_followed_opens_the_store_and_its_followers_read_every_commit`,
-   `what_starts_beside_a_lakes_first_node_finds_its_key_at_once`, `a_view_that_skips_the_log_is_told_what_the_log_holds`,
+   `what_starts_beside_a_lakes_first_node_finds_its_key_at_once`, `a_view_that_skips_the_log_moves_ahead_to_it`,
    `a_node_that_started_light_and_was_killed_loses_nothing`, `a_leader_frozen_after_its_light_start_is_passed_and_its_later_write_lands_once`,
    `a_restart_at_its_own_address_asks_whether_its_term_left_only_when_coming_back` (src/node.rs), `a_leaders_own_block_of_row_ids_goes_in_with_the_next_write`.
+565. **A program of one statement that writes rows takes no term where the lake was left whole: all it commits is one file of the log** (`cluster::alone`, `unled.rs`,
+   `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). Whether the next term is still nobody's is asked after the snapshots and the log's files are listed (`kv::view_then`), so a leader whose file or snapshot it saw is seen. It claims all the same
+   where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 32, the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
+   statement runs again with its job. So a leader that lives answers nobody before a file of its own is in the log (`Catalog::begin`). A statement that runs for 5 s, and a file that goes out 40 s after the look, claim the next term first
+   (`Unled::lead`), and an answer 50 s after the look is not believed: the collector leaves a bucket's log files a minute (`slate::collector_of`), whatever `PONDRA_GC_SECS` says.
+   A writer with a term asks before and after its first file too, once its look is as old (`unled::Gate`, `First::holds`): the number may have been a one-off writer's file that the next leader folded and deleted.
+   Nothing that others hear goes out on a staged answer: the inbox is answered with staging off, and a script never stages.
+   Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_leader_that_starts_beside_a_one_off_write_answers_with_its_row`, `a_one_off_writer_that_slept_alone_writes_its_row_once`,
+   `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `one_off_writers_whose_clocks_are_apart_write_beside_each_other`, `one_off_writes_leave_a_snapshot_now_and_then`,
+   `eight_one_off_writers_at_once_each_land_once`, `a_program_of_one_statement_puts_all_it_wrote_in_one_file_of_the_log`, `two_commits_over_a_taken_number_leave_nothing`, `a_bucket_keeps_a_wal_file_a_minute_at_least`,
+   `what_is_asked_after_the_look_is_asked_after_both_listings`, `a_first_file_long_after_the_look_goes_out_only_where_nobody_led_since`, `a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number`.

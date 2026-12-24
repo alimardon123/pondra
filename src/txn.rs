@@ -76,10 +76,12 @@ struct Changes {
 }
 
 /// A statement of the open transaction `id` wrote rows of `table` whose checks found `found`: kept with its rows (`Changes::found`).
-fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()> {
-    if found.is_empty() {
+pub(crate) fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()> {
+    if found.nothing() {
         return Ok(());
     }
+    let alone = found.is_empty(); // (a statement that found nothing but parents it read: the transaction's last entry takes them)
+    let parents = found.parents.clone();
     let found = crate::rules::Found::of(found)?;
     let n = crate::temp::here().context(NO_SESSION)?;
     let mut book = n.at.book.lock().unwrap();
@@ -87,7 +89,10 @@ fn kept_found(table: &str, id: &str, found: crate::rules::Expected) -> Result<()
     still(t, id)?;
     let c = t.tables.entry(table.to_string()).or_default();
     c.written = true;
-    c.found.push(found);
+    match c.found.last_mut() {
+        Some(last) if alone => crate::rules::earliest(&mut last.parents, parents),
+        _ => c.found.push(found),
+    }
     Ok(())
 }
 
@@ -354,6 +359,22 @@ struct Txn {
     alone: bool,            // one write's own (`as_one`): its session's implicit block, where it has one, keeps what it owes (`owing`)
     implicit: Option<Implicit>, // the statements' of an implicit block (`together`): none to a transaction's words, and a BEGIN makes it its client's
     inserted: usize,        // the bytes of the rows its INSERTs gave it, at least those it still holds of them (`insert_room`)
+    waits: Waits,           // which DEFERRABLE keys wait for its COMMIT, as its SET CONSTRAINTS left them (`waits`)
+}
+
+/// Which DEFERRABLE keys wait for COMMIT, as this transaction's SET CONSTRAINTS left them (as each is made otherwise). A savepoint
+/// copies it. It says what a statement leaves unasked, nothing else: COMMIT works out what is owed from the rows it kept
+/// (invariant 564).
+#[derive(Clone, Default)]
+struct Waits {
+    all: Option<bool>,             // the last ALL's
+    named: BTreeMap<String, bool>, // (by `links::mark`: said since)
+}
+
+/// Does the key `mark`, made `defer`, wait for the COMMIT of this session's open transaction? Not outside one, nor in what runs at once.
+pub(crate) fn waits(mark: &str, defer: crate::table_record::Defer) -> bool {
+    use crate::table_record::Defer;
+    defer != Defer::Never && !once() && with_txn(|t| t.waits.named.get(mark).copied().or(t.waits.all).unwrap_or(defer == Defer::Deferred)).unwrap_or(false)
 }
 
 /// What an end leaves to do in its session (`After`): an open transaction's, or an implicit block's (`Block`).
@@ -576,6 +597,7 @@ struct Mark {
     kept: Kept,
     keys: BTreeMap<String, Vec<String>>, // (each keyed table's key whose rows it kept: a DROP since forgets its `ByKey`)
     sets: Option<Sets>, // (its session's settings then, if it had SET one)
+    waits: Waits,       // (which keys waited then: `Txn::waits`)
 }
 
 /// The DDL a transaction keeps until COMMIT (step 10: `kept_ddl`, `index_kept`), as one: a savepoint takes it whole and ROLLBACK
@@ -598,6 +620,10 @@ struct Kept {
 fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
 
 impl Kept {
+    /// The lake's name now for the table this transaction calls `name`: a hidden one, for a table it made. It stays while the
+    /// transaction renames the table, so what is kept for COMMIT names tables by it.
+    fn lake_name(&self, name: &str) -> String { self.renamed.iter().find(|r| r.to == name).map_or_else(|| name.to_string(), |r| r.from.clone()) }
+
     /// Entry `m` of `r`, a table it made under a hidden name or renamed, as the transaction's statements read it: with the FOREIGN
     /// KEYs it made on it (`Renamed::links`), and each one's parent by the transaction's name for it, never a hidden one. None: as
     /// it is, with no such key.
@@ -614,19 +640,31 @@ impl Kept {
         Some(m)
     }
 
-    /// The FOREIGN KEYs to table `parent` on the tables it made under hidden names or renamed, each with its table.
-    fn links_to<'a>(&'a self, parent: &'a str) -> impl Iterator<Item = (&'a Renamed, &'a Constraint)> + 'a {
+    /// The FOREIGN KEYs to table `parent` on the tables it made under hidden names, renamed or altered, each with its table's name
+    /// as the transaction has it. A key an altered table's ALTER added counts (`Alter::Link`), as the lake's records don't have it.
+    fn links_to<'a>(&'a self, parent: &'a str) -> impl Iterator<Item = (&'a str, &'a Constraint)> + 'a {
         let names = move |c: &Constraint| c.is_link() && c.references.as_ref().is_some_and(|(p, _)| p == parent);
-        self.renamed.iter().flat_map(move |r| r.meta.constraints.iter().filter(move |c| names(c)).map(move |c| (r, c)))
+        let renamed = self.renamed.iter().flat_map(move |r| r.meta.constraints.iter().filter(move |c| names(c)).map(move |c| (r.to.as_str(), c)));
+        let altered = self.altered.iter().flat_map(move |a| {
+            let added = move |c: &Constraint| a.alters.iter().any(|x| matches!(x, Alter::Link { link } if link.id == c.id));
+            a.meta.constraints.iter().filter(move |c| names(c) && added(c)).map(move |c| (a.name.as_str(), c))
+        });
+        renamed.chain(altered)
     }
 
-    /// The FOREIGN KEYs to table `name` name it `to` from now on (`rename_kept`).
+    /// The FOREIGN KEYs to table `name` name it `to` from now on (`rename_kept`): on the tables that carry them, by their names as
+    /// the transaction has them.
     fn follow(&mut self, name: &str, to: &str) {
-        let children: BTreeSet<String> = self.links_to(name).map(|(r, _)| r.from.clone()).collect();
-        for r in self.renamed.iter_mut().filter(|r| children.contains(&r.from)) {
+        let children: BTreeSet<String> = self.links_to(name).map(|(child, _)| child.to_string()).collect();
+        for r in self.renamed.iter_mut().filter(|r| children.contains(&r.to)) {
             let mut m = (*r.meta).clone();
             crate::ddl::follow(&mut m, &[(name, to)]);
             r.meta = Arc::new(m);
+        }
+        for a in self.altered.iter_mut().filter(|a| children.contains(&a.name)) {
+            let mut m = (*a.meta).clone();
+            crate::ddl::follow(&mut m, &[(name, to)]);
+            a.meta = Arc::new(m);
         }
     }
 }
@@ -723,6 +761,11 @@ pub enum Alter {
     /// `ADD [COLUMN] c type NOT NULL | DEFAULT e …`, of a table with no rows (`defaults::column_filled`), which COMMIT finds
     /// empty still (`defaults::unwritten`)
     Fill(crate::ddl::Filled),
+    /// `ADD … FOREIGN KEY`, one Pondra enforces, on a table that was there or a plain one made here: its columns by their stored
+    /// names, its parent by the lake's name for it now (as `KeptLink`). COMMIT proves it (`links::proved`).
+    Link { link: Constraint },
+    /// `DROP CONSTRAINT` of a FOREIGN KEY; `parent`: the table it named, by the lake's name (`unlinked`)
+    Unlink { name: String, parent: String },
 }
 
 impl Alter {
@@ -738,6 +781,23 @@ impl Alter {
     async fn made_body(&self, lake: &Lake, name: &str, m: &mut TableMeta, carry: bool) -> Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>> {
         use crate::ddl::Change;
         let change = match self {
+            Alter::Link { link } => {
+                // (a COMMIT sent again finds it in the entry already: nothing to do)
+                if m.constraints.iter().any(|c| c.id == link.id) { return Ok(None); }
+                if crate::constraints::taken(name, m, &link.name) {
+                    return Err(crate::rules::create::name_taken(name, &link.name, false));
+                }
+                m.constraints.push(link.clone());
+                return Ok(Some(Default::default()));
+            }
+            Alter::Unlink { name: key, .. } => {
+                let before = m.constraints.len();
+                m.constraints.retain(|c| !(c.name == *key && c.kind == crate::table_record::Kind::ForeignKey));
+                if m.constraints.len() == before {
+                    return Err(crate::codes::coded("42704", format!("constraint \"{key}\" of relation \"{name}\" does not exist")));
+                }
+                return Ok(Some(Default::default()));
+            }
             Alter::Add { column, sql_type, place } => return Ok(Some(crate::write::column_added(lake, name, m, column, sql_type, place.as_ref()).await?)),
             Alter::Fill(f) => return Ok(Some(crate::defaults::column_filled(lake, name, m, f).await?)),
             Alter::Default { column, expr } => return crate::defaults::changed(lake, name, m, column, Change::Default(expr.clone())).await.map(|puts| Some((puts, vec![]))),
@@ -770,6 +830,8 @@ impl Alter {
     /// The column it alters.
     fn column(&self) -> &str {
         match self {
+            Alter::Link { link } => &link.name,
+            Alter::Unlink { name, .. } => name,
             Alter::Add { column, .. } | Alter::Default { column, .. } | Alter::Nullable { column } | Alter::Rename { column, .. } | Alter::Drop { column, .. } | Alter::Type { column, .. } | Alter::Place { column, .. } | Alter::Fill(crate::ddl::Filled { column, .. }) => column,
         }
     }
@@ -778,13 +840,21 @@ impl Alter {
     fn adds(&self) -> bool { matches!(self, Alter::Add { .. } | Alter::Fill(_)) }
 
     /// Does it change what other engines read of a published table (its columns, their names, types or order)?
-    fn shown(&self) -> bool { !matches!(self, Alter::Default { .. } | Alter::Nullable { .. }) }
+    fn shown(&self) -> bool { !matches!(self, Alter::Default { .. } | Alter::Nullable { .. } | Alter::Link { .. } | Alter::Unlink { .. }) }
 
     /// Made at once (`made_at_once`): as the statement would have run outside a transaction.
-    async fn now(&self, app: &crate::app::App, name: &str) -> Result<Value> {
+    /// `meta` is the table's entry as this transaction left it: a key's own columns come from it, by the lake's name for it now.
+    async fn now(&self, app: &crate::app::App, name: &str, meta: &TableMeta) -> Result<Value> {
         use crate::ddl::{Change, Ddl};
         let column = |column: &str, change| Ddl::AlterColumn { table: name.to_string(), column: column.to_string(), change };
         match self {
+            // (a key the transaction took off again is not in the entry: nothing to make)
+            Alter::Link { link } => match meta.logical_ref().constraints.iter().find(|c| c.id == link.id).cloned() {
+                Some(it) => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Add(it, false) }).await,
+                None => Ok(Value::Null),
+            },
+            // (its key may be one never made: IF EXISTS)
+            Alter::Unlink { name: key, .. } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Drop { name: key.clone(), if_exists: true } }).await,
             Alter::Add { column, sql_type, place } => crate::write::add_column_now(app, name, column, sql_type, place.clone()).await,
             Alter::Default { column: c, expr } => crate::write::ddl_now(app, column(c, Change::Default(expr.clone()))).await,
             Alter::Nullable { column: c } => crate::write::ddl_now(app, column(c, Change::NotNull(false))).await,
@@ -963,6 +1033,13 @@ tokio::task_local! {
     static BEGAN: Option<String>;
     /// Set by `kept_whole` around one statement's DDL: what can't be kept until COMMIT ends it, instead of running at once.
     static WHOLE: ();
+    /// Set by `narrow`: a statement run as a transaction of its own because its COMMIT must check it (`links::takes`), whose rows
+    /// are locked, or more of them are its leader's (`Wide`).
+    static NARROW: ();
+    /// Set by `emptied` around the DELETEs of one TRUNCATE, in a client's transaction or one of its own: a parent's rows go before its
+    /// children's, and in a transaction all of them are looked at together at COMMIT (the tables were asked first, `links::truncatable`).
+    /// No action runs for them (`empties`): a TRUNCATE empties what names it, as Postgres's does, and nothing else.
+    static EMPTIED: ();
 }
 
 /// A statement `kept_whole` ran can't be kept until COMMIT: nothing of it was done.
@@ -1597,9 +1674,13 @@ pub fn keeps(stmt: &Stmt) -> bool { matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_
 /// there before as `Dropped` (its statements read no such table, everyone else reads it until COMMIT, ROLLBACK forgets the
 /// drop), forgetting the rows it kept for it too; an ALTER TABLE … ADD COLUMN, SET or DROP DEFAULT or DROP NOT NULL of
 /// either (T3a: `alter_kept`); a table's RENAME TO (T3c: `rename_kept`); and an ALTER TABLE … ADD of a FOREIGN KEY to a table
-/// it made, or DROP of one it added (`link_added`, `link_dropped`). None: not such a statement (the rest runs at once:
-/// `ddl_at_once`), or no transaction is open.
+/// it made, or DROP of one it added (`link_added`, `link_dropped`). An enforced FOREIGN KEY is kept too, in a transaction, and
+/// proved again at COMMIT (`Alter::Link`, `links::proved`): it is in no entry before then, so nobody is held to it. None: not
+/// such a statement (the rest runs at once: `ddl_at_once`), or no transaction is open.
 pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
+    if !once() && crate::links::enforces(stmt) && !(begun() || whole()) {
+        return Ok(None); // (sent with others and no BEGIN: its caller lands those before it first, `apart`)
+    }
     if once() || with_own(|t| t.level)? != Some(Level::Committed) {
         return Ok(None); // (REPEATABLE READ's snapshot can't hold a table made after it: refused there, `at_once_notice`)
     }
@@ -1607,6 +1688,14 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
         return Ok(Some(j!({"duplicate": true})));
     }
     let lake = &app.lake;
+    // (a key this transaction took off is still in the catalog, which would refuse a DROP, ALTER or RENAME of its parent: that
+    // runs at once, after the DROP CONSTRAINT, as `made_at_once` has it)
+    for t in ddl_tables(stmt) {
+        let (_, name) = crate::ddl::resolve(lake, &t).await?;
+        if !unlinked(&name).is_empty() {
+            return Ok(None);
+        }
+    }
     if matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_)) {
         crate::constraints::may_reference_in(lake, stmt, &by.scope).await?; // (as `run_listed` asks it: the steps `made_as` takes say no REFERENCES)
     }
@@ -1783,6 +1872,13 @@ async fn alter_kept(lake: &Lake, table: &str, alter: Alter, if_not_exists: bool)
     }
     let mut m = (*base).clone();
     let column = alter.column().to_string();
+    // (COMMIT would look for the rows that a key ties by a column name the table no longer has)
+    if matches!(alter, Alter::Rename { .. }) && crate::links::keyed_on(&m, &name, &column) {
+        return match sent_together() || whole() {
+            true => Ok(None),
+            false => Err(crate::codes::coded("0A000", format!("{column} is a column of a FOREIGN KEY Pondra enforces: run the RENAME outside a transaction"))),
+        };
+    }
     let gone_column = m.stored(&column).map(str::to_string).filter(|_| matches!(alter, Alter::Drop { .. })); // (its stored name: a DROP takes the indexes on it)
     if !alter.adds() {
         crate::ddl::column_alterable(lake, &name, &column).await?;
@@ -2019,6 +2115,13 @@ async fn rename_kept(lake: &Lake, name: &str, to: &str, binding: Option<crate::d
         if let Err(e) = crate::ddl::renamed_alone(lake, &name).await {
             return if sent_together() { Ok(None) } else { Err(e) }; // (by itself, the links that name it follow it: `apart`)
         }
+        // (COMMIT would look for the rows of a table under a name it no longer has)
+        if meta.as_ref().is_some_and(|m| crate::links::holds(m)) {
+            return match sent_together() {
+                true => Ok(None),
+                false => Err(crate::codes::coded("0A000", format!("{name} has a FOREIGN KEY Pondra enforces: run the RENAME outside a transaction"))),
+            };
+        }
     }
     with_own(|t| match (t.kept.renamed.iter().position(|r| r.to == name), meta) {
         (Some(i), _) if t.kept.renamed[i].from == to => drop(t.kept.renamed.remove(i)),
@@ -2114,7 +2217,9 @@ async fn staged_as(lake: &Lake, staged: &str, name: &str) -> Result<()> {
 async fn own_links(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String, Vec<KeptLink>)>> {
     let mut spec: Value = serde_json::from_str(spec)?;
     let all: Vec<Constraint> = serde_json::from_value(spec["constraints"].clone())?;
-    let mut own = false;
+    // (an enforced key of its own is kept whole, whatever its parents are: left in the hidden entry it would mark its parent for
+    // everyone, before COMMIT, as `links::marked` does)
+    let mut own = all.iter().any(|c| c.is_held_link());
     for (written, _) in all.iter().filter(|c| c.on.is_some()).filter_map(|c| c.references.as_ref()) {
         let (other, parent) = crate::ddl::resolve(lake, written).await?;
         own |= other.is_none() && parent != name && own_in(lake, &parent).is_some();
@@ -2133,6 +2238,10 @@ async fn own_links(lake: &Lake, name: &str, spec: &str) -> Result<Option<(String
 async fn parents_there(lake: &Lake, name: &str, c: &datafusion::sql::sqlparser::ast::CreateTable) -> Result<()> {
     let Ok(all) = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, name, &links)) else { return Ok(()) }; // (refused when the table is defined)
     for link in all.iter().filter(|k| k.on.is_some()) {
+        // (an enforced key is kept by ALTER TABLE, which proves it at COMMIT: a table's rows as a SELECT wrote them can't carry one yet)
+        if link.enforced {
+            return Err(crate::codes::coded("0A000", format!("CREATE TABLE {name} AS: its FOREIGN KEY {} is enforced: leave the key out, and add it next with ALTER TABLE {name} ADD CONSTRAINT", link.name)));
+        }
         let Some((written, _)) = &link.references else { continue };
         let (other, parent) = crate::ddl::resolve(lake, written).await?;
         if other.is_some() || parent == name {
@@ -2169,9 +2278,7 @@ async fn link_kept(lake: &Lake, name: &str, at: Option<usize>, mut link: Constra
     m.constraints.insert(at, kept.clone());
     with_own(|t| {
         if let Some((parent, _)) = kept.references.as_mut() {
-            if let Some(r) = t.kept.renamed.iter().find(|r| r.to == *parent) {
-                *parent = r.from.clone(); // (the lake's name for it: it stays while the transaction renames it)
-            }
+            *parent = t.kept.lake_name(parent);
         }
         if let Some(r) = t.kept.renamed.iter_mut().find(|r| r.made && r.to == name) {
             r.links.push(KeptLink { at, link: kept });
@@ -2194,6 +2301,9 @@ async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &
     if other.is_some() {
         return Ok(None);
     }
+    if link.enforced && !with_txn(|t| t.kept.renamed.iter().any(|r| r.made && r.to == name)).unwrap_or(false) {
+        return key_added(app, &name, link).await; // (one there, or made plain here: kept as `Alter::Link`, its own table's entry)
+    }
     let (plain, made) = with_txn(|t| {
         let altered = t.kept.altered.iter().any(|a| a.name == name);
         (t.kept.made.iter().find(|m| m.name == name && !altered).map(|m| m.spec.clone()), t.kept.renamed.iter().any(|r| r.made && r.to == name))
@@ -2203,7 +2313,7 @@ async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &
         return Ok(None);
     }
     writable("ALTER TABLE")?;
-    crate::constraints::links_format(lake).await?;
+    crate::constraints::links_format(lake, link.enforced).await?;
     if let Some(spec) = plain {
         let (staged, job) = stage(app, &name, by)?;
         let spec = crate::write::made_by_job(spec, &job, false)?;
@@ -2213,22 +2323,117 @@ async fn link_added(app: &crate::app::App, table: &str, link: &Constraint, by: &
     let link = link_kept(lake, &name, None, link.clone()).await?;
     let mut out = j!({"table": name, "constraint": link.name});
     // (its rows as the transaction's statements read them: those it kept, and those a CREATE TABLE … AS wrote with the table)
-    let breaking = crate::constraints::violations(lake, &name, &link, snapshot().context(NO_SESSION)?).await?.unwrap_or(0);
+    let at = snapshot().context(NO_SESSION)?;
+    // (a NOT VALID key's rows from before it are not asked: `VALIDATE CONSTRAINT` asks them)
+    let breaking = match link.held.unproven {
+        true => 0,
+        false => crate::constraints::violations(lake, &name, &link, at).await?.unwrap_or(0),
+    };
     match link.on {
         _ if breaking == 0 => {}
         Some(OnViolation::Fail) => {
             let parent = link.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
-            return Err(crate::constraints::broken_already(&name, &link.name, parent, breaking));
+            return Err(crate::constraints::broken_already(&name, &link.name, parent, breaking, link.enforced));
         }
         _ if by.scope.whole() || by.scope.reads_all(&name) => out["notice"] = j!(crate::write::already_breaking(&link.name, &name, breaking)),
         _ => {} // (told to one who reads all of the table, as `write::breaking` tells it)
     }
     // (checked now, those it kept have met the key: named at once later, `made_at_once`, the table asks them at COMMIT)
-    with_own(|t| if let Some(c) = t.tables.get_mut(&name) { c.made_for.meets(&link.id); })?.context(NO_SESSION)?;
+    met_now(&name, &link, at)?;
     Ok(Some(out))
 }
 
-/// An ALTER TABLE … DROP CONSTRAINT of a FOREIGN KEY this transaction keeps (`link_kept`): forgotten. None: another's, at once.
+/// An enforced FOREIGN KEY added to table `name`, one there before or made plain here, kept until COMMIT (`Alter::Link`): its rows
+/// are looked at now, so a SAVEPOINT can take a refusal back, and again at COMMIT. None: at once, as `alter_kept` does it.
+async fn key_added(app: &crate::app::App, name: &str, link: &Constraint) -> Result<Option<Value>> {
+    let lake = &app.lake;
+    if crate::sys::hidden(name) || crate::ddl::query_owned(lake, name).await?.is_some() || links_sent(lake).await.is_err() {
+        return Ok(None);
+    }
+    if with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).unwrap_or(false) {
+        return Ok(None); // (one it renamed to the name: renamed at once first, and altered at once, `made_at_once`)
+    }
+    writable("ALTER TABLE")?;
+    let Some((base, _)) = read_kept(lake, name).await? else { return Ok(None) };
+    crate::constraints::links_format(lake, true).await?;
+    let stored = link.columns.iter().map(|c| base.stored(c).map(str::to_string).ok_or_else(|| crate::codes::coded("42703", format!("column \"{c}\" of relation \"{name}\" does not exist")))).collect::<Result<Vec<_>>>()?;
+    let mut link = link.clone();
+    crate::constraints::link_to(lake, name, &base, &mut link).await?;
+    let at = snapshot().context(NO_SESSION)?;
+    let breaking = match link.held.unproven {
+        true => 0,
+        false => crate::constraints::violations(lake, name, &link, at).await?.unwrap_or(0),
+    };
+    if breaking > 0 {
+        let parent = link.references.as_ref().map(|(p, _)| p.as_str()).unwrap_or_default();
+        return Err(crate::constraints::broken_already(name, &link.name, parent, breaking, link.enforced));
+    }
+    if key_kept(lake, name, Alter::Link { link: Constraint { columns: stored, ..link.clone() } }).await?.is_none() {
+        return Ok(None); // (an entry another format keeps runs at once: `key_kept`)
+    }
+    met_now(name, &link, at)?;
+    Ok(Some(j!({"table": name, "constraint": link.name})))
+}
+
+/// Keeps `alter`, an `Alter::Link` or `Alter::Unlink` of table `name`, until COMMIT, as `alter_kept` keeps a column's ALTER: made to the
+/// entry as the transaction reads it, and kept with it (`Altered`). No column check: a key has no column of the table to name it.
+/// Its entry names a parent as this transaction does, and what COMMIT is given as the lake does. None: at once, as before
+/// (`read_kept` finds no table, or an attached lake's).
+async fn key_kept(lake: &Lake, name: &str, mut alter: Alter) -> Result<Option<()>> {
+    let Some((base, read)) = read_kept(lake, name).await? else { return Ok(None) };
+    if base.kept_by().is_some() {
+        return Ok(None); // (one another format keeps runs at once: `ddl::alter_column`)
+    }
+    let mut m = (*base).clone();
+    alter.made(lake, name, &mut m, false).await?;
+    let meta = Arc::new(m);
+    with_own(|t| {
+        match &mut alter {
+            Alter::Link { link } => if let Some((parent, _)) = link.references.as_mut() {
+                *parent = t.kept.lake_name(parent);
+            },
+            Alter::Unlink { parent, .. } => *parent = t.kept.lake_name(parent),
+            _ => {}
+        }
+        match t.kept.altered.iter_mut().find(|a| a.name == name) {
+            Some(a) => {
+                a.alters.push(alter);
+                (a.meta, a.seen) = (meta, None);
+            }
+            None => t.kept.altered.push(Altered { name: name.to_string(), read, alters: vec![alter], meta, seen: None }),
+        }
+    })?
+    .context(NO_SESSION)?;
+    Ok(Some(()))
+}
+
+/// The rows this transaction kept of table `name` have met `link` as of `at` (`Changes::made_for`), and an enforced one's parent's
+/// rows meet it too: `links::proved` looks at both again at COMMIT, and a row that took no look of it is what `kept_found` says of
+/// the parent it read at `at`.
+fn met_now(name: &str, link: &Constraint, at: u64) -> Result<()> {
+    if !with_txn(|t| t.tables.contains_key(name)).unwrap_or(false) {
+        return Ok(());
+    }
+    let parent = link.references.as_ref().map(|(p, _)| p.clone()).unwrap_or_default();
+    with_own(|t| {
+        if let Some(c) = t.tables.get_mut(name) {
+            c.made_for.meets(&link.id);
+        }
+        if let (true, Some(c)) = (link.enforced, t.tables.get_mut(&parent)) {
+            c.made_for.meets(&link.id); // (`kept_for` is one of its `rule_ids`)
+        }
+    })?
+    .context(NO_SESSION)?;
+    // (never inside `with_own`: `kept_found` takes the same lock)
+    if let (true, false, Some(id)) = (link.enforced, link.held.unproven, id()) {
+        kept_found(name, &id, crate::rules::Expected { parents: BTreeMap::from([(parent, at)]), ..Default::default() })?;
+    }
+    Ok(())
+}
+
+/// An ALTER TABLE … DROP CONSTRAINT of a FOREIGN KEY: one this transaction keeps (`link_kept`) is forgotten; one the table has, a
+/// table that was there or was made plain here, is taken off at COMMIT (`Alter::Unlink`). None: there is none of that name (a
+/// UNIQUE, a CHECK), at once.
 async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Option<Value>> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
     if other.is_some() {
@@ -2246,15 +2451,46 @@ async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Opti
         Some(())
     })?
     .flatten();
-    Ok(dropped.map(|()| j!({"table": name, "constraint": constraint, "dropped": true})))
+    if dropped.is_some() {
+        return Ok(Some(j!({"table": name, "constraint": constraint, "dropped": true})));
+    }
+    // (a table it renamed, made or moved: its links are its renames' own, `link_kept`'s, which the forgetting above has met)
+    if with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name || r.from == name)).unwrap_or(false) {
+        return Ok(None);
+    }
+    let Some((base, _)) = read_kept(lake, &name).await? else { return Ok(None) };
+    let Some(link) = base.links().find(|c| c.name == constraint).cloned() else { return Ok(None) };
+    let parent = link.references.map(|(p, _)| p).unwrap_or_default();
+    // (a NOT ENFORCED one, in a lake that a node of an older version may lead yet: it runs at once, as there)
+    if !link.enforced && crate::format::of(&lake.cat).await?.format < crate::format::ENFORCED {
+        return Ok(None);
+    }
+    let kept = key_kept(lake, &name, Alter::Unlink { name: link.name, parent }).await?;
+    Ok(kept.map(|()| j!({"table": name, "constraint": constraint, "dropped": true})))
 }
 
 /// The FOREIGN KEYs to table `parent` on the other tables this session's transaction made or renamed, each its table and its
 /// name: they stand in the way of a DROP of `parent` in it, and its CASCADE drops them (`routines::cascade_steps`), but the
 /// catalog's records of what reads a table (`ddl::refusing_readers`) haven't them before COMMIT. One to its own table goes with it.
 pub fn links_to(parent: &str) -> Vec<(String, String)> {
-    with_txn(|t| t.kept.links_to(parent).filter(|(r, _)| r.to != parent).map(|(r, c)| (r.to.clone(), c.name.clone())).collect()).unwrap_or_default()
+    with_txn(|t| t.kept.links_to(parent).filter(|(child, _)| *child != parent).map(|(child, c)| (child.to_string(), c.name.clone())).collect()).unwrap_or_default()
 }
+
+/// The FOREIGN KEYs to `parent` this transaction took off (`Alter::Unlink`), as `ddl::link_label` names them: they are in the
+/// catalog until COMMIT, so a CASCADE that drops them again would be refused (`routines::cascade_steps`).
+pub(crate) fn unlinked(parent: &str) -> Vec<String> {
+    with_txn(|t| {
+        t.kept.altered.iter().flat_map(|a| a.alters.iter().filter_map(move |x| match x {
+            Alter::Unlink { name, parent: p } if p == parent => Some(crate::ddl::link_label(name, &a.name)),
+            _ => None,
+        })).collect::<Vec<String>>()
+    })
+    .unwrap_or_default()
+}
+
+/// Does an enforced FOREIGN KEY this transaction keeps name `parent`, its own too? Its entry isn't marked before COMMIT, so a DROP
+/// of `parent` is refused by none of the catalog's records: the transaction's own check says so (`link_dropped`'s twin).
+pub(crate) fn names(parent: &str) -> bool { with_txn(|t| t.kept.links_to(parent).any(|(_, c)| c.enforced)).unwrap_or(false) }
 
 /// What marks a table a transaction made, in its entry (`made_by`) and its definition: its job, or its id.
 fn made_by(id: &str) -> String { format!("txn:{id}") }
@@ -2434,7 +2670,7 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
-        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone() });
+        t.marks.push(Mark { name, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone(), waits: t.waits.clone() });
         Ok(())
     })
 }
@@ -2461,10 +2697,10 @@ fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let mut then = None;
     let out = on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { tables, reads, kept, keys, sets, .. } = t.marks[i].clone();
+        let Mark { tables, reads, kept, keys, sets, waits, .. } = t.marks[i].clone();
         let keys: BTreeMap<String, Vec<String>> = key_columns_of(t).into_iter().chain(keys).collect(); // (the savepoint's, where both have one)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
-        (t.tables, t.reads, t.kept) = (tables, reads, kept);
+        (t.tables, t.reads, t.kept, t.waits) = (tables, reads, kept, waits);
         t.turned += 1;
         t.marks.truncate(i + 1);
         t.failed = None;
@@ -2581,6 +2817,7 @@ fn leader_needed(app: &crate::app::App) -> Result<()> {
 async fn begin(app: &crate::app::App, s: &str, sql: &str, protocol: bool, job: Option<&str>) -> Result<(&'static str, Option<String>)> {
     leader_needed(app)?;
     let (level, read_only) = plan(&begin_modes(sql)?)?;
+    at(s, |t| t.failed.as_ref().map_or(Ok(()), |why| Err(aborted(why)))).unwrap_or(Ok(()))?; // (a failed transaction takes its end alone)
     // (what the statements sent before it wrote is the client's transaction's from here, at the level it was written at)
     let joined = at(s, |t| {
         if t.implicit.is_none() {
@@ -2641,7 +2878,7 @@ fn start(app: &crate::app::App, s: &str, level: Level, read_only: bool, job: Opt
     let txn = Txn {
         id, job, again: false, lake: Arc::downgrade(&app.lake), level, read_only, snapshot: app.lake.visible(), ran: implicit.is_some(), leader: leader_of(app), protocol,
         locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(), marks: vec![], kept: Kept::default(), staged: vec![], failed: None,
-        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0,
+        used: Instant::now(), idle, busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit, inserted: 0, waits: Waits::default(),
     };
     book.txns.insert(s.to_string(), txn);
     if idle.after < idle_limit() {
@@ -3319,25 +3556,65 @@ pub fn mark_locked() {
 }
 
 /// The constraints a `SET CONSTRAINTS` names (`set::constraints`), as Postgres asks for them: each is there (42704), in its schema
-/// or in one of the session's path, and none is deferred, as none here is DEFERRABLE (42809; `rules::create` refuses one that says
-/// so). IMMEDIATE is what each is already. Read from Postgres's catalog, which has this transaction's own tables too.
+/// or in one of the session's path (every table of that name it finds), and DEFERRED of one that isn't DEFERRABLE is 42809; IMMEDIATE
+/// of one that isn't is nothing. A DEFERRABLE key is kept as waiting for COMMIT or not (`Waits`), so that COMMIT looks at the rows the
+/// transaction keeps (invariant 564); IMMEDIATE first looks at what waits now (`links::now`), as a statement would have. Outside a
+/// transaction the names are looked for, and nothing else is done. Read from Postgres's catalog, which has this transaction's own tables too.
 pub async fn constraints_set(app: &crate::app::App, names: &[ObjectName], deferred: bool, scope: &crate::rights::Scope) -> Result<()> {
     use crate::text::plain_lit;
+    let lone = crate::temp::here().is_none_or(|n| lone(&n)); // (no transaction to keep what waits in)
+    let mut keys: Vec<(String, crate::table_record::Defer)> = vec![]; // (each DEFERRABLE key named: its mark, and how its entry says it waits)
     for name in names {
         let full = crate::text::object(name);
         let (within, short) = match full.rsplit_once('.') {
-            Some((schema, short)) => (format!("connamespace = {}::regnamespace", plain_lit(&crate::objects::ident(schema))), short),
-            None => ("pg_table_is_visible(conrelid)".to_string(), full.as_str()),
+            Some((schema, short)) => (format!("c.connamespace = {}::regnamespace", plain_lit(&crate::objects::ident(schema))), short),
+            None => ("pg_table_is_visible(c.conrelid)".to_string(), full.as_str()),
         };
-        let found = app.query(&format!("SELECT 1 FROM pg_constraint WHERE conname = {} AND {within}", plain_lit(short)), None, scope).await?;
-        if !found.iter().any(|b| b.num_rows() > 0) {
+        let rows = app.query(&format!("SELECT c.condeferrable, n.nspname, r.relname FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE c.conname = {} AND {within}", plain_lit(short)), None, scope).await?;
+        let mut found = vec![];
+        for b in &rows {
+            let (schemas, rels) = (pondra_base::columnar::text_arg(b.column(1))?, pondra_base::columnar::text_arg(b.column(2))?);
+            found.extend(b.column(0).as_boolean().iter().zip(schemas).zip(rels).filter_map(|((d, s), r)| Some((d?, s?, r?))));
+        }
+        if found.is_empty() {
             return Err(crate::codes::coded("42704", format!("constraint \"{short}\" does not exist")));
         }
-        if deferred {
-            return Err(crate::codes::coded("42809", format!("constraint \"{short}\" is not deferrable")));
+        for (deferrable, schema, rel) in found {
+            if !deferrable {
+                if deferred {
+                    return Err(crate::codes::coded("42809", format!("constraint \"{short}\" is not deferrable")));
+                }
+                continue;
+            }
+            let child = crate::text::join(&schema, &rel);
+            let Some(m) = crate::links::entry(&app.lake, &child).await? else { continue };
+            if let Some(k) = m.constraints.iter().find(|k| k.name == short) {
+                keys.push((crate::links::mark(&child, &k.id), k.held.defer));
+            }
         }
     }
+    if !lone {
+        if sent_together() {
+            together(app).await?;
+        }
+        if !deferred {
+            let marks: BTreeSet<String> = keys.iter().map(|(m, _)| m.clone()).collect();
+            let chosen = |mark: &str, defer: crate::table_record::Defer| (names.is_empty() || marks.contains(mark)) && waits(mark, defer);
+            crate::links::now(&app.lake, &chosen).await?;
+        }
+        with_own(|t| match names.is_empty() {
+            true => t.waits = Waits { all: Some(deferred), named: Default::default() },
+            false => keys.iter().for_each(|(m, _)| {
+                t.waits.named.insert(m.clone(), deferred);
+            }),
+        })?;
+    }
     Ok(())
+}
+
+/// Each table the open transaction keeps rows of, with the rows it took away and the rows it put (`links::now`). None out of a transaction.
+pub(crate) fn kept_rows() -> Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)> {
+    with_txn(|t| t.tables.iter().map(|(n, c)| (n.clone(), c.old.clone(), c.new.clone())).collect()).unwrap_or_default()
 }
 
 /// `LOCK TABLE` in a mode that keeps itself out (`set::lock`): each table's name is locked for this session's transaction, as a
@@ -3426,6 +3703,17 @@ pub fn at_once<F: Future>(f: F) -> impl Future<Output = F::Output> + use<F> { AT
 
 /// Is the statement coming in one that runs at once (`at_once`)?
 fn once() -> bool { AT_ONCE.try_with(|_| ()).is_ok() }
+
+/// Runs `work`, the DELETEs of one TRUNCATE, in a client's transaction or one of its own, with none of them checked by itself
+/// (`EMPTIED`) and no action run for them (`empties`).
+pub async fn emptied<F: Future>(work: F) -> F::Output { EMPTIED.scope((), work).await }
+
+/// Is this a TRUNCATE's DELETE (`emptied`)? Its rows go with no action of a FOREIGN KEY that names them (`links::acting`, `links::acts`).
+pub(crate) fn empties() -> bool { EMPTIED.try_with(|_| ()).is_ok() }
+
+/// Runs `work` as a transaction of its own that its COMMIT checks (`links::takes`): a statement that takes a key from a table an
+/// enforced FOREIGN KEY names. Its rows are locked as any statement's, and more than the locks take are its leader's (`Wide`).
+pub async fn narrow<F: Future>(work: F) -> F::Output { NARROW.scope((), work).await }
 
 /// Does it read the lake without what the transaction made of its own (`AT_ONCE`)?
 fn unowned() -> bool { AT_ONCE.try_with(|v| *v).unwrap_or(false) }
@@ -3608,7 +3896,7 @@ pub async fn made_at_once(app: &crate::app::App, making: &[String]) -> Result<Op
             }
         }
         for alter in &a.alters {
-            Box::pin(at_once(alter.now(app, &a.name))).await?;
+            Box::pin(at_once(alter.now(app, &a.name, &a.meta))).await?;
         }
         crate::write::seen_there(&app.lake, Some(table_key(&a.name))).await; // (a follower reads its new entry before what follows)
         with_txn(|t| t.ran(|k| k.altered.retain(|x| x.name != a.name)));
@@ -3858,6 +4146,56 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
     Ok((changed, found))
 }
 
+/// Runs an action of an enforced FOREIGN KEY (`links::follow`) in the open transaction: `stmt`, an UPDATE or DELETE of table `child`,
+/// over its rows that name one of `keys` (`on`: `change::named_rows`). It is that statement but for its rows' choice: their locks, the
+/// child's own rules (23502, its CHECKs), its key and its UNIQUEs, what follows it. Its enforced FOREIGN KEYs are looked at once every
+/// action has run (`links::follow`'s end), as Postgres does; and it asks no right, as its owner said it.
+/// What it changed, with the child's entry, and whether no check of the child left a row as it was. None: no row names one.
+pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &str, keys: &RecordBatch, room: &mut usize, by: &crate::auth::Principal) -> Result<Option<(Arc<TableMeta>, Vec<RecordBatch>, Vec<RecordBatch>, bool)>> {
+    let lake = &app.lake;
+    let (snapshot, id, rc) = with_own(|t| (t.snapshot, t.id.clone(), t.level == Level::Committed))?.ok_or_else(ended_since)?;
+    let stored = stored_table(lake, child).await?;
+    let meta = stored.logical_ref();
+    refuse_change(lake, child, &meta, stmt).await?;
+    let taken = AtomicBool::new(false);
+    let l = Locks { app, name: child, meta: &meta, owner: id.clone(), txn: true, locking: rc && !stored.enforced(), committed: rc, most: None, wait: lock_wait(), taken: &taken, scope: &by.scope };
+    let (set, limit, table) = (match stmt { Stmt::Update(_, set, _) => Some(set.as_slice()), _ => None }, *room, l.meta);
+    // (READ COMMITTED: as of now, not of the statement's start, as Postgres's own look is: a child committed meanwhile goes too)
+    let ((old, mut new), at, locked) = passes(&l, if rc { lake.visible() } else { snapshot }, |at| async move {
+        let (old, new) = crate::change::named_rows(lake, child, table, set, on, keys, at, limit).await?;
+        let locks = write_keys(table, &old, &new)?;
+        Ok(((old, new), locks))
+    })
+    .await?;
+    let count = |b: &[RecordBatch]| b.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let named = count(&old);
+    if named == 0 {
+        return Ok(None);
+    }
+    if own_in(lake, child).is_none() {
+        crate::views::can_follow(lake, child).await?; // (a view that can't take rows back refuses it here, by name, before more is worked out)
+    }
+    let rules = stored.rules()?;
+    let mut now = (*rules).clone(); // (the rules asked now)
+    now.links.retain(|l| !l.enforced);
+    let writer = crate::writer::Writer::with(app, by.clone(), child, stored.clone(), Arc::new(now), crate::rules::How::Change, crate::writer::Ask::Sql(vec![]))?;
+    let mut found = shape_new(&writer, &mut new).await?;
+    let old = crate::change::kept_back(&stored, writer.rules(), old, &mut found)?;
+    if stored.key_checked() && sets_key(&meta, stmt) {
+        moved_keys(lake, child, &stored, &old, &new, true).await?;
+    }
+    if stored.enforced() {
+        Box::pin(unique_values(lake, child, &stored, stmt, &old, &new)).await?;
+    }
+    kept_found(child, &id, found)?;
+    let bytes = old.iter().chain(&new).map(RecordBatch::get_array_memory_size).sum::<usize>();
+    *room = room.saturating_sub(bytes);
+    with_own(|t| if let Some(i) = &mut t.implicit { i.held += bytes })?;
+    keep(child, &stored, old.clone(), new.clone(), &rules, at, locked, &id)?; // (made for the table's own rules: COMMIT compares them)
+    let all = count(&old) == named;
+    Ok(Some((stored.clone(), old, new, all)))
+}
+
 /// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once; and
 /// what their checks that keep or leave out a row found. A self-referencing table's rows go through as one batch (`new` is then
 /// that one batch), so a parent in another batch of them is held.
@@ -3928,7 +4266,7 @@ pub async fn refuse_change(lake: &Lake, name: &str, meta: &TableMeta, stmt: &Stm
 pub fn sets_key(meta: &TableMeta, stmt: &Stmt) -> bool { sets_one(stmt, &meta.key) }
 
 /// Does the statement set one of `columns` (by SQL's names) in a row there is?
-fn sets_one(stmt: &Stmt, columns: &[String]) -> bool {
+pub(crate) fn sets_one(stmt: &Stmt, columns: &[String]) -> bool {
     match stmt {
         Stmt::Update(_, set, _) => set.iter().any(|(c, _)| columns.contains(c)),
         Stmt::Merge(m) => m.sets(columns),
@@ -4111,7 +4449,7 @@ impl Unique {
 /// (`constraints::check`): what another transaction gave at the same time is seen there alone.
 async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: &Stmt, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
     let meta = stored.logical_ref();
-    for c in meta.constraints.iter().filter(|c| c.enforced && c.kind == crate::constraints::Kind::Unique && gives(&meta, stmt, &c.columns)) {
+    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && gives(&meta, stmt, &c.columns)) {
         let values = |b: &RecordBatch| picked(b, &c.columns, &meta).and_then(|b| valued(&b));
         let parts = new.iter().map(values).collect::<Result<Vec<_>>>()?;
         let Some(schema) = parts.iter().find(|b| b.num_rows() > 0).map(|b| b.schema()) else { continue }; // (NULL in each)
@@ -4280,7 +4618,9 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     let taken = AtomicBool::new(false);
     // (more rows of a keyed table than are locked, sent with other statements and no BEGIN: held till their end, another writer's
     // change of one of them would refuse them all, where by itself it goes in at once. So it runs by itself: `apart`)
-    let most = (!meta.key.is_empty() && sent_together()).then_some(LOCK_MAX);
+    // (one `narrow` runs by itself has a leader to go to with more rows than are locked: `Wide` goes out to who ran it)
+    let narrow = NARROW.try_with(|_| ()).is_ok();
+    let most = (!meta.key.is_empty() && (narrow || sent_together())).then_some(LOCK_MAX);
     let l = Locks { app, name: &name, meta: &meta, owner: id.clone(), txn: true, locking, committed: rc, most, wait: lock_wait(), taken: &taken, scope };
     let inserts = insert.is_some();
     let writer = statement_writer(app, by, &name, &stored, stmt, inserts)?;
@@ -4305,7 +4645,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         }
         None => {
             let (changed, found) = match change(&l, &writer, &stored, stmt, snapshot, scope).await {
-                Err(e) if e.is::<crate::locks::Wide>() => {
+                Err(e) if !narrow && e.is::<crate::locks::Wide>() => { // (narrow: the error goes out, to the routing that sends it to its leader)
                     apart(app).await?;
                     return Ok(None);
                 }
@@ -4321,6 +4661,14 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     if stored.enforced() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
         Box::pin(unique_values(lake, &name, &stored, stmt, &old, &new)).await?;
     }
+    // (a key this transaction keeps names it too: its entry isn't marked before COMMIT, so `kept_for` says nothing yet)
+    let held = stored.kept_for.is_some() || names(&name);
+    // (an enforced FOREIGN KEY that names it says what its change does to the rows there: run below, once these rows are kept)
+    let acts = held && !empties() && Box::pin(crate::links::acting(lake, &name, &stored, &old, &new)).await?;
+    // (an enforced FOREIGN KEY's parent: a row or key it takes away is refused here, as Postgres refuses it, so a SAVEPOINT can take it back)
+    if !acts && held && !empties() && with_txn(|t| !t.marks.is_empty() || (!t.alone && t.implicit.is_none())).unwrap_or(false) {
+        Box::pin(crate::links::after(lake, &name, &stored, &old, &new)).await?;
+    }
     crate::returning::wrote(&old, &new).await?; // (before anything of it is kept: an item that fails on a row refuses it whole)
     kept_found(&name, &id, found)?; // (its checks' counts and rows left out, with its rows)
     let bytes = |rows: &[RecordBatch]| rows.iter().map(RecordBatch::get_array_memory_size).sum::<usize>();
@@ -4334,12 +4682,21 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
     .transpose()?;
     let out = tally(&old, &new);
     let chose = !inserts && new.iter().any(|b| b.num_rows() > 0) && own_in(lake, &name).is_none();
+    let kept = acts.then(|| (old.clone(), new.clone()));
     keep(&name, &stored, old, new, writer.rules(), at, keys, &id)?;
     if chose {
         // (a MERGE that only inserts chose its rows by the table's too, so they go into no other that takes its name: `Reads::of`)
         with_txn(|t| {
             t.reads.entry(name.clone()).or_default().of.get_or_insert_with(|| Read::of(&name, &stored));
         });
+    }
+    // (the actions of the FOREIGN KEYs that name it, in this transaction and this statement's commit: the rows above are kept, so
+    // `DELETE 1` answers for its own rows only, whatever went with them, and a failed action fails the statement whole)
+    if let Some((old, new)) = kept {
+        if let Err(e) = Box::pin(crate::links::follow(app, &name, &stored, old, new, &id, by)).await {
+            failed(&crate::codes::told(&e, false)); // (its own rows are kept by now: the transaction can't go on but from a savepoint, which has none of them)
+            return Err(e);
+        }
     }
     Ok(Some(out))
 }
@@ -4448,6 +4805,10 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     }
     let name = stmt.table();
     let stored = stored_table(lake, &name).await?;
+    // (a key came to name the table since this was routed: its leader's, which looks for the rows that name it)
+    if crate::links::takes(&stored, stmt) {
+        return Err(crate::locks::Wide.into());
+    }
     let meta = stored.logical_ref();
     // (a one-row upsert of one key is checked as `change::run` checks a MERGE: its view refused by that name, and what follows
     // the table asked once its rows are known, `change::run`'s order)
@@ -5107,6 +5468,10 @@ pub struct Commit {
     /// and before its locks go (`commit_here`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub restarted: BTreeMap<String, crate::seq::Sequence>,
+    /// What its node looked for already (`links::looked`): the enforced keys whose child has no row that names what this commit
+    /// takes from their parent, each with the commit read. Sent only where a table is named by one, which an older leader can't open.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub looked: BTreeMap<String, u64>,
     /// The name each table its CREATE TABLEs made under a hidden name has once committed, by the hidden one (`made_rows`): what its
     /// checks' findings are kept under (`pondra.rejects` shows a table's by its name).
     #[serde(skip)]
@@ -5184,6 +5549,7 @@ impl Commit {
             found: BTreeMap::new(),
             by: self.by.clone(),
             restarted: BTreeMap::new(),
+            looked: BTreeMap::new(),
             shown: hidden.iter().map(|(to, from)| (from.clone(), to.clone())).collect(),
         };
         for i in (0..self.tables.len()).rev() {
@@ -5361,7 +5727,12 @@ async fn send(app: &crate::app::App, mut t: Txn) -> Result<(&'static str, Option
     let found = t.tables.iter().filter(|(_, c)| !c.found.is_empty()).map(|(n, c)| (n.clone(), c.found.clone())).collect();
     let met = t.tables.iter().filter_map(|(n, c)| Some((n.clone(), c.made_for.met()?))).collect();
     let made = t.kept.made.iter().map(|m| (m.name.clone(), m.spec.clone())).collect();
-    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), shown: BTreeMap::new() };
+    // (a keyed COPY's rows replace others the leader alone looks up: it looks for all of it then)
+    let looked = match t.tables.values().any(|c| !c.loads.is_empty()) {
+        true => BTreeMap::new(),
+        false => Box::pin(crate::links::looked(&app.lake, t.tables.iter().map(|(n, c)| (n.as_str(), c.old.as_slice(), c.new.as_slice())).collect())).await.unwrap_or_default(),
+    };
+    let c = Commit { id: t.id.clone(), job: t.job.clone(), reads: t.reads.clone(), tables, placed, named, rows, made_for, met, made, dropped: t.kept.dropped.clone(), altered: t.kept.altered.clone(), renamed: t.kept.renamed.clone(), indexes: t.kept.indexes.clone(), own: t.kept.own.iter().map(|p| p.pointer.clone()).collect(), loads, load_rows, found, by: t.by.clone().or_else(|| t.kept.dropped_by.clone()), restarted: std::mem::take(&mut t.kept.restarted), looked, shown: BTreeMap::new() };
     let sent = sent_to_leader(app, c).await;
     if sent.as_ref().is_err_and(|e| !crate::log::unanswered(e)) {
         release_txn(&t); // (no answer came: its commit may still be under way there, so its locks wait for their lease)
@@ -5663,7 +6034,8 @@ async fn write_links(lake: &Lake, c: &Commit) -> Result<()> {
     for r in c.renamed.iter().filter(|r| r.made) {
         let there = lake.cat.get::<TableMeta>(&table_key(&r.from)).await?.filter(|m| r.read.is(&r.from, m));
         let mut m = there.ok_or_else(|| moved_away(r))?;
-        for l in &r.links {
+        // (an enforced one is not written here: `write_changes_in_body` puts it in with its proof, as `links::keyed` does)
+        for l in r.links.iter().filter(|l| !l.link.enforced) {
             if !m.constraints.iter().any(|k| k.id == l.link.id) {
                 m.constraints.insert(l.at.min(m.constraints.len()), l.link.clone()); // (there already: this COMMIT sent before)
             }
@@ -5676,7 +6048,7 @@ async fn write_links(lake: &Lake, c: &Commit) -> Result<()> {
                 return Err(crate::codes::coded("40001", format!("could not serialize the transaction's CREATE TABLE {}: {parent}, which its FOREIGN KEY {} names, was dropped, renamed or changed while it ran. Run it again", r.to, link.name)));
             }
         }
-        if r.links.is_empty() {
+        if !r.links.iter().any(|l| !l.link.enforced) {
             continue;
         }
         rules.extend(m.to_rules()?.links.into_iter().map(|l| l.rule));
@@ -5686,10 +6058,41 @@ async fn write_links(lake: &Lake, c: &Commit) -> Result<()> {
     if puts.is_empty() {
         return Ok(());
     }
-    crate::constraints::links_format(lake).await?; // (an older node would write past them)
+    // (an older node would write past them; one Pondra enforces is checked by `write_changes_in_body`, which asks `links_format` for those itself)
+    crate::constraints::links_format(lake, false).await?;
     // (asked once for them all: each answer is the findings' tables' whole entries, made for the longest retention given it)
     puts.extend(crate::views::checked_tables(lake, &rules, secs, None).await?);
     lake.cat.commit(puts, &[]).await
+}
+
+/// The enforced FOREIGN KEYs a COMMIT makes (`links::Made`): each one a table it made or renamed carries (`Renamed::links`, with its place
+/// among the table's constraints), and each one an altered table's `Alter::Link` still has in its entry (a DROP since took it off, or
+/// a DROP TABLE, has none). Each names its parent as the commit leaves it (`c.renamed`), and its own name now.
+fn new_keys(c: &Commit, defined: &[(String, Arc<TableMeta>)], altered: &[(String, Arc<TableMeta>)]) -> Vec<crate::links::Made> {
+    let after = |p: &str| c.renamed.iter().find(|r| r.from == p).map_or_else(|| p.to_string(), |r| r.to.clone());
+    let mut keys = vec![];
+    for r in c.renamed.iter().filter(|r| r.made) {
+        for l in r.links.iter().filter(|l| l.link.enforced) {
+            let parent = l.link.references.as_ref().map_or("", |(p, _)| p.as_str());
+            keys.push(crate::links::Made { child: r.from.clone(), to: r.to.clone(), parent: after(parent), at: Some(l.at), link: l.link.clone(), then: None });
+        }
+    }
+    for a in c.altered.iter() {
+        let Some((_, m)) = defined.iter().chain(altered).find(|(n, _)| *n == a.name) else { continue };
+        for alter in &a.alters {
+            let Alter::Link { link } = alter else { continue };
+            let Some(l) = m.links().find(|l| l.id == link.id && l.enforced) else { continue };
+            let parent = l.references.as_ref().map_or("", |(p, _)| p.as_str());
+            keys.push(crate::links::Made { child: a.name.clone(), to: a.name.clone(), parent: after(parent), at: None, link: l.clone(), then: None });
+        }
+    }
+    keys
+}
+
+/// The parents of `keys` that are the lake's tables now and after the commit (a hidden name is none of either: no look has it).
+fn named_parents(keys: &[crate::links::Made]) -> Vec<String> {
+    let names = keys.iter().flat_map(|k| [k.link.references.as_ref().map_or(String::new(), |(p, _)| p.clone()), k.parent.clone()]);
+    names.filter(|p| !p.is_empty() && !crate::sys::hidden(p)).collect::<BTreeSet<String>>().into_iter().collect()
 }
 
 /// `write_changes_in`'s body, as its box polls it.
@@ -5800,7 +6203,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         crate::ddl::renamed_alone(lake, &r.from).await?;
         held.push(crate::ddl::still(lake, &[r.from.clone(), crate::sys::deleted(&r.from)]).await?);
     }
-    let (moved, moved_gone, _, _) = match c.renamed.is_empty() {
+    let (mut moved, moved_gone, _, _) = match c.renamed.is_empty() {
         true => Default::default(),
         false => {
             let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
@@ -5881,7 +6284,32 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             None => altered.push((a.name.clone(), Arc::new(m))),
         }
     }
+    // The enforced FOREIGN KEYs it makes, each in its child's entry and marked in its parent's, in the commit below: one that fails
+    // leaves no mark. Proved after the rows are worked out (`links::proved`).
+    let mut keys = new_keys(&c, &defined, &altered);
+    if !keys.is_empty() {
+        crate::constraints::links_format(lake, true).await?; // (the lake's format keeps them: `format::ENFORCED`)
+        let renames: Vec<(&str, &str)> = c.renamed.iter().map(|r| (r.from.as_str(), r.to.as_str())).collect();
+        let mut e = crate::links::Entries { moved: &mut moved, defined: &mut defined, altered: &mut altered };
+        crate::links::keyed(lake, &mut keys, &renames, &mut e).await?;
+        for k in &keys {
+            let (_, parent) = k.then.as_ref().context("`links::keyed` sets each key's entries")?;
+            // (the parent must still have what the key names, and be a table a key may name: another session may have dropped its
+            // UNIQUE or set a TTL meanwhile; the name now is the lake's, a hidden one having no look to lose)
+            let now = k.link.references.as_ref().map(|(p, _)| p.clone()).unwrap_or_default();
+            let named = k.link.references.as_ref().map(|(_, ks)| ks.clone()).unwrap_or_default();
+            if !crate::constraints::keyed_by(&parent.logical_ref(), &named, true) {
+                return Err(crate::codes::coded("40001", format!("could not serialize the transaction's CREATE TABLE {}: {now}, which its FOREIGN KEY {} names, was dropped, renamed or changed while it ran. Run it again", k.to, k.link.name)));
+            }
+            if !crate::sys::hidden(&now) {
+                crate::links::may_be_named(lake, &k.child, &now, parent).await?;
+            }
+        }
+    }
+    // (the rows of the tables on either side of an enforced FOREIGN KEY, and the parents its rows name: `links`)
+    let (mut own, mut asks) = (crate::links::Own::new(), BTreeSet::new());
     let (mut pending, mut flown) = (vec![], crate::lake_lock::Flown::new());
+    let mut asked: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new(); // (the parents each table's rows looked up, where a DEFERRABLE key is among its links: `again` at COMMIT)
     let (mut read, mut read_as) = (BTreeMap::new(), BTreeMap::new()); // (the tables a loading door may write a row of its own into: `log::Flush::read`, and each as its checks read it)
     for (i, (name, ..)) in c.tables.iter().enumerate() {
         let (new, old) = std::mem::take(&mut rows[i]);
@@ -5909,7 +6337,8 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         // stale part: run again, they meet it. Not a table this commit makes: its rules are its words', made again here under
         // new ids, which its rows met)
         let met = c.met.get(name).filter(|_| !c.made.iter().any(|(n, _)| n == name));
-        if met.is_some_and(|met| stored.rule_ids().any(|id| !met.iter().any(|m| m == id))) {
+        // (a key made here is none of the rows' business: they met it when `links::proved` looks at them)
+        if met.is_some_and(|met| stored.rule_ids().any(|id| !met.iter().any(|m| m == id) && !keys.iter().any(|k| k.link.id == id))) {
             return Err(crate::codes::coded("40001", crate::log::stale(name)));
         }
         let meta = stored.logical_ref();
@@ -5940,6 +6369,13 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             // (views kept from each change follow it: the rows its COPY writes over, which they take back, B3)
             for b in free.iter().filter(|b| meta.taken_back && b.num_rows() > 0) {
                 old.extend(replaced_by(lake, name, &meta, b, lake.visible()).await?);
+            }
+        }
+        // (a keyed COPY's row that replaces one whose enforced UNIQUE a FOREIGN KEY names: views that take rows back have them in `old`)
+        let mut replaced = vec![];
+        if stored.kept_for.is_some() && stored.enforced() && !meta.taken_back {
+            for b in free.iter().filter(|b| b.num_rows() > 0) {
+                replaced.extend(replaced_by(lake, name, &meta, b, lake.visible()).await?);
             }
         }
         let joined = meta.looked_up && (loading || new.iter().any(|b| b.num_rows() > 0)); // (GROUP BY views join it: M18b)
@@ -5988,16 +6424,86 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             true => (false, new.into_iter().chain(free).collect()),
             false => (true, new),
         };
+        // (an enforced FOREIGN KEY's either side; not for a COMMIT sent again whose first is in, which its producers' marks answer)
+        let sided = keys.iter().any(|k| k.child == *name || k.link.references.as_ref().is_some_and(|(p, _)| p == name));
+        if (stored.kept_for.is_some() || crate::links::holds(&stored) || sided) && lake.cat.get::<u64>(&producer_key(&producer)).await?.unwrap_or(0) == 0 {
+            for l in rules.links.iter().filter(|l| l.enforced) {
+                asks.insert(l.parent.clone());
+                if let Some(turn) = turn.as_deref() {
+                    turn.wait_table(&crate::links::going(&l.parent)).await; // (a commit in flight that takes keys from it: what this one looks up again reads it landed)
+                }
+            }
+            own.insert(name.clone(), crate::links::as_kept(&stored, &[&old[..], &replaced[..]].concat(), &new)?);
+        }
         let (mut p, _) = crate::rules::committing(crate::change::appends(lake, seq, name, &stored, old, new, &producer, plain, crate::change::Looked::No, made_for.as_ref(), c.by.as_ref())).await?;
         // (its statements' checks' counts and rows left out, with its rows: on its own append, or on one of no rows that moves its
         // producer as its rows' would, when the checks left every row out)
-        let mut also = vec![];
+        let (mut also, mut parents) = (vec![], std::collections::BTreeMap::new());
         for f in c.found.get(name).into_iter().flatten() {
-            also.extend(crate::views::table_checked(&stored, c.shown.get(name).unwrap_or(name), &producer, &f.expected()?)?);
+            let found = f.expected()?;
+            also.extend(crate::views::table_checked(&stored, c.shown.get(name).unwrap_or(name), &producer, &found)?);
+            crate::rules::earliest(&mut parents, found.parents); // (the parents its statements read, the earliest: the rows' `Part::parents`)
         }
+        // (a key made here is proved whole below, and this commit itself marks its parent: the rows say nothing of a parent no other key
+        // names. Every other one they read stays, one renamed since too: its old name is marked, which sends the rows back to look again)
+        let made_here = |l: &Constraint| keys.iter().any(|k| k.link.id == l.id);
+        let named_by = |p: &str, here: bool| stored.links().any(|l| l.enforced && made_here(l) == here && l.references.as_ref().is_some_and(|(r, _)| r == p));
+        parents.retain(|p, _| !named_by(p, true) || named_by(p, false));
         crate::change::carry(&mut p, name, &stored, &producer, also, c.by.as_ref())?;
+        // (and a COPY's into a table that names itself: a row was held by any row of its batch, one that a later row of its key replaces too)
+        let again = |l: &crate::rules::Link| l.held.defer != crate::table_record::Defer::Never || (loading && l.parent == *name);
+        if rules.links.iter().any(|l| l.enforced && again(l)) {
+            asked.insert(name.clone(), parents.clone());
+        }
+        crate::change::read_at(&mut p, name, parents);
         pending.extend(p);
     }
+    // The keys it takes from tables that enforced FOREIGN KEYs name: refused while a row names one, in its turn, the commits in
+    // flight that write such a table landed first. Its flush says as of when it looked, and which tables let a key go (invariant 537).
+    // The marks of the enforced keys this commit takes off: an altered table's entry the lake has, and not the one it makes. `LetGo`
+    // lets their parents' rows go, and `again` refuses no row for them.
+    let mut off = BTreeSet::new();
+    for (name, m) in &altered {
+        if let Some(was) = lake.cat.meta(&table_key(name)).await? {
+            off.extend(was.links().filter(|l| l.enforced && !m.links().any(|n| n.id == l.id)).map(|l| crate::links::mark(name, &l.id)));
+        }
+    }
+    let mut let_go = Box::pin(crate::links::LetGo::of(lake, own, &with, &off)).await?;
+    // (`ran`: the parents whose actions this transaction ran. A row the COMMIT finds that names one of them came since its action read
+    // the child, so the statement goes round again (40001). A COPY's rows that move a referenced UNIQUE's value ran no action: none of
+    // their parents is in it)
+    let_go.ran = let_go.parents().into_iter().filter(|p| !c.loads.contains_key(p) && !c.load_rows.contains_key(p)).collect();
+    if let Some(turn) = turn.as_deref() {
+        for child in let_go.children() {
+            turn.wait_table(&child).await;
+        }
+    }
+    if !keys.is_empty() {
+        // (a parent's row that went before any key named it, unmarked: who read it earlier looks again, as `marked` says)
+        crate::log::let_go(lake, &named_parents(&keys));
+        seq.block().await?; // (a commit, which takes the marks)
+    }
+    let mut seen = lake.visible();
+    Box::pin(let_go.check(lake, seen, &c.looked)).await?;
+    // (a DEFERRABLE key's rows may never have been looked up, `Host::waits`: every such key's, whatever the transaction said of it,
+    // as nothing it kept says which did, invariant 564. The rows of this commit's own parents count, those it takes away don't: above)
+    if !asked.is_empty() {
+        for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| (l.held.defer != crate::table_record::Defer::Never || l.parent == t) && !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
+            let Some(mut all) = asked.remove(&child) else { continue };
+            crate::rules::earliest(&mut all, parents);
+            crate::change::read_at(&mut pending, &child, all);
+        }
+    }
+    if !keys.is_empty() {
+        crate::links::proved(lake, &keys, &let_go.own, seen).await?;
+    }
+    // (what this COMMIT's flush says it read of the children: those of the keys, its sides, as well as `let_go`'s)
+    let watched = |at: u64| -> BTreeMap<String, u64> {
+        let mut w = let_go.read(at);
+        w.extend(crate::links::sides(&keys).into_iter().map(|t| (t, at)));
+        w
+    };
+    flown.extend(let_go.parents().iter().map(|p| (crate::links::going(p), HashSet::new())));
     pending.extend(own_marks); // (the own tables' marks, I9t: above)
     let own_mark = match (own_mark, pending.first()) {
         (Some(p), Some(first)) if rows_alone => {
@@ -6016,6 +6522,13 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // index or comment, and only a DROP COLUMN leaves an index or a comment on a column gone)
     let moves: Vec<(&str, Option<&str>)> = drops.iter().map(|d| (d.name.as_str(), None)).chain(c.renamed.iter().filter(|r| !r.made).map(|r| (r.from.as_str(), Some(r.to.as_str())))).collect();
     let dropped_columns: Vec<(String, Arc<TableMeta>)> = altered.iter().filter(|(n, _)| c.altered.iter().any(|a| a.name == *n && a.alters.iter().any(|x| matches!(x, Alter::Drop { .. })))).cloned().collect();
+    let mut were = vec![]; // (the entries as they are, of those that had an enforced FOREIGN KEY: their parents are let off below)
+    // (and those an ALTER took a FOREIGN KEY off, which a DROP CONSTRAINT or a DROP TABLE of a child takes off too)
+    let unlinking = c.altered.iter().filter(|a| a.alters.iter().any(|x| matches!(x, Alter::Unlink { .. }))).map(|a| a.name.clone());
+    let were_altered: BTreeSet<String> = dropped_columns.iter().map(|(n, _)| n.clone()).chain(unlinking).collect();
+    for name in &were_altered {
+        were.extend(lake.cat.get::<TableMeta>(&table_key(name)).await?.filter(crate::links::holds));
+    }
     let (followed, followed_gone) = match moves.is_empty() && dropped_columns.is_empty() {
         true => Default::default(),
         false => crate::ddl::followers(lake, &moves, &dropped_columns).await?,
@@ -6063,7 +6576,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // (an altered table's entry goes in as a made one's does: written in the commit, and its rows packed for it)
     done.queued = true; // (or about to be: `Locks`)
     let defined: Vec<(String, Arc<TableMeta>)> = defined.into_iter().chain(altered.iter().cloned()).collect();
-    let mut with = crate::change::With { defined, puts, deletes, swaps, read };
+    let mut with = crate::change::With { defined, puts, deletes, swaps, read, children: watched(seen), lets_go: let_go.parents() };
     let flown = Arc::new(flown);
     let mut flight = None;
     let mut outcome = match turn {
@@ -6085,14 +6598,35 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     // in (`log::Ack::behind`, invariant 558). The doors' next rows for its tables wait, those before it are in, and it is
     // checked against them: 40001 where one is a row of its own, and in next where none is. Still in flight, so the turns
     // after it that write a row of its own wait for it.
-    if crate::change::overtaken(&outcome) {
-        let _paused = seq.pause(&with.read.keys().cloned().collect::<Vec<_>>()).await?;
-        let now = lake.visible();
-        with.read.values_mut().for_each(|at| *at = now); // (it reads them again now, and says so: the pause goes with its asker)
-        for (name, stored) in &read_as {
-            conflicts(lake, name, &stored.logical_ref(), &c.reads.get(name).cloned().unwrap_or_default(), &flown[name]).await?;
+    // So it is where a child took a row since this looked for one that names a key it takes, and where a parent let a key go
+    // since its own rows looked: looked at again, the doors' next rows for those tables waiting.
+    for _ in 0..3 {
+        if crate::change::overtaken(&outcome) {
+            let _paused = seq.pause(&with.read.keys().cloned().chain(let_go.children()).chain(crate::links::sides(&keys)).collect::<Vec<_>>()).await?;
+            let now = lake.visible();
+            with.read.values_mut().for_each(|at| *at = now); // (it reads them again now, and says so: the pause goes with its asker)
+            for (name, stored) in &read_as {
+                conflicts(lake, name, &stored.logical_ref(), &c.reads.get(name).cloned().unwrap_or_default(), &flown[name]).await?;
+            }
+            Box::pin(let_go.check(lake, now, &let_go.marks(seen))).await?;
+            if !keys.is_empty() {
+                // (the parents' let-go and the block again, as above, and the keys proved as of now: the pause holds the sides)
+                crate::log::let_go(lake, &named_parents(&keys));
+                seq.block().await?;
+                crate::links::proved(lake, &keys, &let_go.own, now).await?;
+            }
+            (seen, with.children) = (now, watched(now));
+            outcome = crate::change::submit_with(lake, seq, &pending, &with).await?;
+        } else if crate::change::sent_back(&outcome) {
+            // (a parent let a key go since this one's rows looked: they look again, and the rows' parents are read as of now)
+            let _paused = seq.pause(&asks.iter().cloned().collect::<Vec<_>>()).await?;
+            for (child, parents) in Box::pin(crate::links::again(lake, &let_go.own, &|t, l| !off.contains(&crate::links::mark(t, &l.rule.id)))).await? {
+                crate::change::read_at(&mut pending, &child, parents);
+            }
+            outcome = crate::change::submit_with(lake, seq, &pending, &with).await?;
+        } else {
+            break;
         }
-        outcome = crate::change::submit_with(lake, seq, &pending, &with).await?;
     }
     drop(flight);
     let duplicate = crate::change::landed(&outcome, || "could not serialize the transaction's commit: a table it writes changed as it committed. Run it again".into())?;
@@ -6105,6 +6639,9 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     }
     for (name, m) in &dropped_columns {
         crate::write::landed(&format!("dropping the sequence of {name}'s dropped column"), crate::seq::drop_owned(lake, m, &with.swaps).await); // (it goes with it, as at once: `ddl::alter_column`)
+    }
+    for was in &were {
+        crate::links::let_off(lake, was).await; // (the parents of the keys the ALTER took off, which their children no longer name)
     }
     // (other engines read the new columns once its commit is in, as after an ALTER at once: `table_def_as`)
     let changed = |n: &str| c.altered.iter().any(|a| a.name == n && a.alters.iter().any(Alter::shown));
@@ -6552,6 +7089,32 @@ mod tests {
         Ok(())
     }
 
+    /// A FOREIGN KEY a transaction adds and drops (`Alter::Link`, `Alter::Unlink`) goes in a commit a leader is sent, and back out of
+    /// it: `Commit::sent` reads both kinds of ALTER within an altered table, as the leader does, and each comes back as it went (the
+    /// link's name, columns, parent and id, and the dropped key's name and parent).
+    #[test]
+    fn alter_link_and_unlink_go_there_and_back() -> Result<()> {
+        let link = crate::table_record::Constraint {
+            name: "k".into(),
+            kind: crate::table_record::Kind::ForeignKey,
+            columns: vec!["pid".into()],
+            references: Some(("p".into(), vec!["id".into()])),
+            full: false,
+            index: false,
+            enforced: true,
+            on: Some(crate::table_record::OnViolation::Fail),
+            id: "k1".into(),
+            held: Default::default(),
+        };
+        let alters = vec![Alter::Link { link: link.clone() }, Alter::Unlink { name: "k0".into(), parent: "p".into() }];
+        let altered = Altered { name: "c".into(), read: None, alters, meta: Arc::new(TableMeta::with_columns(vec![("pid".into(), "Int64".into())])), seen: None };
+        let sent = serde_json::json!({"id": "a", "tables": [], "altered": [serde_json::to_value(&altered)?]});
+        let back = Commit::sent(&serde_json::to_vec(&sent)?)?;
+        let [a] = &back.altered[..] else { panic!("one altered table, read back") };
+        assert!(matches!(&a.alters[..], [Alter::Link { link: l }, Alter::Unlink { name, parent }] if *l == link && name == "k0" && parent == "p"), "its ALTERs, in order, as they went");
+        Ok(())
+    }
+
     /// A key's text is one for -0.0 and 0.0, as `=` has them and the table's own check does: a transaction that deleted 0.0 may
     /// insert -0.0 (audit 12-22 L5).
     #[test]
@@ -6904,7 +7467,7 @@ mod tests {
         Txn {
             id: id.into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         }
     }
 
@@ -7006,7 +7569,7 @@ mod tests {
         let txn = |state: State, used: Instant, busy: usize| Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used, idle: Idle::of(&a, "ann~b"), busy, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         };
         a.book.lock().unwrap().txns.insert("ann~b".into(), txn(State::Open, Instant::now(), 0));
         // (d and e are old too: a statement of d runs, and e's client is answered, so neither is quiet)
@@ -7084,7 +7647,7 @@ mod tests {
         let txn = Txn {
             id: "t".into(), job: None, again: false, lake: std::sync::Weak::new(), level: Level::Committed, read_only: false, snapshot: 0, ran: false, leader: None,
             protocol: false, locked: false, state: State::Open, tables: BTreeMap::new(), by_key: BTreeMap::new(), uniques: BTreeMap::new(), turned: 0, reads: BTreeMap::new(),
-            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0,
+            marks: vec![], kept: Kept::default(), staged: vec![], failed: None, used: Instant::now(), idle: Idle::of(&at, "ann~t"), busy: 0, next: -1, by: None, owed: Owed::default(), alone: false, implicit: None, inserted: 0, waits: Waits::default(),
         };
         at.book.lock().unwrap().txns.insert("ann~t".into(), txn);
         let here = Some(crate::temp::Named::new("ann~t".into(), at.clone()));

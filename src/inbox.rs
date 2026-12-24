@@ -33,20 +33,23 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
         e => e.into(),
     })?;
     let mut ear = crate::terms::Ear::ring(store, holder, &id.to_string(), node.map(|n| &*n.node.claims)).await;
-    let woke = wake.map(|(dir, node)| {
+    let mut woke = wake.map(|(dir, node)| {
         let (dir, life, reaches) = (dir.to_string(), node.life.clone(), node.reaches.clone());
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move { life.lead_elsewhere(&dir, &reaches).await })
     });
-    let mut ended = false; // (the process woken, once seen to have ended)
+    let mut led = None; // (how the process woken for it ended)
     for tick in 1.. {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // (its end is heard at once, and its answer is there by then: half a second is for a leader elsewhere, which says nothing)
+        let ended = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => false,
+            r = async { woke.as_mut().expect("asked only where one was woken").await }, if woke.is_some() => {
+                (woke, led) = (None, Some(r.map_err(Into::into).and_then(|r| r))); // (its task's own panic too)
+                true
+            }
+        };
         // (while the process woken for it runs, the lake is its own. Asked before the answer is looked for: a leader that let
         // go has left its answer by then. Asked as it ends, then every five seconds, as with none woken: another may lead.)
-        let look = match &woke {
-            Some(w) if !w.is_finished() => false,
-            Some(_) if !std::mem::replace(&mut ended, true) => true,
-            _ => tick % 10 == 0,
-        };
+        let look = ended || (woke.is_none() && tick % 10 == 0);
         let free = look && matches!(crate::terms::holder(store, node).await.map_err(lost)?, crate::terms::Holder::Free(_));
         match store.get(&out).await {
             Ok(r) => {
@@ -76,8 +79,8 @@ pub async fn send(store: &Store, r: &Request, wake: Option<(&str, &crate::node_s
         }
         if free {
             let _ = store.delete(&req).await;
-            if let Some(w) = woke {
-                w.await.map_err(Into::into).and_then(|r| r).map_err(|e| NotLed(format!("{e:#}")))?; // (its task's own panic too)
+            if let Some(led) = led {
+                led.map_err(|e: anyhow::Error| NotLed(format!("{e:#}")))?;
             }
             return Ok(None);
         }
@@ -137,6 +140,11 @@ fn read(answer: &Value) -> Result<Value> {
     })
 }
 
+/// Is nothing in the inbox but its bell? Answers nobody came for count too: whoever leads next clears them (`drain`).
+pub(crate) async fn empty(store: &crate::store::Store) -> bool {
+    store.list(Some(&Path::from("inbox"))).try_all(|o| std::future::ready(o.location == Path::from(crate::terms::BELL))).await.unwrap_or(false)
+}
+
 /// Leader: record every request waiting in the inbox, and leave each its answer. `first_runs`: true only for the `pondra lead`
 /// a statement started for a new place (`write::led`): a backup's first run or a restore is taken only there (`backup::sent`).
 pub async fn drain(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, first_runs: bool) -> Result<()> {
@@ -183,8 +191,9 @@ mod tests {
 
     /// A process woken to lead the lake that fails is woken once more, with the write under the same job; failing again, the
     /// write fails with why, as one whose answer was lost (it may have been recorded first), its request withdrawn. (Its
-    /// error was dropped: the write woke one after another, every five seconds, and never ended.)
-    #[tokio::test]
+    /// error was dropped: the write woke one after another, every five seconds, and never ended.) Its end is heard as it ends,
+    /// not half a second later: an UPDATE of an attached lake took most of its time so.
+    #[tokio::test(start_paused = true)] // (paused time passes only while everything waits)
     async fn a_write_whose_woken_leader_fails_says_why() {
         use crate::lifecycle::{Lifecycle, Unhosted};
         struct Fails(std::sync::atomic::AtomicUsize);
@@ -206,10 +215,11 @@ mod tests {
         for (job, code) in [(crate::log::auto_job(), "40003"), ("nightly-7".to_string(), "08006")] {
             let r = Request::Ddl(crate::ddl::Ddl::DropSchema { name: "s".into(), if_exists: false, cascade: false }, Some(job), None);
             life.0.store(0, std::sync::atomic::Ordering::SeqCst);
-            let sent = crate::write::send(&url, r, &node);
+            let (began, sent) = (tokio::time::Instant::now(), crate::write::send(&url, r, &node));
             let e = tokio::time::timeout(Duration::from_secs(20), sent).await.expect("the write ends").unwrap_err();
             assert_eq!((crate::codes::of(&e), life.0.load(std::sync::atomic::Ordering::SeqCst)), (code, 2), "{e:#}");
             assert!(format!("{e:#}").contains("no room to lead it"), "{e:#}");
+            assert!(began.elapsed() < Duration::from_millis(500), "waited {:?} past the ends of what it woke", began.elapsed());
         }
         let left: Vec<_> = store.list(Some(&Path::from("inbox"))).try_collect().await.unwrap();
         assert!(left.iter().all(|o| !o.location.as_ref().ends_with(".ddl-once")), "withdrawn: {left:?}");
