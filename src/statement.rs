@@ -1234,8 +1234,8 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
 /// json column is named so at every door. Metadata only: the same arrays. A kept typed answer's later pages
 /// (`pages::keep`) and the remembered bytes say the same.
 async fn stamp(app: &App, front: &crate::front::Expanded, scope: &crate::rights::Scope, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
-    // (the front's tree, or the parse the statement's plan made of its text (`context::already`): none is made here)
-    // (rows found with no plan had no parse: one is made of the text)
+    // (the front's tree, or the parse the statement's plan made of its text (`context::already`); rows found with no plan
+    // had none, so one is made)
     let parsed = front.tree.clone().or_else(|| crate::context::already(&front.text)).unwrap_or_else(|| crate::parsed::shared(&front.text));
     let (Some(first), Ok(tree)) = (batches.first(), parsed.as_ref()) else { return batches };
     let [stmt] = tree.as_slice() else { return batches };

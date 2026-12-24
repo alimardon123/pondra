@@ -74,6 +74,7 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
     let enough = if alone && p.order.is_empty() { most.map(|n| n.saturating_add(skip)) } else { None };
     let Some(found) = Found::of(&parts, &read, checks, alone && p.counts(), enough, &p.rest)? else { return Ok(None) };
     if alone && p.counts() {
+        p.rest.wake();
         return Ok(Some(p.counted(found.count)?));
     }
     // (the log's parts, and those of the files newer than a row found, the keys alone)
