@@ -21,7 +21,7 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{AggregateUDF, ColumnarValue, Expr, LogicalPlan, PartitionEvaluator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, WindowFunctionDefinition, WindowUDF, WindowUDFImpl};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::Looks;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 use std::ops::Range;
@@ -229,7 +229,11 @@ impl WindowUDFImpl for Excluding {
             }
         };
         let schema = Schema::new(inputs.iter().map(|f| f.as_ref().clone()).collect::<Vec<Field>>());
-        let exprs = inputs.iter().enumerate().map(|(k, f)| Arc::new(Column::new(f.name(), k)) as Arc<dyn PhysicalExpr>).collect();
+        // (a literal stays one: string_agg reads its delimiter from the call)
+        let exprs = inputs.iter().zip(args.input_exprs()).enumerate().map(|(k, (f, e))| match e.is::<Literal>() {
+            true => Arc::clone(e),
+            false => Arc::new(Column::new(f.name(), k)) as Arc<dyn PhysicalExpr>,
+        }).collect();
         Ok(Box::new(Evaluator {
             kind,
             mode: self.mode,
