@@ -26,9 +26,9 @@ set (tools/startup_layout.rs), and `check` on main's builds says when it has gon
 A release's build from a profile (ADR-110) inlines otherwise than the build traced, and starts through 2,000 more
 functions: 2 MB of code, which held 13 MB more resident where they lay. Its training counts a start as well.
 """
-import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import argparse, collections, json, os, re, signal, socket, subprocess, sys, tempfile, time, urllib.request
 
-import cover, impact  # (the toolchain's llvm-profdata, and the functions its text says ran)
+import cover  # (the toolchain's llvm-profdata)
 
 FIRST = ["CREATE TABLE t (id INT, name TEXT)", "INSERT INTO t VALUES (1, 'a'), (2, 'b')", "SELECT count(*), max(name) FROM t"]
 
@@ -149,12 +149,15 @@ def counted(a):
     with tempfile.TemporaryDirectory(prefix="pondra-startup-") as tmp:
         counts = f"{tmp}/start.profraw"
         begin(["env", f"LLVM_PROFILE_FILE={counts}", a.bin], f"{tmp}/lake", 120)
-        text = subprocess.run([cover.tool("llvm-profdata"), "merge", "--sparse", "--text", "-o", "-", counts], capture_output=True, text=True, check=True).stdout
-    names = {n.rpartition(";")[2] for n in impact.executed(text)}  # (a private function's name comes after its file's)
-    more = sorted(n for n in names if pattern(n) not in listed)
+        text = subprocess.run([cover.tool("llvm-profdata"), "merge", "--text", "-o", "-", counts], capture_output=True, text=True, check=True).stdout
+    # (its name comes after its file's where a function is private to one. Private to several, all but one get a number as they
+    # are linked into one program: `NAME.7`)
+    every = [(n.rpartition(";")[2], bool(v.strip("0\n"))) for n, v in re.findall(r"^(.+)\n# Func Hash:\n.+\n.+\n.+\n# Counter Values:\n((?:\d+\n)+)", text, re.M)]
+    files, ran = collections.Counter(n for n, _ in every), {n for n, some in every if some}
+    more = sorted({n for n in ran if pattern(n) not in listed} | {n + ".*" for n in ran if files[n] > 1})
     with open(a.out, "w") as f:
         f.writelines(n + "\n" for n in more)
-    print(f"{len(names)} functions, {len(more)} of them not in the list, in {a.out}", file=sys.stderr)
+    print(f"{len(ran)} functions, {len(more)} of them not in the list, in {a.out}", file=sys.stderr)
 
 
 def commit():

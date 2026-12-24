@@ -97,7 +97,7 @@ def main():
         for of in [of for line in LINES for of in line if of[0] in failed]:
             failed.remove(of[0])
             job(*of)
-    if not failed:
+    if not failed and os.listdir(counts):  # (`--only start` leaves none here)
         merge = cover.tool("llvm-profdata")
         subprocess.run([merge, "merge", "-o", out, *(os.path.join(counts, f) for f in os.listdir(counts))], check=True)
         subprocess.run([merge, "show", "--topn=3", out], check=True)
