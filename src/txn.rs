@@ -7506,7 +7506,7 @@ fn key_text(meta: &TableMeta, key: &[String]) -> Result<Vec<String>> {
         .map(|(c, v)| {
             let (_, ty) = meta.columns().find(|(n, _)| n == c).with_context(|| format!("no key column {c}"))?;
             let to = crate::answer::dtype(ty)?;
-            ensure!(!crate::engine::bytes(&to), "a bytea is read from its text (`'\\xff'`) by SQL"); // (a cast takes the text's own bytes: an UPDATE found no row)
+            ensure!(crate::serve::exact(ty, v), "SQL compares {v:?} with a {ty}"); // (a cast alone found another row, or none)
             let v = crate::serve::in_session(ty, v); // (a TIMESTAMPTZ key's text in the session's zone)
             let typed = datafusion::arrow::compute::cast_with_options(&datafusion::arrow::array::StringArray::from(vec![v.as_ref()]), &to, &strict)?;
             let text = datafusion::arrow::compute::cast(&typed, &DataType::Utf8)?;
