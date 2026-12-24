@@ -73,3 +73,34 @@ NULL NULL NULL
 
 statement ok
 DROP TABLE prs
+
+# DuckDB's skewness and kurtosis: values far from 0 have the answers of the same values near it, one value alone has none
+statement ok
+CREATE TABLE skw AS SELECT v AS id, v % 3 AS g, (1700000000 + v * v % 97)::DOUBLE AS x, 0.1::DOUBLE AS same FROM generate_series(1, 60) t(v)
+
+query IRRR
+SELECT g, round(skewness(x), 6), round(kurtosis(x), 6), round(kurtosis_pop(x), 6) FROM skw GROUP BY g ORDER BY g
+----
+0 0.269538 -1.107825 -1.135325
+1 -0.228156 -1.561934 -1.483589
+2 -0.325109 -1.275979 -1.264285
+
+query RRRRRR
+SELECT round(skewness(x), 6), round(kurtosis(x), 6), round(kurtosis_pop(x), 6), skewness(same), kurtosis(same), kurtosis_pop(same) FROM skw
+----
+-0.094583 -1.358754 -1.346496 NULL NULL NULL
+
+query IRRR
+SELECT id, round(skewness(x) OVER w, 6), round(kurtosis(x) OVER w, 6), round(kurtosis_pop(x) OVER w, 6) FROM skw WHERE id < 12 WINDOW w AS (ORDER BY id ROWS 4 PRECEDING) ORDER BY id
+----
+1 NULL NULL NULL
+2 NULL NULL -2
+3 0.722109 NULL -1.5
+4 0.709296 -0.591671 -1.278889
+5 0.699589 -0.64234 -1.160585
+6 0.53692 -0.875179 -1.218795
+7 0.434201 -0.988691 -1.247173
+8 0.363978 -1.051942 -1.262986
+9 0.313098 -1.090634 -1.272659
+10 -0.61171 0.331651 -0.917087
+11 -0.282865 -1.29164 -1.32291

@@ -923,6 +923,7 @@ mod duck {
     use std::sync::Arc;
     use pondra_base::columnar;
     use crate::codes::refused;
+    use crate::powers::Powers;
 
     pub(super) fn len() -> ScalarUDF { ScalarUDF::new_from_impl(Len(Signature::any(1, Volatility::Immutable))) }
 
@@ -1454,7 +1455,7 @@ mod duck {
 
     /// DuckDB's `skewness(x)`, `kurtosis(x)` and `kurtosis_pop(x)`, as DuckDB 2.0 answers them
     /// (src/core_functions/aggregate/distributive/{skew,kurtosis}.cpp): a DOUBLE of any number, NULLs left out, and NULL
-    /// where DuckDB's answer is NULL. The sums it keeps merge by adding.
+    /// where DuckDB's answer is NULL. (Worked out of `powers::Powers`, not DuckDB's sums, so values far from 0 have their answer too.)
     #[derive(Debug, PartialEq, Eq, Hash)]
     struct Moments4 {
         which: Which,
@@ -1474,124 +1475,39 @@ mod duck {
         }
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
         fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-            Ok(Box::new(Moments { which: self.which, sums: Sums::default() }))
+            Ok(crate::powers::accumulator(match self.which {
+                Which::Skewness => |p| moment(p, Which::Skewness),
+                Which::Kurtosis => |p| moment(p, Which::Kurtosis),
+                Which::KurtosisPop => |p| moment(p, Which::KurtosisPop),
+            }))
         }
         fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-            Ok(["n", "sum", "sum_sqr", "sum_cub", "sum_four"]
-                .iter()
-                .map(|s| Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, s), DataType::Float64, false)))
-                .collect())
+            Ok(crate::powers::state_fields(&args))
         }
     }
 
-    /// DuckDB's sums for a skewness or a kurtosis: the count, and the sums of the values, their squares, cubes and fourth
-    /// powers (`n`, `sum`, `sum_sqr`, `sum_cub` and `sum_four` in DuckDB's source).
-    #[derive(Debug, Default, Clone, Copy, PartialEq)]
-    struct Sums {
-        n: f64,
-        sum: f64,
-        sum_sqr: f64,
-        sum_cub: f64,
-        sum_four: f64,
-    }
-
-    impl Sums {
-        fn add(self, x: f64) -> Sums {
-            Sums {
-                n: self.n + 1.0,
-                sum: self.sum + x,
-                sum_sqr: self.sum_sqr + x * x,
-                sum_cub: self.sum_cub + x * x * x,
-                sum_four: self.sum_four + x * x * x * x,
-            }
+    /// DuckDB's answer for `which`: NULL where DuckDB's is (too few values, or no spread), and refused where it isn't finite.
+    fn moment(p: Powers, which: Which) -> Result<Option<f64>> {
+        let n = p.n;
+        // (the sample's skewness needs three values and its kurtosis four; the population's answers from two, as DuckDB's does)
+        let least = match which {
+            Which::Skewness => 3.0,
+            Which::Kurtosis => 4.0,
+            Which::KurtosisPop => 1.0,
+        };
+        if n < least || p.m2 == 0.0 {
+            return Ok(None);
         }
-
-        fn merge(self, o: Sums) -> Sums {
-            Sums { n: self.n + o.n, sum: self.sum + o.sum, sum_sqr: self.sum_sqr + o.sum_sqr, sum_cub: self.sum_cub + o.sum_cub, sum_four: self.sum_four + o.sum_four }
+        let (m2, m3, m4) = (p.m2 / n, p.m3 / n, p.m4 / n);
+        let answer = match which {
+            Which::Skewness => (n * (n - 1.0)).sqrt() / (n - 2.0) * m3 / (m2 * m2.sqrt()),
+            Which::Kurtosis => (n - 1.0) * ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0)),
+            Which::KurtosisPop => m4 / (m2 * m2) - 3.0,
+        };
+        if !answer.is_finite() {
+            return Err(crate::codes::for_datafusion(crate::codes::coded("22003", format!("{} is out of range", which.name()))));
         }
-
-        /// DuckDB's answer for `which`: None where DuckDB's is NULL (too few values, or no spread). An answer that isn't
-        /// finite is the caller's error.
-        fn answer(self, which: Which) -> Option<f64> {
-            let Sums { n, sum, sum_sqr, sum_cub, sum_four } = self;
-            if n == 0.0 {
-                return None;
-            }
-            let temp = 1.0 / n;
-            // (the second central moment is `m2` times n: zero where every value is the same)
-            let spread = sum_sqr - sum * sum * temp;
-            match which {
-                Which::Skewness => {
-                    if n <= 2.0 {
-                        return None;
-                    }
-                    let p = (temp * spread).powi(3);
-                    if p < 0.0 {
-                        return None;
-                    }
-                    let div = p.sqrt();
-                    if div == 0.0 {
-                        return None;
-                    }
-                    let temp1 = (n * (n - 1.0)).sqrt() / (n - 2.0);
-                    Some(temp1 * temp * (sum_cub - 3.0 * sum_sqr * sum * temp + 2.0 * sum.powi(3) * temp * temp) / div)
-                }
-                Which::Kurtosis | Which::KurtosisPop => {
-                    // (the sample's kurtosis needs four values; the population's answers from two, as DuckDB's does)
-                    if which == Which::Kurtosis && n <= 3.0 {
-                        return None;
-                    }
-                    if spread == 0.0 {
-                        return None;
-                    }
-                    let m4 = temp * (sum_four - 4.0 * sum_cub * sum * temp + 6.0 * sum_sqr * sum * sum * temp * temp - 3.0 * sum.powi(4) * temp.powi(3));
-                    let m2 = temp * spread;
-                    if m2 <= 0.0 {
-                        return None;
-                    }
-                    match which {
-                        Which::Kurtosis => Some((n - 1.0) * ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0))),
-                        _ => Some(m4 / (m2 * m2) - 3.0),
-                    }
-                }
-            }
-        }
-    }
-
-    /// One group's sums, and the moment they answer.
-    #[derive(Debug)]
-    struct Moments {
-        which: Which,
-        sums: Sums,
-    }
-
-    impl Accumulator for Moments {
-        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-            for x in values[0].as_primitive::<Float64Type>().iter().flatten() {
-                self.sums = self.sums.add(x);
-            }
-            Ok(())
-        }
-        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-            let [n, sum, sum_sqr, sum_cub, sum_four] = [0, 1, 2, 3, 4].map(|i| states[i].as_primitive::<Float64Type>());
-            for r in 0..n.len() {
-                let other = Sums { n: n.value(r), sum: sum.value(r), sum_sqr: sum_sqr.value(r), sum_cub: sum_cub.value(r), sum_four: sum_four.value(r) };
-                self.sums = self.sums.merge(other);
-            }
-            Ok(())
-        }
-        fn state(&mut self) -> Result<Vec<ScalarValue>> {
-            let s = self.sums;
-            Ok([s.n, s.sum, s.sum_sqr, s.sum_cub, s.sum_four].map(|v| ScalarValue::Float64(Some(v))).to_vec())
-        }
-        fn evaluate(&mut self) -> Result<ScalarValue> {
-            let Some(answer) = self.sums.answer(self.which) else { return Ok(ScalarValue::Float64(None)) };
-            if !answer.is_finite() {
-                return Err(crate::codes::for_datafusion(crate::codes::coded("22003", format!("{} is out of range", self.which.name()))));
-            }
-            Ok(ScalarValue::Float64(Some(answer)))
-        }
-        fn size(&self) -> usize { size_of::<Self>() }
+        Ok(Some(answer))
     }
 
     /// DuckDB's `entropy(x)`: the base-2 entropy of x's values, the sum of `(c/n) * log2(n/c)` over the distinct values,
