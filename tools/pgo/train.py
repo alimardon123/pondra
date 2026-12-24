@@ -8,7 +8,7 @@ and checks, with no list of queries kept here: TPC-H from memory, from files, wi
 TPC-DS, shuffles that spill or meet a hot key, short statements, transactions, streams, a kept view, files merged under a
 writer, every function on every type (every.py), and each statement of the SQL forms. Three run at a time, as counts
 don't mind the company. A process writes its counts as it ends, so the harness's nodes are stopped here where a
-bench would kill them. Any job that fails fails the training: a profile that lacks one would make what it covers slower.
+bench would kill them. A job that fails twice fails the training: a profile that lacks one would make what it covers slower.
 """
 import argparse, os, runpy, shutil, subprocess, sys, tempfile, threading, time
 
@@ -71,10 +71,13 @@ def main():
             failed.append(name)
             print(open(os.path.join(a.logs, f"{name}.log")).read()[-3000:], flush=True)
 
+    def job(name, tool, args):
+        run(name, sys.executable, os.path.abspath(__file__), "bench", tool, *args.format(bin=binary, data=data, tools=TOOLS).split())
+
     def work(line):
-        for name, tool, args in line:
-            if name in only:
-                run(name, sys.executable, os.path.abspath(__file__), "bench", tool, *args.format(bin=binary, data=data, tools=TOOLS).split())
+        for of in line:
+            if of[0] in only:
+                job(*of)
 
     if only & {"hot", "cold", "spread"} and not os.path.exists(f"{data}/tpch/lineitem.parquet"):
         run("make-tpch", shutil.which("tpchgen-cli") or os.path.join(os.path.dirname(sys.executable), "tpchgen-cli"), "parquet", "-s", "1", "--output-dir", f"{data}/tpch")
@@ -86,6 +89,10 @@ def main():
         lines = [threading.Thread(target=work, args=(line,)) for line in LINES]
         [t.start() for t in lines]
         [t.join() for t in lines]
+        # (a check among them holds a speed too, which the other two lines and the counting can take from it: once more, alone)
+        for of in [of for line in LINES for of in line if of[0] in failed]:
+            failed.remove(of[0])
+            job(*of)
     if not failed:
         sysroot = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True).stdout.strip()
         host = next(line.split()[1] for line in subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout.splitlines() if line.startswith("host: "))
