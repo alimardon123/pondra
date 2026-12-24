@@ -38608,8 +38608,8 @@ def friendly():
     share = [count("SELECT count(*) AS n FROM t USING SAMPLE 10%"), count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE SYSTEM (10)) s"),
              count("SELECT count(*) AS n FROM (SELECT * FROM t TABLESAMPLE (5 ROWS)) s")]
     checks["USING SAMPLE n ROWS / n%, TABLESAMPLE (n) / (n ROWS): samples of those sizes (TABLESAMPLE was ignored)"] = len(ids) == 7 and ids <= set(range(2000)) and 100 < share[0] < 320 and 100 < share[1] < 320 and share[2] == 5
-    refused = [_raises_text(lambda q=q: sql(A.port, q)) for q in ("SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY", "SELECT max_by(id, x) OVER () FROM t")]
-    checks["refused by name: FETCH … PERCENT, max_by(…) OVER"] = "PERCENT" in refused[0] and "first_value" in refused[1]
+    refused = [_raises_text(lambda q=q: sql(A.port, q)) for q in ("SELECT id FROM t FETCH FIRST 10 PERCENT ROWS ONLY", "SELECT max_by(id, x) OVER (ORDER BY id) FROM t")]
+    checks["refused by name: FETCH … PERCENT, max_by(…) OVER (ORDER BY …)"] = "PERCENT" in refused[0] and "first_value" in refused[1]
     # json_extract with a column as its path: g names the key ('a' reads an object, 'b' and 'c' find none), JSON compared as parsed
     jp = "SELECT id, json_extract(j, g) AS v FROM t ORDER BY id LIMIT 20"
     (jcn, jgot), (jdn, jwant) = ours(jp), theirs(jp)
