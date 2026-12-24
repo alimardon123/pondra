@@ -54,6 +54,7 @@ impl LogPass {
             }
         }
         self.through = Some(upto);
+        lake.backlog.passed(upto, rows.iter().filter(|(t, _)| briefs.contains_key(*t)).map(|(_, rows)| rows).sum());
         Ok(rows)
     }
 
@@ -251,7 +252,7 @@ impl Fold {
         // (Counted off before the commit is awaited: a round that fails on another table drops this
         // future while it waits, the commit lands all the same, and a count taken off after it was
         // never taken off, so the log looked forever undrained. Fewer counted is only a gauge's lag.)
-        lake.backlog.fetch_sub(self.rows.min(lake.backlog.load(Relaxed)), Relaxed);
+        lake.backlog.folded(self.rows);
         if unpurged(lake, table, &meta).await? {
             meta.torn.get_or_insert(0); // (this write's: `stamps::stamp` gives it the commit)
         }

@@ -20437,6 +20437,39 @@ mod tests {
         .await
     }
 
+    /// Rows still in the log of a table dropped with PURGE, or of a view dropped or made again, are nobody's to fold: the next round counts
+    /// them out (invariant 577). They were counted for good, and after enough of them every write waited.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_of_a_dropped_table_are_not_waited_for() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            app.tier_all(0).await.unwrap();
+            for sql in [
+                "CREATE TABLE t (k BIGINT, v BIGINT)",
+                "CREATE MATERIALIZED VIEW m AS SELECT k, v + 1 AS w FROM t",
+                "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+                "CREATE OR REPLACE MATERIALIZED VIEW m AS SELECT k, v + 2 AS w FROM t",
+                "INSERT INTO t VALUES (4, 4)",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM m").await.unwrap(), "4");
+            assert!(app.lake.backlog.rows() >= 7, "{} rows wait", app.lake.backlog.rows());
+            for sql in ["DROP MATERIALIZED VIEW m", "DROP TABLE t PURGE"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            // (the log holds the eight rows of `t` and `m` still, and lines of the lake's own, `pondra$audit`'s and `pondra$runs`'s, some of them newer)
+            let (left, log) = (app.lake.backlog.rows(), crate::tier::backlog(&app.lake, 0, None).await.unwrap());
+            let own: u64 = log.iter().filter(|(t, _)| t.starts_with("pondra$")).map(|(_, rows)| rows).sum();
+            assert!(left <= own, "{left} rows wait, of what the log has: {log:?}");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A loading door's row that comes in as a COMMIT is checked is never lost under it (invariant 558): the door waits for no
     /// lock, and COMMIT's checks read what is visible, its flush going in after the door's. One of the COMMIT's own rows: 40001,
     /// or the COMMIT went first. Any other: both are in.
@@ -20460,11 +20493,11 @@ mod tests {
                 in_session(&app, "txn-1", "UPDATE t SET changed = changed + 1 WHERE id = 1").await.unwrap();
                 // (commits wait, as they do for tiering, until a COMMIT has its turn of the lake's lock: the door's row is queued
                 // before the COMMIT's checks begin, and goes in while they run)
-                app.lake.backlog.fetch_add(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                app.lake.backlog.passed(u64::MAX, 1 << 40);
                 let (_, ended) = tokio::join!(load(row, n), async {
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                     let ended = in_session(&app, "txn-1", "COMMIT").await;
-                    app.lake.backlog.fetch_sub(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                    app.lake.backlog.passed(u64::MAX, 0);
                     ended
                 });
                 let rows = run_sql(&app, &node, &format!("SELECT loaded FROM t WHERE id = {row}")).await.unwrap();
@@ -20482,11 +20515,11 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO t VALUES (3, 0, 0), (4, 0, 0)").await.unwrap();
             for n in 31..=45 {
                 let row = [1, 4][n as usize % 2];
-                app.lake.backlog.fetch_add(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                app.lake.backlog.passed(u64::MAX, 1 << 40);
                 tokio::join!(load(row, n), async {
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                     run_sql(&app, &node, "MERGE INTO t USING (VALUES (1), (2)) s(k) ON t.id = s.k WHEN MATCHED THEN UPDATE SET changed = t.changed + 1").await.unwrap();
-                    app.lake.backlog.fetch_sub(1 << 40, std::sync::atomic::Ordering::Relaxed);
+                    app.lake.backlog.passed(u64::MAX, 0);
                 }, async {
                     tokio::time::sleep(std::time::Duration::from_millis(20 + n as u64)).await;
                     run_sql(&app, &node, "UPDATE t SET changed = changed + 1 WHERE id = 3").await.unwrap();
