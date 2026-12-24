@@ -44,8 +44,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    writer from before the rename). Reads alias stored to SQL names in one place
    (`query::named`, also on every node of a spread query); key ranges and file statistics stay
    in stored names (`ranges::named`).
-75. **A table's type only widens** (`ddl::widens`): every file already written must read as the
-   new type. Delta readers learn renamed columns from column mapping declared as the
+75. **A column's type changes in its entry alone only where it widens** (`ddl::widens`), or where its rows already read as the new
+   type (`ddl::reads_as`): every file already written must read as the new type. Any other `ALTER COLUMN … TYPE` writes the table
+   again (`replace::retyped`): no file of the old type is in it. Delta readers learn renamed columns from column mapping declared as the
    `columnMapping` table feature (reader 3), never reader version 2 alone: delta-rs's pyarrow
    reader ignored version 2 and read renamed columns as null (`harness.py columns`).
 99. **Nothing writes into a lake but its own catalog's writers** (`copy::copy_to` refuses a target
@@ -317,7 +318,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    sequence of the name, silently. A change sent to that database's leader names its sequences as it knows them, once the
    caller's grants here let it move each; one of this lake's in it is refused (`seq::for_its_leader`). `cargo test --lib node::tests::an_attached_databases_table_takes`,
    `seq::tests::another_databases_sequences`; `harness.py schemas`, "an INSERT into an attached database nobody leads…".
-535. **An `ADD COLUMN` that gives the rows there a value gives it to every row, those on their way too** (`TableMeta::filled`,
+535. **An `ADD COLUMN` that gives the rows there a value gives it to every row, those on their way too, and so does an `ALTER COLUMN … TYPE`
+   written again** (`TableMeta::filled`,
    ADR-090). A file without the column reads as NULL in it, so a row shaped before the column came would have no value for
    good: the entry's id of its last such column is one of the ids a write's rows are held to (`TableMeta::rule_ids`), and one shaped
    under another is sent again or refused (40001), another engine's commit too (`adopt::Commit::filled`). The column goes into

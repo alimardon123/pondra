@@ -60,6 +60,9 @@ A steady load writes 5 to 25 log files a second, and a reader lays at most 64 of
 
 - The writers of those runs wrote as many rows as before (one: 392 and 391; eight: 1,793 and 1,771 in 100 s).
 - Under eight writers a snapshot is written every 7 s: one PUT, about three GETs, and the listing that lets the older ones go.
+- With a big catalog (10,000 tables of 20 columns, a folder lake, eight writers for 20 s, twice each) a leader's peak memory was 310 and
+  325 MB before and 361 and 377 MB after, its CPU 21.0 and 21.7 s before and 21.8 and 22.2 s after, its rows 14,744 and 15,710 before
+  and 14,069 and 16,369 after: six snapshots of 2.5 MB, where none was written. The 50 MB is the catalog read whole and packed, let go after.
 - Tests: `a_snapshot_taken_under_load_is_the_catalog_at_its_mark`, `a_log_put_that_lands_but_answers_with_an_error_is_no_snapshot_before_it`,
   `a_snapshot_is_due_by_its_files_after_its_wait_or_a_minute_after_its_try`, `a_lake_with_no_snapshot_is_read_from_its_whole_log`,
   `a_lake_with_no_snapshot_begins_from_the_stores_files`, `a_snapshot_and_the_log_after_it_are_the_whole_catalog`.

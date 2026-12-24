@@ -70,6 +70,20 @@ pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {
     (*at == wal_path(id)).then_some(id)
 }
 
+/// Puts a file of the log, which only makes one that isn't there. One that is there and is this put's own, by an earlier try whose answer
+/// was lost, is the put done: whoever counts the files (`Put`, `Gate`) hears of it as the store does.
+async fn put_log(store: &Store, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+    let name = super::put_name(&opts);
+    let put = store.put_opts(at, body, opts).await;
+    if let (Err(object_store::Error::AlreadyExists { .. }), Some(name)) = (&put, name) {
+        // (one that can't be looked at stays refused, and the store looks at it again itself)
+        if let Ok(Some(own)) = super::put_as(store, at, &name).await {
+            return Ok(object_store::PutResult { e_tag: own.e_tag, version: own.version, extensions: Default::default() });
+        }
+    }
+    put
+}
+
 /// The WAL files a writer put, by number: its catalog's snapshot's mark (`last`), and where its log ends (`end`).
 /// `refused` is the greatest whose put answered an error: that put may have landed all the same (a lost answer), so
 /// `last` can be one short of the log's real end (`sure`).
@@ -451,6 +465,9 @@ impl Kv for Writer {
     }
 
     async fn compact(&self, below: usize, cap: Duration) -> Result<(), Error> {
+        if self.db.manifest().l0().len() < below {
+            return Ok(()); // (nothing to wait for: the compactor's start and its stop are a second of a far bucket's)
+        }
         self.node.serving.send_replace(true); // (the upkeep starts now: `upkeep`)
         let deadline = tokio::time::Instant::now() + cap;
         while tokio::time::Instant::now() < deadline {
@@ -464,7 +481,12 @@ impl Kv for Writer {
     }
 
     async fn collect(&self) {
+        use futures::StreamExt;
+        // (the collector asks for each file's delete by itself, a few at a time: they are held back, and asked for at once)
+        let held = self.wal.hold_deletes();
         (self.upkeep.1)().await;
+        let gone: Vec<_> = held.taken().into_iter().map(Ok).collect();
+        let _ = self.wal.store.delete_stream(futures::stream::iter(gone).boxed()).collect::<Vec<_>>().await; // (one that stays goes the next time)
     }
 
     async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> {
@@ -506,7 +528,8 @@ impl Kv for Writer {
             return Err(stopped_unclosed()); // (nothing to stop or flush: its tasks are gone, and SlateDB's close would wait for them forever)
         }
         self.upkeep.stop().await;
-        Ok(guarded(self.db.close()).await?)
+        // (its commits are in the log: what it made since its last `checkpoint` is the next opener's to read there)
+        Ok(guarded(self.db.close_with_options(CloseOptions { flush_type: Some(FlushType::Wal) })).await?)
     }
 
     fn log_end(&self) -> Option<u64> { self.wal.put.end() }
@@ -786,6 +809,18 @@ struct WholeWal {
     published: Arc<tokio::sync::watch::Sender<u64>>, // (shared: a log writer keeps its own, and hands it to the store it opens)
     opening: std::sync::atomic::AtomicBool, // SlateDB's open is under way: a size is answered from `kept` too, which holds `AHEAD` more
     asked: tokio::sync::SetOnce<u64>, // the first log file whose size that open asked for: where its replay begins
+    deletes: Arc<Mutex<Option<Vec<object_store::path::Path>>>>, // those held back, while they are (`hold_deletes`)
+}
+
+/// The deletes asked of `WholeWal` are held back while this lives: answered as done, and `taken` by who asks the bucket for them.
+struct Held<'a>(&'a WholeWal);
+
+impl Held<'_> {
+    fn taken(self) -> Vec<object_store::path::Path> { self.0.deletes.lock().unwrap().take().unwrap_or_default() }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) { *self.0.deletes.lock().unwrap() = None; }
 }
 
 /// A follower's reader polls the bucket every `store::FOLLOWER_POLL` for the manifest after its newest, and reads SlateDB's
@@ -946,7 +981,13 @@ impl WholeWal {
 
     /// `over`, telling `published` the newest manifest it writes.
     fn over_telling(store: Store, published: Arc<tokio::sync::watch::Sender<u64>>) -> Arc<WholeWal> {
-        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published, opening: Default::default(), asked: tokio::sync::SetOnce::new() })
+        Arc::new(WholeWal { store, kept: Mutex::default(), put: Put::default(), told: Told::default(), own: Arc::default(), published, opening: Default::default(), asked: tokio::sync::SetOnce::new(), deletes: Default::default() })
+    }
+
+    /// Holds back the deletes asked of it, for as long as what this gives lives.
+    fn hold_deletes(&self) -> Held<'_> {
+        *self.deletes.lock().unwrap() = Some(Vec::new());
+        Held(self)
     }
 
     /// One of SlateDB's manifests, `…/manifest/<id>.manifest`: its id.
@@ -1169,7 +1210,10 @@ impl object_store::ObjectStore for WholeWal {
     async fn put_opts(&self, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
         let log = wal_id(at);
         log.inspect(|&id| self.put.trying(id));
-        let put = self.store.put_opts(at, body, opts).await;
+        let put = match log {
+            Some(_) => put_log(&self.store, at, body, opts).await,
+            None => self.store.put_opts(at, body, opts).await,
+        };
         if put.is_err() {
             log.inspect(|&id| self.put.refused(id)); // (an answer lost: it may have landed)
         }
@@ -1194,7 +1238,18 @@ impl object_store::ObjectStore for WholeWal {
         self.store.put_multipart_opts(at, opts).await
     }
     fn delete_stream(&self, at: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
-        self.store.delete_stream(at)
+        use futures::StreamExt;
+        if self.deletes.lock().unwrap().is_none() {
+            return self.store.delete_stream(at);
+        }
+        let deletes = self.deletes.clone();
+        at.map(move |at| {
+            if let (Ok(at), Some(held)) = (&at, &mut *deletes.lock().unwrap()) {
+                held.push(at.clone());
+            }
+            at
+        })
+        .boxed()
     }
     // (a file listed is found: `Own`)
     fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {

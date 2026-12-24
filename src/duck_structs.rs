@@ -1,11 +1,11 @@
 //! DuckDB's struct, map and array names that DataFusion has under others, or not at all: `struct_extract` and `struct_extract_at`,
 //! `struct_keys`, `struct_values`, `struct_concat`, `struct_update`, `struct_contains` (`struct_has`) and `struct_position`
-//! (`struct_indexof`), `map_contains` and `map_extract_value`, `array_value` (DataFusion's `make_array`, under DuckDB's name),
+//! (`struct_indexof`), `map_contains`, `map_extract_value` and `map_extract` (`element_at`), `array_value` (DataFusion's `make_array`, under DuckDB's name),
 //! `list_zip` and `array_zip` (a wrapper over DataFusion's `arrays_zip` with DuckDB's NULL lists and `truncate` flag) and
 //! `array_cross_product`. A NULL in gives a NULL out, except that a NULL list zips as an empty one.
-use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BooleanArray, Float64Builder, Int64Array, ListArray, ListBuilder, StringBuilder, StructArray, UInt32Array};
+use datafusion::arrow::array::{make_array, make_comparator, new_null_array, Array, ArrayRef, AsArray, BooleanArray, Float64Builder, Int64Array, ListArray, ListBuilder, StringBuilder, StructArray, UInt32Array};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{cast, take};
+use datafusion::arrow::compute::{cast, take, SortOptions};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type};
 use datafusion::common::{exec_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
@@ -28,9 +28,9 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::new_from_impl(Update(variadic())));
     ctx.register_udf(ScalarUDF::new_from_impl(Find { position: false, signature: any(2) }).with_aliases(["struct_has"]));
     ctx.register_udf(ScalarUDF::new_from_impl(Find { position: true, signature: any(2) }).with_aliases(["struct_indexof"]));
-    for value in [false, true] {
-        ctx.register_udf(ScalarUDF::new_from_impl(MapGet { value, signature: any(2) }));
-    }
+    ctx.register_udf(map_get(Asked::Has));
+    ctx.register_udf(map_value());
+    ctx.register_udf(map_get(Asked::List).with_aliases(["element_at"])); // (in place of DataFusion's own)
     ctx.register_udf(ScalarUDF::new_from_impl(Cross(any(2))));
     // (DataFusion's own, under DuckDB's names: `with_aliases` keeps the function's own name too)
     let make = ctx.udf("make_array").expect("DataFusion's make_array");
@@ -63,15 +63,16 @@ fn exact(v: &ArrayRef, to: &DataType) -> Option<ArrayRef> {
     masked(&there, Some(&NullBuffer::new(kept.values().clone()))).ok()
 }
 
-/// A map's `m[k]` for a number that isn't of the keys' type: `map_extract_value`, as DataFusion's reads the 2 of a 2.5.
+/// A map's `m[k]` for a number that isn't of the keys' type, and of keys that are floats: `map_extract_value`, as DataFusion's
+/// reads the 2 of a 2.5, and finds no -0 at 0.
 pub fn subscript(e: RawFieldAccessExpr, entries: &FieldRef, schema: &DFSchema) -> PlannerResult<RawFieldAccessExpr> {
     let keys = match entries.data_type() {
         DataType::Struct(kv) => kv[0].data_type().clone(),
         _ => DataType::Null,
     };
     match e {
-        RawFieldAccessExpr { expr, field_access: GetFieldAccess::ListIndex { key } } if keys.is_integer() && key.get_type(schema).is_ok_and(|t| t.is_numeric() && !t.is_integer()) => {
-            PlannerResult::Planned(ScalarUDF::new_from_impl(MapGet { value: true, signature: Signature::any(2, Volatility::Immutable) }).call(vec![expr, *key]))
+        RawFieldAccessExpr { expr, field_access: GetFieldAccess::ListIndex { key } } if keys.is_floating() || keys.is_integer() && key.get_type(schema).is_ok_and(|t| t.is_numeric() && !t.is_integer()) => {
+            PlannerResult::Planned(map_value().call(vec![expr, *key]))
         }
         e => PlannerResult::Original(e),
     }
@@ -324,54 +325,87 @@ impl ScalarUDFImpl for Find {
     }
 }
 
-/// `map_contains(m, k)`, whether `m` has the key `k`, and `map_extract_value(m, k)`, the value under `k` (NULL when there is
-/// none): not a list, as DataFusion's `map_extract` answers. A NULL map or key gives a NULL.
+/// What a map lookup answers (`MapGet`): whether the map has the key, its value, or a list of it, which is empty where the map
+/// has no such key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Asked {
+    Has,
+    Value,
+    List,
+}
+
+/// `map_contains(m, k)`, whether `m` has the key `k`; `map_extract_value(m, k)`, the value under `k` (NULL when there is none);
+/// and `map_extract(m, k)` (`element_at`), a list of that value, `[]` when there is none, as DuckDB has it (DataFusion's own
+/// answers `[NULL]`, and compares keys by copying them). A NULL map gives a NULL, and so does a NULL key but to the list. Keys are
+/// one where SQL's `=` says so: 0 and -0, a JSONB's 2 and 2.0.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MapGet {
-    value: bool,
+    asked: Asked,
     signature: Signature,
 }
 
-/// The index in `m`'s entries of `row`'s key `k`, or None when the map has no such key.
-fn entry(m: &datafusion::arrow::array::MapArray, row: usize, k: &ScalarValue) -> Result<Option<u32>> {
-    let offsets = m.value_offsets();
-    for j in offsets[row] as usize..offsets[row + 1] as usize {
-        if ScalarValue::try_from_array(m.keys(), j)? == *k {
-            return Ok(Some(j as u32));
-        }
-    }
-    Ok(None)
-}
+fn map_get(asked: Asked) -> ScalarUDF { ScalarUDF::new_from_impl(MapGet { asked, signature: Signature::any(2, Volatility::Immutable) }) }
+
+/// `map_extract_value(m, k)`: a map's value under a key, NULL when there is none.
+pub(crate) fn map_value() -> ScalarUDF { map_get(Asked::Value) }
 
 impl ScalarUDFImpl for MapGet {
-    fn name(&self) -> &str { if self.value { "map_extract_value" } else { "map_contains" } }
+    fn name(&self) -> &str {
+        match self.asked {
+            Asked::Has => "map_contains",
+            Asked::Value => "map_extract_value",
+            Asked::List => "map_extract",
+        }
+    }
     fn signature(&self) -> &Signature { &self.signature }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
-        let DataType::Map(entries, _) = &args[0] else { return Err(refused("42883", format!("{}(m, k) takes a MAP", self.name()))) };
-        let DataType::Struct(kv) = entries.data_type() else { return Err(refused("42883", format!("{}(m, k) takes a MAP", self.name()))) };
-        Ok(if self.value { kv[1].data_type().clone() } else { DataType::Boolean })
+        let value = match &args[0] {
+            DataType::Null => DataType::Null,
+            DataType::Map(entries, _) => match entries.data_type() {
+                DataType::Struct(kv) => kv[1].data_type().clone(),
+                _ => return exec_err!("a map's entries are a struct of its key and its value"),
+            },
+            _ => return Err(refused("42883", format!("{}(m, k) takes a MAP", self.name()))),
+        };
+        Ok(match self.asked {
+            Asked::Has => DataType::Boolean,
+            Asked::Value => value,
+            Asked::List => DataType::List(Arc::new(Field::new_list_field(value, true))),
+        })
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
             let columns = columnar::arrays(&args)?;
-            let m = columns[0].as_map();
-            let given = columns[1].logical_nulls();
-            // (a key the cast changes is no key of the map, so it is found nowhere)
-            let key = exact(&columns[1], m.keys().data_type()).unwrap_or_else(|| new_null_array(m.keys().data_type(), m.len()));
-            let mut found: Vec<Option<Option<u32>>> = Vec::with_capacity(m.len());
-            for row in 0..m.len() {
-                let null = m.is_null(row) || given.as_ref().is_some_and(|n| n.is_null(row));
-                found.push(match null {
-                    true => None,
-                    false if key.is_null(row) => Some(None),
-                    false => Some(entry(m, row, &ScalarValue::try_from_array(&key, row)?)?),
-                });
-            }
-            let out: ArrayRef = match self.value {
-                true => take(m.values(), &found.into_iter().map(|e| e.flatten()).collect::<UInt32Array>(), None)?,
-                false => Arc::new(found.into_iter().map(|e| e.map(|at| at.is_some())).collect::<BooleanArray>()),
+            let DataType::Map(entries, _) = columns[0].data_type() else { return Ok(new_null_array(args.return_field.data_type(), args.number_rows)) };
+            let DataType::Struct(kv) = entries.data_type() else { return exec_err!("a map's entries are a struct of its key and its value") };
+            let (m, given) = (columns[0].as_map(), columns[1].logical_nulls());
+            let of = m.keys().data_type();
+            // (a text is read as the keys' type; a number the cast changes is no key of the map, so it is found nowhere)
+            let key = match columns[1].data_type().is_string() && !of.is_string() {
+                true => cast(&columns[1], of).ok(),
+                false => exact(&columns[1], of),
             };
-            Ok(out)
+            let one = |a: &ArrayRef| crate::sql_order::one_spelling(&kv[0], a);
+            let (keys, key) = (one(m.keys())?, one(&key.unwrap_or_else(|| new_null_array(of, m.len())))?);
+            let order = make_comparator(&keys, &key, SortOptions::default())?;
+            let offsets = m.value_offsets();
+            // (of each row: None for a NULL, else the entry it finds)
+            let found = (0..m.len()).map(|row| {
+                let null = m.is_null(row) || self.asked != Asked::List && given.as_ref().is_some_and(|n| n.is_null(row));
+                let at = || (offsets[row]..offsets[row + 1]).find(|j| order(*j as usize, row).is_eq()).map(|j| j as u32);
+                (!null).then(|| if key.is_null(row) { None } else { at() })
+            });
+            Ok(match self.asked {
+                Asked::Has => Arc::new(found.map(|e| e.map(|at| at.is_some())).collect::<BooleanArray>()),
+                Asked::Value => take(m.values(), &found.map(|e| e.flatten()).collect::<UInt32Array>(), None)?,
+                Asked::List => {
+                    let found: Vec<Option<Option<u32>>> = found.collect();
+                    let DataType::List(item) = args.return_field.data_type() else { return exec_err!("map_extract's answer is a list") };
+                    let values = take(m.values(), &found.iter().flatten().flatten().copied().collect::<UInt32Array>(), None)?;
+                    let lengths = OffsetBuffer::from_lengths(found.iter().map(|e| e.flatten().iter().len()));
+                    Arc::new(ListArray::try_new(item.clone(), lengths, values, Some(found.iter().map(|e| e.is_some()).collect()))?)
+                }
+            })
         })
     }
 }

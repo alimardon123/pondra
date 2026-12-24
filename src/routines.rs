@@ -1575,7 +1575,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)
     }
     if let Some(l) = Box::pin(crate::statement::lookup(&app.lake, sql, &HashMap::new(), &who.scope)).await? {
-        if let Some(row) = l.row(&app.lake).await? {
+        if let Some(row) = l.rows(&app.lake).await? {
             return Ok(Answer::rows(vec![row])); // (a key lookup: phase 0, no planning)
         }
     }

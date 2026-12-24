@@ -574,6 +574,13 @@ impl Stored {
         }
     }
 
+    /// The enum labels of a column, set or cleared (none): an enum column's, as its type is changed.
+    fn label_column(&mut self, stored: &str, labels: Option<Enum>) {
+        if let Some(c) = self.at(stored) {
+            c.labels = labels;
+        }
+    }
+
     fn set_order(&mut self, stored: Vec<String>) {
         let as_stored: Vec<&str> = self.columns.iter().filter(|c| !c.dropped && c.stored_name() != "_deleted").map(Col::stored_name).collect();
         self.order = match as_stored.starts_with(&stored.iter().map(String::as_str).collect::<Vec<_>>()) {
@@ -990,10 +997,11 @@ pub struct TableMeta {
     /// (`constraints.rs`, ADR-057): an enforced UNIQUE has every write checked on the leader.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<crate::table_record::Constraint>,
-    /// The id of the last ADD COLUMN that gave the rows there a value (NOT NULL, a DEFAULT, an identity: `ddl::Filled`,
-    /// ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column came have no value for
-    /// it, and would read as NULL in it for good, so their write is sent again (invariant 535). (A node from before that writes
-    /// the entry again drops it: in a rolling upgrade's mix, rows on their way through the ALTER may land without the value.)
+    /// The id of the last ADD COLUMN (or ALTER COLUMN … TYPE written again) that gave the rows there a value (NOT NULL, a DEFAULT,
+    /// an identity: `ddl::Filled`, ADR-090). One of the ids a write's rows are held to (`rule_ids`): rows shaped before the column
+    /// came, or before its type changed, have no value for it, and would read as NULL in it for good, so their write is sent
+    /// again (invariant 535). (A node from before that writes the entry again drops it: in a rolling upgrade's mix, rows on their
+    /// way through the ALTER may land without the value.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,
     /// The id of the last enforced FOREIGN KEY made that names this table: a write that takes a row or a key of it away looks
@@ -1554,6 +1562,9 @@ impl TableMeta {
 
     /// The type a text column is held as (a uuid, JSON, a length: `types.rs`), or none: as text, its enum gone too.
     pub fn hold_column(&mut self, stored: &str, held: Option<String>) { self.edit(|f| f.hold_column(stored, held)) }
+
+    /// The enum labels of a column (set, or cleared with none), as ALTER COLUMN … TYPE of an enum makes them.
+    pub fn label_column(&mut self, stored: &str, labels: Option<Enum>) { self.edit(|f| f.label_column(stored, labels)) }
 
     /// SQL's order of the live columns, by stored name: kept only when it isn't the stored order (or its start), so a
     /// table whose columns are back in stored order keeps nothing and pays nothing (`moved`).
@@ -2587,6 +2598,27 @@ struct Refused {
     since: crate::clock::Instant,
     why: String,
     said: bool,
+}
+
+/// A log segment's rows of one table (`Lake::logged`).
+pub enum Logged {
+    Held(Rows),        // (decoded: the node keeps them for its queries)
+    Parts(Vec<Bytes>), // (the log's own bytes, a part each)
+}
+
+impl Logged {
+    /// The rows a slice at a time, each decoded as it is asked for (`log::part_slices`), of `only`'s columns when given.
+    pub fn slices<'a>(self, only: Option<&'a Schema>) -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send + 'a> {
+        match self {
+            Logged::Held(rows) => Box::new((0..rows.len()).map(move |i| Ok(rows[i].clone()))),
+            Logged::Parts(parts) => Box::new(parts.into_iter().flat_map(move |part| -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send> {
+                match crate::log::part_slices(part, only) {
+                    Ok(slices) => Box::new(slices),
+                    Err(e) => Box::new(std::iter::once(Err(e))),
+                }
+            })),
+        }
+    }
 }
 
 pub struct Lake {
@@ -3775,22 +3807,26 @@ impl Lake {
 
     pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
 
-    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
-    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
-    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
+    /// A segment's rows of `table` as this node has them at hand: decoded, or as the log keeps them.
+    pub async fn logged(&self, n: u64, seg: &Segment, table: &str) -> Result<Logged> {
         if let Some(rows) = self.tail.lock().unwrap().rows.get(table).and_then(|t| t.get(&n)) {
-            return Ok(rows.clone());
+            return Ok(Logged::Held(rows.clone()));
         }
-        let Some(parts) = seg.parts.get(table) else { return Ok(Rows::default()) };
+        let Some(parts) = seg.parts.get(table) else { return Ok(Logged::Held(Rows::default())) };
         let bytes = match seg.path.is_empty() {
             true => self.cat.inline(&data_key(n)).await?,
             false => self.object(&seg.path).await?,
         };
-        let mut rows = vec![];
-        for &(off, len, _) in parts {
-            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize], only)?); // (fresh row ids: one number in the log)
-        }
-        let rows: Rows = Arc::new(rows);
+        Ok(Logged::Parts(parts.iter().map(|&(off, len, _)| bytes.slice(off as usize..(off + len) as usize)).collect())) // (fresh row ids: one number in the log)
+    }
+
+    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
+    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
+    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
+        let rows: Rows = match self.logged(n, seg, table).await? {
+            Logged::Held(rows) => return Ok(rows),
+            parts => Arc::new(parts.slices(only).collect::<Result<_>>()?),
+        };
         if only.is_some() {
             return Ok(rows);
         }
@@ -5678,7 +5714,7 @@ impl Catalog {
                 Ok(held) => held,
                 Err(e) => {
                     self.snapshotted.lock().unwrap().wait = SNAPSHOT_EVERY; // (a minute before the next try)
-                    return Err(e.into());
+                    return Err(self.fenced(e)); // (its flush may be the first to hear of a newer leader)
                 }
             };
             let mut s = self.snapshotted.lock().unwrap();
