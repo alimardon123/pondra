@@ -21,7 +21,7 @@ use std::sync::Arc;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
-use futures::StreamExt;
+use futures::{stream::BoxStream, StreamExt};
 use std::collections::BTreeMap;
 
 pub use crate::log::{backlog, waiting};
@@ -72,7 +72,16 @@ const FOLD_ROWS: u64 = 4_000_000;
 /// to merge. (Rows that compress to almost nothing are one node's too, `FOLD_ROWS` of them at most: about a second's work.)
 const FOLD_EACH: u64 = 8 << 20;
 
-/// Tier one table's log up to segment `hwm`, at most `FOLD_ROWS` at a time (the caller repeats). The leader only decides
+/// The folds of one table a node runs at once, half its cores: a fold is one core's work, about a million rows a second, and a
+/// load on eight cores sends more, so its writers stood still for the folds once `--backlog` rows waited. Of a table whose folds
+/// hold a slice of their rows (`as_they_lie`); another's hold them all, and go one at a time.
+fn folds_at_once(lake: &Lake) -> u64 { (lake.partitions() as u64 / 2).max(1) }
+
+/// The files a round makes of `rows` rows, `bytes` of them in the log: one a node, where there is enough for each (`FOLD_EACH`),
+/// and one for about every `FOLD_ROWS` (to the nearest: half as many would be a small file, which a merge writes again).
+fn fold_files(rows: u64, bytes: u64, nodes: u64) -> u64 { nodes.min(bytes.div_ceil(FOLD_EACH)).max((rows + FOLD_ROWS / 2) / FOLD_ROWS) }
+
+/// Tier one table's log up to segment `hwm`, at most `FOLD_ROWS` a fold at a time (the caller repeats). The leader only decides
 /// and commits: the data work (reading the log and files, writing Parquet) is dealt out to the live `nodes` as jobs, SPMD
 /// style. Returns the rows tiered and whether it's done.
 /// An append table's tombstones (`{t}$deleted`) go first: its callers tier them up to `hwm` before it (`all_to_files`,
@@ -146,6 +155,7 @@ struct Fold {
     shadows: bool,
     upto: u64,            // the last segment folded
     rows: u64,            // the log's rows in it
+    all: bool,            // that was all its log had, up to where the fold was asked
     written: Vec<String>, // every object it wrote: what goes when it can't land
 }
 
@@ -160,21 +170,22 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     if hwm <= meta.tiered {
         return Ok(None);
     }
-    let (mut segs, mut n, mut bytes, mut first_ms) = (vec![], 0, 0, None); // (segment, this table's rows in it), up to FOLD_ROWS
+    let most = FOLD_ROWS * if as_they_lie(meta) { folds_at_once(lake) * nodes.len() as u64 } else { 1 };
+    let (mut segs, mut n, mut bytes, mut first_ms) = (vec![], 0, 0, None); // (segment, this table's rows in it), up to `most`
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
         first_ms.get_or_insert(seg.ts_ms);
         let (len, rows) = seg.parts.get(table).map_or((0, 0), |p| p.iter().fold((0, 0), |(len, rows), p| (len + p.1, rows + p.2)));
         segs.push((key[2..].parse::<u64>()?, rows));
         (n, bytes) = (n + rows, bytes + len);
-        if n >= FOLD_ROWS {
+        if n >= most {
             break;
         }
     }
     if n == 0 {
         return Ok(None); // nothing new for this table (`expire` moves its mark along)
     }
-    // The log's rows as new files, one range of segments per node (or fewer, `FOLD_EACH`). Keyed tables keep one row per
-    // key per file; older files still hold older versions until a compaction folds them.
+    // The log's rows as new files, one range of segments per node (or fewer, `FOLD_EACH`; or more, about `FOLD_ROWS` each).
+    // Keyed tables keep one row per key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
     let mut meta = meta.clone(); // (as it will be once this landed)
     // A keyed table's past (I2): kept while `PONDRA_KEYED_PAST` is on, nobody else reads the table and it has no ttl, in a
@@ -197,7 +208,7 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
             }),
         };
     }
-    let share = (nodes.len() as u64).min(bytes.div_ceil(FOLD_EACH));
+    let share = fold_files(n, bytes, nodes.len() as u64);
     let (mut jobs, mut from, mut acc, mut done) = (vec![], meta.tiered, 0, 0);
     for &(seg, r) in &segs {
         acc += r;
@@ -214,7 +225,7 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     shadow(lake, table, &mut meta, &new, true).await?;
     let written = meta.files.iter().chain(&history).flat_map(paths).filter(|p| !before.contains(p)).collect();
     let (files, older): (Vec<DataFile>, Vec<DataFile>) = meta.files.into_iter().partition(|f| new.contains(&f.path));
-    Ok(Some(Fold { files, history, older: meta.shadows.then_some(older), past_from: meta.past_from, shadows: meta.shadows, upto, rows: n, written }))
+    Ok(Some(Fold { files, history, older: meta.shadows.then_some(older), past_from: meta.past_from, shadows: meta.shadows, upto, rows: n, all: n < most, written }))
 }
 
 impl Fold {
@@ -241,7 +252,7 @@ impl Fold {
             meta.torn.get_or_insert(0); // (this write's: `stamps::stamp` gives it the commit)
         }
         lake.cat.commit(vec![(table_key(table), json(&meta))], &[]).await?;
-        Ok((rows, self.rows < FOLD_ROWS))
+        Ok((rows, self.all))
     }
 }
 
@@ -1299,6 +1310,10 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
     let past = keeps_past(&meta) && crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
     let mut gone = vec![]; // (the versions a keyed table's fold or merge lets go, while its past is kept: its history)
     let (batches, ord) = match kind {
+        Kind::Fold { after, upto, rows } if as_they_lie(&meta) => {
+            caught_up(lake, &table, after, upto, rows).await?;
+            return logged_file(lake, lake, &table, &meta, after, upto).await;
+        }
         Kind::Fold { after, upto, rows } if meta.key.is_empty() => {
             caught_up(lake, &table, after, upto, rows).await?;
             let rows = crate::query::tail_of(lake, &table, after, Some(upto), false, true, false).await?;
@@ -1521,11 +1536,26 @@ async fn write_parts(lake: &Lake, table: &str, meta: &TableMeta, batches: Vec<Re
 /// system columns; a keyed table's one row per key, delete markers kept.
 pub async fn fold_into(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, after: u64, upto: u64, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
     let meta = crate::sys::with_sys(meta);
+    if as_they_lie(&meta) {
+        return logged_file(from, to, table, &meta, after, upto).await;
+    }
     let (keys, batches) = match meta.key.is_empty() {
         true => (file_keys(&meta), in_order(&meta, crate::query::tail_of(from, table, after, Some(upto), false, true, false).await?).await?),
         false => (file_keys(&meta), latest(from, table, &{ let mut entry = meta.clone(); entry.files = vec![]; entry.tiered = after; entry }, upto, true, scope).await?),
     };
     write_parts(to, table, &meta, batches, keys, upto, false).await
+}
+
+/// Do a table's files keep its rows as they lie in the log: an append table's, in no order of its own and one partition?
+fn as_they_lie(meta: &TableMeta) -> bool { meta.key.is_empty() && meta.cluster.is_empty() && meta.partition.is_none() }
+
+/// The rows of `from`'s log (after, upto] as a file of `to`'s, for a table whose files keep them `as_they_lie`: written as they
+/// are read (`query::tail_stream`), so a fold holds a slice of its rows and not the four million it may take (`FOLD_ROWS`).
+async fn logged_file(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, after: u64, upto: u64) -> Result<Vec<DataFile>> {
+    let rows = crate::query::tail_stream(from, table, after, upto).await?;
+    let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
+    let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), &[], &Default::default()).await?;
+    Ok(files.into_iter().map(|f| DataFile { ord: upto, spec: meta.spec, ..f }).collect())
 }
 
 /// The columns a table's files are cut and filtered by: its key, else its cluster columns, so each file gets small row
@@ -2460,15 +2490,22 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// partition's (invariant 26).
 pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    write_until(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default()).await
+    write_rows(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default()).await
 }
 
-/// `write_stream`, ended (`Stopped`) at the next batch once `stop` is set: with no put under way, so every file it put is
-/// in its `Putting` and goes with it (a put dropped half way may still land: a store's blocking write runs to its end).
-async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
-    if let Some(spec) = partition {
-        return write_parts_of(lake, table, meta, stream, max_rows.min(1_000_000), keys, spec, stop).await;
+/// `write_stream` of a table as `meta` has it, ended as `write_until` is.
+#[allow(clippy::too_many_arguments)]
+async fn write_rows(lake: &Lake, table: &str, meta: Option<&TableMeta>, rows: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
+    match partition {
+        Some(spec) => write_parts_of(lake, table, meta, rows, max_rows.min(1_000_000), keys, spec, stop).await,
+        None => write_until(lake, table, meta, rows, (max_rows, FILE_BYTES), keys, stop).await,
     }
+}
+
+/// The rows as files, each cut at so many rows or encoded bytes (`cut`), ended (`Stopped`) at the next batch once `stop` is
+/// set: with no put under way, so every file it put is in its `Putting` and goes with it (a put dropped half way may still
+/// land: a store's blocking write runs to its end).
+async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: BoxStream<'_, datafusion::error::Result<RecordBatch>>, cut: (usize, usize), keys: &[String], stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
@@ -2490,7 +2527,7 @@ async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut str
         let next = next.transpose()?;
         if let Some(mut file) = written {
             file.send(lake, table, meta).await?;
-            match file.rows >= max_rows || file.bytes() >= FILE_BYTES {
+            match file.rows >= cut.0 || file.bytes() >= cut.1 {
                 true => files.add([file.put(lake, table, meta).await?]),
                 false => open = Some(file),
             }
@@ -2540,7 +2577,7 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
     }
     let writes = streams.into_iter().map(move |rows| {
         async move {
-            let wrote = write_until(lake, table, meta, rows, max_rows, keys, partition, stop).await;
+            let wrote = write_rows(lake, table, meta, rows, max_rows, keys, partition, stop).await;
             match wrote {
                 Ok(wrote) => Ok(files.add(wrote)),
                 Err(e) => {
@@ -2733,6 +2770,15 @@ async fn write_parts_of(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut 
 
 #[cfg(test)]
 mod tests {
+    /// A round's files are one a node where each has enough, one for about four million rows, and never two small ones.
+    #[test]
+    fn a_long_log_is_folded_into_files_worth_keeping() {
+        let mb = |n: u64| n << 20;
+        assert_eq!([(300, 40, 1), (4_000_000, mb(150), 1), (5_900_000, mb(200), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 1, 1]);
+        assert_eq!([(8_000_000, mb(300), 1), (10_000_000, mb(400), 1), (16_000_000, mb(600), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [2, 3, 4]);
+        assert_eq!([(300, 40, 3), (1_000_000, mb(12), 3), (4_000_000, mb(150), 3), (24_000_000, mb(900), 3)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 2, 3, 6]);
+    }
+
     /// A history merge leaves out the versions whose next came before the past it keeps (`Kind::History`).
     #[test]
     fn a_history_merge_keeps_the_versions_still_in_the_past() {

@@ -99,7 +99,8 @@ fn figure(e: &Expr) -> (String, u8) {
         Expr::Ceil { .. } => ("ceil".into(), 2),
         Expr::Floor { .. } => ("floor".into(), 2),
         Expr::Position { .. } => ("position".into(), 2),
-        Expr::Substring { .. } => ("substring".into(), 2),
+        // (`substr(x, 1, 2)` is named as written: Postgres names it substr, `substring(x, 1, 2)` substring)
+        Expr::Substring { shorthand, .. } => (if *shorthand { "substr" } else { "substring" }.into(), 2),
         Expr::Overlay { .. } => ("overlay".into(), 2),
         Expr::Trim { trim_where, .. } => {
             let name = match trim_where {
@@ -308,6 +309,8 @@ mod tests {
         (r#"SELECT ltrim(c) FROM t"#, &["ltrim"]),
         (r#"SELECT substring('abc' FROM 1 FOR 2)"#, &["substring"]),
         (r#"SELECT substring(c, 1, 2) FROM t"#, &["substring"]),
+        (r#"SELECT substr(c, 1, 2) FROM t"#, &["substr"]),
+        (r#"SELECT btrim(c, 'x') FROM t"#, &["btrim"]),
         (r#"SELECT position('a' in c) FROM t"#, &["position"]),
         (r#"SELECT overlay(c placing 'x' from 1) FROM t"#, &["overlay"]),
         (r#"SELECT ceil(a::numeric) FROM t"#, &["ceil"]),

@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval",
+    "make_interval", "regr_avgx", "regr_avgy",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -159,7 +159,6 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "SELECT x, * NOT ILIKE 'a%' FROM t",
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
-                    "ALTER TABLE t ALTER COLUMN c TYPE BIGINT USING (c::BIGINT)",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
                 ],
                 hook: Hook::Statement(respelled),
@@ -302,6 +301,35 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 claims: "in ((",
                 reads: &["SELECT 2 IN ((SELECT 1), 2)", "SELECT x NOT IN ((SELECT 1) + 1, 2) FROM t", "SELECT * FROM t WHERE x IN ((SELECT 1), (SELECT 2)) AND x > 0"],
                 hook: Hook::Infix { next: in_subquery_next, read: in_subquery_read, settle: |_| {} },
+            }),
+        },
+        // (`x [NOT] BETWEEN SYMMETRIC a AND b`, and ASYMMETRIC, which is BETWEEN's own: GenericDialect reads SYMMETRIC as a name,
+        // so `dialect::names_only` sends a BETWEEN that one follows to this hook. The words are not marks: a string's words fire nothing)
+        Pass {
+            name: "friendly.between",
+            order: 58,
+            words: vec!["symmetric", "asymmetric"],
+            marks: vec![],
+            literals: false,
+            run: Run::Parse(Parse {
+                claims: "between",
+                reads: &["SELECT 2 BETWEEN SYMMETRIC 3 AND 1", "SELECT 2 NOT BETWEEN SYMMETRIC 3 AND 1", "SELECT x FROM t WHERE x BETWEEN SYMMETRIC 3 AND 1"],
+                hook: Hook::Infix { next: between_next, read: between_read, settle: |_| {} },
+            }),
+        },
+        // (Postgres's `|/ x` square root, `||/ x` cube root and `@ x` absolute value, which sqlparser's generic dialect reads
+        // none of. `literals: false`: an e-mail address in a string has an `@`, and an INSERT of one would be
+        // read once more with the statement's own text, for nothing)
+        Pass {
+            name: "friendly.roots",
+            order: 59,
+            words: vec![],
+            marks: vec![&["|/"], &["@"]],
+            literals: false,
+            run: Run::Parse(Parse {
+                claims: "|/ @",
+                reads: &["SELECT |/ 25.0", "SELECT ||/ 27.0", "SELECT @ -5 + 2", "SELECT 1 + |/ 4 + 1"],
+                hook: Hook::Prefix(root_prefix),
             }),
         },
         Pass {
@@ -768,6 +796,63 @@ fn xor_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
     let at = xor_next(p)?;
     p.next_token(); // (the `#`)
     Some(p.parse_subexpr(at).map(|right| Expr::BinaryOp { left: Box::new(left.clone()), op: BinaryOperator::Xor, right: Box::new(right) }))
+}
+
+/// Whether the tokens ahead are `[NOT] BETWEEN SYMMETRIC` or `[NOT] BETWEEN ASYMMETRIC` (unquoted words, any case), and at what
+/// precedence: sqlparser's own BETWEEN, which generic reads for the rest of the BETWEENs.
+fn between_next(p: &Parser) -> Option<u8> {
+    use datafusion::sql::sqlparser::dialect::Precedence;
+    let [a, b, c] = p.peek_tokens_ref::<3>();
+    let [between, symmetry] = if word_is(a, "not") { [b, c] } else { [a, b] };
+    (word_is(between, "between") && (word_is(symmetry, "symmetric") || word_is(symmetry, "asymmetric"))).then(|| GenericDialect {}.prec_value(Precedence::Between))
+}
+
+/// `x [NOT] BETWEEN SYMMETRIC a AND b` as `(x BETWEEN a AND b) OR (x BETWEEN b AND a)`, in one nested expression, so that NOT
+/// takes all of it (and its NULLs are Postgres's); `x [NOT] BETWEEN ASYMMETRIC a AND b` as sqlparser's own BETWEEN. `a` and `b`
+/// are read as sqlparser reads BETWEEN's bounds: `parse_subexpr` at BETWEEN's precedence.
+fn between_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    let at = between_next(p)?;
+    let not = p.parse_keyword(Keyword::NOT);
+    p.next_token(); // (the BETWEEN that `between_next` saw)
+    let symmetric = word_is(p.peek_token_ref(), "symmetric");
+    p.next_token(); // (SYMMETRIC or ASYMMETRIC)
+    let bounds = |p: &mut Parser| -> Result<(Expr, Expr), ParserError> {
+        let low = p.parse_subexpr(at)?;
+        p.expect_keyword_is(Keyword::AND)?;
+        Ok((low, p.parse_subexpr(at)?))
+    };
+    Some(bounds(p).map(|(low, high)| {
+        if symmetric {
+            Expr::Nested(Box::new(negated(not, templated("(($_1 BETWEEN $_2 AND $_3) OR ($_1 BETWEEN $_3 AND $_2))", &[left.clone(), low, high]))))
+        } else {
+            Expr::Between { expr: Box::new(left.clone()), negated: not, low: Box::new(low), high: Box::new(high) }
+        }
+    }))
+}
+
+/// `|/ x`, `||/ x` and `@ x` as `sqrt`, `cbrt` and `abs` of `x`. `x` is read to the rank Postgres's prefix operators take
+/// (XOR's here, as `xor_read` reads it): `+`, `-`, `*` and `/` are in it, `=` and the rest are not. `@` is an operator only where
+/// whitespace follows it: `@x`, `@(` and `@5` read as they did (a name, a parameter).
+fn root_prefix(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    use datafusion::sql::sqlparser::dialect::Precedence;
+    let name = match &p.peek_token_ref().token {
+        Token::PGSquareRoot => "sqrt",
+        Token::PGCubeRoot => "cbrt",
+        Token::AtSign if whitespace_after_next(p) => "abs",
+        _ => return None,
+    };
+    p.next_token(); // (the operator)
+    Some(p.parse_subexpr(GenericDialect {}.prec_value(Precedence::Xor)).map(|x| crate::text::function(name, vec![x])))
+}
+
+/// Whether whitespace follows the next token, which is the one `peek_token_ref` reads. The parser may have left whitespace
+/// before it, which `peek_nth_token_no_skip` counts from, so the count starts past any.
+fn whitespace_after_next(p: &Parser) -> bool {
+    let mut n = 0;
+    while matches!(p.peek_nth_token_no_skip(n).token, Token::Whitespace(_)) {
+        n += 1;
+    }
+    matches!(p.peek_nth_token_no_skip(n + 1).token, Token::Whitespace(_))
 }
 
 /// The regex a GLOB pattern means, against the whole text (`^(?s:` … `)$`, case counts): `*` any run, `?` one character,
@@ -1319,8 +1404,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   `coalesce(NOT value IS NULL, false)`; `range()` and `generate_series()` name their column `value`): generic reads
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
 ///   it is.
-/// - Postgres's `INSERT INTO t AS x …` (`insert_alias`), and its `ALTER COLUMN c TYPE type USING (c::type)`, which says what
-///   TYPE does by itself (`own_cast`): USING left out.
+/// - Postgres's `INSERT INTO t AS x …` (`insert_alias`).
 /// - A `MERGE`'s `WHEN … THEN DO NOTHING`, Postgres's and DuckDB's: `nothing_done`.
 ///
 /// The statement's own tokens are kept wherever the spelling keeps them, so an error points into the text. A statement
@@ -1428,12 +1512,6 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
         }
         if r.is(i, K::INSERT) && r.is(i + 1, K::INTO) {
             edits.extend(insert_alias(&r, i + 2));
-        }
-        if r.is(i, K::USING) && r.is(0, K::ALTER) && r.is(1, K::TABLE) {
-            let all: Vec<Token> = (0..r.len()).map(|k| r.token(k).clone()).collect();
-            if let Some(end) = own_cast(&all, i) {
-                edits.push(r.splice(i, end, vec![]));
-            }
         }
         // (`CASE value` and `NOT value`: the column, not a named argument's VALUE)
         if (r.is(i, K::CASE) || r.is(i, K::NOT)) && r.is(i + 1, K::VALUE) {
@@ -1557,45 +1635,6 @@ fn nothing_done(r: &Rest) -> Vec<Splice> {
         edits[last] = r.splice(whens[last].from, whens[last].then + 3, vec![Piece::Text("WHEN MATCHED AND false THEN DELETE".into())]);
     }
     edits
-}
-
-/// Where the value of `ALTER TABLE t ALTER COLUMN c TYPE type USING value` ends (a comma, or the statement's end), `using` the
-/// place of USING among the statement's tokens `s`, when the value is what TYPE makes by itself: the column, or its cast to that
-/// type (`("c"::type)`, which Knex writes on each). None: another one, which `dialect_stmts::clauses` refuses by name.
-pub(crate) fn own_cast(s: &[Token], using: usize) -> Option<usize> {
-    let word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Word(t)) if t.quote_style.is_none() && t.value.eq_ignore_ascii_case(w));
-    let alike = |a: &[Token], b: &[Token]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| if let Token::Word(_) = a { name_read(a) == name_read(b) } else { a == b });
-    let kind = (0..using).rev().find(|&i| word(s.get(i), "type"))?;
-    let column = if word(s.get(kind - 1), "data") && word(s.get(kind - 2), "set") { kind - 3 } else { kind - 1 };
-    let (column, kind) = (&s[column..=column], &s[kind + 1..using]);
-    let mut depth = 0i32;
-    let end = (using + 1..s.len()).find(|&i| {
-        depth += match s[i] { Token::LParen => 1, Token::RParen => -1, _ => 0 };
-        depth == 0 && s[i] == Token::Comma
-    }).unwrap_or(s.len());
-    let value = unwrapped(&s[using + 1..end]);
-    let cast = match value {
-        [f, Token::LParen, inside @ .., Token::RParen] if word(Some(f), "cast") => inside.iter().position(|t| word(Some(t), "as")).map(|a| (&inside[..a], &inside[a + 1..])),
-        _ => value.iter().rposition(|t| *t == Token::DoubleColon).map(|a| (&value[..a], &value[a + 1..])),
-    };
-    let own = alike(value, column) || cast.is_some_and(|(v, to)| alike(unwrapped(v), column) && alike(to, kind));
-    own.then_some(end)
-}
-
-/// `s` out of the parentheses that hold all of it (a few of them: a long value is left as it is).
-fn unwrapped(mut s: &[Token]) -> &[Token] {
-    while let (true, [Token::LParen, inside @ .., Token::RParen]) = (s.len() < 64, s) {
-        let mut depth = 0i32;
-        let whole = inside.iter().all(|t| {
-            depth += match t { Token::LParen => 1, Token::RParen => -1, _ => 0 };
-            depth >= 0
-        });
-        if !whole {
-            break;
-        }
-        s = inside;
-    }
-    s
 }
 
 /// Postgres's weaker row locks, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, read as the `FOR UPDATE` and `FOR SHARE` generic
@@ -3928,6 +3967,16 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("count_if" | "countif", 1) if f.name.0.len() == 1 => {
                     let case = expr(&format!("CASE WHEN {} THEN 1 END", crate::text::print(a[0])))?;
                     f.name = ObjectName::from(vec![Ident::new("count")]);
+                    if let FunctionArguments::List(l) = &mut f.args {
+                        l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
+                    }
+                }
+                // (`regr_avgx(y, x)` is the mean of x over the rows where y is not NULL, and `regr_avgy` of y where x is: an `avg` of a CASE,
+                // so an infinity or a NaN is the average it is, as DOUBLE; DISTINCT stays DataFusion's, as the pairs are not values)
+                ("regr_avgx" | "regr_avgy", 2) if f.name.0.len() == 1 && matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment.is_none()) => {
+                    let (value, cond) = if n == "regr_avgx" { (a[1], a[0]) } else { (a[0], a[1]) };
+                    let case = expr(&format!("CASE WHEN ({}) IS NOT NULL THEN CAST(({}) AS DOUBLE) END", crate::text::print(cond), crate::text::print(value)))?;
+                    f.name = ObjectName::from(vec![Ident::new("avg")]);
                     if let FunctionArguments::List(l) = &mut f.args {
                         l.args = vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(case))];
                     }
@@ -6877,5 +6926,22 @@ mod tests {
         assert!(kept.contains("list_transform(l, (x, i) -> list_transform(m, x -> x + i))"), "{kept}");
         assert!(lambdas("SELECT list_transform(l, x -> x + 1) FROM t").unwrap().to_string().contains("list_transform(l, x -> x + 1)"));
     }
-}
 
+    /// A BETWEEN's SYMMETRIC and a root's `|/` or `@` fire their passes where they are written, and nothing in a bulk INSERT's
+    /// strings: `'a@b'` and `'|/'` are values (the passes read no literal, `Pass::literals` false), and `@` is an operator only
+    /// before a space.
+    #[test]
+    fn between_and_roots_fire_where_written_and_nowhere_in_a_string() {
+        let passes = crate::passes::get();
+        let fires = |name: &str, sql: &str| {
+            let at = passes.all().iter().position(|p| p.name == name).expect(name);
+            passes.fired(sql).has(at)
+        };
+        assert!(fires("friendly.roots", "SELECT |/ 25.0, @ -5 + 2"));
+        assert!(fires("friendly.between", "SELECT 2 BETWEEN SYMMETRIC 3 AND 1"));
+        // (a long text is read in its shape, its strings' contents out of it: a bulk INSERT's strings fire nothing, as a short one's do not)
+        let long = format!("INSERT INTO t VALUES ('{}', 'a@b', '|/', 'x BETWEEN SYMMETRIC 1 AND 2')", "x ".repeat(crate::text::SHAPED));
+        // (in a statement's context, which keeps the shape: an unchecked build makes none outside one)
+        crate::context::sync_scope(|| assert!(!fires("friendly.roots", &long) && !fires("friendly.between", &long), "a bulk INSERT's strings fire nothing"));
+    }
+}

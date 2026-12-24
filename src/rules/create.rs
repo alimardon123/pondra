@@ -511,6 +511,21 @@ pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
     }
 }
 
+/// A declared column's type, `t`, refused where it is or holds a DECIMAL of a negative scale: no file has one. (A query's column of
+/// one is the whole number, `optimize::WholeLiterals`.)
+pub fn whole(t: &datafusion::arrow::datatypes::DataType) -> Result<()> {
+    let found = std::cell::Cell::new(None);
+    pondra_base::nested::holds(t, &|t| {
+        let whole = crate::type_names::whole_type(t);
+        let is = whole.is_some();
+        found.set(whole.map(|w| (t.clone(), w)));
+        is // (the first ends the look)
+    });
+    let Some((t, whole)) = found.take() else { return Ok(()) };
+    let (t, whole) = (crate::type_names::name(&t), crate::type_names::name(&whole));
+    Err(crate::codes::coded("0A000", format!("a column can't be {t}, which rounds to tens or more: declare it {whole}, and write round(x, n) to it with n below 0")))
+}
+
 /// The labels of an inline ENUM type (`ENUM('a', 'b')` written as a column's type), checked; None for any other type.
 pub fn enum_labels(t: &ast::DataType) -> Result<Option<Vec<String>>> {
     match t {
@@ -560,6 +575,22 @@ pub(crate) fn option_text(v: &ast::Expr) -> String {
         ast::Expr::Nested(e) => option_text(e),
         other => other.to_string().trim_matches('\'').to_string(),
     }
+}
+
+/// An option as it is written, `(name, value)`. A partition may be written as SQL (`partition_by = (days(ts), truncate(2, s))`),
+/// and is then read as `PARTITION BY`'s own fields are.
+pub(crate) fn option(key: &ast::Ident, value: &ast::Expr) -> (String, String) {
+    fn fields(v: &ast::Expr) -> String {
+        match v {
+            ast::Expr::Tuple(t) => t.iter().map(fields).collect::<Vec<_>>().join(", "),
+            ast::Expr::Nested(e) => fields(e),
+            ast::Expr::Value(_) => option_text(v),
+            e => crate::write::partition_text(e),
+        }
+    }
+    let key = key.value.to_lowercase();
+    let value = if key == "partition_by" { fields(value) } else { option_text(value) };
+    (key, value)
 }
 
 /// The WITH options a table takes.
@@ -781,7 +812,7 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         for o in o {
             if let ast::SqlOption::KeyValue { key, value } = o {
                 if key.value != CARRIED {
-                    opts.insert(key.value.to_lowercase(), option_text(value));
+                    opts.extend([option(key, value)]);
                 }
             }
         }
@@ -1323,7 +1354,7 @@ pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, St
     }
     let conditions = checks.iter().map(|(n, c)| (n, c)).chain(row_rules);
     for (n, c) in conditions {
-        if let Some(e) = crate::rules::not_a_row_rule(c) {
+        if let Some(e) = crate::rules::not_a_row_rule(c, "check constraint") {
             return Err(e.context(format!("CONSTRAINT {n}")));
         }
         crate::rules::fit::breaking(crate::defaults::base(), &empty, c).with_context(|| format!("CONSTRAINT {n} CHECK ({c})"))?;
@@ -1380,6 +1411,19 @@ mod tests {
     use crate::write::Stmt;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use std::sync::Arc;
+
+    /// `partition_by` in a table's own options is read as `PARTITION BY` is, quoted or not; any other option is its text.
+    #[test]
+    fn a_partition_option_is_read_as_its_clause() {
+        let said = |set: &str| match crate::write::parse(&format!("ALTER TABLE t SET ({set})")) {
+            Some(Stmt::SetOptions(_, options, _)) => options.into_iter().map(|(_, v)| v).collect::<Vec<_>>().join(" | "),
+            _ => panic!("not an ALTER TABLE … SET: {set}"),
+        };
+        assert_eq!(said("partition_by = (trunc(2, s), at::DATE, days(at), bucket(4, id), \"Reg ion\")"), "truncate(2, s), day(at), day(at), bucket(4, id), \"Reg ion\"");
+        assert_eq!(said("partition_by = trunc(2, s)"), "truncate(2, s)");
+        assert_eq!(said("partition_by = 'truncate(2, s), day(at)'"), "truncate(2, s), day(at)");
+        assert_eq!(said("partition_by = '', cluster_by = (a, b)"), " | a, b");
+    }
 
     /// The statement's CREATE TABLE, as a node parses it.
     fn create(sql: &str) -> ast::CreateTable {

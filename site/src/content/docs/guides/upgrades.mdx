@@ -23,27 +23,27 @@ one has moved on. [What stays stable](/pondra/reference/stability/) says what ev
 
 </Steps>
 
-## Upgrading to 0.80
+## Upgrading to 0.90
 
-0.80 is the release after 0.33: 0.34 was never published, so what it changed comes with 0.80. Its tests
-open a lake made by every release since 0.22, and upgrade a cluster of 0.33 nodes to 0.80 one node at a
+0.90 is the release after 0.33: 0.34 and 0.90 were never published, so what they changed comes with 0.90. Its tests
+open a lake made by every release since 0.22, and upgrade a cluster of 0.33 nodes to 0.90 one node at a
 time while it takes writes. What follows is what you may have to change.
 
-<Aside type="caution" title="Sign-in, from 0.80">
+<Aside type="caution" title="Sign-in, from 0.90">
 
 - **A node on the network with no token now asks everyone to sign in.** A node that listens beyond this
   machine (`--addr 0.0.0.0:8080`, a container, a server) used to answer anyone as an admin. Its leader
   now makes the lake's first user, `pondra`, before it serves, and prints its token once on its standard
   error; `pondra token --dir LAKE` makes another, with the node up or down. Before you upgrade such a
   cluster, give every node `--admin-token` (they all need the same one), or read the token from the new
-  leader's log. Run `pondra token` once a 0.80 node leads: a 0.33 leader can't record it.
+  leader's log. Run `pondra token` once a 0.90 node leads: a 0.33 leader can't record it.
 - **With an admin token and no `PONDRA_SECRET_KEY`, the admin token is the master key.** It seals the
   lake's own keys and its secrets, so every node needs the same admin token, as it already did to call
   the others. To change it, start the leader with the new one and the old one in
   `PONDRA_ADMIN_TOKEN_PREVIOUS`: it rewraps what the old one sealed.
 - **A node the shell or a `connect()` starts answers only that program**, a token or a signed-in user. Open
   its console from the link the shell prints.
-- **A lake whose nodes share a master key moves to format 3** as soon as every node runs 0.80: an admin
+- **A lake whose nodes share a master key moves to format 3** as soon as every node runs 0.90: an admin
   token, `PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND` or `PONDRA_SHARED_KEY_FILE` (which the Compose file
   sets). Its leader then seals the lake's own keys and makes them new, so everyone signed in to the
   console signs in again; tokens keep working. 0.33 refuses the lake from then on. A grant on another
@@ -119,6 +119,16 @@ time while it takes writes. What follows is what you may have to change.
   value like `01234` is text.
 - MySQL's codes in `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) now read
   as those databases read them. 0.33 answered both wrongly.
+- **Whole-number arithmetic refuses to overflow** (22003): `+`, `-`, `*` and `sum` of BIGINTs no longer wrap round.
+- **`FLOAT` is 8 bytes**, as in Postgres; `REAL` stays 4. Columns already made keep their type.
+- **A `TIMESTAMPTZ` is read and written in the session's time zone**, as in Postgres. A session that sets none is in
+  UTC, as before.
+- **A list, struct, map or timestamp cast to text** is written as DuckDB and Postgres write it.
+- **A `DECIMAL` quotient keeps 16 places**, rounded as Postgres rounds: `71/3.0` is `23.6666666666666667`, where it
+  was `23.6666`.
+- **`approx_percentile_cont` and `approx_median` are exact up to 1,024 values**, and `approx_distinct` counts with
+  another sketch, so its estimates differ from 0.33.0's by a percent or so (100,000 different numbers: 98,744, where
+  it was 99,917). Reading a view that keeps a percentile costs a little more than reading a count.
 
 ### Transactions, errors and grants
 
@@ -149,6 +159,22 @@ time while it takes writes. What follows is what you may have to change.
   `local()` takes `timeout` in seconds.
 - `EXECUTE TASK` runs the task it names, even when suspended, and the tasks after it that aren't. A scheduled run still skips a suspended
   task and what follows it.
+
+### Views, files and settings
+
+- **A new table's Parquet files are ZSTD**, about a quarter smaller than LZ4's. `PONDRA_CODEC=lz4` keeps LZ4.
+- **A file's whole numbers are packed as distances** (`DELTA_BINARY_PACKED`) where that is smaller. Iceberg's Spark
+  runtimes before 1.10 refuse such a file and name the setting that reads it.
+- **A materialized view whose query has a subquery, made before 0.90.0**, follows the tables in it only once you make
+  it again with `CREATE OR REPLACE`.
+- **Materialized view options `window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`, `lag` and `expect` are
+  refused by name**: a window is the query's `GROUP BY`, `SCHEDULE` says when, and `EXPECT` is a clause.
+  `pondra.expectations` is `pondra.checks`.
+- **A table keeps its past for 7 days**, where it was a day (`retention`).
+- **Some settings have new names** (`PONDRA_CACHE_MB` is `PONDRA_MEMORY_CACHE_MB`); an old name is refused and names
+  the new one.
+- **A lake moves to format 38** by itself once every node runs 0.90.0. 0.33.0 refuses it from then on, so keep a copy
+  of the lake if you may need to go back.
 
 ### Memory, disks and metrics
 
@@ -193,7 +219,7 @@ def stats(port):
 ```
 
 ```text
-[('leader', '0.80.0', 1), ('follower', '0.80.0', 1)]
+[('leader', '0.90.0', 1), ('follower', '0.90.0', 1)]
 ```
 
 ```python
@@ -201,7 +227,7 @@ stats(8091)["releases"]
 ```
 
 ```text
-{'127.0.0.1:8091': '0.80.0', '127.0.0.1:8092': '0.80.0'}
+{'127.0.0.1:8091': '0.90.0', '127.0.0.1:8092': '0.90.0'}
 ```
 
 ## Stop a node without dropping work
@@ -325,19 +351,19 @@ A new release replaces the binary. The lake stays where it is, and the node open
 
 | Installed with | Upgrade | Stay on one release |
 |---|---|---|
-| pip | `pip install -U pondra` | `pip install 'pondra==0.80.*'` |
-| npm | `npm install pondra@latest` | `npm install pondra@0.80` |
-| the one-line installer | run it again | set `PONDRA_VERSION=0.80.0` before it (PowerShell: `$env:PONDRA_VERSION = "0.80.0"`) |
-| a container | run the new release's tag, `ghcr.io/alimardon123/pondra:0.80.0` | name a tag, never `latest`, for a server |
-| Helm | `helm upgrade pondra oci://ghcr.io/alimardon123/charts/pondra --reuse-values --set image.tag=0.80.0` | `image.tag` |
+| pip | `pip install -U pondra` | `pip install 'pondra==0.90.*'` |
+| npm | `npm install pondra@latest` | `npm install pondra@0.90` |
+| the one-line installer | run it again | set `PONDRA_VERSION=0.90.0` before it (PowerShell: `$env:PONDRA_VERSION = "0.90.0"`) |
+| a container | run the new release's tag, `ghcr.io/alimardon123/pondra:0.90.0` | name a tag, never `latest`, for a server |
+| Helm | `helm upgrade pondra oci://ghcr.io/alimardon123/charts/pondra --reuse-values --set image.tag=0.90.0` | `image.tag` |
 | `pondra server` | upgrade the binary with pip or the installer, then restart the service (below) | keep that binary as it is |
 
 The images and the chart are not in GitHub's registry yet: build the image as the
 [deploy guide](/pondra/guides/deploy/) says, and use your own tag.
 
-A release candidate, such as 0.80.0-rc.1, comes only when you ask for it: `pip install --pre pondra` (or
-`'pondra==0.80.0rc1'`), `npm install pondra@next`, `PONDRA_VERSION=0.80.0-rc.1` before the installer, or the
-image tag `0.80.0-rc.1`. The installers, `pip install -U`, `npm install pondra@latest` and the image's
+A release candidate, such as 0.90.0-rc.1, comes only when you ask for it: `pip install --pre pondra` (or
+`'pondra==0.90.0rc1'`), `npm install pondra@next`, `PONDRA_VERSION=0.90.0-rc.1` before the installer, or the
+image tag `0.90.0-rc.1`. The installers, `pip install -U`, `npm install pondra@latest` and the image's
 `latest` stay on the release.
 
 - **Helm** replaces one pod at a time, and each node drains before it stops: the rolling upgrade
@@ -367,11 +393,11 @@ can't read. Until something moves it, the release before still opens it.
 |---|---|---|
 | 1 | 0.32 | every lake, as soon as a release that knows formats opens it |
 | 2 | 0.33 | a materialized view that works its answers out as it is read (`avg`, `stddev`, `HAVING`, …) |
-| 3 | 0.80 | a lake's own keys sealed by a master key every node shares (`PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND`, or the admin token when neither is set): from the first write in a lake the release makes, otherwise by its leader once every node knows format 3 |
-| 4 | 0.80 | a grant on another database (`GRANT … ON DATABASE`, `GRANT CLONE ON DATABASE`), which a node of 0.33 can't read: made only once every node knows format 4 |
-| 5 | 0.80 | an identity provider (`CREATE IDENTITY PROVIDER`), which an older node would ignore: made only once every node knows format 5 |
-| 6 to 16 | the next release | 6 to 8 (a table's files with their column ranges, typed) by themselves once every node knows them; 9 to 16 by what first needs each; all of them with 17 |
-| 17 | the next release | **every lake, by itself**, seconds after every node knows format 17: each table's record tells which files each of its versions held. It takes the lake past 6 to 16 as well, so a release before it refuses the lake from then on: keep a copy of the lake before you upgrade if you may want to go back |
+| 3 | 0.90 | a lake's own keys sealed by a master key every node shares (`PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND`, or the admin token when neither is set): from the first write in a lake the release makes, otherwise by its leader once every node knows format 3 |
+| 4 | 0.90 | a grant on another database (`GRANT … ON DATABASE`, `GRANT CLONE ON DATABASE`), which a node of 0.33 can't read: made only once every node knows format 4 |
+| 5 | 0.90 | an identity provider (`CREATE IDENTITY PROVIDER`), which an older node would ignore: made only once every node knows format 5 |
+| 6 to 16 | 0.90 | 6 to 8 (a table's files with their column ranges, typed) by themselves once every node knows them; 9 to 16 by what first needs each; all of them with 17 |
+| 17 | 0.90 | **every lake, by itself**, seconds after every node knows format 17: each table's record tells which files each of its versions held. It takes the lake past 6 to 16 as well, so a release before it refuses the lake from then on: keep a copy of the lake before you upgrade if you may want to go back |
 
 An older release refuses a newer lake by name, before it reads anything. The message has this shape,
 with the lake, its format and the release that wrote it filled in:

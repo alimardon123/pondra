@@ -123,8 +123,10 @@ pub async fn over_http(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
 
 /// A session for a query a write runs itself (an INSERT's or a CREATE TABLE AS's source, the rows an UPDATE, a DELETE or a
 /// MERGE reads), `query::session_for`'s, with Postgres's catalog and its functions where the query reads them
-/// (`of_write`), as a SELECT's has them: `INSERT INTO t SELECT 's'::regclass::oid`, `UPDATE t SET o = 's'::regclass`.
+/// (`of_write`), as a SELECT's has them: `INSERT INTO t SELECT 's'::regclass::oid`, `UPDATE t SET o = 's'::regclass`. The
+/// statement's record names the version it reads (`pondra.history`, and `pondra.lineage` beside the tables it read).
 pub(crate) async fn session_for_write(lake: &Lake, sql: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<SessionContext> {
+    crate::history::read_at(upto.unwrap_or_else(|| lake.visible()));
     session_with(lake, sql, upto, scope, of_write(sql)).await
 }
 

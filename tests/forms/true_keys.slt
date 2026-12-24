@@ -5,6 +5,11 @@
 statement ok
 CREATE TABLE tk_c (id INT PRIMARY KEY, name TEXT)
 
+# (a table's key is told wherever its rows lie: none yet, in the log, in files, in both)
+query ITI
+SELECT c.id, c.name, count(*) AS n FROM tk_c c GROUP BY c.id
+----
+
 statement ok
 INSERT INTO tk_c VALUES (1, 'x'), (2, 'y'), (3, 'x')
 
@@ -482,3 +487,74 @@ NULL 3
 
 statement ok
 DROP TABLE gsm
+
+statement ok
+CREATE TABLE tk_f (a INT, "B" TEXT, c INT, d INT, PRIMARY KEY (c, "B"))
+
+statement ok
+INSERT INTO tk_f VALUES (1, 'x', 1, 10), (2, 'y', 1, 20), (3, 'x', 2, 30)
+
+statement ok
+CHECKPOINT
+
+query ITII
+SELECT a, f."B", c, count(*) AS n FROM tk_f f GROUP BY c, "B" ORDER BY a
+----
+1 x 1 1
+2 y 1 1
+3 x 2 1
+
+statement error 42803
+SELECT a, count(*) FROM tk_f GROUP BY c
+
+statement ok
+INSERT INTO tk_f VALUES (4, 'z', 2, 40)
+
+query III
+SELECT a, sum(d), count(*) AS n FROM tk_f GROUP BY c, "B" HAVING d > 10 ORDER BY a
+----
+2 20 1
+3 30 1
+4 40 1
+
+query ITII
+SELECT * FROM tk_f GROUP BY c, "B" ORDER BY a DESC LIMIT 2
+----
+4 z 2 40
+3 x 2 30
+
+# (each side of a join by its own key, the right one's NULLs of a LEFT JOIN one group; a view, a subquery and an INSERT)
+query ITI
+SELECT f.a, c.name, count(*) AS n FROM tk_f f LEFT JOIN tk_c c ON c.id = f.a GROUP BY f.c, f."B", c.id ORDER BY f.a
+----
+1 x 1
+2 y 1
+3 x 1
+4 NULL 1
+
+query TI
+SELECT q.name, q.n FROM (SELECT c.name, count(*) AS n FROM tk_c c JOIN tk_f f ON f.c = c.id GROUP BY c.id) q ORDER BY 1
+----
+x 2
+y 2
+
+# (a WITH of the table's name isn't the table, and tells no key)
+statement error 42803
+WITH tk_f AS (SELECT 1 AS c, 'x' AS "B", 2 AS a UNION ALL SELECT 1, 'x', 3) SELECT a, count(*) FROM tk_f GROUP BY c, "B"
+
+statement ok
+ALTER TABLE tk_f RENAME COLUMN c TO k
+
+statement ok
+ALTER TABLE tk_f DROP COLUMN d
+
+query II
+SELECT a, count(*) AS n FROM tk_f GROUP BY k, "B" ORDER BY a
+----
+1 1
+2 1
+3 1
+4 1
+
+statement ok
+DROP TABLE tk_f

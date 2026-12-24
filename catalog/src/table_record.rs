@@ -51,7 +51,8 @@ pub struct Table {
     pub planned_expect: PlannedRules,
     /// The FOREIGN KEYs checked on writes (`rules::links`).
     pub links: Vec<Link>,
-    /// The last ADD COLUMN that gave the rows there a value (`TableMeta::filled`): rows shaped before it lack that column.
+    /// The last ADD COLUMN (or ALTER COLUMN … TYPE written again) that gave the rows there a value (`TableMeta::filled`): rows
+    /// shaped before it lack that column, or hold the column's old type.
     pub filled: Option<String>,
     /// The last enforced FOREIGN KEY that names it (`TableMeta::kept_for`).
     pub kept_for: Option<String>,

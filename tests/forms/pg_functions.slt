@@ -353,3 +353,58 @@ SELECT abs('2'), abs(2)
 ----
 2 2
 
+
+# quote_literal and quote_nullable quote a boolean as true or false (Postgres's words), where format and concat_ws write t and f.
+query TTTTT
+SELECT quote_literal(true), quote_literal(false), quote_nullable(false), quote_nullable(CAST(NULL AS BOOLEAN)) = 'NULL', quote_literal(CAST(NULL AS BOOLEAN)) IS NULL
+----
+'true' 'false' 'false' true true
+
+# trunc of a DECIMAL with its places a column, as round's: each row cut at its own places, at the DECIMAL's scale (1.2000 and
+# 1.2300, read as DOUBLEs here, which print 1.2 and 1.23); a negative place cuts whole digits, a NULL place is a NULL
+query T
+SELECT CAST(CAST(trunc(1.2345, n) AS DOUBLE) AS VARCHAR) FROM (VALUES (1), (2)) t(n) ORDER BY n
+----
+1.2
+1.23
+
+query T
+SELECT CAST(trunc(1234.5, n) AS VARCHAR) FROM (VALUES (-2), (0), (9), (NULL::INT)) t(n) ORDER BY n
+----
+1200.0
+1234.0
+1234.5
+NULL
+
+# a constant's places keep their own scale and code: 1200, and -1.29 (the cut of -1.299 to 2 places, toward zero)
+query TT
+SELECT CAST(trunc(1234.5, -2) AS VARCHAR), CAST(trunc(-1.299, 2) AS VARCHAR)
+----
+1200 -1.29
+
+# a whole number or a text cast to a DECIMAL of negative scale rounds half away from zero, as a decimal does (Postgres's answers):
+# 5 to 10, 14 to 10, 15 to 20, -15 to -20, '155' to 160, '154.5' to 150
+query IIIIII
+SELECT CAST(CAST(5 AS DECIMAL(20,-1)) AS BIGINT), CAST(CAST(14 AS DECIMAL(3,-1)) AS BIGINT), CAST(CAST(15 AS DECIMAL(3,-1)) AS BIGINT), CAST(CAST(-15 AS DECIMAL(3,-1)) AS BIGINT), CAST(CAST('155' AS NUMERIC(5,-1)) AS BIGINT), CAST(CAST('154.5' AS NUMERIC(5,-1)) AS BIGINT)
+----
+10 10 20 -20 160 150
+
+# a column of whole numbers, and a column of texts, cast the same way (a NULL stays one)
+query I
+SELECT CAST(CAST(x AS DECIMAL(3,-1)) AS BIGINT) FROM (VALUES (14), (15), (-15), (NULL::INT)) t(x) ORDER BY x
+----
+-20
+10
+20
+NULL
+
+query I
+SELECT CAST(CAST(s AS NUMERIC(5,-1)) AS BIGINT) FROM (VALUES ('155'), ('154.5'), ('-15')) t(s) ORDER BY s
+----
+-20
+150
+160
+
+# (the refusal of a literal too big for its DECIMAL, 99995 in DECIMAL(4,-1), is 22003)
+statement error 22003
+SELECT CAST(99995 AS DECIMAL(4,-1))
