@@ -361,32 +361,29 @@ pub(crate) fn refusal(pool: &dyn MemoryPool, whole: bool) -> DataFusionError {
     }
 }
 
-/// The memory of a window's step that keeps rows from batch to batch. It counts what is held past two batches: no step of
-/// DataFusion's counts the batches in its hand, and one that takes part in the pool takes a share from the sort below it, whose merge
-/// then runs out of room (a lead over 700,000 rows was refused at 200 MB). So it takes part once it holds more.
+/// The memory of a window's step. It takes part in the pool from its start, whatever it holds: a sort alone in the pool fills it, and
+/// then its own merge finds no room (a `row_number()` over a million rows was refused under a user's 16 MB). It counts what is held
+/// past two batches: no step of DataFusion's counts those in its hand, and beside a sort's merge there may be no room for them (a lead
+/// over 700,000 rows was refused at 200 MB).
 pub(crate) struct Room {
-    name: String,
     pool: Arc<dyn MemoryPool>,
     whole: bool,
     hand: usize,
-    taken: Option<MemoryReservation>,
+    taken: MemoryReservation,
 }
 
 impl Room {
     /// For the step `name`, over whole partitions or not (`refusal`).
-    pub(crate) fn new(name: String, pool: &Arc<dyn MemoryPool>, whole: bool) -> Self { Room { name, pool: Arc::clone(pool), whole, hand: 0, taken: None } }
+    pub(crate) fn new(name: String, pool: &Arc<dyn MemoryPool>, whole: bool) -> Self {
+        Room { pool: Arc::clone(pool), whole, hand: 0, taken: MemoryConsumer::new(name).with_can_spill(true).register(pool) }
+    }
 
     /// A batch of so many bytes came in.
     pub(crate) fn came(&mut self, bytes: usize) { self.hand = self.hand.max(2 * bytes); }
 
     /// The step holds so many bytes now: refused where the pool has no room for them.
-    pub(crate) fn hold(&mut self, bytes: usize) -> Result<()> {
-        let more = bytes.saturating_sub(self.hand);
-        if more == 0 && self.taken.is_none() {
-            return Ok(());
-        }
-        let taken = self.taken.get_or_insert_with(|| MemoryConsumer::new(self.name.clone()).with_can_spill(true).register(&self.pool));
-        taken.try_resize(more).map_err(|_| refusal(self.pool.as_ref(), self.whole))
+    pub(crate) fn hold(&self, bytes: usize) -> Result<()> {
+        self.taken.try_resize(bytes.saturating_sub(self.hand)).map_err(|_| refusal(self.pool.as_ref(), self.whole))
     }
 }
 
