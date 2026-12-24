@@ -2702,7 +2702,7 @@ mod store {
         assert!(writer.cat.snapshot(7).await?, "the leader's first");
         assert!(!writer.cat.snapshot(7).await?, "nothing changed since");
         let store = writer.store.clone();
-        let opened = || crate::kv::snapshot::opened(&store);
+        let opened = || crate::kv::snapshot::opened(&store, false, None);
         let all = || b"".to_vec()..vec![0xff];
         let whole = writer.cat.kv.scan_whole(all()).await?;
         assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));

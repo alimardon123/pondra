@@ -29,7 +29,7 @@ impl From<slatedb::Error> for Error {
 /// SlateDB, as the catalog's stores name it (`kv::STORES`). Its fenced writer's error says it
 /// "detected newer DB client".
 mod log_writer;
-mod log_reader;
+pub(in crate::kv) mod log_reader;
 #[cfg(test)]
 pub(crate) use log_writer::FOLD; // (the log's fold, named by the tests of the catalog's log)
 
@@ -41,10 +41,11 @@ fn open_writer(store: Store, lake: String, cache_dir: Option<PathBuf>, local: bo
 
 fn open_reader(store: Store, streamed: bool, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> BoxFuture<'static, Result<Arc<dyn Kv>, Error>> {
     Box::pin(async move {
-        // (a reader of one view, which never polls, reads the catalog's snapshot and the log after it: three requests, and
-        // one a log file since, where SlateDB's open is about 25, mostly one after another)
-        if !streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
-            if let Some(kv) = super::snapshot::opened(&store).await {
+        // (a reader of one view, which never polls, or a streamed guest, which follows the log from here (`Catalog::follow`), reads
+        // the catalog's snapshot and the log after it: three requests, and one a log file since, where SlateDB's open is about 25,
+        // mostly one after another)
+        if poll >= crate::store::READER_ONE_SNAPSHOT {
+            if let Some(kv) = super::snapshot::opened(&store, folder, cache_dir.clone()).await {
                 return Ok(kv);
             }
         }
@@ -54,6 +55,11 @@ fn open_reader(store: Store, streamed: bool, folder: bool, cache_dir: Option<Pat
                 return Ok(kv);
             }
         }
+        // (a streamed one that falls back to SlateDB's reader polls the bucket as a streamed follower does, not once)
+        let poll = match streamed && poll >= crate::store::READER_ONE_SNAPSHOT {
+            true => crate::store::READER_POLL,
+            false => poll,
+        };
         Ok(Arc::new(Reader::open(store, streamed, cache_dir, poll).await?) as Arc<dyn Kv>)
     })
 }
@@ -488,7 +494,8 @@ impl Kv for Writer {
 
     async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> {
         // (a log that ends with this writer's fence, an empty file, gets the last commit's record again, as it is: the next one-off writer
-        // goes on from the log's last commit (`log_writer`'s seed), and the collector takes all before the fence)
+        // goes on from the log's last commit (`log_writer`'s seed), and the collector takes all before the fence. The caller holds the
+        // commit turn, so no commit lands between the read and the write, for the old record to go over)
         if self.wal.put.last() == self.fence {
             if let Some(record) = self.get("c", false).await? {
                 self.write(&[("c".to_string(), record)], &[]).await?;
@@ -548,12 +555,17 @@ impl Kv for Reader {
         }
     }
 
+    fn poll(&self, _every: Duration) -> bool {
+        // (a streamed view polls the bucket for each manifest since its open, at the interval it was opened with: `open`)
+        self.streamed
+    }
+
     async fn ahead(&self) -> Result<(), Error> {
         // (a view that reads the log has what the bucket has: nothing to move to)
         if !self.streamed {
             return Ok(());
         }
-        let Some(all) = super::snapshot::opened(&self.wal.store).await else { return Ok(()) };
+        let Some(all) = super::snapshot::opened(&self.wal.store, false, None).await else { return Ok(()) };
         let c = commit_of(all.get("c", false).await?)?;
         let mut ahead = self.ahead.lock().unwrap();
         if ahead.as_ref().is_none_or(|(held, _)| *held < c) {
@@ -1851,7 +1863,7 @@ mod tests {
             w.snapshot(c, 1).await?.expect("a snapshot").await?;
         }
         assert_eq!(snapshots_by_mark(&store).await?.len(), 2, "the newest two are kept");
-        let (all, read) = (b"".to_vec()..vec![0xff], snapshot::opened(&store).await.expect("the newest, and the log after it"));
+        let (all, read) = (b"".to_vec()..vec![0xff], snapshot::opened(&store, false, None).await.expect("the newest, and the log after it"));
         assert_eq!(read.scan_whole(all.clone()).await?, w.scan_whole(all).await?, "the whole catalog at the end");
         Ok(())
     }
@@ -1876,7 +1888,7 @@ mod tests {
             let newest = snapshots_by_mark(&store).await?.pop().expect("the second's").0;
             assert_eq!(late.await.is_err(), unwritten, "a commit that isn't in the log is in no snapshot");
             assert_eq!(snapshots_by_mark(&store).await?.pop().map(|(mark, _)| mark), Some(newest), "the second leader's is the newest still");
-            let read = snapshot::opened(&store).await.expect("the second's");
+            let read = snapshot::opened(&store, false, None).await.expect("the second's");
             assert_eq!(read.get("c", false).await?, Some(Bytes::from_static(b"2")));
             second.write(&one("c", 3), &[]).await?.durable().await?;
             second.snapshot(3, 2).await?.expect("a snapshot").await?;
@@ -1940,8 +1952,8 @@ mod tests {
         (0..size).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
     }
 
-    /// A log of `files` commits of `size` bytes each, none of them folded into the store: written by a writer that is left open, since
-    /// its close would flush the log into the store. The next open of the lake fences that writer out and replays the log. Its model.
+    /// A log of `files` commits of `size` bytes each, none of them folded into the store: written by a writer that is left open, as
+    /// one that crashed. The next open of the lake fences that writer out and replays the log. Its model.
     async fn unfolded_log(store: &Store, files: u64, size: usize) -> anyhow::Result<BTreeMap<String, Bytes>> {
         let w = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
         let mut want = BTreeMap::new();

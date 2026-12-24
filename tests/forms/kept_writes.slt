@@ -1,0 +1,910 @@
+# An UPDATE, DELETE or INSERT … VALUES kept by its text with the literals taken out: the next statement of the same text with
+# other values is worked out from its own values, not from the first one's. Each group runs one statement, then the same text
+# with other values two to four times, and reads the rows after a few. Each answer is Postgres 16's (form-parity).
+
+# 1. One column of each form, SET to a literal by key, then to others of the same form.
+statement ok
+CREATE TABLE kw (id INT PRIMARY KEY, i INT, b BIGINT, sm SMALLINT, nu NUMERIC(10, 2), re REAL, db DOUBLE PRECISION, tx TEXT, vc VARCHAR(5), bo BOOLEAN, dt DATE, ts TIMESTAMP, tz TIMESTAMPTZ, uu UUID, js JSONB)
+
+statement ok
+INSERT INTO kw VALUES (1, 1, 1, 1, 1.5, 1.5, 1.5, 'a', 'a', true, '2026-01-01', '2026-01-01 00:00:00', '2026-01-01 00:00:00+00', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"k": 1}'), (2, 2, 2, 2, 2.25, 2.25, 2.25, 'b', 'b', false, '2026-02-02', '2026-02-02 02:02:02', '2026-02-02 02:02:02+00', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', '[1, 2]'), (3, 3, 3, 3, 3.5, 3.5, 3.5, 'c', 'c', NULL, '2026-03-03', '2026-03-03 03:03:03', '2026-03-03 03:03:03+00', NULL, NULL)
+
+statement count 1
+UPDATE kw SET i = 0 WHERE id = 1
+
+statement count 1
+UPDATE kw SET i = 007 WHERE id = 2
+
+statement count 1
+UPDATE kw SET i = -5 WHERE id = 3
+
+statement count 1
+UPDATE kw SET b = -9000000000 WHERE id = 1
+
+statement count 1
+UPDATE kw SET b = 7 WHERE id = 2
+
+statement count 1
+UPDATE kw SET b = 0 WHERE id = 3
+
+statement count 1
+UPDATE kw SET sm = 007 WHERE id = 1
+
+statement count 1
+UPDATE kw SET sm = -32768 WHERE id = 2
+
+statement count 1
+UPDATE kw SET sm = 0 WHERE id = 3
+
+statement count 1
+UPDATE kw SET nu = 0 WHERE id = 1
+
+statement count 1
+UPDATE kw SET nu = 007.10 WHERE id = 2
+
+statement count 1
+UPDATE kw SET nu = -1.25 WHERE id = 3
+
+statement count 1
+UPDATE kw SET re = 7 WHERE id = 1
+
+statement count 1
+UPDATE kw SET re = -2.5 WHERE id = 2
+
+statement count 1
+UPDATE kw SET re = 1e2 WHERE id = 3
+
+statement count 1
+UPDATE kw SET db = 0 WHERE id = 1
+
+statement count 1
+UPDATE kw SET db = -0.125 WHERE id = 2
+
+statement count 1
+UPDATE kw SET db = 007 WHERE id = 3
+
+query IIIITTTTTTTTTTT
+SELECT id, i, b, sm, nu::numeric(20,4)::text, re::numeric(20,4)::text, db::numeric(20,4)::text, '[' || tx || ']', '[' || vc || ']', bo, dt::text, ts::text, (tz AT TIME ZONE 'UTC')::text, uu::text, js::text FROM kw ORDER BY id
+----
+1 0 -9000000000 7 0.0000 7.0000 0.0000 [a] [a] true 2026-01-01 2026-01-01 00:00:00 2026-01-01 00:00:00 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"k": 1}
+2 7 7 -32768 7.1000 -2.5000 -0.1250 [b] [b] false 2026-02-02 2026-02-02 02:02:02 2026-02-02 02:02:02 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12 [1, 2]
+3 -5 0 0 -1.2500 100.0000 7.0000 [c] [c] NULL 2026-03-03 2026-03-03 03:03:03 2026-03-03 03:03:03 NULL NULL
+
+statement count 1
+UPDATE kw SET tx = '' WHERE id = 1
+
+statement count 1
+UPDATE kw SET tx = ' ' WHERE id = 2
+
+statement count 1
+UPDATE kw SET tx = 'a, b' WHERE id = 3
+
+statement count 1
+UPDATE kw SET tx = '-- c' WHERE id = 1
+
+statement count 1
+UPDATE kw SET vc = 'é' WHERE id = 1
+
+statement count 1
+UPDATE kw SET vc = ';' WHERE id = 2
+
+statement count 1
+UPDATE kw SET vc = NULL WHERE id = 3
+
+statement count 1
+UPDATE kw SET bo = true WHERE id = 2
+
+statement count 1
+UPDATE kw SET bo = false WHERE id = 1
+
+statement count 1
+UPDATE kw SET bo = NULL WHERE id = 3
+
+statement count 1
+UPDATE kw SET dt = '2026-02-28' WHERE id = 1
+
+statement count 1
+UPDATE kw SET dt = '1999-12-31' WHERE id = 2
+
+statement count 1
+UPDATE kw SET dt = NULL WHERE id = 3
+
+statement count 1
+UPDATE kw SET ts = '2026-01-02 03:04:05' WHERE id = 1
+
+statement count 1
+UPDATE kw SET ts = '2026-01-02T03:04:05' WHERE id = 2
+
+statement count 1
+UPDATE kw SET ts = NULL WHERE id = 3
+
+statement count 1
+UPDATE kw SET tz = '2026-01-02 03:04:05+02' WHERE id = 1
+
+statement count 1
+UPDATE kw SET tz = '2026-01-02 03:04:05Z' WHERE id = 2
+
+statement count 1
+UPDATE kw SET tz = NULL WHERE id = 3
+
+statement count 1
+UPDATE kw SET uu = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13' WHERE id = 1
+
+statement count 1
+UPDATE kw SET uu = '00000000-0000-0000-0000-000000000000' WHERE id = 2
+
+statement count 1
+UPDATE kw SET uu = NULL WHERE id = 3
+
+statement count 1
+UPDATE kw SET js = '{"a": [1, "x, y"]}' WHERE id = 1
+
+statement count 1
+UPDATE kw SET js = '[]' WHERE id = 2
+
+statement count 1
+UPDATE kw SET js = NULL WHERE id = 3
+
+query IIIITTTTTTTTTTT
+SELECT id, i, b, sm, nu::numeric(20,4)::text, re::numeric(20,4)::text, db::numeric(20,4)::text, '[' || tx || ']', '[' || vc || ']', bo, dt::text, ts::text, (tz AT TIME ZONE 'UTC')::text, uu::text, js::text FROM kw ORDER BY id
+----
+1 0 -9000000000 7 0.0000 7.0000 0.0000 [-- c] [é] false 2026-02-28 2026-01-02 03:04:05 2026-01-02 01:04:05 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13 {"a": [1, "x, y"]}
+2 7 7 -32768 7.1000 -2.5000 -0.1250 [ ] [;] true 1999-12-31 2026-01-02 03:04:05 2026-01-02 03:04:05 00000000-0000-0000-0000-000000000000 []
+3 -5 0 0 -1.2500 100.0000 7.0000 [a, b] NULL NULL NULL NULL NULL NULL NULL
+
+# 2. The same form with values that must not go the same way.
+statement ok
+CREATE TABLE kw2 (id INT PRIMARY KEY, uu UUID, js JSONB, tx TEXT, ni INT)
+
+statement ok
+INSERT INTO kw2 VALUES (1, NULL, NULL, 'x', 1), (2, NULL, NULL, 'y', 2), (3, NULL, NULL, NULL, NULL)
+
+# a uuid in upper case, and in braces, after a plain one
+statement count 1
+UPDATE kw2 SET uu = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHERE id = 1
+
+statement count 1
+UPDATE kw2 SET uu = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' WHERE id = 2
+
+statement count 1
+UPDATE kw2 SET uu = '{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12}' WHERE id = 1
+
+# a JSON document after a plain JSON string or number
+statement count 1
+UPDATE kw2 SET js = '"plain"' WHERE id = 1
+
+statement count 1
+UPDATE kw2 SET js = '{"a": 1}' WHERE id = 2
+
+statement count 1
+UPDATE kw2 SET js = '7' WHERE id = 3
+
+statement count 1
+UPDATE kw2 SET js = '1e2' WHERE id = 1
+
+query ITT
+SELECT id, uu::text, js::text FROM kw2 ORDER BY id
+----
+1 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12 100
+2 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 1}
+3 NULL 7
+
+# '1e2' for TEXT and for jsonb, after plain text
+statement count 1
+UPDATE kw2 SET tx = 'abc' WHERE id = 1
+
+statement count 1
+UPDATE kw2 SET tx = '1e2' WHERE id = 2
+
+statement count 1
+UPDATE kw2 SET tx = 'plain' WHERE id = 3
+
+# a string with '' (an escaped quote) after one without
+statement count 1
+UPDATE kw2 SET tx = 'it''s' WHERE id = 2
+
+statement count 1
+UPDATE kw2 SET tx = '''' WHERE id = 3
+
+# a text of digits for a TEXT column, and for an INT column
+statement count 1
+UPDATE kw2 SET tx = '5' WHERE id = 1
+
+statement count 1
+UPDATE kw2 SET tx = '42' WHERE id = 3
+
+statement count 1
+UPDATE kw2 SET ni = '5' WHERE id = 2
+
+query ITTI
+SELECT id, uu::text, js::text, '[' || tx || ']', ni FROM kw2 ORDER BY id
+----
+1 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12 100 [5] 1
+2 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 1} [it's] 5
+3 NULL 7 [42] NULL
+
+# 3. Sums: the form n = n + 5, then + -3, - 4, n * 2, n = n - m, (n + 1) * 2 and -n, for INT (the whole list) and for BIGINT,
+# SMALLINT, NUMERIC and DOUBLE (the first four); a row whose n is NULL; an overflow after one that didn't, and the row unchanged
+# after it.
+statement ok
+CREATE TABLE kw3 (id INT PRIMARY KEY, i INT, i2 INT, b BIGINT, b2 BIGINT, sm SMALLINT, sm2 SMALLINT, nu NUMERIC(10, 2), nu2 NUMERIC(10, 2), db DOUBLE PRECISION, db2 DOUBLE PRECISION)
+
+statement ok
+INSERT INTO kw3 VALUES (1, 10, 3, 10000000000, 3, 10, 3, 10.25, 3.5, 10.5, 3.5), (2, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1), (3, 2147483647, 1, 1, 1, 1, 1, 1, 1, 1, 1), (4, NULL, 1, NULL, 1, NULL, 1, NULL, 1, NULL, 1)
+
+statement count 1
+UPDATE kw3 SET i = i + 5 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET i = i + -3 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET i = i - 4 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET i = i * 2 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET i = i - i2 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET i = (i + 1) * 2 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET i = -i WHERE id = 1
+
+query II
+SELECT id, i FROM kw3 ORDER BY id
+----
+1 -28
+2 5
+3 2147483647
+4 NULL
+
+statement count 1
+UPDATE kw3 SET b = b + 5 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET b = b + -3 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET b = b - 4 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET b = b - b2 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET sm = sm + 5 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET sm = sm + -3 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET sm = sm - 4 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET sm = sm - sm2 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET nu = nu + 5 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET nu = nu + -3 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET nu = nu - 4 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET nu = nu - nu2 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET db = db + 5 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET db = db + -3 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET db = db - 4 WHERE id = 1
+
+statement count 1
+UPDATE kw3 SET db = db - db2 WHERE id = 1
+
+query IIIITT
+SELECT id, i, b, sm, nu::numeric(20,4)::text, db::numeric(20,4)::text FROM kw3 ORDER BY id
+----
+1 -28 9999999995 5 4.7500 5.0000
+2 5 1 1 1.0000 1.0000
+3 2147483647 1 1 1.0000 1.0000
+4 NULL NULL NULL NULL NULL
+
+# a row whose n is NULL stays NULL
+statement count 1
+UPDATE kw3 SET i = i + 5 WHERE id = 4
+
+statement count 1
+UPDATE kw3 SET nu = nu + 5 WHERE id = 4
+
+# an overflow after one that didn't; the row is unchanged after it, then a good one again
+statement count 1
+UPDATE kw3 SET i = i + 1 WHERE id = 2
+
+statement error 22003
+UPDATE kw3 SET i = i + 1 WHERE id = 3
+
+query II
+SELECT id, i FROM kw3 WHERE id IN (2, 3) ORDER BY id
+----
+2 6
+3 2147483647
+
+statement count 1
+UPDATE kw3 SET i = i + 1 WHERE id = 2
+
+query II
+SELECT id, i FROM kw3 ORDER BY id
+----
+1 -28
+2 7
+3 2147483647
+4 NULL
+
+# 4. A value the column refuses, after one it takes, of the same form; each followed by a good one.
+statement ok
+CREATE TABLE kw4 (id INT PRIMARY KEY, vc VARCHAR(5), i INT, nn INT NOT NULL, ck INT CHECK (ck > 0))
+
+statement ok
+INSERT INTO kw4 VALUES (1, 'a', 1, 1, 1), (2, 'b', 2, 2, 2)
+
+# VARCHAR(5) too long: 22001
+statement count 1
+UPDATE kw4 SET vc = 'abc' WHERE id = 1
+
+statement error 22001
+UPDATE kw4 SET vc = 'abcdef' WHERE id = 1
+
+statement count 1
+UPDATE kw4 SET vc = 'abcde' WHERE id = 1
+
+# 'x' for an INT column: 22P02
+statement count 1
+UPDATE kw4 SET i = 5 WHERE id = 1
+
+statement error 22P02
+UPDATE kw4 SET i = 'x' WHERE id = 1
+
+statement count 1
+UPDATE kw4 SET i = 6 WHERE id = 1
+
+# a NULL for a NOT NULL column: 23502
+statement count 1
+UPDATE kw4 SET nn = 3 WHERE id = 1
+
+statement error 23502
+UPDATE kw4 SET nn = NULL WHERE id = 1
+
+statement count 1
+UPDATE kw4 SET nn = 4 WHERE id = 1
+
+# a CHECK broken: 23514
+statement count 1
+UPDATE kw4 SET ck = 3 WHERE id = 1
+
+statement error 23514
+UPDATE kw4 SET ck = -3 WHERE id = 1
+
+statement count 1
+UPDATE kw4 SET ck = 4 WHERE id = 1
+
+# a duplicate key by INSERT: 23505
+statement error 23505
+INSERT INTO kw4 VALUES (1, 'z', 1, 1, 1)
+
+statement count 1
+INSERT INTO kw4 VALUES (3, 'z', 1, 1, 1)
+
+query ITIII
+SELECT id, vc, i, nn, ck FROM kw4 ORDER BY id
+----
+1 abcde 6 4 4
+2 b 2 2 2
+3 z 1 1 1
+
+# 5. WHERE by key, in the same form with other keys: one there, one not, a list of two, a key AND another column's value,
+# a text key, a two-column key with the two values the same and then different, and swapped.
+statement ok
+CREATE TABLE kw5 (k INT PRIMARY KEY, t TEXT UNIQUE, v TEXT)
+
+statement ok
+INSERT INTO kw5 VALUES (1, 'a', 'one'), (2, 'b', 'two'), (3, 'c', 'three'), (4, 'd', 'four')
+
+statement count 1
+UPDATE kw5 SET v = 'hit' WHERE k = 1
+
+statement count 0
+UPDATE kw5 SET v = 'miss' WHERE k = 9
+
+statement count 2
+UPDATE kw5 SET v = 'list' WHERE k IN (2, 3)
+
+statement count 1
+UPDATE kw5 SET v = 'and' WHERE k = 2 AND t = 'b'
+
+statement count 0
+UPDATE kw5 SET v = 'and' WHERE k = 2 AND t = 'c'
+
+statement count 1
+UPDATE kw5 SET v = 'text' WHERE t = 'c'
+
+statement count 1
+UPDATE kw5 SET v = 'text' WHERE t = 'd'
+
+statement ok
+CREATE TABLE kw6 (a INT, b INT, v TEXT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO kw6 VALUES (5, 5, 'x'), (5, 6, 'y'), (6, 5, 'z')
+
+statement count 1
+UPDATE kw6 SET v = 'p' WHERE a = 5 AND b = 5
+
+statement count 1
+UPDATE kw6 SET v = 'p' WHERE a = 5 AND b = 6
+
+statement count 1
+UPDATE kw6 SET v = 'p' WHERE a = 6 AND b = 5
+
+query ITT
+SELECT k, t, v FROM kw5 ORDER BY k
+----
+1 a hit
+2 b and
+3 c text
+4 d text
+
+query ITI
+SELECT a, v, b FROM kw6 ORDER BY a, b
+----
+5 p 5
+5 p 6
+6 p 5
+
+# 6. DELETE by key: two of one form, then DELETE with WHERE n < 3, then n < 0.
+statement ok
+CREATE TABLE kw7 (id INT PRIMARY KEY, n INT, s TEXT)
+
+statement ok
+INSERT INTO kw7 VALUES (1, 5, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 3, 'd'), (5, -1, 'e'), (6, NULL, 'f')
+
+statement count 1
+DELETE FROM kw7 WHERE id = 1
+
+statement count 1
+DELETE FROM kw7 WHERE id = 2
+
+statement count 0
+DELETE FROM kw7 WHERE id = 9
+
+statement count 2
+DELETE FROM kw7 WHERE n < 3
+
+statement count 0
+DELETE FROM kw7 WHERE n < 0
+
+query IIT
+SELECT id, n, s FROM kw7 ORDER BY id
+----
+4 3 d
+6 NULL f
+
+# 7. INSERT … VALUES: one row, two rows, a column list, DEFAULT, NULL, CURRENT_TIMESTAMP, negative numbers.
+statement ok
+CREATE TABLE kw8 (id INT PRIMARY KEY, v TEXT DEFAULT 'd', n INT, at TIMESTAMPTZ)
+
+statement count 1
+INSERT INTO kw8 (id, v, n) VALUES (1, 'a', 10)
+
+statement count 2
+INSERT INTO kw8 (id, v, n) VALUES (2, 'b', -5), (3, 'c', 0)
+
+statement count 1
+INSERT INTO kw8 (id, n) VALUES (4, 7)
+
+statement count 1
+INSERT INTO kw8 (id, v, n) VALUES (5, DEFAULT, 1)
+
+statement count 1
+INSERT INTO kw8 (id, v, n) VALUES (6, NULL, NULL)
+
+statement count 1
+INSERT INTO kw8 (id, at) VALUES (7, CURRENT_TIMESTAMP)
+
+statement count 1
+INSERT INTO kw8 (id, at) VALUES (8, CURRENT_TIMESTAMP)
+
+statement count 1
+INSERT INTO kw8 (id, v, n) VALUES (9, 'neg', -7)
+
+query ITI
+SELECT id, v, n FROM kw8 ORDER BY id
+----
+1 a 10
+2 b -5
+3 c 0
+4 d 7
+5 d 1
+6 NULL NULL
+7 d NULL
+8 d NULL
+9 neg -7
+
+query I
+SELECT id FROM kw8 WHERE at IS NOT NULL ORDER BY id
+----
+7
+8
+
+# 8. The table changed between two statements of one form.
+statement ok
+CREATE TABLE kw9 (id INT PRIMARY KEY, c INT)
+
+statement ok
+INSERT INTO kw9 VALUES (1, 0), (2, 0)
+
+statement count 1
+UPDATE kw9 SET c = 5 WHERE id = 1
+
+statement count 1
+UPDATE kw9 SET c = 6 WHERE id = 2
+
+statement ok
+ALTER TABLE kw9 ALTER COLUMN c TYPE TEXT
+
+statement count 1
+UPDATE kw9 SET c = 7 WHERE id = 1
+
+statement ok
+ALTER TABLE kw9 ADD COLUMN d INT DEFAULT 1
+
+statement count 1
+UPDATE kw9 SET c = 8 WHERE id = 2
+
+query ITI
+SELECT id, c, d FROM kw9 ORDER BY id
+----
+1 7 1
+2 8 1
+
+statement ok
+DROP TABLE kw9
+
+statement ok
+CREATE TABLE kw9 (id TEXT PRIMARY KEY, c NUMERIC(10, 2))
+
+statement ok
+INSERT INTO kw9 VALUES ('1', 0), ('2', 0)
+
+statement count 1
+UPDATE kw9 SET c = 5 WHERE id = '1'
+
+statement count 1
+UPDATE kw9 SET c = 6 WHERE id = '2'
+
+statement ok
+ALTER TABLE kw9 RENAME COLUMN c TO amount
+
+statement error 42703
+UPDATE kw9 SET c = 9 WHERE id = '1'
+
+statement count 1
+UPDATE kw9 SET amount = 9 WHERE id = '1'
+
+query TT
+SELECT id, amount::numeric(20,4)::text FROM kw9 ORDER BY id
+----
+1 9.0000
+2 6.0000
+
+# 9. In a transaction: three UPDATEs of one form, a SAVEPOINT, one that fails, ROLLBACK TO, one more, COMMIT; then a READ ONLY
+# transaction's UPDATE, refused.
+statement ok
+CREATE TABLE kw10 (id INT PRIMARY KEY, n INT CHECK (n >= 0))
+
+statement ok
+INSERT INTO kw10 VALUES (1, 0), (2, 0)
+
+statement ok
+BEGIN
+
+statement count 1
+UPDATE kw10 SET n = 1 WHERE id = 1
+
+statement count 1
+UPDATE kw10 SET n = 2 WHERE id = 1
+
+statement count 1
+UPDATE kw10 SET n = 3 WHERE id = 2
+
+statement ok
+SAVEPOINT s1
+
+statement error 23514
+UPDATE kw10 SET n = -4 WHERE id = 1
+
+statement ok
+ROLLBACK TO SAVEPOINT s1
+
+statement count 1
+UPDATE kw10 SET n = 5 WHERE id = 1
+
+statement ok
+COMMIT
+
+query II
+SELECT id, n FROM kw10 ORDER BY id
+----
+1 5
+2 3
+
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+UPDATE kw10 SET n = 6 WHERE id = 1
+
+statement ok
+ROLLBACK
+
+query II
+SELECT id, n FROM kw10 ORDER BY id
+----
+1 5
+2 3
+
+# 10. A TEMP table of the same name, made after the form was kept: the UPDATE changes the temporary one; dropped, the table
+# again. (Then the tables are dropped, so the schema part below starts clean.)
+statement ok
+CREATE TABLE kw11 (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO kw11 VALUES (1, 0), (2, 0)
+
+statement count 1
+UPDATE kw11 SET n = 1 WHERE id = 1
+
+statement count 1
+UPDATE kw11 SET n = 2 WHERE id = 2
+
+statement ok
+CREATE TEMP TABLE kw11 (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO kw11 VALUES (1, 100), (2, 200)
+
+statement count 1
+UPDATE kw11 SET n = 3 WHERE id = 1
+
+query II
+SELECT id, n FROM kw11 ORDER BY id
+----
+1 3
+2 200
+
+statement ok
+DROP TABLE kw11
+
+statement count 1
+UPDATE kw11 SET n = 5 WHERE id = 1
+
+query II
+SELECT id, n FROM kw11 ORDER BY id
+----
+1 5
+2 2
+
+statement ok
+DROP TABLE kw11
+
+statement ok
+DROP TABLE kw10
+
+statement ok
+DROP TABLE kw9
+
+statement ok
+DROP TABLE kw8
+
+statement ok
+DROP TABLE kw7
+
+statement ok
+DROP TABLE kw6
+
+statement ok
+DROP TABLE kw5
+
+statement ok
+DROP TABLE kw4
+
+statement ok
+DROP TABLE kw3
+
+statement ok
+DROP TABLE kw2
+
+statement ok
+DROP TABLE kw
+
+# A SET search_path to a schema with a table of the same name, made after the form was kept: that schema's row changes; then
+# RESET search_path, and the schema goes.
+statement ok
+CREATE TABLE kw11 (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO kw11 VALUES (1, 0)
+
+statement count 1
+UPDATE kw11 SET n = 1 WHERE id = 1
+
+statement ok
+DROP TABLE kw11
+
+statement ok
+CREATE SCHEMA kwx
+
+statement ok
+CREATE TABLE kwx.kw11 (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO kwx.kw11 VALUES (1, 0), (2, 0)
+
+statement ok
+SET search_path TO kwx
+
+statement count 1
+UPDATE kw11 SET n = 4 WHERE id = 1
+
+query II
+SELECT id, n FROM kw11 ORDER BY id
+----
+1 4
+2 0
+
+statement ok
+RESET search_path
+
+statement ok
+DROP SCHEMA kwx CASCADE
+
+# 13. A sign: `-0` is its literal's 0, and `-5` isn't its 5, whichever statement comes first.
+statement ok
+CREATE TABLE kw13 (id INT PRIMARY KEY, n INT, w TEXT)
+
+statement ok
+INSERT INTO kw13 VALUES (0, 0, 'zero'), (5, 5, 'five'), (-5, -5, 'minus five'), (7, -5, 'x'), (8, 5, 'y')
+
+query T
+SELECT w FROM kw13 WHERE id = -0
+----
+zero
+
+query T
+SELECT w FROM kw13 WHERE id = -5
+----
+minus five
+
+query T rowsort
+SELECT w FROM kw13 WHERE id IN (-0, 7)
+----
+x
+zero
+
+query T rowsort
+SELECT w FROM kw13 WHERE id IN (-5, 8)
+----
+minus five
+y
+
+statement count 1
+UPDATE kw13 SET w = 'a' WHERE id = -0
+
+statement count 1
+UPDATE kw13 SET w = 'b' WHERE id = -5
+
+statement count 0
+UPDATE kw13 SET w = 'c' WHERE id = 7 AND n = -0
+
+statement count 1
+UPDATE kw13 SET w = 'd' WHERE id = 7 AND n = -5
+
+statement count 0
+UPDATE kw13 SET w = 'e' WHERE id = 8 AND n = -5
+
+statement count 1
+DELETE FROM kw13 WHERE id = -0
+
+statement count 1
+DELETE FROM kw13 WHERE id = -5
+
+query IIT
+SELECT id, n, w FROM kw13 ORDER BY id
+----
+5 5 five
+7 -5 d
+8 5 y
+
+# 14. A key of a time with its zone: one text is another moment in another time zone.
+statement ok
+CREATE TABLE kw14 (at TIMESTAMPTZ PRIMARY KEY, n INT)
+
+statement ok
+SET TIME ZONE 'UTC'
+
+statement ok
+INSERT INTO kw14 VALUES ('2026-01-02 09:00:00', 1), ('2026-01-02 00:00:00', 2)
+
+statement count 1
+UPDATE kw14 SET n = 10 WHERE at = '2026-01-02 09:00:00'
+
+statement ok
+SET TIME ZONE 'Asia/Tokyo'
+
+statement count 1
+UPDATE kw14 SET n = 20 WHERE at = '2026-01-02 09:00:00'
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query TI
+SELECT at::text, n FROM kw14 ORDER BY at
+----
+2026-01-02 00:00:00+00 20
+2026-01-02 09:00:00+00 10
+
+# 15. A table made and written in a transaction that is rolled back, one made again under its name with other columns, and a view in its place.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE kw15 (id INT PRIMARY KEY, n INT)
+
+statement count 1
+INSERT INTO kw15 VALUES (1, 5)
+
+statement count 1
+UPDATE kw15 SET n = 6 WHERE id = 1
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+INSERT INTO kw15 VALUES (2, 6)
+
+statement error 42P01
+UPDATE kw15 SET n = 7 WHERE id = 2
+
+statement ok
+CREATE TABLE kw15 (n INT, id INT PRIMARY KEY)
+
+statement count 1
+INSERT INTO kw15 VALUES (3, 7)
+
+statement count 1
+UPDATE kw15 SET n = 8 WHERE id = 7
+
+query II
+SELECT id, n FROM kw15
+----
+7 8
+
+statement ok
+DROP TABLE kw15
+
+statement ok
+CREATE VIEW kw15 AS SELECT 7 AS id, 8 AS n
+
+# (Postgres says 55000)
+statement error 42809
+UPDATE kw15 SET n = 9 WHERE id = 7
+
+statement ok
+DROP VIEW kw15

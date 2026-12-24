@@ -315,6 +315,7 @@ runs engine
 script engine
 seq engine
 serve engine
+forms engine
 served engine
 set engine
 set_all engine
