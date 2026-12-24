@@ -150,7 +150,11 @@ fn list_mut(body: &mut SetExpr) -> Option<&mut Vec<SelectItem>> {
 
 /// The look of `tree_pass`: a CREATE with a SELECT in it.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "headings.made", order: 3, words: vec!["^create"], marks: vec![], literals: false, run: crate::passes::Run::Wants(|sql| crate::text::contains_any_ci(sql, &["select"])) }
+    crate::passes::Pass { name: "headings.made", order: 3, words: vec!["^create"], marks: vec![], literals: false, run: crate::passes::Run::Wants(made_of_a_query) }
+}
+
+fn made_of_a_query(sql: &str) -> bool {
+    crate::text::first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("create")) && crate::text::contains_any_ci(sql, &["select"])
 }
 
 /// The front's tree pass of this module (`front::Trees`), before any that writes an item otherwise.
