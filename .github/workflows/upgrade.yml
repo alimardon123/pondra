@@ -5,8 +5,8 @@
 # (tools/upgrade_check.py all); a table's past: UNDROP and retention (tools/history_check.py, ADR-043);
 # branch databases on disk and in a bucket (tools/environments_check.py, ADR-047); a project in Git
 # deployed to them (tools/project_check.py); Git folders (tools/git_check.py, ADR-060 §8); backups (tools/backup_check.py, ADR-070).
-# In three lanes side by side on one machine (tools/together.py): every release's lake and a rolling upgrade; the bucket's (a leader on simulated R2,
-# branches in a bucket); and a newer format, drains and the rest.
+# In five lanes side by side on one machine (tools/together.py), each up to about 5 minutes: every release's lake; branches in a bucket (simulated R2);
+# a rolling upgrade, then a leader in a bucket; a newer format, drains and a table's past; and the rest.
 # build.yml calls it once a pull request's build is done (the label `ci` or `full-ci`): it tries
 # the binary that run made, so nothing is compiled here. By hand too.
 name: upgrade
@@ -30,7 +30,7 @@ env:
   SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
-  upgrade: # (three lanes side by side on one machine, tools/together.py, a machine each to 12-23: each waits on its nodes)
+  upgrade: # (five lanes side by side on one machine, tools/together.py: each waits on its nodes. Three to 12-24, the longest 424 s)
     name: upgrade
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -59,11 +59,13 @@ jobs:
         run: rustup component add llvm-tools
       - name: The checks' Python packages (tools/requirements.txt's versions)
         run: pip install -q $(grep -E '^(pyarrow|deltalake|pyiceberg|pyiceberg-core|psycopg\[binary\]|boto3|moto\[server\])==|^boto3$' tools/requirements.txt | sed 's/ *#.*//')
-      # releases: every release's lake opened, a rolling upgrade.
-      # rest: a newer format refused, drains; a table's past (UNDROP, retention); branch databases (CREATE DATABASE dev
-      #   CLONE prod), then across servers (ATTACH … READ_ONLY, GRANT CLONE; two buckets behind gates); a project in Git
-      #   made true in a database (pondra plan, deploy, branch, diff); Git folders against a stand-in GitHub; backups.
-      # bucket: on simulated R2, a leader stopped hands over at once, pondra sql leaves a lake at its format; branches.
+      # releases: every release's lake opened.
+      # bucket: branches on simulated R2.
+      # stops: a rolling upgrade; then on simulated R2 a leader stopped hands over at once, pondra sql leaves a lake at its format.
+      # drains: a newer format refused, drains; a table's past (UNDROP, retention).
+      # rest: branch databases (CREATE DATABASE dev CLONE prod), then across servers (ATTACH … READ_ONLY, GRANT CLONE; two
+      #   buckets behind gates); a project in Git made true in a database (pondra plan, deploy, branch, diff); Git folders
+      #   against a stand-in GitHub; backups.
       - name: Upgrades, a table's past, branches, projects, backups
         env:
           GITHUB_TOKEN: ${{ github.token }} # (the releases' list: a runner's shared address has a low limit)
@@ -75,18 +77,19 @@ jobs:
             fi
           }
           {
-            check releases upgrade.releases upgrade "upgrade_check.py lakes,rolling"
-            check rest upgrade.drains drains "upgrade_check.py format,drain,guests"
-            check rest history history history_check.py
+            check releases upgrade.releases upgrade "upgrade_check.py lakes"
+            check stops upgrade.releases rolling "upgrade_check.py rolling"
+            check drains upgrade.drains drains "upgrade_check.py format,drain,guests"
+            check drains history history history_check.py
             check rest environments environments environments_check.py
             check rest environments.across environments-across "environments_check.py --across"
             check rest project project project_check.py
             check rest git git git_check.py
             check rest backup backup backup_check.py
-            check bucket upgrade.bucket upgrade-s3 "upgrade_check.py drain,guests --s3" "source bucket.env;"
+            check stops upgrade.bucket upgrade-s3 "upgrade_check.py drain,guests --s3" "source bucket.env;"
             check bucket upgrade.bucket environments-s3 "environments_check.py --s3" "source bucket.env;"
           } > lanes.txt
-          if grep -q '^bucket:' lanes.txt; then
+          if grep -q bucket.env lanes.txt; then
             python3 tools/sim_r2.py --port 7900 > sim_r2.log 2>&1 & # (below together.py's first lane)
             echo 'export AWS_ENDPOINT=http://127.0.0.1:7900 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=auto AWS_ALLOW_HTTP=true PONDRA_BUCKET=testbucket' > bucket.env
             for i in $(seq 30); do (source bucket.env; python3 -c "import boto3; boto3.client('s3', endpoint_url='http://127.0.0.1:7900', region_name='us-east-1').create_bucket(Bucket='testbucket')") 2>/dev/null && break; sleep 1; done
