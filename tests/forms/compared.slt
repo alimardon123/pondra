@@ -1,0 +1,270 @@
+# A row by its key, or a parent's rows, that is less, greater, between or other than a value: SELECTs, counts, pages after a
+# key, and the writes that ask how much is left. Each answer is Postgres 16's.
+
+# 1. Goods with a stock, some with none said, in three states
+statement ok
+CREATE TABLE cm (id INT PRIMARY KEY, shop INT, stock BIGINT, state TEXT, live BOOLEAN, price NUMERIC(10,2), at TIMESTAMP)
+
+statement ok
+INSERT INTO cm VALUES (1, 1, 5, 'open', true, 1.50, '2026-01-01'), (2, 1, 0, 'closed', false, 2.50, '2026-01-02'), (3, 1, NULL, NULL, NULL, NULL, NULL), (4, 1, -3, 'open', true, 4.00, '2026-01-04'), (5, 2, 9000000000, 'held', true, 5.00, '2026-01-05'), (6, 2, 7, 'open', false, 6.00, '2026-01-06'), (7, 1, 7, 'held', NULL, 7.00, '2026-01-07')
+
+# 2. Beside a key
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND stock >= 1
+----
+1 5
+
+query II
+SELECT id, stock FROM cm WHERE id = 2 AND stock >= 1
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 3 AND stock >= 1
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 3 AND stock < 1
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND stock <> 5
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND stock != 6
+----
+1 5
+
+query II
+SELECT id, stock FROM cm WHERE id = 3 AND stock <> 5
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND stock BETWEEN 5 AND 9
+----
+1 5
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND stock BETWEEN 9 AND 5
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 4 AND stock > -4 AND stock < -2
+----
+4 -3
+
+query II
+SELECT id, stock FROM cm WHERE id = 5 AND stock > 3000000000
+----
+5 9000000000
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND state <> 'closed'
+----
+1 5
+
+query II
+SELECT id, stock FROM cm WHERE id = 2 AND state <> 'closed'
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 3 AND state <> 'closed'
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 2 AND live <> true
+----
+2 0
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND id < 1
+----
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND id <= 1
+----
+1 5
+
+query II rowsort
+SELECT id, stock FROM cm WHERE id IN (1, 2, 4, 7) AND stock > 0
+----
+1 5
+7 7
+
+query II rowsort
+SELECT id, stock FROM cm WHERE id IN (1, 2, 3, 4) AND stock <= 0
+----
+2 0
+4 -3
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND price > 1
+----
+1 5
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND at < '2026-01-02'
+----
+1 5
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND state < 'p'
+----
+1 5
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND 1 <= stock
+----
+1 5
+
+statement error 22P02
+SELECT id FROM cm WHERE id = 1 AND stock > 'x'
+
+# 3. Beside a parent: a page after the last one's key, and counts
+query I
+SELECT id FROM cm WHERE shop = 1 AND id < 7 ORDER BY id DESC LIMIT 2
+----
+4
+3
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND id < 3 ORDER BY id DESC LIMIT 2
+----
+2
+1
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND id > 4 ORDER BY id
+----
+7
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND stock > 0 ORDER BY id
+----
+1
+7
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND stock <> 7 ORDER BY id
+----
+1
+2
+4
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND state <> 'open' ORDER BY id
+----
+2
+7
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND stock BETWEEN -3 AND 5 ORDER BY id
+----
+1
+2
+4
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND stock NOT BETWEEN -3 AND 5 ORDER BY id
+----
+7
+
+query I
+SELECT id FROM cm WHERE shop IN (1, 2) AND stock >= 7 ORDER BY id
+----
+5
+6
+7
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND id > 1 AND id > 2 AND stock IS NOT NULL ORDER BY id
+----
+4
+7
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND id < 1 ORDER BY id
+----
+
+query I
+SELECT count(*) FROM cm WHERE shop = 1 AND stock > 0
+----
+2
+
+query I
+SELECT count(*) FROM cm WHERE shop = 1 AND stock <> 0
+----
+3
+
+query I
+SELECT count(*) FROM cm WHERE shop = 1 AND state <> 'open'
+----
+2
+
+# 4. Writes by key that ask how much is left
+statement count 1
+UPDATE cm SET stock = stock - 1 WHERE id = 1 AND stock >= 5
+
+statement count 0
+UPDATE cm SET stock = stock - 1 WHERE id = 1 AND stock >= 5
+
+statement count 1
+UPDATE cm SET state = 'closed' WHERE id = 7 AND state <> 'closed'
+
+statement count 0
+UPDATE cm SET state = 'closed' WHERE id = 7 AND state <> 'closed'
+
+statement count 0
+UPDATE cm SET state = 'open' WHERE id = 3 AND state <> 'closed'
+
+statement count 0
+DELETE FROM cm WHERE id = 2 AND stock > 0
+
+statement count 1
+DELETE FROM cm WHERE id = 2 AND stock BETWEEN 0 AND 1
+
+query IIT
+SELECT id, stock, state FROM cm ORDER BY id
+----
+1 4 open
+3 NULL NULL
+4 -3 open
+5 9000000000 held
+6 7 open
+7 7 closed
+
+query II
+UPDATE cm SET stock = stock - 4 WHERE id = 1 AND stock > 3 RETURNING id, stock
+----
+1 0
+
+query II
+UPDATE cm SET stock = stock - 4 WHERE id = 1 AND stock > 3 RETURNING id, stock
+----
+
+statement ok
+BEGIN
+
+statement count 1
+UPDATE cm SET stock = 1 WHERE id = 1 AND stock < 1
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND stock > 0
+----
+1 1
+
+query I
+SELECT id FROM cm WHERE shop = 1 AND stock > 0 ORDER BY id
+----
+1
+7
+
+statement ok
+ROLLBACK
+
+query II
+SELECT id, stock FROM cm WHERE id = 1 AND stock > 0
+----
+
+statement ok
+DROP TABLE cm

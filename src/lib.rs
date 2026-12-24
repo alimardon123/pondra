@@ -107,6 +107,7 @@ mod diff_steps;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod expander;
 mod front;
+mod beside_rows;
 mod headings;
 use pondra_base::codes;
 use pondra_base::needs;
@@ -117,6 +118,7 @@ mod duck_structs;
 mod duck_math;
 mod date_bins;
 mod quantiles;
+mod modes; // (mode(x): each value counted once for its group, in one table of all the groups')
 mod duck_aggs;
 mod duck_names;
 mod duck_scalars;

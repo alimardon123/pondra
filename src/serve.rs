@@ -13,6 +13,7 @@ use datafusion::arrow::compute::kernels::cmp::{eq, lt_eq};
 use datafusion::arrow::compute::{cast, interleave_record_batch, lexsort_to_indices, nullif, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::logical_expr::Operator;
 use crate::file_formats::{BlockIndex, Stored};
 use datafusion::scalar::ScalarValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,12 +40,12 @@ enum Held {
     Rows(String, usize, usize),
 }
 
-/// A block's rows, sorted by key or not, and whole or its key alone; a page of a big block's key columns, and whether its
-/// rows are sorted by the key; or the rows read around a key.
+/// A block's rows, by how many of the key's columns they are sorted (`sorted_by`), and whether they are whole or its key alone; a page
+/// of a big block's key columns, and by how many they are sorted; or the rows read around a key.
 #[derive(Clone)]
 enum Kept {
-    Block(RecordBatch, bool, bool),
-    Keys(RecordBatch, bool),
+    Block(RecordBatch, usize, bool),
+    Keys(RecordBatch, usize),
     Rows(RecordBatch),
 }
 
@@ -143,6 +144,13 @@ pub(crate) fn exact(type_name: &str, v: &str) -> bool {
     }
 }
 
+/// Has a key, its parts as `txn::keys_of` writes them, a float that is stored under more than one spelling: a zero (`0` and `-0`)
+/// or a NaN? SQL has each as one key, and a lookup finds the one it is given alone.
+pub(crate) fn spelled_twice(meta: &TableMeta, key: &[String]) -> bool {
+    let float = |c: &str| meta.columns().any(|(n, t)| n == c && t.starts_with("Float"));
+    meta.key.iter().zip(key).any(|(c, v)| v.parse::<f64>().is_ok_and(|x| x == 0.0 || x.is_nan()) && float(c))
+}
+
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
 /// is most keys. None for anything else, and for any step that fails (a sign alone, a number out of its type's range): the
 /// parse and the cast then decide, and say what they always said. Every value it types, they type the same.
@@ -181,7 +189,7 @@ async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, key: &[ScalarValu
     let mut out = [None];
     tail_hits(lake, table, meta, &arrays, &mut out).await?;
     if out[0].is_none() {
-        file_hits(lake, meta, &arrays, &key[..1], &mut out).await?;
+        file_hits(lake, meta, &arrays, &mut out).await?;
     }
     let [hit] = out;
     let Some(hit) = hit else { return Ok(None) };
@@ -252,9 +260,20 @@ pub struct Asked {
     made: bool, // (it casts a value or works one out, `CAST('5' AS INT)`, `-5`: each text's own to look at, `slots`)
 }
 
-/// What a condition asks of a column: to hold no value (`false`: to hold one), or any of these.
+/// What a condition asks of a column: to hold no value (`false`: to hold one), any of these, or one that compares so with this.
 #[derive(Clone, Debug, PartialEq)]
-enum Asks { Null(bool), Any(Vec<Said>) }
+enum Asks { Null(bool), Any(Vec<Said>), Than(Operator, Said) }
+
+impl Asks {
+    /// The values it is written with.
+    fn said(&self) -> &[Said] {
+        match self {
+            Asks::Null(_) => &[],
+            Asks::Any(said) => said,
+            Asks::Than(_, v) => std::slice::from_ref(v),
+        }
+    }
+}
 
 /// The keys a statement asks for, each once and in their order, and what else their rows are to meet: an `Asked` with its
 /// parameters' values in place.
@@ -265,14 +284,18 @@ pub struct Sought {
 
 /// What a row of the key found is to meet (`meeting`): column by column, as `Asks`.
 #[derive(Clone)]
-pub enum Check { Null(String, bool), Any(String, ArrayRef) }
+pub enum Check { Null(String, bool), Any(String, ArrayRef), Than(String, Operator, ArrayRef) }
+
+impl Check {
+    /// The column it is of.
+    fn column(&self) -> &str { match self { Check::Null(c, _) | Check::Any(c, _) | Check::Than(c, ..) => c } }
+}
 
 impl Asked {
     /// Each value it is written with, and the column it is of: the key's in key order, then the rest's.
     fn said<'a>(&'a self, meta: &'a TableMeta) -> impl Iterator<Item = (&'a str, &'a Said)> {
         let key = meta.key.iter().zip(&self.key).flat_map(|(c, said)| said.iter().map(move |v| (c.as_str(), v)));
-        let of = |a: &'a Asks| match a { Asks::Any(said) => said.as_slice(), Asks::Null(_) => &[] };
-        key.chain(self.rest.iter().flat_map(move |(c, a)| of(a).iter().map(move |v| (c.as_str(), v))))
+        key.chain(self.rest.iter().flat_map(|(c, a)| a.said().iter().map(move |v| (c.as_str(), v))))
     }
 
     /// What its values hold, as the node's line counts it.
@@ -284,7 +307,11 @@ impl Asked {
     fn with(&self, meta: &TableMeta, mut f: impl FnMut(&str, &Said) -> Option<Said>) -> Option<Asked> {
         let mut each = |c: &str, said: &[Said]| said.iter().map(|v| f(c, v)).collect::<Option<Vec<_>>>();
         let key = meta.key.iter().zip(&self.key).map(|(c, said)| each(c, said)).collect::<Option<_>>()?;
-        let rest = self.rest.iter().map(|(c, a)| Some((c.clone(), match a { Asks::Any(said) => Asks::Any(each(c, said)?), a => a.clone() }))).collect::<Option<_>>()?;
+        let rest = self.rest.iter().map(|(c, a)| Some((c.clone(), match a {
+            Asks::Null(none) => Asks::Null(*none),
+            Asks::Any(said) => Asks::Any(each(c, said)?),
+            Asks::Than(op, _) => Asks::Than(*op, each(c, a.said())?.pop()?),
+        }))).collect::<Option<_>>()?;
         Some(Asked { key, rest, made: self.made })
     }
 
@@ -362,17 +389,19 @@ impl Asked {
     /// What the rows of the keys are to meet (`Sought::checks`), its parameters' values taken from `params`. None when SQL
     /// answers one of them (`check`).
     fn checks(&self, meta: &TableMeta, params: &HashMap<String, serde_json::Value>) -> Option<Vec<Check>> {
+        let values = |c: &String, a: &Asks| {
+            let t = meta.columns().find(|(n, _)| n == c).map(|(_, t)| t)?;
+            let values = values_of(meta, c, a.said(), params)?;
+            if values.is_empty() || values.len() > BATCH || !values.iter().all(|v| exact(t, v)) {
+                return None;
+            }
+            let values = values.iter().map(|v| typed_as(t, v)).collect::<Result<Vec<_>>>().ok()?;
+            ScalarValue::iter_to_array(values).ok()
+        };
         let check = |(c, a): &(String, Asks)| Some(match a {
             Asks::Null(none) => Check::Null(c.clone(), *none),
-            Asks::Any(said) => {
-                let t = meta.columns().find(|(n, _)| n == c).map(|(_, t)| t)?;
-                let values = values_of(meta, c, said, params)?;
-                if values.is_empty() || values.len() > BATCH || !values.iter().all(|v| exact(t, v)) {
-                    return None;
-                }
-                let values = values.iter().map(|v| typed_as(t, v)).collect::<Result<Vec<_>>>().ok()?;
-                Check::Any(c.clone(), ScalarValue::iter_to_array(values).ok()?)
-            }
+            Asks::Any(_) => Check::Any(c.clone(), values(c, a)?),
+            Asks::Than(op, _) => Check::Than(c.clone(), *op, values(c, a)?),
         });
         self.rest.iter().map(check).collect()
     }
@@ -395,12 +424,11 @@ pub(crate) fn meeting(rows: RecordBatch, checks: &[Check]) -> Result<RecordBatch
 }
 
 /// Which of `rows` (their columns named by `schema`) meet every one of `checks`, each column compared as it is held
-/// (`Cell::equal`).
+/// (`Cell::compares`).
 fn met(rows: &mut crate::unread::Unread, schema: &datafusion::arrow::datatypes::Schema, checks: &[Check]) -> Result<BooleanBuffer> {
     let mut met = BooleanBuffer::new_set(rows.rows);
     for check in checks {
-        let (Check::Null(c, _) | Check::Any(c, _)) = check;
-        let cell = &mut rows.cells[schema.index_of(c)?];
+        let cell = &mut rows.cells[schema.index_of(check.column())?];
         let is = match check {
             Check::Null(_, none) => {
                 let held = cell.array.logical_nulls().map_or_else(|| BooleanBuffer::new_set(rows.rows), |n| n.inner().clone());
@@ -410,10 +438,13 @@ fn met(rows: &mut crate::unread::Unread, schema: &datafusion::arrow::datatypes::
                 let values = in_type_of(&cell.of, values)?;
                 let mut any = BooleanBuffer::new_unset(rows.rows);
                 for v in (0..values.len()).filter(|v| values.is_valid(*v)) {
-                    any = &any | &cell.equal(&values.slice(v, 1))?;
+                    any = &any | &cell.compares(Operator::Eq, &values.slice(v, 1))?;
                 }
                 any
             }
+            // (a file of before the column's type was changed holds it as it was: a value that type can't hold is compared all the same)
+            Check::Than(_, op, value) if cell.of == *value.data_type() => cell.compares(*op, value)?,
+            Check::Than(_, op, value) => crate::unread::Cell::from(cast(&cell.read(None)?, value.data_type())?).compares(*op, value)?,
         };
         met = &met & &is;
     }
@@ -1192,8 +1223,9 @@ fn compared(meta: &TableMeta, c: &str) -> bool {
 
 /// What `filter` asks of the relation called `from` (`column`): `<key> = <value> [AND …]`, each of `meta`'s key columns once, in the
 /// spellings applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`), or any of a list of values (`id IN (5, 6)`,
-/// `id = ANY($1)`); and of its other columns that they hold no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
-/// `NOT archived`). None: any other condition.
+/// `id = ANY($1)`); and of any column that it holds no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
+/// `NOT archived`), another than it names (`state <> 'closed'`), or a whole number less or greater (`stock >= 1`, `id BETWEEN 5 AND 9`).
+/// None: any other condition.
 fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
     let (mut key, rest, made) = conditions(meta, from, filter)?;
     Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, made })
@@ -1201,7 +1233,7 @@ fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpars
 
 /// What a point's condition asks (`point_of`): the key's values, when it names every key column; else what it asks by another
 /// column. Then the key columns it names are compared as the rest are (`compared`), and at least one of the rest must hold
-/// a value (`Asks::Any`): a condition that is only NULL tests is SQL's. None when SQL answers it.
+/// a value (`Asks::Any`): a condition that is only NULL tests or comparisons is SQL's. None when SQL answers it.
 fn point_asked(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
     let (mut key, mut rest, made) = conditions(meta, from, filter)?;
     if meta.key.iter().all(|k| key.contains_key(k)) {
@@ -1253,6 +1285,18 @@ fn conditions(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpa
                 (Expr::Value(l), Expr::Value(r)) if l.value == r.value && matches!(l.value, Value::Number(..)) => continue, // (`1=1`)
                 (c, v) => (c, std::slice::from_ref(v), false),
             },
+            Expr::BinaryOp { left, op, right } => {
+                rest.push(than(meta, held(left)?, op, right)?);
+                made |= !matches!(right.as_ref(), Expr::Value(_));
+                continue;
+            }
+            Expr::Between { expr, negated: false, low, high } => {
+                for (op, v) in [(BinaryOperator::GtEq, low), (BinaryOperator::LtEq, high)] {
+                    rest.push(than(meta, held(expr)?, &op, v)?);
+                    made |= !matches!(v.as_ref(), Expr::Value(_));
+                }
+                continue;
+            }
             Expr::InList { expr, list, negated: false } => (expr.as_ref(), list.as_slice(), false),
             Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left.as_ref(), std::slice::from_ref(right.as_ref()), true),
             _ => return None,
@@ -1271,6 +1315,22 @@ fn conditions(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpa
         }
     }
     Some((key, rest, made))
+}
+
+/// What `c <op> v` asks of column `c`: that it is another than `v`, where the two are compared as `=` compares them (`compared`), or a
+/// whole number less or greater. None: any other comparison, and a column whose order is SQL's to tell (a text's, a time's).
+fn than(meta: &TableMeta, c: String, op: &datafusion::sql::sqlparser::ast::BinaryOperator, v: &datafusion::sql::sqlparser::ast::Expr) -> Option<(String, Asks)> {
+    use datafusion::sql::sqlparser::ast::BinaryOperator as B;
+    let (op, told) = match op {
+        B::NotEq => (Operator::NotEq, compared(meta, &c)),
+        B::Lt => (Operator::Lt, whole(meta, &c)),
+        B::LtEq => (Operator::LtEq, whole(meta, &c)),
+        B::Gt => (Operator::Gt, whole(meta, &c)),
+        B::GtEq => (Operator::GtEq, whole(meta, &c)),
+        _ => return None,
+    };
+    let said = told.then(|| value(meta, &c, v, false))??;
+    Some((c, Asks::Than(op, said)))
 }
 
 /// What a schema kept with a plan holds, as the node's line counts it.
@@ -1551,7 +1611,7 @@ async fn tail_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]
                 if js.is_empty() {
                     return Ok(());
                 }
-                for (&j, found) in js.iter().zip(last_matches(batch, false, &names, keys, &js)?) {
+                for (&j, found) in js.iter().zip(last_matches(batch, 0, &names, keys, &js)?) {
                     if let Some(i) = found {
                         out[j] = Some(Hit::Log { rows: batch.clone(), i, n, b, ms: seg.ts_ms });
                     }
@@ -1653,8 +1713,7 @@ async fn live_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]
     let n = keys.first().map_or(0, |k| k.len());
     let mut hits: Vec<Option<Hit>> = (0..n).map(|_| None).collect();
     tail_hits(lake, table, meta, &keys, &mut hits).await?;
-    let firsts = (0..n).map(|j| ScalarValue::try_from_array(&keys[0], j)).collect::<Result<Vec<_>, _>>()?;
-    file_hits(lake, meta, &keys, &firsts, &mut hits).await?;
+    file_hits(lake, meta, &keys, &mut hits).await?;
     let now = crate::log::now_us() as i64;
     let mut live = vec![];
     for (j, hit) in hits.into_iter().enumerate() {
@@ -1699,13 +1758,17 @@ fn stamps(hit: &Hit) -> Result<(Option<u64>, Option<i64>)> {
 }
 
 /// The keys still not found in `out` (those with no NULL), looked for in the files, newest first. A file's blocks that may hold a
-/// key (`holding`, by the key's first column `firsts`) are read in their order, each once, and its keys matched in it
-/// (`last_matches`). A key found is not looked for again: not in the file's later blocks, nor in older files.
-async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[ScalarValue], out: &mut [Option<Hit>]) -> Result<()> {
+/// key (`Values::blocks`) are read in their order, each once, and its keys matched in it (`last_matches`). A key found is not
+/// looked for again: not in the file's later blocks, nor in older files.
+async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], out: &mut [Option<Hit>]) -> Result<()> {
     let names: Vec<&str> = meta.key.iter().map(String::as_str).collect();
     let mut files: Vec<&DataFile> = meta.files.iter().collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.ord));
     let mut pending: Vec<usize> = (0..out.len()).filter(|&j| out[j].is_none() && keys.iter().all(|k| k.is_valid(j))).collect();
+    if pending.is_empty() || files.is_empty() {
+        return Ok(());
+    }
+    let values = Values::of(&names, keys)?;
     for (fi, f) in files.into_iter().enumerate() {
         if pending.is_empty() {
             break;
@@ -1713,7 +1776,7 @@ async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[S
         let index = index(lake, f).await?;
         let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &j in &pending {
-            for g in index.holding(&meta.key[0], &firsts[j])? {
+            for g in values.blocks(index.as_ref(), j)? {
                 by_block.entry(g).or_default().push(j);
             }
         }
@@ -1728,7 +1791,7 @@ async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[S
             }
             let id = Held::Block(f.path.clone(), g);
             let big_paged = !kept_whole(index.as_ref(), g) && !groups(lake).kept.lock().unwrap().contains(&id);
-            if big_paged && paged_hits(lake, f, index.as_ref(), g, &names, keys, firsts, &s, &js, out).await? {
+            if big_paged && paged_hits(lake, f, index.as_ref(), g, &names, keys, &values, &s, &js, out).await? {
                 continue;
             }
             let (batch, sorted, whole) = block(lake, f, index.as_ref(), g, &names, &s).await?;
@@ -1743,20 +1806,60 @@ async fn file_hits(lake: &Lake, meta: &TableMeta, keys: &[ArrayRef], firsts: &[S
     Ok(())
 }
 
+/// The keys looked for as an index compares them: each key column's name, and its value in every key.
+struct Values<'a>(Vec<(&'a str, Vec<ScalarValue>)>);
+
+impl Values<'_> {
+    fn of<'a>(names: &[&'a str], keys: &[ArrayRef]) -> Result<Values<'a>> {
+        let column = |(name, key): (&&'a str, &ArrayRef)| Ok((*name, (0..key.len()).map(|j| ScalarValue::try_from_array(key, j)).collect::<Result<Vec<_>, _>>()?));
+        Ok(Values(names.iter().zip(keys).map(column).collect::<Result<_>>()?))
+    }
+
+    /// The blocks of a file that may hold key `j`, in the file's order: those where it is within every key column's range. (Order lines
+    /// keyed by warehouse, district, order and line may all be of one warehouse: the first column alone tells nothing.)
+    fn blocks(&self, index: &dyn BlockIndex, j: usize) -> Result<Vec<usize>> {
+        let mut columns = self.0.iter();
+        let Some((name, values)) = columns.next() else { return Ok(vec![]) };
+        let mut blocks = index.holding(name, &values[j])?;
+        for (name, values) in columns {
+            if blocks.is_empty() {
+                break;
+            }
+            let these = index.holding(name, &values[j])?;
+            blocks.retain(|g| these.binary_search(g).is_ok());
+        }
+        Ok(blocks)
+    }
+
+    /// The pages of block `g`'s first key column that may hold key `j`: those with a row in a page of every other key column that may hold
+    /// it. None where the index can't say of the first (`pages_holding`); another column it can't say of leaves none out.
+    fn pages(&self, index: &dyn BlockIndex, g: usize, j: usize) -> Option<Vec<(usize, usize)>> {
+        let mut columns = self.0.iter();
+        let (name, values) = columns.next()?;
+        let mut pages = index.pages_holding(g, name, &values[j])?;
+        for (name, values) in columns {
+            if let Some(these) = index.pages_holding(g, name, &values[j]) {
+                pages.retain(|&(from, n)| these.iter().any(|&(first, rows)| first < from + n && from < first + rows));
+            }
+        }
+        Some(pages)
+    }
+}
+
 /// The keys `js` of a big block (`g`, past `WHOLE`, not kept whole) found through its pages, as the index says which hold
-/// them (`pages_holding`): the pages none of them has kept are read together, each key searches its own pages newest
+/// them (`Values::pages`): the pages none of them has kept are read together, each key searches its own pages newest
 /// first, and their rows are read by their places (`rows_at`). False, with nothing found, when the index can't say which pages hold
 /// a key or the pages are over a quarter of the block (an unsorted file): the caller reads the block's keys whole instead,
 /// which is cheaper then.
 #[allow(clippy::too_many_arguments)]
-async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, names: &[&str], keys: &[ArrayRef], firsts: &[ScalarValue], s: &Place<'_>, js: &[usize], out: &mut [Option<Hit>]) -> Result<bool> {
+async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, names: &[&str], keys: &[ArrayRef], values: &Values<'_>, s: &Place<'_>, js: &[usize], out: &mut [Option<Hit>]) -> Result<bool> {
     if !index.pages_loaded() {
         index.load_pages(s.get()?).await?;
     }
     let Some(rows) = index.rows(g) else { return Ok(false) };
     let mut holding = vec![];
     for &j in js {
-        match index.pages_holding(g, names[0], &firsts[j]) {
+        match values.pages(index, g, j) {
             Some(pages) => holding.push(pages),
             None => return Ok(false),
         }
@@ -1777,7 +1880,7 @@ async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize,
         let mut at = 0;
         for &(first, n) in &missing {
             anyhow::ensure!(at + n <= read.num_rows(), "{}: block {g}'s pages read short", f.path);
-            keep_page(lake, Held::Keys(f.path.clone(), g, first), &read.slice(at, n), names[0])?;
+            keep_page(lake, Held::Keys(f.path.clone(), g, first), &read.slice(at, n), names)?;
             at += n;
         }
     }
@@ -1797,21 +1900,21 @@ async fn paged_hits(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize,
 }
 
 /// Page `page` (`(first_row, rows)`) of big block `g`'s key columns, as kept (`Held::Keys`), or read by itself and kept again
-/// (given back since it was kept): its rows, and whether they are sorted by the key.
-async fn key_page(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, page: (usize, usize), names: &[&str], s: &Place<'_>) -> Result<(RecordBatch, bool)> {
+/// (given back since it was kept): its rows, and by how many of the key's columns they are sorted.
+async fn key_page(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, page: (usize, usize), names: &[&str], s: &Place<'_>) -> Result<(RecordBatch, usize)> {
     let id = Held::Keys(f.path.clone(), g, page.0);
     if let Some(Kept::Keys(rows, sorted)) = groups(lake).kept.lock().unwrap().get(&id) {
         return Ok((rows.clone(), *sorted));
     }
     let read = index.read_column_rows(s.get()?, g, names, &[page]).await?;
-    keep_page(lake, id, &read, names[0])
+    keep_page(lake, id, &read, names)
 }
 
-/// Keeps a page of a big block's key columns, its rows copied out (`owned`) and whether they are sorted by `key`: returns
+/// Keeps a page of a big block's key columns `names`, its rows copied out (`owned`) and by how many of them they are sorted: returns
 /// them as kept.
-fn keep_page(lake: &Lake, id: Held, page: &RecordBatch, key: &str) -> Result<(RecordBatch, bool)> {
+fn keep_page(lake: &Lake, id: Held, page: &RecordBatch, names: &[&str]) -> Result<(RecordBatch, usize)> {
     let rows = owned(page)?;
-    let sorted = sorted_by_first(&rows, key)?;
+    let sorted = sorted_by(&rows, names)?;
     let bytes = rows.get_array_memory_size();
     let left = groups(lake).kept.lock().unwrap().put(id, Kept::Keys(rows.clone(), sorted), bytes);
     drop(left); // (let go of outside the lock)
@@ -1823,7 +1926,7 @@ fn keep_page(lake: &Lake, id: Held, page: &RecordBatch, key: &str) -> Result<(Re
 async fn newest_in_files(lake: &Lake, meta: &TableMeta, key: &[ScalarValue]) -> Result<Option<RecordBatch>> {
     let arrays = key.iter().map(|v| v.to_array()).collect::<Result<Vec<ArrayRef>, _>>()?;
     let mut out = [None];
-    file_hits(lake, meta, &arrays, &key[..1], &mut out).await?;
+    file_hits(lake, meta, &arrays, &mut out).await?;
     Ok(out[0].take().map(|h| h.rows().slice(h.at(), 1)))
 }
 
@@ -1845,12 +1948,28 @@ pub(crate) fn planned_sooner(lake: &Lake, meta: &TableMeta, keys: usize) -> bool
     keys as u64 * SLAB > WHOLE && crate::hot::of(lake).may_hold(meta.files.iter().map(|f| f.bytes).sum()) && meta.files.iter().any(big)
 }
 
-/// Whether a batch is sorted by its column `key` (the first of a key's columns): a block's or a page's check. Files are written
-/// sorted by key, but older ones may not be.
-fn sorted_by_first(batch: &RecordBatch, key: &str) -> Result<bool> {
-    let col = batch.column_by_name(key).context("key column missing")?;
-    let n = col.len();
-    Ok(n < 2 || lt_eq(&col.slice(0, n - 1), &col.slice(1, n - 1))?.true_count() == n - 1)
+/// By how many of a key's columns `names`, from the first on, a batch is sorted (0: by none): a block's or a page's check. Files are
+/// written sorted by key, but older ones may not be. A column is asked only of the neighbours that the ones before it hold alike, and a
+/// NULL among those ends the order.
+fn sorted_by(batch: &RecordBatch, names: &[&str]) -> Result<usize> {
+    let pairs = batch.num_rows().saturating_sub(1);
+    let mut alike = BooleanBuffer::new_set(pairs); // (the rows whose next one has the same values so far)
+    for (i, name) in names.iter().enumerate() {
+        let left = alike.count_set_bits();
+        if left == 0 {
+            break;
+        }
+        let col = batch.column_by_name(name).context("key column missing")?;
+        let holds = |b: BooleanArray| b.nulls().map_or_else(|| b.values() & &alike, |valid| &(b.values() & valid.inner()) & &alike);
+        let (these, next) = (col.slice(0, pairs), col.slice(1, pairs));
+        if holds(lt_eq(&these, &next)?).count_set_bits() < left {
+            return Ok(i);
+        }
+        if i + 1 < names.len() {
+            alike = holds(eq(&these, &next)?);
+        }
+    }
+    Ok(names.len())
 }
 
 /// A batch's rows in buffers of its own (every row taken out into a new batch): a slice shares its read's buffers, which
@@ -1897,19 +2016,20 @@ impl Against {
     }
 }
 
-/// For each key `j` in `js`, in that order: the last row of `batch` equal to it (`equal`), or None. `sorted` says the batch is
-/// sorted by its first column (`block`'s check), so a key's rows are one range, found by two binary searches. Unsorted, a key or
-/// two are walked from the end; for more, each row's hash is looked for among the keys'.
-fn last_matches(batch: &RecordBatch, sorted: bool, names: &[&str], keys: &[ArrayRef], js: &[usize]) -> Result<Vec<Option<usize>>> {
+/// For each key `j` in `js`, in that order: the last row of `batch` equal to it (`equal`), or None. `sorted` says by how many of the
+/// key's columns the batch is sorted (`sorted_by`), so the rows with a key's values of those are one range, found by two binary
+/// searches. Unsorted, a key or two are walked from the end; for more, each row's hash is looked for among the keys'.
+fn last_matches(batch: &RecordBatch, sorted: usize, names: &[&str], keys: &[ArrayRef], js: &[usize]) -> Result<Vec<Option<usize>>> {
     let a = Against::new(batch, names, keys)?;
     let n = batch.num_rows();
     let walk = |j: usize, lo: usize, hi: usize| (lo..hi).rev().find(|&r| a.equal(r, j));
-    if sorted {
+    if sorted > 0 {
+        let place = |r: usize, j: usize| a.cmps[..sorted].iter().map(|cmp| cmp(r, j)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal);
         return Ok(js.iter().map(|&j| {
-            if a.keys[0].is_null(j) {
+            if a.keys.iter().any(|k| k.is_null(j)) {
                 return None; // (a NULL key, or one the batch's type can't hold, matches nothing)
             }
-            walk(j, first(n, |r| a.cmps[0](r, j).is_lt()), first(n, |r| a.cmps[0](r, j).is_le()))
+            walk(j, first(n, |r| place(r, j).is_lt()), first(n, |r| place(r, j).is_le()))
         }).collect());
     }
     if js.len() <= UNSORTED_WALK {
@@ -1968,9 +2088,9 @@ async fn index(lake: &Lake, f: &DataFile) -> Result<Arc<dyn BlockIndex>> {
 }
 
 /// Block `g` of a file, decoded (through the SSD tier and read cache, like any query's reads, from `s`): whole when it is
-/// small (`WHOLE`), else its key columns `key` alone; whether it is sorted by the first (files are written sorted by key;
+/// small (`WHOLE`), else its key columns `key` alone; by how many of those it is sorted (files are written sorted by key;
 /// older ones may not be); and whether it is whole.
-async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &[&str], s: &Place<'_>) -> Result<(RecordBatch, bool, bool)> {
+async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key: &[&str], s: &Place<'_>) -> Result<(RecordBatch, usize, bool)> {
     let id = Held::Block(f.path.clone(), g);
     if let Some(Kept::Block(b, sorted, whole)) = groups(lake).kept.lock().unwrap().get(&id) {
         return Ok((b.clone(), *sorted, *whole));
@@ -1980,7 +2100,7 @@ async fn block(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, key:
         true => index.read(s.get()?, g).await?,
         false => index.read_columns(s.get()?, g, key).await?,
     };
-    let sorted = sorted_by_first(&batch, key[0])?;
+    let sorted = sorted_by(&batch, key)?;
     let bytes = batch.get_array_memory_size();
     let left = groups(lake).kept.lock().unwrap().put(id, Kept::Block(batch.clone(), sorted, whole), bytes);
     drop(left); // (let go of outside the lock)
@@ -2084,7 +2204,7 @@ mod tests {
         let put = |id: Held, kept: Kept| drop(g.kept.lock().unwrap().put(id, kept, 300));
         (0..3).for_each(|from| put(Held::Rows("f".into(), 0, from), Kept::Rows(none.clone())));
         assert_eq!(g.held(), 900, "rows found past a quarter of the budget");
-        put(Held::Block("f".into(), 1), Kept::Block(none.clone(), true, false));
+        put(Held::Block("f".into(), 1), Kept::Block(none.clone(), 1, false));
         assert_eq!(g.held(), 900, "the least recently used left for the block");
         assert!(!g.kept.lock().unwrap().contains(&Held::Rows("f".into(), 0, 0)));
         assert_eq!(g.give_back(600), 600);
@@ -2222,13 +2342,13 @@ mod tests {
             assert!(newest_in_files(&lake, &meta, &[ScalarValue::Int64(Some(last + 1))]).await?.is_none(), "a key not there");
             if whole {
                 let Some(Kept::Block(kept, sorted, kept_whole)) = groups(&lake).kept.lock().unwrap().get(&Held::Block(f.path.clone(), 0)).cloned() else { panic!("its block kept") };
-                assert!(sorted && kept_whole, "{}: whole", f.path);
+                assert!(sorted == 1 && kept_whole, "{}: whole", f.path);
                 assert_eq!(kept.num_columns(), 2, "{}: a small block kept whole", f.path);
             } else {
                 // (a big block with a column index finds its keys through their pages: no block kept, key 37's page of the key alone)
                 assert!(!groups(&lake).kept.lock().unwrap().contains(&Held::Block(f.path.clone(), 0)), "{}: no block kept", f.path);
                 let Some(Kept::Keys(page, sorted)) = groups(&lake).kept.lock().unwrap().get(&Held::Keys(f.path.clone(), 0, 0)).cloned() else { panic!("{}: key 37's page kept", f.path) };
-                assert!(sorted && page.num_rows() == 64 && page.num_columns() == 1, "{}: {} rows, sorted {sorted}", f.path, page.num_rows());
+                assert!(sorted == 1 && page.num_rows() == 64 && page.num_columns() == 1, "{}: {} rows, sorted {sorted}", f.path, page.num_rows());
             }
             // (a big block's rows around one read by its place are kept: about SLAB's bytes, 52 of these 5 KB rows)
             let found = match groups(&lake).kept.lock().unwrap().get(&Held::Rows(f.path.clone(), 0, 0)).cloned() { Some(Kept::Rows(slab)) => Some(slab), _ => None };
@@ -2238,6 +2358,99 @@ mod tests {
                 assert!(slab.get_array_memory_size() < (SLAB as usize) + (64 << 10), "kept rows hold their own values, not their pages': {}", slab.get_array_memory_size());
             }
         }
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A key of several columns is found by all of them, whatever the batch's order: in rows of few values, some NULL, sorted by none,
+    /// one, two or all of the key's columns, `sorted_by` says by how many, and `last_matches` finds the last row a walk of them all finds.
+    #[test]
+    fn a_key_of_several_columns_is_found_by_all_of_them() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+        let names = ["w", "s", "n"];
+        let mut seed = 7u64;
+        let mut below = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut told = [0; 4];
+        for case in 0..400 {
+            let (rows, nulls) = (below(12) as usize, below(4) == 0);
+            let mut columns = |rows: usize, null: bool| -> Vec<ArrayRef> {
+                let w: Vec<i64> = (0..rows).map(|_| below(2) as i64).collect();
+                let s: Vec<Option<&str>> = (0..rows).map(|_| if null && below(5) == 0 { None } else { Some(["a", "b"][below(2) as usize]) }).collect();
+                let n: Vec<i32> = (0..rows).map(|_| below(4) as i32).collect();
+                vec![Arc::new(Int64Array::from(w)), Arc::new(StringArray::from(s)), Arc::new(Int32Array::from(n))]
+            };
+            let batch = RecordBatch::try_from_iter(names.into_iter().zip(columns(rows, nulls)))?;
+            let batch = match case % 4 {
+                0 => batch,
+                by => {
+                    let sort: Vec<SortColumn> = batch.columns()[..by].iter().map(|c| SortColumn { values: c.clone(), options: None }).collect();
+                    take_record_batch(&batch, &lexsort_to_indices(&sort, None)?)?
+                }
+            };
+            let keys = columns(5, true);
+            let a = Against::new(&batch, &names, &batch.columns().to_vec())?;
+            // (sorted by a column: no row's next one goes back in it among those the columns before it hold alike, nor is NULL there)
+            let goes_back = |c: usize| (1..rows).any(|r| (0..c).all(|b| a.cmps[b](r - 1, r).is_eq()) && (a.cmps[c](r - 1, r).is_gt() || batch.column(c).is_null(r - 1) || batch.column(c).is_null(r)));
+            let sorted = (0..names.len()).find(|&c| goes_back(c)).unwrap_or(names.len());
+            assert_eq!(sorted_by(&batch, &names)?, sorted, "case {case}: {batch:?}");
+            told[sorted] += 1;
+            let at = Against::new(&batch, &names, &keys)?;
+            let walked: Vec<Option<usize>> = (0..5).map(|j| (0..rows).rev().find(|&r| at.equal(r, j))).collect();
+            for by in 0..=sorted {
+                assert_eq!(last_matches(&batch, by, &names, &keys, &[0, 1, 2, 3, 4])?, walked, "case {case}, sorted by {by}: {batch:?} {keys:?}");
+            }
+        }
+        assert!(told.iter().all(|n| *n > 20), "batches of each order: {told:?}");
+        Ok(())
+    }
+
+    /// A big block whose key's first column is one value all through (a shop's order lines: the one warehouse) finds a key through the pages
+    /// its other columns leave, not every page; and a key past its last order is read of nothing.
+    #[tokio::test]
+    async fn a_long_keys_page_is_told_by_its_later_columns() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{AsArray, StringArray};
+        use datafusion::parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+        let dir = std::env::temp_dir().join(format!("pondra-long-keys-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        // (400 orders of five lines, 10 MB of rows in one row group, pages of 64 rows)
+        let (path, column) = ("data/t/lines.parquet".to_string(), |f: fn(i64) -> i64| Arc::new(Int64Array::from_iter_values((0..2_000).map(f))) as ArrayRef);
+        let body = |order: i64, line: i64| format!("{:05000}", order * 10 + line);
+        let rows = RecordBatch::try_from_iter([
+            ("w", column(|_| 1)),
+            ("o", column(|i| i / 5)),
+            ("n", column(|i| i % 5)),
+            ("body", Arc::new(StringArray::from_iter_values((0..2_000).map(|i| body(i / 5, i % 5)))) as ArrayRef),
+            ("_version", column(|_| 1)),
+        ])?;
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let props = WriterProperties::builder().set_data_page_row_count_limit(64).set_write_batch_size(64).build();
+        let mut w = ArrowWriter::try_new(std::fs::File::create(dir.join(&path))?, rows.schema(), Some(props))?;
+        w.write(&rows)?;
+        w.close()?;
+        let mut meta = TableMeta::with_columns(vec![("w".into(), "Int64".into()), ("o".into(), "Int64".into()), ("n".into(), "Int64".into()), ("body".into(), "Utf8".into()), ("_version".into(), "Int64".into())]);
+        meta.key = vec!["w".into(), "o".into(), "n".into()];
+        meta.files = vec![DataFile { bytes: std::fs::metadata(dir.join(&path))?.len(), path: path.clone(), rows: 2_000, ord: 1, ..Default::default() }];
+        let found = async |key: [i64; 3]| -> anyhow::Result<Option<String>> {
+            let row = newest_in_files(&lake, &meta, &key.map(|k| ScalarValue::Int64(Some(k)))).await?;
+            Ok(row.map(|r| r.column_by_name("body").unwrap().as_string::<i32>().value(0).to_string()))
+        };
+        let kept = || groups(&lake).kept.lock().unwrap().len();
+        assert_eq!(found([1, 5_000, 1]).await?, None, "no such order");
+        assert_eq!(found([2, 200, 1]).await?, None, "no such warehouse");
+        assert_eq!(kept(), 0, "a key out of a column's range is read of nothing");
+        assert_eq!(found([1, 200, 3]).await?, Some(body(200, 3)));
+        assert_eq!(kept(), 2, "the page of keys that holds it, and the rows around it");
+        assert_eq!(found([1, 200, 9]).await?, None, "no such line");
+        for order in [0, 12, 13, 399] {
+            for line in 0..5 {
+                assert_eq!(found([1, order, line]).await?, Some(body(order, line)), "{order}, {line}");
+            }
+        }
+        assert!(!groups(&lake).kept.lock().unwrap().contains(&Held::Block(path.clone(), 0)), "never the whole block");
         lake.cat.close().await?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -2631,17 +2844,20 @@ mod tests {
         // (several keys, each once and in their order; and what else a row is to meet, by column)
         let keys = |cond: &str| sought_by(&meta, || asked_where(&meta, "s.t", cond)).map(|s| s.keys.iter().map(|k| k.text.join("/")).collect::<Vec<_>>().join(" "));
         assert_eq!(keys("b IN ('y', 'x') AND a IN (2, 1, 2)").as_deref(), Some("1/x 1/y 2/x 2/y"));
+        let shown = |values: &ArrayRef| (0..values.len()).map(|i| datafusion::arrow::util::display::array_value_to_string(values, i).unwrap()).collect::<Vec<_>>().join("|");
         let checks = |cond: &str| {
             let checks = sought_by(&meta, || asked_where(&meta, "s.t", &format!("a = 1 AND {cond} AND b = 'x'")))?.checks;
             Some(checks.iter().map(|c| match c {
                 Check::Null(c, none) => format!("{c} {none}"),
-                Check::Any(c, values) => format!("{c} {}", (0..values.len()).map(|i| datafusion::arrow::util::display::array_value_to_string(values, i).unwrap()).collect::<Vec<_>>().join("|")),
+                Check::Any(c, values) => format!("{c} {}", shown(values)),
+                Check::Than(c, op, value) => format!("{c} {op} {}", shown(value)),
             }).collect::<Vec<_>>().join(", "))
         };
-        for (cond, asks) in [("v = 3", "v 3"), ("t.v IN (3, '4')", "v 3|4"), ("v IS NULL", "v true"), ("(\"t\".\"u\" IS NOT NULL)", "u false"), ("u = 'O''Brien' AND v = -1", "v -1, u O'Brien"), ("a IS NOT NULL", "a false")] {
+        for (cond, asks) in [("v = 3", "v 3"), ("t.v IN (3, '4')", "v 3|4"), ("v IS NULL", "v true"), ("(\"t\".\"u\" IS NOT NULL)", "u false"), ("u = 'O''Brien' AND v = -1", "v -1, u O'Brien"), ("a IS NOT NULL", "a false"),
+            ("v > 3", "v > 3"), ("v <> 3", "v != 3"), ("t.v <= -3 AND v >= CAST('-9' AS INT)", "v >= -9, v <= -3"), ("(v BETWEEN 3 AND 5)", "v >= 3, v <= 5"), ("u != 'O''Brien'", "u != O'Brien"), ("a < 9", "a < 9")] {
             assert_eq!(checks(cond).as_deref(), Some(asks), "{cond}");
         }
-        for sqls in ["v > 3", "v <> 3", "v = u", "v = NULL", "v = 1.5", "v = 'x'", "v NOT IN (1)", "u = 5", "v", "NOT v", "w IS NULL", "x.v = 3", "(v = 3 OR v IS NULL)", "v IS NOT DISTINCT FROM 3", "_version = 3"] {
+        for sqls in ["v > 1.5", "v < 99999999999999999999", "u > 'a'", "v > u", "v <> NULL", "v NOT BETWEEN 3 AND 5", "3 < v", "v = u", "v = NULL", "v = 1.5", "v = 'x'", "v NOT IN (1)", "u = 5", "v", "NOT v", "w IS NULL", "x.v = 3", "(v = 3 OR v IS NULL)", "v IS NOT DISTINCT FROM 3", "_version = 3"] {
             assert_eq!(checks(sqls), None, "SQL's to answer: {sqls}");
         }
         let flag = { let mut entry = TableMeta::with_columns(vec![("f".into(), "Boolean".into())]); entry.key = vec!["f".into()]; entry };

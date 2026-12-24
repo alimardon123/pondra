@@ -60,8 +60,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `calls::unsent`). Sent and not answered, it is told as an answer lost: 08006 when sent again it lands once (its client
    named the job or the producer), 40003 when it may land twice. A script's later statement refused as never run is 40003
    too once an earlier one wrote, or may have (`log::stands`), a write whose durable wait broke off (`statement::durably`), and a
-   request left in the bucket (`inbox::send`). And once a commit is in, what fails after it is a warning beside its answer
-   (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
+   request left in the bucket (`inbox::send`), and a commit whose leader stopped leading before it was answered
+   (`lake_lock::Answer`). A create that meets its own bytes under its name is the create that landed, its answer lost
+   (`Lake::put`; not a published version's name, which another node may hold with the same bytes).
+   And once a commit is in, what fails after it is a warning beside its answer (`write::landed`), never the statement's error. Sent again under its job, a write is answered from the job's mark before
    anything is read: a DELETE's rows are gone, a TRUNCATE's other tables may hold new ones, a CREATE TABLE … AS's table may
    be gone. `cargo test --lib sent_again`.
    A write is waited for as long as its leader holds the lake, not longer: a frozen one keeps its connections and answers nothing.

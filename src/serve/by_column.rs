@@ -9,7 +9,7 @@
 //! It answers what a plan would, or leaves it to one (None): where a column isn't held, or the rows to look through are so
 //! many that a plan, which shares them among the cores, is the faster.
 
-use super::{in_type_of, last_matches, met, sorted_by_first, Check, Point};
+use super::{in_type_of, last_matches, met, sorted_by, Check, Point};
 use crate::hot::Held;
 use crate::in_turn::Kept;
 use crate::log_rows::{bounds_of, Lazy};
@@ -117,7 +117,7 @@ fn plain(lake: &Lake, p: &Point, checks: &[Check]) -> bool {
 /// Can file `f` hold a row that meets `checks`? Not where a column's range rules out every value asked for.
 fn may_hold(f: &DataFile, checks: &[Check]) -> bool {
     checks.iter().all(|c| match c {
-        Check::Null(..) => true,
+        Check::Null(..) | Check::Than(..) => true, // (what it asks another column to hold rules out more)
         Check::Any(c, values) => f.range(c, values.data_type()).is_none_or(|(least, most)| (0..values.len()).any(|v| within(&least, &most, values, v))),
     })
 }
@@ -223,12 +223,12 @@ impl Found {
     /// `enough` of them. None: too many to compare, or found (`rest` is told).
     fn of(parts: &[Part], read: &SchemaRef, checks: &[Check], counts: bool, enough: Option<usize>, rest: &Rest) -> Result<Option<Found>> {
         // (each column's place in `read`, the values as its type, and their ends)
-        let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), Check::Null(..) => None }).map(|(c, values)| {
+        let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), _ => None }).map(|(c, values)| {
             let at = read.index_of(c)?;
             let values = in_type_of(read.field(at).data_type(), values)?;
             Ok((at, bounds(std::slice::from_ref(&values)), Check::Any(c.clone(), values)))
         }).collect::<Result<Vec<_>>>()?;
-        let checks: Vec<Check> = checks.iter().filter(|c| matches!(c, Check::Null(..))).cloned().chain(asked.iter().map(|(_, _, c)| c.clone())).collect();
+        let checks: Vec<Check> = checks.iter().filter(|c| !matches!(c, Check::Any(..))).cloned().chain(asked.iter().map(|(_, _, c)| c.clone())).collect();
         let each: usize = checks.iter().map(cost).sum();
         let (mut batches, mut compared) = (vec![], 0);
         for part in parts {
@@ -275,7 +275,7 @@ impl Found {
 fn cost(c: &Check) -> usize {
     match c {
         Check::Null(..) => 1,
-        Check::Any(_, values) => values.len() * if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) { 4 } else { 1 },
+        Check::Any(_, values) | Check::Than(_, _, values) => values.len() * if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) { 4 } else { 1 },
     }
 }
 
@@ -301,7 +301,7 @@ fn hidden(parts: &[Part], names: &SchemaRef, rows: &RecordBatch, places: &[((u64
                 return Ok(None);
             }
             let batch = part.batch(b, key.len()).whole(names)?;
-            let last = last_matches(&batch, sorted_by_first(&batch, key[0])?, &key, &keys, &js)?;
+            let last = last_matches(&batch, sorted_by(&batch, &key)?, &key, &keys, &js)?;
             for (j, at) in js.into_iter().zip(last) {
                 hidden[j] = at.is_some_and(|at| places[j] != (part.place, at));
             }

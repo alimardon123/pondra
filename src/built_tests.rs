@@ -2852,6 +2852,48 @@ mod store {
         Ok(())
     }
 
+    /// Many segments' rows, read together: each segment's its own and in its order, whether it is a row, a big append of row
+    /// slices (unpacked on several cores, the small ones done first) or two parts; some columns first, of which none is kept,
+    /// then all of them, which the next read finds kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn segments_read_together_are_each_as_they_were_appended() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        let dir = std::env::temp_dir().join(format!("pondra-segments-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let rows = |from: i64, n: i64| {
+            let texts = StringArray::from_iter_values((from..from + n).map(|i| format!("{:x}", i.wrapping_mul(-0x61c8_8646_80b5_83eb))));
+            RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(from..from + n)) as ArrayRef), ("b", Arc::new(texts) as ArrayRef)])
+        };
+        let (mut want, mut segs) = (vec![], vec![]);
+        for (i, parts) in [vec![1], vec![90_000], vec![2, 40_000], vec![], vec![3]].into_iter().enumerate() {
+            let (n, mut bytes, mut placed, mut all) = (100 + i as u64, vec![], vec![], vec![rows(0, 0)?]);
+            for len in parts {
+                let part = rows(1_000_000 * n as i64 + bytes.len() as i64, len)?;
+                let ipc = crate::log::encode_sliced(std::slice::from_ref(&part), |_| if len > 9 { 4 } else { 1 })?;
+                placed.push((bytes.len() as u64, ipc.len() as u64, len as u64));
+                bytes.extend(ipc);
+                all.push(part);
+            }
+            lake.cat.commit(vec![(data_key(n), bytes)], &[]).await?;
+            segs.push((n, Segment { parts: BTreeMap::from([("t".to_string(), placed)]), ..Default::default() }));
+            want.push(datafusion::arrow::compute::concat_batches(&all[0].schema(), &all)?);
+        }
+        let segs: Vec<(u64, &Segment)> = segs.iter().map(|(n, s)| (*n, s)).collect();
+        let b = Arc::new(want[0].schema().project(&[1])?);
+        for (only, kept) in [(Some(&b), false), (None, true), (None, true), (Some(&b), true)] {
+            let read = lake.segments_rows(&segs, "t", only).await?;
+            for ((rows, want), (n, seg)) in read.iter().zip(&want).zip(&segs) {
+                let columns: &[usize] = if only.is_some() && !kept { &[1] } else { &[0, 1] };
+                let want = want.project(columns)?;
+                assert_eq!(datafusion::arrow::compute::concat_batches(&want.schema(), rows.iter())?, want, "segment {n}");
+                assert_eq!(lake.at_hand(*n, "t"), kept && !seg.parts["t"].is_empty(), "segment {n}");
+            }
+        }
+        lake.cat.close().await?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
     /// A listed segment's inline rows can reach a reader a moment late, while its view is behind the
     /// commit number it has streamed (a new writer opening the lake): the read waits for them. A writer's
     /// miss is an error at once (`Catalog::inline`; a reader's after 10 s, which no test waits out).
