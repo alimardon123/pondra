@@ -181,7 +181,7 @@ fn made(stmts: &mut [Statement]) -> bool {
 /// The name of an expression `e` whose text is `text`: that, or what a Postgres client expects of it (`sum`, `?column?`).
 fn name_of(e: &Expr, text: String) -> String {
     #[cfg(feature = "lake")]
-    if crate::pg_catalog::spoken() {
+    if crate::pg_catalog::speaks() {
         return Some(crate::pg_names::colname(e)).filter(|name| !name.is_empty()).unwrap_or(text); // (none: one only its table tells)
     }
     let _ = e;

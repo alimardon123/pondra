@@ -69,10 +69,10 @@ pub async fn speaking_prepared<F: std::future::Future>(f: F) -> F::Output {
 /// (`pg_catalog.pg_tables`, or `FROM pg_tables`: a name that means only Postgres's catalog), whoever sends it? (Any
 /// other query, and every other query of a request that doesn't, reads as before: DataFusion's own
 /// `information_schema` over HTTP.) One that names the catalog has a word of it (`wanted`), so most queries are looked at once.
-pub fn asked(sql: &str) -> bool { wanted(sql) && (spoken() || names_catalog(sql)) }
+pub fn asked(sql: &str) -> bool { wanted(sql) && (speaks() || names_catalog(sql)) }
 
 /// Does this request speak Postgres (`POSTGRES`)?
-pub(crate) fn spoken() -> bool { POSTGRES.try_with(|_| ()).is_ok() }
+pub(crate) fn speaks() -> bool { POSTGRES.try_with(|_| ()).is_ok() }
 
 /// `pg_catalog.` before a name, one of `CATALOG`'s tables right after FROM or JOIN, or `information_schema.` before one of
 /// Postgres's tables of it (`swapped`): the SQL door's `information_schema` is the Postgres door's (step 8, D2b; its routines R).
