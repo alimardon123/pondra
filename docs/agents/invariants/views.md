@@ -124,7 +124,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    q5 ran while the stream's last windows were being emitted and answered four seconds after that run
    (`logs/round34/nexmark-windows-by-key.json`). `harness.py refreshed`: "a burst's last row is answered within a
    few seconds…" (9.1 s without the early run); `harness.py pace`: "…beside eight views running their queries
-   again…" fails with runs on the node's runtime.
+   again…" (it doesn't tell the two runtimes apart any more: with a view's runs and their plans' tasks put back on the node's,
+   12-24, a writer waited the same 7.7 ms; `a_heavy_plans_partitions_start_on_the_queries_runtime` holds the tasks).
 346. **A measure is worked out at the query's own grain, from the view's base rows, never from its default
    form's** (`measures::rewrite_with`, first in `front::expand`'s tree stage): a query naming a measure
    reads the view's FROM and WHERE with the dimensions it uses and each column its measures read, and each

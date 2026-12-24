@@ -450,3 +450,76 @@ SELECT x, quantile_disc(DISTINCT x, 0.6) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDI
 4 4
 5 5
 
+# regr_avgx(y, x) is the mean of x where y is not NULL, and regr_avgy(y, x) the mean of y where x is: each an average, so an infinity
+# or a NaN is the answer it makes (as Postgres and DuckDB give it), and a pair with a NULL is left out
+statement ok
+CREATE TABLE regr_xy (g INT, x DOUBLE, y DOUBLE)
+
+statement ok
+INSERT INTO regr_xy VALUES (1, 1, 2), (1, CAST('inf' AS DOUBLE), 3), (1, 2, 5), (2, CAST('nan' AS DOUBLE), 1), (2, 2, 2), (2, 3, 4)
+
+query ITT
+SELECT g, CAST(regr_avgx(y, x) AS VARCHAR), CAST(regr_avgy(y, x) AS VARCHAR) FROM regr_xy GROUP BY g ORDER BY g
+----
+1 Infinity 3.3333333333333335
+2 NaN 2.3333333333333335
+
+query TT
+SELECT CAST(regr_avgy(y, x) FILTER (WHERE g = 2) AS VARCHAR), CAST(regr_avgx(y, x) FILTER (WHERE g = 1) AS VARCHAR) FROM regr_xy
+----
+2.3333333333333335 Infinity
+
+query T rowsort
+SELECT CAST(regr_avgy(y, x) OVER () AS VARCHAR) FROM regr_xy WHERE g = 1
+----
+3.3333333333333335
+3.3333333333333335
+3.3333333333333335
+
+statement ok
+CREATE TABLE regr_yx (y DOUBLE, x DOUBLE)
+
+statement ok
+INSERT INTO regr_yx VALUES (1, 2), (NULL, 7), (4, NULL), (2, 5)
+
+query TT
+SELECT CAST(regr_avgx(y, x) AS VARCHAR), CAST(regr_avgy(y, x) AS VARCHAR) FROM regr_yx
+----
+3.5 1.5
+
+statement ok
+DROP TABLE regr_yx
+
+statement ok
+DROP TABLE regr_xy
+
+# count(DISTINCT j) OVER () of a JSONB counts its values as the aggregate does: '2' and '2.0' are one value, so 2 (the window's
+# DISTINCT gave 3 by the bytes)
+query T rowsort
+SELECT CAST(count(DISTINCT j) OVER () AS VARCHAR) FROM (VALUES (CAST('2' AS JSONB)), (CAST('2.0' AS JSONB)), (CAST('3' AS JSONB))) t(j)
+----
+2
+2
+2
+
+query T
+SELECT CAST(count(DISTINCT j) AS VARCHAR) FROM (VALUES (CAST('2' AS JSONB)), (CAST('2.0' AS JSONB)), (CAST('3' AS JSONB))) t(j)
+----
+2
+
+# array_agg(DISTINCT l) of lists goes from the least to the greatest, NULL last
+query T
+SELECT array_agg(DISTINCT l)::text FROM (VALUES ([2]), ([1]), ([2]), ([3]), ([0]), (NULL::INT[])) t(l)
+----
+[[0], [1], [2], [3], NULL]
+
+# a struct goes in the same order; a JSONB's '2' and '2.0' are one value, so '2', '2.0' and '1' are two
+query T
+SELECT array_agg(DISTINCT s)::text FROM (VALUES ({'a': 2}), ({'a': 1}), ({'a': 2})) t(s)
+----
+[{'a': 1}, {'a': 2}]
+
+query I
+SELECT len(array_agg(DISTINCT j)) FROM (VALUES (CAST('2' AS JSONB)), (CAST('2.0' AS JSONB)), (CAST('1' AS JSONB))) t(j)
+----
+2
