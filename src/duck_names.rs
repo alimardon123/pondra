@@ -495,7 +495,7 @@ mod tests {
     #[cfg(feature = "spark")]
     #[tokio::test]
     async fn printf_writes_each_value_as_its_text() {
-        async fn row(sql: &str) -> Result<Vec<String>, String> { super::row(&sql.replace("printf(", "pondra_printf(")).await } // (as `friendly` names it)
+        async fn row(sql: &str) -> Result<Vec<String>, String> { self::row(&sql.replace("printf(", "pondra_printf(")).await } // (as `friendly` names it)
         let moments = row("SELECT printf('%s|%s|%5s|%S', d, ts, true, 'x'), printf('%s', d + 1), printf('%2$s %1$s', TIME '03:04:05', [1, 2]) FROM (VALUES (DATE '2024-01-05', TIMESTAMP '2024-01-05 03:04:05.5')) t(d, ts)").await;
         assert_eq!(moments.unwrap(), ok(&["2024-01-05|2024-01-05 03:04:05.5| true|X", "2024-01-06", "[1, 2] 03:04:05"]));
         assert_eq!(row("SELECT printf('%s', 1.50::decimal(5,2)), printf('%%%.1f %s', 1.50::decimal(5,2), n) FROM (VALUES (2.25::decimal(4,2))) t(n)").await.unwrap(), ok(&["1.50", "%1.5 2.25"]));
