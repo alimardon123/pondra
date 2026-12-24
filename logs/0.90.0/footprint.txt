@@ -3,3 +3,6 @@
 {"engine": "duckdb (in process)", "install_mb": 66.8, "first_answer_s": 0.1, "idle_mb": 62.1, "after_query_mb": 63.7}
 {"engine": "pondra (server)", "install_mb": 128.6, "first_answer_s": 0.03, "idle_mb": 44.3, "after_query_mb": 53.4}
 {"engine": "duckdb (in process)", "install_mb": 66.8, "first_answer_s": 0.13, "idle_mb": 62.0, "after_query_mb": 63.6}
+# 0.33.0's published program, the same way and evening (its first run, from a cold page cache, first)
+{"engine": "pondra (server)", "install_mb": 126.8, "first_answer_s": 0.89, "idle_mb": 108.5, "after_query_mb": 114.1}
+{"engine": "pondra (server)", "install_mb": 126.8, "first_answer_s": 0.05, "idle_mb": 116.8, "after_query_mb": 114.0}
