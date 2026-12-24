@@ -358,3 +358,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    holds; what can't tell both tells neither, as a count alone made joins that met every customer with every supplier.
    `a_changes_joins_start_from_its_rows`, `a_changes_rows_tell_which_columns_hold_few_values`,
    `a_table_mostly_in_its_log_is_of_unknown_size_not_empty`, and `hot`'s own tests of the share.
+567. **Rows asked for by another column than the key are the rows a plan would give** (`serve::by_column`, ADR-118): a
+   `WHERE customer = 77`, with an ORDER BY of stored columns and a page, or its `count(*)`, is looked up in the held columns
+   with no plan. A row counts only when no newer part of the table (a newer file, the log, a later row of the log) holds its
+   key, whether that newer row meets the condition or not: a row moved to another customer, deleted or written again is gone from
+   the old one's. What isn't sure is a plan's: a column not held, a row filter, a cap on rows, a transaction that wrote the table
+   or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
+   what it did. `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.

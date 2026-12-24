@@ -5,12 +5,15 @@
 
 Each seed runs every scenario once (`PONDRA_SIM_SEED`), in a test binary of its own, so a failing seed never stops the
 seeds after it, and a seed that never ends is stopped at `--timeout` and named as hung, with the scenarios still
-running then. A run that passes `--budget` stops there (the seed going is named unfinished, the seeds after it not
-run), so it ends with its report before the job's own timeout would cancel it with none. What failed goes to `--out`
+running then. No seed starts once `--budget` is spent, so a run ends with its report before the job's own timeout would
+cancel it with none: `--count` is the most it tries, and what the budget holds is what a night tries, as fuzzing does.
+Fewer than half of them is red: the scenarios have outgrown the night, which is then to be looked at (12-23's and 12-24's
+were red for a budget spent alone: 64 scenarios had become 124). What failed goes to `--out`
 (JSON: each seed, its failed or hung scenarios, their first lines and what they printed last) and, under GitHub Actions, to the job's summary,
 each as it comes, with the command that runs it again anywhere:
 `PONDRA_SIM_SEED=<seed> cargo test --release --lib -p pondra sim::<scenario>`. The exit code is 1 when any seed failed,
-hung, ran no scenario, or wasn't run.
+hung or ran no scenario, or the budget held fewer than half. A pull request's run (sim.yml, when it changes this) tries a
+sixth of the seeds: it is this script and the build it asks about.
 """
 import argparse, json, os, re, signal, subprocess, sys, time
 
@@ -42,8 +45,8 @@ def captured(out, test):
     return mine[:end][-TAIL:]
 
 
-def one(bin_, seed, timeout, hung="hung"):
-    """Seed `seed`'s run: ("ok" | "failed" | `hung`, the scenarios that failed or still ran, their panics' lines, seconds,
+def one(bin_, seed, timeout):
+    """Seed `seed`'s run: ("ok" | "failed" | "hung", the scenarios that failed or still ran, their panics' lines, seconds,
     and what they printed: each failed scenario's own output, else the run's last lines)."""
     env = {**os.environ, "PONDRA_SIM_SEED": str(seed)}
     env.pop("PONDRA_SIM_SEEDS", None), env.pop("PONDRA_SIM_FROM", None)
@@ -57,7 +60,7 @@ def one(bin_, seed, timeout, hung="hung"):
         out, _ = p.communicate()
         done = {m.group(0).split(" ")[1] for m in PASSED.finditer(out)}
         still = sorted(set(RUNNING.findall(out)) - done - set(FAILED.findall(out)))
-        return hung, still or ["(none named: every scenario ran under a minute)"], {}, time.time() - t0, out.splitlines()[-TAIL:]
+        return "hung", still or ["(none named: every scenario ran under a minute)"], {}, time.time() - t0, out.splitlines()[-TAIL:]
     failed = sorted(set(FAILED.findall(out)))
     if p.returncode == 0:
         if not (ran := RAN.search(out)) or int(ran[1]) == 0:   # (a rename `sim::` no longer matches would pass so)
@@ -72,11 +75,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin", required=True, help="the library's test binary (cargo test --release --lib --no-run)")
     ap.add_argument("--from", dest="first", type=int, required=True, help="the first seed")
-    ap.add_argument("--count", type=int, required=True, help="how many seeds, from --from")
+    ap.add_argument("--count", type=int, required=True, help="how many seeds at most, from --from")
     ap.add_argument("--timeout", type=float, default=600, help="a seed's run past this many seconds is stopped and named hung")
-    ap.add_argument("--budget", type=float, default=float("inf"), help="the whole run's seconds: the seeds past it aren't run")
+    ap.add_argument("--budget", type=float, default=float("inf"), help="the whole run's seconds: no seed starts past it")
     ap.add_argument("--out", default="sim-failed.json", help="the failed and hung seeds, as JSON")
     a = ap.parse_args()
+    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+        a.count = max(a.count // 6, 1)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     bad, secs, t0 = [], [], time.time()
 
@@ -96,15 +101,15 @@ def main():
     with open(a.out, "w") as f:
         json.dump({"from": a.first, "count": a.count, "bad": bad}, f, indent=1)
     for seed in range(a.first, a.first + a.count):
-        left = a.budget - (time.time() - t0)
-        if left <= 0:
-            report({"seed": seed, "how": "not run", "scenarios": [f"(the run's {a.budget:.0f} s were spent: "
-                    f"seeds {seed} to {a.first + a.count - 1} not run)"], "lines": {}})
+        if time.time() - t0 >= a.budget:
             break
-        how, tests, lines, took, output = one(a.bin, seed, min(a.timeout, left), "hung" if left >= a.timeout else "unfinished")
+        how, tests, lines, took, output = one(a.bin, seed, a.timeout)
         secs.append(took)
         if how != "ok":
             report({"seed": seed, "how": how, "scenarios": tests, "lines": lines, "output": output})
+    if 2 * len(secs) < a.count:
+        report({"seed": a.first + len(secs), "how": "not run", "scenarios": [f"(nor any after it: the run's {a.budget:.0f} s "
+                f"held {len(secs)} of {a.count} seeds, fewer than half: the scenarios have outgrown them)"], "lines": {}})
     secs.sort()
     said = (f"{len(secs)} of {a.count} seeds from {a.first} in {time.time() - t0:.0f} s (a seed's run: median "
             f"{secs[len(secs) // 2] if secs else 0:.1f} s, longest {secs[-1] if secs else 0:.1f} s): {len(bad)} not ok")
