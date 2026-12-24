@@ -922,7 +922,7 @@ pub fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
     }
     match (ack.refused, ack.gone, ack.moved, ack.stale) {
         (_, true, _, _) if a.src.for_table.is_some() => Err(gone(&a.table).into()),
-        (true, _, _, _) => Err(format!("{} has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", a.table).into()),
+        (true, _, _, _) => Err(unchecked(&a.table).into()),
         (_, true, _, _) => Err(format!("no table {}", a.table).into()),
         (_, _, true, _) => Err(moved(&a.table).into()),
         (_, _, _, true) => Err(stale(&a.table).into()),
@@ -967,6 +967,13 @@ pub fn moved(table: &str) -> String {
 /// read it, `Part::parents`): 40001, so they are written again, now.
 pub fn stale(table: &str) -> String {
     format!("could not serialize the write into {table}: its columns, its checks or the views that join it changed while its rows were written. Run it again")
+}
+
+/// What the leader says of rows sent as a table's with no UNIQUE and no enforced FOREIGN KEY are, unchecked, where it has one by
+/// now (`Ack::refused`: an ALTER TABLE … ADD or a COMMIT put it in while they were written): 40001, so the statement is run
+/// again, where the leader checks its rows.
+pub fn unchecked(table: &str) -> String {
+    format!("could not serialize the write into {table}: a UNIQUE or a FOREIGN KEY constraint was added to it while its rows were written, so they weren't checked against it. Run it again")
 }
 
 /// What the leader says of rows made for one table (`Src::for_table`) whose name is no table's now, or another's (a DROP, a
