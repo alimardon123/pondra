@@ -716,7 +716,7 @@ pub(crate) async fn by_column(lake: &crate::store::Lake, sql: &str, params: &cra
     let rows = crate::serve::by_column::rows(lake, &p, &checks, cut, upto).await?;
     if rows.is_some() {
         crate::query::read_whole(&p.table);
-        crate::history::looked_up(&p.table, p.named(), upto);
+        crate::history::looked_up(&p.uses, upto);
     }
     Ok(rows)
 }
@@ -866,7 +866,7 @@ impl Lookup {
     /// Its rows there are, as its point's columns. None: SQL answers it after all (in a transaction, a row changed since its
     /// snapshot).
     pub(crate) async fn rows(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
-        crate::history::looked_up(&self.point.table, self.point.named(), crate::txn::snapshot().unwrap_or_else(|| lake.visible()));
+        crate::history::looked_up(&self.point.uses, crate::txn::snapshot().unwrap_or_else(|| lake.visible()));
         match &self.by {
             By::Lake(sought) => self.point.rows(lake, sought).await.map(Some),
             By::Txn(keys, checks) => crate::txn::lookup_rows(lake, &self.point, keys, checks).await,

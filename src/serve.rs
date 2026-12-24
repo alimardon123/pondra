@@ -467,6 +467,7 @@ pub struct Point {
     read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types: `names`, then those it asks more of, then the order's
     rest: Arc<by_column::Rest>,  // (a by-column point's: whether to look at all)
     places: crate::pg_types::Places, // which of its table's columns each is, as Postgres's catalog numbers them
+    pub uses: crate::history::Columns, // (`named`, as the history keeps them)
 }
 
 /// What a point's answer is in place of its columns: nothing (the columns of `names`), a number in every row (`SELECT 1`, the
@@ -497,7 +498,9 @@ impl Point {
         let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
         let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
         let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
-        Ok(Point { table, meta, names, shown, gives: Gives::Columns, asked, order, limit: None, offset: None, schema, read, rest: Default::default(), places })
+        let p = Point { table, meta, names, shown, gives: Gives::Columns, asked, order, limit: None, offset: None, schema, read, rest: Default::default(), places, uses: Default::default() };
+        let uses = p.named().map(|c| (p.table.clone(), c.to_string())).collect();
+        Ok(Point { uses: Arc::new(uses), ..p })
     }
 
     /// It, asking for the number `n`, called `name` (None: as SQL names one), in place of columns.
@@ -524,7 +527,7 @@ impl Point {
         let text = |s: &String| 24 + s.len();
         std::mem::size_of::<Point>() + self.table.len() + self.names.iter().chain(&self.shown).map(text).sum::<usize>()
             + self.asked.bytes(&self.meta) + schema_bytes(&self.schema) + schema_bytes(&self.read)
-            + std::mem::size_of_val(&*self.places) + self.order.iter().map(|o| 24 + o.col.len()).sum::<usize>()
+            + std::mem::size_of_val(&*self.places) + self.uses.iter().map(|(t, c)| 48 + t.len() + c.len()).sum::<usize>() + self.order.iter().map(|o| 24 + o.col.len()).sum::<usize>()
     }
 
     /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.

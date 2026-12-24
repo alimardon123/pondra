@@ -3081,7 +3081,7 @@ mod tests {
             let from = app.lake.visible();
             let (found, note) = crate::history::noted(crate::statement::by_column(&app.lake, "SELECT id FROM o WHERE customer = 77 ORDER BY amount", &[], &node.scope)).await;
             assert!(found.unwrap().is_some() && note.version == Some(from), "read at {from}: {:?}", note.version);
-            let named: Vec<String> = note.columns.unwrap_or_default().into_iter().map(|(t, c)| format!("{}.{c}", t.rsplit('.').next().unwrap_or_default())).collect();
+            let named: Vec<String> = note.columns.unwrap_or_default().iter().map(|(t, c)| format!("{}.{c}", t.rsplit('.').next().unwrap_or_default())).collect();
             assert_eq!(named, ["o.amount", "o.customer", "o.id"], "the columns the history names");
             // (more of the log than the node keeps whole: a plan reads it by column)
             crate::query::keep_tails_within(&app.lake, 1);
@@ -10836,7 +10836,7 @@ mod tests {
                     let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
                     let (out, note) = crate::history::noted(crate::write::on_node(&app, stmt, None, &node)).await;
                     out.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-                    note.columns.unwrap_or_default().into_iter().map(|(t, c)| format!("{}.{c}", t.rsplit('.').next().unwrap_or_default())).collect::<Vec<_>>()
+                    note.columns.unwrap_or_default().iter().map(|(t, c)| format!("{}.{c}", t.rsplit('.').next().unwrap_or_default())).collect::<Vec<_>>()
                 }
             };
             named("CREATE TABLE t1 (a BIGINT, b BIGINT)").await;

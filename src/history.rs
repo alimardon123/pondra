@@ -51,10 +51,13 @@ pub struct Note {
     peak_memory: Option<i64>,
     wrote: Option<Wrote>, // (its door's parse of the statement, when the door noted one: `parsed`)
     requests: Option<crate::requests::Counts>, // (the bucket requests it made here: `requests.rs`)
-    pub(crate) columns: Option<std::collections::BTreeSet<(String, String)>>, // (each table's or view's columns its queries named: `named_columns`)
+    pub(crate) columns: Option<Columns>, // (each table's or view's columns its queries named: `named_columns`)
     pub(crate) ids: std::collections::BTreeMap<String, String>, // (each table's and view's lasting id, by its name here, as its reads found it: `resolved`)
     id: Option<String>, // (its id, made the first time it is asked for: its row's, and its rows' author's, W1 `statement_id`)
 }
+
+/// The columns a statement's queries name, each after its table's or view's name.
+pub(crate) type Columns = Arc<std::collections::BTreeSet<(String, String)>>;
 
 impl Note {
     /// The rows the statement answered with, when it said how many (its span's `db.response.returned_rows`).
@@ -225,13 +228,16 @@ pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
         return;
     }
     let named = columns_of(logical);
-    with(|_, note| note.columns.get_or_insert_with(Default::default).extend(named));
+    with(|_, note| Arc::make_mut(note.columns.get_or_insert_with(Default::default)).extend(named));
 }
 
-/// The same for a read with no plan (`serve::Point`): the columns of `table` it names, and the commit it read at.
-pub fn looked_up<'a>(table: &str, columns: impl Iterator<Item = &'a str>, at: u64) {
+/// The same for a read with no plan (`serve::Point`): the columns it names, and the commit it read at.
+pub(crate) fn looked_up(named: &Columns, at: u64) {
     with(|_, note| {
-        note.columns.get_or_insert_with(Default::default).extend(columns.map(|c| (table.to_string(), c.to_string())));
+        match &mut note.columns {
+            Some(before) => Arc::make_mut(before).extend(named.iter().cloned()),
+            None => note.columns = Some(named.clone()), // (a key lookup's, thousands of times a second: no copy)
+        }
         note.version = Some(at);
     });
 }

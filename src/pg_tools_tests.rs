@@ -755,7 +755,7 @@ mod tests {
                 let planned = async { crate::engine::sql_from(&crate::query::session_for(&app.lake, sql, "", None, &bob.scope).await?, sql, None, &[]).await };
                 let (planned, note) = crate::history::noted(crate::authored::door(sql, planned)).await;
                 planned.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-                assert_eq!(note.columns.unwrap_or_default().into_iter().map(|(_, c)| c).collect::<Vec<_>>(), [kept], "{sql}");
+                assert_eq!(note.columns.unwrap_or_default().iter().map(|(_, c)| c).collect::<Vec<_>>(), [kept], "{sql}");
             }
             // (a constraint broken: bob reads the key's column, eve none, kim every one but nothing of the table one asks)
             let doubled = "duplicate key value violates unique constraint \"staff_pkey\"";
