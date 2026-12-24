@@ -8,6 +8,8 @@ next to each other keeps that to what runs.
 
   trace   run the program (and with --lib, `pondra.connect()` over the library) under callgrind to its first
           answer and 5 s idle, and write the functions that ran to the list (tools/startup.txt)
+  counted list what a program built to count (tools/pgo/build.sh) runs of the same start that the list lacks, for
+          the build from its profile
   mark    mark the listed functions LLVM took for cold in a build made with `-C save-temps` (their sections are
           `.text.unlikely.<name>`)
   check   start the program, ask it its first question, and fail when its resident code passes --most-mb (a stale
@@ -20,8 +22,13 @@ patterns. But it goes stale by a few MB a merge as functions are renamed and add
 list names): on a dist build left unstripped, then marked from that build's objects (`-C save-temps`), checked on
 the program linked with it, and the new list rides the merge train. The builds read it with `PONDRA_STARTUP_LAYOUT`
 set (tools/startup_layout.rs), and `check` on main's builds says when it has gone stale anyway.
+
+A release's build from a profile (ADR-110) inlines otherwise than the build traced, and starts through 2,000 more
+functions: 2 MB of code, which held 13 MB more resident where they lay. Its training counts a start as well.
 """
-import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import argparse, collections, json, os, re, signal, socket, subprocess, sys, tempfile, time, urllib.request
+
+import cover  # (the toolchain's llvm-profdata)
 
 FIRST = ["CREATE TABLE t (id INT, name TEXT)", "INSERT INTO t VALUES (1, 'a'), (2, 'b')", "SELECT count(*), max(name) FROM t"]
 
@@ -85,6 +92,17 @@ def start(cmd, port, lake, secs):
     return p
 
 
+def begin(cmd, lake, secs):
+    """The start the list is of: to the first answer and 5 s idle, then stopped."""
+    port = free_port()
+    p = start(cmd, port, lake, secs)
+    for q in FIRST:
+        ask(port, q)
+    time.sleep(5)
+    p.stdin.close()
+    p.wait(secs)
+
+
 def through_library(lake, then):
     """A Python program that opens `lake` through the library (`pondra.connect()`), asks the first questions as a
     node's first client does, runs `then`, and closes it."""
@@ -103,13 +121,8 @@ def trace(a):
     names = set()
     with tempfile.TemporaryDirectory(prefix="pondra-startup-") as tmp:
         grind = ["valgrind", "--tool=callgrind", "--demangle=no", "--dump-instr=no"]
-        out, port = f"{tmp}/program.cg", free_port()
-        p = start(grind + [f"--callgrind-out-file={out}", a.bin], port, f"{tmp}/lake", 600)
-        for q in FIRST:
-            ask(port, q)
-        time.sleep(5)
-        p.stdin.close()
-        p.wait(600)
+        out = f"{tmp}/program.cg"
+        begin(grind + [f"--callgrind-out-file={out}", a.bin], f"{tmp}/lake", 600)
         names |= ran(out) & defined(a.bin)
         print(f"program: {len(names)} functions", file=sys.stderr)
         if a.lib:
@@ -129,6 +142,22 @@ def trace(a):
             f.write(f"# Built by {by}.\n") # (and once the toolchain has: a new rustc names and inlines otherwise)
         f.writelines(p + "\n" for p in patterns)
     print(f"{len(patterns)} patterns in {a.list}", file=sys.stderr)
+
+
+def counted(a):
+    listed = set(patterns(a.list))
+    with tempfile.TemporaryDirectory(prefix="pondra-startup-") as tmp:
+        counts = f"{tmp}/start.profraw"
+        begin(["env", f"LLVM_PROFILE_FILE={counts}", a.bin], f"{tmp}/lake", 120)
+        text = subprocess.run([cover.tool("llvm-profdata"), "merge", "--text", "-o", "-", counts], capture_output=True, text=True, check=True).stdout
+    # (its name comes after its file's where a function is private to one. Private to several, all but one get a number as they
+    # are linked into one program: `NAME.7`)
+    every = [(n.rpartition(";")[2], bool(v.strip("0\n"))) for n, v in re.findall(r"^(.+)\n# Func Hash:\n.+\n.+\n.+\n# Counter Values:\n((?:\d+\n)+)", text, re.M)]
+    files, ran = collections.Counter(n for n, _ in every), {n for n, some in every if some}
+    more = sorted({n for n in ran if pattern(n) not in listed} | {n + ".*" for n in ran if files[n] > 1})
+    with open(a.out, "w") as f:
+        f.writelines(n + "\n" for n in more)
+    print(f"{len(ran)} functions, {len(more)} of them not in the list, in {a.out}", file=sys.stderr)
 
 
 def commit():
@@ -268,6 +297,10 @@ if __name__ == "__main__":
     t.add_argument("--bin", required=True, help="an unstripped dist build of the program")
     t.add_argument("--lib", help="the library (pondra_lib) of the same build, traced through pondra.connect()")
     t.add_argument("--list", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "startup.txt"))
+    n = sub.add_parser("counted")
+    n.add_argument("--bin", required=True, help="the program that counts")
+    n.add_argument("--out", required=True)
+    n.add_argument("--list", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "startup.txt"))
     m = sub.add_parser("mark")
     m.add_argument("--objects", required=True, help="a folder of the objects of a build made with -C save-temps")
     m.add_argument("--list", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "startup.txt"))
@@ -277,4 +310,4 @@ if __name__ == "__main__":
     c.add_argument("--most-mb", type=float)
     c.add_argument("--list", help="also say where the listed functions landed (needs an unstripped build)")
     a = ap.parse_args()
-    {"trace": trace, "mark": mark, "check": check}[a.cmd](a)
+    {"trace": trace, "counted": counted, "mark": mark, "check": check}[a.cmd](a)

@@ -6507,7 +6507,7 @@ mod tests {
             assert_eq!(run("SELECT id FROM shop.t WHERE v = 21").await.unwrap(), "512");
             // (a row door's rows, COPY's among them: `Writer::shape`)
             let door = crate::writer::Writer::open_load(&here, theirs.clone(), "shop.t").await.map_err(anyhow::Error::from).unwrap();
-            let (batch, left_out) = door.read_sent(bytes::Bytes::from_static(br#"{"v": 22}"#), false).unwrap();
+            let (batch, left_out) = door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"v": 22}"#))).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(batch, left_out)).await.map_err(anyhow::Error::from).unwrap();
             assert_eq!(shaped.rows().column_by_name("id").unwrap().as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 513, "a door's row");
             // (a table that no grant of theirs names is, to them, not there: `rights::Refusal::unseen`)
@@ -17355,10 +17355,10 @@ mod tests {
             }
             // (a door's marker into the parent: refused by name; a door's row into the child: 23503)
             let p_door = crate::writer::Writer::open_load(&app, node.clone(), "p").await.map_err(anyhow::Error::from).unwrap();
-            let (marker, _) = p_door.read_sent(bytes::Bytes::from_static(br#"{"id": 1, "u": 1, "_deleted": true}"#), false).unwrap();
+            let (marker, _) = p_door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "u": 1, "_deleted": true}"#))).unwrap();
             refused(p_door.shape(crate::rules::Rows::Named(marker.clone(), crate::rules::LeftOut::None)).await.map(|_| ()).map_err(anyhow::Error::from), "0A000");
             let c_door = crate::writer::Writer::open_load(&app, node.clone(), "c").await.map_err(anyhow::Error::from).unwrap();
-            let (row, _) = c_door.read_sent(bytes::Bytes::from_static(br#"{"id": 7, "pid": 9, "pu": 9}"#), false).unwrap();
+            let (row, _) = c_door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7, "pid": 9, "pu": 9}"#))).unwrap();
             let sent = match c_door.put(crate::rules::Rows::Named(row, crate::rules::LeftOut::None), door_src("door-c")).await {
                 Ok(q) => q.ack.await.map(|_| ()),
                 Err(e) => Err(anyhow::Error::from(e)),
@@ -17499,7 +17499,7 @@ mod tests {
             node_write(&app, &node, "DROP TABLE b2", None).await.unwrap();
             assert_eq!(kept_for(&app, "p2").await, None, "the last key gone: the parent goes");
             let w = crate::writer::Writer::open_load(&app, node.clone(), "p2").await.map_err(anyhow::Error::from).unwrap();
-            let (b, _) = w.read_sent(bytes::Bytes::from_static(br#"{"id": 5, "_deleted": true}"#), false).unwrap();
+            let (b, _) = w.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 5, "_deleted": true}"#))).unwrap();
             let q = w.put(crate::rules::Rows::Named(b, crate::rules::LeftOut::None), door_src("marker-p2")).await.map_err(anyhow::Error::from).unwrap();
             q.ack.await.unwrap();
             // (3: DROP COLUMN, then the same in a transaction)
@@ -17537,7 +17537,7 @@ mod tests {
             node_write(&app, &node, "CREATE TABLE c7 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
             let first = kept_for(&app, "p7").await;
             let door = crate::writer::Writer::open_load(&app, node.clone(), "p7").await.map_err(anyhow::Error::from).unwrap();
-            let (b, _) = door.read_sent(bytes::Bytes::from_static(br#"{"id": 7}"#), false).unwrap();
+            let (b, _) = door.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 7}"#))).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(b, crate::rules::LeftOut::None)).await.map_err(anyhow::Error::from).unwrap();
             node_write(&app, &node, "ALTER TABLE c7 ADD FOREIGN KEY (pid) REFERENCES p7", None).await.unwrap();
             let second = kept_for(&app, "p7").await;
@@ -18400,6 +18400,44 @@ mod tests {
         .await
     }
 
+    /// A file of a table that a kept view joins holds in memory, from when it is written, the columns the view's changes read of
+    /// it, though none read it yet (`rerun::note_reads`): the tables of a load come one after another. The others are not held,
+    /// nor any of a table no such view reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_holds_what_a_kept_join_reads_from_when_it_is_written() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for s in [
+                "CREATE TABLE people (id BIGINT, town TEXT, age BIGINT)",
+                "CREATE TABLE sales (n BIGINT, who BIGINT, amount BIGINT, note TEXT)",
+                "CREATE TABLE towns (code BIGINT PRIMARY KEY, name TEXT, area BIGINT)",
+                "CREATE TABLE alone (n BIGINT, amount BIGINT)",
+                "CREATE MATERIALIZED VIEW by_town AS SELECT p.town, sum(s.amount) AS total FROM sales s JOIN people p ON s.who = p.id JOIN towns t ON t.name = p.town WHERE s.n > 0 GROUP BY p.town",
+                "CREATE MATERIALIZED VIEW plain AS SELECT n, sum(amount) AS total FROM alone GROUP BY n",
+                "INSERT INTO people VALUES (1, 'Oslo', 30), (2, 'Rome', 40)",
+                "INSERT INTO towns VALUES (10, 'Oslo', 454), (20, 'Rome', 1285)",
+                "INSERT INTO alone VALUES (1, 1)",
+                "INSERT INTO sales SELECT i, 1 + i % 2, i, 'n' FROM range(1, 1001) t(i)",
+                "CHECKPOINT",
+            ] {
+                run_sql(&app, &node, s).await.unwrap();
+            }
+            let hot = crate::hot::of(&app.lake);
+            for (table, held) in [("sales", vec!["amount", "n", "who"]), ("people", vec!["id", "town"]), ("towns", vec!["_deleted", "code", "name"]), ("alone", vec![])] {
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&format!("t/{table}")).await.unwrap().unwrap();
+                assert_eq!(meta.files.len(), 1, "{table}");
+                assert_eq!(hot.names(&meta.files[0].path).into_iter().collect::<Vec<_>>(), held, "{table}");
+            }
+            run_sql(&app, &node, "INSERT INTO people VALUES (3, 'Oslo', 50)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO sales VALUES (2000, 3, 7, 'n')").await.unwrap();
+            let kept = run_sql(&app, &node, "SELECT * FROM by_town ORDER BY town").await.unwrap();
+            assert_eq!(kept, run_sql(&app, &node, "SELECT p.town, sum(s.amount) AS total FROM sales s JOIN people p ON s.who = p.id WHERE s.n > 0 GROUP BY p.town ORDER BY town").await.unwrap());
+            marks.abort();
+        }
+        .await
+    }
+
     /// Two versions of one key in one door's batch, in a table that names itself by a UNIQUE: the batch's last version of id 1 takes
     /// code 10 away while id 2 names it, so the door's batch is refused (23503) and t stays empty. The rows come as NDJSON, as a door
     /// reads them.
@@ -18410,9 +18448,9 @@ mod tests {
             let node = crate::auth::Principal::node();
             node_write(&app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, code BIGINT UNIQUE, up BIGINT REFERENCES t (code))", None).await.unwrap();
             let w = crate::writer::Writer::open_load(&app, node.clone(), "t").await.map_err(anyhow::Error::from).unwrap();
-            let (batch, left_out) = w.read_sent(bytes::Bytes::from_static(br#"{"id": 1, "code": 10}
+            let (batch, left_out) = w.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"id": 1, "code": 10}
 {"id": 2, "code": 20, "up": 10}
-{"id": 1, "code": 11}"#), false).unwrap();
+{"id": 1, "code": 11}"#))).unwrap();
             let sent = match w.put(crate::rules::Rows::Named(batch, left_out), door_at("door-t", 1, None)).await {
                 Ok(q) => q.ack.await.map(|_| ()),
                 Err(e) => Err(anyhow::Error::from(e)),
@@ -23917,10 +23955,10 @@ mod tests {
         assert!(!told.iter().any(|t| t.starts_with("S search_path") || t.starts_with("V ")), "{told:?}");
         assert_eq!(client.ask("SELECT 1").await, ["D 1", "C SELECT 1", "Z I"], "nothing set, nothing told");
 
-        let sent = [("user", "ann"), ("database", "postgres"), ("options", "-c lock_timeout=2s -c TimeZone=Asia/Tokyo"), ("TimeZone", "Europe/Rome"), ("DateStyle", "iso, dmy"),
+        let sent = [("user", "ann"), ("database", "postgres"), ("options", "-c lock_timeout=2s -c TimeZone=Asia/Tokyo"), ("TimeZone", "Europe/Rome"), ("DateStyle", "iso, us"),
             ("client_encoding", "'utf-8'"), ("application_name", "pool"), ("extra_float_digits", "2"), ("geqo", "off"), ("_pq_.new", "1"), ("replication", "off")];
         let (mut client, told) = Client::open(&door, &sent).await;
-        for said in ["V _pq_.new", "S TimeZone=Europe/Rome", "S DateStyle=ISO, DMY", "S client_encoding=UTF8", "S application_name=pool", "Z I"] {
+        for said in ["V _pq_.new", "S TimeZone=Europe/Rome", "S DateStyle=ISO, MDY", "S client_encoding=UTF8", "S application_name=pool", "Z I"] {
             assert!(told.iter().any(|t| t == said), "{said}: {told:?}");
         }
         assert_eq!((client.value("SHOW lock_timeout").await.as_str(), client.value("SHOW extra_float_digits").await.as_str(), client.value("SHOW geqo").await.as_str()), ("2s", "2", "off"));
@@ -23934,7 +23972,7 @@ mod tests {
         assert_eq!(client.value("SHOW lock_timeout").await, "2s", "DISCARD ALL too");
 
         for (name, value, code, words) in [("nosuch", "1", "42704", "unrecognized configuration parameter \"nosuch\""), ("client_encoding", "LATIN1", "22023", "client_encoding = 'LATIN1'"),
-            ("replication", "database", "0A000", "replication"), ("lock_timeout", "soon", "22023", "lock_timeout"), ("shared_buffers", "1GB", "55P02", "shared_buffers")] {
+            ("replication", "database", "0A000", "replication"), ("DateStyle", "ISO, DMY", "0A000", "month first"), ("lock_timeout", "soon", "22023", "lock_timeout"), ("shared_buffers", "1GB", "55P02", "shared_buffers")] {
             let (mut refused, told) = Client::open(&door, &[("user", "ann"), (name, value)]).await;
             assert!(told[0].starts_with(&format!("E {code} ")) && told[0].contains(words), "{name} = {value}: {told:?}");
             assert_eq!(refused.answered().await, Vec::<String>::new(), "{name} = {value}: its connection ends");

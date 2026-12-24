@@ -15,7 +15,7 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures::future::Either;
 use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use datafusion::arrow::ipc::{reader::{StreamDecoder, StreamReader}, CompressionType};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -1050,7 +1050,7 @@ async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Pa
             let bytes = if b.num_rows() > 0 { encode_ipc(&[logged(&b, small)?])? } else { vec![] };
             Ok((Part { rows: b.num_rows() as u64, ..part }, bytes))
         };
-        parts.into_iter().map(one).collect()
+        crate::machine::own_work(values, || parts.into_iter().map(one).collect())
     };
     match values > SLICE && !crate::machine::process().one_loop() {
         true => tokio::task::spawn_blocking(encode).await?,
@@ -2286,6 +2286,7 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     // as for a page's spill, `optimize.rs`)
     let codec = (values >= 1024 && usize::BITS == 64).then_some(codec);
     let opts = IpcWriteOptions::default().try_with_compression(codec)?.try_with_compression_level(codec.filter(|c| *c == CompressionType::ZSTD).map(|_| LEVEL))?;
+    let own = if codec == Some(CompressionType::ZSTD) { values } else { 0 }; // (the log's: a shuffle's pieces are a query's work)
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};
@@ -2311,7 +2312,7 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
                 .map(|i| {
                     let part = b.slice(i * rows / n, (i + 1) * rows / n - i * rows / n);
                     let opts = &opts;
-                    s.spawn(move || encode_slice(&part, opts))
+                    s.spawn(move || crate::machine::own_work(own, || encode_slice(&part, opts)))
                 })
                 .collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("a log slice's encoder panicked")))).collect::<Result<Vec<_>>>()
@@ -2358,24 +2359,6 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
     Ok(StreamReader::try_new(ipc, None)?.collect::<Result<_, _>>()?)
 }
 
-/// The batches of an Arrow IPC stream a program sent, and their schema. What isn't compressed stays where it is, in `ipc`:
-/// a reader copies each message out first, 150 MB more for a million line items while the body is held beside them.
-pub fn decode_sent(ipc: &Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let in_place = || -> Result<_> {
-        let (mut rest, mut decoder, mut batches) = (Buffer::from(ipc.clone()), StreamDecoder::new(), vec![]);
-        while let Some(b) = decoder.decode(&mut rest)? {
-            batches.push(b);
-        }
-        decoder.finish()?;
-        Ok((decoder.schema().context("a stream with no schema")?, batches))
-    };
-    // (a stream with no end mark, whose last batch has no bytes of its own, reads as cut short there: the reader has the say)
-    in_place().or_else(|_| {
-        let stream = StreamReader::try_new(&ipc[..], None)?;
-        Ok((stream.schema(), stream.collect::<Result<_, _>>()?))
-    })
-}
-
 /// The batches of one part of a segment (`pack_with`: one batch, `sys::compact`ed, maybe in row slices), as they were
 /// appended: each batch's packed numbers made as they were (`packed_rows::unpack`), each slice's `_row_id`s run on from the
 /// slices before it (`sys::expand`). With `only`, its columns alone: the others' bytes are passed over, not unpacked (one is
@@ -2391,14 +2374,41 @@ pub fn part_slices(ipc: Bytes, only: Option<&Schema>) -> Result<impl Iterator<It
         let asked = if asked.is_empty() { (0..held.fields().len().min(1)).collect() } else { asked };
         stream = StreamReader::try_new(ipc, Some(asked))?;
     }
-    let mut at = 0i64;
-    Ok(stream.map(move |b| {
-        let b = crate::packed_rows::unpack(b?)?;
-        let n = b.num_rows() as i64;
-        let b = crate::row_stamps::expand(b, at);
-        at += n;
-        b
-    }))
+    let mut at = 0;
+    Ok(stream.map(move |b| as_appended(b?, &mut at)))
+}
+
+/// A slice of a part as it was appended, its rows from the part's `at`th on, which it moves past them.
+fn as_appended(b: RecordBatch, at: &mut i64) -> Result<RecordBatch> {
+    let b = crate::packed_rows::unpack(b)?;
+    let from = *at;
+    *at += b.num_rows() as i64;
+    crate::row_stamps::expand(b, from)
+}
+
+/// `part_slices` of a part whose bytes come in pieces: `push` takes the next one once `next` gave every slice whose bytes are here.
+#[derive(Default)]
+pub struct PartReader {
+    stream: StreamDecoder,
+    piece: Buffer,
+    at: i64,
+}
+
+impl PartReader {
+    /// The next piece of the part it reads, or the first of another (`first`), which that one must have come to its end for.
+    pub fn push(&mut self, piece: Bytes, first: bool) -> Result<()> {
+        if first {
+            self.end()?;
+            *self = Self::default();
+        }
+        self.piece = piece.into();
+        Ok(())
+    }
+
+    pub fn next(&mut self) -> Result<Option<RecordBatch>> { self.stream.decode(&mut self.piece)?.map(|b| as_appended(b, &mut self.at)).transpose() }
+
+    /// Refuses a part cut short.
+    pub fn end(&mut self) -> Result<()> { Ok(self.stream.finish()?) }
 }
 
 /// Milliseconds since the Unix epoch: the machine's clock on a node, the browser's on a page (`clock::wall_ms`).
@@ -2871,33 +2881,28 @@ mod tests {
         }
     }
 
+    /// A part read in pieces, cut anywhere, gives the slices it gives whole, and another part after it; one cut short is refused.
     #[test]
-    fn a_sent_stream_is_read_where_it_lies() {
-        use datafusion::arrow::array::{ArrayRef, Int64Array, NullArray, StringArray};
-        use datafusion::arrow::ipc::writer::StreamWriter;
-        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..5000));
-        let names: ArrayRef = Arc::new(StringArray::from_iter_values((0..5000).map(|i| format!("name {i}"))));
-        let b = RecordBatch::try_from_iter([("id", ids), ("name", names)]).unwrap();
-        let written = |b: &RecordBatch, how: IpcWriteOptions| {
-            let mut w = StreamWriter::try_new_with_options(vec![], &b.schema(), how).unwrap();
-            w.write(b).unwrap();
-            w.write(&b.slice(0, 3)).unwrap();
-            w.into_inner().unwrap()
-        };
-        let sent = Bytes::from(written(&b, IpcWriteOptions::default()));
-        let (schema, read) = decode_sent(&sent).unwrap();
-        assert_eq!((&schema, &read), (&b.schema(), &vec![b.clone(), b.slice(0, 3)]));
-        let text = read[0].column(1).to_data().buffers()[1].as_ptr();
-        assert!(sent.as_ptr_range().contains(&text), "the column's text is the body's own, not a copy");
-        // (compressed, as a client may send it; and with no end mark, a last batch of no bytes among them)
-        let packed = Bytes::from(written(&b, IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD)).unwrap()));
-        assert_eq!(decode_sent(&packed).unwrap().1, read);
-        let nulls = RecordBatch::try_from_iter([("n", Arc::new(NullArray::new(7)) as ArrayRef)]).unwrap();
-        for b in [&b, &nulls] {
-            let whole = written(b, IpcWriteOptions::default());
-            let open = Bytes::copy_from_slice(&whole[..whole.len() - 8]);
-            assert_eq!(decode_sent(&open).unwrap(), (b.schema(), vec![b.clone(), b.slice(0, 3)]), "no end mark");
-            assert!(decode_sent(&open.slice(..open.len() / 2)).is_err() || b.num_columns() == 1, "cut short");
+    fn a_part_read_in_pieces_gives_the_slices_it_gives_whole() {
+        let b = mixed(1003);
+        let part = |rows: &[RecordBatch]| Bytes::from(encode_ipc(rows).unwrap());
+        let parts = [part(&[b.clone(), b.slice(0, 1), b.slice(500, 3)]), part(&[b.slice(7, 90)])];
+        let whole: Vec<RecordBatch> = parts.iter().flat_map(|p| part_slices(p.clone(), None).unwrap().map(Result::unwrap)).collect();
+        for size in [1, 7, 1000, 1 << 20] {
+            let (mut reader, mut read) = (PartReader::default(), vec![]);
+            for part in &parts {
+                for from in (0..part.len()).step_by(size) {
+                    reader.push(part.slice(from..(from + size).min(part.len())), from == 0).unwrap();
+                    while let Some(b) = reader.next().unwrap() {
+                        read.push(b);
+                    }
+                }
+            }
+            reader.end().unwrap();
+            assert_eq!(read, whole, "in pieces of {size}");
+            reader.push(parts[0].slice(..parts[0].len() / 2), true).unwrap();
+            while reader.next().unwrap().is_some() {}
+            assert!(reader.push(parts[1].clone(), true).is_err(), "cut short");
         }
     }
 

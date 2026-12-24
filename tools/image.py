@@ -10,7 +10,9 @@ a release made, or from a binary of your own.
 
 Nothing is compiled: the image holds the binary the build tried and the suite tested (ADR-041).
 """
-import argparse, glob, os, platform, shutil, sys, tarfile, urllib.request
+import argparse, glob, hashlib, os, platform, shutil, sys, tarfile, urllib.error, urllib.request
+
+from package import python_version
 
 RELEASES = "https://github.com/alimardon123/pondra/releases/download"
 ARCHES = {"amd64": ("linux-x64", "x86_64"), "arm64": ("linux-arm64", "aarch64")}  # docker's name -> ours, the wheel's
@@ -31,13 +33,28 @@ def from_dist(dist, out):
     return made
 
 
+def sums(base, version):
+    """The SHA-256 of each of a release's files by its name: none for a release before 0.34.0, which carries no list."""
+    try:
+        with urllib.request.urlopen(f"{base}/SHA256SUMS", timeout=60) as f:
+            return {name: digest for digest, name in (line.split() for line in f.read().decode().splitlines())}
+    except urllib.error.HTTPError as e:
+        if e.code == 404 and tuple(map(int, version.split("-")[0].split("."))) < (0, 34, 0):
+            return {}
+        raise
+
+
 def from_release(version, out):
-    dist = os.path.join(out, ".release")
+    base, dist = f"{RELEASES}/v{version}", os.path.join(out, ".release")
     os.makedirs(dist, exist_ok=True)
-    for arch, (ours, wheel_arch) in ARCHES.items():
-        wheel = f"pondra-{version}-py3-none-manylinux_2_17_{wheel_arch}.manylinux2014_{wheel_arch}.whl"
+    listed = sums(base, version)
+    for ours, wheel_arch in ARCHES.values():
+        wheel = f"pondra-{python_version(version)}-py3-none-manylinux_2_17_{wheel_arch}.manylinux2014_{wheel_arch}.whl"
         for name in (f"pondra-{ours}.tar.gz", wheel):
-            urllib.request.urlretrieve(f"{RELEASES}/v{version}/{name}", os.path.join(dist, name))
+            file, _ = urllib.request.urlretrieve(f"{base}/{name}", os.path.join(dist, name))
+            with open(file, "rb") as f:
+                if listed and hashlib.file_digest(f, "sha256").hexdigest() != listed[name]:
+                    raise SystemExit(f"{base}/{name} isn't the file SHA256SUMS lists: no image is made")
     made = from_dist(dist, out)
     shutil.rmtree(dist)
     return made

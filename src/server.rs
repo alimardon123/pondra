@@ -1,7 +1,7 @@
 //! HTTP API. Every node ingests (`/append`), answers SQL and streams changes (`/watch`); metadata
 //! writes (tables, views, tasks, bulk inserts, tiering) go to the leader (followers forward them).
 use crate::statement::App;
-use crate::writer::Ack;
+use crate::writer::{Ack, Sent};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -58,7 +58,7 @@ pub fn router(app: App) -> Router {
         }))
         .route("/objects", get(|State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>| async move { Ok::<_, E>(Json(crate::objects::listed(&app.lake, &scope_of(who)).await?)) }))
         .merge(crate::statement::door_routes(&app)) // (every door's own: the console, MCP, /live, sign-in, Iceberg REST, Delta Sharing, the page's store; and the nodes' own and the node's probes, `peers.rs`)
-        .layer(axum::extract::DefaultBodyLimit::max(1 << 30)) // batches up to 1 GiB
+        .layer(axum::extract::DefaultBodyLimit::max(crate::writer::BODY)) // batches up to 1 GiB
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .layer(middleware::from_fn_with_state(app.clone(), used));
     // (outermost, what the registry puts around every route: the CORS door for the origins the operator names, so a
@@ -511,22 +511,24 @@ struct AppendParams {
 }
 
 /// Body: NDJSON rows, or an Arrow IPC stream (content-type application/vnd.apache.arrow.stream).
-async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Bytes) -> Result<Json<Ack>, E> {
+async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, headers: HeaderMap, body: Body) -> Result<Json<Ack>, E> {
+    let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
+    let size = http_body::Body::size_hint(&body).lower();
+    let sent = Sent::read(body.into_data_stream(), size, arrow).await?;
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0);
     // (the audit log's line for the rows, with the words its caller was told: S23)
-    let rows = async { append_rows(&app, &name, p, headers, body, &who).await.map_err(|E(e)| E(who.scope.told(e))) };
+    let rows = async { append_rows(&app, &name, p, sent, &who).await.map_err(|E(e)| E(who.scope.told(e))) };
     crate::writer::audited(&app, &who, "/append", &name, |e: &E| e.told(&who.scope), rows).await
 }
 
-async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap, body: Bytes, who: &crate::auth::Principal) -> Result<Json<Ack>, E> {
+async fn append_rows(app: &App, name: &str, p: AppendParams, sent: Sent, who: &crate::auth::Principal) -> Result<Json<Ack>, E> {
     app.log()?; // (a read-only node refuses before anything is read)
     if !p.producer.is_empty() && p.seq == 0 {
         return Err(E(anyhow::anyhow!(crate::writer::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
     }
     let name = &crate::writer::place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
-    let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
-    let (batch, left_out) = writer.read_sent(body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`; the body goes with it)
+    let (batch, left_out) = writer.read_sent(sent)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
     let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
     Ok(Json(queued.ack.await?))
