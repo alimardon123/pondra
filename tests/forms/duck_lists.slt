@@ -189,6 +189,12 @@ SELECT CAST(CAST(trunc(CAST(2.75 AS DECIMAL(4,2)), n) AS DOUBLE) AS VARCHAR) FRO
 ----
 2.7
 
+# (as far below 0 as a BIGINT goes: every digit is cut)
+query T
+SELECT CAST(trunc(CAST(2.75 AS DECIMAL(4,2)), n) AS VARCHAR) FROM (VALUES (CAST('-9223372036854775808' AS BIGINT))) v(n)
+----
+0.00
+
 # array_slice and list_slice of a string: its characters, as its subscript slices them (DuckDB's, 12-07); a step is
 # refused, as DuckDB refuses it
 query TTTB

@@ -323,7 +323,7 @@ struct Trunc {
 /// `x`, a DECIMAL of scale `s` cut to `n` places: the digits past them cut toward zero, and a negative `n` cuts whole digits
 /// (0 where they are past the digits). It stays at the scale `s`.
 fn cut_at(x: i128, s: i8, n: i64) -> i128 {
-    let drop = i64::from(s) - n;
+    let drop = i64::from(s).saturating_sub(n);
     if drop <= 0 {
         return x;
     }

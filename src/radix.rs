@@ -150,6 +150,19 @@ pub(crate) fn to_number(e: &Expr) -> Option<&Expr> {
 pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let Some(value) = to_number(&e) else { return Ok(Transformed::no(e)) };
     let text = value.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
+    // (`pondra_unread` over a value that is no text: `sparksql.rs` marks a column's cast without its type. The mark goes, so a
+    // filter on the cast of a number's column is one on the column again, which files and row groups are left out by)
+    if !text && matches!(value, Expr::ScalarFunction(f) if f.func.name() == "pondra_unread") {
+        let unmarked = |v: Expr| match v {
+            Expr::ScalarFunction(mut f) => Box::new(f.args.remove(0)),
+            v => Box::new(v),
+        };
+        return Ok(Transformed::yes(match e {
+            Expr::Cast(c) => Expr::Cast(Cast::new_from_field(unmarked(*c.expr), c.field)),
+            Expr::TryCast(c) => Expr::TryCast(TryCast::new_from_field(unmarked(*c.expr), c.field)),
+            e => e,
+        }));
+    }
     // (`pondra_truncate` and `pondra_unread` mark a cast Spark SQL wrote (`sparksql.rs`): Spark refuses `CAST('0x1F' AS INT)`
     // and `CAST('1_000' AS DECIMAL)`, so its casts read the text as the cast does)
     let done = matches!(value, Expr::ScalarFunction(f) if matches!(f.func.name(), "pondra_whole_text" | "pondra_decimal_text" | "pondra_truncate" | "pondra_unread"));
@@ -191,6 +204,21 @@ mod tests {
         // (a DECIMAL's text: a decimal's digits with their underscores between digits go, and nothing else)
         for (text, want) in [("1_000.5", "1000.5"), ("1_000.5_5", "1000.55"), ("-1_000.5", "-1000.5"), ("1e1_0", "1e10"), ("1_0e1", "10e1"), ("0x1F", "31"), ("1_000", "1000"), ("1_.5", "1_.5"), ("1._5", "1._5"), ("1_000e", "1000e"), ("1_0x1", "1_0x1"), ("1_000,5", "1_000,5"), ("1__0", "1__0"), ("1_", "1_")] {
             assert_eq!(written(text, true), want, "{text}");
+        }
+    }
+
+    /// The mark Spark SQL's cast to a DECIMAL puts on a column goes where the column is no text, so a filter on the cast is one
+    /// on the column again, by which files are left out. A text's stays.
+    #[tokio::test]
+    async fn a_numbers_cast_loses_sparks_mark() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        for (values, marked) in [("(1), (7)", false), ("(1.5), (7.5)", false), ("(1.5::DOUBLE)", false), ("('1.5')", true)] {
+            for cast in ["CAST", "TRY_CAST"] {
+                let sql = format!("SELECT x FROM (VALUES {values}) v(x) WHERE {cast}(pondra_unread(x) AS DECIMAL(12,2)) > 5");
+                let plan = ctx.sql(&sql).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+                assert_eq!(plan.contains("pondra_unread"), marked, "{sql}: {plan}");
+                assert!(values != "(1), (7)" || plan.contains("Int64(5)"), "the filter is on the column: {plan}");
+            }
         }
     }
 
