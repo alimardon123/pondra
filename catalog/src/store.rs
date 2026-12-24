@@ -3681,6 +3681,23 @@ impl Lake {
         Ok(bytes)
     }
 
+    /// A range of one of the lake's own objects, read once: from the SSD tier if it is there, else from the bucket (and not kept).
+    pub async fn object_piece(&self, path: &str, range: std::ops::Range<u64>) -> Result<Bytes> {
+        if let Some((file, _)) = self.disk.as_ref().and_then(|d| d.get(path)) {
+            let (mut held, want) = (Vec::with_capacity((range.end - range.start) as usize), range.end - range.start);
+            let read = async {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                let mut file = tokio::fs::File::open(file).await?;
+                file.seek(std::io::SeekFrom::Start(range.start)).await?;
+                file.take(want).read_to_end(&mut held).await
+            };
+            if read.await.is_ok_and(|n| n as u64 == want) {
+                return Ok(held.into());
+            }
+        }
+        Ok(self.store.get_range(&file_place(path), range).await?)
+    }
+
     /// Where `path` is read whole, past the caches: this lake's bucket, or a branch's base's (a
     /// backup copies through it, a piece at a time).
     pub fn reader(&self, path: &str) -> Result<(Store, Path)> {
@@ -3783,6 +3800,9 @@ impl Lake {
     }
 
     pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
+
+    /// Does this node keep segment `n`'s rows of `table` decoded?
+    pub fn at_hand(&self, n: u64, table: &str) -> bool { self.tail.lock().unwrap().rows.get(table).is_some_and(|t| t.contains_key(&n)) }
 
     /// A segment's rows of `table` as this node has them at hand: decoded, or as the log keeps them.
     pub async fn logged(&self, n: u64, seg: &Segment, table: &str) -> Result<Logged> {

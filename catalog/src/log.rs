@@ -2354,14 +2354,41 @@ pub fn part_slices(ipc: Bytes, only: Option<&Schema>) -> Result<impl Iterator<It
         let asked = if asked.is_empty() { (0..held.fields().len().min(1)).collect() } else { asked };
         stream = StreamReader::try_new(ipc, Some(asked))?;
     }
-    let mut at = 0i64;
-    Ok(stream.map(move |b| {
-        let b = crate::packed_rows::unpack(b?)?;
-        let n = b.num_rows() as i64;
-        let b = crate::row_stamps::expand(b, at);
-        at += n;
-        b
-    }))
+    let mut at = 0;
+    Ok(stream.map(move |b| as_appended(b?, &mut at)))
+}
+
+/// A slice of a part as it was appended, its rows from the part's `at`th on, which it moves past them.
+fn as_appended(b: RecordBatch, at: &mut i64) -> Result<RecordBatch> {
+    let b = crate::packed_rows::unpack(b)?;
+    let from = *at;
+    *at += b.num_rows() as i64;
+    crate::row_stamps::expand(b, from)
+}
+
+/// `part_slices` of a part whose bytes come in pieces: `push` takes the next one once `next` gave every slice whose bytes are here.
+#[derive(Default)]
+pub struct PartReader {
+    stream: StreamDecoder,
+    piece: Buffer,
+    at: i64,
+}
+
+impl PartReader {
+    /// The next piece of the part it reads, or the first of another (`first`), which that one must have come to its end for.
+    pub fn push(&mut self, piece: Bytes, first: bool) -> Result<()> {
+        if first {
+            self.end()?;
+            *self = Self::default();
+        }
+        self.piece = piece.into();
+        Ok(())
+    }
+
+    pub fn next(&mut self) -> Result<Option<RecordBatch>> { self.stream.decode(&mut self.piece)?.map(|b| as_appended(b, &mut self.at)).transpose() }
+
+    /// Refuses a part cut short.
+    pub fn end(&mut self) -> Result<()> { Ok(self.stream.finish()?) }
 }
 
 /// Milliseconds since the Unix epoch: the machine's clock on a node, the browser's on a page (`clock::wall_ms`).
@@ -2799,6 +2826,31 @@ mod tests {
             let open = Bytes::copy_from_slice(&whole[..whole.len() - 8]);
             assert_eq!(decode_sent(&open).unwrap(), (b.schema(), vec![b.clone(), b.slice(0, 3)]), "no end mark");
             assert!(decode_sent(&open.slice(..open.len() / 2)).is_err() || b.num_columns() == 1, "cut short");
+        }
+    }
+
+    /// A part read in pieces, cut anywhere, gives the slices it gives whole, and another part after it; one cut short is refused.
+    #[test]
+    fn a_part_read_in_pieces_gives_the_slices_it_gives_whole() {
+        let b = mixed(1003);
+        let part = |rows: &[RecordBatch]| Bytes::from(encode_ipc(rows).unwrap());
+        let parts = [part(&[b.clone(), b.slice(0, 1), b.slice(500, 3)]), part(&[b.slice(7, 90)])];
+        let whole: Vec<RecordBatch> = parts.iter().flat_map(|p| part_slices(p.clone(), None).unwrap().map(Result::unwrap)).collect();
+        for size in [1, 7, 1000, 1 << 20] {
+            let (mut reader, mut read) = (PartReader::default(), vec![]);
+            for part in &parts {
+                for from in (0..part.len()).step_by(size) {
+                    reader.push(part.slice(from..(from + size).min(part.len())), from == 0).unwrap();
+                    while let Some(b) = reader.next().unwrap() {
+                        read.push(b);
+                    }
+                }
+            }
+            reader.end().unwrap();
+            assert_eq!(read, whole, "in pieces of {size}");
+            reader.push(parts[0].slice(..parts[0].len() / 2), true).unwrap();
+            while reader.next().unwrap().is_some() {}
+            assert!(reader.push(parts[1].clone(), true).is_err(), "cut short");
         }
     }
 
