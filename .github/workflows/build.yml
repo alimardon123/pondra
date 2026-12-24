@@ -968,8 +968,8 @@ jobs:
 
   # The suite, on linux-x64's very binary, in parts side by side: the quick correctness suite
   # (upserts, split brain, crashes, clients, Kafka, windows, sums, schemas, files on S3, lakes on
-  # GCS and Azure, scale, Flight…) in `tools/impact.py` SHARDS (eight), four side by side on a machine
-  # (`tools/together.py`), each section dealt by its measured time (`harness.py all --shard`), and frames against Polars, the console in Chromium,
+  # GCS and Azure, scale, Flight…) dealt by its sections' measured times over three machines (`harness.py all --shard`), four
+  # lanes side by side on each (`tools/together.py`) that take the next section as they end one, and frames against Polars, the console in Chromium,
   # every example on the website, then a cluster losing its leader twice. (A machine a shard, to
   # 12-23, had six of them wait on their nodes: two at once kept 4 cores a quarter busy, and four at once
   # took as long as apart, 578-647 s.)
@@ -1009,15 +1009,15 @@ jobs:
           key: kafka_2.13-4.3.1
       - name: harness.py all, this part
         if: matrix.shard
-        run: | # (its shards side by side: tools/together.py)
+        run: | # (four at once, each taking the next section as it ends one: tools/together.py, harness.py --beside)
           # (Azure's emulator, for harness.py clouds: pinned, with npm's missing OpenTelemetry release worked around: tools/azurite/)
           npm install --no-audit --no-fund --prefix tools/azurite
           export AZURITE="$PWD/tools/azurite/node_modules/.bin/azurite-blob"
           if [ "${{ steps.kafka.outputs.cache-hit }}" != "true" ]; then
             (curl -sSfL https://dlcdn.apache.org/kafka/4.3.1/kafka_2.13-4.3.1.tgz || curl -sSfL https://archive.apache.org/dist/kafka/4.3.1/kafka_2.13-4.3.1.tgz) | tar xz -C ~
           fi
-          for k in ${{ matrix.shard }}; do
-            echo "shard-${k%/*}: python3 tools/harness.py all --port {port} --shard $k ${{ matrix.only && format('--only {0}', matrix.only) || '' }}"
+          for k in ${{ matrix.lanes }}; do
+            echo "lane-$k: python3 tools/harness.py all --port {port} --shard ${{ matrix.shard }} --beside $RUNNER_TEMP/taken ${{ matrix.only && format('--only {0}', matrix.only) || '' }}"
           done | python3 tools/together.py
       - name: What 1.0 keeps (ADR-068), against main's list
         if: ${{ !matrix.shard }}
@@ -1035,14 +1035,15 @@ jobs:
       - name: The mark and colours from brand/ only (ADR-032)
         if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' brand ')) }}
         run: python3 tools/brand_check.py --node
-      - name: The console in Chromium
-        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' console ')) }}
+      - name: The console in Chromium, and every example on the website, side by side
+        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' console ') || contains(needs.plan.outputs.part, ' docs ')) }}
+        env:
+          PART: ${{ needs.plan.outputs.part || ' console docs ' }}
         run: |
-          npm install --no-save --prefix tools axe-core@4.13.0   # (its accessibility audit)
-          python3 tools/console_check.py
-      - name: Every example on the website runs
-        if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' docs ')) }}
-        run: python3 tools/docs_check.py
+          npm install --no-save --prefix tools axe-core@4.13.0   # (the console's accessibility audit)
+          { [[ $PART != *" docs "* ]] || echo "docs: python3 tools/docs_check.py"
+            [[ $PART != *" console "* ]] || echo "console: python3 tools/console_check.py --port 21000"
+          } | python3 tools/together.py
       - name: A cluster loses its leader twice
         if: ${{ !matrix.shard && (needs.plan.outputs.part == '' || contains(needs.plan.outputs.part, ' failover ')) }}
         run: python3 tools/cluster.py failover --secs 30
