@@ -2139,7 +2139,7 @@ pub(crate) struct Snapshotted {
 /// Is a snapshot due at `now`, the catalog's log having `files` files since the last one? Not within `wait` of the last try; then
 /// once a minute has passed since it, or at once when `files` of the log are since the last (a reader lays them over it).
 fn snapshot_due_at(s: &Snapshotted, now: Instant, files: u64) -> bool {
-    let since = now.saturating_duration_since(s.tried);
+    let since = now.duration_since(s.tried);
     since >= s.wait && (since >= SNAPSHOT_EVERY || files >= SNAPSHOT_FILES)
 }
 
