@@ -330,16 +330,17 @@ pub struct Expanded {
     /// text pass, host statement or tree pass changed it; `Tree` where only tree passes did, on the input's own parse;
     /// `Lost` where text changed before the parse (`statement::ran`, `statement::spanned`).
     pub sent: Places,
-    /// The headings of its answer as its input wrote them, where the front wrote `tree`; None: `text`'s own (`headings`).
+    /// The headings of its answer as its input wrote them, where the front wrote its text otherwise; with no `tree` and none
+    /// here, `text`'s own (`headings`).
     pub headings: Option<Arc<crate::headings::Headings>>,
 }
 
 impl Expanded {
     /// What its answer's columns are headed by, from the statement as written.
     pub fn headings(&self) -> Option<Arc<crate::headings::Headings>> {
-        match self.tree {
-            Some(_) => self.headings.clone(),
-            None => crate::headings::written(&self.text),
+        match (&self.headings, &self.tree) {
+            (None, None) => crate::headings::written(&self.text),
+            (headings, _) => headings.clone(),
         }
     }
 
@@ -393,7 +394,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         || outside.iter().any(|(n, _)| named(n)) || sql.contains("pondra_at(") || crate::change_feed::mentioned(sql) || formats.iter().any(|f| named(&format!("read_{}", f.name)));
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
-            Some(apart) => Expanded::of_text(apart),
+            Some(apart) => Expanded { headings: crate::headings::written(sql), ..Expanded::of_text(apart) },
             None => Expanded { text: sql.to_string(), tree: None, sent: Places::of(sql, input), headings: None }, // (the caller's own, unless a text pass or the host's statements changed it)
         })
     };
