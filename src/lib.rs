@@ -191,8 +191,6 @@ mod or_ranges;
 mod shown;
 mod in_turn;
 mod unread;
-#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the hot columns are the lake's; what reads them, `unread`, is every build's)
-mod narrow;
 mod few_groups;
 mod nans;
 mod one_report;
@@ -218,6 +216,7 @@ mod reuse;
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
+use pondra_catalog::narrow;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
 mod reach;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)

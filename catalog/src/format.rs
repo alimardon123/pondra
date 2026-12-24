@@ -92,7 +92,8 @@ use std::time::Duration;
 /// a node from before plans the slice, and a change that names its author, in UTC without a word (`ZONES`).
 /// 37: a FOREIGN KEY Pondra enforces (`constraints::links_format`): a node from before says of no row it writes when it read the parent, and
 /// takes a parent's row without asking its children (`ENFORCED`).
-pub const FORMAT: u32 = ENFORCED;
+/// 38: a logged batch's numbers kept packed, which a node from before would read as the numbers (`PACKED`, ADR-108).
+pub const FORMAT: u32 = PACKED;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -281,6 +282,14 @@ pub const ZONES: u32 = 36;
 /// FORMAT and tools/upgrade_check.py if main moved first.)
 pub const ENFORCED: u32 = 37;
 
+/// The format whose logs keep a batch's numbers packed (ADR-108): a batch of 1,024 rows or more is written with each column that holds
+/// in fewer bytes as its distances from its least, and the type it had in the field's metadata (`packed_rows`), which a node from before
+/// would read as the numbers (a 16-byte decimal as a 4-byte distance). So a log is packed only once the lake is here, and a node cut
+/// off while the others raised the format could read the distances as numbers for up to about a second, until `watch` stops it, as for
+/// every format. A lake moves to it by itself, as to `ZONES`, and a new lake starts there.
+/// (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's PACKED and tools/forms_check.py's FIRST.)
+pub const PACKED: u32 = 38;
+
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
 /// opens, a moment after a program's or a page's first CREATE TABLE may come.
@@ -325,6 +334,9 @@ pub async fn at_authors(cat: &Catalog) -> bool { of(cat).await.is_ok_and(|s| s.f
 /// Is the lake at `ZONES`, whose every node reads the time zone of a slice's session, and a change's with its other settings?
 /// No when its format can't be read.
 pub async fn at_zones(cat: &Catalog) -> bool { of(cat).await.is_ok_and(|s| s.format >= ZONES) }
+
+/// Is the lake at `PACKED`, whose every node reads a logged batch's packed numbers (`packed_rows`)? No when its format can't be read.
+pub async fn at_packed(cat: &Catalog) -> bool { of(cat).await.is_ok_and(|s| s.format >= PACKED) }
 
 /// A lake written by a newer Pondra than this one.
 #[derive(Debug)]
@@ -620,12 +632,13 @@ pub fn raise(lake: Arc<Lake>, members: Arc<dyn Members>) {
 /// before the lists).
 fn first() -> u32 { if known() >= LISTS { by_itself(known()) } else { BASE } }
 
-/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `ZONES` once every node knows
-/// it, `AUTHORS` once they know that, `OBJECT_IDS` once they know that, `TOLD` once they know that, `STAMPS` once they know that,
+/// The newest format a lake moves to by itself once every node knows `ready` (at least `LISTS`): `PACKED` once every node knows
+/// it, `ZONES` once they know that, `AUTHORS` once they know that, `OBJECT_IDS` once they know that, `TOLD` once they know that, `STAMPS` once they know that,
 /// else `BOUNDS` at most. The formats between move only by `require`, when something needs one, unless one of these takes the
 /// lake past them (`AUTHORS` takes it past `SKETCHES`, `ZONES` past `QUANTILES`): then every node knows them too.
 fn by_itself(ready: u32) -> u32 {
     match ready {
+        r if r >= PACKED => PACKED,
         r if r >= ZONES => ZONES,
         r if r >= AUTHORS => AUTHORS,
         r if r >= OBJECT_IDS => OBJECT_IDS,
@@ -710,7 +723,7 @@ mod tests {
     /// built from main, which knows `AUTHORS` and reads no slice's zone, holds the lake below `ZONES` (`by_itself`).
     #[test]
     fn a_lake_moves_to_the_newest_format_every_node_knows() {
-        assert_eq!((by_itself(OBJECT_IDS), by_itself(SKETCHES), by_itself(AUTHORS), by_itself(QUANTILES), by_itself(ZONES)), (OBJECT_IDS, OBJECT_IDS, AUTHORS, AUTHORS, ZONES));
+        assert_eq!((by_itself(OBJECT_IDS), by_itself(SKETCHES), by_itself(AUTHORS), by_itself(QUANTILES), by_itself(ZONES), by_itself(PACKED)), (OBJECT_IDS, OBJECT_IDS, AUTHORS, AUTHORS, ZONES, PACKED));
     }
 
 }

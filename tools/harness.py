@@ -11094,7 +11094,7 @@ def hot_under_line():
     for statement in ["CREATE TABLE hl (a BIGINT, b BIGINT, c BIGINT, d BIGINT)"] + [
             f"INSERT INTO hl SELECT value + {i * 1000000}, value * 2, value % 1000, value + 7 FROM generate_series(1, 1000000)" for i in range(HOT_LINE_FILES)] + [
             "CREATE TABLE hw (a BIGINT, b BIGINT, c BIGINT, d BIGINT)"] + [  # (the second check's: made here too, before any node starts)
-            # (numbers of a range past four bytes in every batch, so each is held at its own eight: `src/narrow.rs`)
+            # (numbers of a range past four bytes in every batch, so each is held at its own eight: `catalog/src/narrow.rs`)
             f"INSERT INTO hw SELECT {', '.join(f'(value + {k}) * 7919000003 % 10000000019' for k in range(4))} FROM generate_series(1, 1000000)" for _ in range(HOT_HELD_FILES)]:
         subprocess.run([BIN, "sql", "--dir", lake, statement], check=True, capture_output=True, timeout=900)  # (a bulk INSERT is a file of its own)
     env = {"PONDRA_HOT_GB": "2", "PONDRA_MEMORY_MAX_GB": "1"}
@@ -11352,7 +11352,7 @@ def hot():
     # A lake in memory holds every file hot once its first query's loads settle (`hot.rs`): its files are in memory
     # already, so its cache takes the query memory's room, and a file loads on its first read. Under a query memory of
     # 0.333 GB (a quarter of it, 89 MB, held five of nine files and left the rest in Parquet), its 10M rows (the two columns a
-    # GROUP BY reads, 160 MB at their types' width and 60 MB as they are held, in two bytes and in four: `src/narrow.rs`) are
+    # GROUP BY reads, 160 MB at their types' width and 60 MB as they are held, in two bytes and in four: `catalog/src/narrow.rs`) are
     # held whole once the first query's background loads are done; the first query itself reads Parquet, as before.
     mem = Node(":memory:", A.port, env={"PONDRA_MEMORY_GB": "0.333"}).start()
     try:
