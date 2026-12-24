@@ -10,6 +10,16 @@ use futures::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 
+/// `work`, a statement's work on the CPU that others of its kind go on beside, in a task of its own: as a plan's partition
+/// tasks run (`oom`'s tracer), so on the queries' runtime and its memory the statement's. In place on a page, which has one
+/// loop. Its panic is its caller's, and a caller that goes takes work that hasn't begun with it.
+pub async fn on_a_core<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+    match crate::machine::process().one_loop() {
+        true => Ok(work()),
+        false => Ok(datafusion::common::runtime::SpawnedTask::spawn(async move { work() }).join_unwind().await?),
+    }
+}
+
 /// Start a loop that must keep its pace whatever the queries do (the memory watch) on a thread of its own: on the
 /// node's runtime, a query's partitions busy on every core held its timer back past the moment it had to look (the
 /// hot memory-line check passed its line now and then). It is the process's, not a node's (`oom::Watch`): no node's

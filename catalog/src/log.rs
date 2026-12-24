@@ -17,7 +17,7 @@ use futures::future::Either;
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
-use datafusion::arrow::ipc::{reader::{StreamDecoder, StreamReader}, CompressionType};
+use datafusion::arrow::ipc::{reader::{StreamDecoder, StreamReader}, root_as_message, CompressionType, MessageHeader};
 use datafusion::arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2485,17 +2485,61 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
 /// read where the part has none of them, for its rows' count).
 ///
 /// Each batch is decoded as it is asked for: a fold takes a part a slice at a time (`query::tail_stream`).
-pub fn part_slices(ipc: Bytes, only: Option<&Schema>) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send + use<>> {
-    let ipc = std::io::Cursor::new(ipc);
-    let mut stream = StreamReader::try_new(ipc.clone(), None)?;
-    if let Some(only) = only {
-        let held = stream.schema();
-        let asked: Vec<usize> = (0..held.fields().len()).filter(|&i| only.index_of(held.field(i).name()).is_ok()).collect();
-        let asked = if asked.is_empty() { (0..held.fields().len().min(1)).collect() } else { asked };
-        stream = StreamReader::try_new(ipc, Some(asked))?;
+pub fn part_slices(ipc: Bytes, only: Option<&Schema>) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send + use<>> { Slice::whole(ipc).batches(only) }
+
+/// A part of a segment, or one of its row slices (`cut`) with the schema's message before it: a stream either way.
+pub struct Slice {
+    schema: Bytes, // (none before a whole part, which begins with it)
+    rows: Bytes,
+    at: i64, // the part's rows before it
+}
+
+impl Slice {
+    fn whole(part: Bytes) -> Slice { Slice { schema: Bytes::new(), rows: part, at: 0 } }
+
+    /// Its bytes in the log.
+    pub fn len(&self) -> usize { self.rows.len() }
+
+    /// Its batches (`part_slices`).
+    pub fn batches(self, only: Option<&Schema>) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send + use<>> {
+        use bytes::Buf;
+        let read = |asked| StreamReader::try_new(self.schema.clone().chain(self.rows.clone()).reader(), asked);
+        let mut stream = read(None)?;
+        if let Some(only) = only {
+            let held = stream.schema();
+            let asked: Vec<usize> = (0..held.fields().len()).filter(|&i| only.index_of(held.field(i).name()).is_ok()).collect();
+            stream = read(Some(if asked.is_empty() { (0..held.fields().len().min(1)).collect() } else { asked }))?;
+        }
+        let mut at = self.at;
+        Ok(stream.map(move |b| as_appended(b?, &mut at)))
     }
-    let mut at = 0;
-    Ok(stream.map(move |b| as_appended(b?, &mut at)))
+}
+
+/// A part's row slices (`encode_sliced`), each to be read by itself, on a core of its own: their batches in order are the
+/// part's. The part whole where it holds dictionaries, which its later batches may read too.
+pub fn cut(part: Bytes) -> Result<Vec<Slice>> {
+    let word = |at: usize| part.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (mut out, mut schema, mut from, mut at) = (vec![], Bytes::new(), 0, 0);
+    loop {
+        let header = from + if word(from) == u32::MAX { 8 } else { 4 };
+        let body = header + word(header - 4) as usize;
+        if body == header {
+            return Ok(out); // (the end's marker, or the end)
+        }
+        let short = || anyhow!("a part of the log is cut short");
+        let message = root_as_message(part.get(header..body).ok_or_else(short)?)?;
+        let end = body + usize::try_from(message.bodyLength())?;
+        anyhow::ensure!(end <= part.len(), short());
+        match (message.header_type(), message.header_as_record_batch()) {
+            (MessageHeader::Schema, _) => schema = part.slice(from..end),
+            (_, Some(batch)) => {
+                out.push(Slice { schema: schema.clone(), rows: part.slice(from..end), at });
+                at += batch.length();
+            }
+            _ => return Ok(vec![Slice::whole(part)]),
+        }
+        from = end;
+    }
 }
 
 /// A slice of a part as it was appended, its rows from the part's `at`th on, which it moves past them.
@@ -3055,6 +3099,28 @@ mod tests {
             assert_eq!(parts.len(), k, "{k} slices");
             let ids: Vec<i64> = parts.iter().flat_map(|p| p.column_by_name(crate::text::ROW_ID).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
             assert_eq!(ids, ((7 << 32)..(7 << 32) + n).collect::<Vec<_>>(), "{k} slices: each row its own id, in order");
+        }
+    }
+
+    /// A part's slices, each read by itself and the last first, are the batches the part gives whole: the row ids of each, some
+    /// columns or all. A part with a dictionary, which its second batch reads too, is one slice, and one cut short is refused.
+    #[test]
+    fn a_parts_slices_are_read_each_by_itself() {
+        let logged = crate::row_stamps::compact(&crate::row_stamps::stamp(&mixed(1003), 7 << 32).unwrap()).unwrap();
+        let sliced = Bytes::from(encode_sliced(&[logged], |_| 4).unwrap());
+        let keys: DictionaryArray<Int32Type> = ["a", "b", "a", "c"].into_iter().collect();
+        let coded = RecordBatch::try_from_iter([("s", Arc::new(keys) as ArrayRef)]).unwrap();
+        let coded = Bytes::from(encode_sliced(&[coded.clone(), coded.slice(1, 2)], |_| 4).unwrap());
+        let some = Schema::new(vec![datafusion::arrow::datatypes::Field::new("s", DataType::Utf8, true)]);
+        for (part, slices) in [(&sliced, 4), (&coded, 1)] {
+            for only in [None, Some(&some)] {
+                let cut = cut(part.clone()).unwrap();
+                assert_eq!(cut.len(), slices);
+                let mut read: Vec<Vec<RecordBatch>> = cut.into_iter().rev().map(|s| s.batches(only).unwrap().collect::<Result<_>>().unwrap()).collect();
+                read.reverse();
+                assert_eq!(read.concat(), decode_part(part, only).unwrap());
+            }
+            assert!(cut(part.slice(..part.len() / 2)).is_err(), "cut short");
         }
     }
 

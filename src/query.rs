@@ -119,7 +119,7 @@ impl Reading<'_> {
                 (self.of, self.at) = ((n, ts_ms), 0);
             }
             match read {
-                Came::Rows(rows) => self.rows = rows.slices(None),
+                Came::Rows(rows) => self.rows = rows.slices(),
                 Came::Piece(bytes, first) => self.part.push(bytes, first)?,
             }
         }
@@ -249,16 +249,15 @@ async fn listed(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: 
 #[allow(clippy::too_many_arguments)]
 async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys: bool, filed: bool, by: bool, only: Option<&SchemaRef>) -> Result<Vec<(u64, Vec<RecordBatch>)>> {
     let segs = &listed.segs;
-    // Fetch many segments at once: on object storage each one may be a round trip. (A file
-    // commit's rows come with their system columns: the log's rows get theirs from their segment.)
-    let fetches: Vec<_> = segs.iter().map(|(n, seg)| async move {
-        let mut rows: Vec<(RecordBatch, bool)> = lake.segment_columns(*n, seg, table, only.map(|s| s.as_ref())).await?.iter().map(|b| (b.clone(), true)).collect();
-        if filed {
-            rows.extend(filed_rows(lake, seg, table, false, 0, u64::MAX).await?.into_iter().map(|b| (b, false)));
-        }
-        anyhow::Ok(rows)
-    }).collect();
-    let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
+    let logged = lake.segments_rows(&segs.iter().map(|(n, seg)| (*n, seg.as_ref())).collect::<Vec<_>>(), table, only).await?;
+    let mut fetched: Vec<Vec<(RecordBatch, bool)>> = logged.iter().map(|rows| rows.iter().map(|b| (b.clone(), true)).collect()).collect();
+    if filed {
+        // (many at once, as each may be a round trip to the bucket; a file commit's rows come with their system columns, where
+        // the log's get theirs from their segment)
+        let files: Vec<_> = segs.iter().map(|(_, seg)| filed_rows(lake, seg, table, false, 0, u64::MAX)).collect();
+        let files: Vec<Vec<RecordBatch>> = futures::stream::iter(files).buffered(32).try_collect().await?;
+        fetched.iter_mut().zip(files).for_each(|(rows, more)| rows.extend(more.into_iter().map(|b| (b, false))));
+    }
     // (a merge table's markers too: `TableMeta::reading`)
     let target = match (only, &listed.meta) {
         (Some(only), _) => Some(only.clone()),
@@ -415,8 +414,9 @@ impl Tail {
 
     /// A tail read by column (`s`'s columns) with its rows of a batch or more held as pieces, cut at segments' ends: a
     /// piece closes once it has `PIECE` rows or at the last segment, so a fold, which stops at a segment, finds most of
-    /// them whole. Fewer rows than a batch stay as they are.
-    fn hold(&mut self, s: &SchemaRef) -> Result<()> {
+    /// them whole. A big append's rows are several pieces of the same segments (`shared`), and `cores` pieces are made at once.
+    /// Fewer rows than a batch stay as they are.
+    async fn hold(&mut self, s: &SchemaRef, cores: usize) -> Result<()> {
         if self.rows.iter().map(|b| b.num_rows()).sum::<usize>() < TAIL_BATCH {
             return Ok(());
         }
@@ -424,15 +424,21 @@ impl Tail {
         let ends = std::mem::take(&mut self.ends);
         self.bounds.clear();
         self.ranges = Default::default();
-        let (mut from, mut first) = (0, None::<u64>);
+        let (mut from, mut first, mut parts) = (0, None::<u64>, vec![]);
         for (i, &(n, end)) in ends.iter().enumerate() {
             first.get_or_insert(n);
             if end - from >= PIECE || i + 1 == ends.len() {
-                let part = slice_rows(&rows, from, end - from);
-                self.pieces.push(Span { first: first.take().unwrap_or(n), last: n, rows: crate::hot::Piece::of(s, &part)? });
+                let first = first.take().unwrap_or(n);
+                parts.extend(shared(slice_rows(&rows, from, end - from)).into_iter().map(|rows| (first, n, rows, s.clone())));
                 from = end;
             }
         }
+        drop(rows); // (each piece's go as it is made)
+        let made = futures::stream::iter(parts).map(|(first, last, rows, s)| async move {
+            let rows = crate::spawns::on_a_core(move || crate::hot::Piece::of(&s, &rows)).await??;
+            anyhow::Ok(Span { first, last, rows })
+        });
+        self.pieces.extend(made.buffered(cores).try_collect::<Vec<_>>().await?);
         self.bytes = self.pieces.iter().map(|p| p.rows.bytes()).sum();
         Ok(())
     }
@@ -463,6 +469,7 @@ impl Tail {
 
     /// The tail as it is kept in `most` bytes: whole where it fits, else its oldest pieces that do, so a log past the room
     /// costs a read of what is past it alone. Its rows go first: they are the newest, and `through` is then the last piece's.
+    /// Pieces of the same segments go together, as `through` says all its rows are here.
     /// None when no piece is left.
     fn cut(mut self, most: usize) -> Option<Tail> {
         if self.bytes <= most {
@@ -473,13 +480,32 @@ impl Tail {
         self.ends.clear();
         self.ranges = Default::default();
         let mut bytes: usize = self.pieces.iter().map(|p| p.rows.bytes()).sum();
-        while bytes > most {
-            bytes -= self.pieces.pop()?.rows.bytes();
+        let mut gone = u64::MAX; // (the first segment of the oldest piece let go)
+        while bytes > most || self.pieces.last().is_some_and(|p| p.last >= gone) {
+            let p = self.pieces.pop()?;
+            (bytes, gone) = (bytes - p.rows.bytes(), p.first);
         }
         self.through = self.pieces.last()?.last;
         self.bytes = bytes;
         Some(self)
     }
+}
+
+/// The rows of a piece as several cores make it: a piece from each `PIECE` rows or more, cut between batches alone, as a
+/// piece holds its batches' strings whole.
+fn shared(rows: Vec<RecordBatch>) -> Vec<Vec<RecordBatch>> {
+    let mut left: usize = rows.iter().map(|b| b.num_rows()).sum();
+    let (mut out, mut last, mut held) = (vec![], vec![], 0);
+    for b in rows {
+        if held >= PIECE && left >= PIECE {
+            out.push(std::mem::take(&mut last));
+            held = 0;
+        }
+        (held, left) = (held + b.num_rows(), left - b.num_rows());
+        last.push(b);
+    }
+    out.push(last);
+    out
 }
 
 /// Rows `from` to `from + len` of `rows`, as slices of their batches.
@@ -599,7 +625,7 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
         t.add(segments_read(lake, table, &listed, keyed, sys, false, false, only.then_some(&s)).await?, &s)?;
         t.through = t.through.max(listed.seen);
         if only {
-            t.hold(&s)?;
+            t.hold(&s, lake.partitions()).await?;
         }
         let t = Arc::new(t);
         let kept = match only {
@@ -5331,7 +5357,7 @@ mod tests {
 #[cfg(test)]
 mod tail_pieces {
     //! A tail read by column, held in pieces (`Tail::hold`): what `within` and `cut` keep of it for a read of later segments.
-    use super::{Span, Tail};
+    use super::{Span, Tail, PIECE};
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -5395,12 +5421,30 @@ mod tail_pieces {
         assert_eq!(kept.peek("t").unwrap().len(), 1, "a mark inside its last piece leaves the other form none");
     }
 
-    #[test]
-    fn a_tail_of_a_batch_or_more_is_held_in_pieces_cut_at_segments() {
+    /// A big append is several pieces of one segment, made at once, in its rows' order: a mark at the segment leaves none of
+    /// them, and room for some keeps none, as a tail through a segment holds all its rows.
+    #[tokio::test]
+    async fn a_big_append_is_pieces_that_come_and_go_together() {
+        let s = schema();
+        let mut t = tail(vec![], 0);
+        t.add(vec![(1, vec![batch(10)]), (2, vec![batch(2 * PIECE), batch(PIECE), batch(PIECE), batch(9)]), (3, vec![batch(PIECE)])], &s).unwrap();
+        t.hold(&s, 4).await.unwrap();
+        let of = |t: &Tail| t.pieces.iter().map(|p| (p.first, p.last, p.rows.rows())).collect::<Vec<_>>();
+        assert_eq!(of(&t), vec![(1, 2, 2 * PIECE + 10), (1, 2, PIECE), (1, 2, PIECE + 9), (3, 3, PIECE)]);
+        assert!(t.within(1, None).is_none(), "the first piece holds rows of both sides of mark 1");
+        assert_eq!(t.within(2, None).map(|t| of(&t)), Some(vec![(3, 3, PIECE)]));
+        assert_eq!(t.within(0, Some(1)).map(|t| (of(&t), t.through)), Some((vec![], 0)));
+        let bytes = |n: usize| t.pieces[..n].iter().map(|p| p.rows.bytes()).sum::<usize>();
+        assert_eq!(t.clone().cut(bytes(3)).map(|t| (of(&t).len(), t.through, t.bytes)), Some((3, 2, bytes(3))));
+        assert!(t.clone().cut(bytes(2)).is_none(), "segment 2 whole or not at all, and segment 1 is in its first piece");
+    }
+
+    #[tokio::test]
+    async fn a_tail_of_a_batch_or_more_is_held_in_pieces_cut_at_segments() {
         let s = schema();
         let mut t = tail(vec![], 0);
         t.add(vec![(1, vec![batch(5_000)]), (2, vec![batch(5_000)])], &s).unwrap();
-        t.hold(&s).unwrap();
+        t.hold(&s, 4).await.unwrap();
         assert!(t.rows.is_empty() && t.ends.is_empty(), "the rows are pieces now");
         assert_eq!(t.pieces.iter().map(|p| (p.first, p.last, p.rows.rows())).collect::<Vec<_>>(), vec![(1, 2, 10_000)]);
         assert!(t.within(1, None).is_none(), "a fold of segment 1 stops inside the piece");
