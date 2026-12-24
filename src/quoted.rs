@@ -113,6 +113,7 @@ pub(crate) fn alike(e: &mut Expr) -> Vec<Vec<&mut Expr>> {
             vec![c.expr.as_deref_mut().into_iter().chain(whens).collect(), answers]
         }
         Expr::ScalarFunction(f) => vec![f.args.iter_mut().collect()], // (of one type: COALESCE and its kind)
+        Expr::AggregateFunction(f) => vec![f.params.args.iter_mut().collect()], // (`string_agg(x, ',')`)
         _ => vec![],
     }
 }

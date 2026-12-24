@@ -2085,7 +2085,7 @@ mod tests {
         assert!(reads(&g));
         // (a quoted body: its quotes doubled, read, and doubled again)
         let h = read("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(x DIV 2 AS STRING) AS s'").expect("read");
-        assert!(h.starts_with("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(") && h.ends_with(" AS STRING) AS s'") && h.contains("pondra_truncate"), "{h}");
+        assert!(h.starts_with("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT spark_concat(''a'', CAST(") && h.ends_with(" AS STRING)) AS s'") && h.contains("pondra_truncate"), "{h}");
         assert!(reads(&h));
         // (Python's body is its own: as written)
         assert_eq!(read("CREATE FUNCTION p(x INT) RETURNS INT LANGUAGE python AS $$ return x // 2 $$"), None);
