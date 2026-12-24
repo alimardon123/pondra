@@ -1,7 +1,7 @@
 //! Postgres's percentile_disc and DuckDB's quantile_disc, mad: the discrete percentile (the value at index `max(ceil(p * n) - 1, 0)`
 //! of the sorted non-NULL values, exact, of any type Arrow can sort) under DuckDB's names `quantile_disc` and `quantile`, and
 //! DuckDB's `reservoir_quantile` (below its sample size, the value at index `floor(p * (n - 1))`, which is not the same rule),
-//! the median absolute deviation (both medians interpolated, a DOUBLE), and the mode (`spark_mode`, the most frequent value).
+//! and the median absolute deviation (both medians interpolated, a DOUBLE). (The mode is `modes.rs`'s.)
 //! Postgres's percentile_cont and median (`Continuous`) keep DataFusion's answers for a number with one fraction, and answer
 //! an interval, a date, a timestamp or a time, or a list of fractions, here.
 //! `register` adds them to every session
@@ -28,7 +28,7 @@ use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 
-/// Registers `percentile_disc` (with `quantile_disc` and `quantile`), `reservoir_quantile`, `mad` and `spark_mode` in `ctx`,
+/// Registers `percentile_disc` (with `quantile_disc` and `quantile`), `reservoir_quantile` and `mad` in `ctx`,
 /// and `percentile_cont` (with `quantile_cont`) and `median` over DataFusion's, as `Continuous`.
 pub fn register(ctx: &SessionContext) {
     let two = || Signature::any(2, Volatility::Immutable);
@@ -42,7 +42,6 @@ pub fn register(ctx: &SessionContext) {
     // (Spark's percentile_disc, a DOUBLE of a number: Spark SQL's turn names its call this, `sparksql::functions`)
     ctx.register_udaf(AggregateUDF::from(PercentileDisc { name: "spark_percentile_disc", aliases: vec![], reservoir: false, duck: false, double: true, signature: two() }));
     ctx.register_udaf(AggregateUDF::from(Mad(Signature::numeric(1, Volatility::Immutable))));
-    ctx.register_udaf(Mode::udaf());
     // (percentile_cont answers a DOUBLE for a REAL; DuckDB's quantile_cont, its alias, keeps the REAL, so it is registered apart)
     ctx.register_udaf(Continuous::udaf(percentile_cont_udaf(), "percentile_cont", vec![], true));
     ctx.register_udaf(Continuous::udaf(percentile_cont_udaf(), "quantile_cont", vec![], false));
@@ -891,162 +890,6 @@ impl Accumulator for MadValues {
     }
 }
 
-/// `mode(x)` as `spark_mode`, Spark's and DuckDB's (`friendly` names Pondra's SQL's `mode` this, and `list_mode` is it:
-/// `duck_list_aggs`; a build without Spark SQL has it too): the most frequent value of the group, NULLs passed over (NULL where there is none);
-/// a tie goes to the smallest of the tied values, as Spark's `mode(x, true)` picks (its `mode(x)` may pick any of them, so
-/// this one is an answer it may give too). Spark's `mode() WITHIN GROUP (ORDER BY x [DESC])` too: x is its value, and a
-/// tie goes to the largest with DESC (the order is read, not sorted by: `order_sensitivity`).
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Mode {
-    signature: Signature,
-}
-
-/// A type's name in a message: the session's language's (`set::type_name`), where there is a lake and so a session.
-#[cfg(feature = "lake")]
-fn type_name(t: &DataType) -> String {
-    crate::set::type_name(t)
-}
-
-#[cfg(not(feature = "lake"))]
-fn type_name(t: &DataType) -> String {
-    crate::type_names::name(t)
-}
-
-impl Mode {
-    fn udaf() -> AggregateUDF {
-        AggregateUDF::new_from_impl(Mode { signature: Signature::user_defined(Volatility::Immutable) })
-    }
-}
-
-impl AggregateUDFImpl for Mode {
-    fn name(&self) -> &str {
-        "spark_mode"
-    }
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        match types {
-            [x] => Ok(vec![x.clone()]),
-            [x, DataType::Boolean | DataType::Null] => Ok(vec![x.clone(), DataType::Boolean]), // (Spark's `deterministic`: the smallest of a tie either way)
-            [_, d] => plan_err!("mode(x, deterministic): deterministic is a boolean, not {}", type_name(d)),
-            _ => plan_err!("mode takes 1 or 2 arguments: mode(x[, deterministic])"),
-        }
-    }
-    fn return_field(&self, args: &[FieldRef]) -> Result<FieldRef> { pondra_base::extremes::of_its_kind(self, args) }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        Ok(types[0].clone())
-    }
-    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let largest = args.order_bys.first().is_some_and(|o| o.options.descending);
-        Ok(Box::new(Counts { of: args.return_field.data_type().clone(), field: args.expr_fields[0].clone(), counts: HashMap::new(), largest }))
-    }
-    fn supports_within_group_clause(&self) -> bool {
-        true
-    }
-    fn order_sensitivity(&self) -> datafusion::logical_expr::utils::AggregateOrderSensitivity {
-        datafusion::logical_expr::utils::AggregateOrderSensitivity::Insensitive
-    }
-    // (the state is the values seen and how often, as two lists)
-    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        let of = args.return_field.data_type().clone();
-        let list = |t: DataType| DataType::List(Arc::new(Field::new_list_field(t, true)));
-        Ok(vec![
-            Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, "values"), list(of), true)),
-            Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, "counts"), list(DataType::Int64), true)),
-        ])
-    }
-}
-
-/// Each value seen and how often, by its key (`sql_order::order_key` of `field`: `1 month` and `30 days` are one value, as are
-/// `0.0` and `-0.0`), with the first value seen of the key; `largest`: whether a tie goes to the largest (WITHIN GROUP's DESC),
-/// else the smallest, by the keys.
-#[derive(Debug)]
-struct Counts {
-    of: DataType,
-    field: FieldRef,
-    counts: HashMap<ScalarValue, (ScalarValue, i64)>,
-    largest: bool,
-}
-
-impl Counts {
-    /// Takes `times(r)` off the count of each non-NULL value of `values` at row `r`, under the row's key; a count at 0 goes.
-    fn take(&mut self, values: &ArrayRef, times: impl Fn(usize) -> i64) -> Result<()> {
-        let keys = crate::sql_order::order_key(&self.field, values)?;
-        for r in (0..values.len()).filter(|&r| !values.is_null(r)) {
-            let key = ScalarValue::try_from_array(&keys, r)?;
-            let gone = match self.counts.get_mut(&key) {
-                Some((_, count)) => {
-                    *count -= times(r);
-                    *count <= 0
-                }
-                None => false,
-            };
-            if gone {
-                self.counts.remove(&key);
-            }
-        }
-        Ok(())
-    }
-
-    /// Adds `times(r)` to the count of each non-NULL value of `values` at row `r`, under the row's key.
-    fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> i64) -> Result<()> {
-        let keys = crate::sql_order::order_key(&self.field, values)?;
-        let same = Arc::ptr_eq(&keys, values); // (a key that is the value is not held twice)
-        for r in (0..values.len()).filter(|&r| !values.is_null(r)) {
-            let key = ScalarValue::try_from_array(&keys, r)?;
-            let n = times(r);
-            if let Some((_, count)) = self.counts.get_mut(&key) {
-                *count += n;
-            } else {
-                let value = if same { key.clone() } else { ScalarValue::try_from_array(values, r)? };
-                self.counts.insert(key, (value, n));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Accumulator for Counts {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.add(&values[0], |_| 1)
-    }
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.take(&values[0], |_| 1)
-    }
-    fn supports_retract_batch(&self) -> bool {
-        true
-    }
-    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        let (values, counts): (&ListArray, &ListArray) = (states[0].as_list::<i32>(), states[1].as_list::<i32>());
-        for r in (0..values.len()).filter(|&r| !values.is_null(r)) {
-            let (v, c) = (values.value(r), counts.value(r));
-            let c = c.as_primitive::<Int64Type>();
-            self.add(&v, |i| c.value(i))?;
-        }
-        Ok(())
-    }
-    fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let (values, counts): (Vec<_>, Vec<_>) = self.counts.values().map(|(v, c)| (v.clone(), ScalarValue::Int64(Some(*c)))).unzip();
-        Ok(vec![
-            ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.of)),
-            ScalarValue::List(ScalarValue::new_list_nullable(&counts, &DataType::Int64)),
-        ])
-    }
-    fn evaluate(&mut self) -> Result<ScalarValue> {
-        let most = self.counts.values().map(|(_, c)| *c).max();
-        let tied = self.counts.iter().filter(|(_, (_, c))| Some(*c) == most).map(|(key, (value, _))| (key, value));
-        let order = |a: &(&ScalarValue, &ScalarValue), b: &(&ScalarValue, &ScalarValue)| a.0.partial_cmp(b.0).unwrap_or(std::cmp::Ordering::Equal);
-        match if self.largest { tied.max_by(order) } else { tied.min_by(order) } {
-            Some((_, value)) => Ok(value.clone()),
-            None => ScalarValue::try_from(&self.of),
-        }
-    }
-    fn size(&self) -> usize {
-        std::mem::size_of_val(self) + self.counts.iter().map(|(k, (v, _))| k.size() + v.size()).sum::<usize>() + self.counts.len() * std::mem::size_of::<i64>()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1245,6 +1088,7 @@ mod tests {
     /// Every row of `sql` in `ctx`, each column as `text`.
     async fn texts_in(ctx: &SessionContext, sql: &str) -> Vec<Vec<String>> {
         register(ctx);
+        ctx.register_udaf(crate::modes::mode());
         let mut out = vec![];
         for batch in ctx.sql(sql).await.unwrap().collect().await.unwrap() {
             for row in 0..batch.num_rows() {
