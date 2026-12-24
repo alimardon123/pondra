@@ -72,7 +72,16 @@ const FOLD_ROWS: u64 = 4_000_000;
 /// to merge. (Rows that compress to almost nothing are one node's too, `FOLD_ROWS` of them at most: about a second's work.)
 const FOLD_EACH: u64 = 8 << 20;
 
-/// Tier one table's log up to segment `hwm`, at most `FOLD_ROWS` at a time (the caller repeats). The leader only decides
+/// The folds of one table a node runs at once, half its cores: a fold is one core's work, about a million rows a second, and a
+/// load on eight cores sends more, so its writers stood still for the folds once `--backlog` rows waited. Of a table whose folds
+/// hold a slice of their rows (`as_they_lie`); another's hold them all, and go one at a time.
+fn folds_at_once(lake: &Lake) -> u64 { (lake.partitions() as u64 / 2).max(1) }
+
+/// The files a round makes of `rows` rows, `bytes` of them in the log: one a node, where there is enough for each (`FOLD_EACH`),
+/// and one for about every `FOLD_ROWS` (to the nearest: half as many would be a small file, which a merge writes again).
+fn fold_files(rows: u64, bytes: u64, nodes: u64) -> u64 { nodes.min(bytes.div_ceil(FOLD_EACH)).max((rows + FOLD_ROWS / 2) / FOLD_ROWS) }
+
+/// Tier one table's log up to segment `hwm`, at most `FOLD_ROWS` a fold at a time (the caller repeats). The leader only decides
 /// and commits: the data work (reading the log and files, writing Parquet) is dealt out to the live `nodes` as jobs, SPMD
 /// style. Returns the rows tiered and whether it's done.
 /// An append table's tombstones (`{t}$deleted`) go first: its callers tier them up to `hwm` before it (`all_to_files`,
@@ -146,6 +155,7 @@ struct Fold {
     shadows: bool,
     upto: u64,            // the last segment folded
     rows: u64,            // the log's rows in it
+    all: bool,            // that was all its log had, up to where the fold was asked
     written: Vec<String>, // every object it wrote: what goes when it can't land
 }
 
@@ -160,21 +170,22 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     if hwm <= meta.tiered {
         return Ok(None);
     }
-    let (mut segs, mut n, mut bytes, mut first_ms) = (vec![], 0, 0, None); // (segment, this table's rows in it), up to FOLD_ROWS
+    let most = FOLD_ROWS * if as_they_lie(meta) { folds_at_once(lake) * nodes.len() as u64 } else { 1 };
+    let (mut segs, mut n, mut bytes, mut first_ms) = (vec![], 0, 0, None); // (segment, this table's rows in it), up to `most`
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
         first_ms.get_or_insert(seg.ts_ms);
         let (len, rows) = seg.parts.get(table).map_or((0, 0), |p| p.iter().fold((0, 0), |(len, rows), p| (len + p.1, rows + p.2)));
         segs.push((key[2..].parse::<u64>()?, rows));
         (n, bytes) = (n + rows, bytes + len);
-        if n >= FOLD_ROWS {
+        if n >= most {
             break;
         }
     }
     if n == 0 {
         return Ok(None); // nothing new for this table (`expire` moves its mark along)
     }
-    // The log's rows as new files, one range of segments per node (or fewer, `FOLD_EACH`). Keyed tables keep one row per
-    // key per file; older files still hold older versions until a compaction folds them.
+    // The log's rows as new files, one range of segments per node (or fewer, `FOLD_EACH`; or more, about `FOLD_ROWS` each).
+    // Keyed tables keep one row per key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
     let mut meta = meta.clone(); // (as it will be once this landed)
     // A keyed table's past (I2): kept while `PONDRA_KEYED_PAST` is on, nobody else reads the table and it has no ttl, in a
@@ -197,7 +208,7 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
             }),
         };
     }
-    let share = (nodes.len() as u64).min(bytes.div_ceil(FOLD_EACH));
+    let share = fold_files(n, bytes, nodes.len() as u64);
     let (mut jobs, mut from, mut acc, mut done) = (vec![], meta.tiered, 0, 0);
     for &(seg, r) in &segs {
         acc += r;
@@ -214,7 +225,7 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     shadow(lake, table, &mut meta, &new, true).await?;
     let written = meta.files.iter().chain(&history).flat_map(paths).filter(|p| !before.contains(p)).collect();
     let (files, older): (Vec<DataFile>, Vec<DataFile>) = meta.files.into_iter().partition(|f| new.contains(&f.path));
-    Ok(Some(Fold { files, history, older: meta.shadows.then_some(older), past_from: meta.past_from, shadows: meta.shadows, upto, rows: n, written }))
+    Ok(Some(Fold { files, history, older: meta.shadows.then_some(older), past_from: meta.past_from, shadows: meta.shadows, upto, rows: n, all: n < most, written }))
 }
 
 impl Fold {
@@ -241,7 +252,7 @@ impl Fold {
             meta.torn.get_or_insert(0); // (this write's: `stamps::stamp` gives it the commit)
         }
         lake.cat.commit(vec![(table_key(table), json(&meta))], &[]).await?;
-        Ok((rows, self.rows < FOLD_ROWS))
+        Ok((rows, self.all))
     }
 }
 
@@ -2759,6 +2770,15 @@ async fn write_parts_of(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut 
 
 #[cfg(test)]
 mod tests {
+    /// A round's files are one a node where each has enough, one for about four million rows, and never two small ones.
+    #[test]
+    fn a_long_log_is_folded_into_files_worth_keeping() {
+        let mb = |n: u64| n << 20;
+        assert_eq!([(300, 40, 1), (4_000_000, mb(150), 1), (5_900_000, mb(200), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 1, 1]);
+        assert_eq!([(8_000_000, mb(300), 1), (10_000_000, mb(400), 1), (16_000_000, mb(600), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [2, 3, 4]);
+        assert_eq!([(300, 40, 3), (1_000_000, mb(12), 3), (4_000_000, mb(150), 3), (24_000_000, mb(900), 3)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 2, 3, 6]);
+    }
+
     /// A history merge leaves out the versions whose next came before the past it keeps (`Kind::History`).
     #[test]
     fn a_history_merge_keeps_the_versions_still_in_the_past() {
