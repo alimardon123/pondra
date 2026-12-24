@@ -63,11 +63,13 @@ impl Headings {
             Heading::Plan | Heading::Column(_) | Heading::Text(_) => Width::One,
         }).collect();
         let places = places(schema, &widths)?;
-        let wanted: Vec<Option<&String>> = schema.fields().iter().zip(places).map(|(f, place)| match &self.0[place?] {
+        let wanted: Vec<Option<&str>> = schema.fields().iter().zip(places).map(|(f, place)| match place.map(|i| &self.0[i]) {
             // (a field, which the plan names by its whole path: `t.s[f]`, `(s).f`)
-            Heading::Column(name) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name),
-            Heading::Text(text) | Heading::Unnest(text) => Some(text),
-            Heading::Plan | Heading::Spread => None,
+            Some(Heading::Column(name)) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name.as_str()),
+            Some(Heading::Text(text) | Heading::Unnest(text)) => Some(text),
+            Some(Heading::Plan | Heading::Spread) => None,
+            // (a struct's, unnested by `recursive := true`: `pondra_unnest_deep(t.s).f`)
+            None => f.name().strip_prefix("pondra_unnest_deep(").and_then(|n| n.rsplit_once(").")).map(|(_, field)| field),
         }).collect();
         let mut taken: HashSet<String> = schema.fields().iter().zip(&wanted).filter(|(_, w)| w.is_none()).map(|(f, _)| f.name().clone()).collect();
         let fields: Vec<Arc<Field>> = schema.fields().iter().zip(wanted).map(|(f, wanted)| {
@@ -117,7 +119,7 @@ pub enum Width {
 pub fn places(columns: &Schema, items: &[Width]) -> Option<Vec<Option<usize>>> {
     let n = columns.fields().len();
     // (the plan names a list's `unnest` by its call, `UNNEST(t.l)`, and a struct's by the struct's fields)
-    let lists = |p: &Vec<Option<usize>>| p.iter().zip(columns.fields()).all(|(place, f)| place.is_none_or(|i| items[i] != Width::Unnest || f.name().contains('(')));
+    let lists = |p: &Vec<Option<usize>>| p.iter().zip(columns.fields()).all(|(place, f)| place.is_none_or(|i| items[i] != Width::Unnest || f.name().starts_with("UNNEST(")));
     let spreads = |of: &dyn Fn(Width) -> bool| items.iter().map(|w| of(*w)).collect::<Vec<bool>>();
     placed(n, &spreads(&|w| w == Width::Any)).filter(lists).or_else(|| placed(n, &spreads(&|w| w != Width::One)))
 }
@@ -374,6 +376,12 @@ mod tests {
             ("SELECT unnest(s), a + 1 FROM t", &["x", "y", "t.a + Int64(1)"], &["x", "y", "a + 1"]),
             ("SELECT unnest(s), a + 1 FROM t", &["x", "t.a + Int64(1)"], &["x", "a + 1"]),
             ("SELECT unnest(s), a + 1, * FROM t", &["x", "y", "t.a + Int64(1)", "a"], &["x", "y", "t.a + Int64(1)", "a"]),
+            (
+                "SELECT unnest(s, recursive := true), upper(a) FROM t",
+                &["pondra_unnest_deep(t.s).x", "pondra_unnest_deep(t.s).y", "upper(t.a)"],
+                &["x", "y", "upper(a)"],
+            ),
+            ("SELECT unnest(l, recursive := true), a + 1 FROM t", &["UNNEST(pondra_unnest_deep(t.l))", "t.a + Int64(1)"], &["unnest(l, recursive := true)", "a + 1"]),
             ("SELECT *, unnest(s), a + 1 FROM t", &["a", "x", "y", "t.a + Int64(1)"], &["a", "x", "y", "a + 1"]),
             // (a pipe's columns are its own)
             ("SELECT a + 1, b FROM t |> SELECT b, 7 AS y", &["b", "y"], &["b", "y"]),
