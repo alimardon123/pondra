@@ -7,7 +7,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 A materialized view is a query the node keeps current as rows arrive and change. Most views take each
 new row, and each change, in the same commit as the rows, so a read never lags behind its table. A few,
-such as a median or a top N, catch up a moment after the commit: see
+such as a median, a top N or a window over every row (`row_number()`), catch up a moment after the commit: see
 [kept by key](#medians-and-distinct-counts-kept-by-key) and [run whole](#anything-else-run-whole).
 Use a view where you would otherwise run the same query again and again.
 
@@ -74,7 +74,7 @@ changes is changed in the view, and a row that no longer matches leaves it (see
 [Change rows](/pondra/guides/change-rows/#views-follow)).
 
 A grouped view takes the aggregates you would write by hand: `count`, `sum`, `avg`, `min`, `max`,
-`stddev` and `variance` (and their `_samp` and `_pop` forms), `bool_and` and `bool_or`,
+`stddev` and `variance` (and their `stddev_samp`, `stddev_pop`, `var_samp` and `var_pop` forms), `bool_and` and `bool_or`,
 `approx_distinct` (and its sketches, `hll_accumulate` and `hll_combine`), `approx_percentile_cont` and
 `approx_median` (and their sketches, `approx_percentile_accumulate` and `approx_percentile_combine`), any
 expression over them, `HAVING`, and `ORDER BY … LIMIT`. Its table keeps running totals as rows arrive (sums,

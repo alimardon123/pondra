@@ -46,8 +46,8 @@ Columns take these types. A list is written `type[]`, such as `REAL[]` for an em
 A type Pondra doesn't have is refused by name (`0A000`), with what to write instead: DuckDB's `HUGEINT` and
 `VARINT` (`DECIMAL(38, 0)`), `BIT` and `VARBIT` (`BOOLEAN`, or `BYTEA` for bits), `TIMETZ` (`TIME`, or
 `TIMESTAMPTZ` for an instant), `MONEY` (`DECIMAL(19, 4)`), SQL Server's `DATETIME2`, `DATETIMEOFFSET` and
-`UNIQUEIDENTIFIER`, and MySQL's `TINYTEXT`, `LONGBLOB` and `YEAR` and their kind. A function's parameters and what it
-returns are spelled the same way.
+`UNIQUEIDENTIFIER`, and MySQL's `YEAR` and their kind. MySQL's `TINYTEXT` and `LONGBLOB` are refused too: write
+`TEXT` and `BYTEA`. A function's parameters and what it returns are spelled the same way.
 
 A `DOUBLE` or `REAL` that meets a decimal, a column or a number such as `0.5`, makes it a `DOUBLE`, as
 Postgres and DuckDB do: `x > 0.5` and `x * 1.5` on a `DOUBLE` column are worked out in doubles. An
@@ -156,7 +156,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `approx_quantile(x, p)`, `approx_top_k(x, k)`, `histogram_exact(x, bins)`, `sem(x)`, `lttb(x, y, n ORDER BY x)` | DuckDB's names: a quantile of x's type (an integer rounds half to even), the k most frequent values, a MAP of the count in each bin, the standard error of the mean, and the n points of Largest-Triangle-Three-Buckets downsampling |
 | `list_unique(l)`, `array_unique(l)`, `list_reverse_sort(l)`, `editdist3(a, b)`, `binom(n, k)`, `like_escape(s, p, e)` and its NOT and ILIKE forms, `constant_or_null(a, b, …)`, `datesub(part, a, b)`, `date_sub(part, a, b)`, `alias(x)`, `try_strptime(s, fmt)`, `length_grapheme(s)`, `left_grapheme(s, n)`, `right_grapheme(s, n)`, `substring_grapheme(s, start[, n])`, `equi_width_bins(min, max, n, nice)` | DuckDB's names: a list's distinct count and its sort, descending with NULLs last; the edit distance; n choose k (a BIGINT, refused past one); LIKE with an escape character; NULL where an argument is NULL; the whole parts from `a` to `b` (months, quarters and years whole, as DuckDB counts them); a column's name as text (`alias`); a `strptime` format that fills the parts it leaves out, and `try_strptime`'s NULL where the text doesn't match; graphemes, the characters a reader sees; the bins' upper bounds, with `nice` a round step |
 | `unnest(l, max_depth := 2)`, `unnest(l, recursive := true)` | a list of lists' items `n` levels down, or at its last level, a row each. `recursive` over a list of structs, whose fields DuckDB gives as columns, is refused by name (`0A000`): `max_depth := n` gives the structs, and `unnest(s)` a struct's fields |
-| `list_sum(l)` (`array_sum`), `url_encode(s)`, `url_decode(s)` | DuckDB's: a list of integers sums to a BIGINT, of decimals to a `DECIMAL(38, s)`, of floats to a DOUBLE (an integer sum past a BIGINT is refused, `22003`; DuckDB's is a HUGEINT); `%20` for a space, `+` kept as it is (Spark's door keeps Spark's, `+`) |
+| `list_sum(l)` (`array_sum`), `url_encode(s)`, `url_decode(s)` | DuckDB's: a list of integers sums to a BIGINT, of decimals to a `DECIMAL(38, s)`, of floats to a DOUBLE (an integer sum past a BIGINT is refused, `22003`; DuckDB's is a HUGEINT); `%20` for a space, `%2B` for `+` (`url_decode` keeps `+`; Spark's door keeps Spark's, `+`) |
 | `strlen`, `even`, `isinf`, `isfinite`, `prefix`, `suffix`, `unicode`, `ord`, `dayofmonth`, `weekofyear`, `yearweek`, `century`, `decade`, `millennium`, `julian`, `to_days` and the other `to_*` intervals, `epoch_us`, `epoch_ns`, `geomean`, `to_base64`, `base64`, `from_base64`, `monthname`, `date_part(['year', 'month'], d)` | DuckDB's answers, as Pondra's own texts. `list_sort(l)`, `array_sort(l)` and `list_reverse_sort(l)` sort their NULLs last, as DuckDB does (Pondra's own default put them first) |
 | `unnest(s)` of a struct, `s.*` | its fields as columns, named by them (`a`, `b`), as DuckDB names them; an alias on `unnest(s)` is left out, as DuckDB leaves it |
 | `length(l)`, `concat(l1, l2)`, `list_distinct(l)` | a list's number of items, the lists joined (a NULL one adds nothing), and its distinct items without NULL, as DuckDB answers them; text keeps Postgres's answers |
@@ -854,7 +854,7 @@ one script's (statements sent together over HTTP).
   `SHOW`, since clients set many as they connect; most do nothing here. One only a server sets (`shared_buffers`) is
   refused (`55P02`), and so is a name no setting has (`42704`).
 - A name with a dot that no extension declares is a setting of your own: `SET my.tenant = '7'`, which
-  `current_setting('my.tenant', true)` reads: NULL where the session never set it, and `''` once it is unset
+  `current_setting('my.tenant', true)` (at the Postgres port, or over HTTP with `?catalog=postgres`, not in a plain HTTP request) reads: NULL where the session never set it, and `''` once it is unset
   (`RESET`, a `ROLLBACK`, the end of a `SET LOCAL`), as in Postgres.
 - A `SET` in a transaction is undone with it: by `ROLLBACK`, by a failed `COMMIT`, and by `ROLLBACK TO` a savepoint
   taken before it.
@@ -865,9 +865,9 @@ one script's (statements sent together over HTTP).
 - `default_table_format` and `default_file_format` are what a new table is made in when its `CREATE TABLE`
   names none: today `pondra` and `parquet`. The session's comes first, then its node's
   (`--default-table-format`, `--default-file-format`), then Pondra's own; `RESET default_table_format` leaves
-  it to the node again. A table keeps the format it was made in. `iceberg` is refused by name until this
-  lake's own Iceberg tables (1.0), and `delta` until 1.1: meanwhile `WITH (publish = 'iceberg')` publishes
-  a table in that format. `pg_dump`'s
+  it to the node again. A table keeps the format it was made in. `iceberg` makes new tables whose versions Iceberg
+  keeps (`USING iceberg`; a `PRIMARY KEY` isn't taken on one yet), and `delta` is refused by name until 1.1:
+  meanwhile `WITH (publish = 'delta')` publishes a table in that format. `pg_dump`'s
   `SET default_table_access_method = heap` is `pondra`. [`pondra.settings`](/pondra/sql/system-tables/#settings)
   marks the node's settings a session may set over it (`session`). `table_format` and `file_format` are a
   table's own, never a session's: `SET file_format` is refused, naming `default_file_format`.
@@ -1389,7 +1389,7 @@ copied, and `information_schema` lists the table as a `VIEW`.
   don't have is `NULL`.
 - **`LOCATION`.** A relative path becomes absolute when the table is made, as `ATTACH` does. A folder (a path
   ending in `/`, or one that exists) reads its files of that format. With declared columns, a folder with no
-  files yet is an empty table. Without columns, no files is an error: `no files at …`.
+  files yet is an empty table. Without columns, no files is an error: `no file matches …`.
 - **`PARTITIONED BY (day)`,** with `day` among the declared columns: the folders `day=…/` give it, typed as
   declared.
 - **`OPTIONS`.** CSV reads `'format.has_header'`, `'format.delimiter'`, `'format.quote'`, `'format.escape'`,
@@ -1690,8 +1690,9 @@ follow this table, as the node lists them.
 | `DATABASE()`, `USER()` | MySQL's, refused (`0A000`) naming Pondra's: `current_database()`, `current_user` |
 | `INSERT … OUTPUT inserted.id …`, `… OPTION (MAXRECURSION 10)` | SQL Server's, refused (`0A000`) rather than run without the clause: `RETURNING id`, and nothing (`WITH RECURSIVE` stops when a pass adds no rows) |
 | `LATERAL FLATTEN(INPUT => …)` | Snowflake's, refused (`0A000`) naming Pondra's: `unnest(…)` in the `FROM` |
-| `CREATE TRIGGER`, `VACUUM`, `CLOSE ALL` | not implemented over HTTP, the same message. The [Postgres port](/pondra/reference/postgres/) takes `CLOSE` and ignores it |
-| `ALTER TABLE t SET TBLPROPERTIES (k = v)` with a name not listed | refused, naming it: `k: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by and retention, and other engines' properties (write.delete.mode = 'merge-on-read')` |
+| `CREATE TRIGGER` | not implemented over HTTP, the same message. `VACUUM` and `CLOSE ALL` are taken there too. The [Postgres port](/pondra/reference/postgres/) takes `CLOSE` and ignores it |
+| `ALTER TABLE t SET (k = v)` with a name not listed | refused, naming it: `k: ALTER TABLE … SET takes publish, cluster_by, ttl, order_by, retention and file_format, other engines' properties (write.delete.mode = 'merge-on-read'), and what it means: label, synonyms, instructions and hierarchy` |
+| `ALTER TABLE t SET TBLPROPERTIES (k = v)` with a name that isn't Pondra's | kept as another engine's property |
 | `LOCK TABLE t IN SHARE MODE` | refused (`0A000`): nothing keeps a table's writes out. [The other modes](/pondra/guides/change-rows/#lock-table) are taken in a transaction |
 | `COPY … TO` a path on the node's machine | refused unless the program that started the node sends it |
 | `COPY … TO` a folder inside a lake | refused; a lake's files are its own |
