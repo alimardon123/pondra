@@ -1076,7 +1076,7 @@ impl Backend {
         };
         let scope = self.scope();
         if !crate::temp::mentioned(&written) {
-            if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
+            if let Ok(Some(p)) = crate::serve::plan(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
                 return Arc::new(p.shape(&scope));
             }
         }
@@ -3681,7 +3681,7 @@ impl Backend {
 
     /// `param_types`, but for uuids and jsons (`pg_types`), which are text to the planner.
     async fn inferred(&self, sql: &str, stmt: &StoredStatement<Prepared>, planned: bool) -> Params {
-        if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
+        if let Ok(Some(p)) = crate::serve::plan(&self.app.lake, sql, &self.scope()).await {
             // (a key lookup's: its key's types, or their casts', unplanned)
             let mut types: Vec<Type> = p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect();
             cast_types(sql, &mut types, |_| false);
@@ -3777,7 +3777,7 @@ impl Backend {
         // with (`serve::point`); not where a temporary table may stand for the lake's, as its run asks)
         if !crate::temp::mentioned(sql) {
             let scope = self.scope();
-            let point = crate::serve::point(&self.app.lake, sql, &scope).await.ok().flatten();
+            let point = crate::serve::plan(&self.app.lake, sql, &scope).await.ok().flatten();
             if let Some((schema, shape)) = point.and_then(|p| Some((p.schema().ok()?, p.shape(&scope)))) {
                 let schema = crate::pg_types::typed(&schema, &shape);
                 return Ok((described(&schema, &shape.places, format), Columns::Kept(schema, shape.places)));
