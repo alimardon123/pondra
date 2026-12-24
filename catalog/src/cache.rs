@@ -1189,8 +1189,15 @@ mod tests {
             }
             assert_eq!(disk.fetch_later("data/t/other.parquet".into()), room > 0);
             assert_eq!(on_tier(&disk, "data/t/f.parquet").await, fetched > 0, "a tier of {room} bytes");
-            let asked = metrics.object_reads.load(Ordering::Relaxed);
-            assert_eq!(asked, fetched + u64::from(room > 0), "a tier of {room} bytes: the file's fetches, and the other's");
+            // (the other's fetch may not have asked yet as the file's ends: both run in the background)
+            let (asked, expected) = (|| metrics.object_reads.load(Ordering::Relaxed), fetched + u64::from(room > 0));
+            for _ in 0..500 {
+                if asked() >= expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(asked(), expected, "a tier of {room} bytes: the file's fetches, and the other's");
             std::fs::remove_dir_all(&dir).ok();
         }
     }

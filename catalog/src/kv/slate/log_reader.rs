@@ -82,12 +82,12 @@ struct Pause {
 }
 
 /// The catalog as a log-following reader holds it, looked at every `poll`. None where its state can't be had: no state
-/// (`begin`). The caller opens the catalog some other way then.
-pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> Option<Arc<dyn Kv>> {
-    let at = begin(&store, cache_dir.clone(), AT_OPEN).await.ok()??;
+/// (`begin`). The caller opens the catalog some other way then. An error when the bucket refuses: any other way would ask it for ever.
+pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> Result<Option<Arc<dyn Kv>>, Error> {
+    let Some(at) = Error::unless_refused(begin(&store, cache_dir.clone(), AT_OPEN).await)? else { return Ok(None) };
     let reader = over(store, folder, cache_dir, at.all.into_all(), at.last, at.tag, at.listed);
     reader.poll(poll);
-    Some(reader as Arc<dyn Kv>)
+    Ok(Some(reader as Arc<dyn Kv>))
 }
 
 /// A reader over a state already read (`snapshot::opened`'s, or `begin`'s): the catalog's records as `all`, its log's last file
@@ -866,6 +866,15 @@ mod tests {
         c.refuses_own.store(true, Relaxed);
         let begun = tokio::time::timeout(Duration::from_secs(20), begin(&store, None, AT_OPEN)).await;
         assert!(begun.expect("an answer").is_err(), "the bucket's refusal, said");
+        // (a reader's open, as a node makes it, whatever the bucket refuses: the log and the manifests, or all)
+        for all in [false, true] {
+            c.refuses.store(all, Relaxed);
+            for poll in [crate::store::READER_POLL, crate::store::READER_ONE_SNAPSHOT] {
+                let opened = tokio::time::timeout(Duration::from_secs(20), slate::open_reader(store.clone(), false, false, None, poll)).await;
+                assert!(opened.expect("an answer").is_err(), "all refused: {all}, a look every {poll:?}: said by the open too");
+            }
+        }
+        c.refuses.store(false, Relaxed);
         c.refuses_own.store(false, Relaxed);
         let r = follow(&store).await?;
         assert_model(&*r, &model(&[("a", "1"), ("b", "2")])).await?;
@@ -881,7 +890,7 @@ mod tests {
         let c = counted();
         let store: Store = c.clone();
         leader(&store, &[("a", "1")]).await?;
-        let r = snapshot::opened(&store, false, None).await.expect("the snapshot, and the log after it");
+        let r = snapshot::opened(&store, false, None).await?.expect("the snapshot, and the log after it");
         let w = writer(&store).await?;
         durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
         assert_model(&*r, &model(&[("a", "1")])).await?;
@@ -900,7 +909,7 @@ mod tests {
         w2.checkpoint().await?; // (in the store's files)
         w2.close().await?;
         s2.delete(&slate::wal_path(1)).await?;
-        assert!(snapshot::opened(&s2, false, None).await.is_none(), "a log without its first file has no state to open from");
+        assert!(snapshot::opened(&s2, false, None).await?.is_none(), "a log without its first file has no state to open from");
         let before = asked(&c2);
         let direct = slate::Reader::open(s2.clone(), false, None, crate::store::READER_ONE_SNAPSHOT).await?;
         let direct_asks = (asked(&c2).0 - before.0, asked(&c2).1 - before.1);
