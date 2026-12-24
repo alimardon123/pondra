@@ -687,7 +687,7 @@ curl -s -X PUT http://localhost:8080/files/docs/hello.txt --data-binary 'hello w
 ```
 
 ```sql
-SELECT path, size, byte_length(file_read(path)) AS bytes, CAST(file_read(path) AS VARCHAR) AS text
+SELECT path, size, byte_length(file_read(path)) AS bytes, decode(file_read(path)) AS text
 FROM files('docs/');
 ```
 
@@ -712,7 +712,8 @@ and `BLOB` are the same type). These functions take it:
 | `md5(b)` | the MD5 digest, as hex text |
 | `encode(b, 'hex' \| 'base64' \| 'base64pad')` | the bytes as text |
 | `decode(text, 'hex' \| 'base64' \| 'base64pad')` | the text as bytes |
-| `CAST(b AS VARCHAR)` | the bytes read as UTF-8 text |
+| `decode(b)`, `convert_from(b, 'UTF8')` | the text the bytes hold, in UTF-8 |
+| `CAST(b AS VARCHAR)` | `\x` and the bytes in hex, as Postgres writes them, which `CAST(… AS BYTEA)` reads back |
 
 ```sql
 SELECT md5(file_read(path)) AS md5, encode(sha256(file_read(path)), 'hex') AS sha256
@@ -725,7 +726,7 @@ md5                               sha256
 ```
 
 ```sql
-SELECT CAST(substr(file_read(path), 1, 5) AS VARCHAR) AS word, byte_length(substring(file_read(path) FROM 7)) AS rest
+SELECT decode(substr(file_read(path), 1, 5)) AS word, byte_length(substring(file_read(path) FROM 7)) AS rest
 FROM files('files/docs/');
 ```
 
@@ -743,7 +744,7 @@ backslash beside a `BYTEA` is read the same way, without a `CAST`: `b = '\x00ff'
 `b IN ('\x00', '\x01')`.
 
 <Aside type="caution">
-Other string functions don't take bytes: `CAST(b AS VARCHAR)` first, then use the string function.
+Other string functions don't take bytes: `decode(b)` first, then use the string function.
 </Aside>
 
 ## Postgres's patterns, numbers, arrays and intervals
