@@ -1,0 +1,75 @@
+# corr, covar and regr in groups, over a table and over windows: Postgres 16's answers, for values far from 0, one value alone, a NaN and an infinity.
+statement ok
+CREATE TABLE prs AS SELECT v AS id, v % 3 AS g, (1700000000 + v * 60)::float8 AS x, CASE WHEN v % 13 = 0 THEN NULL ELSE v * v % 17 END::float8 AS y FROM generate_series(1, 60) t(v)
+
+query IRRRRR
+SELECT g, corr(y, x), covar_samp(y, x), covar_pop(y, x), regr_r2(y, x), regr_slope(y, x) FROM prs GROUP BY g ORDER BY g
+----
+0 -0.101319212952 -640 -606.315789473684 0.010265582913 -0.000540012434
+1 0.074074458272 458.235294117647 432.777777777778 0.005487025368 0.000415772675
+2 0.265016908066 1613.157894736842 1528.254847645429 0.070233961561 0.001352484335
+
+query RRTTTI
+SELECT corr(y, x), corr(x, y), round(regr_sxx(y, x)::numeric, 3), round(regr_syy(y, x)::numeric, 3), round(regr_sxy(y, x)::numeric, 3), regr_count(y, x) FROM prs
+----
+0.075040192616 0.075040192616 61678285.714 1758.839 24715.714 56
+
+query IRRR
+SELECT g, corr(y, x) FILTER (WHERE id > 20), corr(y, id), regr_slope(y, id) FROM prs GROUP BY ROLLUP (g) ORDER BY g NULLS LAST
+----
+0 -0.474215582675 -0.101319212952 -0.03240074607
+1 0.381242350461 0.074074458272 0.024946360521
+2 0.265237152043 0.265016908066 0.081149060101
+NULL 0.001612669372 0.075040192616 0.024043191862
+
+query IRR
+SELECT DISTINCT g, corr(y, x) OVER (PARTITION BY g), regr_r2(y, x) OVER (PARTITION BY g) FROM prs ORDER BY g
+----
+0 -0.101319212952 0.010265582913
+1 0.074074458272 0.005487025368
+2 0.265016908066 0.070233961561
+
+query IRR
+SELECT id, corr(y, x) OVER (ORDER BY id), regr_r2(y, x) OVER (ORDER BY id) FROM prs WHERE id < 9 ORDER BY id
+----
+1 NULL NULL
+2 1 1
+3 0.989743318611 0.979591836735
+4 0.984374038698 0.968992248062
+5 0.723339349297 0.523219814241
+6 0.230160022172 0.052973635806
+7 0.477032326395 0.227559840426
+8 0.550110033011 0.302621048419
+
+query RRRTR
+SELECT regr_r2(y, x), regr_slope(y, x), regr_intercept(y, x), corr(y, x), regr_sxy(y, x) FROM (VALUES (2.0::float8, 1.0::float8), (2, 2), (2, 3)) t(y, x)
+----
+1 0 2 NULL 0
+
+query TTTTR
+SELECT regr_r2(y, x), regr_slope(y, x), regr_intercept(y, x), corr(y, x), regr_sxy(y, x) FROM (VALUES (2.0::float8, 1.0::float8), (3, 1), (4, 1)) t(y, x)
+----
+NULL NULL NULL NULL 0
+
+query TTTRRT
+SELECT regr_r2(y, x), regr_slope(y, x), corr(y, x), regr_sxx(y, x), covar_pop(y, x), covar_samp(y, x) FROM (VALUES (2.0::float8, 1.0::float8)) t(y, x)
+----
+NULL NULL NULL 0 0 NULL
+
+query RRRRRR
+SELECT regr_r2(y, x), regr_slope(y, x), corr(y, x), regr_sxx(y, x), covar_pop(y, x), covar_samp(y, x) FROM (VALUES (2.0::float8, 'nan'::float8), (3, 1), (4, 1)) t(y, x)
+----
+NaN NaN NaN NaN NaN NaN
+
+query RRRRRR
+SELECT regr_r2(y, x), regr_slope(y, x), corr(y, x), regr_sxx(y, x), covar_pop(y, x), covar_samp(y, x) FROM (VALUES (2.0::float8, 'inf'::float8), (3, 1), (4, 1)) t(y, x)
+----
+NaN NaN NaN NaN NaN NaN
+
+query TTT
+SELECT corr(y, x), covar_pop(y, x), regr_sxx(y, x) FROM prs WHERE id < 0
+----
+NULL NULL NULL
+
+statement ok
+DROP TABLE prs

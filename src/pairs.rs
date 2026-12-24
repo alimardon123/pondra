@@ -1,12 +1,72 @@
-//! `corr`, `covar_samp`, `covar_pop` and the regressions (`regr_slope(y, x)`) over a window's frame whose first row moves.
-//! DataFusion takes a row back out of rounded sums there: what a large value left behind stayed in every later answer, a correlation
-//! of 2 or NaN. Here nothing is taken back (`slides::Halves`), and the answers are Postgres's at every edge: 1 for the `regr_r2` of a
-//! `y` that is one value, NaN for the `corr` of values with a NaN.
+//! `corr`, `covar_samp`, `covar_pop` and the regressions (`regr_slope(y, x)`), in place of DataFusion's: over a table, in groups, and
+//! over a window's frame whose first row moves. DataFusion's `corr` in a GROUP BY subtracts plain sums of squares, which cancels every
+//! digit of values far from 0 (0.0002 for a correlation of 0.11 with a time in seconds since 1970), and over a moving frame a row is
+//! taken back out of rounded sums, where what a large value left behind stayed in every later answer, a correlation of 2 or NaN. Here
+//! the sums are of distances from the averages (`Pairs`), and nothing is taken back (`slides::Halves`). The answers are Postgres's at
+//! every edge: 1 for the `regr_r2` of a `y` that is one value, NaN for the `corr` of values with a NaN.
 use crate::slides::{Halves, Tally};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
-use datafusion::arrow::datatypes::Float64Type;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::common::{internal_err, Result, ScalarValue};
-use datafusion::logical_expr::Accumulator;
+use datafusion::functions_aggregate::{correlation, covariance, regr};
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator, ReversedUDAF, Signature};
+use datafusion::prelude::SessionContext;
+use std::sync::Arc;
+
+/// Replaces them in a session.
+pub(crate) fn register(ctx: &SessionContext) {
+    for (inner, of) in [
+        (correlation::corr_udaf(), Of::Corr),
+        (covariance::covar_samp_udaf(), Of::CovarSamp),
+        (covariance::covar_pop_udaf(), Of::CovarPop),
+        (regr::regr_slope_udaf(), Of::Slope),
+        (regr::regr_intercept_udaf(), Of::Intercept),
+        (regr::regr_r2_udaf(), Of::R2),
+        (regr::regr_sxx_udaf(), Of::Sxx),
+        (regr::regr_syy_udaf(), Of::Syy),
+        (regr::regr_sxy_udaf(), Of::Sxy),
+    ] {
+        ctx.register_udaf(AggregateUDF::from(Paired { inner, of }));
+    }
+}
+
+/// DataFusion's function, worked out of the pairs' sums. (DISTINCT stays DataFusion's.)
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Paired {
+    inner: Arc<AggregateUDF>,
+    of: Of,
+}
+
+impl AggregateUDFImpl for Paired {
+    fn name(&self) -> &str { self.inner.name() }
+    fn aliases(&self) -> &[String] { self.inner.aliases() }
+    fn signature(&self) -> &Signature { self.inner.signature() }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if args.is_distinct { self.inner.accumulator(args) } else { Ok(Box::new(One { of: self.of, all: Pairs::default() })) }
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        if args.is_distinct {
+            return self.inner.state_fields(args);
+        }
+        Ok(PARTS.iter().map(|(part, _)| Arc::new(Field::new(format_state_name(args.name, part), DataType::Float64, true))).collect())
+    }
+
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { !args.is_distinct }
+    fn create_groups_accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> { Ok(Box::new(Many { of: self.of, all: vec![] })) }
+
+    fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        if args.is_distinct { self.inner.create_sliding_accumulator(args) } else { Ok(Box::new(Frame { of: self.of, rows: Halves::default() })) }
+    }
+
+    fn reverse_expr(&self) -> ReversedUDAF { self.inner.reverse_udf() }
+    fn order_sensitivity(&self) -> AggregateOrderSensitivity { self.inner.order_sensitivity() }
+    fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
+}
 
 /// Over some pairs: how many they are, the averages of `x` and `y`, and the sums of the squares and of the product of their distances
 /// from those. (Welford's updates: a column of one value has 0 for its squares, exactly.)
@@ -18,6 +78,30 @@ pub(crate) struct Pairs {
     xx: f64,
     yy: f64,
     xy: f64,
+}
+
+/// The sums as a state's columns.
+const PARTS: [(&str, fn(&mut Pairs) -> &mut f64); 6] = [("n", |p| &mut p.n), ("x", |p| &mut p.x), ("y", |p| &mut p.y), ("xx", |p| &mut p.xx), ("yy", |p| &mut p.yy), ("xy", |p| &mut p.xy)];
+
+impl Pairs {
+    /// The states of some groups, a column for each part.
+    fn states(all: &[Pairs]) -> Vec<ArrayRef> {
+        PARTS.iter().map(|(_, part)| Arc::new(all.iter().map(|p| *part(&mut p.clone())).collect::<Float64Array>()) as ArrayRef).collect()
+    }
+
+    /// The sums that a state's columns hold in row `i`.
+    fn read(states: &[ArrayRef], i: usize) -> Pairs {
+        let mut p = Pairs::default();
+        for ((_, part), column) in PARTS.iter().zip(states) {
+            *part(&mut p) = column.as_primitive::<Float64Type>().value(i);
+        }
+        p
+    }
+}
+
+/// The pairs `(y, x)` of the arguments' rows: None for one with a NULL in it.
+fn pairs(values: &[ArrayRef]) -> impl Iterator<Item = Option<(f64, f64)>> + '_ {
+    values[0].as_primitive::<Float64Type>().iter().zip(values[1].as_primitive::<Float64Type>()).map(|(y, x)| y.zip(x))
 }
 
 impl Tally for Pairs {
@@ -54,8 +138,8 @@ impl Tally for Pairs {
 }
 
 /// What is worked out of the pairs.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Of {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Of {
     Corr,
     CovarSamp,
     CovarPop,
@@ -68,22 +152,6 @@ pub(crate) enum Of {
 }
 
 impl Of {
-    /// The function of that name.
-    pub(crate) fn named(name: &str) -> Option<Of> {
-        Some(match name {
-            "corr" => Of::Corr,
-            "covar_samp" => Of::CovarSamp,
-            "covar_pop" => Of::CovarPop,
-            "regr_slope" => Of::Slope,
-            "regr_intercept" => Of::Intercept,
-            "regr_r2" => Of::R2,
-            "regr_sxx" => Of::Sxx,
-            "regr_syy" => Of::Syy,
-            "regr_sxy" => Of::Sxy,
-            _ => return None,
-        })
-    }
-
     fn answer(self, p: &Pairs) -> Option<f64> {
         let slope = || (p.xx != 0.0).then(|| p.xy / p.xx);
         match self {
@@ -103,23 +171,82 @@ impl Of {
     }
 }
 
-/// One function over a moving frame. A row with a NULL in it is none of its pairs.
+/// Over rows with no GROUP BY, and a window's frame that only grows.
 #[derive(Debug)]
-pub(crate) struct Frame {
+struct One {
+    of: Of,
+    all: Pairs,
+}
+
+impl Accumulator for One {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        pairs(values).flatten().for_each(|pair| self.all.put(pair));
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        (0..states[0].len()).for_each(|i| self.all.merge(&Pairs::read(states, i)));
+        Ok(())
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> { Pairs::states(&[self.all]).iter().map(|part| ScalarValue::try_from_array(part, 0)).collect() }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.of.answer(&self.all))) }
+    fn size(&self) -> usize { size_of::<Self>() }
+}
+
+/// Each group's.
+struct Many {
+    of: Of,
+    all: Vec<Pairs>,
+}
+
+impl GroupsAccumulator for Many {
+    fn update_batch(&mut self, values: &[ArrayRef], groups: &[usize], filter: Option<&BooleanArray>, total: usize) -> Result<()> {
+        self.all.resize(total, Pairs::default());
+        for (i, (pair, g)) in pairs(values).zip(groups).enumerate() {
+            if let Some(pair) = pair.filter(|_| filter.is_none_or(|f| f.is_valid(i) && f.value(i))) {
+                self.all[*g].put(pair);
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef], groups: &[usize], total: usize) -> Result<()> {
+        self.all.resize(total, Pairs::default());
+        for (i, g) in groups.iter().enumerate() {
+            self.all[*g].merge(&Pairs::read(states, i));
+        }
+        Ok(())
+    }
+
+    fn state(&mut self, emit: EmitTo) -> Result<Vec<ArrayRef>> { Ok(Pairs::states(&emit.take_needed(&mut self.all))) }
+
+    fn evaluate(&mut self, emit: EmitTo) -> Result<ArrayRef> {
+        Ok(Arc::new(emit.take_needed(&mut self.all).iter().map(|p| self.of.answer(p)).collect::<Float64Array>()))
+    }
+
+    /// Rows as states of one pair each (when grouping first doesn't pay).
+    fn convert_to_state(&self, values: &[ArrayRef], filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
+        let mut each = Many { of: self.of, all: vec![] };
+        let rows = values[0].len();
+        each.update_batch(values, &(0..rows).collect::<Vec<_>>(), filter, rows)?;
+        Ok(Pairs::states(&each.all))
+    }
+
+    fn supports_convert_to_state(&self) -> bool { true }
+    fn size(&self) -> usize { self.all.capacity() * size_of::<Pairs>() }
+}
+
+/// Over a moving frame.
+#[derive(Debug)]
+struct Frame {
     of: Of,
     rows: Halves<Pairs>,
 }
 
-impl Frame {
-    pub(crate) fn new(of: Of) -> Frame { Frame { of, rows: Halves::default() } }
-}
-
 impl Accumulator for Frame {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let (y, x) = (values[0].as_primitive::<Float64Type>(), values[1].as_primitive::<Float64Type>());
-        for (y, x) in y.iter().zip(x) {
-            self.rows.put(y.zip(x));
-        }
+        pairs(values).for_each(|pair| self.rows.put(pair));
         Ok(())
     }
 
@@ -145,10 +272,9 @@ mod tests {
         let ys: Vec<Option<f64>> = (0..700).map(|i| if (400..440).contains(&i) { Some(0.1) } else { value(i, 3) }).collect();
         let xs: Vec<Option<f64>> = (0..700).map(|i| if (500..540).contains(&i) { Some(0.1) } else { value(i, 7) }).collect();
         let columns: [ArrayRef; 2] = [Arc::new(Float64Array::from(ys.clone())), Arc::new(Float64Array::from(xs.clone()))];
-        for name in ["corr", "covar_samp", "covar_pop", "regr_slope", "regr_intercept", "regr_r2", "regr_sxx", "regr_syy", "regr_sxy"] {
-            let of = Of::named(name).unwrap();
+        for of in [Of::Corr, Of::CovarSamp, Of::CovarPop, Of::Slope, Of::Intercept, Of::R2, Of::Sxx, Of::Syy, Of::Sxy] {
             for width in [1, 2, 3, 20, 90] {
-                let mut frame = Frame::new(of);
+                let mut frame = Frame { of, rows: Halves::default() };
                 for to in 0..700usize {
                     let from = (to + 1).saturating_sub(width);
                     if to >= width {
@@ -170,8 +296,30 @@ mod tests {
                     let ScalarValue::Float64(got) = frame.evaluate().unwrap() else { panic!("a DOUBLE") };
                     let want = of.answer(&p);
                     let near = |a: f64, b: f64| (a - b).abs() <= 1e-6 * (1.0 + a.abs().max(b.abs()));
-                    assert!(match (got, want) { (Some(a), Some(b)) => near(a, b), (a, b) => a == b }, "{name} over {width} rows at {to}: {got:?}, {want:?}");
+                    assert!(match (got, want) { (Some(a), Some(b)) => near(a, b), (a, b) => a == b }, "{of:?} over {width} rows at {to}: {got:?}, {want:?}");
                 }
+            }
+        }
+    }
+
+    /// In groups, over a table in four parts and over windows, a correlation is the same however far from 0 its values are, NULLs and
+    /// a FILTER passed by.
+    #[tokio::test]
+    async fn far_from_zero_as_near_it() {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new().with_target_partitions(4).with_batch_size(50), Arc::new(Default::default()));
+        let made = "CREATE TABLE t AS SELECT v % 3 AS g, CASE WHEN v % 11 = 0 THEN NULL ELSE v * 7.0 END AS x, CASE WHEN v % 13 = 0 THEN NULL ELSE (v * v % 17)::DOUBLE END AS y, v FROM generate_series(1, 900) t(v)";
+        ctx.sql(made).await.unwrap().collect().await.unwrap();
+        let column = async |sql: String| -> Vec<f64> {
+            let all = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            all.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().iter().map(|v| v.unwrap()).collect::<Vec<_>>()).collect()
+        };
+        for f in ["corr", "covar_samp", "covar_pop", "regr_slope", "regr_r2", "regr_sxx", "regr_sxy"] {
+            for rest in ["FROM t GROUP BY g ORDER BY g", "FROM t", "FILTER (WHERE v > 200) FROM t GROUP BY g ORDER BY g", "OVER (PARTITION BY g) FROM t ORDER BY v", "OVER (ORDER BY v ROWS 20 PRECEDING) FROM t WHERE v > 30 ORDER BY v"] {
+                let rest = if rest.contains("ROWS") { format!("{rest} OFFSET 5") } else { rest.to_string() };
+                let (near, far) = (column(format!("SELECT {f}(y, x::DOUBLE) {rest}")).await, column(format!("SELECT {f}(y, x::DOUBLE + 1.7e9) {rest}")).await);
+                assert!(!near.is_empty() && near.len() == far.len());
+                let off = near.iter().zip(&far).find(|(a, b)| (**a - **b).abs() > 1e-9 * (1.0 + a.abs()));
+                assert!(off.is_none(), "{f}(y, x) {rest}: {off:?}");
             }
         }
     }

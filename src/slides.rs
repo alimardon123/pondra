@@ -8,7 +8,6 @@
 //! that row and all after it. So a row leaves by moving one number, and an answer folds the few rows before the next state kept, that
 //! state, and the later rows' own, however long the frame is. The states are merged in the rows' order, which string_agg and any_value
 //! go by.
-use crate::pairs;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
@@ -47,10 +46,6 @@ struct Slides(AggregateUDF);
 
 impl AggregateUDFImpl for Slides {
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let doubles = !args.is_distinct && args.expr_fields.iter().all(|f| f.data_type() == &DataType::Float64);
-        if let Some(of) = pairs::Of::named(self.name()).filter(|_| doubles) {
-            return Ok(Box::new(pairs::Frame::new(of)));
-        }
         let fold = Fold::of(&self.0, &args);
         let own = self.0.create_sliding_accumulator(args)?;
         if own.supports_retract_batch() {
