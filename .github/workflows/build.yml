@@ -580,17 +580,19 @@ jobs:
           # they don't go through the wrapper. Not the unit job: its test library peaks near the runner's 16 GB already)
           PONDRA_RUSTC_THREADS: ${{ needs.plan.outputs.profile == 'release' && '4' || '' }}
         run: |
-          # (a runner that fat LTO doesn't fit, by memory or time, builds thin from then on and says so, and one whose build
-          # from the profile fails builds without it: a release ships rather than fails on either)
+          # (a release ships rather than fails: one whose build from the profile fails is built without it, and one that fat LTO
+          # doesn't fit, by memory or time, with thin from then on; the run says so)
           dist() {
             $profiled "$@" && return
+            if [ -n "$profiled" ]; then
+              [ "${{ needs.plan.outputs.event }}" != pull_request ] || return 1 # (it tries the profile)
+              echo "::warning::the build from the profile failed on ${{ matrix.platform }}: its packages are built without one"
+              profiled=
+              "$@" && return
+            fi
             [ "$CARGO_PROFILE_DIST_LTO" = fat ] || return 1
             echo "::warning::fat LTO failed on ${{ matrix.platform }}: its packages are built with thin LTO"
             export CARGO_PROFILE_DIST_LTO=thin
-            $profiled "$@" && return
-            [ -n "$profiled" ] && [ "${{ needs.plan.outputs.event }}" != pull_request ] || return 1
-            echo "::warning::the build from the profile failed on ${{ matrix.platform }}: its packages are built without one"
-            profiled=
             "$@"
           }
           profiled=
@@ -643,6 +645,19 @@ jobs:
       - name: A node in this process, from Python and JavaScript # (tools/inprocess_check.py: connect() with nothing on disk, 50 opens and closes, a fork, the library's ABI)
         if: matrix.platform == 'linux-x64'
         run: python tools/inprocess_check.py --bin "$BIN" --lib "$(dirname "$BIN")/libpondra_lib.so"
+      - name: The startup layout held # (a stale tools/startup.txt, which startup.yml traces again each night the code changed, or a build without the script)
+        id: layout
+        if: matrix.platform == 'linux-x64' && (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true')
+        # (read from disk since #205, which drops the program and the library from the page cache first; before it, as
+        # just built: the program 26.6 MB on a0eae4f, 29.1-29.8 on main from dcf17f1 to d514755 as the list aged, a build
+        # without the layout about 95. The library, which the packages run, is reported until main has measured it)
+        run: python tools/startup_order.py check --bin "$BIN" --lib "$(dirname "$BIN")/libpondra_lib.so" --most-mb 31
+      - uses: actions/upload-artifact@v6 # (one it didn't hold for, to be measured: under a name that nothing publishes)
+        if: failure() && steps.layout.outcome == 'failure'
+        with:
+          name: stale-layout-${{ matrix.platform }}
+          path: ${{ env.BIN }}
+          retention-days: 7
       # Signed before it is packaged, so every package holds the signed binary: with the certificates' secrets
       # (ADR-041 §8), a step that says so and does nothing until they are set (signed binaries come after 1.0)
       # (only a run of main's or release/0.80's own code gets them, a push's or one started by hand there: a pull request's run, the train's,
@@ -688,13 +703,6 @@ jobs:
         with:
           name: pondra-npm
           path: dist/pondra-[0-9]*.tgz
-      - name: The startup layout held # (a stale tools/startup.txt, which startup.yml traces again each night the code changed, or a build without the script)
-        if: matrix.platform == 'linux-x64' && (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true')
-        # (last, so that a stale list, which stops the checks after this job, leaves its packages to be measured or run by hand.
-        # Read from disk since #205, which drops the program and the library from the page cache first; before it, as
-        # just built: the program 26.6 MB on a0eae4f, 29.1-29.8 on main from dcf17f1 to d514755 as the list aged, a build
-        # without the layout about 95. The library, which the packages run, is reported until main has measured it)
-        run: python tools/startup_order.py check --bin "$BIN" --lib "$(dirname "$BIN")/libpondra_lib.so" --most-mb 31
 
   # The other platforms (`plan` says which when), with the same steps.
   build:
