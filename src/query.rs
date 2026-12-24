@@ -911,14 +911,16 @@ pub fn named(ctx: &SessionContext, provider: Arc<dyn TableProvider>, meta: &Tabl
     // view's table is never renamed or dropped a column of)
     let relabeled = meta.relabeled(); // (a column SQL reads as another type than its files hold: `Col::sql_type`)
     if (!meta.mapped() && !hide && !meta.moved() && !relabeled) || meta.finish.is_some() {
-        return Ok(Arc::new(Table(provider)));
+        return Ok(Arc::new(Table(provider, None)));
     }
     let df = ctx.read_table(provider)?;
     let shown = |c: &str| !meta.is_dropped(c) && !(hide && c == "_deleted");
     let sql_type = |c: &str| relabeled.then(|| meta.col(c)?.sql_type.as_deref()).flatten().and_then(|t| crate::answer::dtype(t).ok());
     let df = crate::answer::renamed(df, |c| meta.name_of(c).to_string(), shown, sql_type)?;
     let df = if meta.moved() { crate::answer::reordered(df, &meta.sql_order())? } else { df }; // (a column moved: SQL's order)
-    Ok(Arc::new(Table(df.into_view())))
+    // (its key as SQL names it, which each row it reads has alone)
+    let key = (meta.merge.is_empty() && !meta.key.is_empty()).then(|| meta.key.iter().map(|k| df.schema().index_of_column_by_name(None, meta.name_of(k))).collect::<Option<Vec<_>>>()).flatten();
+    Ok(Arc::new(Table(df.into_view(), key)))
 }
 
 /// `name` as `scope` may read it (the session's: `session_for`): as it is for a token or a superuser; for a user
@@ -1201,9 +1203,17 @@ fn empties(rule: &str, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
 
 /// A lake's table as clients list it (`information_schema.tables`, the shell's `.tables`, the
 /// console): a `BASE TABLE`, though it is planned as the query over its files and log it is (every
-/// call is `inner`'s, its plan included).
+/// call is `inner`'s, its plan included), with the places of its key's columns (`key_of`).
 #[derive(Debug)]
-pub struct Table(pub Arc<dyn TableProvider>);
+pub struct Table(pub Arc<dyn TableProvider>, Option<Vec<usize>>);
+
+/// The places of the columns of a lake's table that tell its rows apart, its key, under the wrapper a session may put around it.
+pub(crate) fn key_of(p: &dyn TableProvider) -> Option<Vec<usize>> {
+    match p.downcast_ref::<Guarded>() {
+        Some(g) => key_of(g.inner.as_ref()),
+        None => p.downcast_ref::<Table>()?.1.clone(),
+    }
+}
 
 #[async_trait::async_trait]
 impl TableProvider for Table {

@@ -403,3 +403,41 @@ SELECT v FROM under_dec
 
 statement ok
 DROP TABLE under_dec
+
+# A number rounded to tens or hundreds is a whole number, in a table, a view and a file too: no file has a negative scale.
+statement ok
+CREATE TABLE tens AS SELECT x, x::numeric(3,-2) AS h, x::text::numeric(5,-1) AS t, 1e3 AS e, TRY_CAST(x AS DECIMAL(3,-2)) AS u FROM (VALUES (1250), (-1255), (NULL)) v(x)
+
+query IIIII
+SELECT * FROM tens ORDER BY x
+----
+-1255 -1300 -1260 1000 -1300
+1250 1300 1250 1000 1300
+NULL NULL NULL 1000 NULL
+
+query TI
+SELECT h::text, (h * 2)::numeric(4,-2) FROM tens WHERE h = 1300::numeric(4,-2)
+----
+1300 2600
+
+query II
+SELECT sum(x)::numeric(5,-2), count(*) FROM tens GROUP BY x::numeric(3,-2) ORDER BY 1 NULLS LAST
+----
+-1300 1
+1300 1
+NULL 1
+
+statement ok
+DROP TABLE tens
+
+statement error 0A000 rounds to tens or more
+CREATE TABLE tens (d DECIMAL(5,-1))
+
+statement ok
+CREATE TABLE tens (d INT)
+
+statement error 0A000 rounds to tens or more
+ALTER TABLE tens ADD COLUMN h NUMERIC(3,-2)
+
+statement ok
+DROP TABLE tens

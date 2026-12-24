@@ -511,6 +511,21 @@ pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
     }
 }
 
+/// A declared column's type, `t`, refused where it is or holds a DECIMAL of a negative scale: no file has one. (A query's column of
+/// one is the whole number, `optimize::WholeLiterals`.)
+pub fn whole(t: &datafusion::arrow::datatypes::DataType) -> Result<()> {
+    let found = std::cell::Cell::new(None);
+    pondra_base::nested::holds(t, &|t| {
+        let whole = crate::type_names::whole_type(t);
+        let is = whole.is_some();
+        found.set(whole.map(|w| (t.clone(), w)));
+        is // (the first ends the look)
+    });
+    let Some((t, whole)) = found.take() else { return Ok(()) };
+    let (t, whole) = (crate::type_names::name(&t), crate::type_names::name(&whole));
+    Err(crate::codes::coded("0A000", format!("a column can't be {t}, which rounds to tens or more: declare it {whole}, and write round(x, n) to it with n below 0")))
+}
+
 /// The labels of an inline ENUM type (`ENUM('a', 'b')` written as a column's type), checked; None for any other type.
 pub fn enum_labels(t: &ast::DataType) -> Result<Option<Vec<String>>> {
     match t {
