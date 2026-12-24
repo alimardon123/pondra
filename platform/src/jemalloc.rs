@@ -55,17 +55,19 @@ pub fn purge() {
     write(c"arena.4096.purge", ());
 }
 
-/// Moves this thread to the arena `to`, or (None) to one of the node's own work (`machine::own_work`): made at the first such step, one
-/// for each eight cores, as a lock is held for each big buffer an arena gives or takes back. Gives the one it was in, or None where
-/// the thread stays: jemalloc refuses, or has no threads of its own to give freed pages back, as it then empties an arena whenever its
-/// last thread leaves.
+/// Moves this thread to the arena `to`, or (None) to one of the node's own work (`machine::own_work`), of which there is one for each
+/// eight cores, as a lock is held for each big buffer an arena gives or takes back: first the one jemalloc has for any thread's buffers
+/// of 8 MB and more (`oversize_threshold`: the arena after the automatic ones), so a load's are kept once, then new ones. Gives the
+/// one the thread was in, or None where it stays: jemalloc refuses, or has no threads of its own to give freed pages back, as it then
+/// empties an arena whenever its last thread leaves.
 pub fn pool(to: Option<u32>) -> Option<u32> {
     static OWN: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     let was = read::<u32>(c"thread.arena")?;
     let to = to.or_else(|| {
         let own = OWN.get_or_init(|| {
             let arenas = if read(c"background_thread") == Some(true) { crate::machine::process().cores().div_ceil(8) } else { 0 };
-            (0..arenas).map_while(|_| read(c"arenas.create")).collect()
+            let big = read::<usize>(c"opt.oversize_threshold").filter(|&from| from > 0).and_then(|_| read(c"opt.narenas"));
+            big.into_iter().chain(std::iter::from_fn(|| read(c"arenas.create"))).take(arenas).collect()
         });
         own.get(was as usize % own.len().max(1)).copied()
     })?;
@@ -127,7 +129,7 @@ mod tests {
         for t in threads {
             let ((_, big), (was, small)) = t.join().unwrap();
             assert_eq!(small, was);
-            assert!(was < automatic && big > automatic, "a query's arena {was}, a load's {big} of {automatic}");
+            assert!(was < automatic && big >= automatic, "a query's arena {was}, a load's {big} of {automatic}");
             own.insert(big);
         }
         assert!(own.len() <= crate::machine::process().cores().div_ceil(8), "{own:?}");
