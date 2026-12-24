@@ -318,12 +318,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    sort, which spills. The step names and shows itself as that sort. `cargo test --lib packed_sort::`
 574. **A window answered a batch at a time answers what DataFusion's does, for every type** (`windows_by_batch.rs`). It takes a
    `BoundedWindowAggExec` whose rows come sorted by group and whose functions are all `row_number`, `rank`, `dense_rank`, `lag`,
-   `lead`, `first_value` or an aggregate from the group's start to the row or its last peer, and leaves any other whole (IGNORE
-   NULLS, a FILTER, a frame that slides, an offset that isn't a constant). An aggregate's accumulator is the one DataFusion's
-   window makes, given the same rows. A group's end is known by a row of the next one, and a row's last peer by a row that is
-   none: a `lead`'s last rows and a peers' aggregate's wait for it. It names and shows
-   itself as DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
-   (`held::key_columns`). `cargo test --lib windows_by_batch::`
+   `lead`, `first_value` or an aggregate over a frame that doesn't run to its group's end, and leaves any other whole (IGNORE
+   NULLS, a FILTER, so many GROUPS, an offset that isn't a constant). A group's end is known by a row of the next one, a row's last
+   peer by a row that is none, and a RANGE's last row by a key past it: a row's answer waits for them (`Run::pop_ready`). An
+   aggregate's accumulator is the one DataFusion's window makes, given the same rows; a count, a sum or an average of whole
+   numbers or DECIMALs is the difference of two running totals, finished by the aggregate itself from a partial state
+   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. It names and shows itself as
+   DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
+   (`held::key_columns`). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN

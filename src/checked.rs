@@ -466,7 +466,7 @@ pub(crate) fn window_flags(u: &datafusion::physical_plan::windows::WindowUDFExpr
 }
 
 /// Whether a window's aggregate has no FILTER, which DataFusion doesn't show either: its `{:?}` text ends with it.
-pub(crate) fn unfiltered(a: &PlainAggregateWindowExpr) -> bool { format!("{a:?}").ends_with("filter: None }") }
+pub(crate) fn unfiltered(a: &dyn WindowExpr) -> bool { format!("{a:?}").ends_with("filter: None }") }
 
 /// A window's functions with their arguments, partitions and orders checked, over `input`'s rows. DataFusion rebuilds a
 /// sliding aggregate's (`with_new_expressions`, its FILTER kept); a plain aggregate's is made again from its parts where it has

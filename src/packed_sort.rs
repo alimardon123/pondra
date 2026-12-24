@@ -57,7 +57,7 @@ impl PhysicalOptimizerRule for PackedSorts {
 /// Whether `sort` puts all its rows in order, by keys whose values `places` tells.
 fn packs(sort: &SortExec) -> bool {
     let schema = sort.input().schema();
-    sort.fetch().is_none() && !schema.fields().is_empty() && sort.expr().iter().all(|k| k.expr.data_type(&schema).is_ok_and(|t| kind(&t).is_some()))
+    sort.fetch().is_none() && !schema.fields().is_empty() && sort.expr().iter().all(|k| k.expr.data_type(&schema).is_ok_and(|t| places(&t).is_some()))
 }
 
 /// The memory a sort that spills starts with, at least.
@@ -221,10 +221,10 @@ fn with_its_own(ctx: &TaskContext, bytes: usize) -> Result<Arc<TaskContext>> {
 
 /// Adds each value's place in its type's order to the numbers given, whatever is at a NULL's; false where one's takes more
 /// than 64 bits.
-type Places = fn(&ArrayRef, &mut Vec<u64>) -> bool;
+pub(crate) type Places = fn(&ArrayRef, &mut Vec<u64>) -> bool;
 
 /// How `t`'s values are told as numbers that compare as arrow compares them, if they are.
-fn kind(t: &DataType) -> Option<Places> {
+pub(crate) fn places(t: &DataType) -> Option<Places> {
     /// (read by their bytes: a DATE's are a whole number's, a TIMESTAMP's too)
     fn of<T: ArrowNativeType>(a: &ArrayRef, out: &mut Vec<u64>, place: impl Fn(T) -> u64) -> bool {
         out.extend(a.to_data().buffer::<T>(0)[..a.len()].iter().map(|v| place(*v)));
@@ -327,7 +327,7 @@ struct Held {
 impl Held {
     fn new(by: &LexOrdering, schema: &Schema) -> Result<Self> {
         let by = by.iter().map(|k| {
-            let Some(places) = kind(&k.expr.data_type(schema)?) else { return datafusion::common::internal_err!("a key whose values have no places: {k}") };
+            let Some(places) = places(&k.expr.data_type(schema)?) else { return datafusion::common::internal_err!("a key whose values have no places: {k}") };
             Ok(Key { of: k.clone(), places, least: u64::MAX, most: 0, nulls: false })
         });
         Ok(Held { by: by.collect::<Result<_>>()?, batches: vec![], keys: vec![], rows: 0, most: 0, bytes: 0, places: vec![] })
