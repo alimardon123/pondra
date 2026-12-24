@@ -735,6 +735,11 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
     if crate::engine::bytes(a.data_type()) {
         return Ok(format!("\\x{}", f.value(i).try_to_string()?)); // (Arrow's text of bytes is their hex)
     }
+    if matches!(a.data_type(), DataType::Date32 | DataType::Timestamp(..)) {
+        if let Some(text) = crate::moment_text::one(a, i)? {
+            return Ok(text);
+        }
+    }
     match crate::interval_text::at(a, i)? {
         Some(interval) => Ok(crate::interval_text::write(interval)),
         None => Ok(leaf_text(a, f.value(i).try_to_string()?)),
@@ -763,7 +768,7 @@ fn float_out<T: std::fmt::LowerExp + Copy + Into<f64>>(v: T, whole: i32) -> Stri
     }
 }
 
-/// A timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
+/// A date's, a timestamp's, a time's, a float's or an interval's text at the top level (`pondra_leaf_text`): `leaf`'s, with no quotes (those are for items
 /// inside a list), and a float's infinities and NaN as Postgres writes them (`Infinity`, `-Infinity`, `NaN`; DuckDB writes
 /// `inf`, `-inf` and `nan`, as a list's text here does). NULL stays NULL. A list keeps its shape, each of its items as its text;
 /// a boolean, which only a list's items here are (`array_to_string`), is `t` or `f`.
@@ -788,10 +793,6 @@ pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     }
     Ok(Arc::new(out.finish()))
 }
-
-/// Row `i`'s text as `leaf` writes it alone.
-#[cfg(test)]
-pub(crate) fn leaf_at(a: &ArrayRef, i: usize) -> Result<String> { leaf(a.as_ref(), &ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?, i) }
 
 /// The type of `leaf_texts` of a column of `t`: text, or a list of texts.
 fn leaf_texts_type(t: &DataType) -> DataType {
@@ -1029,7 +1030,7 @@ impl crate::registry::Section for CastReaders {
     const NAME: &'static str = "cast readers";
 }
 
-/// A timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), the casts the
+/// A date, a timestamp, a time, a float or an interval cast to text as `pondra_leaf_text` (`leaf_texts`), the casts the
 /// extensions' readers take as they read them, and a cast to `T[]` that keeps a list's depth (`as_deep`). It runs before type
 /// coercion, so only the casts a query writes and what a text is joined to (`joined`) are rewritten: another cast coercion adds
 /// is left as Arrow writes it.
@@ -1065,9 +1066,9 @@ impl AnalyzerRule for TextCasts {
     }
 }
 
-/// Whether a value of type `t` is written as text by `leaf_texts` (a timestamp, a time, a float, an interval, a Duration or an INET), not by Arrow's cast.
+/// Whether a value of type `t` is written as text by `leaf_texts` (a date, a timestamp, a time, a float, an interval, a Duration or an INET), not by Arrow's cast.
 pub(crate) fn leaf_written(t: &DataType) -> bool {
-    interval(t) || matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
+    interval(t) || matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Date32 | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
 
 /// Whether a query's own cast of a `t` to text, or a text joined to one, takes `leaf_texts`' text: a type `leaf_written` says, or a
@@ -1092,6 +1093,12 @@ fn in_lists(t: &DataType) -> Option<&DataType> { items(t).map(|f| in_lists(f.dat
 /// Whether `e` casts to a list, `T[]`: the look of `as_deep`, which can't see types.
 pub(crate) fn to_list(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if matches!(field.data_type(), DataType::List(_)))
+}
+
+/// Whether `e` casts to a list of texts, `text[]`.
+fn to_texts(e: &Expr) -> bool {
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
+    matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if in_lists(field.data_type()).is_some_and(text))
 }
 
 /// How many lists `t` is nested in, and the type at the bottom of them.
@@ -1159,9 +1166,9 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if matches!(&e, Expr::AggregateFunction(f) if f.params.args.first().is_some_and(of_bytes)) {
         return Ok(Transformed::no(e));
     }
-    // (Spark's `concat` of bytes and a text joins the text they hold: its own coercion)
+    // (Spark's `concat` of bytes and a text joins the text they hold, and a date has its years there: its own coercion)
     let spark = matches!(&e, Expr::ScalarFunction(f) if f.func.name() == "spark_concat");
-    let said = |t: &DataType| if spark { leaf_written(t) } else { said(t) };
+    let said = |t: &DataType| if spark { leaf_written(t) && *t != DataType::Date32 } else { said(t) };
     let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| said(&t) || lists && in_lists(&t).is_some_and(|t| said(t) || *t == DataType::Boolean));
     let mut any = false;
     let mut write = |e: &mut Expr| {
@@ -1201,10 +1208,15 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         return joined(e, schema);
     }
     let value = match &e {
-        Expr::Cast(c) if to_text(&e) => c.expr.as_ref(),
-        Expr::TryCast(c) if to_text(&e) => c.expr.as_ref(),
+        Expr::Cast(c) if to_text(&e) || to_texts(&e) => c.expr.as_ref(),
+        Expr::TryCast(c) if to_text(&e) || to_texts(&e) => c.expr.as_ref(),
         _ => return Ok(Transformed::no(e)),
     };
+    // (a list's items are written as they are alone, bytes too: every other leaf's text the cast itself knows)
+    if to_texts(&e) {
+        let bytes = value.get_type(schema).is_ok_and(|t| in_lists(&t).is_some_and(|t| crate::engine::bytes(t) && !leaf_written(t)));
+        return Ok(if bytes { Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))) } else { Transformed::no(e) });
+    }
     let of = value.to_field(schema).map(|(_, f)| f);
     if !of.as_ref().is_ok_and(|f| said(f.data_type())) {
         return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f)) { plain_text(e) } else { Transformed::no(e) });

@@ -8077,6 +8077,28 @@ mod tests {
                 let all = |of: String| ran(format!("SELECT string_agg(concat_ws(' ', k, v, at), ',' ORDER BY k) FROM ({of}) x"));
                 assert_eq!(all("SELECT * FROM newest".into()).await, all(first.into()).await);
             }
+            // (and of what is there once a run has its slot, not of what was as it asked for one: beside a load a step took in all
+            // that came while it waited)
+            ran("ALTER MATERIALIZED VIEW newest RESUME".into()).await;
+            crate::rerun::refresh_here(&app.lake, "newest").await.unwrap();
+            let mut held = vec![];
+            for _ in 0..crate::env::value::<usize>("PONDRA_VIEW_RUNS").max(1) {
+                held.push(crate::views::slot(&app.lake).await);
+            }
+            let (done, mut asked) = (app.lake.visible(), None);
+            for i in 0..12 {
+                ran(format!("INSERT INTO t SELECT n * 7919 % 1700, 'v' || n, n FROM generate_series({0}, {0} + 299) g(n)", 6001 + i * 300)).await;
+                if i == 1 {
+                    let app = app.clone();
+                    asked = Some(tokio::spawn(async move { crate::rerun::refresh_here(&app.lake, "newest").await }));
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await; // (600 rows, less than a step: the run waits)
+                }
+            }
+            drop(held);
+            asked.unwrap().await.unwrap().unwrap();
+            crate::rerun::refresh_here(&app.lake, "newest").await.unwrap();
+            let steps: Vec<u64> = app.lake.segments_after(done).await.unwrap().iter().map(|(_, s)| s.rows_of("newest")).filter(|n| *n > 0).collect();
+            assert!(steps.len() == 3 && steps.iter().all(|n| *n <= 1200), "a slot waited for: {steps:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -14283,6 +14305,187 @@ mod tests {
         .await
     }
 
+    /// A keyed table's merges give what a sort gives (`tier::in_key_order`, `by_key`): its rows, folded and compacted, read as of every
+    /// statement and then in key order, for keys of three kinds (BIGINT; DOUBLE, where 0.0 is deleted and -0.0 written; JSONB, where `1`
+    /// is deleted and `1.0` written), with a column added between folds, the key renamed between them, and cluster_by. Then a file
+    /// written again with its rows reversed (out of key order: the fallback to a sort), and published, which keeps no past.
+    #[tokio::test]
+    async fn a_merge_of_sorted_files_is_what_a_sort_gives() {
+        use datafusion::arrow::array::{ArrayRef, UInt32Array};
+        use datafusion::arrow::compute::{concat_batches, take};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+        use datafusion::prelude::ident;
+        use futures::TryStreamExt;
+        use std::collections::BTreeMap;
+        // (each statement, and what it leaves the model: each key's label and value, None where it is deleted)
+        type Step = (&'static str, &'static [(&'static str, Option<i64>)]);
+        const INTS: &[Step] = &[
+            ("INSERT INTO k VALUES (1, 10), (2, 20), (3, 30)", &[("1", Some(10)), ("2", Some(20)), ("3", Some(30))]),
+            ("UPDATE k SET v = 11 WHERE id = 1", &[("1", Some(11))]),
+            ("DELETE FROM k WHERE id = 2", &[("2", None)]),
+            ("ALTER TABLE k ADD COLUMN w BIGINT", &[]),
+            ("INSERT INTO k (id, v) VALUES (2, 21), (4, 40)", &[("2", Some(21)), ("4", Some(40))]), // (2 comes back after its delete)
+            ("ALTER TABLE k RENAME COLUMN id TO code", &[]),
+            ("UPDATE k SET v = 12 WHERE code = 1", &[("1", Some(12))]),
+            ("DELETE FROM k WHERE code = 3", &[("3", None)]),
+        ];
+        const DOUBLES: &[Step] = &[
+            ("INSERT INTO k VALUES (CAST('0' AS DOUBLE), 1), (CAST('2.5' AS DOUBLE), 2)", &[("0", Some(1)), ("2.5", Some(2))]),
+            ("DELETE FROM k WHERE d = CAST('0' AS DOUBLE)", &[("0", None)]),
+            ("INSERT INTO k VALUES (CAST('-0' AS DOUBLE), 3)", &[("0", Some(3))]),
+            ("UPDATE k SET v = 4 WHERE d = CAST('2.5' AS DOUBLE)", &[("2.5", Some(4))]),
+            ("INSERT INTO k VALUES (CAST('7' AS DOUBLE), 5)", &[("7", Some(5))]),
+        ];
+        const JSONS: &[Step] = &[
+            ("INSERT INTO k VALUES ('1', 10), ('2', 20)", &[("1", Some(10)), ("2", Some(20))]),
+            ("DELETE FROM k WHERE j = '1'", &[("1", None)]),
+            ("INSERT INTO k VALUES ('1.0', 30)", &[("1", Some(30))]),
+            ("UPDATE k SET v = 31 WHERE j = '1'", &[("1", Some(31))]),
+            ("INSERT INTO k VALUES ('3', 40)", &[("3", Some(40))]),
+        ];
+        // (the table, its steps, and whether it is clustered)
+        let cases: [(&str, &[Step], bool); 4] = [
+            ("CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT)", INTS, false),
+            ("CREATE TABLE k (id BIGINT PRIMARY KEY, v BIGINT) WITH (cluster_by = 'v')", INTS, true),
+            ("CREATE TABLE k (d DOUBLE PRIMARY KEY, v BIGINT)", DOUBLES, false),
+            ("CREATE TABLE k (j JSONB PRIMARY KEY, v BIGINT)", JSONS, false),
+        ];
+        // (a batch's rows as text, one line a row, to compare what a file holds)
+        fn lines_of(batches: &[RecordBatch]) -> Vec<String> {
+            let mut lines = vec![];
+            for b in batches {
+                let columns: Vec<_> = b.columns().iter().map(|c| ArrayFormatter::try_new(&**c, &FormatOptions::default())).collect::<Result<_, _>>().unwrap();
+                lines.extend((0..b.num_rows()).map(|i| columns.iter().map(|f| f.value(i).to_string()).collect::<Vec<_>>().join("|")));
+            }
+            lines
+        }
+        async {
+            for (create, steps, clustered) in cases {
+                let url = format!("memory://sorted-merge-{}", uuid::Uuid::new_v4().simple());
+                let node = super::native_with(true, crate::settings::Values::now().with("PONDRA_KEYED_PAST", "1"), None, &Default::default());
+                let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+                let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+                let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
+                let node = crate::auth::Principal::node();
+                let me = app.members.me().to_string();
+                let run = |sql: String| {
+                    let (app, node) = (&app, &node);
+                    async move { crate::write::on_node(app, crate::write::parse(&sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+                };
+                let rows = |at: Option<u64>| {
+                    let (app, scope) = (&app, node.scope.clone());
+                    async move {
+                        let sql = match at {
+                            Some(v) => format!("SELECT * FROM k AT (VERSION => {v})"),
+                            None => "SELECT * FROM k".to_string(),
+                        };
+                        let front = crate::routines::expand_front(&app.lake, &sql, &scope).await.unwrap();
+                        let batches = app.query_front(&front, &[], Some("0"), &scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                        let mut out = vec![];
+                        for b in &batches {
+                            let key = ArrayFormatter::try_new(&**b.column(0), &FormatOptions::default()).unwrap();
+                            let value = ArrayFormatter::try_new(&**b.column_by_name("v").expect("a v"), &FormatOptions::default()).unwrap();
+                            for i in 0..b.num_rows() {
+                                // (a key's label: its number, so 1.0 and 1 are one key, and 0.0 and -0.0 too)
+                                let f: f64 = key.value(i).to_string().parse().unwrap_or_else(|_| panic!("{sql}: a key {}", key.value(i)));
+                                let label = if f == 0.0 { "0".to_string() } else { format!("{f}") };
+                                out.push((label, value.value(i).to_string().parse::<i64>().expect("a v")));
+                            }
+                        }
+                        let got: BTreeMap<String, i64> = out.iter().cloned().collect();
+                        assert_eq!(got.len(), out.len(), "{sql}: one row a key");
+                        got
+                    }
+                };
+                let entry = || async { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap() };
+                // (the table's files its entry doesn't name: a file, its deletes, its history or garbage)
+                let unnamed = || async {
+                    let m = entry().await;
+                    let named: std::collections::HashSet<&String> = m.files.iter().chain(&m.versions).flat_map(|f| std::iter::once(&f.path).chain(f.delete_files())).chain(m.garbage.iter().chain(&m.garbage_deletes).map(|(p, _)| p)).collect();
+                    let all: Vec<String> = lake.store.list(Some(&object_store::path::Path::from(format!("data/{}", m.folder("k"))))).map_ok(|o| o.location.to_string()).try_collect().await.unwrap();
+                    all.into_iter().filter(|p| p.ends_with(".parquet") && !named.contains(p)).collect::<Vec<_>>()
+                };
+                // (each file's rows, read as they stand, are the same rows in the order of their key: a sort of them changes nothing)
+                let in_key_order = || async {
+                    let m = entry().await;
+                    let (ctx, schema) = (lake.session_with(1), m.read_schema().unwrap());
+                    for f in m.files.iter().filter(|_| !clustered) {
+                        let got = crate::query::files_once(&lake, &ctx, &[f], &m, &schema).await.unwrap().collect().await.unwrap();
+                        let got = concat_batches(&schema, &got).unwrap();
+                        let sorted = ctx.read_batch(got.clone()).unwrap().sort(vec![ident(&m.key[0]).sort(true, false)]).unwrap().collect().await.unwrap();
+                        let (lines, want) = (lines_of(std::slice::from_ref(&got)), lines_of(&sorted));
+                        assert_eq!(lines, want, "a file's rows in key order");
+                    }
+                };
+                let (mut model, mut seen) = (BTreeMap::new(), vec![]);
+                run(create.into()).await;
+                for (sql, effect) in steps {
+                    run(sql.to_string()).await;
+                    for (label, value) in *effect {
+                        match value {
+                            Some(v) => model.insert(label.to_string(), *v),
+                            None => model.remove(*label),
+                        };
+                    }
+                    seen.push((lake.visible(), model.clone()));
+                    app.tier_all(0).await.unwrap(); // (folded after every statement)
+                }
+                assert!(clustered == !entry().await.cluster.is_empty(), "clustered as asked");
+                crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap();
+                for (v, want) in &seen {
+                    assert_eq!(&rows(Some(*v)).await, want, "as of version {v}");
+                }
+                assert_eq!(rows(None).await, model, "now");
+                in_key_order().await;
+                let m = crate::sys::with_sys(&entry().await);
+                assert!(m.files.len() < 4 && !m.versions.is_empty(), "its files were merged, and what they let go is kept");
+                // (one file written again with its rows reversed, as a file out of key order would be, its entry's place,
+                // order and whole kept: the merge that reads it falls back to a sort)
+                let old = m.files[0].clone();
+                assert!(old.rows > 1, "rows to turn round");
+                let (ctx, schema) = (lake.session(), m.read_schema().unwrap());
+                let batches = crate::query::files_once(&lake, &ctx, &[&old], &m, &schema).await.unwrap().collect().await.unwrap();
+                let batch = concat_batches(&schema, &batches).unwrap();
+                let back = UInt32Array::from_iter_values((0..batch.num_rows() as u32).rev());
+                let reversed = batch.columns().iter().map(|c| take(&**c, &back, None)).collect::<Result<Vec<ArrayRef>, _>>().unwrap();
+                let reversed = RecordBatch::try_new(batch.schema(), reversed).unwrap();
+                let mut new = crate::tier::write_file(&lake, "k", &[reversed], &m.key).await.unwrap().expect("its rows");
+                (new.ord, new.whole, new.spec, new.part) = (old.ord, old.whole, old.spec, old.part.clone());
+                let (mut swapped, turned) = (entry().await, new.path.clone());
+                swapped.files[0] = new;
+                swapped.garbage.push((old.path.clone(), 0));
+                lake.cat.commit(vec![(crate::store::table_key("k"), crate::store::json(&swapped))], &[]).await.unwrap();
+                for _ in 0..4 {
+                    // (four more folds, so its files are merged again)
+                    run("UPDATE k SET v = v + 100".into()).await;
+                    model.values_mut().for_each(|v| *v += 100);
+                    seen.push((lake.visible(), model.clone()));
+                    app.tier_all(0).await.unwrap();
+                }
+                crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap();
+                assert!(entry().await.files.iter().all(|f| f.path != turned), "the file turned round was merged");
+                for (v, want) in &seen {
+                    assert_eq!(&rows(Some(*v)).await, want, "as of version {v}, after the rows were written out of order");
+                }
+                in_key_order().await;
+                assert_eq!(unnamed().await, Vec::<String>::new(), "no file the merge wrote is left unnamed");
+                // (published, it keeps no past from then on: the table reads as now, and merges as it did)
+                if create.contains("id BIGINT") && !clustered {
+                    run("ALTER TABLE k SET (publish = 'delta')".into()).await;
+                    run("INSERT INTO k (code, v) VALUES (5, 50)".into()).await;
+                    model.insert("5".to_string(), 50);
+                    app.tier_all(0).await.unwrap();
+                    crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap();
+                    assert_eq!(rows(None).await, model, "now, published");
+                    in_key_order().await;
+                    assert!(entry().await.past_from.is_none(), "published: no past kept");
+                }
+            }
+        }
+        .await
+    }
+
     /// G1: a keyed table keeping its past merges outside the lake's lock as every table does (`tier::maintain`, R1b), its
     /// history with it. Read as of any version before the merge, it answers the same once the merge is swapped in beside a
     /// fold that landed meanwhile (the versions the merge let go are in its history); a merge whose files changed meanwhile
@@ -19247,6 +19450,76 @@ mod tests {
             refused(in_session(&app, "t", "COMMIT").await, "23503");
             refused(node_write(&app, &node, "UPDATE c SET pid = 8 WHERE id = 1", None).await, "23503");
             assert_eq!(run_sql(&app, &node, "SELECT pid FROM c").await.unwrap(), "9", "the moved key is in no row");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An UPDATE asks a parent only for the keys it changes, as Postgres does: a NOT VALID key's old orphan takes any other change, by
+    /// its key or planned, of an append table's row too, of its own primary key, by a MERGE, an upsert and another key's action; a new
+    /// missing parent is refused each time. A row its transaction changed before is asked again, a MATCH FULL's half NULL always.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_asks_a_parent_only_for_the_keys_it_changes() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            let rows = |t: &'static str| run_sql(&app, &node, t);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT, v BIGINT, k BIGINT)").await.unwrap();
+            run("INSERT INTO c VALUES (1, 9, 0, 2), (2, 8, 0, 2), (3, 1, 0, 1)").await.unwrap();
+            run("ALTER TABLE c ADD CONSTRAINT nv FOREIGN KEY (pid) REFERENCES p (id) NOT VALID").await.unwrap();
+            run("ALTER TABLE c ADD CONSTRAINT good FOREIGN KEY (k) REFERENCES p (id) ON UPDATE CASCADE").await.unwrap();
+            run("CREATE TABLE a (pid BIGINT, v BIGINT)").await.unwrap(); // (an append table: its leader changes it)
+            run("INSERT INTO a VALUES (9, 0), (1, 0)").await.unwrap();
+            run("ALTER TABLE a ADD CONSTRAINT nv FOREIGN KEY (pid) REFERENCES p (id) NOT VALID").await.unwrap();
+
+            for sql in [
+                "UPDATE c SET v = 1 WHERE id = 1",
+                "UPDATE c SET v = v + 1, pid = pid WHERE v >= 0",
+                "UPDATE c SET id = 11 WHERE id = 1",
+                "MERGE INTO c USING (VALUES (11, 5), (3, 6)) s(i, x) ON c.id = s.i WHEN MATCHED THEN UPDATE SET v = s.x",
+                "INSERT INTO c VALUES (11, 9, 7, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "UPDATE p SET id = 20 WHERE id = 2", // (its action changes `k` of two orphans of `nv`)
+                "UPDATE a SET v = v + 1",
+                "UPDATE a SET v = v + 1 WHERE pid = 9",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for sql in [
+                "UPDATE c SET pid = 7 WHERE id = 11",
+                "UPDATE c SET pid = 7, v = 9 WHERE v >= 0",
+                "MERGE INTO c USING (VALUES (11, 7)) s(i, x) ON c.id = s.i WHEN MATCHED THEN UPDATE SET pid = s.x",
+                "MERGE INTO c USING (VALUES (11, 9), (4, 9)) s(i, x) ON c.id = s.i WHEN MATCHED THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.i, s.x, 0, NULL)",
+                "INSERT INTO c VALUES (11, 7, 7, 2) ON CONFLICT (id) DO UPDATE SET pid = excluded.pid",
+                "UPDATE a SET pid = 7 WHERE pid = 9",
+                "INSERT INTO a VALUES (9, 0)",
+            ] {
+                let said = run(sql).await;
+                assert!(said.is_err(), "{sql} went in");
+                refused(said, "23503");
+            }
+            assert_eq!(rows("SELECT id || ' ' || pid || ' ' || v || ' ' || k FROM c ORDER BY id").await.unwrap(), "2 8 1 20\n3 1 6 1\n11 9 7 20");
+            assert_eq!(rows("SELECT pid || ' ' || v FROM a ORDER BY pid").await.unwrap(), "1 1\n9 2");
+
+            // (in a transaction: two rows once each go in; one row twice is refused the second time, as Postgres refuses it)
+            for sql in ["BEGIN", "UPDATE c SET v = 8 WHERE id = 11", "UPDATE c SET v = 8 WHERE id = 2", "COMMIT", "BEGIN", "UPDATE c SET v = 9 WHERE id = 11"] {
+                in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(in_session(&app, "t", "UPDATE c SET v = 10 WHERE id = 11").await, "23503");
+            in_session(&app, "t", "ROLLBACK").await.unwrap();
+
+            run("CREATE TABLE q (a BIGINT, b BIGINT, PRIMARY KEY (a, b))").await.unwrap();
+            run("CREATE TABLE f (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, v BIGINT)").await.unwrap();
+            run("INSERT INTO f VALUES (1, 1, NULL, 0), (2, 7, 7, 0)").await.unwrap();
+            run("ALTER TABLE f ADD CONSTRAINT mf FOREIGN KEY (a, b) REFERENCES q (a, b) MATCH FULL DEFERRABLE NOT VALID").await.unwrap();
+            run("UPDATE f SET v = 1 WHERE id = 2").await.unwrap();
+            refused(run("UPDATE f SET v = 1 WHERE id = 1").await, "23503");
+            for sql in ["BEGIN", "SET CONSTRAINTS ALL DEFERRED", "UPDATE f SET v = 1 WHERE id = 1"] {
+                in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(in_session(&app, "t", "COMMIT").await, "23503");
             marks.abort();
         }
         .await
