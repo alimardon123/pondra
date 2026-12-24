@@ -12,7 +12,7 @@ aggregate to the final one. In Nexmark at 100 million events on four cores, Q16'
 ## Decision
 
 `one_set.rs` has an optimizer rule and the aggregate it writes. Two or more `count(DISTINCT x)` of one column in one GROUP BY, each under a FILTER or none, become
-`count_distinct_by(x, f1, …, fn)`: one set of (group, value) with a bit a filter, 16 bytes a slot, answering a struct of the counts, which
+`count_distinct_by(x, f1, …, fn)`: one set of (group, value) with a bit a filter, 12 bytes a slot, answering a struct of the counts, which
 a projection above gives back under their old names. A count is the number of the group's values that have its bit.
 
 What stays as it was, and why:
@@ -30,12 +30,20 @@ Two things that are easy to get wrong:
 - **The aggregate tells its whole text.** `reuse.rs` runs two subplans of one text once, and DataFusion's short text of an expression leaves out casts' types and
   brackets, so two branches of a UNION ALL under different filters would have been one.
 
+A slot is the value's 8 bytes and a tag of 4: the group above the filters' bits. Where 32 bits can't tell the groups apart (268 million
+groups of four filters, five of thirty) the tag takes 8. The set is a hashbrown table, as DataFusion's is, whose slots take 16 bytes for a
+value and its group alone: that is what lets two counts share even where one's filter keeps a row in a hundred, and its own set
+would have been small.
+
 ## Measured
 
 MEASURED
 
 ## Considered
 
+- **A table of our own**, open addressing with a slot looked at at a time: a new value took over twice as long as in hashbrown's, since each look waits for
+  the memory the one before it asked for. Looking ahead at the slots of the next 16 to 256 rows made up half of that, and nothing on top of hashbrown's.
+- **Sharing from three counts on only**, as two with a selective filter gain least: not needed at 12 bytes a slot.
 - **A set of rows of a Roaring bitmap a group and filter.** Smaller for dense ids, larger for sparse ones, and a new dependency.
 - **Keeping the pairs of (group, value) as a hidden view** and counting from its changes, so that a run costs what came and not the whole. It is the larger gain for a
   view that runs often, and may come on top: a run that starts over, a query, and the first run of a view all need this one.

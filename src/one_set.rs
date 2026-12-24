@@ -503,7 +503,7 @@ struct Count {
 }
 
 /// The counts of one column, each as its aggregate's index in the plan and its FILTER, in the order they come.
-struct Set {
+struct Shared {
     x: Column,
     members: Vec<(usize, Expr)>,
 }
@@ -551,12 +551,12 @@ fn shared_plan(a: &Aggregate) -> Result<Option<LogicalPlan>> {
         return Ok(None);
     }
     let schema: &DFSchema = a.input.schema();
-    let mut sets: Vec<Set> = Vec::new();
+    let mut sets: Vec<Shared> = Vec::new();
     for (i, e) in a.aggr_expr.iter().enumerate() {
         let Some(c) = candidate(e, schema) else { continue };
         match sets.iter().position(|s| s.x == c.x && s.members.len() < MAX_FILTERS) {
             Some(j) => sets[j].members.push((i, c.keep)),
-            None => sets.push(Set { x: c.x, members: vec![(i, c.keep)] }),
+            None => sets.push(Shared { x: c.x, members: vec![(i, c.keep)] }),
         }
     }
     sets.retain(|s| s.members.len() > 1);
@@ -869,7 +869,8 @@ mod tests {
         let (mut c, mut model) = (Counts::new(30), Model::new());
         for groups in [4, 9, 3] {
             let b = wide(groups);
-            apply(&mut c, &b, &b.groups, groups.max(c.groups))?;
+            let total = groups.max(c.groups);
+            apply(&mut c, &b, &b.groups, total)?;
             model_add(&mut model, &b.values, &b.groups, b.outer.as_ref());
             assert_eq!(matches!(c.seen, Table::Wide(_)), groups != 4, "{groups} groups");
         }
