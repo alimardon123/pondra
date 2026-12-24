@@ -151,7 +151,7 @@ def ai_check(bin, work, port, vectors):
     rng = np.random.default_rng(7)
     a, b = rng.standard_normal((64, 384)).astype(np.float32), rng.standard_normal((64, 384)).astype(np.float32)
     rows = ", ".join(f"({i}, {list(map(float, a[i]))}, {list(map(float, b[i]))})" for i in range(64))
-    q("CREATE TABLE vv (id BIGINT, a FLOAT[], b FLOAT[])")
+    q("CREATE TABLE vv (id BIGINT, a REAL[], b REAL[])")
     q(f"INSERT INTO vv VALUES {rows}")
     names = {"cosine_similarity": ["array_cosine_similarity", "list_cosine_similarity"], "cosine_distance": ["array_cosine_distance", "list_cosine_distance"],
              "l2_distance": ["array_distance", "list_distance"], "dot_product": ["inner_product", "array_inner_product", "list_inner_product"]}
@@ -162,8 +162,8 @@ def ai_check(bin, work, port, vectors):
     want = {"cosine_similarity": cos, "cosine_distance": 1 - cos, "l2_distance": np.linalg.norm(x - y, axis=1), "dot_product": (x * y).sum(1)}
     close = lambda u, v: abs(u - v) <= 1e-9 * max(1.0, abs(v))
     checks["every vector function == numpy, under every name"] = all(close(r[f], want[name][r["id"]]) for name, fs in names.items() for f in [name, *fs] for r in got)
-    one = q("SELECT cosine_similarity([1.0, 0.0], [1.0, 0.0]) AS s, l2_distance([1, 2], [1, 2]) AS d, dot_product(CAST(NULL AS FLOAT[]), [1.0]) AS n, "
-            "dot_product(CAST([] AS FLOAT[]), CAST([] AS FLOAT[])) AS e, cosine_similarity([1.0, NULL], [1.0, 2.0]) AS h, cosine_distance([0.0, 0.0], [1.0, 0.0]) AS z")[0]
+    one = q("SELECT cosine_similarity([1.0, 0.0], [1.0, 0.0]) AS s, l2_distance([1, 2], [1, 2]) AS d, dot_product(CAST(NULL AS REAL[]), [1.0]) AS n, "
+            "dot_product(CAST([] AS REAL[]), CAST([] AS REAL[])) AS e, cosine_similarity([1.0, NULL], [1.0, 2.0]) AS h, cosine_distance([0.0, 0.0], [1.0, 0.0]) AS z")[0]
     checks["literals, NULLs, a NULL inside, empty vectors, a vector with no direction (cosine NULL)"] = {k: one.get(k) for k in "sdnehz"} == {"s": 1.0, "d": 0.0, "n": None, "e": 0.0, "h": None, "z": None}
     def refused(s):
         try:
@@ -186,7 +186,7 @@ def ai_check(bin, work, port, vectors):
         import pyarrow as pa
         d = 384
         m = rng.standard_normal((vectors, d), dtype=np.float32)
-        q("CREATE TABLE big (id BIGINT, v FLOAT[])")
+        q("CREATE TABLE big (id BIGINT, v REAL[])")
         for i in range(0, vectors, 50_000):
             part = m[i:i + 50_000]
             v = pa.ListArray.from_arrays(pa.array(np.arange(len(part) + 1, dtype=np.int32) * d), pa.array(part.ravel()))
@@ -207,7 +207,7 @@ def ai_check(bin, work, port, vectors):
             import duckdb
             con = duckdb.connect()
             fixed = pa.table({"id": pa.array(np.arange(vectors)), "v": pa.FixedSizeListArray.from_arrays(pa.array(m.ravel()), d)})
-            con.execute(f"CREATE TABLE big AS SELECT id, v::FLOAT[{d}] AS v FROM fixed")
+            con.execute(f"CREATE TABLE big AS SELECT id, v::REAL[{d}] AS v FROM fixed")
             best = min(timed(lambda: con.execute(f"SELECT id FROM big ORDER BY array_cosine_distance(v, $q::FLOAT[{d}]) LIMIT 10", {"q": probe.tolist()}).fetchall()) for _ in range(5))
             checks[f"(DuckDB {duckdb.__version__}, the same: best of 5, s)"] = round(best, 3)
         except ImportError:

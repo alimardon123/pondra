@@ -1,0 +1,123 @@
+# Postgres's advisory locks in one session (`advisory.rs`): a lock is counted, let go of as often as it was taken, and
+# a transaction's lasts to its end. Each answer is Postgres 16's; an empty text prints as (empty).
+
+# Session level: a lock, a try (taken again, so counted), then three unlocks: the last one finds none left.
+query T
+SELECT pg_advisory_lock(1)
+----
+(empty)
+
+query B
+SELECT pg_try_advisory_lock(1)
+----
+true
+
+query B
+SELECT pg_advisory_unlock(1)
+----
+true
+
+query B
+SELECT pg_advisory_unlock(1)
+----
+true
+
+query B
+SELECT pg_advisory_unlock(1)
+----
+false
+
+# The same with two ints: a different number from a bigint.
+query T
+SELECT pg_advisory_lock(1, 2)
+----
+(empty)
+
+query B
+SELECT pg_try_advisory_lock(1, 2)
+----
+true
+
+query B
+SELECT pg_advisory_unlock(1, 2)
+----
+true
+
+query B
+SELECT pg_advisory_unlock(1, 2)
+----
+true
+
+query B
+SELECT pg_advisory_unlock(1, 2)
+----
+false
+
+# (0, 5) is not 5: unlocking it while only 5 is held finds none.
+query T
+SELECT pg_advisory_lock(5)
+----
+(empty)
+
+query B
+SELECT pg_advisory_unlock(0, 5)
+----
+false
+
+query B
+SELECT pg_advisory_unlock(5)
+----
+true
+
+# A NULL argument answers NULL and takes nothing.
+query T
+SELECT pg_advisory_lock(NULL)
+----
+NULL
+
+query B
+SELECT pg_advisory_unlock(1)
+----
+false
+
+# A transaction's lock lasts to its COMMIT, and the session has none of it to let go of.
+statement ok
+BEGIN
+
+query T
+SELECT pg_advisory_xact_lock(2)
+----
+(empty)
+
+query B
+SELECT pg_advisory_unlock(2)
+----
+false
+
+statement ok
+COMMIT
+
+# Unlock all lets all of the session's go, and then none is left to let go of.
+query T
+SELECT pg_advisory_lock(3)
+----
+(empty)
+
+query T
+SELECT pg_advisory_lock(3)
+----
+(empty)
+
+query T
+SELECT pg_advisory_unlock_all()
+----
+(empty)
+
+query B
+SELECT pg_advisory_unlock(3)
+----
+false
+
+# The shared forms stay refused by name.
+statement error 0A000
+SELECT pg_advisory_lock_shared(1)

@@ -30,10 +30,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `TableMeta::sql_types`: `varchar(n)` by stored name, as a uuid is kept; ADD COLUMN and `LIKE`
    keep it): `defaults::check` refuses a longer value with Postgres's 22001, but for trailing
    spaces, cut to n as Postgres cuts them (`rules::typed::as_held`), so the Postgres port's typmod n + 4
-   holds for every value (`pg::typmod`; a named enum column goes as its type's oid). A length only grows (`ALTER
-   COLUMN … TYPE VARCHAR(m)`, m ≥ n, or to text, which drops it); a column holding text never takes
-   one (42804), since its rows were never checked, and `CREATE OR ALTER TABLE` refuses that before it
-   changes anything (`types::grows`). `CHAR(n)` is still plain text. `harness.py ddlgaps`:
+   holds for every value (`pg::typmod`; a named enum column goes as its type's oid). A moment held as its places (`timestamp(p)`, `timestamptz(p)`, `time(p)`, p 0 to 6; `type_names::places`) has each value rounded (`type_names::rounded_to`: a timestamp of 6 is as its storage) to p digits as it is written (`rules::typed::rounded`, in `as_held`; `interval_math::in_places`, half up for a TIME and never to 24:00:00), at every door, before its keys are looked up or locked (MERGE's key lookup is skipped for such a key: `change::compared_as_keys`). Its storage is the plain type's, and `ALTER … TYPE` with fewer digits looks at the rows as a shorter length does (`ddl::narrowed`; 22008).
+   A longer length is taken at once (`ALTER
+   COLUMN … TYPE VARCHAR(m)`, m ≥ n, or to text, which drops it); a shorter one, or a first one on text, is taken once its rows
+   fit it, and `ddl::rows_fit` counts those that don't (22001, the entry kept as it was): the rows are looked at as SET NOT
+   NULL's are (`constraints::held_from_now`), and a transaction's ALTER of it runs at once (`txn::alter_kept`). `CREATE OR ALTER
+   TABLE` does the same (`objects.rs`); a text column never becomes a uuid, JSON or jsonb (42804). `CHAR(n)` is still plain text. `harness.py ddlgaps`:
    "VARCHAR(n): a longer value refused (22001) by INSERT, Postgres, UPDATE, MERGE, COPY, an append and
    an added column…".
 396. **A uuid column holds one spelling, and every door checks it** (`types.rs`,

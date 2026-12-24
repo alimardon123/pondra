@@ -7,7 +7,7 @@
 //! starts with no entry's first word is not read further, and a query pays nothing.
 //! The names kept free for later (`HALFVEC(n)` and the other AI types) are refused here too, by name, and only a
 //! statement that spells one of them is tokenised. `CREATE TABLE … USING x` is refused by name too, except for `USING iceberg`
-//! and `USING pondra` (taken: layout.rs), and `USING delta` is refused naming 1.1. The list also holds what Postgres has and Pondra doesn't yet: advisory
+//! and `USING pondra` (taken: layout.rs), and `USING delta` is refused naming 1.1. The list also holds what Postgres has and Pondra doesn't yet: shared advisory
 //! locks, and LISTEN and NOTIFY. Migration tools send those first, so the answer says what to write instead. A
 //! function is looked for anywhere in a statement, but only one that spells `advisory`, `pg_notify` or a name of `FUNCTIONS`
 //! is tokenised. `FUNCTIONS` are names kept free for 1.1 (`ai_agent`), and Postgres's `pg_export_snapshot`: refused where one is called or made, and as the name
@@ -28,12 +28,12 @@ fn using_said(said: &str, format: &str) -> String {
     format!("{said} {format}: {when}; Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)")
 }
 /// The types kept free for after 1.0 (ADR-051), each a word written before `(`, and what it says: a vector is VECTOR(n)
-/// (`friendly::vector`: FLOAT[n]) and a tensor FLOAT[] until then. 1.1 gives them their meaning without changing what
+/// (`friendly::vector`: REAL[n]) and a tensor REAL[] until then. 1.1 gives them their meaning without changing what
 /// anything meant (designs/ai-data-plan.md).
 static TYPES: &[RefusedName] = &[
     kept_name(Named::Type, "halfvec", "HALFVEC(n): half-precision vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
     kept_name(Named::Type, "sparsevec", "SPARSEVEC(n): sparse vectors come with vector indexes (ADR-051, after 1.0); a vector is VECTOR(n) until then"),
-    kept_name(Named::Type, "tensor", "TENSOR(…): tensors come after 1.0 (ADR-051); a tensor is a FLOAT[] list until then"),
+    kept_name(Named::Type, "tensor", "TENSOR(…): tensors come after 1.0 (ADR-051); a tensor is a REAL[] list until then"),
 ];
 /// The function names kept free for 1.1, and what each says. 1.1 gives each its meaning without changing what anything
 /// meant, so none can be called, made (`CREATE FUNCTION`, `CREATE PROCEDURE`) or registered before then. `ai_agent`: a
@@ -81,9 +81,9 @@ const PARALLEL: &str = "PARALLEL … END PARALLEL is a pipeline's, coming in 1.1
 /// A pipeline's WAIT FOR, where a script's statement starts.
 const WAIT_FOR: &str = "WAIT FOR is a pipeline's, coming in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)";
 const GRANT_EXECUTE: &str = "GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes";
-/// What a Postgres advisory-lock function says; `{}` is its name. Migration tools take one first (Rails, Prisma Migrate,
-/// Flyway, golang-migrate), so the answer says what locks a row instead.
-const ADVISORY: &str = "{}: advisory locks aren't built yet (planned for 1.1); until then, a transaction locks a row: SELECT … FROM a lock table WHERE … FOR UPDATE, held until its COMMIT";
+/// What a shared advisory-lock function says; `{}` is its name. The exclusive ones are built (`advisory.rs`), which migration
+/// tools take first (Rails, Prisma Migrate, Flyway, golang-migrate), so the answer says which one to use instead.
+const ADVISORY: &str = "{}: shared advisory locks aren't built yet; pg_advisory_lock takes an exclusive one";
 /// What LISTEN, NOTIFY and `pg_notify` say; `{}` is the statement's words or the function's name. Migration tools
 /// send these first, so the answer says what streams rows instead.
 const LISTEN: &str = "{}: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit";
@@ -197,8 +197,8 @@ fn type_kept(sql: &str, head: &str) -> Option<String> {
     (0..tokens.len()).filter(|&i| typed(i)).find_map(|i| TYPES.iter().find(|t| is_word(&tokens[i], t.name))).map(|t| t.said())
 }
 
-/// What a function named in `sql` says, when it is one Postgres has and Pondra doesn't yet: `pg_notify`, or an advisory
-/// lock (`pg_advisory_lock`, `pg_try_advisory_xact_lock`…); or one kept free (`FUNCTIONS`),
+/// What a function named in `sql` says, when it is one Postgres has and Pondra doesn't yet: `pg_notify`, or a shared advisory
+/// lock (`pg_advisory_lock_shared`…); or one kept free (`FUNCTIONS`),
 /// called or made. Read anywhere in a statement, since a call can sit in a SELECT's list, a WHERE or a CALL. Only a
 /// statement that spells one of them is tokenised, so the rest pay nothing; a string or a column named so is no call,
 /// and the tokens show it.
@@ -219,7 +219,7 @@ fn function_kept(sql: &str) -> Option<String> {
                 Some(says.to_string())
             } else if name == "pg_notify" {
                 Some(LISTEN.replace("{}", &name))
-            } else if name.starts_with("pg_") && name.contains("advisory") && name != "pg_advisory_unlock_all" { // (letting go of every lock lets go of none: a pool's reset sends it)
+            } else if name.starts_with("pg_") && name.contains("advisory") && name.ends_with("_shared") {
                 Some(ADVISORY.replace("{}", &name))
             } else {
                 None
@@ -514,7 +514,7 @@ mod tests {
     }
 
     /// `CREATE TABLE … USING x` names the format a table is kept in, and `HALFVEC(n)` a column's or a cast's type: both
-    /// refused by name, with the words that say when they come. `VECTOR(n)` is a type now (FLOAT[n]), not refused here.
+    /// refused by name, with the words that say when they come. `VECTOR(n)` is a type now (REAL[n]), not refused here.
     #[test]
     fn names_the_types_kept_free() {
         // (when each format comes: Delta in 1.1, any other with extensions in 1.2; Iceberg and Pondra are taken, layout.rs)
@@ -529,7 +529,7 @@ mod tests {
             assert!(refusal(sql).is_none(), "{sql}: a format a table is made in here");
         }
         for sql in ["CREATE TABLE t (id INT, v VECTOR(3))", "ALTER TABLE t ADD COLUMN v VECTOR(3)", "SELECT CAST(x AS VECTOR(3)) FROM t"] {
-            assert!(refusal(sql).is_none(), "{sql}: VECTOR(n) is a type (FLOAT[n])");
+            assert!(refusal(sql).is_none(), "{sql}: VECTOR(n) is a type (REAL[n])");
         }
         // (the AI types kept free too, designs/ai-data-plan.md)
         assert!(refusal("CREATE TABLE t (v HALFVEC(768))").unwrap().starts_with("HALFVEC(n): half-precision vectors come with vector indexes"));
@@ -608,23 +608,22 @@ mod tests {
         }
     }
 
-    /// Advisory locks and LISTEN/NOTIFY, which Postgres has and Pondra doesn't yet: refused by name, with the words that say
-    /// what to write instead, since a migration tool sends them first. A string, a column or a table named so is not one.
+    /// Shared advisory locks and LISTEN/NOTIFY, which Postgres has and Pondra doesn't yet: refused by name, with the words that
+    /// say what to write instead, since a migration tool sends them first. A string, a column or a table named so is not one.
     #[test]
     fn names_what_postgres_has_and_pondra_lacks() {
         let advisory = |name: &str| ADVISORY.replace("{}", name);
-        assert_eq!(refusal("SELECT pg_advisory_lock(1)"), Some(advisory("pg_advisory_lock")));
-        assert_eq!(refusal("select pg_try_advisory_xact_lock(42)"), Some(advisory("pg_try_advisory_xact_lock")));
-        assert_eq!(refusal("SELECT pg_advisory_unlock(1)"), Some(advisory("pg_advisory_unlock")));
+        assert_eq!(refusal("SELECT pg_advisory_lock_shared(1)"), Some(advisory("pg_advisory_lock_shared")));
+        assert_eq!(refusal("select pg_try_advisory_xact_lock_shared(42)"), Some(advisory("pg_try_advisory_xact_lock_shared")));
         assert_eq!(refusal("LISTEN jobs"), Some(LISTEN.replace("{}", "LISTEN")));
         assert_eq!(refusal("notify jobs, 'x'"), Some(LISTEN.replace("{}", "NOTIFY")));
         assert_eq!(refusal("SELECT pg_notify('c', 'p')"), Some(LISTEN.replace("{}", "pg_notify")));
         let export = refusal("SELECT pg_catalog.pg_export_snapshot()").unwrap(); // (`pg_dump --jobs`)
         assert!(export.starts_with("pg_export_snapshot()") && export.contains("without --jobs"), "{export}");
         assert!(refusal("LISTEN jobs").unwrap().starts_with("LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1)"));
-        assert!(refusal("SELECT pg_advisory_lock(1)").unwrap().contains("a transaction locks a row"));
-        // (what a pool sends to reset a connection is done: there is nothing to let go of)
-        for sql in ["SELECT pg_advisory_unlock_all()", "UNLISTEN *", "SELECT 'pg_advisory_lock(1)'", "SELECT advisory FROM t", "SELECT * FROM listen_log", "SELECT \"pg_advisory_lock\" FROM t"] {
+        assert!(refusal("SELECT pg_advisory_lock_shared(1)").unwrap().contains("pg_advisory_lock takes an exclusive one"));
+        // (the exclusive locks are built, and what a pool sends to reset a connection is done)
+        for sql in ["SELECT pg_advisory_lock(1)", "SELECT pg_advisory_unlock(1)", "SELECT pg_advisory_unlock_all()", "UNLISTEN *", "SELECT 'pg_advisory_lock(1)'", "SELECT advisory FROM t", "SELECT * FROM listen_log", "SELECT \"pg_advisory_lock\" FROM t"] {
             assert_eq!(refusal(sql), None, "{sql}");
         }
     }

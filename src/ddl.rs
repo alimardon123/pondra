@@ -3665,6 +3665,54 @@ fn not_held(column: &str, t: &str) -> String {
     format!("{column} can't become {shown}: a column is {shown} only from when it is made, since the rows there were never checked as {shown} (a new {shown} column can take them: UPDATE … SET new = {column}::{t})")
 }
 
+/// What a column's rows must fit for a type that holds less than its own to be taken (`narrowed`).
+pub(crate) enum Narrowed {
+    /// A text column's length: a shorter one than it has, or its first.
+    Length(usize),
+    /// A moment column's digits past the second (its held type, `timestamp(3)`): fewer than it has, or its first.
+    Places(String, u32),
+}
+
+/// What the rows of `column` must fit for `sql_type` to be taken: a length (a column held as uuid, JSON, jsonb or an enum counts
+/// too, as Postgres casts them by assignment), or a moment's digits. None for a type that holds as much or more (taken at once),
+/// the one it has, and any other type. `alter_column` looks at the rows for it before the entry changes (`rows_fit`), and a
+/// transaction's ALTER of it runs at once (`txn::alter_kept`).
+pub(crate) fn narrowed(m: &TableMeta, column: &str, sql_type: &str) -> Result<Option<Narrowed>> {
+    use crate::type_names::{length, places, rounded_to};
+    let Some(stored) = m.stored(column) else { return Ok(None) };
+    let Some(wanted) = crate::types::declared(sql_type)? else { return Ok(None) };
+    let col = m.col(stored).expect("a live column");
+    let had = col.held.as_deref();
+    let dtype = crate::answer::dtype(&col.dtype)?;
+    if let Some(n) = length(&wanted) {
+        return Ok((dtype.is_string() && had.and_then(length).is_none_or(|k| n < k)).then_some(Narrowed::Length(n)));
+    }
+    let fewer = rounded_to(&wanted).filter(|p| had.and_then(rounded_to).is_none_or(|k| *p < k));
+    let same = places(&wanted).is_some_and(|(word, _)| crate::type_names::moment(&dtype) == Some(word)); // (another type is refused, `column_changed`)
+    Ok(fewer.filter(|_| same).map(|p| Narrowed::Places(wanted, p)))
+}
+
+impl Narrowed {
+    /// The condition a row that doesn't fit meets. `character_length` counts a row longer only by its last spaces too, though
+    /// Postgres takes those and cuts them: such a row is told of, and the UPDATE `refused` names cuts it. A uuid or JSON column
+    /// is cast to text.
+    fn past(&self, column: &str) -> String {
+        let c = crate::text::quoted(column);
+        match self {
+            Narrowed::Length(n) => format!("character_length(CAST({c} AS VARCHAR)) > {n}"),
+            Narrowed::Places(_, p) => format!("{c} <> {}({c}, {p})", crate::meant::ROUNDED),
+        }
+    }
+
+    /// The refusal, where `rows` of the table's don't fit: with the UPDATE that makes them.
+    fn refused(&self, table: &str, column: &str, rows: u64) -> anyhow::Error {
+        match self {
+            Narrowed::Length(n) => crate::codes::coded("22001", format!("value too long for type character varying({n}) ({rows} rows of {table} are longer): UPDATE {table} SET {column} = left({column}, {n}) WHERE length({column}) > {n} first")),
+            Narrowed::Places(t, p) => crate::codes::coded("22008", format!("{rows} rows of {table} have more than {p} digits past the second in {column}: UPDATE {table} SET {column} = CAST({column} AS {}) first, which rounds them", crate::types::written(t))),
+        }
+    }
+}
+
 /// A column whose name says it is the system's (`_row_id`, `_deleted`, a stored name's `~2`…): no ALTER changes it.
 fn system_column(c: &str) -> bool { crate::text::NAMES.contains(&c) || c == "_old_version" || c == "_deleted" || c.contains('~') }
 
@@ -3715,7 +3763,19 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
     }
     let was = (dropped && crate::links::holds(&m)).then(|| m.clone()); // (the tables its FOREIGN KEY named, let off once the DROP is in)
     let had = m.expect.clone();
+    // (a column's rows that must fit a type that holds less are looked at before the entry changes: `rows_fit`)
+    let looks = match &change {
+        Change::Type(sql_type) => narrowed(&m, column, sql_type)?.map(|n| (n, m.clone())),
+        _ => None,
+    };
     let Some((what, carried)) = column_changed(lake, &name, &mut m, column, change, true).await? else { return Ok(j!({"table": name, "unchanged": true})) };
+    if let Some((n, before)) = looks {
+        rows_fit(lake, &name, &before, &m, column, n).await?;
+        if !m.publish.is_empty() {
+            crate::outside::publish_all(lake).await?; // (other engines see it at once, as the other type changes)
+        }
+        return Ok(j!({"table": name, "altered": what}));
+    }
     let mut puts = vec![(table_key(&name), json(&m))];
     puts.extend(carried);
     puts.extend(deleted_follows(lake, &name, &m).await?);
@@ -3730,6 +3790,18 @@ async fn alter_column(lake: &Lake, table: &str, column: &str, change: Change) ->
         crate::outside::publish_all(lake).await?; // (other engines see the new names at once: they write by them)
     }
     Ok(j!({"table": name, "altered": what}))
+}
+
+/// A column's new type that holds less (`narrowed`): its rows are looked at as SET NOT NULL's are (`held_from_now`), every row
+/// and not the asker's view of them. The entry keeps the type only when each of them fits.
+async fn rows_fit(lake: &Lake, table: &str, before: &TableMeta, after: &TableMeta, column: &str, to: Narrowed) -> Result<()> {
+    let past = format!("SELECT count(*) AS n FROM {} WHERE {}", crate::write::sql_name(table), to.past(column));
+    let back = before.clone();
+    let off = move |m: &mut TableMeta| *m = m.with_columns_of(&back); // (the columns as the ALTER found them, under the lake's lock)
+    match crate::constraints::held_from_now(lake, table, (before, after), off, &past).await? {
+        0 => Ok(()),
+        rows => Err(crate::codes::About::column(table, column).on(to.refused(table, column, rows))),
+    }
 }
 
 /// `ALTER TABLE t RENAME COLUMN a TO b`, `DROP COLUMN [IF EXISTS] a`, `ALTER COLUMN a TYPE t` made to table `name`'s entry `m`, as
@@ -3831,18 +3903,23 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 }
                 return Ok(None);
             }
-            let ctx = datafusion::prelude::SessionContext::new();
-            ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
+            if held.is_some() && held == declared {
+                return Ok(None); // (the type it is held as already: unchanged)
+            }
+            let ctx = crate::column_sql::reads_types(Default::default());
+            // (a moment's digits are the column's, not its storage's: its plain type is what is stored)
+            let plain = declared.as_deref().and_then(crate::rules::create::plain_moment).map_or_else(|| sql_type.clone(), |t| t.to_string());
+            ctx.sql(&format!("CREATE TABLE t (c {plain})")).await?;
             let new = crate::answer::stored(ctx.table("t").await?.schema().field(0).data_type());
             let old = crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?;
-            if let Some(wanted) = declared.filter(|_| old == new) {
-                // A length on text only grows: the rows there were checked against the one it had.
-                match (held.as_deref().and_then(crate::rules::typed::length), crate::rules::typed::length(&wanted)) {
-                    (Some(k), Some(n)) if n == k => return Ok(None),
-                    (Some(k), Some(n)) if n > k => {}
-                    (Some(k), _) => return Err(crate::codes::coded("42804", format!("{column} is VARCHAR({k}): its length only grows, since its rows may be {k} characters long (VARCHAR({k}) or more, or TEXT)"))),
-                    (None, _) => return Err(crate::codes::coded("42804", format!("{column} can't take a length: a column's length holds only from when it is made, since the rows there were never checked against one (a new {} column can take them: UPDATE … SET new = {column})", wanted.to_lowercase()))),
+            if let Some(wanted) = declared.clone().filter(|_| old == new) {
+                // A length on text, or a moment's digits: one that holds more is taken at once; one that holds less, once the rows
+                // there fit it, which `alter_column` looks at first (`narrowed`). A column held as uuid, JSON or an enum is text
+                // too (Postgres casts them by assignment), so its held type and labels are taken off before the length is put on.
+                if !carry && narrowed(m, column, &sql_type)?.is_some() {
+                    return Err(crate::codes::coded("42804", format!("{column}'s type changed meanwhile: its rows are looked at for one that holds less when its ALTER runs, so run the ALTER again")));
                 }
+                m.hold_column(&stored, None);
                 m.hold_column(&stored, Some(wanted.clone()));
                 j!({"column": column, "type": wanted.to_lowercase()})
             } else {
@@ -3855,7 +3932,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 if !(old == new || widens(&old, &new)) {
                     // (a type of the types section by its own name, a FILE's not its struct: `column_types`)
                     let shown = held.as_deref().filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| crate::type_names::name(&old), str::to_lowercase);
-                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, FLOAT to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
+                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, REAL to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
                 }
                 if old != new && partition.contains(&stored) {
                     return Err(crate::codes::coded("0A000", format!("{column} is {name}'s partition_by column, and its files are in folders named by its values as they are written now: its type stays (CREATE TABLE … WITH (partition_by = …) AS SELECT … with a CAST makes a table with the other)")));

@@ -747,7 +747,7 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str)
     // `USE` sets a session's path, and this command has no session (`path.rs`).
     anyhow::ensure!(!path::is_use(query) && path::set_schema(query).is_none(), "{}", set::NO_SESSION);
     // DuckDB's INSTALL and LOAD answer a row naming what happened, as a page answers them (`extension.rs`).
-    let query = match extension::row(query) { Some(row) => row?, None => query.to_string() };
+    let query = match extension::row(query).or_else(|| crate::built_in_already::row(query)) { Some(row) => row?, None => query.to_string() };
     let guest = statement::guest_for(&query);
     let life = node::native(true).life.clone(); // (a guest's, as its node's: a run again gives up after five)
     let node = match node::Node::open(node::Options::guest(dir, attached.to_vec(), guest)).await {

@@ -1,0 +1,295 @@
+# ALTER TABLE … DISABLE TRIGGER ALL and SET session_replication_role = replica, as Rails sends them around its fixtures and
+# pg_restore --disable-triggers around its rows: a transaction's rows go in in any order, with no action of a key run for them
+# (the answers are Postgres 16's, checked; `ko_` names). What a COMMIT refuses here that Postgres lets in is in src/node.rs.
+
+statement ok
+CREATE TABLE ko_a (id INT PRIMARY KEY, name TEXT, parent_id INT REFERENCES ko_a)
+
+statement ok
+CREATE TABLE ko_b (id INT PRIMARY KEY, a_id INT NOT NULL REFERENCES ko_a ON DELETE CASCADE ON UPDATE CASCADE, note TEXT)
+
+statement ok
+CREATE TABLE ko_c (id INT PRIMARY KEY, b_id INT REFERENCES ko_b ON DELETE RESTRICT)
+
+statement ok
+INSERT INTO ko_a VALUES (1, 'old', NULL), (2, 'old', 1)
+
+statement ok
+INSERT INTO ko_b VALUES (10, 1, 'old'), (20, 2, 'old')
+
+statement ok
+INSERT INTO ko_c VALUES (100, 10)
+
+# Rails' fixtures: each table emptied and filled again in the names' order, children before parents too
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT active_record_1
+
+statement ok
+ALTER TABLE "ko_c" DISABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE "ko_b" DISABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE "ko_a" DISABLE TRIGGER ALL
+
+statement ok
+RELEASE SAVEPOINT active_record_1
+
+statement ok
+DELETE FROM "ko_b"
+
+statement ok
+DELETE FROM "ko_a"
+
+statement ok
+DELETE FROM "ko_c"
+
+statement ok
+INSERT INTO "ko_c" ("id", "b_id") VALUES (101, 11), (102, 12)
+
+statement ok
+INSERT INTO "ko_b" ("id", "a_id", "note") VALUES (11, 3, 'new'), (12, (SELECT max(v) FROM (SELECT v FROM (SELECT 4 AS v) AS x) AS y), 'new')
+
+statement ok
+INSERT INTO "ko_a" ("id", "name", "parent_id") VALUES (4, 'new', 3), (3, 'new', NULL)
+
+statement ok
+SAVEPOINT active_record_1
+
+statement ok
+ALTER TABLE "ko_c" ENABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE "ko_b" ENABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE "ko_a" ENABLE TRIGGER ALL
+
+statement ok
+RELEASE SAVEPOINT active_record_1
+
+statement ok
+COMMIT
+
+query IITIT rowsort
+SELECT c.id, b.id, b.note, a.id, a.name FROM ko_c AS c JOIN ko_b AS b ON b.id = c.b_id JOIN ko_a AS a ON a.id = b.a_id
+----
+101 11 new 3 new
+102 12 new 4 new
+
+# Switched on again, a statement is asked as before, in the same transaction too
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ko_b DISABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE ko_b ENABLE TRIGGER ALL
+
+statement ok
+SAVEPOINT s
+
+statement error 23503
+INSERT INTO ko_b VALUES (13, 9, 'orphan')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 23503
+DELETE FROM ko_b WHERE id = 11
+
+statement ok
+ROLLBACK
+
+# A child's triggers off leave its parent's on: its keys' actions run
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ko_c DISABLE TRIGGER ALL
+
+statement ok
+UPDATE ko_a SET id = 40 WHERE id = 4
+
+query II rowsort
+SELECT id, a_id FROM ko_b
+----
+11 3
+12 40
+
+statement error 23503
+DELETE FROM ko_b WHERE id = 12
+
+statement ok
+ROLLBACK
+
+# A parent's off: no action runs, a RESTRICT doesn't refuse, and the rows that come back hold what named them
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ko_a DISABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE ko_b DISABLE TRIGGER ALL
+
+statement ok
+DELETE FROM ko_a WHERE id = 4
+
+statement ok
+UPDATE ko_a SET id = 30 WHERE id = 3
+
+statement ok
+DELETE FROM ko_b WHERE id = 11
+
+query II rowsort
+SELECT id, a_id FROM ko_b
+----
+12 4
+
+query II rowsort
+SELECT id, b_id FROM ko_c
+----
+101 11
+102 12
+
+statement ok
+INSERT INTO ko_a VALUES (3, 'again', NULL), (4, 'again', 3)
+
+statement ok
+INSERT INTO ko_b VALUES (11, 30, 'again')
+
+statement ok
+ALTER TABLE ko_a ENABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE ko_b ENABLE TRIGGER ALL
+
+statement ok
+COMMIT
+
+query IITIT rowsort
+SELECT c.id, b.id, b.note, a.id, a.name FROM ko_c AS c JOIN ko_b AS b ON b.id = c.b_id JOIN ko_a AS a ON a.id = b.a_id
+----
+101 11 again 30 new
+102 12 new 4 again
+
+# ROLLBACK TO a savepoint from before it switches them on again
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+ALTER TABLE ko_b DISABLE TRIGGER ALL
+
+statement ok
+INSERT INTO ko_b VALUES (13, 9, 'orphan')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 23503
+INSERT INTO ko_b VALUES (13, 9, 'orphan')
+
+statement ok
+ROLLBACK
+
+# USER names the triggers a user made, and no key's
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ko_b DISABLE TRIGGER USER
+
+statement error 23503
+INSERT INTO ko_b VALUES (13, 9, 'orphan')
+
+statement ok
+ROLLBACK
+
+# The setting, for every table; SET LOCAL ends with its transaction
+statement ok
+BEGIN
+
+statement ok
+SET LOCAL session_replication_role = 'replica'
+
+statement ok
+INSERT INTO ko_c VALUES (103, 13)
+
+statement ok
+INSERT INTO ko_b VALUES (13, 5, 'last')
+
+statement ok
+DELETE FROM ko_a WHERE id = 30
+
+query I
+SELECT count(*) FROM ko_b
+----
+3
+
+statement ok
+INSERT INTO ko_a VALUES (30, 'last', NULL), (5, 'last', 30)
+
+statement ok
+SET LOCAL session_replication_role = origin
+
+statement ok
+SAVEPOINT s
+
+statement error 23503
+INSERT INTO ko_b VALUES (14, 9, 'orphan')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+COMMIT
+
+query IIT rowsort
+SELECT id, a_id, note FROM ko_b
+----
+11 30 again
+12 4 new
+13 5 last
+
+statement error 23503
+INSERT INTO ko_b VALUES (14, 9, 'orphan')
+
+# What isn't there is refused by its name, and by its kind
+statement error 42704
+ALTER TABLE ko_a DISABLE TRIGGER nosuch
+
+statement error 42704
+ALTER TABLE ko_a ENABLE TRIGGER "all"
+
+statement error 42P01
+ALTER TABLE ko_nosuch DISABLE TRIGGER ALL
+
+statement ok
+ALTER TABLE IF EXISTS ko_nosuch DISABLE TRIGGER ALL
+
+statement ok
+CREATE VIEW ko_v AS SELECT 1 AS a
+
+statement error 42809
+ALTER TABLE ko_v DISABLE TRIGGER ALL
+
+statement error 22023
+SET session_replication_role = nonsense
+
+statement ok
+SET session_replication_role = DEFAULT
+
+statement ok
+DROP VIEW ko_v
+
+statement ok
+DROP TABLE ko_c, ko_b, ko_a

@@ -2052,7 +2052,7 @@ impl VisitorMut for Friendly {
             Statement::CreateTable(c) => {
                 for col in c.columns.iter_mut() {
                     // (a JSON column keeps its type: `pg_casts::rewrite` holds it as text, checked)
-                    if let Err(e) = spell(&mut col.data_type) {
+                    if let Err(e) = spell_column(&mut col.data_type) {
                         return ControlFlow::Break(e);
                     }
                 }
@@ -2060,8 +2060,8 @@ impl VisitorMut for Friendly {
             Statement::AlterTable(a) => {
                 for op in a.operations.iter_mut() {
                     let spelled = match op {
-                        AlterTableOperation::AddColumn { column_def, .. } => spell(&mut column_def.data_type),
-                        AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDataType { data_type, .. }, .. } => spell(data_type),
+                        AlterTableOperation::AddColumn { column_def, .. } => spell_column(&mut column_def.data_type),
+                        AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDataType { data_type, .. }, .. } => spell_column(data_type),
                         _ => Ok(()),
                     };
                     if let Err(e) = spelled {
@@ -2635,7 +2635,18 @@ fn spell(t: &mut DataType) -> Result<()> {
     Ok(())
 }
 
-/// pgvector's `VECTOR(n)`: `REAL[n]`, DuckDB's `FLOAT[n]`, one type (a lake at format 8 keeps its size: `answer::fixed_name`),
+/// `spell` of a column's own type. A TIMESTAMP written without its digits stays so, where a cast's becomes TIMESTAMP(6): a table keeps
+/// both in microseconds, and says the digits back only where they were written (`rules::create::places_of`), as Postgres does.
+fn spell_column(t: &mut DataType) -> Result<()> {
+    let written = matches!(t, DataType::Timestamp(Some(_), _) | DataType::Datetime(Some(_)) | DataType::TimestampNtz(Some(_)));
+    spell(t)?;
+    if let (false, DataType::Timestamp(p @ Some(6), _)) = (written, t) {
+        *p = None;
+    }
+    Ok(())
+}
+
+/// pgvector's `VECTOR(n)`: `REAL[n]`, DuckDB's `REAL[n]`, one type (a lake at format 8 keeps its size: `answer::fixed_name`),
 /// n from 1 to 16000 as pgvector takes, refused in its words (22023); `VECTOR` alone is `REAL[]`, of any length.
 fn vector(args: &[String]) -> Result<DataType> {
     let real = |n| DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(DataType::Real), n));

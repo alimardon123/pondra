@@ -338,7 +338,7 @@ fn one_way(to: &str, text: &str) -> Result<String> {
 pub fn register(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::logical_expr::{Signature, TypeSignature, Volatility};
     let uuid = datafusion::functions::string::uuid();
-    ctx.register_udf(uuid.as_ref().clone().with_aliases(["gen_random_uuid", "uuidv4"]));
+    ctx.register_udf(uuid.as_ref().clone().with_aliases(["gen_random_uuid", "uuidv4", "uuid_generate_v4"]));
     ctx.register_udf(made("uuidv7", Signature::nullary(Volatility::Volatile), |_, n| {
         Ok(std::sync::Arc::new(datafusion::arrow::array::StringArray::from_iter_values((0..n).map(|_| uuid::Uuid::now_v7().hyphenated().to_string()))))
     }));
@@ -564,7 +564,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     let shape = crate::text::shape(sql);
     let code = shape.as_str();
     // (an array type: a string cast to one reads as a Postgres array literal, `pg_text::array_literals`; one of a size,
-    // `FLOAT[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
+    // `REAL[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
     static SIZED: crate::text::Look = crate::text::Look::new(&["[", "vector"], || regex::Regex::new(r"(?i)\[\s*\d+\s*\]|\bvector\s*\(").expect("a regex"));
     if code.contains("[]") || (code.contains('\'') && SIZED.is_match(code)) {
         return true;
@@ -740,6 +740,7 @@ mod tests {
             ("SELECT CAST(a AS DOUBLE)", "SELECT CAST(a AS DOUBLE PRECISION)"),
             ("SELECT pondra_uuids(make_array('x')), pondra_jsonbs(a)", "SELECT CAST(ARRAY['x'] AS UUID[]), CAST(a AS JSONB[])"),
             ("SELECT CAST(pondra_in_places(now()::TIMESTAMP(6), 0) AS TIMESTAMP(0)), pondra_in_places(CAST(a AS TIMESTAMP(6) WITH TIME ZONE), 2)", "SELECT now()::TIMESTAMP(0), CAST(a AS TIMESTAMP(2) WITH TIME ZONE)"),
+            ("SELECT pondra_in_places(a::TIME, 2)", "SELECT a::TIME(2)"),
             ("SELECT CAST(pondra_in_places(pondra_in_places(a::TIMESTAMP(6), 1)::TIMESTAMP(6), 3) AS TIMESTAMP(3)), b::TIMESTAMP(1)::TIMESTAMP(0)", "SELECT a::TIMESTAMP(1)::TIMESTAMP(3), b::TIMESTAMP(1)::TIMESTAMP(0)"),
             ("SELECT (unnest(pondra_regexp_matches(a, '(b)', 'g')))[1], unnest(pondra_jsonb_object_keys(c)), unnest(string_to_array(a, ','))", "SELECT (regexp_matches(a, '(b)', 'g'))[1], jsonb_object_keys(c), unnest(string_to_array(a, ','))"),
             ("SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t", "SELECT 'sad'::VARCHAR AS m, a::VARCHAR <> b, pondra_json(a, true) FROM t"),

@@ -178,6 +178,7 @@ ext engine
 ext_names engine
 file_numbers engine
 extension engine
+built_in_already engine
 table_formats engine
 outside engine
 facts engine
@@ -257,6 +258,7 @@ lifted engine
 type_names base
 literals engine
 locks engine
+advisory engine
 median engine
 morsels engine
 multiply engine
@@ -356,6 +358,7 @@ zones engine
 # listener and wire: pg, pg_params, pg_values, pg_copy) stays on the extensions floor, as `postgres`.
 duck_json engine
 pg_bytea engine
+pg_crypto hosts # (gen_random_bytes and hmac: the platform's crypto, as a host's own set of functions)
 pg_casts engine
 pg_catalog engine
 pg_column_types engine

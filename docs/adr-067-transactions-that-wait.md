@@ -242,7 +242,7 @@ round, DDL in a transaction was refused by name).
      table first, in a commit of their own that nobody reads (`Commit::made_rows`), then its rename takes them into files and
      names it with the rest (`ddl::still`, `ddl::moved`); a COMMIT that fails names nothing, and the transaction's end drops
      the hidden table with them. An ALTER of it after such a write names it at once first, with a notice, as a write did
-     before T9, and is then kept (T3a); a RENAME of it after one runs at once, refused as DDL at once on a written table is.
+     before T9, and is then kept (T3a; since ADR-104 §7 it is kept with the write, and nothing runs at once); a RENAME of it after one runs at once, refused as DDL at once on a written table is.
    - A `CREATE TABLE … AS SELECT` that runs at once (T8's exceptions above) runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
