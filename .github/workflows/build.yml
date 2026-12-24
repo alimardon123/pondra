@@ -865,7 +865,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.lean == 'true' }}
     name: lean build
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.plan.outputs.lto == 'fat' && 180 || needs.plan.outputs.profile == 'release' && 45 || 90 }} # (linux-x64's, which it waits for)
+    timeout-minutes: ${{ (needs.plan.outputs.lto == 'fat' || needs.plan.outputs.profiled == 'true') && 180 || needs.plan.outputs.profile == 'release' && 45 || 90 }} # (linux-x64's, which it waits for, and its profile's before it)
     permissions:
       contents: read
       actions: read # (linux-x64's job and its packages, waited for below)
