@@ -384,6 +384,8 @@ struct Held {
     // (kept for their room)
     ids: Vec<usize>,
     won: Vec<usize>,
+    /// The batches a batch taken in left with no group's first row.
+    emptied: Vec<usize>,
 }
 
 impl Held {
@@ -392,7 +394,7 @@ impl Held {
         let groups = new_group_values(Arc::new(Schema::new(keys)), &GroupOrdering::None)?;
         let sorts = of.order.iter().map(|o| Ok(SortField::new_with_options(o.expr.data_type(schema)?, o.options))).collect::<Result<Vec<_>>>()?;
         let order = if sorts.is_empty() { None } else { Some((RowConverter::new(sorts)?, of.order.iter().map(|o| Arc::clone(&o.expr)).collect())) };
-        Ok(Held { by: of.by.clone(), groups, order, at: vec![], places: Places::default(), batches: vec![], live: vec![], total: 0, bytes: 0, rows: rows.max(1), ids: vec![], won: vec![] })
+        Ok(Held { by: of.by.clone(), groups, order, at: vec![], places: Places::default(), batches: vec![], live: vec![], total: 0, bytes: 0, rows: rows.max(1), ids: vec![], won: vec![], emptied: vec![] })
     }
 
     /// Takes a batch's rows: those that are a group's first so far are held.
@@ -421,6 +423,9 @@ impl Held {
                 self.won.push(g);
                 if was != NONE.0 {
                     self.live[was] -= 1;
+                    if self.live[was] == 0 {
+                        self.emptied.push(was);
+                    }
                 }
             }
             self.at[g] = (now, row);
@@ -437,12 +442,10 @@ impl Held {
             self.at[g].1 = row;
         }
         self.hold(kept);
-        for b in 0..now {
-            if self.live[b] == 0 && self.batches[b].num_rows() > 0 {
-                self.total -= self.batches[b].num_rows();
-                self.bytes -= crate::answer::size(&self.batches[b]);
-                self.batches[b] = RecordBatch::new_empty(batch.schema());
-            }
+        for b in self.emptied.drain(..) {
+            self.total -= self.batches[b].num_rows();
+            self.bytes -= crate::answer::size(&self.batches[b]);
+            self.batches[b] = RecordBatch::new_empty(batch.schema());
         }
         // (as many rows let go as are held, or as many batches as would hold them many times over)
         if self.total > 2 * self.at.len() + self.rows || self.batches.len() > 2 * (self.at.len() / self.rows) + 256 {

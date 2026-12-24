@@ -141,7 +141,7 @@ fn key_columns(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     crate::optimize::execs_seen(plan, &mut |node| {
         let streams = node.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr());
-        let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
+        let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr())).or_else(|| crate::windows_by_batch::functions(node));
         for key in windows.unwrap_or_default().iter().flat_map(|w| w.partition_by()) {
             names.extend(collect_columns(key).into_iter().map(|c| c.name().to_string()));
         }

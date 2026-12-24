@@ -56,6 +56,9 @@ impl PhysicalOptimizerRule for WindowsByBatch {
     fn schema_check(&self) -> bool { true }
 }
 
+/// The window functions of `plan`, where it is this step.
+pub(crate) fn functions(plan: &Arc<dyn ExecutionPlan>) -> Option<&[Arc<dyn WindowExpr>]> { plan.downcast_ref::<ByBatchExec>().map(|b| b.win.window_expr()) }
+
 /// Whether `w` is over rows that come sorted by group, and each of its functions is one `Kind::of` knows.
 fn streams(w: &BoundedWindowAggExec) -> bool { matches!(w.input_order_mode, InputOrderMode::Sorted) && w.window_expr().iter().all(|e| Kind::of(e).is_some()) }
 
@@ -356,9 +359,10 @@ impl Run {
         let beyond = self.queue.iter().find_map(|q| q.starts.first().map(|s| q.at + *s as u64)).unwrap_or(self.received);
         let mut outs: Vec<Out> = self.slots.iter().map(|_| Out::default()).collect();
         let bounds: Vec<usize> = once(0).chain(p.ties.iter().copied()).chain(once(n)).collect();
+        let (mut starts, mut ties) = (p.starts.iter().copied().peekable(), p.ties.iter().copied().peekable());
         for w in bounds.windows(2).filter(|w| w[0] < w[1]) {
             let (from, to) = (w[0], w[1]);
-            let (group, tie) = (p.starts.binary_search(&from).is_ok(), p.ties.binary_search(&from).is_ok());
+            let (group, tie) = (starts.next_if_eq(&from).is_some(), ties.next_if_eq(&from).is_some());
             if group {
                 self.group_at = base + from as u64;
                 self.ties = 0;
@@ -368,7 +372,7 @@ impl Run {
                 self.ties += 1;
             }
             let (r0, r1, len) = (base + from as u64, base + to as u64, to - from);
-            let next = p.starts.get(p.starts.partition_point(|&s| s <= from)).map_or(beyond, |&s| base + s as u64);
+            let next = starts.peek().map_or(beyond, |&s| base + s as u64);
             for (slot, out) in self.slots.iter().zip(outs.iter_mut()) {
                 match &slot.kind {
                     Kind::Number => out.ints.extend((r0 - self.group_at + 1) as i64..(r1 - self.group_at + 1) as i64),
@@ -616,13 +620,15 @@ mod tests {
         }
     }
 
-    /// Two functions of one window; reversed and plain windows over one sort, side by side.
+    /// Two functions of one window; reversed and plain windows over one sort, side by side; and one that finds its groups by a
+    /// text the window below only sorts by (`held::Windows` keeps the views of its keys).
     #[tokio::test]
     async fn two_functions_and_reversed_windows() {
         let (rows, batch) = (30_000, 8192);
         for sql in [
             "SELECT lag(i) OVER (PARTITION BY g ORDER BY t DESC) a, lag(i) OVER (PARTITION BY g ORDER BY t) b, lead(i, 3) OVER (PARTITION BY g ORDER BY t DESC) c FROM t",
             "SELECT row_number() OVER (PARTITION BY g ORDER BY t DESC) a, lead(f) OVER (PARTITION BY g ORDER BY t DESC) b FROM t",
+            "SELECT s5, s40, sum(i) OVER (PARTITION BY s5 ORDER BY s40, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) a, row_number() OVER (PARTITION BY s5, s40) b FROM t",
         ] {
             let (_, by_batch) = same(sql, rows, batch, 1, None).await;
             assert!(by_batch, "{sql}");
