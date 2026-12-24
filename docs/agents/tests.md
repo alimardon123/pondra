@@ -170,9 +170,9 @@ The Python tools need `pip install -r tools/requirements.txt` (Python 3.11; the 
 suite last passed with). `harness.py` exits non-zero when any section answers false, in `all` too. `.github/workflows/build.yml` builds what a release ships (which platforms when: below):
 the dist profile (Linux with zig, for glibc 2.17), each tried there
 (`smoke.py`), packaged and its packages tried (`tools/try_packages.sh`; the Linux wheel on CentOS
-7 and Ubuntu 22.04 too); the Linux job then runs `harness.py all`, `frames_check.py` and a
-failover on its own binary, and dry-runs the release's npm publish (`tools/npm_publish.sh
---dry-run`, newest npm). A tag's `release.yml` builds nothing: it waits for that commit's build
+7 and Ubuntu 22.04 too). Linux x64's packages are tried in a job of their own (`tried`, with the size,
+the startup and the release's npm publish, `tools/npm_publish.sh --dry-run`), beside the jobs that run
+`harness.py all`, `frames_check.py` and a failover on the same binary. A tag's `release.yml` builds nothing: it waits for that commit's build
 run, refuses one that failed or a tag that isn't Cargo.toml's version, and publishes the run's
 packages (a minute or two). `cluster-bench.yml`'s default binary (`ci`) is that run's too.
 A pull request's push runs CI only when the pull request is labelled: `ci` builds linux-x64 with
