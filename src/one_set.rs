@@ -1,0 +1,1130 @@
+//! Distinct counts of one column under several FILTERs share one set. `SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER
+//! (WHERE a), count(DISTINCT x) FILTER (WHERE b) … GROUP BY g` (Nexmark Q15 and Q16, and most dashboards) kept one hash set of
+//! (group, value) for each count: a value that three filters keep was held four times, probed four times, and sent four times
+//! from the partial step to the final one. Here one set holds each (group, value) once, with a word of bits: bit i says that
+//! filter i's rows have had that value in that group. `CountsBy` is the aggregate, and `OneSet` the rule that writes it.
+
+use crate::hashes::mix;
+use crate::hll::{filter_to_nulls, for_counted};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, StructArray, UInt32Array};
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Int64Type, UInt32Type, UInt64Type};
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::{exec_err, plan_err, resources_err, Column, DFSchema, ExprSchema, Result, ScalarValue};
+use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::utils::format_state_name;
+use datafusion::logical_expr::{
+    lit, Accumulator, Aggregate, AggregateUDF, AggregateUDFImpl, EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan,
+    Projection, Signature, Volatility,
+};
+use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion::physical_expr::create_physical_expr;
+use datafusion::functions::core::expr_fn::get_field;
+use std::hash::{BuildHasher, RandomState};
+use std::mem::size_of;
+use std::sync::Arc;
+
+/// The aggregate's name: the rule writes it, and no session registers it.
+pub(crate) const NAME: &str = "count_distinct_by";
+/// The rule's name, as the optimizer lists it.
+const RULE: &str = "pondra_one_set";
+/// The names of the sets' aggregates in the plan: `__one_set_0`, `__one_set_1`, … (with more underscores where a column has such a name)
+const SET: &str = "__one_set_";
+/// The most FILTERs a set holds: a row's bits are one u32.
+const MAX_FILTERS: usize = 32;
+/// The golden ratio's odd constant: it spreads each group's bits over the hash.
+const GROUP_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The aggregate over `x, f1, …, fn`: field i of its answer is `count(DISTINCT x) FILTER (WHERE f(i+1))`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CountsBy {
+    signature: Signature,
+}
+
+/// The aggregate, as a function the rule can call.
+fn udaf() -> AggregateUDF {
+    AggregateUDF::from(CountsBy { signature: Signature::variadic_any(Volatility::Immutable) })
+}
+
+/// How many FILTERs an argument list of `args` values carries: 1 to 32 (the first is x), else a plan error.
+fn filters(args: usize) -> Result<usize> {
+    let n = args.saturating_sub(1);
+    if (1..=MAX_FILTERS).contains(&n) {
+        return Ok(n);
+    }
+    plan_err!("{} takes a value and 1 to {} filters, not {} arguments", NAME, MAX_FILTERS, args)
+}
+
+/// The answer's fields: `c0` … `c(n-1)`, each a BIGINT that is never NULL.
+fn answers(n: usize) -> Fields {
+    (0..n).map(|i| Field::new(format!("c{i}"), DataType::Int64, false)).collect()
+}
+
+/// A list of `t`, as a field: the states' two columns are both lists, and a list's values are nullable.
+fn list_field(t: DataType) -> FieldRef {
+    Arc::new(Field::new_list_field(t, true))
+}
+
+/// A state column's type: a list of `t`.
+fn list(t: DataType) -> DataType {
+    DataType::List(list_field(t))
+}
+
+/// Whether a count holds values of `t`: each value is held as an i64 (`as_i64`), and two of one type are equal where their
+/// i64s are. A decimal, a float or a string is not: the rule leaves those counts where they are.
+fn held(t: &DataType) -> bool {
+    matches!(t, DataType::Int32 | DataType::Int64 | DataType::UInt32 | DataType::UInt64 | DataType::Date32 | DataType::Timestamp(_, _))
+}
+
+/// `a`'s values as i64s, NULLs kept. A UInt64 is read by its bits: arrow's cast would make a value past i64::MAX a NULL. Any
+/// other held type goes through arrow's cast, which keeps each value and copies nothing for an Int64 or a timestamp.
+fn as_i64(a: &ArrayRef) -> Result<Int64Array> {
+    if a.data_type() == &DataType::UInt64 {
+        return Ok(a.as_primitive::<UInt64Type>().unary::<_, Int64Type>(|v| v as i64));
+    }
+    Ok(cast(a.as_ref(), &DataType::Int64)?.as_primitive::<Int64Type>().clone())
+}
+
+/// Each row's word, into `out`: 0 for a row whose x is NULL or that `opt_filter` drops, else bit i for each filter i that is
+/// true (not NULL) on the row. A filter is read a column at a time with `hll.rs`'s helpers, and the rows the others keep stay.
+fn row_words(values: &[ArrayRef], opt_filter: Option<&BooleanArray>, out: &mut Vec<u32>) {
+    let rows = values[0].len();
+    out.clear();
+    out.resize(rows, 0);
+    let outer = opt_filter.map(filter_to_nulls);
+    let live = NullBuffer::union(outer.as_ref(), values[0].logical_nulls().as_ref());
+    for (i, f) in values[1..].iter().enumerate() {
+        // (no branch on the filter: a filter that keeps every other row would be guessed wrong every other row)
+        let on = filter_to_nulls(f.as_boolean());
+        for_counted!(rows, live.as_ref(), row => out[row] |= (on.is_valid(row) as u32) << i);
+    }
+}
+
+/// One value of one group, and the filters that kept it there. `bits` 0 marks an empty slot, so a stored value keeps at
+/// least one bit.
+#[derive(Clone, Copy, Default, Debug)]
+struct Slot {
+    value: i64,
+    group: u32,
+    bits: u32,
+}
+
+/// The set of (group, value) pairs: open addressing with linear probing, kept at most three-quarters full, its slot count a
+/// power of two (or none, while it is empty). Its seed is its own (`Default`).
+#[derive(Debug)]
+struct Table {
+    slots: Vec<Slot>,
+    len: usize,
+    seed: u64,
+}
+
+/// A seed of its own, drawn fresh: `RandomState` gives each call new keys.
+fn fresh_seed() -> u64 {
+    RandomState::new().hash_one(0u8)
+}
+
+impl Default for Table {
+    /// Each table has a seed of its own. A final step adds a partial step's values in the order of that partial table's slots,
+    /// which is the order of their hashes. With one seed for every table, a partial's values would all land in the first slots
+    /// of the final table, and merging would be quadratic: simulated at 16,000 values, 890 probes a value with one seed, 2.7
+    /// with a seed each.
+    fn default() -> Self {
+        Table { slots: Vec::new(), len: 0, seed: fresh_seed() }
+    }
+}
+
+impl Table {
+    /// An empty table with room for `n` values at once: it never grows while they go in.
+    fn with_room(n: usize) -> Table {
+        let mut cap = 16;
+        while n * 4 > cap * 3 {
+            cap *= 2;
+        }
+        Table { slots: vec![Slot::default(); cap], len: 0, seed: fresh_seed() }
+    }
+
+    /// The hash of a (group, value) under this table's seed.
+    fn hash(&self, group: u32, value: i64) -> u64 {
+        mix(value as u64 ^ self.seed ^ (group as u64).wrapping_mul(GROUP_MUL))
+    }
+
+    /// The slot a hash starts its probe at: its top bits, for the table's power-of-two size.
+    fn home(&self, hash: u64) -> usize {
+        (hash >> (64 - self.slots.len().trailing_zeros())) as usize
+    }
+
+    /// The index of (group, value)'s slot if it holds it, else the empty slot it would take. Never called on a table with no
+    /// slots; the table keeps an empty slot, as it is at most three-quarters full.
+    fn find(&self, group: u32, value: i64) -> (usize, bool) {
+        let mask = self.slots.len() - 1;
+        let mut i = self.home(self.hash(group, value));
+        loop {
+            let s = self.slots[i];
+            if s.bits == 0 {
+                return (i, false);
+            }
+            if s.group == group && s.value == value {
+                return (i, true);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Adds `bits` to (group, value): the filters that kept that value in that group. Grows first, so a probe always meets an
+    /// empty slot. A word of 0 is no filter's row: nothing is stored.
+    fn add(&mut self, group: u32, value: i64, bits: u32) {
+        if bits == 0 {
+            return;
+        }
+        if (self.len + 1) * 4 > self.slots.len() * 3 {
+            self.grow();
+        }
+        let (i, found) = self.find(group, value);
+        if found {
+            self.slots[i].bits |= bits;
+        } else {
+            self.slots[i] = Slot { value, group, bits };
+            self.len += 1;
+        }
+    }
+
+    /// Doubles the slots (16 at least). Each full slot goes to the first empty slot from its place; every key differs, so none
+    /// is merged.
+    fn grow(&mut self) {
+        let size = (self.slots.len() * 2).max(16);
+        let old = std::mem::replace(&mut self.slots, vec![Slot::default(); size]);
+        for s in old.into_iter().filter(|s| s.bits != 0) {
+            let (i, _) = self.find(s.group, s.value);
+            self.slots[i] = s;
+        }
+    }
+
+    /// The values held, each with its group and bits, in slot order.
+    fn iter(&self) -> impl Iterator<Item = &Slot> + '_ {
+        self.slots.iter().filter(|s| s.bits != 0)
+    }
+}
+
+/// The groups accumulator: one set for all the groups, `filters` FILTERs wide. `groups` is the number of groups so far (the
+/// `total` of each call); `words` is a batch's scratch, a word a row.
+#[derive(Debug)]
+struct Counts {
+    filters: usize,
+    groups: usize,
+    seen: Table,
+    words: Vec<u32>,
+}
+
+/// A total of groups past u32::MAX is an error: a group is kept as a u32 in the set, and a wrapped number would merge groups.
+fn check_total(total: usize) -> Result<()> {
+    if u32::try_from(total).is_err() {
+        return exec_err!("{} groups: a distinct count keeps each group in 32 bits, so 4,294,967,295 groups at most", total);
+    }
+    Ok(())
+}
+
+/// Two list columns, one list a group (or a row): `sizes` of each, then `values` and `words` in one run each. The offsets
+/// are i32: more than 2^31 values is a resources error, never a wrapped offset.
+fn lists(sizes: &[usize], values: Vec<i64>, words: Vec<u32>) -> Result<Vec<ArrayRef>> {
+    let mut offsets = vec![0i32];
+    let mut at = 0usize;
+    for &n in sizes {
+        at += n;
+        match i32::try_from(at) {
+            Ok(o) => offsets.push(o),
+            Err(_) => return resources_err!("a state would hold {} values, past the 2^31 its offsets count", at),
+        }
+    }
+    let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+    let key: ArrayRef = Arc::new(ListArray::try_new(list_field(DataType::Int64), offsets.clone(), Arc::new(Int64Array::from(values)), None)?);
+    let word: ArrayRef = Arc::new(ListArray::try_new(list_field(DataType::UInt32), offsets, Arc::new(UInt32Array::from(words)), None)?);
+    Ok(vec![key, word])
+}
+
+/// Each group's count of the values each filter kept there, `take` groups by `filters`, in one pass over the set.
+fn bit_counts(old: &Table, take: usize, filters: usize) -> Vec<i64> {
+    let mut counts = vec![0i64; take * filters];
+    for s in old.iter().filter(|s| (s.group as usize) < take) {
+        for i in 0..filters {
+            if ((s.bits >> i) & 1) == 1 {
+                counts[s.group as usize * filters + i] += 1;
+            }
+        }
+    }
+    counts
+}
+
+impl Counts {
+    fn new(filters: usize) -> Self {
+        Counts { filters, groups: 0, seen: Table::default(), words: Vec::new() }
+    }
+
+    /// The groups `emit_to` takes (the first `n` of them, or all), with the set they were in. What stays moves down by the
+    /// number taken, into a set of its own room: the old set's size would walk all its empty slots at each emit, and ordered
+    /// input emits at each batch.
+    fn take_groups(&mut self, emit_to: EmitTo) -> (usize, Table) {
+        let take = match emit_to {
+            EmitTo::All => self.groups,
+            EmitTo::First(n) => n.min(self.groups),
+        };
+        let old = std::mem::take(&mut self.seen);
+        if let EmitTo::First(_) = emit_to {
+            let stay = || old.iter().filter(|s| (s.group as usize) >= take);
+            let mut kept = Table::with_room(stay().count());
+            for s in stay() {
+                kept.add(s.group - take as u32, s.value, s.bits);
+            }
+            self.seen = kept;
+        }
+        self.groups -= take;
+        (take, old)
+    }
+}
+
+impl GroupsAccumulator for Counts {
+    fn update_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], opt_filter: Option<&BooleanArray>, total_num_groups: usize) -> Result<()> {
+        check_total(total_num_groups)?;
+        self.groups = total_num_groups;
+        row_words(values, opt_filter, &mut self.words);
+        let xs = as_i64(&values[0])?;
+        for (row, (&g, &w)) in group_indices.iter().zip(&self.words).enumerate() {
+            self.seen.add(g as u32, xs.value(row), w);
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let (take, old) = self.take_groups(emit_to);
+        let filters = self.filters;
+        let counts = bit_counts(&old, take, filters);
+        let arrays: Vec<ArrayRef> = (0..filters)
+            .map(|i| Arc::new(Int64Array::from_iter_values((0..take).map(|g| counts[g * filters + i]))) as ArrayRef)
+            .collect();
+        let answer: ArrayRef = Arc::new(StructArray::try_new(answers(filters), arrays, None)?);
+        Ok(answer)
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let (take, old) = self.take_groups(emit_to);
+        let mut sizes = vec![0usize; take];
+        // (how many values each group has, then the values and their words laid out group by group)
+        for s in old.iter().filter(|s| (s.group as usize) < take) {
+            sizes[s.group as usize] += 1;
+        }
+        // (each group's run starts where the one before it ends; the second pass places each value at its group's cursor)
+        let mut next: Vec<usize> = sizes
+            .iter()
+            .scan(0usize, |at, &n| {
+                let start = *at;
+                *at += n;
+                Some(start)
+            })
+            .collect();
+        let total: usize = sizes.iter().sum();
+        let (mut values, mut words) = (vec![0i64; total], vec![0u32; total]);
+        for s in old.iter().filter(|s| (s.group as usize) < take) {
+            let g = s.group as usize;
+            values[next[g]] = s.value;
+            words[next[g]] = s.bits;
+            next[g] += 1;
+        }
+        lists(&sizes, values, words)
+    }
+
+    fn merge_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], total_num_groups: usize) -> Result<()> {
+        check_total(total_num_groups)?;
+        self.groups = total_num_groups;
+        // (each list is read by its own array's offsets: a state may be a slice, whose values are the whole array's)
+        let (keys, words) = (values[0].as_list::<i32>(), values[1].as_list::<i32>());
+        let (xs, ws) = (keys.values().as_primitive::<Int64Type>(), words.values().as_primitive::<UInt32Type>());
+        let (ko, wo) = (keys.value_offsets(), words.value_offsets());
+        for (row, &g) in group_indices.iter().enumerate() {
+            if keys.is_null(row) {
+                continue;
+            }
+            let (k0, k1) = (ko[row] as usize, ko[row + 1] as usize);
+            let (w0, w1) = (wo[row] as usize, wo[row + 1] as usize);
+            for (x, w) in (k0..k1).zip(w0..w1) {
+                self.seen.add(g as u32, xs.value(x), ws.value(w));
+            }
+        }
+        Ok(())
+    }
+
+    fn convert_to_state(&self, values: &[ArrayRef], opt_filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
+        let mut words = Vec::new();
+        row_words(values, opt_filter, &mut words);
+        let xs = as_i64(&values[0])?;
+        let (mut sizes, mut held_values, mut held_words) = (Vec::with_capacity(words.len()), Vec::new(), Vec::new());
+        for (row, &w) in words.iter().enumerate() {
+            let kept = w != 0;
+            sizes.push(usize::from(kept));
+            if kept {
+                held_values.push(xs.value(row));
+                held_words.push(w);
+            }
+        }
+        lists(&sizes, held_values, held_words)
+    }
+
+    fn size(&self) -> usize {
+        self.seen.slots.capacity() * size_of::<Slot>() + self.words.capacity() * size_of::<u32>() + self.groups * self.filters * size_of::<i64>()
+    }
+}
+
+/// The accumulator, with no GROUP BY: the same set with one group, 0, which every row goes to.
+#[derive(Debug)]
+struct One {
+    counts: Counts,
+    zeros: Vec<usize>,
+}
+
+impl One {
+    fn new(filters: usize) -> Self {
+        let mut counts = Counts::new(filters);
+        // (the one group is there before any row: with no row, its answer is zeros and its state is empty)
+        counts.groups = 1;
+        One { counts, zeros: Vec::new() }
+    }
+}
+
+/// `rows` zeros, the group index of each row for the one group, kept in `zeros` and grown as needed.
+fn zeros_for(zeros: &mut Vec<usize>, rows: usize) -> &[usize] {
+    if zeros.len() < rows {
+        zeros.resize(rows, 0);
+    }
+    &zeros[..rows]
+}
+
+impl Accumulator for One {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let zeros = zeros_for(&mut self.zeros, values[0].len());
+        self.counts.update_batch(values, zeros, None, 1)
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let zeros = zeros_for(&mut self.zeros, states[0].len());
+        self.counts.merge_batch(states, zeros, 1)
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let answer = self.counts.evaluate(EmitTo::All)?;
+        self.counts.groups = 1;
+        ScalarValue::try_from_array(answer.as_ref(), 0)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let arrays = self.counts.state(EmitTo::All)?;
+        self.counts.groups = 1;
+        arrays.iter().map(|a| ScalarValue::try_from_array(a.as_ref(), 0)).collect()
+    }
+
+    fn size(&self) -> usize {
+        self.counts.size() + self.zeros.capacity() * size_of::<usize>()
+    }
+}
+
+impl AggregateUDFImpl for CountsBy {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        let n = filters(args.len())?;
+        if !held(&args[0]) {
+            return plan_err!("{} counts values of {} as i64s, which only integers and dates are", NAME, args[0]);
+        }
+        if let Some(t) = args[1..].iter().find(|t| **t != DataType::Boolean) {
+            return plan_err!("{} takes BOOLEAN filters, not {}", NAME, t);
+        }
+        Ok(DataType::Struct(answers(n)))
+    }
+
+    fn is_nullable(&self) -> bool {
+        false
+    }
+
+    /// What the aggregate answers over no rows: each count 0, never NULL (a subquery decorrelated later reads it).
+    fn default_value(&self, t: &DataType) -> Result<ScalarValue> {
+        let DataType::Struct(fields) = t else {
+            return plan_err!("{} answers a struct, not {}", NAME, t);
+        };
+        let zeros: Vec<ArrayRef> = fields.iter().map(|_| Arc::new(Int64Array::from(vec![0i64])) as ArrayRef).collect();
+        let answer = StructArray::try_new(fields.clone(), zeros, None)?;
+        ScalarValue::try_from_array(&answer, 0)
+    }
+
+    /// The plan's text as `display_name` writes it. The default drops a cast's type and the brackets an expression needs, and
+    /// `reuse.rs` runs two subplans of one text only once: two UNION ALL branches with different FILTERs would share one answer.
+    fn human_display(&self, params: &AggregateFunctionParams) -> Result<String> {
+        self.display_name(params)
+    }
+
+    /// Two states: the values of each group and their words, as lists (`lists`' layout).
+    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+        Ok(vec![
+            Arc::new(Field::new(format_state_name(args.name, "values"), list(DataType::Int64), false)),
+            Arc::new(Field::new(format_state_name(args.name, "words"), list(DataType::UInt32), false)),
+        ])
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        Ok(Box::new(One::new(filters(args.exprs.len())?)))
+    }
+
+    fn groups_accumulator_supported(&self, _: AccumulatorArgs) -> bool {
+        true
+    }
+
+    fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
+        Ok(Box::new(Counts::new(filters(args.exprs.len())?)))
+    }
+}
+
+/// `count(DISTINCT x)` with an optional FILTER: the value's column, and the FILTER (`lit(true)` for none).
+struct Count {
+    x: Column,
+    keep: Expr,
+}
+
+/// The counts of one column, each as its aggregate's index in the plan and its FILTER, in the order they come.
+struct Set {
+    x: Column,
+    members: Vec<(usize, Expr)>,
+}
+
+/// Whether a FILTER can be worked out for every row without an error. `checked.rs` works a FILTER out as a condition, where
+/// a NULL settles an AND: `a > 0 AND 100 / b > 2` over (NULL, 0) is no error there. An argument of the set is worked out for
+/// every row, and there it would say "Divide by zero", so a FILTER that may fail stays where it is.
+fn safe(f: &Expr, schema: &DFSchema) -> bool {
+    create_physical_expr(f, schema, &Default::default(), &Default::default()).is_ok_and(|p| !crate::undecided::may_fail(&p, schema.as_arrow()))
+}
+
+/// `e` as a count that can share a set: `count(DISTINCT x)` over a plain column of a held type, no ORDER BY and no null
+/// treatment, and a FILTER (if any) that isn't volatile, is of type BOOLEAN and is `safe`. None for any other expression.
+fn candidate(e: &Expr, schema: &DFSchema) -> Option<Count> {
+    let e = match e {
+        Expr::Alias(a) => a.expr.as_ref(),
+        e => e,
+    };
+    let Expr::AggregateFunction(AggregateFunction { func, params }) = e else { return None };
+    if func.name() != "count" || !params.distinct || !params.order_by.is_empty() || params.null_treatment.is_some() {
+        return None;
+    }
+    let [Expr::Column(x)] = &params.args[..] else { return None };
+    if !held(schema.field_from_column(x).ok()?.data_type()) {
+        return None;
+    }
+    let keep = match &params.filter {
+        None => lit(true),
+        Some(f) => {
+            if f.is_volatile() || f.get_type(schema).ok()? != DataType::Boolean || !safe(f, schema) {
+                return None;
+            }
+            (**f).clone()
+        }
+    };
+    Some(Count { x: x.clone(), keep })
+}
+
+/// The plan with its sets, or None when no two counts of one column share one. The aggregate's answers keep their names,
+/// types and order: the new aggregate's untouched answers are as they were, and a projection above it reads each count
+/// from its set's struct.
+fn shared_plan(a: &Aggregate) -> Result<Option<LogicalPlan>> {
+    // (a count alone has no set to share, and no GROUP BY shares nothing: see the rule's doc)
+    if a.aggr_expr.len() < 2 || a.group_expr.is_empty() || a.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) {
+        return Ok(None);
+    }
+    let schema: &DFSchema = a.input.schema();
+    let mut sets: Vec<Set> = Vec::new();
+    for (i, e) in a.aggr_expr.iter().enumerate() {
+        let Some(c) = candidate(e, schema) else { continue };
+        match sets.iter().position(|s| s.x == c.x && s.members.len() < MAX_FILTERS) {
+            Some(j) => sets[j].members.push((i, c.keep)),
+            None => sets.push(Set { x: c.x, members: vec![(i, c.keep)] }),
+        }
+    }
+    sets.retain(|s| s.members.len() > 1);
+    if sets.is_empty() {
+        return Ok(None);
+    }
+    // (where each aggregate of the plan goes: which set, and its field `c{k}` there)
+    let mut place: Vec<Option<(usize, usize)>> = vec![None; a.aggr_expr.len()];
+    for (j, s) in sets.iter().enumerate() {
+        for (k, (i, _)) in s.members.iter().enumerate() {
+            place[*i] = Some((j, k));
+        }
+    }
+    let mut set = SET.to_string();
+    while a.schema.fields().iter().any(|f| f.name().starts_with(&set)) {
+        set.insert(0, '_');
+    }
+    let mut aggregates: Vec<Expr> = a.aggr_expr.iter().zip(&place).filter(|(_, p)| p.is_none()).map(|(e, _)| e.clone()).collect();
+    for (j, s) in sets.into_iter().enumerate() {
+        let args: Vec<Expr> = std::iter::once(Expr::Column(s.x)).chain(s.members.into_iter().map(|(_, keep)| keep)).collect();
+        aggregates.push(udaf().call(args).alias(format!("{set}{j}")));
+    }
+    let new = Aggregate::try_new(a.input.clone(), a.group_expr.clone(), aggregates)?;
+    // (the old answers in their order: a group and an untouched aggregate read as they were, a count from its set's field)
+    let groups = a.schema.fields().len() - a.aggr_expr.len();
+    let mut out: Vec<Expr> = Vec::with_capacity(a.schema.fields().len());
+    for (idx, (q, f)) in a.schema.iter().enumerate() {
+        out.push(match idx.checked_sub(groups).and_then(|i| place[i]) {
+            Some((j, k)) => get_field(Expr::Column(Column::from_name(format!("{set}{j}"))), format!("c{k}")).alias_qualified(q.cloned(), f.name()),
+            None => Expr::Column(Column::new(q.cloned(), f.name())),
+        });
+    }
+    Ok(Some(LogicalPlan::Projection(Projection::try_new_with_schema(out, Arc::new(LogicalPlan::Aggregate(new)), a.schema.clone())?)))
+}
+
+/// Counts of one column under several FILTERs share one set (the module's doc). A count of a plain column over a held type,
+/// with a FILTER that can't fail, joins the set of its column. It runs near the end of the rules, after
+/// `single_distinct_aggregation_to_group_by` has turned the only count of a query into a GROUP BY, and before `AsyncBelow`.
+///
+/// With no GROUP BY nothing is shared: each count's own set takes 5 to 9 bytes a slot where ours take 16, so two counts, one of
+/// them selective, would hold more. The one-group accumulator is still needed, since a later pass may drop a GROUP BY of a constant.
+#[derive(Debug)]
+pub struct OneSet;
+
+impl OptimizerRule for OneSet {
+    fn name(&self) -> &str {
+        RULE
+    }
+
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Aggregate(a) = &plan else { return Ok(Transformed::no(plan)) };
+        match shared_plan(a)? {
+            Some(shared) => Ok(Transformed::yes(shared)),
+            None => Ok(Transformed::no(plan)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checked::tests::rows;
+    use datafusion::arrow::array::{Date32Array, Int32Array, TimestampMicrosecondArray, UInt64Array};
+    use datafusion::arrow::datatypes::{Schema, SchemaRef, TimeUnit};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::{cast as cast_expr, col};
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use std::collections::HashMap;
+
+    /// The xorshift step, so the same numbers come every run (as matcher.rs's tests draw theirs).
+    fn xorshift(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    /// The model: each (group, value) with the bits of the filters that kept it.
+    type Model = HashMap<(usize, i64), u32>;
+
+    /// One batch of random rows: x (a few values or many, the extremes, NULLs), three filters (with NULLs), groups below
+    /// `groups`, and an outer filter (with NULLs) when `with_outer`.
+    struct Batch {
+        values: Vec<ArrayRef>,
+        outer: Option<BooleanArray>,
+        groups: Vec<usize>,
+    }
+
+    fn batch(x: &mut u64, rows: usize, groups: usize, few: bool, with_outer: bool) -> Batch {
+        let (mut xs, mut gs, mut outer_v) = (Vec::new(), Vec::new(), Vec::new());
+        let mut flags: Vec<Vec<Option<bool>>> = vec![Vec::new(); 3];
+        for _ in 0..rows {
+            let v = match xorshift(x) % 8 {
+                0 => i64::MIN,
+                1 => -1,
+                2 => 0,
+                3 => i64::MAX,
+                _ if few => (xorshift(x) % 5) as i64,
+                _ => (xorshift(x) % 100_000) as i64,
+            };
+            xs.push((xorshift(x) % 10 != 0).then_some(v));
+            for f in flags.iter_mut() {
+                f.push(match xorshift(x) % 8 {
+                    0 => None,
+                    r => Some(r % 2 == 0),
+                });
+            }
+            gs.push((xorshift(x) % groups as u64) as usize);
+            outer_v.push(match xorshift(x) % 8 {
+                0 => None,
+                r => Some(r % 3 != 0),
+            });
+        }
+        let values: Vec<ArrayRef> = std::iter::once(Arc::new(Int64Array::from(xs)) as ArrayRef)
+            .chain(flags.into_iter().map(|f| Arc::new(BooleanArray::from(f)) as ArrayRef))
+            .collect();
+        Batch { values, outer: with_outer.then(|| BooleanArray::from(outer_v)), groups: gs }
+    }
+
+    /// Adds the rows the model keeps: x not NULL, the outer filter true, and each filter's bit where it is true; `groups` are
+    /// the rows' groups as the set is fed them.
+    fn model_add(m: &mut Model, values: &[ArrayRef], groups: &[usize], outer: Option<&BooleanArray>) {
+        let xs = values[0].as_primitive::<Int64Type>();
+        for (row, &g) in groups.iter().enumerate() {
+            if xs.is_null(row) || outer.is_some_and(|o| !(o.is_valid(row) && o.value(row))) {
+                continue;
+            }
+            let mut bits = 0u32;
+            for (i, f) in values[1..].iter().enumerate() {
+                let f = f.as_boolean();
+                if f.is_valid(row) && f.value(row) {
+                    bits |= 1 << i;
+                }
+            }
+            if bits != 0 {
+                *m.entry((g, xs.value(row))).or_insert(0) |= bits;
+            }
+        }
+    }
+
+    /// The model's answer: for each group below `groups`, each filter's count of values.
+    fn expect(m: &Model, groups: usize, filters: usize) -> Vec<Vec<i64>> {
+        let mut out = vec![vec![0i64; filters]; groups];
+        for (&(g, _), &bits) in m {
+            if g < groups {
+                for (i, count) in out[g].iter_mut().enumerate() {
+                    if ((bits >> i) & 1) == 1 {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The model with the groups below `n` taken away and the rest moved down by `n` (as `EmitTo::First(n)` moves them).
+    fn shifted(m: &Model, n: usize) -> Model {
+        m.iter().filter(|(k, _)| k.0 >= n).map(|(&(g, v), &b)| ((g - n, v), b)).collect()
+    }
+
+    /// An answer (a struct of counts, a row a group) as rows of counts.
+    fn got(arr: &ArrayRef, groups: usize, filters: usize) -> Vec<Vec<i64>> {
+        let s = arr.as_struct();
+        (0..groups).map(|g| (0..filters).map(|i| s.column(i).as_primitive::<Int64Type>().value(g)).collect()).collect()
+    }
+
+    /// Feeds a batch to a set, with its group indices (its own or remapped) and `total` groups.
+    fn apply(c: &mut Counts, b: &Batch, groups: &[usize], total: usize) -> Result<()> {
+        c.update_batch(&b.values, groups, b.outer.as_ref(), total)
+    }
+
+    /// The groups of a batch, each taken below `n` (the groups after an emit of `n`).
+    fn remapped(b: &Batch, n: usize) -> Vec<usize> {
+        b.groups.iter().map(|g| g % n).collect()
+    }
+
+    /// Every answer of the set, as a model says: `evaluate(All)`, the states of two halves merged (each half's states cut in
+    /// two by `slice` before they merge), the states from `convert_to_state` merged, `evaluate(First(n))` and `state(First(n))`
+    /// half way with more rows after, a set used again after `All`, and the one-group accumulator (no row, then rows, its
+    /// state merged into another).
+    #[test]
+    fn the_set_counts_as_a_model_does() -> anyhow::Result<()> {
+        let mut x = 0x2545_F491_4F6C_DD1D;
+        let batches: Vec<Batch> = (0..8).map(|k| batch(&mut x, 300, 40, k % 2 == 0, k % 3 != 0)).collect();
+        let (left, right) = batches.split_at(batches.len() / 2);
+        let mut model = Model::new();
+        for b in &batches {
+            model_add(&mut model, &b.values, &b.groups, b.outer.as_ref());
+        }
+        let want = expect(&model, 40, 3);
+
+        // evaluate(All), then the same set used again: the groups start over
+        let mut all = Counts::new(3);
+        for b in &batches {
+            apply(&mut all, b, &b.groups, 40)?;
+        }
+        assert_eq!(got(&all.evaluate(EmitTo::All)?, 40, 3), want, "evaluate(All)");
+        let mut again = Model::new();
+        for b in &batches {
+            apply(&mut all, b, &b.groups, 40)?;
+            model_add(&mut again, &b.values, &b.groups, b.outer.as_ref());
+        }
+        assert_eq!(got(&all.evaluate(EmitTo::All)?, 40, 3), expect(&again, 40, 3), "a set used again after All");
+
+        // the states of two halves, each cut in two by slice, merged into a third
+        let (mut a, mut b) = (Counts::new(3), Counts::new(3));
+        for bt in left {
+            apply(&mut a, bt, &bt.groups, 40)?;
+        }
+        for bt in right {
+            apply(&mut b, bt, &bt.groups, 40)?;
+        }
+        let (sa, sb) = (a.state(EmitTo::All)?, b.state(EmitTo::All)?);
+        let mut merged = Counts::new(3);
+        let idx: Vec<usize> = (0..40).collect();
+        for (from, len) in [(0usize, 20usize), (20, 20)] {
+            let cut = |s: &[ArrayRef]| -> Vec<ArrayRef> { s.iter().map(|c| c.slice(from, len)).collect() };
+            merged.merge_batch(&cut(&sa), &idx[from..from + len], 40)?;
+            merged.merge_batch(&cut(&sb), &idx[from..from + len], 40)?;
+        }
+        assert_eq!(got(&merged.evaluate(EmitTo::All)?, 40, 3), want, "states of halves, merged");
+
+        // the states from convert_to_state, one batch at a time, merged
+        let proto = Counts::new(3);
+        let mut converted = Counts::new(3);
+        for bt in &batches {
+            let states = proto.convert_to_state(&bt.values, bt.outer.as_ref())?;
+            converted.merge_batch(&states, &bt.groups, 40)?;
+        }
+        assert_eq!(got(&converted.evaluate(EmitTo::All)?, 40, 3), want, "convert_to_state, merged");
+
+        // evaluate(First(20)) half way, more rows (their groups moved down by 20), then All
+        let (mut d, mut pre) = (Counts::new(3), Model::new());
+        for bt in left {
+            apply(&mut d, bt, &bt.groups, 40)?;
+            model_add(&mut pre, &bt.values, &bt.groups, bt.outer.as_ref());
+        }
+        let below: Model = pre.iter().filter(|(k, _)| k.0 < 20).map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(got(&d.evaluate(EmitTo::First(20))?, 20, 3), expect(&below, 20, 3), "evaluate(First(20))");
+        let mut rest = shifted(&pre, 20);
+        for bt in right {
+            let groups = remapped(bt, 20);
+            apply(&mut d, bt, &groups, 20)?;
+            model_add(&mut rest, &bt.values, &groups, bt.outer.as_ref());
+        }
+        assert_eq!(got(&d.evaluate(EmitTo::All)?, 20, 3), expect(&rest, 20, 3), "evaluate(First(20)), rows, then All");
+
+        // state(First(20)) half way: its groups merged into a target of their own, then more rows, then All
+        let mut e = Counts::new(3);
+        for bt in left {
+            apply(&mut e, bt, &bt.groups, 40)?;
+        }
+        let st = e.state(EmitTo::First(20))?;
+        let mut target = Counts::new(3);
+        target.merge_batch(&st, &(0..20).collect::<Vec<usize>>(), 40)?;
+        assert_eq!(got(&target.evaluate(EmitTo::All)?, 40, 3), expect(&below, 40, 3), "state(First(20)), merged");
+        for bt in right {
+            apply(&mut e, bt, &remapped(bt, 20), 20)?;
+        }
+        assert_eq!(got(&e.evaluate(EmitTo::All)?, 20, 3), expect(&rest, 20, 3), "state(First(20)), rows, then All");
+
+        // the one-group accumulator: no row first (zeros, an empty state), then rows, its state merged into another
+        let mut one = One::new(3);
+        let empty = one.state()?;
+        let empty_lists: Vec<usize> = empty.iter().map(|s| s.to_array().map(|a| a.as_list::<i32>().value(0).len())).collect::<Result<_>>()?;
+        assert_eq!(empty_lists, vec![0, 0], "an empty state with no row");
+        assert_eq!(got(&one.evaluate()?.to_array()?, 1, 3), vec![vec![0, 0, 0]], "zeros with no row");
+        let mut one_model = Model::new();
+        for _ in 0..3 {
+            let bt = batch(&mut x, 200, 1, true, false);
+            let zeros = vec![0usize; bt.values[0].len()];
+            one.update_batch(&bt.values)?;
+            model_add(&mut one_model, &bt.values, &zeros, None);
+        }
+        let mut other = Counts::new(3);
+        let state = one.state()?;
+        let arrays: Vec<ArrayRef> = state.iter().map(|s| s.to_array()).collect::<Result<_>>()?;
+        other.merge_batch(&arrays, &[0], 1)?;
+        assert_eq!(got(&other.evaluate(EmitTo::All)?, 1, 3), expect(&one_model, 1, 3), "the one-group state, merged");
+
+        // as_i64 keeps u64::MAX and i64::MAX + 1 apart, and never makes a value NULL
+        let big: ArrayRef = Arc::new(UInt64Array::from(vec![Some(u64::MAX), Some(i64::MAX as u64 + 1), None]));
+        let held_big = as_i64(&big)?;
+        assert_eq!((held_big.value(0), held_big.value(1)), (-1, i64::MIN));
+        assert!(held_big.is_null(2));
+        Ok(())
+    }
+
+    /// A merge of 100,000 values of one group stays quick: each value stands within a few slots of its own place, so the
+    /// slots they stand from their places, added up, are under 10 a value.
+    #[test]
+    fn a_merge_stays_quick() -> anyhow::Result<()> {
+        let n = 100_000usize;
+        let x: ArrayRef = Arc::new(Int64Array::from_iter_values((0..n as i64).map(|v| v * 7919 + 13)));
+        let keep: ArrayRef = Arc::new(BooleanArray::from(vec![true; n]));
+        let mut c = Counts::new(1);
+        c.update_batch(&[x, keep], &vec![0usize; n], None, 1)?;
+        let state = c.state(EmitTo::All)?;
+        let mut m = Counts::new(1);
+        m.merge_batch(&state, &[0], 1)?;
+        let t = &m.seen;
+        let mask = t.slots.len() - 1;
+        let probes: usize = t
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.bits != 0)
+            .map(|(i, s)| i.wrapping_sub(t.home(t.hash(s.group, s.value))) & mask)
+            .sum();
+        assert!(probes < 10 * n, "{probes} slots from their places for {n} values");
+        assert_eq!(got(&m.evaluate(EmitTo::All)?, 1, 1), vec![vec![n as i64]]);
+        Ok(())
+    }
+
+    /// A session with the rule, or without it (as eager.rs's tests make theirs), over 4 partitions.
+    fn session(with_rule: bool) -> SessionContext {
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4), Arc::new(RuntimeEnv::default()));
+        let rules = crate::optimize::rules().into_iter().filter(|r| with_rule || r.name() != RULE).collect();
+        SessionContext::new_with_state(SessionStateBuilder::new_from_existing(ctx.state()).with_optimizer_rules(rules).build())
+    }
+
+    /// The column of `data_type` from `vals` (None for NULL), of one of the held types.
+    fn column(data_type: &DataType, vals: &[Option<i64>]) -> ArrayRef {
+        match data_type {
+            DataType::Int32 => Arc::new(Int32Array::from(vals.iter().map(|v| v.map(|v| v as i32)).collect::<Vec<_>>())) as ArrayRef,
+            DataType::Int64 => Arc::new(Int64Array::from(vals.to_vec())) as ArrayRef,
+            DataType::UInt32 => Arc::new(UInt32Array::from(vals.iter().map(|v| v.map(|v| v as u32)).collect::<Vec<_>>())) as ArrayRef,
+            DataType::UInt64 => Arc::new(UInt64Array::from(vals.iter().map(|v| v.map(|v| v as u64)).collect::<Vec<_>>())) as ArrayRef,
+            DataType::Date32 => Arc::new(Date32Array::from(vals.iter().map(|v| v.map(|v| v as i32)).collect::<Vec<_>>())) as ArrayRef,
+            DataType::Timestamp(_, _) => Arc::new(TimestampMicrosecondArray::from(vals.to_vec())) as ArrayRef,
+            t => panic!("{t} is not a held type"),
+        }
+    }
+
+    /// A column of i64s, from each row's value.
+    fn ints(vs: &[i64], f: impl Fn(i64) -> i64) -> ArrayRef {
+        Arc::new(Int64Array::from(vs.iter().map(|&v| Some(f(v))).collect::<Vec<_>>()))
+    }
+
+    /// A column of booleans, from each row's value.
+    fn bools(vs: &[i64], f: impl Fn(i64) -> Option<bool>) -> ArrayRef {
+        Arc::new(BooleanArray::from(vs.iter().map(|&v| f(v)).collect::<Vec<_>>()))
+    }
+
+    /// The table's schema: keys g and h, x and z of `t`, y, and the filters a, b and c.
+    fn schema(t: &DataType) -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int64, false),
+            Field::new("h", DataType::Int64, false),
+            Field::new("x", t.clone(), true),
+            Field::new("y", DataType::Int64, false),
+            Field::new("z", t.clone(), true),
+            Field::new("a", DataType::Boolean, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("c", DataType::Boolean, true),
+        ]))
+    }
+
+    /// The rows `vs` as a batch: g is `v % groups`, x is over `domain` (with NULLs), z over 40, and the filters have NULLs.
+    fn record(schema: &SchemaRef, t: &DataType, vs: &[i64], groups: i64, domain: i64) -> anyhow::Result<RecordBatch> {
+        let x: Vec<Option<i64>> = vs.iter().map(|&v| (v % 9 != 0).then_some((v * 37) % domain)).collect();
+        let z: Vec<Option<i64>> = vs.iter().map(|&v| (v % 13 != 0).then_some((v * 11) % 40)).collect();
+        let columns = vec![
+            ints(vs, |v| v % groups),
+            ints(vs, |v| (v / 7) % 3),
+            column(t, &x),
+            ints(vs, |v| v),
+            column(t, &z),
+            bools(vs, |v| match v % 5 {
+                0 => None,
+                1 | 2 => Some(true),
+                _ => Some(false),
+            }),
+            bools(vs, |v| match v % 4 {
+                0 => None,
+                1 => Some(true),
+                _ => Some(false),
+            }),
+            bools(vs, |v| (v % 6 != 0).then_some(v % 3 == 0)),
+        ];
+        Ok(RecordBatch::try_new(schema.clone(), columns)?)
+    }
+
+    /// The table `t` for a type: 4 partitions of 3 batches each, 3000 rows in all.
+    fn partitions(t: &DataType, groups: i64, domain: i64) -> anyhow::Result<(SchemaRef, Vec<Vec<RecordBatch>>)> {
+        let schema = schema(t);
+        let mut parts = Vec::new();
+        for p in 0..4i64 {
+            let vs: Vec<i64> = (0..3000i64).filter(|v| v % 4 == p).collect();
+            let batches = vs.chunks(vs.len() / 3 + 1).map(|chunk| record(&schema, t, chunk, groups, domain)).collect::<anyhow::Result<Vec<_>>>()?;
+            parts.push(batches);
+        }
+        Ok((schema, parts))
+    }
+
+    /// Registers the table `t` in a session.
+    async fn register(ctx: &SessionContext, t: &DataType, groups: i64, domain: i64) -> anyhow::Result<()> {
+        let (schema, parts) = partitions(t, groups, domain)?;
+        ctx.register_table("t", Arc::new(MemTable::try_new(schema, parts)?))?;
+        Ok(())
+    }
+
+    /// The seven counts the shared tests ask: two of x, two of z, and three that share nothing.
+    const COUNTS: [&str; 7] = [
+        "count(DISTINCT x)",
+        "count(DISTINCT x) FILTER (WHERE a)",
+        "count(DISTINCT x) FILTER (WHERE b OR c IS NULL)",
+        "count(*)",
+        "sum(y)",
+        "count(DISTINCT z)",
+        "count(DISTINCT z) FILTER (WHERE a)",
+    ];
+
+    /// `SELECT keys, counts FROM t filter GROUP BY keys ORDER BY keys` (no keys: a plain aggregate over all rows).
+    fn query(keys: &[&str], counts: &[&str], filter: &str) -> String {
+        let select: Vec<&str> = keys.iter().copied().chain(counts.iter().copied()).collect();
+        let group = if keys.is_empty() { String::new() } else { format!(" GROUP BY {} ORDER BY {}", keys.join(", "), keys.join(", ")) };
+        format!("SELECT {} FROM t{}{}", select.join(", "), filter, group)
+    }
+
+    /// The seven counts asked together answer as each asked alone does, row for row; a plan with keys holds exactly two sets
+    /// (x's and z's), and no aggregate in it is DISTINCT any longer (the names still say DISTINCT, so the text can't tell).
+    async fn check_shared(ctx: &SessionContext, keys: &[&str], filter: &str) -> anyhow::Result<()> {
+        let together = query(keys, &COUNTS, filter);
+        if !keys.is_empty() {
+            let plan = crate::engine::sql(ctx, &together).await?.into_optimized_plan()?;
+            let text = plan.display_indent().to_string();
+            assert_eq!(text.matches("count_distinct_by(").count(), 2, "{together}\n{text}");
+            let distinct = crate::optimize::any_step(&plan, &mut |p| {
+                crate::optimize::any_expr(p, &mut |e| matches!(e, Expr::AggregateFunction(f) if f.params.distinct))
+            });
+            assert!(!distinct, "{together}\n{text}");
+        }
+        let all = rows(ctx, &together).await?;
+        for (i, count) in COUNTS.iter().enumerate() {
+            let alone = rows(ctx, &query(keys, &[*count], filter)).await?;
+            let mine: Vec<String> = all.iter().map(|r| r.split(',').nth(keys.len() + i).unwrap_or_default().to_string()).collect();
+            let want: Vec<String> = alone.iter().map(|r| r.rsplit(',').next().unwrap_or_default().to_string()).collect();
+            assert_eq!(mine, want, "{count} by {keys:?}{filter}");
+        }
+        Ok(())
+    }
+
+    /// Counts of one column under several FILTERs answer, for each held type, as they do one query each: with one key, with
+    /// two keys, over no rows (grouped, and as a plain aggregate), and with many groups and the partial step's skip, which
+    /// makes the partial step send its states by `convert_to_state`.
+    #[tokio::test]
+    async fn counts_under_filters_share_a_set() -> anyhow::Result<()> {
+        for t in [
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Date32,
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+        ] {
+            let ctx = session(true);
+            register(&ctx, &t, 7, 50).await?;
+            check_shared(&ctx, &["g"], "").await?;
+            check_shared(&ctx, &["g", "h"], "").await?;
+            check_shared(&ctx, &["g"], " WHERE g < 0").await?;
+            check_shared(&ctx, &[], " WHERE g < 0").await?;
+
+            let many = session(true);
+            many.sql("SET datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 100").await?;
+            register(&many, &t, 3000, 5000).await?;
+            check_shared(&many, &["g"], "").await?;
+        }
+        Ok(())
+    }
+
+    /// The table `w` for the cases that must not share: a row with x 0 and b 0, a row with a NULL, a string and a NULL.
+    async fn setup_w(ctx: &SessionContext) -> anyhow::Result<()> {
+        ctx.sql(
+            "CREATE TABLE w AS SELECT * FROM (VALUES \
+             (CAST(1 AS BIGINT), CAST(0 AS BIGINT), CAST(NULL AS BIGINT), CAST(0 AS BIGINT), 'p', true), \
+             (CAST(1 AS BIGINT), CAST(5 AS BIGINT), CAST(3 AS BIGINT), CAST(2 AS BIGINT), 'q', false), \
+             (CAST(2 AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(4 AS BIGINT), CAST(NULL AS VARCHAR), CAST(NULL AS BOOLEAN))\
+             ) AS v(g, x, a, b, s, f)",
+        )
+        .await?
+        .collect()
+        .await?;
+        Ok(())
+    }
+
+    /// Counts that the rule must leave alone: no GROUP BY, one count alone, two columns, a string, a volatile FILTER, an
+    /// argument that is not a column, a FILTER that may fail, and ROLLUP. The plan has no `count_distinct_by`, and the answers
+    /// are those a session without the rule gives.
+    #[tokio::test]
+    async fn what_does_not_share() -> anyhow::Result<()> {
+        let (with, without) = (session(true), session(false));
+        for ctx in [&with, &without] {
+            setup_w(ctx).await?;
+        }
+        let cases = [
+            "SELECT count(DISTINCT x), count(DISTINCT x) FILTER (WHERE f) FROM w",
+            "SELECT g, count(DISTINCT x) FROM w GROUP BY g",
+            "SELECT g, count(DISTINCT x), count(DISTINCT s) FROM w GROUP BY g",
+            "SELECT g, count(DISTINCT s), count(DISTINCT s) FILTER (WHERE f) FROM w GROUP BY g",
+            "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE random() < 2.0) FROM w GROUP BY g",
+            "SELECT g, count(DISTINCT 100 / x) FILTER (WHERE x > 0), count(DISTINCT 100 / x) FILTER (WHERE x > 1) FROM w GROUP BY g",
+            "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE a > 0 AND 100 / b > 2) FROM w GROUP BY g",
+            "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE f) FROM w GROUP BY ROLLUP (g)",
+        ];
+        for sql in cases {
+            let plan = crate::engine::sql(&with, sql).await?.into_optimized_plan()?.display_indent().to_string();
+            assert!(!plan.contains("count_distinct_by("), "{sql}\n{plan}");
+            let (mut mine, mut theirs) = (rows(&with, sql).await?, rows(&without, sql).await?);
+            mine.sort();
+            theirs.sort();
+            assert_eq!(mine, theirs, "{sql}");
+        }
+        Ok(())
+    }
+
+    /// Two grouped queries alike but for FILTER (WHERE (a OR b) AND c) and FILTER (WHERE a OR (b AND c)), in a UNION ALL, give
+    /// each branch its own counts (the rows where they differ decide it), and the two calls' human displays differ, as those
+    /// of CAST(y AS INT) = 1 and CAST(y AS BIGINT) = 1 do.
+    #[tokio::test]
+    async fn two_sets_of_other_filters_are_two() -> anyhow::Result<()> {
+        let ctx = session(true);
+        register(&ctx, &DataType::Int64, 7, 50).await?;
+        let one = "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE (a OR b) AND c) FROM t GROUP BY g";
+        let two = "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE a OR (b AND c)) FROM t GROUP BY g";
+        let both = format!("{one} UNION ALL {two}");
+        let mut want = rows(&ctx, one).await?;
+        want.extend(rows(&ctx, two).await?);
+        want.sort();
+        let mut got = rows(&ctx, &both).await?;
+        got.sort();
+        assert_eq!(got, want, "each branch's own counts");
+        let plan = crate::engine::sql(&ctx, &both).await?.into_optimized_plan()?.display_indent().to_string();
+        assert_eq!(plan.matches("count_distinct_by(").count(), 2, "one set a branch\n{plan}");
+
+        let call = |keep: Expr| udaf().call(vec![col("x"), keep]).human_display().to_string();
+        let (p, q) = (col("a").or(col("b")).and(col("c")), col("a").or(col("b").and(col("c"))));
+        assert_ne!(call(p), call(q), "the two sets' human displays");
+        let as_type = |t: DataType| call(cast_expr(col("y"), t).eq(lit(1i64)));
+        assert_ne!(as_type(DataType::Int32), as_type(DataType::Int64), "the casts' types are told");
+        Ok(())
+    }
+
+    /// A subquery's and a HAVING's counts answer as they do without the rule, with the same names and types; a correlated
+    /// scalar subquery that adds two such counts answers 0 (not NULL) for a key with no rows.
+    #[tokio::test]
+    async fn subqueries_and_having_answer_as_without_the_rule() -> anyhow::Result<()> {
+        let (with, without) = (session(true), session(false));
+        for ctx in [&with, &without] {
+            register(ctx, &DataType::Int64, 7, 50).await?;
+            ctx.sql("CREATE TABLE k AS SELECT v AS g FROM generate_series(0, 8) AS s(v)").await?.collect().await?;
+        }
+        let cases = [
+            "SELECT g, count(DISTINCT x) FILTER (WHERE a) * 2 AS d, count(DISTINCT x) FILTER (WHERE b) AS e FROM t GROUP BY g ORDER BY d, g",
+            "SELECT g, count(DISTINCT x) FILTER (WHERE a) AS p FROM t GROUP BY g HAVING count(DISTINCT x) > count(DISTINCT x) FILTER (WHERE a) ORDER BY g",
+            "SELECT k.g, (SELECT count(DISTINCT x) FILTER (WHERE a) + count(DISTINCT x) FILTER (WHERE b) FROM t WHERE t.g = k.g) AS s FROM k ORDER BY k.g",
+        ];
+        for sql in cases {
+            let (mine, theirs) = (answer(&with, sql).await?, answer(&without, sql).await?);
+            assert_eq!(mine, theirs, "{sql}");
+        }
+        let (_, empty_keys) = answer(&with, cases[2]).await?;
+        assert!(empty_keys.contains(&"7,0".to_string()) && empty_keys.contains(&"8,0".to_string()), "{empty_keys:?}");
+        Ok(())
+    }
+
+    /// A query's column names and types, then its rows (sorted as the query gives them).
+    async fn answer(ctx: &SessionContext, sql: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let df = crate::engine::sql(ctx, sql).await?;
+        let shape: Vec<String> = df.schema().fields().iter().map(|f| format!("{}:{}", f.name(), f.data_type())).collect();
+        Ok((shape, rows(ctx, sql).await?))
+    }
+}
