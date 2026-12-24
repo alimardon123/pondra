@@ -325,8 +325,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    numbers or DECIMALs is the difference of two running totals, finished by the aggregate itself from a partial state
    (`window_frames::exact`), so a type joins those only where no rounding is in its sum. It names and shows itself as
    DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
-   (`held::key_columns`). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`
-576. **A group's first and last value by an order answer as DataFusion's, and their states mix with its** (`first_values.rs`; `arg_max`
+   (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
+   (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
+   windows' spill disk (423). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`, harness `max_memory`
+578. **A group's first and last value by an order answer as DataFusion's, and their states mix with its** (`first_values.rs`; `arg_max`
    and `max_by` are written as them). A row's keys are one number (`packed_sort::places`, 127 bits), in the order arrow's
    comparison has; keys that don't fit, and a call without an ORDER BY, are DataFusion's. Of rows with equal keys the first met
    stays, or for a last value the last. The rows a later one beat are let go of once they are most of what is held, so a
