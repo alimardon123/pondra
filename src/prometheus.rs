@@ -42,7 +42,7 @@ pub async fn render(app: &App, process: bool) -> anyhow::Result<String> {
         metric("allocator_bytes", "gauge", "jemalloc's own count: allocated (what the node holds), active (its pages), resident (those, its free pages not yet given back and its metadata), metadata, retained (address space kept, not resident); and in every build free (its free pages not yet given back to the OS, which the memory watch's purge hands back)", &held);
     }
     if let Some(seq) = &app.seq {
-        metric("untiered_rows", "gauge", "rows in the log waiting to become Parquet", &one(app.lake.backlog.load(Relaxed) as f64));
+        metric("untiered_rows", "gauge", "rows in the log waiting to become Parquet", &one(app.lake.backlog.rows() as f64));
         let mut ms = seq.commit_ms.lock().unwrap().clone();
         ms.sort_by(f64::total_cmp);
         let q = |p: f64| ms.get(((ms.len() as f64 * p) as usize).min(ms.len().saturating_sub(1))).copied().unwrap_or(0.0);

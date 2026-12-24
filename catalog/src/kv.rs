@@ -275,6 +275,20 @@ impl Error {
         Error { closed: false, fenced: false, gone: true, source: source.into() }
     }
 
+    /// Whether the bucket itself refused, and didn't say that the object isn't there: no rights, no network.
+    pub(crate) fn refused(&self) -> bool {
+        self.source.downcast_ref::<object_store::Error>().is_some_and(|e| !matches!(e, object_store::Error::NotFound { .. }))
+    }
+
+    /// `read`, where a state that isn't there, or isn't whole, is none: what is left as an error is the bucket's own refusal, which
+    /// whoever looks elsewhere would only meet again.
+    pub(crate) fn unless_refused<T>(read: Result<Option<T>, Error>) -> Result<Option<T>, Error> {
+        match read {
+            Err(e) if !e.refused() => Ok(None),
+            read => read,
+        }
+    }
+
     /// Whether the store's runtime ended under it (`gone`).
     pub fn is_gone(&self) -> bool {
         self.gone

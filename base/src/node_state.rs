@@ -252,6 +252,7 @@ impl NodeState {
 pub struct Calls {
     pub(crate) key: std::sync::RwLock<Option<String>>,
     pub(crate) follows: std::sync::RwLock<Option<(String, u64)>>, // the leader this node follows, and its term (`calls::follow`)
+    pub(crate) over: tokio::sync::watch::Sender<bool>, // that leader is gone (`calls::over`)
     #[cfg(feature = "doors")]
     pub client: Mutex<Option<(Option<String>, u64, reqwest::Client)>>,
 }

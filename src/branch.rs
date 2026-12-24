@@ -786,7 +786,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 match m.data {
                     true => listed(&mut meta, &id),
                     false => {
-                        (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], vec![], None, end, vec![], false, Default::default(), 0);
+                        (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at, meta.folded_late) = (vec![], vec![], None, end, vec![], false, Default::default(), 0, 0);
                         meta.past_from = (!crate::tier::upsert(&meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
                     }
                 }
@@ -1180,8 +1180,6 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
             gone.extend(crate::rules::whole::gone(&old.expect, &meta.expect)); // (the totals of its own rules the base hasn't)
             // (its own files go after the retention period; its bases' are theirs)
             meta.garbage = old.garbage.into_iter().chain(old.files.iter().filter(|f| split(&f.path).is_none()).map(|f| (f.path.clone(), now_ms))).collect();
-            let left = crate::tier::backlog(lake, old.tiered, Some(mark)).await?.get(&t).copied().unwrap_or(0);
-            lake.backlog.fetch_sub(left.min(lake.backlog.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
         }
         puts.push((table_key(&t), json(&meta)));
     }

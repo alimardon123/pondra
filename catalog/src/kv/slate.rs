@@ -45,13 +45,13 @@ fn open_reader(store: Store, streamed: bool, folder: bool, cache_dir: Option<Pat
         // the catalog's snapshot and the log after it: three requests, and one a log file since, where SlateDB's open is about 25,
         // mostly one after another)
         if poll >= crate::store::READER_ONE_SNAPSHOT {
-            if let Some(kv) = super::snapshot::opened(&store, folder, cache_dir.clone()).await {
+            if let Some(kv) = super::snapshot::opened(&store, folder, cache_dir.clone()).await? {
                 return Ok(kv);
             }
         }
         // (a reader that lives follows the log by itself, and asks the bucket for the next file only: `log_reader`)
         if !streamed && poll < crate::store::READER_ONE_SNAPSHOT {
-            if let Some(kv) = log_reader::open(store.clone(), folder, cache_dir.clone(), poll).await {
+            if let Some(kv) = log_reader::open(store.clone(), folder, cache_dir.clone(), poll).await? {
                 return Ok(kv);
             }
         }
@@ -565,7 +565,7 @@ impl Kv for Reader {
         if !self.streamed {
             return Ok(());
         }
-        let Some(all) = super::snapshot::opened(&self.wal.store, false, None).await else { return Ok(()) };
+        let Ok(Some(all)) = super::snapshot::opened(&self.wal.store, false, None).await else { return Ok(()) };
         let c = commit_of(all.get("c", false).await?)?;
         let mut ahead = self.ahead.lock().unwrap();
         if ahead.as_ref().is_none_or(|(held, _)| *held < c) {
@@ -1863,7 +1863,7 @@ mod tests {
             w.snapshot(c, 1).await?.expect("a snapshot").await?;
         }
         assert_eq!(snapshots_by_mark(&store).await?.len(), 2, "the newest two are kept");
-        let (all, read) = (b"".to_vec()..vec![0xff], snapshot::opened(&store, false, None).await.expect("the newest, and the log after it"));
+        let (all, read) = (b"".to_vec()..vec![0xff], snapshot::opened(&store, false, None).await?.expect("the newest, and the log after it"));
         assert_eq!(read.scan_whole(all.clone()).await?, w.scan_whole(all).await?, "the whole catalog at the end");
         Ok(())
     }
@@ -1888,7 +1888,7 @@ mod tests {
             let newest = snapshots_by_mark(&store).await?.pop().expect("the second's").0;
             assert_eq!(late.await.is_err(), unwritten, "a commit that isn't in the log is in no snapshot");
             assert_eq!(snapshots_by_mark(&store).await?.pop().map(|(mark, _)| mark), Some(newest), "the second leader's is the newest still");
-            let read = snapshot::opened(&store, false, None).await.expect("the second's");
+            let read = snapshot::opened(&store, false, None).await?.expect("the second's");
             assert_eq!(read.get("c", false).await?, Some(Bytes::from_static(b"2")));
             second.write(&one("c", 3), &[]).await?.durable().await?;
             second.snapshot(3, 2).await?.expect("a snapshot").await?;

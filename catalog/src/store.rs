@@ -899,12 +899,14 @@ pub struct TableMeta {
     pub tiered: u64, // every segment <= `tiered` is already inside `files` (or sealed)
     #[serde(default)]
     pub garbage: Vec<(String, u64)>, // replaced files + when; deleted after the retention period
-    /// The commit that last put rows into its files (tiered from the log, or a file commit), or one after it: it moves on with
-    /// each, never back, so its files hold no row of a commit past it (a fold lands older rows beside a newer file commit's:
-    /// `tier::Fold::land`). With its purges, what tells a version that changed its rows from one that only rewrote its files
-    /// (`stamps::stamp`; `iceberg::publish`: a `replace`, which writers' conflict checks pass over).
+    /// The newest commit with rows in its files (tiered from the log, or a file commit's): it never goes back, so they hold no
+    /// row of a commit past it, and is never past the lake's own last commit.
     #[serde(default)]
     pub rows_at: u64,
+    /// Where the last fold ended that found `rows_at` as new, of a file commit that landed before it did (`tier::Fold::land`): its
+    /// rows came too (`came`). 0: none did. A release from before drops it as it writes the entry again.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub folded_late: u64,
     /// An upsert table whose older versions are positions (`tier::shadow`): each round since it
     /// held one generation of files (made, or compacted), so every generation it has is published.
     #[serde(default)]
@@ -1172,6 +1174,11 @@ impl TableMeta {
         let rules = |e: &[crate::table_record::Expect]| sorted(e.iter().map(|e| format!("{} {}", e.on.word(), e.check)).collect());
         sorted(checks.into_iter().map(|(_, c)| c).collect()) == sorted(self.checks.iter().map(|(_, c)| c.clone()).collect()) && rules(&expect) == rules(&self.expect)
     }
+
+    /// A number that moves on with each commit that puts rows into its files, a fold's or a file commit's, and with no other: with its
+    /// purges, what tells a version that changed its rows from one that only rewrote its files (`stamps::stamp`; `iceberg::publish`: a
+    /// `replace`, which writers' conflict checks pass over).
+    pub fn came(&self) -> u64 { self.rows_at + self.folded_late }
 
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }
@@ -2329,7 +2336,7 @@ fn merge_files(partitions: usize) -> usize { (512 / partitions.max(1)).clamp(4, 
 fn merge_fan_in(memory: usize, partitions: usize) -> usize { (memory / partitions.max(1) / (8 << 20)).clamp(4, 64) }
 
 /// `ctx` with the spill disk of the sorts that feed a window (their merges read `merge_fan_in` runs at once) in place of
-/// the lake's; the pool, the caches and the stores as they are. `held::HeldInExec` runs its input on it. The disk is made
+/// the lake's; the pool, the caches and the stores as they are. `held::HeldInExec` and `windows_by_batch` run their input on it. The disk is made
 /// once for the process for each fan-in, as its spill folder is, which the node's memory for queries gives
 /// (`env::NodeMemory`); spills off, a disk that can't be made, or a platform with no disk (a page's, whose spills are its
 /// lake's own file: `Scratch::disk`) leave `ctx` as it is.
@@ -2629,7 +2636,7 @@ pub struct Lake {
     pub store: Store,
     pub cat: Catalog,
     pub hwm: watch::Sender<u64>, // the last committed segment this node knows of
-    pub backlog: std::sync::atomic::AtomicU64, // leader: rows in the log not yet tiered (all tables)
+    pub backlog: crate::log::Backlog, // leader: rows in the log not yet tiered (all tables)
     pub rt: Arc<RuntimeEnv>,         // shared by all queries: object store registry + Parquet metadata cache
     tail: Arc<TailCell>, // decoded log rows
     kept: (Arc<Footers>, Arc<FileStatistics>), // DataFusion's caches of Parquet footers and of files' statistics (`rt`'s)
@@ -3445,12 +3452,14 @@ impl Lake {
     /// for rows is woken after both.
     fn readable(&self, d: &Delta) {
         self.cat.apply(d); // our in-memory catalog
-        let last = next_in(&d.puts).map_or(0, |n| n.saturating_sub(1));
-        let mut more = false;
-        self.hwm.send_if_modified(|h| {
-            more = last > *h;
-            *h = last.max(*h);
-            false
+        let more = next_in(&d.puts).is_some_and(|n| {
+            let (last, mut more) = (n.saturating_sub(1), false);
+            self.hwm.send_if_modified(|h| {
+                more = last > *h;
+                *h = last.max(*h);
+                false
+            });
+            more
         });
         self.cat.committed.store(d.id, Release);
         if more {
@@ -3672,23 +3681,26 @@ impl Lake {
     }
 
     /// Write an object only if it does not exist yet: data is never overwritten.
-    pub async fn put(&self, path: &str, bytes: impl Into<Bytes>) -> Result<()> {
+    pub async fn put(&self, path: &str, bytes: impl Into<object_store::PutPayload>) -> Result<()> {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url))); // (a backup's objects are its runs': ADR-070)
         }
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
-        let bytes: Bytes = bytes.into(); // (a `Vec` or `Bytes` as it is: a page's 232 MB file was held twice while it was put)
+        // (a `Vec` or `Bytes` as it is, or in the pieces it was made in: a page's 232 MB file was held twice while it was put)
+        let bytes: object_store::PutPayload = bytes.into();
         let at = self.user_file(path).await;
-        let put = self.store.put_opts(&at, bytes.clone().into(), opts).await;
+        let put = self.store.put_opts(&at, bytes.clone(), opts).await;
         // (a user's file whose create landed, its answer lost: the same bytes there are this save, not another's)
         if let Err(object_store::Error::AlreadyExists { .. }) = put {
-            if replaceable(path) && self.landed(&at, &bytes).await.is_some() {
+            if replaceable(path) && self.landed(&at, &bytes.clone().into()).await.is_some() {
                 return Ok(());
             }
         }
         put?;
-        if let (Some(disk), false) = (&self.disk, published(path) || replaceable(path)) {
-            disk.put(path, &bytes); // what a node writes, it keeps
+        // (what a node writes, it keeps)
+        if let Some(mut file) = self.disk.as_ref().filter(|_| !published(path) && !replaceable(path)).and_then(|d| d.writer(path)) {
+            bytes.iter().for_each(|b| file.write(b));
+            file.done();
         }
         Ok(())
     }

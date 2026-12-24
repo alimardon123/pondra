@@ -30,6 +30,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    strings their views point to, and the window's own columns), and a `HeldOutExec`, which lets go of each batch as
    its rows come out (a window gives one row per row, in order), so a window holding more than memory refuses
    (53200) instead of growing the node until the OS kills it, and one that streams holds only what it holds.
+   A window `windows_by_batch.rs` answers has no such pair: it counts the few batches it waits with itself.
    What DataFusion keeps inside a window beyond its rows not yet out (a frame's rows behind those given out,
    `WindowAggExec`'s final concatenation) is still uncounted; a streaming window's strings are plain (invariant 423).
    `harness.py scale`: "…one no rewrite takes refuses (53200) and the node answers after…" (answered by growing past
@@ -111,7 +112,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `plain_below`, `views_back`; `store::spill_disk`). A `BoundedWindowAggExec` concatenates a partition's batches, and
    concatenated views keep every batch's buffers, so below it each view column no partition key or window function
    reads is cast plain, and cast back above `HeldOutExec` (a key stays a view: the window finds its partitions by its
-   ordering, which a cast hides). Its reservation is spillable, though it never spills, so `FairSpillPool` gives it a
+   ordering, which a cast hides; `windows_by_batch`'s too, whose own input stays as it is). Its reservation is spillable, though it never spills, so `FairSpillPool` gives it a
    share of its own beside the sorts feeding it (an unspillable grow is refused once their shares are full). The sorts
    feeding a window run on a spill disk of their own (`store::window_sorts`, from `HeldInExec`), whose merges take at
    most as many spilled runs as half a partition's share holds at about 4 MB a run (`merge_fan_in`: `memory_limit /

@@ -1,4 +1,5 @@
 """tools/impact.py's pick, on a small repository made here: `python3 tools/impact_test.py`."""
+import json
 import os
 import subprocess
 import sys
@@ -274,6 +275,37 @@ class MainsMap(unittest.TestCase):
     def test_line_map(self):
         at = impact.line_map([(3, 0, 4, 2), (10, 2, 12, 1)])  # (two lines inserted after 3; 10-11 became 12)
         self.assertEqual([at(x) for x in (1, 3, 4, 5, 6, 11, 12, 13)], [1, 3, None, None, 4, 9, None, 12])
+
+
+class Counts(unittest.TestCase):
+    def test_two_commands_of_a_unit_side_by_side_keep_both_counts(self):
+        # (upgrade.yml's lanes: the first to end once took the folder both counted in, and the second's counts were lost)
+        with tempfile.TemporaryDirectory() as d:
+            bin = os.path.join(d, "lib", "rustlib", "here", "bin")
+            os.makedirs(bin)
+            for path, text in ((os.path.join(d, "rustc"), f"#!/bin/sh\necho {d}\n"), (os.path.join(bin, "llvm-profdata"), MERGE)):
+                with open(path, "w") as f:
+                    f.write(text)
+                os.chmod(path, 0o755)
+            env = {**os.environ, "PONDRA_COVER_DIR": os.path.join(d, "cover"), "PATH": d + os.pathsep + os.environ["PATH"]}
+            cover = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cover.py")
+            count = lambda what, wait: subprocess.Popen(
+                [sys.executable, cover, "run", "a.unit", "--", "sh", "-c", f'sleep {wait}; echo {what} > "$(dirname "$LLVM_PROFILE_FILE")/{what}.profraw"'], env=env)
+            ran = [count("one", 0), count("two", 0), count("three", 0.6)]
+            self.assertEqual([p.wait() for p in ran], [0, 0, 0])
+            with open(os.path.join(d, "cover", "a.unit.profdata")) as f:
+                self.assertEqual(sorted(f.read().split()), ["one", "three", "two"])
+            with open(os.path.join(d, "cover", "a.unit.json")) as f:
+                said = json.load(f)
+            self.assertEqual((said["unit"], said["ok"], said["processes"]), ("a.unit", True, 3))
+
+
+# llvm-profdata's `merge … -o OUT`, as far as cover.py uses it, and slow enough that two would meet
+MERGE = """#!/bin/sh
+shift; in=""
+while [ "$1" != -o ]; do case "$1" in -*) ;; *) in="$in $1" ;; esac; shift; done
+cat $in > "$2.part"; sleep 0.3; mv "$2.part" "$2"
+"""
 
 
 if __name__ == "__main__":

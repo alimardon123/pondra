@@ -51,8 +51,10 @@ tools/    harness.py, cluster.py (tests), open_check.py (Delta + Iceberg readers
 ## Rules here
 
 - A new harness section, or one made 20 s or more longer: set its `SECS` entry in `tools/harness.py` to its measured
-  time (`harness.py all --only X` prints "took N s"), in the same pull request. A missing one counts 5 s and the suite
-  parts drift (`tools/impact.py`'s `machines()`).
+  time (`harness.py all --only X` prints "took N s"), in the same pull request. A missing one counts 5 s, so it starts
+  last on its machine and the suite's machines drift apart (`tools/impact.py`'s `machines()`).
+- A section runs after whichever ones CI's lane took before it (`harness.py` `taken`), so nothing it starts outlives it:
+  a process goes in `BESIDE`, a server in a thread ends with `server_close()`. One left listening fails by name.
 - What a change runs is `tools/impact.py`'s plan: a new check names the files it reads in its map, and a file no
   check reads is `INERT` (`tools/impact_test.py`).
 - The page's size: the gate is the page module's wasm bytes, a line that follows main (main's newest measured module,

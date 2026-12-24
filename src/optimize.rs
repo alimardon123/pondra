@@ -2232,7 +2232,7 @@ impl PhysicalOptimizerRule for EarlyProbes {
 /// Whether a plan gives its first row only once it has read all its input: it groups, sorts or
 /// windows somewhere.
 fn waits(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    any_exec(plan, &mut |p| p.is::<AggregateExec>() || p.is::<SortExec>() || matches!(p.name(), "FirstRowsExec" | "WindowAggExec"))
+    any_exec(plan, &mut |p| p.is::<AggregateExec>() || matches!(p.name(), "FirstRowsExec" | "SortExec" | "SortExec(TopK)" | "WindowAggExec"))
 }
 
 /// DataFusion's physical rules, with Pondra's placed where they work best.
@@ -2289,9 +2289,11 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
     rules.insert(sanity + 1, looked(Arc::new(crate::true_orders::TrueOrders))); // (after the rules that make steps anew: a GROUP BY takes its rows by this)
     rules.push(Arc::new(crate::held::HeldValues)); // (after the exchanges: its pair goes around the aggregate, above them)
+    rules.push(Arc::new(crate::windows_by_batch::WindowsByBatch)); // (before the counting pair: its windows hold a few rows, and the pair is for DataFusion's)
     rules.push(Arc::new(crate::held::Windows)); // (last: nothing after it moves a window)
     rules.push(looked(Arc::new(crate::few_groups::FewGroups::default()))); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)
     rules.push(looked(Arc::new(crate::nans::NanBounds))); // (every filter, a dynamic one too, is in its scan)
+    rules.push(Arc::new(crate::packed_sort::PackedSorts)); // (last of those that know a sort by its type)
     rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
