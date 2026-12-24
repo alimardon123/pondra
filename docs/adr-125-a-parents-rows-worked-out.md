@@ -1,0 +1,23 @@
+# ADR-125: what a statement makes of a parent's few rows
+
+**Date:** 2026-12-24 · **Status:** built · **Builds on:** ADR-118 (rows by another column), invariant 200 (a view's plan over a flush's rows, kept)
+
+## Context
+
+A bill's total, `SELECT sum(amount) FROM lines WHERE bill = 7`, was planned from its text each time: 14 ms in a shop's transactions where Postgres 16 takes 0.12, though its ten rows are found in 0.3 (ADR-118). A sum, a count by status and the
+dearest three lines of an order are what an application asks beside the rows themselves.
+
+## Decision
+
+1. **The rows are found, and the rest of the statement is run over them** (`serve::worked`). The rest is the statement without its WHERE. It is planned once, over rows of the columns it reads, and its plan is kept and run again over each statement's own
+   rows, as a view's is over a flush's (`fresh::run_in`), in a cache of its own on the lake's line: 512 texts and 32 MB at most.
+2. **It takes what its rows alone decide**: sums, counts, averages, least and greatest, DISTINCT, GROUP BY, HAVING, FILTER, CASE, casts, arithmetic and 24 functions named in the code. A function that isn't among them, a window, a subquery, a
+   `*` beside a sum, a parameter outside the WHERE, and a session with settings or a time zone of its own are a plan's.
+3. **It looks only where few rows are to be expected** (`by_column::few`): a table of up to 1 million rows in files, of which the columns' sketches say that 1,000 or fewer hold the values asked for. A big table's sum is a plan's from the start, which shares it among the cores.
+4. **What goes wrong is the plan's to say.** An error in the rest gives up the answer, and the whole statement is planned, so a refusal reads as it always did.
+
+## Consequences
+
+NUMBERS
+- Tests: `a_point_by_another_column_answers_what_the_plan_answers` (each against the planned one's, columns and types too, through the log, one file, several and files alone), `tests/forms/worked_out.slt` (Postgres 16's answers), and 150
+  seconds a seed of random reads and changes, half of the reads worked out, a third of them in transactions, beside Postgres 16.

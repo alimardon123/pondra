@@ -383,3 +383,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    by another column in a transaction that wrote the table is the lake's rows less every key the transaction changed, and its own that meet
    the WHERE (`txn::met_here`). `a_change_by_another_column_changes_what_the_planned_one_does`,
    `a_point_by_another_column_is_the_plans_for_a_capped_filtered_or_changing_reader`, `tests/forms/change_by_column.slt`.
+586. **What is worked out over the rows found is what a plan of the whole statement answers** (`serve::worked`, ADR-125): the rows are
+   567's, every one that meets the WHERE, and the rest of the statement runs over them in the types a scan gives them. Its plan is kept by its
+   text, so it takes nothing that a session, a user or a moment changes: the functions of `KNOWN` alone, no parameter outside the
+   WHERE, and only a session in the lake's own settings and UTC. Each run starts every step anew (`fresh::renew`: the first rows of a sort
+   keep a bound, which would drop another parent's rows). What goes wrong in it is planned whole.
+   `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/worked_out.slt`.

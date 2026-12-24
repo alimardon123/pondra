@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) mod by_column;
 pub(crate) mod joined;
+pub(crate) mod worked;
 pub(crate) use by_column::Rest;
 
 /// Decoded blocks and the rows lookups found in blocks too big to keep whole, in one budget (least recently used out past
@@ -685,27 +686,30 @@ impl Point {
     }
 }
 
-/// What `worked_out` keeps of a statement answered without a plan: a point's, or a join by key's (`joined`).
+/// What `worked_out` keeps of a statement answered without a plan of its own: a point's, a join by key's (`joined`), or one worked out
+/// over a point's rows (`worked`), whose columns are known as it runs (`plan` gives none).
 #[derive(Clone)]
 pub enum Plan {
     Point(Arc<Point>),
     Joined(Arc<joined::Joined>),
+    Worked(Arc<worked::Worked>),
 }
 
 impl Plan {
-    /// The point, or a join's first table's.
+    /// The point, a join's first table's, or that of the rows a statement is worked out over.
     pub fn first(&self) -> &Point {
         match self {
             Plan::Point(p) => p,
             Plan::Joined(j) => &j.first,
+            Plan::Worked(w) => &w.rows,
         }
     }
 
     /// The tables it reads.
     pub fn tables(&self) -> Vec<String> {
         match self {
-            Plan::Point(p) => vec![p.table.clone()],
             Plan::Joined(j) => j.tables().cloned().collect(),
+            _ => vec![self.first().table.clone()],
         }
     }
 
@@ -714,6 +718,7 @@ impl Plan {
         match self {
             Plan::Point(p) => Plan::Point(Arc::new(Point { asked, ..p.as_ref().clone() })),
             Plan::Joined(j) => Plan::Joined(Arc::new(j.with_asked(asked))),
+            Plan::Worked(w) => Plan::Worked(Arc::new(w.with(asked))),
         }
     }
 
@@ -722,22 +727,23 @@ impl Plan {
         match self {
             Plan::Point(p) => p.bytes(),
             Plan::Joined(j) => j.bytes(),
+            Plan::Worked(w) => w.bytes(),
         }
     }
 
     /// Its answer's columns.
     pub fn schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> {
         match self {
-            Plan::Point(p) => p.schema(),
             Plan::Joined(j) => Ok(j.schema()),
+            _ => self.first().schema(),
         }
     }
 
     /// What its columns are to the Postgres door, as `scope` reads its tables (`Point::shape`).
     pub fn shape(&self, scope: &crate::rights::Scope) -> crate::pg_types::Shape {
         match self {
-            Plan::Point(p) => p.shape(scope),
             Plan::Joined(j) => j.shape(scope),
+            _ => self.first().shape(scope),
         }
     }
 
@@ -747,8 +753,8 @@ impl Plan {
     /// Whether `scope` may read all of it: each table's key and the columns it names (`point`).
     pub fn readable(&self, scope: &crate::rights::Scope) -> bool {
         match self {
-            Plan::Point(p) => p.readable(scope),
             Plan::Joined(j) => j.readable(scope),
+            _ => self.first().readable(scope),
         }
     }
 }
@@ -766,9 +772,14 @@ pub async fn point(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Resu
     })
 }
 
-/// `sql` as a statement answered without a plan (`Plan`: a point, or a join by key), if the request being served may read all
-/// of it (`Plan::readable`). Worked out as `point` says.
+/// `sql` as a statement answered without a plan whose columns are known before it runs (`Plan`: a point, or a join by key), if the
+/// request being served may read all of it (`Plan::readable`). Worked out as `point` says.
 pub async fn plan(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Plan>> {
+    Ok(found(lake, sql, scope).await?.filter(|p| !matches!(p, Plan::Worked(_))))
+}
+
+/// `plan`, or a statement worked out over a point's rows (`worked`).
+pub(crate) async fn found(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Plan>> {
     Ok(worked_out(lake, sql).await?.filter(|p| p.readable(scope)))
 }
 
@@ -870,8 +881,8 @@ impl crate::lake_state::LakeState for TailKeys {
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self.0.clone()) }
 }
 
-/// `sql` as a statement answered without a plan, if it is one: a point (`point_read`), or a join by key (`joined::of`). Nothing but
-/// these parts: the statement must print back as exactly them.
+/// `sql` as a statement answered without a plan, if it is one: a point (`point_read`), a join by key (`joined::of`), or one worked out over
+/// a point's rows (`worked`). Nothing but these parts: the statement must print back as exactly them.
 pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     use datafusion::sql::sqlparser::ast::*;
     let head = sql.trim_start();
@@ -890,12 +901,19 @@ pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     let paged = q.limit_clause.as_ref().map(|l| l.to_string()).unwrap_or_default();
     let sorted = q.order_by.as_ref().map(|o| format!(" {o}")).unwrap_or_default();
     let tables = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
-    if stmt.to_string() != format!("SELECT {items} FROM {tables} WHERE {filter}{sorted}{paged}") {
+    let printed = stmt.to_string();
+    let bare = printed == format!("SELECT {items} FROM {tables} WHERE {filter}{sorted}{paged}");
+    let alone = from.joins.is_empty() && more.is_empty();
+    let distinct = s.distinct.as_ref().map(|d| format!("{d} ")).unwrap_or_default();
+    let grouped = match &s.group_by { GroupByExpr::Expressions(by, _) if by.is_empty() => String::new(), by => format!(" {by}") };
+    let having = s.having.as_ref().map(|h| format!(" HAVING {h}")).unwrap_or_default();
+    if !bare && !(alone && printed == format!("SELECT {distinct}{items} FROM {tables} WHERE {filter}{grouped}{having}{sorted}{paged}")) {
         return Ok(None);
     }
     let Some(read) = read_of(lake, &from.relation).await? else { return Ok(None) };
-    if from.joins.is_empty() && more.is_empty() {
-        return Ok(point_read(read, q, s, filter).map(|p| Plan::Point(Arc::new(p))));
+    if alone {
+        let point = if bare { point_read(read.clone(), q, s, filter).map(|p| Plan::Point(Arc::new(p))) } else { None };
+        return Ok(point.or_else(|| worked::Worked::of(read, &stmt, filter).map(|w| Plan::Worked(Arc::new(w)))));
     }
     // (a join reads its tables one after another: the catalog's version tells whether any changed meanwhile, `unplanned`)
     if lake.cat.version().is_none() {

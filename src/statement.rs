@@ -709,12 +709,13 @@ pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &cra
     }
     for _ in 0..2 {
         let at = lake.cat.version(); // (before the plan: a table changed since its entry was read is seen, `joined`)
-        let Some(plan) = crate::serve::plan(lake, sql, scope).await? else { return Ok(None) };
+        let Some(plan) = crate::serve::found(lake, sql, scope).await? else { return Ok(None) };
         if plan.tables().iter().any(|t| scope.filtered(t)) || (plan.first().unsure() && crate::set::any()) {
             return Ok(None);
         }
         match (plan, at) {
-            (Plan::Point(p), _) => return by_column(lake, &p, params).await,
+            (Plan::Point(p), _) => return by_column(lake, &p, params, false).await,
+            (Plan::Worked(w), _) => return worked(lake, &w, params).await,
             (Plan::Joined(j), Some(at)) => match joined(lake, &j, params, at).await? {
                 Tried::Changed => {}
                 Tried::Answer(rows) => return Ok(rows),
@@ -725,13 +726,28 @@ pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &cra
     Ok(None)
 }
 
-/// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at.
-async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &crate::engine::Params) -> Result<Option<RecordBatch>> {
+/// A statement worked out over the rows of a point by another column (`serve::worked`), in a session in the lake's own settings.
+async fn worked(lake: &crate::store::Lake, w: &crate::serve::worked::Worked, params: &crate::engine::Params) -> Result<Option<RecordBatch>> {
+    if crate::set::any() || crate::set::clock().is_some() {
+        return Ok(None);
+    }
+    match by_column(lake, &w.rows, params, true).await? {
+        Some(rows) => w.over(lake, rows).await,
+        None => Ok(None),
+    }
+}
+
+/// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at. `few`: only where it
+/// pays to look for them first (`by_column::few`).
+async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &crate::engine::Params, few: bool) -> Result<Option<RecordBatch>> {
     if !p.by_column() {
         return Ok(None);
     }
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
+    if few && !crate::serve::by_column::few(&p.meta, &checks) {
+        return Ok(None);
+    }
     let (upto, rows) = match read_point(lake, &p.table).await? {
         Some(upto) => (upto, crate::serve::by_column::rows(lake, p, &checks, cut, upto, None).await?),
         None => match crate::txn::met_here(lake, p, &checks, cut).await? {
@@ -1253,7 +1269,7 @@ fn empty() -> datafusion::arrow::datatypes::SchemaRef { Arc::new(datafusion::arr
 async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, params: &crate::engine::Params, files: bool, scope: &crate::rights::Scope, takes: Takes<'_>) -> Result<(Option<Bytes>, Option<crate::answer::Answer>)> {
     let batches = if let Some(rows) = unplanned(&app.lake, &front.text, params, scope).await? {
         crate::metrics::add(&app.lake.node.metrics.begun, 1);
-        vec![rows]
+        match &front.headings { Some(h) => h.on(vec![rows]), None => vec![rows] } // (headed as it was written, where the front wrote its text)
     } else {
         // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
         // EXPLAIN's is collected)

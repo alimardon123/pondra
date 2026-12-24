@@ -62,6 +62,16 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
     Ok(Some(answer.slice(skip, most.unwrap_or(usize::MAX).min(answer.num_rows() - skip))))
 }
 
+/// Does it pay to look for the rows of `meta`'s table that meet `checks` before a plan reads them (`worked`)? A plan shares a big table among the
+/// cores, and is right for many rows: so where few are looked through, and, by how many values each column asked holds, few are found.
+pub(crate) fn few(meta: &TableMeta, checks: &[Check]) -> bool {
+    const THROUGH: u64 = 1 << 20;
+    let rows: u64 = meta.files.iter().map(|f| f.rows).sum();
+    let held = |c: &str| meta.sketch.get(c).and_then(|s| pondra_catalog::sketch::estimate(s)).map(|n| n.max(1) as f64);
+    let share = |c: &Check| match c { Check::Any(c, values) => held(c).map(|n| (values.len() as f64 / n).min(1.0)), _ => None };
+    rows <= THROUGH && rows as f64 * checks.iter().filter_map(share).product::<f64>() <= MOST as f64 / 2.0
+}
+
 /// What makes of a table's rows found those that a transaction reads (`rows`).
 pub(crate) type Over<'a> = &'a (dyn Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync);
 

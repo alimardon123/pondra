@@ -522,6 +522,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // facts; each is charged to the lake's line as it is made, `Lake::state`)
         lake.state::<crate::serve::PointPlans>()?;
         lake.state::<crate::serve::PointForms>()?;
+        lake.state::<crate::serve::worked::Rests>()?;
         lake.state::<crate::forms::Forms>()?;
         lake.state::<crate::serve::TailKeys>()?;
         lake.state::<crate::pages::Pages>()?;
@@ -2982,6 +2983,22 @@ mod tests {
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND name <> 'a' ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND flag <> true ORDER BY id"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND amount > -5 AND amount < 1000000000000 ORDER BY id"), true),
+                    // (worked out over the rows found, `serve::worked`)
+                    (format!("SELECT sum(amount) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT sum(amount), count(*), count(amount), avg(amount), min(amount), max(amount) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT sum(amount), count(*), max(at), min(name) FROM {t} WHERE customer = 999"), true),
+                    (format!("SELECT coalesce(sum(amount), 0) AS total FROM {t} WHERE customer = 77 AND amount > 10"), true),
+                    (format!("SELECT flag, count(*) AS n FROM {t} WHERE customer = 77 GROUP BY flag ORDER BY flag NULLS FIRST"), true),
+                    (format!("SELECT customer, name, sum(amount) FROM {t} WHERE customer IN (5, 77) GROUP BY customer, name HAVING count(*) > 0 ORDER BY 1, 2 NULLS LAST"), true),
+                    (format!("SELECT DISTINCT name FROM {t} WHERE customer = 77 ORDER BY name"), true),
+                    (format!("SELECT count(DISTINCT name), count(*) * 2 FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT id, amount * 2 AS twice, upper(name), at FROM {t} WHERE customer = 77 ORDER BY twice DESC, id LIMIT 3"), true),
+                    (format!("SELECT CASE WHEN amount > 20 THEN 'big' ELSE name END AS size, max(at) FROM {t} WHERE customer = 77 GROUP BY 1 ORDER BY 1 LIMIT 2"), true),
+                    (format!("SELECT sum(amount) FILTER (WHERE flag) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT max(at), min(at), bool_or(flag), max(name) FROM {t} WHERE customer = 77"), true),
+                    (format!("SELECT round(avg(amount), 2), amount::text FROM {t} WHERE customer = 77 GROUP BY amount ORDER BY amount"), true),
+                    (format!("SELECT customer FROM {t} WHERE customer = 77 AND id > 2 GROUP BY customer"), true),
+                    (format!("SELECT sum(o2.amount) FROM {t} o2 WHERE o2.customer = 77"), true),
                 ]
             };
             let tables = ["o", "oc"];
@@ -3008,7 +3025,7 @@ mod tests {
                             let short = crate::statement::unplanned(&app.lake, &sql, &[], &scope).await.unwrap();
                             assert_eq!(short.is_some(), expect, "{stage}: {sql}: answered by the point");
                             let Some(short) = short else { continue };
-                            let planned = app.query(&sql, Some("0"), &scope).await.unwrap();
+                            let planned = crate::app::answering(crate::headings::written(&sql), app.query(&sql, Some("0"), &scope)).await.unwrap();
                             assert_same(stage, &sql, &short, &planned);
                         }
                     }
