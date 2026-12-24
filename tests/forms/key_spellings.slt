@@ -1,0 +1,308 @@
+# One row read, changed and deleted by its key, as applications' libraries spell it: each column after its table's name or an
+# alias, in quotes, a list of one, a LIMIT, a cast to the key's own kind, and Prisma's 1=1. Each answers as the plain spelling.
+
+statement ok
+CREATE TABLE ks (id BIGINT PRIMARY KEY, a TEXT, c INT)
+
+statement ok
+INSERT INTO ks VALUES (1, 'one', 10), (2, 'two', 20), (3, 'three', 30), (4, 'four', 40), (5, 'five', 50), (6, 'six', 60), (7, 'seven', 70)
+
+query ITI
+SELECT "ks"."id", "ks"."a", "ks"."c" FROM "ks" WHERE "ks"."id" = 2 LIMIT 21
+----
+2 two 20
+
+query ITI
+SELECT "ks".* FROM "ks" WHERE "ks"."id" = 2 LIMIT 1
+----
+2 two 20
+
+query TI
+select k1_0.a, k1_0.c from ks k1_0 where k1_0.id = 3
+----
+three 30
+
+query TI
+SELECT k.a AS name, k.c AS n FROM ks AS k WHERE (k.id = 3)
+----
+three 30
+
+query T
+SELECT ks.a FROM ks WHERE ks.id = 3::INTEGER
+----
+three
+
+query T
+SELECT a FROM ks WHERE id = CAST('3' AS BIGINT)
+----
+three
+
+query T
+SELECT a FROM ks WHERE id IN (4)
+----
+four
+
+query T
+SELECT a FROM ks WHERE ID = 4 LIMIT 1 OFFSET 0
+----
+four
+
+query T
+SELECT "public"."ks"."a" FROM "public"."ks" WHERE ("public"."ks"."id" = 4 AND 1=1) LIMIT 1 OFFSET 0
+----
+four
+
+# (DuckDB's: a star without a column, and with one worked out)
+query II
+SELECT * EXCLUDE (a) FROM ks WHERE id = 2
+----
+2 20
+
+query ITI
+SELECT * REPLACE (c + 1 AS c) FROM ks WHERE id = 2
+----
+2 two 21
+
+# A page that leaves the row out, a condition that never holds, and a key no row has.
+query T
+SELECT a FROM ks WHERE id = 4 LIMIT 0
+----
+
+query T
+SELECT a FROM ks WHERE id = 4 LIMIT 1 OFFSET 1
+----
+
+query T
+SELECT a FROM ks WHERE id = 4 AND 1=2
+----
+
+query T
+SELECT ks.a FROM ks WHERE ks.id = 40 LIMIT 1
+----
+
+query T
+SELECT a FROM ks WHERE id = 4 LIMIT NULL
+----
+four
+
+# A cast that can't hold its value is refused, as it is in any other query.
+statement error
+SELECT a FROM ks WHERE id = 70000::SMALLINT
+
+statement error
+SELECT a FROM ks WHERE id = CAST('x' AS INTEGER)
+
+# A name that is not the table's, or that its alias hides, is no column; nor is one in quotes of another case.
+statement error
+SELECT a FROM ks WHERE other.id = 4
+
+statement error
+SELECT ks.a FROM ks k WHERE k.id = 4
+
+statement error
+SELECT a FROM ks k WHERE ks.id = 4
+
+statement error
+SELECT a FROM ks WHERE "ID" = 4
+
+statement ok
+UPDATE "ks" SET "a" = 'TWO' WHERE "ks"."id" = 2
+
+statement ok
+UPDATE ks SET a = 'THREE'::VARCHAR WHERE ks.id = 3::INTEGER
+
+statement ok
+UPDATE ks AS k SET c = k.c + 1 WHERE (k.id = 4 AND 1=1)
+
+query IT
+UPDATE "public"."ks" SET "a" = 'FIVE' WHERE ("public"."ks"."id" = 5 AND 1=1) RETURNING "public"."ks"."id", "public"."ks"."a"
+----
+5 FIVE
+
+statement error
+UPDATE ks SET a = 'x' WHERE other.id = 5
+
+# What a SET reads of the row, each column after the table's name: Django's F('c') + 1, Rails's counter, Prisma's increment.
+statement ok
+UPDATE "ks" SET "c" = ("ks"."c" + 1) WHERE "ks"."id" = 1
+
+statement ok
+UPDATE "ks" SET "c" = COALESCE("ks"."c", 0) + 1, "a" = "ks"."a" || '!' WHERE "ks"."id" = 1
+
+statement ok
+UPDATE "public"."ks" SET "c" = ("public"."ks"."c" + 1) WHERE ("public"."ks"."id" = 1 AND 1=1)
+
+statement error
+UPDATE ks SET c = other.c + 1 WHERE id = 1
+
+query TI
+SELECT a, c FROM ks WHERE id = 1
+----
+one! 13
+
+statement ok
+DELETE FROM "ks" WHERE "ks"."id" IN (6)
+
+statement ok
+DELETE FROM ks WHERE ks.id = 7::INTEGER
+
+query ITI
+SELECT * FROM ks ORDER BY id
+----
+1 one! 13
+2 TWO 20
+3 THREE 30
+4 four 41
+5 FIVE 50
+
+# The same in a transaction, which reads its own changes.
+statement ok
+BEGIN
+
+statement ok
+UPDATE "ks" SET "c" = "ks"."c" * 2 WHERE "ks"."id" = 2
+
+query ITI
+SELECT "ks"."id", "ks"."a", "ks"."c" FROM "ks" WHERE "ks"."id" = 2 LIMIT 21
+----
+2 TWO 40
+
+statement ok
+DELETE FROM "ks" WHERE "ks"."id" IN (3)
+
+query T
+SELECT ks.a FROM ks WHERE ks.id = 3 LIMIT 1
+----
+
+statement ok
+ROLLBACK
+
+query TI
+SELECT ks.a, ks.c FROM ks WHERE ks.id = 3 LIMIT 1
+----
+THREE 30
+
+# A key of two columns, one of uuids and one of text of a length.
+statement ok
+CREATE TABLE kt (a INT, b VARCHAR(20), v INT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO kt VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30)
+
+query I
+SELECT "kt"."v" FROM "kt" WHERE ("kt"."a" = 1 AND "kt"."b" = 'y') LIMIT 21
+----
+20
+
+query I
+SELECT kt.v FROM kt WHERE kt.a = 2::INTEGER AND kt.b = 'x'::VARCHAR
+----
+30
+
+statement ok
+UPDATE "kt" SET "v" = 21 WHERE ("kt"."a" = 1 AND "kt"."b" = 'y')
+
+query II
+SELECT kt.a, kt.v FROM kt WHERE kt.a = 1 AND kt.b IN ('y')
+----
+1 21
+
+statement ok
+CREATE TABLE ku (u UUID PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO ku VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 1), ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', 2)
+
+query I
+SELECT "ku"."v" FROM "ku" WHERE "ku"."u" = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12'::uuid LIMIT 21
+----
+2
+
+statement error
+SELECT v FROM ku WHERE u = 'junk'::uuid
+
+statement ok
+DELETE FROM "ku" WHERE "ku"."u" IN ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)
+
+query I
+SELECT v FROM ku
+----
+2
+
+# The time a SET takes is its statement's start, one for every column.
+statement ok
+CREATE TABLE kn (id INT PRIMARY KEY, a TIMESTAMPTZ, b TIMESTAMPTZ, c TIMESTAMP, d DATE, e TEXT, n INT)
+
+statement ok
+INSERT INTO kn VALUES (1), (2)
+
+statement ok
+UPDATE kn SET a = now(), b = CURRENT_TIMESTAMP, c = now(), d = CURRENT_DATE, e = now()::text, n = COALESCE(kn.n, 5) WHERE kn.id = 1
+
+query TTTTTI
+SELECT a = b, a::timestamp = c, a::date = d, e::timestamptz = a, a > '2026-01-01 00:00:00+00' AND a <= now(), n FROM kn WHERE id = 1
+----
+true true true true true 5
+
+statement ok
+UPDATE kn SET a = b WHERE id = 2
+
+query TT
+SELECT a, b FROM kn WHERE id = 2
+----
+NULL NULL
+
+statement ok
+DROP TABLE kn
+
+# The same of a table in a schema, and an upsert of one row there.
+statement ok
+CREATE SCHEMA shop
+
+statement ok
+CREATE TABLE shop.kv (id INT PRIMARY KEY, c INT, "Name" TEXT)
+
+statement ok
+INSERT INTO shop.kv VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three')
+
+statement error
+INSERT INTO shop.kv VALUES (3, 31, 'again')
+
+query IT
+SELECT kv.c, shop.kv."Name" FROM shop.kv WHERE kv.id = 2 LIMIT 1
+----
+20 two
+
+statement ok
+UPDATE "shop"."kv" SET "c" = "kv"."c" + 1, "Name" = "shop"."kv"."Name" || '!' WHERE "shop"."kv"."id" = 2
+
+statement ok
+INSERT INTO shop.kv AS k VALUES (2, 5, 'x'), (9, 90, 'nine') ON CONFLICT (id) DO UPDATE SET c = k.c + excluded.c
+
+statement ok
+INSERT INTO shop.kv VALUES (2, 5, 'x') ON CONFLICT (id) DO UPDATE SET c = kv.c + excluded.c
+
+statement ok
+DELETE FROM shop.kv WHERE kv.id = 3
+
+query IIT
+SELECT * FROM shop.kv ORDER BY id
+----
+1 10 one
+2 31 two!
+9 90 nine
+
+statement ok
+DROP TABLE shop.kv
+
+statement ok
+DROP SCHEMA shop
+
+statement ok
+DROP TABLE ks
+
+statement ok
+DROP TABLE kt
+
+statement ok
+DROP TABLE ku

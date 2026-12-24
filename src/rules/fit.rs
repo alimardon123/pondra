@@ -144,15 +144,15 @@ pub fn fit_with(target: &SchemaRef, all: &RecordBatch) -> Result<(RecordBatch, V
 pub fn evaluate(base: &SessionContext, rows: &RecordBatch, expr: &str) -> Result<Option<ArrayRef>> {
     use datafusion::common::DFSchema;
     let schema = DFSchema::try_from(rows.schema().as_ref().clone())?;
-    evaluate_in(base, rows, &schema, expr)
+    evaluate_in(base, rows, &schema, expr, chrono::Utc::now())
 }
 
 /// `expr` over `rows`, whose columns `schema` names: qualified names among them (`t.v` and `excluded.v` for an upsert's
 /// old and proposed row, one batch of both), so the same name may be in it twice. It is analyzed as a query's expression
 /// is (`analyzed`), unless the analyzer's rules can't change it (`optimize::analyzed_alone`), so it answers what SQL answers:
-/// a cast of a fraction to an integer rounds (invariant 293). None if it doesn't plan over them (an unqualified name the
-/// schema holds twice is ambiguous, and SQL works it out instead).
-pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusion::common::DFSchema, expr: &str) -> Result<Option<ArrayRef>> {
+/// a cast of a fraction to an integer rounds (invariant 293). `at` is its statement's start, which `now()` is. None if it doesn't
+/// plan over them (an unqualified name the schema holds twice is ambiguous, and SQL works it out instead).
+pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusion::common::DFSchema, expr: &str, at: chrono::DateTime<chrono::Utc>) -> Result<Option<ArrayRef>> {
     let Ok(e) = base.parse_sql_expr(expr, schema) else { return Ok(None) };
     let Ok(e) = (match crate::optimize::analyzed_alone(&e, schema) {
         true => Ok(e),
@@ -160,10 +160,22 @@ pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusio
     }) else {
         return Ok(None);
     };
+    // (some functions run only as what the optimizer's simplifier makes of them: `now()` its literal, COALESCE its CASE)
+    let calls = crate::optimize::any_in(&e, &mut |x| matches!(x, datafusion::logical_expr::Expr::ScalarFunction(_)));
+    let Ok(e) = (if calls { simplified(base, e, &Arc::new(schema.clone()), at) } else { Ok(e) }) else { return Ok(None) };
     // (a float IN list's zero, a CASE's and NULLIF's, as a query's plan has them: `ZerosIn`, 11-06 audit M5)
     let Ok(e) = crate::zeros_in::alone(e, schema) else { return Ok(None) };
     let Ok(phys) = crate::checked::physical(&*base.state_ref().read(), e, schema) else { return Ok(None) };
     Ok(Some(phys.evaluate(rows)?.into_array(rows.num_rows())?))
+}
+
+/// `e` over `schema` as a query's optimizer simplifies it, for a statement that started `at`: `now()` a literal, every function
+/// it writes as another expression (COALESCE) as that.
+fn simplified(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: &Arc<datafusion::common::DFSchema>, at: chrono::DateTime<chrono::Utc>) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
+    use datafusion::logical_expr::simplify::SimplifyContext;
+    use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+    let options = Arc::clone(base.state_ref().read().config_options());
+    ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::clone(schema)).with_config_options(options).with_query_execution_start_time(Some(at)).build()).simplify(e)
 }
 
 /// `expr`, an expression of no column (a DEFAULT), parsed and analyzed as a query's projection is (`analyzed`): what
@@ -183,12 +195,8 @@ pub fn values_of(base: &SessionContext, e: datafusion::logical_expr::Expr, n: us
     use datafusion::arrow::datatypes::Schema;
     use datafusion::arrow::record_batch::RecordBatchOptions;
     use datafusion::common::DFSchema;
-    use datafusion::logical_expr::simplify::SimplifyContext;
-    use datafusion::optimizer::simplify_expressions::ExprSimplifier;
     let schema = Arc::new(DFSchema::empty());
-    let options = Arc::new(datafusion::config::ConfigOptions::clone(base.state_ref().read().config_options()));
-    let now = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).with_config_options(options).with_query_execution_start_time(Some(at.unwrap_or_else(chrono::Utc::now))).build());
-    let Ok(e) = now.simplify(e) else { return Ok(None) };
+    let Ok(e) = simplified(base, e, &schema, at.unwrap_or_else(chrono::Utc::now)) else { return Ok(None) };
     let Ok(e) = crate::zeros_in::alone(e, &schema) else { return Ok(None) };
     let Ok(phys) = crate::checked::physical(&*base.state_ref().read(), e, &schema) else { return Ok(None) };
     let rows = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?;

@@ -7471,9 +7471,9 @@ async fn current(lake: &Lake, table: &str, meta: &TableMeta, key: &[String], sna
 }
 
 /// A table a point change works one key's row out for (`point_change`, `change::Merge::point_upsert`): keyed, with no merge, no
-/// order, no renamed or dropped column (`mapped`), and a plain name (no dot, no quotes).
+/// order, no renamed or dropped column (`mapped`), and a name without quotes.
 pub(crate) fn point_table(name: &str, stored: &TableMeta) -> bool {
-    !stored.key.is_empty() && stored.merge.is_empty() && stored.order.is_none() && !stored.mapped() && !name.contains('.') && !name.contains('"')
+    !stored.key.is_empty() && stored.merge.is_empty() && stored.order.is_none() && !stored.mapped() && !name.contains('"')
 }
 
 /// The key that `stmt`, an UPDATE or a DELETE of a keyed table, changes the one row of (its `WHERE` is `<key> = <value> [AND …]`), as
@@ -7492,7 +7492,7 @@ pub(crate) fn point_change<'a>(name: &str, stored: &TableMeta, stmt: &'a Stmt, s
     if !point_table(name, stored) || !set.unwrap_or_default().iter().all(|(c, _)| sql(c)) || !scope.reads_all(name) || scope.filtered(name) {
         return None;
     }
-    Some((key_text(stored, &crate::serve::key_where(stored, cond)?).ok()?, set))
+    Some((key_text(stored, &crate::serve::key_where(stored, name, cond)?).ok()?, set))
 }
 
 /// A key's values named as the locks and the commit's check name them: each value cast to its column's type, then to text
@@ -7527,34 +7527,28 @@ pub(crate) async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &
         Current::Changed => return Err(conflict(name)),
     };
     let Some(set_to) = set_to else { return Ok(Some((vec![row], vec![]))) };
-    let both = match excluded {
+    // (what a SET reads: the row, its columns bare or after the table's name; an upsert's, the proposed row's too)
+    let (rows, schema) = match excluded {
         Some((alias, proposed)) => {
             let proposed = proposed.clone().with_schema(crate::column_types::typed(proposed.schema(), |n| meta.held_of(n)))?; // (marked as the table's columns are)
-            Some(joined(alias, &row, &proposed)?)
+            joined(alias, &row, &proposed)?
         }
-        None => None,
+        None => {
+            let (of, table) = crate::text::split(name);
+            (row.clone(), datafusion::common::DFSchema::try_from_qualified_schema(datafusion::common::TableReference::partial(of, table), row.schema().as_ref())?)
+        }
     };
     let zone = crate::set::clock(); // (None in UTC, whose values are worked out here as SQL would)
+    let started = chrono::Utc::now(); // (one `now()` for every column it sets)
     let mut new = row.clone();
     for (c, e) in set_to {
-        // (a value that won't evaluate here goes the planned way, which says what is wrong: `rules::fit::evaluate` errs on an
-        // unsimplified `now()`, which a default may be)
+        // (a value that won't evaluate here goes the planned way, which works it out or says what is wrong)
         let expr = crate::rules::rows::value(meta, c, e);
         // (in another zone, one that may read the session's clock goes the planned way too: `defaults::base` is in UTC)
-        if zone.is_some() {
-            let schema = match &both {
-                Some((_, schema)) => schema.clone(),
-                None => datafusion::common::DFSchema::try_from(row.schema().as_ref().clone())?,
-            };
-            if !crate::defaults::base().parse_sql_expr(&expr, &schema).is_ok_and(|e| crate::zones::reads_no_clock(&e, &schema)) {
-                return Ok(None);
-            }
+        if zone.is_some() && !crate::defaults::base().parse_sql_expr(&expr, &schema).is_ok_and(|e| crate::zones::reads_no_clock(&e, &schema)) {
+            return Ok(None);
         }
-        let value = match &both {
-            Some((rows, schema)) => crate::rules::fit::evaluate_in(crate::defaults::base(), rows, schema, &expr).ok().flatten(),
-            None => crate::rules::fit::evaluate(crate::defaults::base(), &row, &expr).ok().flatten(),
-        };
-        let Some(v) = value else { return Ok(None) };
+        let Some(v) = crate::rules::fit::evaluate_in(crate::defaults::base(), &rows, &schema, &expr, started).ok().flatten() else { return Ok(None) };
         let f = new.schema().field_with_name(c)?.clone(); // (marked as an INET column's: its text is read as one, `fit::strict_to`)
         let v = match &zone {
             Some(zone) => crate::rules::fit::strict_from(&v, &crate::zones::given_field(v.data_type(), zone), &f)?,
@@ -7570,7 +7564,7 @@ pub(crate) async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &
 /// proposed one's by `excluded`, which is how `evaluate_in` reads a SET's `t.v` and `excluded.v`.
 fn joined(alias: &str, row: &RecordBatch, proposed: &RecordBatch) -> Result<(RecordBatch, datafusion::common::DFSchema)> {
     use datafusion::common::DFSchema;
-    let mut schema = DFSchema::try_from_qualified_schema(alias, row.schema().as_ref())?;
+    let mut schema = DFSchema::try_from_qualified_schema(datafusion::common::TableReference::bare(alias), row.schema().as_ref())?;
     schema.merge(&DFSchema::try_from_qualified_schema("excluded", proposed.schema().as_ref())?);
     let fields: Vec<_> = row.schema().fields().iter().chain(proposed.schema().fields()).cloned().collect();
     let columns: Vec<ArrayRef> = row.columns().iter().chain(proposed.columns()).cloned().collect();
@@ -7593,7 +7587,7 @@ pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Sc
     if own_in(lake, &p.table).is_some() {
         return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
     }
-    let Some(key) = p.key.iter().cloned().collect::<Option<Vec<String>>>() else { return Ok(None) };
+    let Some(key) = p.written() else { return Ok(None) };
     let Ok(key) = key_text(&p.meta, &key) else { return Ok(None) }; // (a key the text can't say: SQL answers it)
     Ok(Some((p, key)))
 }
