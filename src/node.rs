@@ -10275,6 +10275,36 @@ mod tests {
         .await
     }
 
+    /// Each statement that reads tables and writes one says in its record the version it read (`pondra.history`, `pondra.lineage`):
+    /// a commit there when it began or since, so `t AT (VERSION => n)` shows what it read.
+    #[tokio::test]
+    async fn a_write_records_the_version_it_read() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE src (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO src VALUES (1, 1), (2, 2)", "CREATE TABLE to_t (id BIGINT PRIMARY KEY, v BIGINT)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            for sql in [
+                "CREATE TABLE made AS SELECT * FROM src",
+                "CREATE OR REPLACE TABLE made AS SELECT * FROM src",
+                "INSERT INTO to_t SELECT * FROM src WHERE id = 1",
+                "MERGE INTO to_t USING src ON to_t.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.v)",
+                "UPDATE to_t SET v = src.v + 1 FROM src WHERE src.id = to_t.id",
+                "DELETE FROM to_t USING src WHERE src.id = to_t.id",
+            ] {
+                let from = app.lake.visible();
+                let stmt = crate::write::parse(sql).unwrap_or_else(|| panic!("{sql}: not a statement"));
+                let (out, note) = crate::history::noted(crate::write::on_node(&app, stmt, None, &node)).await;
+                out.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                let read = note.version.unwrap_or_else(|| panic!("{sql}: no version"));
+                assert!((from..=app.lake.visible()).contains(&read), "{sql}: read {read}, begun at {from}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// The history keeps what a statement read and wrote by lasting id too (governance seam 3, step 12): its note holds the
     /// ids its reads and its write found (`history::resolved`), and `pondra.lineage` follows them, so statements before and
     /// after a rename are one edge under the name now, an id whose object is gone is none, and a row from before ids keeps
