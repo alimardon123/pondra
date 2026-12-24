@@ -79,14 +79,14 @@ impl Sent {
                 all.reserve(if all.is_empty() { (size as usize).clamp(piece.len(), BODY) } else { piece.len() });
                 all.extend_from_slice(&piece);
             } else if let Ok(reader) = &mut rows {
-                if let Err(e) = reader.push(piece) {
+                if let Err(e) = crate::machine::own_work(len, || reader.push(piece)) {
                     rows = Err(e);
                 }
             }
         }
         Ok(match (arrow, whole) {
             (true, true) => Self::Arrow(crate::sent::SentReader::whole(all.freeze())),
-            (true, false) => Self::Arrow(rows.and_then(|r| r.end())),
+            (true, false) => Self::Arrow(crate::machine::own_work(len, || rows.and_then(|r| r.end()))),
             (false, _) => Self::Json(all.freeze()),
         })
     }
@@ -709,7 +709,8 @@ impl Writer {
             Sent::Arrow(read) => {
                 let (given, batches) = read.map_err(refused)?;
                 let names: Vec<String> = given.fields().iter().map(|f| f.name().clone()).collect();
-                (crate::rules::fit::joined(&given, batches, schema).map_err(refused)?, crate::rules::left_out(&self.rules, &names))
+                let bytes = batches.iter().map(crate::answer::size).sum();
+                (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema)).map_err(refused)?, crate::rules::left_out(&self.rules, &names))
             }
             Sent::Json(text) => {
                 let batch = crate::json_rows::from_json(&text, schema).map_err(refused)?;

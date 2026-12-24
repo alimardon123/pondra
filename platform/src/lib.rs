@@ -45,7 +45,7 @@ mod built_in {
         [("x-pondra-version", "test".into()), ("x-pondra-format", "20".into())]
     }
 
-    /// The node's dial section, as the hosts fill it, for the platform's tests: the native dial and fixed headers.
+    /// The node's dial section, as the hosts fill it, for the platform's tests: the native dial and fixed headers; and jemalloc's pools.
     static DIALS: BuiltIn = BuiltIn {
         name: "platform_tests",
         requires: &[],
@@ -53,6 +53,10 @@ mod built_in {
             let dials = r.section_mut::<pondra_base::calls::Dials>();
             dials.native = Some(crate::dial::native);
             dials.who = Some(who);
+            #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))]
+            {
+                r.section_mut::<pondra_base::machine::Allocator>().pool = Some(crate::jemalloc::pool);
+            }
         },
     };
 }

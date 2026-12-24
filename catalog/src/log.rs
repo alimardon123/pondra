@@ -1019,7 +1019,7 @@ async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Pa
             let bytes = if b.num_rows() > 0 { encode_ipc(&[logged(&b, small)?])? } else { vec![] };
             Ok((Part { rows: b.num_rows() as u64, ..part }, bytes))
         };
-        parts.into_iter().map(one).collect()
+        crate::machine::own_work(values, || parts.into_iter().map(one).collect())
     };
     match values > SLICE && !crate::machine::process().one_loop() {
         true => tokio::task::spawn_blocking(encode).await?,
@@ -2249,6 +2249,7 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     // as for a page's spill, `optimize.rs`)
     let codec = (values >= 1024 && usize::BITS == 64).then_some(codec);
     let opts = IpcWriteOptions::default().try_with_compression(codec)?.try_with_compression_level(codec.filter(|c| *c == CompressionType::ZSTD).map(|_| LEVEL))?;
+    let own = if codec == Some(CompressionType::ZSTD) { values } else { 0 }; // (the log's: a shuffle's pieces are a query's work)
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};
@@ -2274,7 +2275,7 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
                 .map(|i| {
                     let part = b.slice(i * rows / n, (i + 1) * rows / n - i * rows / n);
                     let opts = &opts;
-                    s.spawn(move || encode_slice(&part, opts))
+                    s.spawn(move || crate::machine::own_work(own, || encode_slice(&part, opts)))
                 })
                 .collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("a log slice's encoder panicked")))).collect::<Result<Vec<_>>>()

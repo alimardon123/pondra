@@ -98,20 +98,21 @@ struct Reading<'a> {
     part: crate::log::PartReader,
     of: (u64, u64),
     at: u64, // the segment's rows given so far
+    bytes: usize, // all it reads
 }
 
 impl Reading<'_> {
     /// The next slice, with its rows' system columns.
     async fn next(&mut self) -> Result<Option<RecordBatch>> {
         loop {
-            let slice = match self.rows.next() {
-                Some(b) => Some(b?),
-                None => self.part.next()?,
-            };
-            if let Some(b) = slice {
+            let slice = crate::machine::own_work(self.bytes, || {
+                let Some(b) = self.rows.next().or_else(|| self.part.next().transpose()).transpose()? else { return Ok(None) };
                 let at = self.at;
                 self.at += b.num_rows() as u64;
-                return crate::sys::derive(&b, self.of.0, at, self.of.1).map(Some);
+                crate::sys::derive(&b, self.of.0, at, self.of.1).map(Some)
+            })?;
+            if slice.is_some() {
+                return Ok(slice);
             }
             let Some((n, ts_ms, read)) = self.read.try_next().await? else { return self.part.end().map(|_| None) };
             if n != self.of.0 {
@@ -154,7 +155,7 @@ pub(crate) async fn tail_stream<'a>(lake: &'a Lake, table: &'a str, after: u64, 
         };
         anyhow::Ok((n, seg.ts_ms, read))
     });
-    let reading = Reading { read: read.buffered(ahead).boxed(), rows: Box::new(std::iter::empty()), part: Default::default(), of: (0, 0), at: 0 };
+    let reading = Reading { read: read.buffered(ahead).boxed(), rows: Box::new(std::iter::empty()), part: Default::default(), of: (0, 0), at: 0, bytes: all as usize };
     let rows = futures::stream::try_unfold(reading, |mut r| async move { anyhow::Ok(r.next().await?.map(|b| (b, r))) });
     let mut few = BatchCoalescer::new(schema.clone(), JOINED).with_biggest_coalesce_batch_size(Some(JOINED / 4));
     let joined = rows.map_ok(Some).chain(futures::stream::once(async { Ok(None) })).map(move |b| {
