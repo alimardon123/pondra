@@ -81,14 +81,6 @@ pub(crate) async fn entry(lake: &Lake, name: &str) -> Result<Option<Arc<TableMet
     }
 }
 
-/// The enforced FOREIGN KEYs of `meta` that `which` picks, NOT ENFORCED from here on, by their names: those of a table that comes back
-/// after its rows' parents were let go of (`ddl::undrop`), or without a parent (a branch of some schemas, `branch::make`), where every
-/// row that names a key would be refused.
-pub(crate) fn unheld(meta: &mut TableMeta, which: impl Fn(&Constraint) -> bool) -> Vec<String> {
-    let go = meta.constraints.iter_mut().filter(|c| c.is_link() && c.enforced && which(c));
-    go.map(|c| { (c.enforced, c.held) = (false, Default::default()); c.name.clone() }).collect()
-}
-
 /// The enforced keys that name `parent` (its entry `p`): each table's the catalog's records say, and its own to itself, which
 /// have no record. (The parent's own is last, so a key to itself is looked for after the rest.)
 async fn children(lake: &Lake, parent: &str, p: &Arc<TableMeta>) -> Result<Vec<Kept>> {

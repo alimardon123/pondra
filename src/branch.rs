@@ -790,9 +790,12 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                         meta.past_from = (!crate::tier::upsert(&meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
                     }
                 }
-                // (a key whose parent's schema isn't taken finds none of its rows here)
-                let apart = crate::links::unheld(&mut meta, |c| c.references.as_ref().is_some_and(|(parent, _)| !wanted(parent)));
-                loose.extend(apart.into_iter().map(|c| format!("{name}'s constraint {c} is NOT ENFORCED in the branch, which doesn't take the table it references")));
+                // (a FOREIGN KEY whose parent's schema isn't taken is a fact here, which no write is held to: checked, it would find none
+                // of its keys, and refuse every row that names one)
+                for c in meta.constraints.iter_mut().filter(|c| c.is_link() && c.references.as_ref().is_some_and(|(parent, _)| !wanted(parent))) {
+                    (c.enforced, c.on, c.held) = Default::default();
+                    loose.push(format!("{name}'s constraint {} is NOT ENFORCED in the branch, which doesn't take the table it references", c.name));
+                }
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
                 tiered = tiered.min(meta.tiered);

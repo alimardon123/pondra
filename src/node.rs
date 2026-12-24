@@ -22400,7 +22400,7 @@ mod tests {
     }
 
     /// A branch of some schemas holds no FOREIGN KEY whose parent it leaves behind, as every row that names one would be refused: that
-    /// key is NOT ENFORCED there, and the answer says so. One whose parent it takes, or that is the table's own, stays enforced.
+    /// key is a fact there, looked at by no write, and the answer says so. One whose parent it takes, or that is the table's own, stays.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_branch_of_some_schemas_enforces_no_key_whose_parent_it_leaves() {
         async {
@@ -22417,7 +22417,8 @@ mod tests {
                 let make = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas, data, secrets: vec![], owner: None, owner_name: None, agent: None };
                 let made = crate::branch::make(&branch, make, &crate::rights::Scope::everything()).await.unwrap();
                 let orders = branch.cat.meta(&crate::store::table_key("sales.orders")).await.unwrap().expect("its table");
-                assert_eq!(orders.links().filter(|c| c.enforced).map(|c| c.name.as_str()).collect::<Vec<_>>(), held);
+                assert_eq!(orders.links().map(|c| c.name.as_str()).collect::<Vec<_>>(), held);
+                assert_eq!((orders.constraints.len(), orders.constraints.iter().filter(|c| c.enforced).count()), (3, held.len()), "the other is kept as a fact");
                 let said = (held.len() == 2).then_some("sales.orders's constraint by_whom is NOT ENFORCED in the branch, which doesn't take the table it references");
                 assert_eq!(made["notice"].as_str(), said);
             }

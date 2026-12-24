@@ -2409,8 +2409,9 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
     }
     // (while it was gone nothing kept its rows' keys in their parents, nor its keys for those that named it: each comes back checked
     // on its own writes alone)
-    for c in crate::links::unheld(&mut d.meta, |_| true) {
-        notes.push(format!("{name}'s constraint {c} is back NOT ENFORCED: rows may name keys that went meanwhile (ALTER TABLE {name} ALTER CONSTRAINT {c} ENFORCED looks at them all, and enforces it again)"));
+    for c in d.meta.constraints.iter_mut().filter(|c| c.is_link() && c.enforced) {
+        (c.enforced, c.held) = (false, Default::default());
+        notes.push(format!("{name}'s constraint {0} is back NOT ENFORCED: rows may name keys that went meanwhile (ALTER TABLE {name} ALTER CONSTRAINT {0} ENFORCED looks at them all, and enforces it again)", c.name));
     }
     d.meta.kept_for = None;
     let mut puts = vec![];
