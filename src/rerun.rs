@@ -2207,25 +2207,72 @@ pub(crate) async fn sized(lake: &Lake, view: &str, tables: &[String], after: u64
 /// to a member of the cluster when one takes it (`views::placed`): the member works out what comes
 /// out different (`worked`), and only its commit is here (`commit_away`), so a busy view's reads and
 /// sorts leave the leader, which takes every write. Else it runs here once a slot is free (`here`).
+/// A run of first rows far behind goes there in steps (`step`), each a commit, until one reaches the commit that was the newest as it
+/// began; only that one marks the tick the view moves for.
 async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: &View, turn: &Turn) -> Result<(crate::runs::Did, Option<String>)> {
+    use crate::runs::Did;
+    let (goal, mut wrote) = (app.lake.visible(), 0);
+    loop {
+        let to = step(&app.lake, view, v, STEP_ROWS).await?;
+        let last = to.is_none_or(|to| to >= goal);
+        match run_to(app, seq, view, v, turn, to, turn.tick.filter(|_| last)).await? {
+            (Did::Wrote(n), _) if !last => wrote += n,
+            (Did::Ran, _) if !last => {}
+            (Did::Wrote(n), why) => return Ok((Did::Wrote(wrote + n), why)),
+            // (another run committed first, and the next one reads on from it)
+            (did, why) => return Ok((if wrote > 0 { Did::Wrote(wrote) } else { did }, why)),
+        }
+    }
+}
+
+/// About the most of its source's rows one step of a run of first rows takes in (`step`); a thousand in tests, so that theirs go in steps.
+const STEP_ROWS: u64 = if cfg!(test) { 1_000 } else { 2_000_000 };
+
+/// The commit up to which `view`'s next step goes, where it keeps first rows from the rows added since its last run (`Work::Top`) and
+/// there are more than `most` of them: the first by which that many came. A run holds what it reads whole, every column of it, so one far
+/// behind (a load beside it, a node's start) held as much as had come. None: all there is, as every other run goes.
+async fn step(lake: &Lake, view: &str, v: &View, most: u64) -> Result<Option<u64>> {
+    let r = v.rerun.as_ref().context("not run again")?;
+    if r.top != Some(true) || r.versions.is_some() || r.full.as_ref().is_some_and(|f| f.timed) {
+        return Ok(None);
+    }
+    let done: Option<u64> = lake.cat.get(&producer_key(&producer(crate::views::job_id(view, v)))).await?;
+    let Some(done) = done.filter(|_| !ran_before(r, done)) else { return Ok(None) };
+    if !whole(lake, std::slice::from_ref(&v.source), done, false).await? {
+        return Ok(None); // (every key worked out again: once)
+    }
+    let (mut rows, mut to, mut more) = (0, None, false);
+    for (n, s) in lake.segments_after(done).await? {
+        if s.files.get(&v.source).is_some_and(|f| !f.removed.is_empty() || !f.deleted.is_empty()) || s.rows_of(&crate::sys::deleted(&v.source)) > 0 {
+            return Ok(None); // (not only added: its keys are worked out from the table, in one go)
+        }
+        more |= to.is_some() && s.rows_of(&v.source) > 0;
+        rows += s.rows_of(&v.source);
+        to = to.or((rows >= most).then_some(n));
+    }
+    Ok(to.filter(|_| more)) // (nothing after it: all there is, so that no step finds nothing to do)
+}
+
+/// `run`, up to commit `to` (None: all there is), marking `tick`.
+async fn run_to(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: &View, turn: &Turn, to: Option<u64>, tick: Option<u64>) -> Result<(crate::runs::Did, Option<String>)> {
     let lake = &app.lake;
     let r = v.rerun.as_ref().context("not run again")?;
     let job = crate::views::job_id(view, v);
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(job))).await?;
-    let now = lake.visible();
+    let now = to.unwrap_or(lake.visible());
     if now > 0 && done.is_none_or(|d| d < now) && r.versions.is_none() {
         // (`at`: a commit after the one `now` is in, which the member's reads take in first)
         let away = crate::views::Away::rerun(view, v, lake.cat.committed(), done, now, turn.due);
         if let Some(ran) = crate::views::placed(app, &away, &v.sql, crate::views::run_bound(turn.took)).await? {
             turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
             return match ran.changed {
-                Some(c) => commit_away(lake, seq, &app.lock, view, job, r, done, now, c, &turn.waited, turn.tick).await,
+                Some(c) => commit_away(lake, seq, &app.lock, view, job, r, done, now, c, &turn.waited, tick).await,
                 None => Ok((crate::runs::Did::Nothing, None)), // (nothing it reads changed there: no commit)
             };
         }
     }
     let _slot = waiting(&turn.waited, crate::views::slot(lake)).await; // (waiting for a slot is not the run's time)
-    here(lake, seq, &app.lock, view, v, turn).await
+    here(lake, seq, &app.lock, view, v, turn, to, tick).await
 }
 
 /// The views (by their run's id) whose first rows a run kept from the change (`Work::Top`): what a test reads to know
@@ -3235,8 +3282,9 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     }
 }
 
-/// A run here (`run`).
-async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, turn: &Turn) -> Result<(crate::runs::Did, Option<String>)> {
+/// A run here (`run_to`).
+#[allow(clippy::too_many_arguments)]
+async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, turn: &Turn, to: Option<u64>, tick: Option<u64>) -> Result<(crate::runs::Did, Option<String>)> {
     let (due, waited) = (turn.due, &turn.waited);
     let r = v.rerun.as_ref().context("not run again")?;
     // (each step's time since the run began, to stderr: where a slow view's runs go)
@@ -3244,7 +3292,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
     let began_ms = crate::log::now_ms();
     let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_RERUN") { eprintln!("rerun {view}: {w} {:.3} s", t0.elapsed().as_secs_f64()) };
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(crate::views::job_id(view, v)))).await?;
-    let mut now = lake.visible();
+    let mut now = to.unwrap_or(lake.visible());
     if now == 0 {
         // (a lake with no commit yet: its first, so the run has one to be as of. The run goes on as of it: one that ended
         // here counted as run, and a view with a lag waited that long for its first, its CREATE with it)
@@ -3259,7 +3307,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
         // (each key's versions come from the commits since its last run, one by one: a timed run with none does nothing)
         let mut did = crate::runs::Did::Nothing;
         if !fresh {
-            if let Some((upto, moved)) = crate::versions::run(lake, seq, lock, view, v, r, vs, done, now, waited, turn.tick).await? {
+            if let Some((upto, moved)) = crate::versions::run(lake, seq, lock, view, v, r, vs, done, now, waited, tick).await? {
                 turn.upto.store(upto, std::sync::atomic::Ordering::Relaxed);
                 did = moved;
             }
@@ -3328,7 +3376,7 @@ async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock:
             continue;
         }
         tr("appends");
-        let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, now, waited, turn.tick).await?;
+        let did = commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, now, waited, tick).await?;
         tr("committed");
         if did != crate::runs::Did::Nothing {
             turn.job.with(|runs| runs.own.ran = Some((now, ran_ms))); // (its commit landed: the table holds this run's answer, at mark `now`)

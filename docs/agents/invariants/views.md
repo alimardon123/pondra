@@ -211,3 +211,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that moves at ticks is kept so (format 28); one moving with every commit runs whole. `node::tests`:
    `a_join_views_tick_misses_no_step`, `a_group_by_over_joins_is_kept_by_key_at_ticks`; `harness.py refreshed`: "a
    GROUP BY over tables joined on equal columns that moves at ticks is kept by key (J8 piece 2) …".
+578. **A run that goes in steps ends where one run would** (`rerun::run`, `rerun::step`, ADR-120). A view of each key's first row far
+   behind takes the rows added since in steps of about 2 million, each a commit with its mark (`done`), and ends no earlier than the
+   commit that was the newest as it began: a REFRESH waits for the last step, and only that one marks a tick. A row deleted or
+   replaced since, or its changes no longer whole: one go. `cargo test --lib first_rows_far_behind_are_taken_in_steps`
