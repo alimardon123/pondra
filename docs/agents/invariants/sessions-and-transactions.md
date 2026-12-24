@@ -97,3 +97,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    tables wait in their order (`Sequencer::pause`) while a COMMIT's rows are checked again (40001 where a door wrote one), or a
    change's, which is worked out again where a door wrote one, and it goes in next. An autocommitted write of up to `LOCK_MAX` rows
    isn't held to this (ADR-067's departures). `cargo test --lib a_row_loaded_as_a_commit_is_checked`, `paused_flushes_go_in`.
+569. **An advisory lock is held only while a session counts it** (`advisory.rs`, `advisory::Held`, `txn::advisory`, ADR-104 §6): each
+   take is an owner of its own at the leader, and dropped (the session ends, `DISCARD ALL`, an idle end, a transaction's end, an
+   unlock to none) it is let go of, so a lock outlives neither. The leader's answer waited for where a session asks. `cargo test --lib
+   a_loop_through_two_sessions_locks_is_refused`, `a_session_lock_waits_for_another_session_and_is_granted_as_it_is_let_go`;
+   `cargo test --release --lib advisory_locks_are_the_lakes_and_go_with_their_session`, `a_followers_advisory_locks_are_the_leaders_and_renewed`.
+566. **A rule a transaction adds holds for every row its COMMIT leaves** (`txn::rules_proved`, `constraints::rules_met`, ADR-104 §7): SET NOT
+   NULL, a CHECK or a UNIQUE is in no entry until COMMIT, so others' writes don't meet it. The statement looks at the rows as the
+   transaction has them; COMMIT looks at the lake's, less those it takes away, where any came since, after its writes in flight are in, and
+   its flush says it read the table, so one that comes between is sent back and looked at too. A rule is told from the lake's by the
+   stored columns it reads (`check_by_stored`, `TableMeta::held_to`), as a name may move to another. `cargo test --lib
+   a_check_kept_until_commit_meets_a_row_that_came_since`, `a_rule_rolled_back_leaves_no_trace`,
+   `a_column_that_took_anothers_name_is_the_one_a_commit_looks_at`.

@@ -90,8 +90,8 @@ impl ScalarUDFImpl for Misc {
     }
 }
 
-/// The type of `divide(a, b)`: DuckDB's common type of the two. A DOUBLE with anything is a DOUBLE, a FLOAT with the rest a
-/// FLOAT, a DECIMAL a DOUBLE; two whole numbers of one signedness are the wider, and of mixed signedness the signed one when
+/// The type of `divide(a, b)`: DuckDB's common type of the two. A DOUBLE with anything is a DOUBLE, a REAL with the rest a
+/// REAL, a DECIMAL a DOUBLE; two whole numbers of one signedness are the wider, and of mixed signedness the signed one when
 /// it is wider than the unsigned, else a BIGINT (a HUGEINT over an unsigned 64-bit, which Pondra has no type for: refused).
 fn divide_type(a: &DataType, b: &DataType) -> Result<DataType> {
     if [a, b].contains(&&DataType::Float64) {
@@ -337,7 +337,7 @@ mod tests {
         // is arrow_cast's here: this session reads SQL without the server's names for types)
         assert!(shown("SELECT divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT)) AS a, arrow_typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS t").await.unwrap().contains("| 3 | Int16 |"));
         assert!(shown("SELECT divide(CAST(7 AS SMALLINT), arrow_cast(2, 'UInt32')) AS a, arrow_typeof(divide(CAST(7 AS SMALLINT), arrow_cast(2, 'UInt32'))) AS t").await.unwrap().contains("| 3 | Int64 |"));
-        assert!(shown("SELECT divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT)) AS a, arrow_typeof(divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT))) AS t").await.unwrap().contains("| 3.5 | Float32 |"));
+        assert!(shown("SELECT divide(CAST(7 AS REAL), CAST(2 AS REAL)) AS a, arrow_typeof(divide(CAST(7 AS REAL), CAST(2 AS REAL))) AS t").await.unwrap().contains("| 3.5 | Float32 |"));
         assert!(shown("SELECT divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE)) AS a, arrow_typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS t").await.unwrap().contains("| 3.5 | Float64 |"));
         assert!(shown("SELECT divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT)) AS a, arrow_typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS t").await.unwrap().contains("| Int16 |"));
         assert!(shown("SELECT divide(CAST(NULL AS INTEGER), 0) AS a").await.unwrap().contains("|   |"));

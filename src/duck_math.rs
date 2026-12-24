@@ -112,14 +112,14 @@ impl ScalarUDFImpl for Gamma {
     }
 }
 
-/// `nextafter(x, y)`: the next float after `x` toward `y`, a FLOAT when `x` is one and `y` is a FLOAT or a whole number.
+/// `nextafter(x, y)`: the next float after `x` toward `y`, a REAL when `x` is one and `y` is a REAL or a whole number.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NextAfter(Signature);
 
 impl ScalarUDFImpl for NextAfter {
     fn name(&self) -> &str { "nextafter" }
     fn signature(&self) -> &Signature { &self.0 }
-    /// Both FLOAT where one is and the other is a FLOAT, a whole number or NULL; else both DOUBLE (a DECIMAL, a NULL and a
+    /// Both REAL where one is and the other is a REAL, a whole number or NULL; else both DOUBLE (a DECIMAL, a NULL and a
     /// text as DuckDB 2.0 takes them: `nextafter(NULL, 1.0)` is a NULL DOUBLE, `nextafter('1.5', 2)` a DOUBLE).
     fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
         if args.len() != 2 {
@@ -920,9 +920,9 @@ mod tests {
         assert_eq!(row("SELECT ceiling(2.5) = ceil(2.5), least_common_multiple(42, 57), greatest_common_divisor(12, 18), lgamma(2) = 0.0, gamma(0) = CAST('Infinity' AS DOUBLE)").await.unwrap(), ok(&["true", "798", "6", "true", "true"]));
         let gamma = row("SELECT gamma(5.5)").await.unwrap();
         assert!((gamma[0].parse::<f64>().unwrap() - 52.34277778455352).abs() < 1e-9, "{gamma:?}");
-        assert_eq!(row("SELECT nextafter(1::float, 2::float), arrow_typeof(nextafter(1::float, 2::float)), signbit(-1.5), signbit(0.5::DOUBLE), signbit(NULL::DOUBLE)").await.unwrap(), ok(&["1.0000001", "Float32", "true", "false", "NULL"]));
-        // (DuckDB 2.0: a NULL or a DECIMAL beside a number is a DOUBLE's nextafter, a FLOAT beside a whole number a FLOAT's)
-        assert_eq!(row("SELECT nextafter(NULL, 1.0), nextafter(1.0, 2.0) > 1.0, arrow_typeof(nextafter(1.5, 2)), arrow_typeof(nextafter(1::float, 0)), arrow_typeof(nextafter(1::float, NULL))").await.unwrap(), ok(&["NULL", "true", "Float64", "Float32", "Float32"]));
+        assert_eq!(row("SELECT nextafter(1::real, 2::real), arrow_typeof(nextafter(1::real, 2::real)), signbit(-1.5), signbit(0.5::DOUBLE), signbit(NULL::DOUBLE)").await.unwrap(), ok(&["1.0000001", "Float32", "true", "false", "NULL"]));
+        // (DuckDB 2.0: a NULL or a DECIMAL beside a number is a DOUBLE's nextafter, a REAL beside a whole number a REAL's)
+        assert_eq!(row("SELECT nextafter(NULL, 1.0), nextafter(1.0, 2.0) > 1.0, arrow_typeof(nextafter(1.5, 2)), arrow_typeof(nextafter(1::real, 0)), arrow_typeof(nextafter(1::real, NULL))").await.unwrap(), ok(&["NULL", "true", "Float64", "Float32", "Float32"]));
     }
 
     #[tokio::test]

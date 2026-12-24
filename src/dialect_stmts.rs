@@ -267,13 +267,11 @@ fn start(s: &[Token], first: &str) -> Option<String> {
                 Some(Token::Word(n)) => n.value.clone(),
                 _ => "name".to_string(),
             };
-            let ours = match name.to_lowercase().as_str() {
-                "uuid-ossp" => "gen_random_uuid() is built in".to_string(),
-                "pgcrypto" => "gen_random_uuid(), digest(text, 'sha256'), sha256() and md5() are built in".to_string(),
-                "plpgsql" => "a procedure's body is Pondra's own SQL script (CREATE PROCEDURE … AS BEGIN … END), with nothing to install".to_string(),
-                _ => format!("a Pondra extension is installed from its file, INSTALL {name} FROM 'path or URL', then LOAD {name}"),
-            };
-            Some(format!("CREATE EXTENSION {name} is Postgres's: {ours}"))
+            // (Postgres's extensions Pondra has built in are answered by `built_in_already.rs`, not refused here)
+            if s.get(at).and_then(crate::built_in_already::name_of).is_some_and(|n| crate::built_in_already::listed(&n)) {
+                return None;
+            }
+            Some(format!("CREATE EXTENSION {name} is Postgres's: a Pondra extension is installed from its file, INSTALL {name} FROM 'path or URL', then LOAD {name}"))
         }
         _ => None,
     }
@@ -562,8 +560,10 @@ mod tests {
         assert_eq!(said("UPSERT INTO orders VALUES (5, 'new')"), "UPSERT is CockroachDB's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …");
         assert!(said("SELECT 1; upsert into t values (1)").starts_with("UPSERT is CockroachDB's"));
         assert!(said("CREATE EXTENSION IF NOT EXISTS pg_trgm").contains("CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm"));
-        assert!(said(r#"create extension "uuid-ossp""#).contains("CREATE EXTENSION uuid-ossp is Postgres's: gen_random_uuid() is built in"));
-        assert!(said("SELECT 1; CREATE EXTENSION pgcrypto WITH SCHEMA public").contains("digest(text, 'sha256')"));
+        // (the built-in names are answered by `built_in_already.rs`: not refused here)
+        assert_eq!(refusal(r#"create extension "uuid-ossp""#), None);
+        assert_eq!(refusal("SELECT 1; CREATE EXTENSION pgcrypto WITH SCHEMA public"), None);
+        assert_eq!(refusal("CREATE EXTENSION plpgsql"), None);
         // (a column, a string or a comment called so is no statement)
         for sql in ["SELECT pragma FROM t -- pragma", "SELECT 'PRAGMA x'", "SELECT upsert FROM t", "SELECT 'create extension x'"] {
             assert_eq!(refusal(sql), None, "{sql}");

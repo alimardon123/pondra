@@ -61,5 +61,11 @@ SELECT ARRAY[1, 2] || 3.5, ARRAY[1, 2] || '{3,4}', ARRAY[[1, 2]] || ARRAY[3, 4],
 ----
 [1.0, 2.0, 3.5] [1, 2, 3, 4] [[1, 2], [3, 4]] true
 
+# (a quoted list beside a list of texts is a list, as Postgres reads it; it was added as one text)
+query TTTT
+SELECT ARRAY['a'] || '{b,c}', '{q}' || ARRAY['a'], ARRAY['a'] || '{}', ARRAY['a'] || '{b}'::text
+----
+[a, b, c] [q, a] [a] [a, {b}]
+
 statement ok
 DROP TABLE lops

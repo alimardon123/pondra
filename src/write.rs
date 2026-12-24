@@ -272,7 +272,12 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             bail!("{c}: an enum column holds text (a column of the table, of type VARCHAR)");
         }
         let holds = |t: &str| crate::column_types::stored(t).map_or_else(|| "Utf8".to_string(), |s| crate::answer::type_name(&s)); // (INET: its bytes)
-        if let Some((c, t)) = sql_types.iter().find(|(c, t)| !crate::rules::typed::held(t) || !columns.iter().any(|(n, ty)| n == *c && *ty == holds(t))) {
+        // (a moment's column is planned as its plain type)
+        let moment = |t: &str, ty: &str| crate::type_names::places(t).is_some_and(|(word, _)| crate::answer::dtype(ty).is_ok_and(|ty| crate::type_names::moment(&ty) == Some(word)));
+        if let Some((c, t)) = sql_types.iter().find(|(c, t)| !crate::rules::typed::held(t) || !columns.iter().any(|(n, ty)| n == *c && (moment(t, ty) || *ty == holds(t)))) {
+            if crate::type_names::places(t).is_some() {
+                bail!("{c} {t}: a TIMESTAMP(p), TIMESTAMPTZ(p) or TIME(p) column is a column of the table of its plain type, and its values are rounded to p digits");
+            }
             bail!("{c} {t}: a uuid, JSON or VARCHAR(n) column holds text, an INET its address and a FILE its parts (a column of the table, of type {})", holds(t));
         }
         for (c, expr) in &defaults {
@@ -1324,7 +1329,7 @@ fn added(table: &ast::ObjectName, c: &ast::ColumnDef, if_not_exists: bool, place
         ast::ColumnOption::Default(e) if !is_null(e) => Some(crate::text::print(e)),
         _ => None,
     });
-    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, id: String::new() }), identity, if_not_exists)
+    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, ..Default::default() }), identity, if_not_exists)
 }
 
 /// The type an ADD COLUMN passes on: a type the lake checks (uuid, JSON, VARCHAR(n)) keeps its own
@@ -1460,7 +1465,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         (None, None) => declared().await?,
     };
     let fields = crate::zones::kept(fields, crate::set::clock().as_deref()); // (its TIMESTAMPTZs in UTC, whatever zone its maker's session is in)
-    let fixed = crate::format::fixed(from).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
+    let fixed = crate::format::fixed(from).await?; // (REAL[3] keeps its size where the lake records it: format 8)
     let mut columns: Vec<(String, String)> = match &registered {
         Some(r) => r.columns.clone(),
         None => fields.iter().map(|f| (f.name().clone(), crate::answer::fixed_name(f.data_type(), fixed))).collect(),
@@ -1924,7 +1929,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
 /// they are held (a uuid, a VARCHAR(n), an INET: `rules::create::sql_type`), or the enum it takes its labels from.
 async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
+    let ctx = crate::column_sql::reads_types(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
     let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
     let enumerated = match &declared {
         Ok(t) => crate::types::of(lake, t).await?,
@@ -1934,8 +1939,13 @@ async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<Stri
         Ok(t) => crate::rules::create::sql_type(t)?,
         Err(_) => None,
     };
-    let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
-    let sql_type = if enumerated.is_some() || held.is_some() { "VARCHAR" } else { sql_type }; // (an enum, a uuid or a VARCHAR(n) column holds text)
+    let fixed = crate::format::fixed(lake).await?; // (REAL[3] keeps its size where the lake records it: format 8)
+    let plain = held.as_deref().and_then(crate::rules::create::plain_moment).map(|t| t.to_string()); // (a moment's column: its plain type, rounded to its places)
+    let sql_type = match &plain {
+        Some(t) => t.as_str(),
+        None if enumerated.is_some() || held.is_some() => "VARCHAR", // (an enum, a uuid or a VARCHAR(n) column holds text)
+        None => sql_type,
+    };
     ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
     let planned = match held.as_deref().and_then(crate::column_types::stored) {
         Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
@@ -2608,7 +2618,7 @@ pub struct Written {
 pub struct Checked {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     applied: Vec<String>,
-    /// The CHECKs and NOT NULLs (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
+    /// The CHECKs, NOT NULLs and VARCHAR lengths (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

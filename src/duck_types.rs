@@ -74,9 +74,10 @@ fn nfc(s: &str) -> String { s.nfc().collect() }
 /// The name DuckDB gives an Arrow type, for `typeof`, DuckDB's function: DuckDB's words, not the one name every door gives
 /// a column's type (`type_names::name`), on purpose: Postgres has no `typeof`, so it answers as DuckDB's does (D1), and a
 /// ported `typeof(x) = 'VARCHAR'` answers as it did. `cast_name`'s upper-case words, where DuckDB writes it another way
-/// (INTEGER for INT, FLOAT for REAL, BLOB for BYTEA, `DECIMAL(10,2)` with no space, the unsigned integers and the second,
+/// (INTEGER for INT, BLOB for BYTEA, `DECIMAL(10,2)` with no space, the unsigned integers and the second,
 /// millisecond and nanosecond timestamps by their own names, `"NULL"` for the untyped NULL, `STRUCT(a INTEGER)` in
-/// parentheses), and the same inside a list, a struct or a map.
+/// parentheses), and the same inside a list, a struct or a map. The one word that differs: a REAL is `REAL` here, not DuckDB's
+/// `FLOAT`, since FLOAT is Postgres's DOUBLE in Pondra, so a `typeof` that said FLOAT would name a DOUBLE.
 fn duck_name(t: &DataType) -> String {
     match t {
         DataType::Null => "\"NULL\"".to_string(),
@@ -85,7 +86,7 @@ fn duck_name(t: &DataType) -> String {
         DataType::UInt16 => "USMALLINT".to_string(),
         DataType::UInt32 => "UINTEGER".to_string(),
         DataType::UInt64 => "UBIGINT".to_string(),
-        DataType::Float16 | DataType::Float32 => "FLOAT".to_string(),
+        DataType::Float16 | DataType::Float32 => "REAL".to_string(),
         DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => "INET".to_string(),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => "BLOB".to_string(),
         DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => format!("DECIMAL({p},{s})"),
@@ -140,7 +141,8 @@ mod tests {
             ("SMALLINT", "CAST(1 AS SMALLINT)"),
             ("INTEGER", "CAST(1 AS INTEGER)"),
             ("BIGINT", "CAST(1 AS BIGINT)"),
-            ("FLOAT", "CAST(1 AS FLOAT)"),
+            ("REAL", "CAST(1 AS REAL)"),
+            ("DOUBLE", "CAST(1 AS FLOAT)"),
             ("DOUBLE", "CAST(1 AS DOUBLE)"),
             ("DECIMAL(10,2)", "CAST(1 AS DECIMAL(10,2))"),
             ("VARCHAR", "CAST('a' AS VARCHAR)"),

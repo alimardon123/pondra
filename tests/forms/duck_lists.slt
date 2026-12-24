@@ -128,9 +128,9 @@ SELECT count(*) FROM range(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTER
 
 # divide answers in the arguments' common type, as DuckDB's (SMALLINT and UINTEGER a BIGINT); a zero divisor under a value is refused (22012)
 query TTTTT
-SELECT typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS a, typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS UINTEGER))) AS b, typeof(divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT))) AS c, typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS d, typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS e
+SELECT typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS a, typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS UINTEGER))) AS b, typeof(divide(CAST(7 AS REAL), CAST(2 AS REAL))) AS c, typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS d, typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS e
 ----
-SMALLINT BIGINT FLOAT DOUBLE SMALLINT
+SMALLINT BIGINT REAL DOUBLE SMALLINT
 
 query IT
 SELECT divide(CAST(-7 AS SMALLINT), CAST(2 AS SMALLINT)), typeof(divide(CAST(7 AS UINTEGER), CAST(2 AS UINTEGER)))

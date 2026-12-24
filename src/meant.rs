@@ -5,9 +5,9 @@
 //! SELECT's expression (`placed`). And two in an aggregate's call: `every`, Postgres's name for `bool_and`, and a number in
 //! its own ORDER BY, which is a constant there and no position (`string_agg(name, ',' ORDER BY 1)` was in the order of the
 //! table's first column). And a cast to `VARCHAR(n)` or `CHAR(n)`, which cuts its text to `n` characters, and one to a
-//! `TIMESTAMP(p)`, which rounds its moment to `p` digits past the second.
+//! `TIMESTAMP(p)` or a `TIME(p)`, which rounds its moment to `p` digits past the second.
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, TypedString, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
 use regex::Regex;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -17,7 +17,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "generate_series"],
+        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "time", "generate_series"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -27,7 +27,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
 
 fn wants(sql: &str) -> bool {
     // (a type with its digits past the second: a CREATE's columns too, which hold every one they are given)
-    static PLACES: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r"(?i)\btimestamp(?:(?:tz)?\s*\(\s*[0-5]\s*\)|_m?s\b)"));
+    static PLACES: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r"(?i)\btimestamp(?:(?:tz)?\s*\(\s*[0-5]\s*\)|_m?s\b)|\btime\s*\(\s*\d"));
     if PLACES.is_match(sql) {
         return true;
     }
@@ -167,18 +167,22 @@ fn cut(e: &mut Expr) -> Result<bool> {
 pub(crate) const ROUNDED: &str = "pondra_in_places";
 
 /// `x::TIMESTAMP(1)`, or a TIMESTAMPTZ's, as x's moment rounded to that many digits, as Postgres rounds it: DataFusion cuts what
-/// is past them, and has no type of 1, 2, 4 or 5. One it has a type for stays of that type. Whether `e` was one, not written so
-/// before.
+/// is past them, and has no type of 1, 2, 4 or 5, nor a TIME(p). One it has a
+/// type for stays of that type. Whether `e` was one, not written so before.
 fn rounded(e: &mut Expr) -> bool {
     let to = match &*e {
         Expr::Cast { expr, data_type, .. } => short(data_type).filter(|to| !rounded_so(expr, to)),
         Expr::TypedString(TypedString { data_type, .. }) => short(data_type),
         _ => None,
     };
-    let Some(DataType::Timestamp(Some(places), zone)) = &to else { return false };
+    let (places, plain) = match &to {
+        Some(DataType::Timestamp(Some(places), zone)) => (*places, DataType::Timestamp(Some(6), zone.clone())),
+        Some(DataType::Time(Some(places), zone)) => (*places, DataType::Time(None, zone.clone())),
+        _ => return false,
+    };
     let mut moment = std::mem::replace(e, Expr::value(Value::Null));
     if let Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. }) = &mut moment {
-        *data_type = DataType::Timestamp(Some(6), zone.clone());
+        *data_type = plain;
     }
     *e = crate::text::function(ROUNDED, vec![moment, Expr::value(Value::Number(places.to_string(), false))]);
     if let Some(to) = to.filter(typed) {
@@ -194,7 +198,8 @@ pub(crate) fn cast_of(f: &Function) -> Option<Expr> {
     let [FunctionArg::Unnamed(FunctionArgExpr::Expr(moment)), FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(places)))] = list.args.as_slice() else { return None };
     let Value::Number(places, _) = &places.value else { return None };
     let mut moment = moment.clone();
-    let (Expr::Cast { data_type: DataType::Timestamp(held, _), .. } | Expr::TypedString(TypedString { data_type: DataType::Timestamp(held, _), .. })) = &mut moment else { return None };
+    let (Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. })) = &mut moment else { return None };
+    let (DataType::Timestamp(held, _) | DataType::Time(held, _)) = data_type else { return None };
     *held = Some(places.parse().ok()?);
     Some(moment)
 }
@@ -204,13 +209,18 @@ pub(crate) fn is_cast_to(e: &Expr, to: &DataType) -> bool {
     matches!(e, Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. }) if data_type == to) && typed(to)
 }
 
-/// The TIMESTAMP type `t` names, of fewer digits past the second than a moment has, by DuckDB's name for one too (TIMESTAMP_S).
+/// The TIMESTAMP type `t` names, of fewer digits past the second than a moment has, by DuckDB's name for one too (TIMESTAMP_S),
+/// or its TIME(p): of 6 digits at most, as Postgres takes one of more.
 fn short(t: &DataType) -> Option<DataType> {
     let named = match t {
         DataType::Custom(name, args) if args.is_empty() => crate::friendly::duckdbs(&name.to_string())?,
         t => t.clone(),
     };
-    matches!(named, DataType::Timestamp(Some(0..=5), _)).then_some(named)
+    match named {
+        DataType::Timestamp(Some(0..=5), _) => Some(named),
+        DataType::Time(Some(p), zone @ (TimezoneInfo::None | TimezoneInfo::WithoutTimeZone)) => Some(DataType::Time(Some(p.min(6)), zone)),
+        _ => None,
+    }
 }
 
 /// Whether DataFusion has the TIMESTAMP type `t`.
@@ -385,6 +395,7 @@ mod tests {
             ("SELECT x::timestamp(1)::timestamp(0) AS a FROM t", "SELECT CAST(pondra_in_places(pondra_in_places(x::TIMESTAMP(6), 1)::TIMESTAMP(6), 0) AS TIMESTAMP(0)) AS a FROM t"),
             ("SELECT x::timestamp(2)::timestamp(1) AS a FROM t", "SELECT pondra_in_places(pondra_in_places(x::TIMESTAMP(6), 2)::TIMESTAMP(6), 1) AS a FROM t"),
             ("SELECT x::timestamp_ms AS a, CAST(y AS TIMESTAMP_S) AS b FROM t", "SELECT CAST(pondra_in_places(x::TIMESTAMP(6), 3) AS TIMESTAMP(3)) AS a, CAST(pondra_in_places(CAST(y AS TIMESTAMP(6)), 0) AS TIMESTAMP(0)) AS b FROM t"),
+            ("SELECT x::time(2) AS a, TIME(0) '10:11:12.5' AS b FROM t", "SELECT pondra_in_places(x::TIME, 2) AS a, pondra_in_places(TIME '10:11:12.5', 0) AS b FROM t"),
             ("SELECT CAST(x AS TIMESTAMP(2) WITH TIME ZONE) AS a FROM t", "SELECT pondra_in_places(CAST(x AS TIMESTAMP(6) WITH TIME ZONE), 2) AS a FROM t"),
         ] {
             assert_eq!(read(sql).as_deref(), Some(want), "{sql}");

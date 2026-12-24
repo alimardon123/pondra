@@ -191,7 +191,7 @@ const SPILL_SAYS: &[(&str, &str)] = &[
 
 /// DataFusion's words for what Postgres says otherwise, said in Postgres's words: a client (or an agent) that knows them
 /// reads one error at every door. A scalar subquery that gives more than one row is 21000 either way (`by_words`).
-/// Arrow's words for a list of the wrong length written to a fixed-size one (`VECTOR(3)`, `FLOAT[3]`: `friendly::vector`), in
+/// Arrow's words for a list of the wrong length written to a fixed-size one (`VECTOR(3)`, `REAL[3]`: `friendly::vector`), in
 /// pgvector's (22000): `expected 3 dimensions, not 2`.
 fn dimensions(out: String) -> String {
     if !out.contains("Cannot cast to FixedSizeList(") {

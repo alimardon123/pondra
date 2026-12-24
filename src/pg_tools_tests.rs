@@ -313,7 +313,7 @@ mod tests {
             assert!(namespaces.iter().filter(|n| !n.starts_with("2200|")).all(|n| n.contains("|10|")), "{namespaces:?}");
             assert!(answers(app, "pg_dump roles", &["oid", "rolname"]).await.contains(&"6171|pg_database_owner".to_string()));
             assert!(answers(app, "pg_dump comments", &["classoid", "objoid", "objsubid", "description"]).await.contains(&"2615|2200|0|standard public schema".to_string()));
-            assert_eq!(answers(app, "pg_dump extensions", &["oid", "extname", "nspname"]).await, ["14000|vector|public"]);
+            assert_eq!(answers(app, "pg_dump extensions", &["oid", "extname", "nspname"]).await, ["13999|plpgsql|pg_catalog", "14000|vector|public"]);
             assert_eq!(answers(app, "pg_dump extension members", &["classid", "objid", "refobjid"]).await, ["1247|2100000001|14000"]);
             assert_eq!(answers(app, "pg_dump -Fc database's labels", &["provider", "label"]).await, [""; 0]);
             assert_eq!(rows(app, "SELECT rolname, has_table_privilege(rolname, 'orders', 'select') FROM pg_roles WHERE rolname LIKE 'pg%'", &[]).await, ["pg_database_owner|false"]);

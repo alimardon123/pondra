@@ -60,7 +60,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(wrapped(datafusion::functions_nested::length::array_length_udf().as_ref().clone(), Kind::Big));
     ctx.register_udf(element());
     ctx.register_udf(slice());
-    ctx.register_udf(wrapped(datafusion::functions_nested::concat::array_concat_udf().as_ref().clone(), Kind::Cat));
+    ctx.register_udf(concat());
     ctx.register_udf(named(datafusion::functions::string::contains(), Kind::Contains, "contains", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::repeat().as_ref().clone(), Kind::Repeated));
     ctx.register_udf(wrapped(datafusion::functions::string::to_hex().as_ref().clone(), Kind::Hex));
@@ -74,6 +74,8 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// Postgres's `a @> b` over lists, `pondra_holds(a, b)`.
 fn holds() -> ScalarUDF { named(datafusion::functions_nested::array_has::array_has_all_udf(), Kind::Holds, "pondra_holds", vec![]) }
 
+fn concat() -> ScalarUDF { wrapped(datafusion::functions_nested::concat::array_concat_udf().as_ref().clone(), Kind::Cat) }
+
 /// What `@>`, `<@`, `&&` and `||` mean where a side is a list: this module's functions, and Postgres's `array_append` and
 /// `array_prepend`. DataFusion's planner calls its own by their code, not by the names a session has: `'{1}' @> NULL` was true,
 /// `&&` and `ARRAY[1, 2] || 3.5` were refused.
@@ -83,12 +85,13 @@ pub struct Operators {
     shares: ScalarUDF,
     append: ScalarUDF,
     prepend: ScalarUDF,
+    concat: ScalarUDF,
 }
 
 pub fn operators() -> Operators {
     let of = |name| pondra_base::pg_arrays::functions().into_iter().find(|f| f.name() == name).expect("a function of pg_arrays");
     let shares = named(datafusion::functions_nested::array_has::array_has_any_udf(), Kind::HasAny, "array_has_any", vec!["list_has_any".into()]);
-    Operators { holds: holds(), shares, append: of("array_append"), prepend: of("array_prepend") }
+    Operators { holds: holds(), shares, append: of("array_append"), prepend: of("array_prepend"), concat: concat() }
 }
 
 impl ExprPlanner for Operators {
@@ -105,6 +108,8 @@ impl ExprPlanner for Operators {
             B::AtArrow if either => self.holds.call(vec![e.left, e.right]),
             B::ArrowAt if either => self.holds.call(vec![e.right, e.left]),
             B::PGOverlap if either => self.shares.call(vec![e.left, e.right]),
+            // (`tags || $1`, `$1 || tags` with no value yet: a list as the other side is, as Postgres describes it)
+            B::StringConcat if either && [&e.left, &e.right].into_iter().any(|e| matches!(e, Expr::Placeholder(_))) => self.concat.call(vec![e.left, e.right]),
             // (an untyped NULL is a list's, as Postgres reads it, and adds nothing: DuckDB's answer is NULL)
             B::StringConcat if either && b.is_null() => e.left,
             B::StringConcat if either && a.is_null() => e.right,

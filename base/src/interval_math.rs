@@ -223,28 +223,65 @@ pub fn apart(v: i64, unit: &TimeUnit) -> Result<IntervalMonthDayNano> {
     split(i128::from(v) * per)
 }
 
-/// Timestamps rounded to `places` digits past the second, of the type they were, as Postgres rounds one into a TIMESTAMP(p):
-/// to the nearest, a half away from its first day, 2000-01-01. (Arrow's cast cuts the digits, toward 1970.)
-pub fn in_places(a: &ArrayRef, places: u32) -> Result<ArrayRef> {
-    let DataType::Timestamp(unit, _) = a.data_type() else { return plan_err!("a timestamp is needed, not {}", a.data_type()) };
-    let second: i64 = match unit {
+/// The digits a second of `unit` has as a count: 1 for seconds, up to 1e9 for nanoseconds.
+fn per_second(unit: &TimeUnit) -> i64 {
+    match unit {
         TimeUnit::Second => 1,
         TimeUnit::Millisecond => 1_000,
         TimeUnit::Microsecond => 1_000_000,
         TimeUnit::Nanosecond => 1_000_000_000,
+    }
+}
+
+/// The count a value of `unit` rounds to, at `places` digits past the second: 1 where it holds no more digits than those.
+fn step_of(unit: &TimeUnit, places: u32) -> i64 { per_second(unit) / 10_i64.saturating_pow(places) }
+
+/// Timestamps rounded to `places` digits past the second, of the type they were, as Postgres rounds one into a TIMESTAMP(p):
+/// to the nearest, a half away from its first day, 2000-01-01. (Arrow's cast cuts the digits, toward 1970.) A TIME (Time64,
+/// microseconds or nanoseconds) rounds half up, as Postgres does; what would be 24:00:00 stays the last moment of its
+/// places, since Arrow has no 24:00:00 (a TIME of 23:59:59.6 at 0 places is 23:59:59).
+pub fn in_places(a: &ArrayRef, places: u32) -> Result<ArrayRef> {
+    let unit = match a.data_type() {
+        DataType::Timestamp(unit, _) | DataType::Time64(unit) => *unit,
+        t => return plan_err!("a timestamp or a time is needed, not {t}"),
     };
-    let step = second / 10_i64.saturating_pow(places);
+    let step = step_of(&unit, places);
     if step <= 1 {
         return Ok(a.clone()); // (it holds no more digits than those)
     }
-    let first = 946_684_800 * second; // (2000-01-01, counted from 1970)
-    let nearest = |x: i64| {
-        let at = x.saturating_sub(first);
-        at.saturating_add(if at < 0 { -step / 2 } else { step / 2 }) / step * step + first
-    };
     let counts = cast(a, &DataType::Int64)?;
-    let rounded: ArrayRef = Arc::new(counts.as_primitive::<Int64Type>().unary::<_, Int64Type>(nearest));
+    let rounded: ArrayRef = match a.data_type() {
+        DataType::Time64(_) => {
+            let last = 86_400 * per_second(&unit) - step;
+            Arc::new(counts.as_primitive::<Int64Type>().unary::<_, Int64Type>(|x| (x.saturating_add(step / 2) / step * step).min(last))) as ArrayRef
+        }
+        _ => {
+            let first = 946_684_800 * per_second(&unit); // (2000-01-01, counted from 1970)
+            let nearest = |x: i64| {
+                let at = x.saturating_sub(first);
+                at.saturating_add(if at < 0 { -step / 2 } else { step / 2 }) / step * step + first
+            };
+            Arc::new(counts.as_primitive::<Int64Type>().unary::<_, Int64Type>(nearest)) as ArrayRef
+        }
+    };
     Ok(cast(&rounded, a.data_type())?)
+}
+
+/// `in_places`, or None where no value is off its places: a batch with nothing to round keeps its own array (no copy).
+/// A value is on its places when its count is a multiple of the step (the timestamps' first day is one, so is the count of
+/// 2000-01-01 too). Not a moment's type: None.
+pub fn in_places_if_off(a: &ArrayRef, places: u32) -> Result<Option<ArrayRef>> {
+    let unit = match a.data_type() {
+        DataType::Timestamp(unit, _) | DataType::Time64(unit) => *unit,
+        _ => return Ok(None),
+    };
+    let step = step_of(&unit, places);
+    if step <= 1 {
+        return Ok(None);
+    }
+    let counts = cast(a, &DataType::Int64)?;
+    let off = counts.as_primitive::<Int64Type>().iter().flatten().any(|x| x.rem_euclid(step) != 0);
+    off.then(|| in_places(a, places)).transpose()
 }
 
 /// `pondra_elapsed(duration)`: `of_duration`, as a function.
@@ -797,6 +834,33 @@ mod tests {
         }
         let seconds = us("2024-01-01T10:11:12", TimeUnit::Second);
         assert_eq!(&in_places(&seconds, 3).unwrap(), &seconds);
+        assert!(in_places_if_off(&us("2024-01-01T10:11:12.555", TimeUnit::Microsecond), 3).unwrap().is_none(), "on its places: no copy");
+        assert!(in_places_if_off(&us("2024-01-01T10:11:12.5555", TimeUnit::Microsecond), 3).unwrap().is_some());
+        assert!(in_places_if_off(&us("1980-01-01T00:00:00.5", TimeUnit::Nanosecond), 0).unwrap().is_some(), "1980 is on the grid of 2000");
+    }
+
+    /// A TIME rounds half up in its places, and what would be 24:00:00 stays the last moment of its places; a TIME on its
+    /// places has no copy made (`in_places_if_off`), and a value of no digit past the places is as it was.
+    #[test]
+    fn a_time_is_rounded_half_up_and_never_to_midnight() {
+        use datafusion::arrow::array::{Time64MicrosecondArray, Time64NanosecondArray};
+        let hms = |h: i64, m: i64, s: i64, ns: i64| (h * 3600 + m * 60 + s) * 1_000_000_000 + ns;
+        let nanos = |v: Vec<Option<i64>>| Arc::new(Time64NanosecondArray::from(v)) as ArrayRef;
+        let micros = |v: Vec<Option<i64>>| Arc::new(Time64MicrosecondArray::from(v)) as ArrayRef;
+        let got = |a: &ArrayRef, places: u32| {
+            let rounded = in_places(a, places).unwrap();
+            cast(&rounded, &DataType::Int64).unwrap().as_primitive::<Int64Type>().iter().collect::<Vec<_>>()
+        };
+        let t = nanos(vec![Some(hms(10, 11, 12, 123_500_000)), Some(hms(10, 11, 12, 999_000_000)), Some(hms(23, 59, 59, 600_000_000)), Some(hms(23, 59, 59, 400_000_000)), None, Some(hms(10, 11, 12, 555_555_555))]);
+        assert_eq!(got(&t, 3), vec![Some(hms(10, 11, 12, 124_000_000)), Some(hms(10, 11, 12, 999_000_000)), Some(hms(23, 59, 59, 600_000_000)), Some(hms(23, 59, 59, 400_000_000)), None, Some(hms(10, 11, 12, 556_000_000))]);
+        assert_eq!(got(&t, 0), vec![Some(hms(10, 11, 12, 0)), Some(hms(10, 11, 13, 0)), Some(hms(23, 59, 59, 0)), Some(hms(23, 59, 59, 0)), None, Some(hms(10, 11, 13, 0))], "12.5 is 13, and 23:59:59.6 is 23:59:59, not 24:00:00");
+        let m = micros(vec![Some(12_500_000), Some(86_399_500_000)]);
+        let rounded = cast(&in_places(&m, 0).unwrap(), &DataType::Int64).unwrap();
+        assert_eq!(rounded.as_primitive::<Int64Type>().iter().collect::<Vec<_>>(), vec![Some(13_000_000), Some(86_399_000_000)]);
+        assert!(in_places_if_off(&nanos(vec![Some(hms(10, 11, 12, 124_000_000)), None]), 3).unwrap().is_none());
+        let on = nanos(vec![Some(hms(10, 11, 12, 124_000_000))]);
+        assert!(in_places_if_off(&on, 6).unwrap().is_none(), "a TIME on its places (here 6 places, a microsecond's grid) has nothing to round");
+        assert!(in_places_if_off(&nanos(vec![Some(hms(10, 11, 12, 1))]), 5).unwrap().is_some());
     }
 
     #[test]

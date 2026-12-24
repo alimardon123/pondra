@@ -527,12 +527,12 @@ answer a change where Postgres refuses it (`42883`). Keep the documents you chan
 
 ## Vectors
 
-A vector is a `FLOAT[]` column. The distance functions take two vectors of the same length and
+A vector is a `REAL[]` column. The distance functions take two vectors of the same length and
 give a `DOUBLE`. Vectors of different lengths are an error. If either side is `NULL` or holds a
 `NULL`, the answer is `NULL`, and so is a cosine of a vector of zeros, which has no direction.
 
-DuckDB's names give DuckDB's answers, so SQL written for DuckDB runs as it is: a `FLOAT` for two
-`FLOAT` vectors (a `DOUBLE` when either is one), `NaN` for a cosine of a vector of zeros, and `NULL`
+DuckDB's names give DuckDB's answers, so SQL written for DuckDB runs as it is: a `REAL` for two
+`REAL` vectors (a `DOUBLE` when either is one), `NaN` for a cosine of a vector of zeros, and `NULL`
 for a cosine of two empty vectors. Their last digits can differ from DuckDB's, whose sums run in
 another order.
 
@@ -547,7 +547,7 @@ another order.
 An array literal, `[1.0, 0.0, 0.0]`, is a vector, so "most like this" is an `ORDER BY`:
 
 ```sql
-CREATE TABLE docs (id BIGINT, title VARCHAR, v FLOAT[]);
+CREATE TABLE docs (id BIGINT, title VARCHAR, v REAL[]);
 INSERT INTO docs VALUES
   (1, 'tea', [1.0, 0.0, 0.0]),
   (2, 'cake', [0.0, 1.0, 0.0]),
@@ -646,7 +646,7 @@ hosted one. Pondra carries no model.
 | Function | Returns |
 |---|---|
 | `ai_complete(prompt [, model])` | the model's answer, as text |
-| `ai_embed(text [, model])` | the embedding, as a `FLOAT[]` to store in a column |
+| `ai_embed(text [, model])` | the embedding, as a `REAL[]` to store in a column |
 
 The node reads where to call from `PONDRA_AI_URL` (default `http://127.0.0.1:11434/v1`),
 `PONDRA_AI_KEY` (if the endpoint wants a key), and the default models `PONDRA_AI_MODEL`
