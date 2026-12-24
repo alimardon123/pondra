@@ -555,16 +555,31 @@ impl Default for FewGroups {
     }
 }
 
-/// It changes a partial aggregate `Few::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
+impl FewGroups {
+    fn of(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        Ok(match Few::of(plan, self.most)? {
+            None => crate::sets_once::of(plan)?,
+            few => few,
+        })
+    }
+}
+
+/// `rows`, a partial aggregate, with its groups found here while they are few, where it may be.
+pub(crate) fn few(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let runs = Few::of(&rows, MOST)?;
+    Ok(ShownExec::over(rows, runs))
+}
+
+/// It changes a partial aggregate `Few::of` or `sets_once::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
 impl crate::optimize::PhysicalLooks for FewGroups {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| ShownExec::as_is(p) && Few::of(p, self.most).map_or(true, |f| f.is_some()))
+        crate::optimize::any_exec(plan, &mut |p| ShownExec::as_is(p) && self.of(p).map_or(true, |f| f.is_some()))
     }
 }
 
 impl PhysicalOptimizerRule for FewGroups {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::shown::each(plan, &|p| Few::of(p, self.most))
+        crate::shown::each(plan, &|p| self.of(p))
     }
 
     fn name(&self) -> &str {
