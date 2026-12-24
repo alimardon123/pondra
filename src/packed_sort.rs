@@ -5,7 +5,8 @@
 //! numbers, their places in the order fit in few bits: a key of half a million values takes 19, a moment to the microsecond in
 //! a year 45. `PackedSortExec` holds its input, writes each row as one number of 128 bits (every key's place between the
 //! least and the greatest value met, a NULL's before or after them all, and last where the row is held), and sorts those numbers.
-//! They are dealt by their first bits into runs as they are written, and a run is sorted when its rows are asked for.
+//! They are dealt by their first bits into runs as they are written, and a run is sorted when its rows are asked for: one that
+//! is long still, as where a few values are far from the others, is dealt again first.
 //!
 //! The order is the one DataFusion's sort gives, and rows that tie by every key stay as they came (its own may give them in any
 //! order). Where a row's keys take more than 128 bits, or the memory for all the rows is refused, DataFusion's sort takes what is
@@ -24,9 +25,10 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{Distribution, LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coop::make_cooperative;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::execution_plan::CardinalityEffect;
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, Time};
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream, StatisticsArgs};
 use futures::{StreamExt, TryStreamExt};
 use std::sync::{Arc, Mutex};
@@ -61,9 +63,11 @@ fn packs(sort: &SortExec) -> bool {
 /// The memory a sort that spills starts with, at least.
 const LEAST: usize = 2 << 20;
 
-/// The most runs the rows are dealt into, as bits, and the rows a run is worth its own for.
+/// The most runs the rows are dealt into, as bits, and the rows a run is worth its own for. A run past `LONG` rows is dealt
+/// into runs of its own before it is sorted.
 const RUNS: u32 = 8;
 const RUN: usize = 8192;
+const LONG: usize = 8 * RUN;
 
 /// `sort`, done as this file's head says. It tells and shows itself as DataFusion's: how it sorts is its own affair.
 #[derive(Debug)]
@@ -98,6 +102,8 @@ impl ExecutionPlan for PackedSortExec {
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> { self.sort.child_stats_requests(partition) }
 
     fn statistics_from_inputs(&self, input: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> { self.sort.statistics_from_inputs(input, args) }
+
+    fn cardinality_effect(&self) -> CardinalityEffect { self.sort.cardinality_effect() }
 
     fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         let sort = SortExec::new(self.sort.expr().clone(), children.swap_remove(0)).with_preserve_partitioning(self.sort.preserve_partitioning());
@@ -145,21 +151,30 @@ impl ExecutionPlan for PackedSortExec {
                     let _timer = elapsed.timer();
                     held.deal(n, &mut runs, &mut room);
                 }
+                // (a run many rows' first bits are the same in has grown past its share, and is dealt again beside itself)
+                let long = runs.iter().map(Vec::len).max().filter(|n| *n > LONG).unwrap_or(0);
+                if memory.try_resize(held.bytes + (runs.iter().map(Vec::capacity).sum::<usize>() + long) * size_of::<u128>()).is_err() {
+                    drop(runs);
+                    let nothing = Box::pin(EmptyRecordBatchStream::new(Arc::clone(&shape)));
+                    let (sort, rows) = by_merging(keys, shape, held.batches, nothing, memory, true, &ctx)?;
+                    others.lock().unwrap().push(sort);
+                    return Ok(rows);
+                }
                 if n % 64 == 63 {
                     tokio::task::yield_now().await; // (a statement told to stop stops here)
                 }
             }
-            let mut sorted = Sorted { at: held.at(), batches: held.batches, runs: runs.into_iter(), run: vec![].into_iter(), rows };
-            let batches = std::iter::from_fn(move || {
-                let _memory = &memory; // (held till the last of its rows is out)
-                let _timer = elapsed.timer();
-                let batch = sorted.next()?;
+            runs.reverse(); // (the next is the last)
+            let sorted = Sorted { at: held.at(), batches: held.batches, runs, run: vec![].into_iter(), rows };
+            let state = (sorted, memory, baseline); // (the memory held till the last of its rows is out)
+            let batches = futures::stream::unfold(state, |(mut sorted, memory, baseline)| async move {
+                let batch = sorted.next(baseline.elapsed_compute()).await?;
                 if let Ok(batch) = &batch {
                     baseline.record_output(batch.num_rows());
                 }
-                Some(batch)
+                Some((batch, (sorted, memory, baseline)))
             });
-            Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(batches).boxed())
+            Ok::<_, datafusion::error::DataFusionError>(batches.boxed())
         })
         .try_flatten();
         Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(schema, out)))) // (its rows are all there: a step that reads them would never let another run)
@@ -320,6 +335,7 @@ impl Held {
 
     /// Holds a batch; false where a row's keys may no longer be told in one number.
     fn take(&mut self, batch: RecordBatch) -> Result<bool> {
+        let batch = crate::answer::compact(batch); // (only its own rows' strings, which are what is counted)
         let keys = self.by.iter().map(|k| k.of.expr.evaluate(&batch)?.into_array(batch.num_rows())).collect::<Result<Vec<_>>>()?;
         // (a column of the batch's own is counted with it)
         let own = |k: &(&Key, &ArrayRef)| !k.0.of.expr.is::<datafusion::physical_expr::expressions::Column>();
@@ -343,7 +359,7 @@ impl Held {
 
     /// The runs its rows' numbers are dealt into: empty, with room for an even share and an eighth.
     fn runs(&self) -> Vec<Vec<u128>> {
-        let deal = bits((self.rows / RUN) as u128).min(RUNS);
+        let deal = runs_of(self.rows);
         let room = (self.rows >> deal) + (self.rows >> (deal + 3));
         (0..1 << deal).map(|_| Vec::with_capacity(room)).collect()
     }
@@ -363,20 +379,22 @@ impl Held {
     }
 }
 
+/// How many runs `rows` rows are worth, as bits.
+fn runs_of(rows: usize) -> u32 { bits((rows / RUN) as u128).min(RUNS) }
+
 /// The rows held, in order: each run is sorted when its first row is asked for.
 struct Sorted {
     batches: Vec<RecordBatch>,
-    runs: std::vec::IntoIter<Vec<u128>>,
+    /// The runs still to come, the next one last.
+    runs: Vec<Vec<u128>>,
     run: std::vec::IntoIter<u128>,
     /// `Held::at`.
     at: (u32, u32),
     rows: usize,
 }
 
-impl Iterator for Sorted {
-    type Item = Result<RecordBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl Sorted {
+    async fn next(&mut self, elapsed: &Time) -> Option<Result<RecordBatch>> {
         let mut picked = Vec::with_capacity(self.rows);
         let (row, batch) = self.at;
         let low = |n: u128, bits: u32| (n & ((1 << bits) - 1)) as usize;
@@ -384,7 +402,12 @@ impl Iterator for Sorted {
             let left = self.rows - picked.len();
             picked.extend(self.run.by_ref().take(left).map(|n| (low(n >> row, batch), low(n, row))));
             if picked.len() < self.rows {
-                let Some(mut run) = self.runs.next() else { break };
+                let Some(mut run) = self.runs.pop() else { break };
+                if run.len() > LONG {
+                    self.runs.extend(dealt(run, elapsed).await.into_iter().rev());
+                    continue;
+                }
+                let _timer = elapsed.timer();
                 run.sort_unstable(); // (no two are the same)
                 self.run = run.into_iter();
             }
@@ -392,14 +415,41 @@ impl Iterator for Sorted {
         if picked.is_empty() {
             return None;
         }
+        let _timer = elapsed.timer();
         Some(interleave_record_batch(&self.batches.iter().collect::<Vec<_>>(), &picked).map_err(Into::into))
+    }
+}
+
+/// A long run in runs of its own, in order, by the first bits its least and greatest number differ in: a few far values (a
+/// `valid_to` of 9999-12-31) leave all the others the same first bits. Those two are in two of the runs, so each is shorter.
+async fn dealt(run: Vec<u128>, elapsed: &Time) -> Vec<Vec<u128>> {
+    let (mut least, mut most) = (u128::MAX, 0);
+    in_parts(&run, elapsed, &mut |some| some.iter().for_each(|n| (least, most) = (least.min(*n), most.max(*n)))).await;
+    let deal = runs_of(run.len());
+    let past = bits(least ^ most).saturating_sub(deal);
+    let of = |n: &u128| (n >> past) as usize & ((1 << deal) - 1);
+    let mut rows = vec![0; 1 << deal];
+    in_parts(&run, elapsed, &mut |some| some.iter().for_each(|n| rows[of(n)] += 1)).await;
+    let mut runs: Vec<Vec<u128>> = rows.into_iter().map(Vec::with_capacity).collect();
+    in_parts(&run, elapsed, &mut |some| some.iter().for_each(|n| runs[of(n)].push(*n))).await;
+    runs
+}
+
+/// Hands `f` the numbers of `run` a part at a time: a statement told to stop stops between two.
+async fn in_parts(run: &[u128], elapsed: &Time, f: &mut (dyn FnMut(&[u128]) + Send)) {
+    for some in run.chunks(1 << 20) {
+        {
+            let _timer = elapsed.timer();
+            f(some);
+        }
+        tokio::task::yield_now().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{new_null_array, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, PrimitiveArray, StringArray, StringViewArray};
+    use datafusion::arrow::array::{new_null_array, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, PrimitiveArray, StringArray, StringViewArray, UInt32Array};
     use datafusion::arrow::compute::kernels::sort::SortOptions;
     use datafusion::arrow::compute::{concat, concat_batches};
     use datafusion::arrow::datatypes::{
@@ -610,6 +660,48 @@ mod tests {
             assert!(held.take(b.clone()).unwrap(), "the rows' keys fit one number");
         }
         assert!(held.runs().len() > 1, "{} runs", held.runs().len());
+    }
+
+    /// One far date leaves all the others in one run: that is dealt again, so no run that is sorted at once is long.
+    #[tokio::test]
+    async fn a_far_value_leaves_no_long_run() {
+        let ctx = SessionContext::new().task_ctx();
+        let mut s: u64 = 0x1357_9bdf_0246_8ace;
+        let mut days = random(200_000, 2500, &mut s).into_iter().map(|d| d.map(|d| d + 18_262)).collect::<Vec<_>>();
+        days[77_777] = Some(2_932_896); // (9999-12-31)
+        let batches = uneven(vec![("d", typed::<Date32Type>(&DataType::Date32, &days, |v| v as i32))], &[8192]);
+        let input = source(batches.clone());
+        let by = [("d", ASC)];
+        assert_as_sort(input.clone(), &by, &ctx).await;
+
+        let mut held = Held::new(&ordering(&input, &by), &batches[0].schema()).unwrap();
+        for b in batches.iter().filter(|b| b.num_rows() > 0) {
+            assert!(held.take(b.clone()).unwrap());
+        }
+        let (mut runs, mut room) = (held.runs(), vec![]);
+        (0..held.batches.len()).for_each(|n| held.deal(n, &mut runs, &mut room));
+        let long = runs.into_iter().max_by_key(Vec::len).unwrap();
+        assert_eq!(long.len(), 199_999, "all but the far one");
+        let mut sorted = long.clone();
+        sorted.sort_unstable();
+        let mut again = dealt(long, &Time::new()).await;
+        assert!(again.iter().all(|r| r.len() <= LONG), "{:?}", again.iter().map(Vec::len).collect::<Vec<_>>());
+        again.iter_mut().for_each(|r| r.sort_unstable());
+        assert!(again.concat() == sorted, "the same numbers, in order");
+    }
+
+    /// A few rows of a page with long texts hold those rows' texts, and not the page's.
+    #[test]
+    fn rows_held_hold_their_own_texts() {
+        let n = 8192;
+        let texts = Arc::new(StringViewArray::from_iter_values((0..n).map(|i| format!("{i:0>200}")))) as ArrayRef;
+        let page = RecordBatch::try_from_iter([("k", Arc::new(Int32Array::from_iter_values(0..n)) as ArrayRef), ("t", texts)]).unwrap();
+        let few = datafusion::arrow::compute::take_record_batch(&page, &UInt32Array::from(vec![5, 7000])).unwrap();
+        let input = source(vec![page]);
+        let mut held = Held::new(&ordering(&input, &[("k", ASC)]), &input.schema()).unwrap();
+        assert!(held.take(few).unwrap());
+        let buffers: usize = held.batches[0].column(1).as_string_view().data_buffers().iter().map(|b| b.len()).sum();
+        assert_eq!(buffers, 400);
     }
 
     #[tokio::test]
