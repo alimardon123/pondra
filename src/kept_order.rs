@@ -445,7 +445,8 @@ fn windows_in_turn(e: &Expr) -> bool {
 #[derive(Debug)]
 pub struct Undealt;
 
-fn exec_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
+/// Whether `plan` is an aggregate whose answer goes by the order its rows come in.
+pub(crate) fn exec_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.downcast_ref::<AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| f.order_bys().is_empty() && !f.is_distinct() && IN_TURN.contains(&f.fun().name())))
 }
 

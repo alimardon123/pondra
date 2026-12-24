@@ -1477,7 +1477,7 @@ mod duck {
             Ok(Box::new(Moments { which: self.which, sums: Sums::default() }))
         }
         fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-            Ok(["n", "sum", "sum_sqr", "sum_cub", "sum_four"]
+            Ok(["n", "first", "sum", "sum_sqr", "sum_cub", "sum_four"]
                 .iter()
                 .map(|s| Arc::new(Field::new(datafusion::logical_expr::utils::format_state_name(args.name, s), DataType::Float64, false)))
                 .collect())
@@ -1485,10 +1485,12 @@ mod duck {
     }
 
     /// DuckDB's sums for a skewness or a kurtosis: the count, and the sums of the values, their squares, cubes and fourth
-    /// powers (`n`, `sum`, `sum_sqr`, `sum_cub` and `sum_four` in DuckDB's source).
+    /// powers (`n`, `sum`, `sum_sqr`, `sum_cub` and `sum_four` in DuckDB's source), here of the values past the first of them:
+    /// a time in seconds since 1970 to the fourth power has no digit left for what tells two of them apart.
     #[derive(Debug, Default, Clone, Copy, PartialEq)]
     struct Sums {
         n: f64,
+        first: f64,
         sum: f64,
         sum_sqr: f64,
         sum_cub: f64,
@@ -1496,24 +1498,28 @@ mod duck {
     }
 
     impl Sums {
-        fn add(self, x: f64) -> Sums {
-            Sums {
-                n: self.n + 1.0,
-                sum: self.sum + x,
-                sum_sqr: self.sum_sqr + x * x,
-                sum_cub: self.sum_cub + x * x * x,
-                sum_four: self.sum_four + x * x * x * x,
-            }
-        }
+        fn add(self, x: f64) -> Sums { self.merge(Sums { n: 1.0, first: x, ..Sums::default() }) }
 
+        /// Both, `o`'s values told past this one's first as they are past its own.
         fn merge(self, o: Sums) -> Sums {
-            Sums { n: self.n + o.n, sum: self.sum + o.sum, sum_sqr: self.sum_sqr + o.sum_sqr, sum_cub: self.sum_cub + o.sum_cub, sum_four: self.sum_four + o.sum_four }
+            if self.n == 0.0 {
+                return o;
+            }
+            let (n, d) = (o.n, o.first - self.first);
+            Sums {
+                n: self.n + n,
+                first: self.first,
+                sum: self.sum + o.sum + n * d,
+                sum_sqr: self.sum_sqr + o.sum_sqr + d * (2.0 * o.sum + n * d),
+                sum_cub: self.sum_cub + o.sum_cub + d * (3.0 * o.sum_sqr + d * (3.0 * o.sum + n * d)),
+                sum_four: self.sum_four + o.sum_four + d * (4.0 * o.sum_cub + d * (6.0 * o.sum_sqr + d * (4.0 * o.sum + n * d))),
+            }
         }
 
         /// DuckDB's answer for `which`: None where DuckDB's is NULL (too few values, or no spread). An answer that isn't
         /// finite is the caller's error.
         fn answer(self, which: Which) -> Option<f64> {
-            let Sums { n, sum, sum_sqr, sum_cub, sum_four } = self;
+            let Sums { n, sum, sum_sqr, sum_cub, sum_four, .. } = self;
             if n == 0.0 {
                 return None;
             }
@@ -1573,16 +1579,16 @@ mod duck {
             Ok(())
         }
         fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-            let [n, sum, sum_sqr, sum_cub, sum_four] = [0, 1, 2, 3, 4].map(|i| states[i].as_primitive::<Float64Type>());
+            let [n, first, sum, sum_sqr, sum_cub, sum_four] = [0, 1, 2, 3, 4, 5].map(|i| states[i].as_primitive::<Float64Type>());
             for r in 0..n.len() {
-                let other = Sums { n: n.value(r), sum: sum.value(r), sum_sqr: sum_sqr.value(r), sum_cub: sum_cub.value(r), sum_four: sum_four.value(r) };
+                let other = Sums { n: n.value(r), first: first.value(r), sum: sum.value(r), sum_sqr: sum_sqr.value(r), sum_cub: sum_cub.value(r), sum_four: sum_four.value(r) };
                 self.sums = self.sums.merge(other);
             }
             Ok(())
         }
         fn state(&mut self) -> Result<Vec<ScalarValue>> {
             let s = self.sums;
-            Ok([s.n, s.sum, s.sum_sqr, s.sum_cub, s.sum_four].map(|v| ScalarValue::Float64(Some(v))).to_vec())
+            Ok([s.n, s.first, s.sum, s.sum_sqr, s.sum_cub, s.sum_four].map(|v| ScalarValue::Float64(Some(v))).to_vec())
         }
         fn evaluate(&mut self) -> Result<ScalarValue> {
             let Some(answer) = self.sums.answer(self.which) else { return Ok(ScalarValue::Float64(None)) };

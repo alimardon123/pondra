@@ -37,20 +37,22 @@ use std::collections::VecDeque;
 use std::iter::{once, repeat_n};
 use std::sync::Arc;
 
-/// Puts `ByBatchExec` in the place of each window over rows sorted by group whose functions `Kind::of` knows.
+/// Puts `ByBatchExec` in the place of each window over rows sorted by group whose functions `Kind::of` knows, and has one whose
+/// functions read whole groups answer many of them at a time where they can (`windows_whole`).
 #[derive(Debug)]
 pub struct WindowsByBatch;
 
 impl PhysicalOptimizerRule for WindowsByBatch {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        execs_up(plan, &mut |p| {
+        let plan = execs_up(plan, &mut |p| {
             let by_batch = p.downcast_ref::<BoundedWindowAggExec>().filter(|w| streams(w)).map(|w| ByBatchExec::new(w.clone())).transpose()?;
             Ok(match by_batch {
                 Some(b) => Transformed::yes(Arc::new(b) as Arc<dyn ExecutionPlan>),
                 None => Transformed::no(p),
             })
         })
-        .data()
+        .data()?;
+        crate::shown::each(plan, &crate::windows_whole::by_groups)
     }
 
     fn name(&self) -> &str { "windows_by_batch" }
@@ -520,7 +522,7 @@ fn lookup(entries: &VecDeque<Kept>, from: u64, to: u64, picks: &mut Vec<(usize, 
 }
 
 /// The rows of a batch where a key starts: where `cols` change, and the first row when `first` says it starts one.
-fn breaks(cols: &[ArrayRef], first: bool) -> Result<Vec<usize>> {
+pub(crate) fn breaks(cols: &[ArrayRef], first: bool) -> Result<Vec<usize>> {
     let mut at: Vec<usize> = if cols.is_empty() { vec![] } else { partition(cols)?.ranges().iter().skip(1).map(|r| r.start).collect() };
     if first {
         at.insert(0, 0);
@@ -529,7 +531,7 @@ fn breaks(cols: &[ArrayRef], first: bool) -> Result<Vec<usize>> {
 }
 
 /// The values of `exprs` over `batch`, one array each.
-fn columns(exprs: &[Arc<dyn PhysicalExpr>], batch: &RecordBatch) -> Result<Vec<ArrayRef>> { exprs.iter().map(|e| e.evaluate(batch)?.into_array(batch.num_rows())).collect() }
+pub(crate) fn columns(exprs: &[Arc<dyn PhysicalExpr>], batch: &RecordBatch) -> Result<Vec<ArrayRef>> { exprs.iter().map(|e| e.evaluate(batch)?.into_array(batch.num_rows())).collect() }
 
 #[cfg(test)]
 mod tests {

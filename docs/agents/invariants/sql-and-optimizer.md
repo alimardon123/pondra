@@ -328,6 +328,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
    (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
    windows' spill disk (423). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`, harness `max_memory`
+580. **A window function that reads whole groups answers many of them in one call, each as it would alone** (`windows_whole.rs`).
+   MATCH_RECOGNIZE's functions and `ntile` are `InGroups`: `Groups::answer` gets the arguments' columns over some groups, where
+   each group starts, and where to cut the answer, and must keep nothing of one group for the next (a budget, a match's number, a
+   row counted from the group's start). A window all of whose functions are such runs as `ByGroups`, which holds no rows but
+   those of groups still coming; beside any other function, DataFusion's window calls them a group at a time (`Alone`). An answer is
+   made anew for each cut, so no batch keeps another's rows. `cargo test --lib partitions_together_answer_as_each_alone`,
+   `cargo test --lib a_rank_is_a_bigint`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
@@ -370,3 +377,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `string_agg`s all ask for one order is one step over its groups' rows sorted by group and then by that order; any other
    aggregate that heeds an order (`first_value`), a DISTINCT, or a second order keeps DataFusion's two steps.
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
+579. **A ROLLUP's rows are looked up once while its groups are few** (`sets_once.rs`). A partial aggregate of grouping sets, one of
+   which is of all the keys, finds its groups by all of them in `few_groups`' table, and puts each group up once for each set, with
+   its states: rows as the partial aggregate's own, which the final one merges. (No second table of each set's groups: a
+   `PartialReduce` of grouping sets loses the set's column when it spills.) The rows left once there are too many groups go to
+   DataFusion's, which looks each row up by every set, and so does a partition of no rows (the grand total has a row there).
+   DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
+   list, stay with DataFusion's.
+   `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`

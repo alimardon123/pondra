@@ -197,6 +197,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+sets_once engine
 nans engine
 fresh engine
 friendly engine
@@ -286,6 +287,7 @@ first_rows engine
 packed_sort engine
 window_frames engine
 windows_by_batch engine
+windows_whole engine
 moment_format engine
 moment_text engine
 decimal_sums engine
@@ -344,6 +346,8 @@ sys engine
 signin engine
 similar_to engine
 pg_regex engine
+slides engine
+pairs engine
 window_exclude engine
 ranks engine
 tasks engine
