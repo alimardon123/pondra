@@ -125,22 +125,17 @@ impl Look<'_> {
         let mut files: Vec<(&DataFile, bool)> = meta.files.iter().map(|f| (f, may_hold(f, checks))).collect();
         files.sort_by_key(|(f, _)| Reverse(f.ord));
         files.truncate(files.iter().rposition(|(_, asked)| *asked).map_or(0, |i| i + 1));
-        let Some(log) = crate::query::log_rows(lake, meta, table, upto).await? else {
-            rest.sleep();
-            return Ok(None);
-        };
+        let Some(log) = crate::query::log_rows(lake, meta, table, upto).await? else { return Ok(None) };
         let alone = log.is_empty() && files.iter().all(|(f, _)| f.ord == files[0].0.ord); // (no part is newer than another: no key is read)
         let whole = meta.reading().read_schema()?;
         let keys = if alone { 0 } else { meta.key.len() };
         let deleted = whole.field_with_name("_deleted").ok().map(|f| f.name().as_str());
         let Some(read) = columns(&whole, meta.key[..keys].iter().map(String::as_str).chain(named.iter().copied()).chain(deleted)) else { return Ok(None) };
         let hot = crate::hot::of(lake);
-        let mut parts = log.iter().enumerate().map(|(i, (rows, ends))| Part::log(i, rows, ends.as_ref(), &read)).collect::<Result<Vec<_>>>()?;
+        let mut parts = Part::of_log(&log, &read)?;
+        let logs = parts.len();
         for (f, _) in files.iter().filter(|(_, asked)| *asked) {
-            let Some(held) = hot.whole(f, &read) else {
-                rest.sleep();
-                return Ok(None);
-            };
+            let Some(held) = hot.whole(f, &read) else { return Ok(None) };
             parts.push(Part::file(f, held));
         }
         // (with no newer part to look in, a count needs no row, and no more than enough are read)
@@ -149,7 +144,7 @@ impl Look<'_> {
             return Ok(Some((RecordBatch::new_empty(read), found.count)));
         }
         // (the log's parts, and those of the files newer than a row found, the keys alone)
-        parts.truncate(log.len());
+        parts.truncate(logs);
         let oldest = found.places.iter().map(|(of, _)| *of).min();
         let names = columns(&whole, meta.key.iter().map(String::as_str)).context("a key's column is missing")?;
         if !alone {
@@ -225,16 +220,35 @@ const LOG: u64 = u64::MAX;
 /// A log's batch of fewer rows than this is looked through whole: its ranges take longer to work out.
 const SMALL: usize = 64;
 
+/// The most small batches of a log that are one part (`Part::of_log`): 8,192 rows of 32 a batch.
+const RUN: usize = 256;
+
 impl Part {
     fn place(f: &DataFile) -> (u64, usize) { (f.ord, 0) }
 
     fn file(f: &DataFile, held: Held) -> Part { Part { place: Part::place(f), ends: held.ends(), rows: Rows::File(held) } }
 
-    /// The log's `i`-th batch `rows`, whose columns' ranges are kept in `ends`: the columns of `read`.
-    fn log(i: usize, rows: &RecordBatch, ends: Option<&Lazy>, read: &SchemaRef) -> Result<Part> {
-        let at = read.fields().iter().map(|f| rows.schema_ref().index_of(f.name())).collect::<std::result::Result<Vec<_>, _>>()?;
-        let of = |c: &usize| ends.filter(|_| rows.num_rows() >= SMALL).and_then(|ends| bounds_of(rows, ends, *c));
-        Ok(Part { place: (LOG, i), ends: at.iter().map(of).collect(), rows: Rows::Log(rows.project(&at)?) })
+    /// The log's batches, oldest first, each with its columns' ranges as they are kept: the columns of `read`. Small ones that follow each
+    /// other are one part: a part costs more than a row, and a table has a batch for each commit since its last fold.
+    fn of_log(log: &[(RecordBatch, Option<Lazy>)], read: &SchemaRef) -> Result<Vec<Part>> {
+        let Some((first, _)) = log.first() else { return Ok(vec![]) };
+        let at = read.fields().iter().map(|f| first.schema_ref().index_of(f.name())).collect::<std::result::Result<Vec<_>, _>>()?;
+        let small = |(rows, _): &(RecordBatch, Option<Lazy>)| rows.num_rows() < SMALL;
+        let mut parts = vec![];
+        for run in log.chunk_by(|a, b| small(a) && small(b)).flat_map(|run| run.chunks(RUN)) {
+            let place = (LOG, parts.len());
+            parts.push(match run {
+                [(rows, ends)] => {
+                    let of = |c: &usize| ends.as_ref().filter(|_| rows.num_rows() >= SMALL).and_then(|ends| bounds_of(rows, ends, *c));
+                    Part { place, ends: at.iter().map(of).collect(), rows: Rows::Log(rows.project(&at)?) }
+                }
+                _ => {
+                    let rows = run.iter().map(|(rows, _)| rows.project(&at)).collect::<std::result::Result<Vec<_>, _>>()?;
+                    Part { place, ends: vec![None; at.len()], rows: Rows::Log(concat_batches(rows[0].schema_ref(), &rows)?) }
+                }
+            });
+        }
+        Ok(parts)
     }
 
     /// How many rows each of its batches has.
@@ -251,6 +265,13 @@ impl Part {
             Rows::File(held) => held.batch(&(0..n).collect::<Vec<_>>(), b),
             Rows::Log(rows) => Unread { cells: rows.columns()[..n].iter().map(|a| Cell::from(a.clone())).collect(), rows: rows.num_rows() },
         }
+    }
+
+    /// Its batches that may hold a row with, in each column of `asked`, a value from its least to its greatest (`overlaps`): each one's place
+    /// and how many rows it has.
+    fn asked<'a>(&self, asked: impl Iterator<Item = (usize, Option<&'a Bounds>)>) -> Result<Vec<(usize, usize)>> {
+        let may = asked.map(|(c, ends)| self.overlaps(c, ends)).collect::<Result<Vec<_>>>()?;
+        Ok(self.sizes().into_iter().enumerate().filter(|(b, _)| may.iter().flatten().all(|may| may.value(*b))).collect())
     }
 
     /// Which of its batches may hold a value of column `c` from the least to the greatest of `asked` (`bounds`, of one batch):
@@ -302,8 +323,7 @@ impl Found {
         let each: usize = checks.iter().map(cost).sum();
         let (mut batches, mut compared) = (vec![], 0);
         for part in parts {
-            let may = asked.iter().map(|(at, ends, _)| part.overlaps(*at, ends.as_ref())).collect::<Result<Vec<_>>>()?;
-            for (b, rows) in part.sizes().into_iter().enumerate().filter(|(b, _)| may.iter().flatten().all(|may| may.value(*b))) {
+            for (b, rows) in part.asked(asked.iter().map(|(at, ends, _)| (*at, ends.as_ref())))? {
                 compared += rows * each;
                 batches.push((part, b));
             }
@@ -355,12 +375,11 @@ fn cost(c: &Check) -> usize {
 fn hidden(parts: &[Part], names: &SchemaRef, rows: &RecordBatch, places: &[((u64, usize), usize)]) -> Result<Option<BooleanBuffer>> {
     let key: Vec<&str> = names.fields().iter().map(|f| f.name().as_str()).collect();
     let keys: Vec<ArrayRef> = key.iter().map(|k| rows.column_by_name(k).cloned().context("a key's column is missing")).collect::<Result<_>>()?;
-    let ends = bounds(&keys[..1]);
+    let ends: Vec<_> = keys.iter().map(|k| bounds(std::slice::from_ref(k))).collect();
     let mut hidden = vec![false; places.len()];
     let mut looked = 0;
     for part in parts {
-        let may = part.overlaps(0, ends.as_ref())?;
-        for (b, n) in part.sizes().into_iter().enumerate().filter(|(b, _)| may.as_ref().is_none_or(|may| may.value(*b))) {
+        for (b, n) in part.asked(ends.iter().map(Option::as_ref).enumerate())? {
             let older = |of: (u64, usize)| of < part.place || (of == part.place && of.0 == LOG);
             let js: Vec<usize> = (0..places.len()).filter(|&j| !hidden[j] && older(places[j].0)).collect();
             if js.is_empty() {
@@ -440,6 +459,40 @@ mod tests {
         assert!(!within(&ScalarValue::Int64(Some(6)), &ScalarValue::Int64(Some(9)), &five, 0), "5 is below 6");
     }
 
+    /// A log's batch of rows, each a key of two columns, with its columns' ranges to be kept as the log keeps them.
+    fn batch(keys: impl Iterator<Item = (i64, i64)>) -> (RecordBatch, Option<Lazy>) {
+        let (w, o): (Vec<i64>, Vec<i64>) = keys.unzip();
+        let of = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        (RecordBatch::try_from_iter([("w", of(w)), ("o", of(o))]).unwrap(), Some((0..2).map(|_| Default::default()).collect()))
+    }
+
+    /// The log's small batches that follow each other are looked through as one, where a key's later row still hides its earlier one: in the
+    /// same part, and in a part after it.
+    #[test]
+    fn a_logs_small_batches_are_one_part_whose_later_rows_hide_the_earlier() {
+        let log = [batch([(1, 5)].into_iter()), batch([(1, 5), (1, 6)].into_iter()), batch((0..100).map(|o| (2, o))), batch([(1, 6)].into_iter()), batch([(1, 7)].into_iter())];
+        let read = log[0].0.schema();
+        let parts = Part::of_log(&log, &read).unwrap();
+        assert_eq!(parts.iter().map(|p| (p.place.1, p.sizes())).collect::<Vec<_>>(), [(0, vec![3]), (1, vec![100]), (2, vec![2])]);
+        let (rows, _) = batch([(1, 5), (1, 5), (1, 6), (1, 6), (1, 7)].into_iter());
+        let places = [((LOG, 0), 0), ((LOG, 0), 1), ((LOG, 0), 2), ((LOG, 2), 0), ((LOG, 2), 1)];
+        let gone = hidden(&parts, &read, &rows, &places).unwrap().expect("few rows to look through");
+        assert_eq!(gone.iter().collect::<Vec<_>>(), [true, false, true, false, false]);
+    }
+
+    /// A newer part is looked through for a row's key only where the range of each of the key's columns may hold it: in a table whose key
+    /// begins alike everywhere (one shop's orders), the batches of other orders are passed over, however many rows they are.
+    #[test]
+    fn newer_rows_are_looked_through_only_where_every_part_of_a_key_may_be() {
+        let n = LOOKED as i64 / 16;
+        let log: Vec<_> = (0..20).map(|b| batch((b * n..(b + 1) * n).map(|o| (1, o)))).collect();
+        let read = log[0].0.schema();
+        let parts = Part::of_log(&log, &read).unwrap();
+        let (rows, _) = batch([(1, 5)].into_iter());
+        let gone = hidden(&parts, &read, &rows, &[((LOG, 0), 5)]).unwrap().expect("one batch to look through, not twenty");
+        assert_eq!(gone.iter().collect::<Vec<_>>(), [false]);
+    }
+
     /// A look that gave up lets the next askings go to a plan: one, then two, four … `LONGEST` at most; one that answers starts
     /// it over.
     #[test]
@@ -462,7 +515,7 @@ mod tests {
     fn the_rows_found_are_all_a_number_or_as_many_as_are_enough() {
         let read: SchemaRef = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new("customer", DataType::Int64, true)]));
         let rows = RecordBatch::try_new(read.clone(), vec![Arc::new(Int64Array::from_iter_values((0..9_000).map(|i| i % 3)))]).unwrap();
-        let parts = [Part::log(0, &rows, None, &read).unwrap()];
+        let parts = Part::of_log(&[(rows, None)], &read).unwrap();
         let of = |checks: &[Check], counts: bool, enough: Option<usize>| Found::of(&parts, &read, checks, counts, enough, MOST, &Rest::default()).unwrap();
         let few = of(&[customer(1)], false, Some(5)).unwrap();
         assert_eq!((few.count, few.places.iter().map(|(_, row)| *row).collect::<Vec<_>>()), (5, vec![1, 4, 7, 10, 13]));
