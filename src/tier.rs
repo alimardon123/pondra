@@ -873,7 +873,8 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
 /// table is still whole (`past_from`). The newest purge every reader has passed, and those after it,
 /// are kept. Whether anything changed.
 fn settle(meta: &mut TableMeta, dmeta: &mut TableMeta, now: u64, retain_ms: u64) -> bool {
-    let Some(i) = meta.purges.iter().rposition(|p| now - p.1 >= retain_ms) else { return false };
+    // (a purge of a leader whose clock was ahead of this one's is as new as can be, not as old)
+    let Some(i) = meta.purges.iter().rposition(|p| now.saturating_sub(p.1) >= retain_ms) else { return false };
     let settled = meta.purges[i].0 as i64;
     let kept = now.saturating_sub(meta.retention_secs.map_or(crate::ddl::KEEP_MS, |s| s * 1000)) as i64 * 1000;
     use crate::bounds::Ranged;
@@ -2777,6 +2778,17 @@ mod tests {
         assert_eq!([(300, 40, 1), (4_000_000, mb(150), 1), (5_900_000, mb(200), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 1, 1]);
         assert_eq!([(8_000_000, mb(300), 1), (10_000_000, mb(400), 1), (16_000_000, mb(600), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [2, 3, 4]);
         assert_eq!([(300, 40, 3), (1_000_000, mb(12), 3), (4_000_000, mb(150), 3), (24_000_000, mb(900), 3)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 2, 3, 6]);
+    }
+
+    /// A purge a leader wrote by a clock ahead of its successor's isn't settled at once: `now - when` below zero is no age at all.
+    #[test]
+    fn a_purge_from_a_clock_ahead_of_this_leaders_is_new() {
+        let (mut t, mut dead) = (super::TableMeta::default(), super::TableMeta::default());
+        t.purges.extend([(5, 1_000), (9, 100_000)]);
+        assert!(!super::settle(&mut t, &mut dead, 99_000, 50_000), "nothing of it is to go yet");
+        assert_eq!(t.purges, [(5, 1_000), (9, 100_000)]);
+        assert!(super::settle(&mut t, &mut dead, 150_000, 50_000), "50 s on, every reader has passed it");
+        assert_eq!(t.purges, [(9, 100_000)]);
     }
 
     /// A history merge leaves out the versions whose next came before the past it keeps (`Kind::History`).
