@@ -97,7 +97,7 @@ The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.
 
 **Views, files and settings**
 
-- **A new table's Parquet files are ZSTD**, about a quarter smaller than LZ4's. `PONDRA_CODEC=lz4` keeps LZ4.
+- **A new table's Parquet files are ZSTD**, about a quarter smaller than LZ4's and readable by every engine we tried, Trino and Athena among them. A query with nothing held in memory takes about a fifth longer over them from a local disk, and less from a bucket. `PONDRA_CODEC=lz4` keeps LZ4.
 - **A file's whole numbers are packed as distances** (`DELTA_BINARY_PACKED`) where that is smaller. Iceberg's Spark runtimes before 1.10 refuse such a file and name the setting that reads it.
 - **A materialized view whose query has a subquery, made before 0.90.0**, follows the tables in it only once you make it again with `CREATE OR REPLACE`.
 - **Materialized view options `window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`, `lag` and `expect` are refused by name**: a window is the query's `GROUP BY`, `SCHEDULE` says when, and `EXPECT` is a clause. `pondra.expectations` is `pondra.checks`.

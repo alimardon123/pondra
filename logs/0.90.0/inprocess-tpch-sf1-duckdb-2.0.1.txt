@@ -1,0 +1,18 @@
+tools/bench/memory.py --rows 1000000 --tpch <sf1> --runs 2 --only pondra,duckdb --settle 3, 2026-12-24, 4 cores, the wheel built from a profile (bc22b0bbe)
+
+                                    pondra        duckdb
+import                            0.0310 s      0.1296 s
+open                              0.0473 s      0.0557 s
+first answer                      0.1212 s      0.2223 s
+memory idle (MB)                       106           106
+load series                       0.1941 s      0.0527 s
+aggregate (warm)                  0.0138 s      0.0050 s
+aggregate of a DECIMAL (warm)      0.0059 s      0.0043 s
+a key's row (warm)                0.0015 s      0.0014 s
+one-row INSERT                    0.0011 s      0.0008 s
+memory after load (MB)                 173           147
+TPC-H load                        2.6544 s      0.8978 s
+TPC-H 22 (cold)                   2.0820 s      0.9224 s
+TPC-H 22 (warm)                   0.7609 s      0.8735 s
+memory after TPC-H (MB)               1405          1455
+close                             0.0113 s      0.0902 s
