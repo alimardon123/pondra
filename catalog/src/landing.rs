@@ -96,14 +96,14 @@ impl Landing {
     /// Changes it and those it runs inside: a load alone where `to` leaves one as it is.
     fn set(&self, to: fn(u32) -> u32) {
         for m in self.all() {
-            let _ = m.at.fetch_update(SeqCst, SeqCst, |at| Some(to(at)).filter(|new| *new != at)); // (an error: as it was)
+            let _ = m.at.try_update(SeqCst, SeqCst, |at| Some(to(at)).filter(|new| *new != at)); // (an error: as it was)
         }
     }
 
     /// One more commit on its way, here and in those it runs inside. False, and none is, where one of them was stopped.
     fn more(&self) -> bool {
         let one = |at: u32| (at & STOPPED == 0).then_some(at + 1);
-        if self.at.fetch_update(SeqCst, SeqCst, one).is_err() {
+        if self.at.try_update(SeqCst, SeqCst, one).is_err() {
             return false;
         }
         let all = self.of.as_ref().is_none_or(|of| of.more());
@@ -118,7 +118,7 @@ impl Landing {
 
     /// Marks it stopped, as `may_stop` does, for who looks again soon and waits for nothing: false while it `lands`.
     pub fn stops(&self) -> bool {
-        self.at.fetch_update(SeqCst, SeqCst, |at| (at & (COUNT | LANDED | ENDED) == 0).then_some(at | STOPPED)).is_ok()
+        self.at.try_update(SeqCst, SeqCst, |at| (at & (COUNT | LANDED | ENDED) == 0).then_some(at | STOPPED)).is_ok()
     }
 
     /// Ends once the statement may be stopped, and marks it stopped: with no commit on its way, and none in that it is about to
