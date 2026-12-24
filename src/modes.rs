@@ -3,7 +3,6 @@
 //! its own in a map of each group's took hundreds.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::mem::{size_of_val, take as taken};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,7 +10,7 @@ use datafusion::arrow::array::{make_comparator, new_empty_array, Array, ArrayRef
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::compute::{cast, concat, take, SortOptions};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Schema, UInt32Type};
-use datafusion::common::{plan_err, Result, ScalarValue};
+use datafusion::common::{plan_err, HashMap, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility};
