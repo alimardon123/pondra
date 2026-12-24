@@ -348,7 +348,7 @@ mod tests {
     use datafusion::datasource::MemTable;
     use datafusion::execution::memory_pool::FairSpillPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::prelude::{SessionConfig, SessionContext};
+    use datafusion::prelude::{col, SessionConfig, SessionContext};
     use std::sync::Arc;
 
     /// 2,000 rows in order, of groups of one to seven rows (or one of them all), in batches of `batch`.
@@ -362,7 +362,8 @@ mod tests {
             let s: StringViewArray = rows.clone().map(|v| Some(format!("{v:0100}"))).collect();
             RecordBatch::try_from_iter([("g", Arc::new(g) as _), ("id", Arc::new(Int32Array::from_iter_values(rows)) as _), ("s", Arc::new(s) as _)]).unwrap()
         }).collect();
-        ctx.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap())).unwrap();
+        let order = vec![vec![col("g").sort(true, false), col("id").sort(true, false)]]; // (so that no sort holds the rows too)
+        ctx.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap().with_sort_order(order))).unwrap();
         ctx
     }
 
