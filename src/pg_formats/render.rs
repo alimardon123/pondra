@@ -146,14 +146,13 @@ fn value(t: &NaiveDateTime, p: &Pat, zone: &dyn Fn() -> (i32, String)) -> Result
     if let Some(out) = clock(of_day, p) {
         return Ok(out);
     }
-    let iso = d.iso_week();
+    let iso = || d.iso_week();
     let year = pg_year(d.year());
-    let iso_year = pg_year(iso.year());
+    let iso_year = || pg_year(iso().year());
     let month = i64::from(d.month());
     let day = i64::from(d.day());
     let doy = i64::from(d.ordinal());
     let sunday_based = i64::from(d.weekday().number_from_sunday());
-    let monday_based = i64::from(d.weekday().number_from_monday());
     let month_name = MONTHS[(month - 1) as usize];
     let day_name = DAYS[(sunday_based - 1) as usize];
     Ok(match kw.to_uppercase().as_str() {
@@ -173,23 +172,23 @@ fn value(t: &NaiveDateTime, p: &Pat, zone: &dyn Fn() -> (i32, String)) -> Result
         "YYY" => Out::Num(year % 1000, 3),
         "YY" => Out::Num(year % 100, 2),
         "Y" => Out::Num(year % 10, 1),
-        "IYYY" => Out::Num(iso_year, 4),
-        "IYY" => Out::Num(iso_year % 1000, 3),
-        "IY" => Out::Num(iso_year % 100, 2),
-        "I" => Out::Num(iso_year % 10, 1),
+        "IYYY" => Out::Num(iso_year(), 4),
+        "IYY" => Out::Num(iso_year() % 1000, 3),
+        "IY" => Out::Num(iso_year() % 100, 2),
+        "I" => Out::Num(iso_year() % 10, 1),
         "MONTH" => Out::Name(cased(kw, month_name), 9),
         "MON" => Out::Text(cased(kw, &month_name[..3])),
         "MM" => Out::Num(month, 2),
         "DAY" => Out::Name(cased(kw, day_name), 9),
         "DY" => Out::Text(cased(kw, &day_name[..3])),
         "DDD" => Out::Num(doy, 3),
-        "IDDD" => Out::Num(iso_day_of_year(d, iso.year())?, 3),
+        "IDDD" => Out::Num(iso_day_of_year(d, iso().year())?, 3),
         "DD" => Out::Num(day, 2),
         "D" => Out::Num(sunday_based, 1),
-        "ID" => Out::Num(monday_based, 1),
+        "ID" => Out::Num(i64::from(d.weekday().number_from_monday()), 1),
         "W" => Out::Num((day - 1) / 7 + 1, 1),
         "WW" => Out::Num((doy - 1) / 7 + 1, 2),
-        "IW" => Out::Num(i64::from(iso.week()), 2),
+        "IW" => Out::Num(i64::from(iso().week()), 2),
         "CC" => Out::Num(century(year, d.year() <= 0), 2),
         "J" => Out::Num(i64::from(d.num_days_from_ce()) + JULIAN_OFFSET, 0),
         "Q" => Out::Num((month - 1) / 3 + 1, 1),

@@ -404,6 +404,66 @@ SELECT v FROM under_dec
 statement ok
 DROP TABLE under_dec
 
+# The point of a number in scientific notation moves as the exponent says, in a cast, a column of texts, an INSERT, a list and an
+# UPDATE; a number past the column's digits is refused (22003), and an exponent with no digits is no number (22P02).
+statement ok
+CREATE TABLE typed_numbers (id INT, n NUMERIC(12,4), w BIGINT, a NUMERIC(8,2)[])
+
+statement ok
+INSERT INTO typed_numbers VALUES (1, '1e2', '0x10', '{1e2,2.5E-1}'), (2, '1.00005e0', '1_000', '{1_000.5}'), (3, ' -2.5e-3 ', ' 7 ', NULL)
+
+query IRII
+SELECT id, n, w, a[1] FROM typed_numbers ORDER BY id
+----
+1 100 16 100
+2 1.0001 1000 1000.5
+3 -0.0025 7 NULL
+
+statement ok
+UPDATE typed_numbers SET n = '12E+1' WHERE id = 3
+
+query R
+SELECT n FROM typed_numbers WHERE n = '1.2e2'
+----
+120
+
+statement error 22003
+INSERT INTO typed_numbers VALUES (4, '1e9', '1', NULL)
+
+statement error 22P02
+INSERT INTO typed_numbers VALUES (4, '1e', '1', NULL)
+
+query R
+SELECT x::numeric(10,2) FROM (VALUES ('1e2'), ('3.14159e0'), ('1.005'), ('5e-9')) t(x) ORDER BY 1
+----
+0
+1.01
+3.14
+100
+
+query I
+SELECT count(*) FROM typed_numbers
+----
+3
+
+statement ok
+DROP TABLE typed_numbers
+
+# A date's text is read month first, so a DateStyle that asks for another order is refused, never kept and not followed.
+statement error 0A000 to_date
+SET DateStyle = 'ISO, DMY'
+
+statement error 0A000 to_date
+SET datestyle TO ymd
+
+statement ok
+SET DateStyle = 'ISO, MDY'
+
+query TT
+SELECT '03/04/2024'::date::text, to_date('03/04/2024', 'DD/MM/YYYY')::text
+----
+2024-03-04 2024-04-03
+
 # A number rounded to tens or hundreds is a whole number, in a table, a view and a file too: no file has a negative scale.
 statement ok
 CREATE TABLE tens AS SELECT x, x::numeric(3,-2) AS h, x::text::numeric(5,-1) AS t, 1e3 AS e, TRY_CAST(x AS DECIMAL(3,-2)) AS u FROM (VALUES (1250), (-1255), (NULL)) v(x)

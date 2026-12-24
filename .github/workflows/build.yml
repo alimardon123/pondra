@@ -85,6 +85,7 @@ jobs:
       profile: ${{ steps.plan.outputs.profile }}
       measure: ${{ steps.plan.outputs.measure }}
       lto: ${{ steps.plan.outputs.lto }}
+      profiled: ${{ steps.plan.outputs.profiled }}
       packages: ${{ steps.plan.outputs.packages }}
       unit: ${{ steps.plan.outputs.unit }}
       crates: ${{ steps.plan.outputs.crates }}
@@ -177,7 +178,7 @@ jobs:
           if [ "$files" = ALL ] || grep -qE "$guides|^tools/docs_check\.py$|^\.github/workflows/build\.yml$" <<< "$files"; then agents=true; fi
           if [ "$files" != ALL ]; then files=$(grep -vE "$guides" <<< "$files" || true); fi
           has() { [ "$files" = ALL ] || grep -qE "$1" <<< "$files"; }
-          bin='^(src/|base/|platform/|catalog/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
+          bin='^(src/|base/|platform/|catalog/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt|pgo/.*)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
           pkg='^(python/|js/|install\.(sh|ps1)$|tools/(package|smoke|package_check)\.py$|tools/(package_check\.mjs|try_packages\.sh|npm_publish\.sh|try_install\.ps1)$)' # (the packages, and what tries them)
           self='^(\.github/workflows/build\.yml|\.github/actions/crate-cache/.*|tools/(crates\.py|rustc_cache\.sh))$' # (the workflow, and its crate cache)
           release=false
@@ -224,10 +225,13 @@ jobs:
           # (but in the dist profile, with zig for glibc 2.17, when the change is to what only that build tries: the lock
           # file, a build script or the dist profile. A new dependency that links a newer glibc symbol (invariant 48), or a
           # link the dist profile can't make, is then found before main, not on it)
+          # (what makes a release's profile, ADR-110: a pull request's own run tries it all, two hours, and its train needn't again)
+          tuning=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$files" != ALL ] && has '^tools/(pgo/|startup_order\.py$|startup_layout\.rs$|cover\.py$)'; then tuning=true; fi
           dist_profile() { git show "$1:Cargo.toml" 2>/dev/null | awk '/^\[/ { on = index($0, "[profile.dist") == 1 } on'; }
-          if [ "$profile" = release ] && { has '(^|/)build\.rs$|^Cargo\.lock$' || [ "$(dist_profile "$since")" != "$(dist_profile HEAD)" ]; }; then
+          if [ "$profile" = release ] && { [ "$tuning" = true ] || has '(^|/)build\.rs$|^Cargo\.lock$' || [ "$(dist_profile "$since")" != "$(dist_profile HEAD)" ]; }; then
             profile=dist
-            echo "linux-x64 in the dist profile, against glibc 2.17: this changes the lock file, a build script or the dist profile, which only that build tries." >> "$GITHUB_STEP_SUMMARY"
+            echo "linux-x64 in the dist profile, against glibc 2.17: this changes the lock file, a build script, the dist profile or its tuning, which only that build tries." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
           # (the release profile's program beside a dist linux-x64, `release-size`: a change's, a pull request's or a train
@@ -243,11 +247,17 @@ jobs:
             check) echo "The release profile's program is built beside it too (\`release-size\`), held to the release line (and kept, on a train)." >> "$GITHUB_STEP_SUMMARY" ;;
             keep) echo "The release profile's program is measured too (\`release-size\`): this commit's train kept none, and the release line follows main." >> "$GITHUB_STEP_SUMMARY" ;;
           esac
+          # (linux-x64's are built from a profile of the same code at work, ADR-110: a release's, and a change's to how that
+          # is made, which tries it all)
+          profiled=$release
+          if [ "$tuning" = true ]; then profiled=true; fi
+          if [ "$profiled" = true ]; then echo "linux-x64 is built from a profile of itself at work (\`profile\`, about 45 minutes, before it)." >> "$GITHUB_STEP_SUMMARY"; fi
+          echo "profiled=$profiled" >> "$GITHUB_OUTPUT"
           # (a release's packages, a version commit's or a run started by hand, link with fat LTO, his pick 11-14: TPC-DS at
           # SF10 2.4% faster, TPC-H even, the library 6% smaller, but 38 minutes to build against thin's 24, so every other
           # build stays thin: single-node-wip/STATE.md)
           lto=thin
-          if [ "$release" = true ]; then lto=fat; echo "Fat LTO: a release's packages (a version commit, or a run started by hand)." >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ "$profiled" = true ]; then lto=fat; echo "Fat LTO: a release's packages (a version commit, or a run started by hand), or a change to their profile." >> "$GITHUB_STEP_SUMMARY"; fi
           echo "lto=$lto" >> "$GITHUB_OUTPUT"
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
           if [ "$FULL" = true ] && [ "$release" = false ]; then echo "macOS Intel is built on a version commit (the one a release tags) or a run started by hand." >> "$GITHUB_STEP_SUMMARY"; fi
@@ -448,11 +458,26 @@ jobs:
           v=$(grep -A1 '^name = "wasm-bindgen"$' web/Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
           [ "$(wasm-bindgen --version 2>/dev/null | awk '{print $2}')" = "$v" ] || cargo install wasm-bindgen-cli --version "$v" --locked
       - run: bash tools/web_build.sh
+        env:
+          RUSTC_WRAPPER: ${{ github.workspace }}/tools/rustc_cache.sh # (the engine's crate with rustc's parallel front end: the same module byte for byte)
+          PONDRA_RUSTC_FLAGS: -Zthreads=4
       - name: main's module, as CI last measured it (the wasm line is it plus room, tools/web-wasm/README.md)
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/web_wasm_line.py | tee main-wasm.json
-      - run: node tools/web_check.mjs --sizes --main-wasm main-wasm.json
+      # Its checks, side by side (tools/together.py): its requests and sizes, then as a form the SQL cases and a new user's
+      # first hour (`forms` below says both, and has the other forms). Here, where the page is, so that nothing else waits
+      # for it: the page and then the forms were a run's longest path (12-24, 24 minutes).
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: The page's checks
+        run: |
+          pip install -q pyarrow==25.0.1 numpy # (tools/requirements.txt's pyarrow)
+          { echo "module: node tools/web_check.mjs --sizes --main-wasm main-wasm.json"
+            if [ "${{ needs.plan.outputs.forms }}" = true ]; then echo "cases: python tools/forms_check.py --form page --port {port}"; fi
+            if [ "${{ needs.plan.outputs.first_hour }}" = true ]; then echo "first-hour: python tools/first_hour.py --form page --pkg web/pkg --json first-hour-page.json"; fi
+          } | python tools/together.py
       - name: this commit's module size, for the runs after it once main is here (not a pull request's merge, never main's)
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         run: stat -c %s web/pkg/pondra_web_bg.wasm > wasm-bytes.txt
@@ -462,18 +487,56 @@ jobs:
           name: wasm-bytes
           path: wasm-bytes.txt
           retention-days: 30
-      - uses: actions/upload-artifact@v6 # (the forms check's page: not pondra-…, which release.yml takes)
-        if: ${{ !cancelled() }} # (kept when its check fails too, to compare a module byte for byte; the forms check takes it only from a web job that passed)
+      - uses: actions/upload-artifact@v6 # (release.yml takes it by this name, not among its pondra-*)
+        if: ${{ !cancelled() }} # (kept when its check fails too, to compare a module byte for byte)
         with:
           name: web-pkg
           path: |
             web/pkg/pondra_web.js
             web/pkg/pondra_web_bg.wasm
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: first-hour-page # (the other forms': `first-hour`)
+          path: first-hour-page.json
+          if-no-files-found: ignore
+
+  # What linux-x64 is built from, for a release (ADR-110): the program built to count what runs, put to work by our own
+  # benches (tools/pgo/train.py), and its counts. A release whose profile fails is built without one, and says so.
+  profile:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.profiled == 'true' }}
+    name: linux-x64 profile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: ${{ needs.plan.outputs.event != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+          components: llvm-tools # (llvm-profdata, which merges the counts)
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+      - name: Build the program that counts # (every crate anew: main's cached ones don't count)
+        run: tools/pgo/build.sh count cargo build --profile dist --target x86_64-unknown-linux-gnu --workspace --bin pondra
+      - run: pip install -q -r tools/requirements.txt tpchgen-cli==4.0.0
+      - name: Put it to work
+        run: python tools/pgo/train.py target/x86_64-unknown-linux-gnu/dist/pondra pondra.profdata
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-x64-profile
+          path: pondra.profdata* # (and the functions a start runs, beside it: tools/startup_layout.rs)
+          retention-days: 30
 
   # linux-x64 first, on its own: the suite and the tests after the build need its packages alone,
   # so they start once it is built, never waiting for the slowest platform.
   linux:
-    needs: plan
+    needs: [plan, profile]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.binary == 'true' }}
     name: ${{ matrix.platform }}
     permissions:
@@ -519,6 +582,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - uses: actions/download-artifact@v7 # (what the program is tuned by, ADR-110)
+        if: needs.plan.outputs.profiled == 'true' && matrix.platform == 'linux-x64'
+        continue-on-error: true # (none: built without it, below)
+        with:
+          name: linux-x64-profile
       - name: Build # (the program, the library and its launcher, into one folder: the packages carry the two, the archive the program)
         # (a dist build links the library first and the programs after it: each links the whole engine with LTO,
         # and the two at once lost linux-arm64's runner, 16 GB, on every main build from #131 on)
@@ -529,22 +597,32 @@ jobs:
           AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE: "16"
           # (only builds that ship pay for the startup layout, about 45 s more a link: tools/startup_layout.rs.
           # linux-x64's alone so far: zig's lld has linked it with the script, and arm64's hasn't been tried)
-          PONDRA_STARTUP_LAYOUT: ${{ needs.plan.outputs.event != 'pull_request' && matrix.platform == 'linux-x64' && '1' || '' }}
+          PONDRA_STARTUP_LAYOUT: ${{ (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true') && matrix.platform == 'linux-x64' && '1' || '' }}
           CARGO_PROFILE_DIST_LTO: ${{ needs.plan.outputs.lto }} # (fat for a release's packages, else thin: the plan's `lto`)
           # (the release build's root crate with rustc's parallel front end, through the crate cache's wrapper: 15.8 -> 13.9
           # min on 4 cores and the same program byte for byte, 12-19, tools/rustc_cache.sh. Not the dist builds, which ship:
-          # they don't go through the wrapper. Not the unit job: its test library peaks near the runner's 16 GB already)
-          PONDRA_RUSTC_THREADS: ${{ needs.plan.outputs.profile == 'release' && '4' || '' }}
+          # they don't go through the wrapper)
+          PONDRA_RUSTC_FLAGS: ${{ needs.plan.outputs.profile == 'release' && '-Zthreads=4' || '' }}
         run: |
-          # (a runner that fat LTO doesn't fit, by memory or time, builds thin from then on and says so: a release ships
-          # rather than fails on it)
+          # (a release ships rather than fails: one whose build from the profile fails is built without it, and one that fat LTO
+          # doesn't fit, by memory or time, with thin from then on; the run says so)
           dist() {
-            "$@" && return
+            $profiled "$@" && return
+            if [ -n "$profiled" ]; then
+              [ "${{ needs.plan.outputs.event }}" != pull_request ] || return 1 # (it tries the profile)
+              echo "::warning::the build from the profile failed on ${{ matrix.platform }}: its packages are built without one"
+              profiled=
+              "$@" && return
+            fi
             [ "$CARGO_PROFILE_DIST_LTO" = fat ] || return 1
             echo "::warning::fat LTO failed on ${{ matrix.platform }}: its packages are built with thin LTO"
             export CARGO_PROFILE_DIST_LTO=thin
             "$@"
           }
+          profiled=
+          if [ "${{ matrix.platform }}" = linux-x64 ] && [ "${{ needs.plan.outputs.profiled }}" = true ]; then
+            if [ -f pondra.profdata ]; then profiled="tools/pgo/build.sh use pondra.profdata"; else echo "::warning::no profile: linux-x64's packages are built without one"; fi
+          fi
           if [ "${{ needs.plan.outputs.profile }}" = release ]; then
             # (without setup-python's PKG_CONFIG_PATH, as the host job that saves this cache builds: aws-lc-sys's build
             # script watches it, so with it set every run rebuilt aws-lc-sys and the 12 crates over it, 2.3 of the
@@ -575,7 +653,13 @@ jobs:
         # (a pull request builds the release profile, unless it touches what makes the dist one: it is held to that
         # profile's own budget, so a pull request that adds bytes fails itself, not main after it)
         if: matrix.platform == 'linux-x64'
-        run: python tools/size_check.py --bin "$BIN" --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release --main main-size.json --out size.txt' || '' }}
+        run: |
+          python tools/size_check.py --bin "$BIN" --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release --main main-size.json --out size.txt' || '' }}
+          # (and the profile told: a program it matched is a seventh smaller. One it didn't, its names from another compiler
+          # or flag, would ship as if built without it: a release says so, a change to the profile fails)
+          if [ "${{ needs.plan.outputs.profiled }}" = true ] && [ -f pondra.profdata ]; then
+            python tools/size_check.py --bin "$BIN" --platform linux-x64-profiled || { echo "::warning::the profile matched little of the program"; [ "${{ needs.plan.outputs.event }}" != pull_request ]; }
+          fi
       - uses: actions/upload-artifact@v6 # (this build's size, for the runs after it once main is here: a car's, never a pull request's)
         if: ${{ !cancelled() && matrix.platform == 'linux-x64' && needs.plan.outputs.profile == 'release' && github.event_name != 'pull_request' }}
         with:
@@ -586,11 +670,18 @@ jobs:
         if: matrix.platform == 'linux-x64'
         run: python tools/inprocess_check.py --bin "$BIN" --lib "$(dirname "$BIN")/libpondra_lib.so"
       - name: The startup layout held # (a stale tools/startup.txt, which startup.yml traces again each night the code changed, or a build without the script)
-        if: matrix.platform == 'linux-x64' && needs.plan.outputs.event != 'pull_request'
+        id: layout
+        if: matrix.platform == 'linux-x64' && (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true')
         # (read from disk since #205, which drops the program and the library from the page cache first; before it, as
         # just built: the program 26.6 MB on a0eae4f, 29.1-29.8 on main from dcf17f1 to d514755 as the list aged, a build
         # without the layout about 95. The library, which the packages run, is reported until main has measured it)
         run: python tools/startup_order.py check --bin "$BIN" --lib "$(dirname "$BIN")/libpondra_lib.so" --most-mb 31
+      - uses: actions/upload-artifact@v6 # (one it didn't hold for, to be measured: under a name that nothing publishes)
+        if: failure() && steps.layout.outcome == 'failure'
+        with:
+          name: stale-layout-${{ matrix.platform }}
+          path: ${{ env.BIN }}
+          retention-days: 7
       # Signed before it is packaged, so every package holds the signed binary: with the certificates' secrets
       # (ADR-041 §8), a step that says so and does nothing until they are set (signed binaries come after 1.0)
       # (only a run of main's or release/0.80's own code gets them, a push's or one started by hand there: a pull request's run, the train's,
@@ -723,6 +814,7 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
+      PONDRA_RUSTC_FLAGS: -Zthreads=4 -Ccodegen-units=256 -Clto=off # (built to be run here, not to be measured or shipped: tools/rustc_cache.sh)
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -756,6 +848,7 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: 0
+      PONDRA_RUSTC_FLAGS: -Zthreads=4 -Ccodegen-units=256 -Clto=off # (built to be run here, not to be measured or shipped: tools/rustc_cache.sh)
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -790,7 +883,7 @@ jobs:
   # the standard program has them, and with linux-x64's program (the full build) that one lake goes both ways: what the
   # full build wrote the lean one reads and writes, and the full one reads it all again (a part is had by changing the
   # program, never the lake). On main as the other platforms (a failure is said on the pull request that broke it:
-  # `red`), and a pull request's when Cargo.toml or the smoke changes. Its size, stripped, is in the run's summary.
+  # `red`), and a pull request's when Cargo.toml or the smoke changes. Its size, stripped, is in the summary of main's run.
   # (beside linux-x64, not after it: it was a train's last job, and #2022's train waited 11 minutes for it alone)
   lean:
     needs: plan
@@ -803,6 +896,8 @@ jobs:
       actions: read # (linux-x64's job and its packages, waited for below)
     env:
       CARGO_INCREMENTAL: 0
+      # (built to be run here, not to be shipped: tools/rustc_cache.sh. Main's own is measured too: `Its size`)
+      PONDRA_RUSTC_FLAGS: -Zthreads=4${{ needs.plan.outputs.event != 'push' && ' -Ccodegen-units=256 -Clto=off' || '' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
@@ -824,6 +919,7 @@ jobs:
           hit: ${{ steps.crates.outputs.hit }}
           keep: ${{ needs.plan.outputs.event != 'pull_request' }} # (main's, as rust-cache's)
       - name: Its size
+        if: needs.plan.outputs.event == 'push'
         run: |
           strip -o pondra-lean target/release/pondra
           echo "The lean program (release profile, stripped): $(stat -c %s pondra-lean) bytes, $(gzip -6 -c pondra-lean | wc -c) gzipped." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -942,14 +1038,14 @@ jobs:
           if-no-files-found: ignore
 
   # One set of SQL cases on every form (tools/forms_check.py, reviews/form-parity.md): each answers as a node does, or
-  # refuses by the name docs/forms.json lists. The page in Node, a node in this process on a folder and in memory, and a
-  # node; the train's and main's runs add three nodes. Then a new user's first hour, scripted and timed
+  # refuses by the name docs/forms.json lists. A node in this process on a folder and in memory, and a node; the train's
+  # and main's runs add three nodes. (The page in Node: `web`.) Then a new user's first hour, scripted and timed
   # (tools/first_hour.py, redesign step 12): each form, the wheel installed as a user installs it, the cluster on the
   # same runs. A step that fails fails the job; each form's times go to the summary and the artifact `first-hour`.
-  # From what linux-x64 and web built: no build of its own.
+  # From what linux-x64 built: no build of its own.
   forms:
-    needs: [plan, linux, web]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.web.result == 'success' && (needs.plan.outputs.forms == 'true' || needs.plan.outputs.first_hour == 'true') }}
+    needs: [plan, linux]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && (needs.plan.outputs.forms == 'true' || needs.plan.outputs.first_hour == 'true') }}
     name: forms, first hour
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -958,39 +1054,35 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
       - uses: actions/download-artifact@v7
         with:
           name: ${{ needs.plan.outputs.packages }}-linux-x64
           path: dist
-      - uses: actions/download-artifact@v7
-        with:
-          name: web-pkg
-          path: web/pkg
       - name: linux-x64's binary, and the library from its wheel
         run: |
           mkdir -p bin && tar xzf dist/pondra-linux-x64.tar.gz -C bin
           unzip -p dist/*.whl 'pondra/_lib/libpondra_lib.so' > bin/libpondra_lib.so && ls -l bin
       - run: pip install pyarrow==25.0.1 numpy # (tools/requirements.txt's pyarrow: slt_check.py reads the answers with it)
       - if: needs.plan.outputs.forms == 'true'
-        run: python3 tools/forms_check.py --form page,inprocess,memory,server${{ github.event_name != 'pull_request' && ',cluster' || '' }} --bin bin/pondra --lib bin/libpondra_lib.so --out forms.json
+        run: | # (the cluster, three nodes and as long as the others together, beside them)
+          check="python3 tools/forms_check.py --bin bin/pondra --lib bin/libpondra_lib.so --port {port}"
+          { echo "one: $check --form inprocess,memory,server --out forms.json"
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || echo "cluster: $check --form cluster --out forms-cluster.json"
+          } | python3 tools/together.py
       - uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: forms-failures
-          path: forms.json
+          path: forms*.json
           if-no-files-found: ignore
       - if: ${{ !cancelled() && needs.plan.outputs.first_hour == 'true' }}
         run: pip install confluent-kafka==2.15.1 # (what the server's and the cluster's Kafka door is sent with: tools/requirements.txt's)
       - name: Each form's first hour
         if: ${{ !cancelled() && needs.plan.outputs.first_hour == 'true' }}
         run: |
-          code=0; forms="server inprocess memory page${{ github.event_name != 'pull_request' && ' cluster' || '' }}"
+          code=0; forms="server inprocess memory${{ github.event_name != 'pull_request' && ' cluster' || '' }}"
           for f in $forms; do
-            if [ "$f" = page ]; then from="--pkg web/pkg"; else from="--wheel $(ls dist/*.whl)"; fi
-            python3 tools/first_hour.py --form "$f" $from --json "first-hour-$f.json" || code=1
+            python3 tools/first_hour.py --form "$f" --wheel "$(ls dist/*.whl)" --json "first-hour-$f.json" || code=1
           done
           { echo "| form | first answer, s | first followed row, s | install, s | peak memory, MB | disk, MB |"; echo "|---|---|---|---|---|---|"
             for f in $forms; do

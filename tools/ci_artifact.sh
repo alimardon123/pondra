@@ -4,7 +4,7 @@
 # For a workflow that tries what the build made, started apart from it (deploy-check.yml on a tag,
 # a test started by hand), without building it again. The build uploads each platform's packages
 # as soon as they are made, before its suite runs, so this waits for them while that run goes on
-# (`WAIT_MINUTES`, 75), or takes a passed run of the same tree
+# (`WAIT_MINUTES`, 150: a release's program is built twice, ADR-110), or takes a passed run of the same tree
 # (`ci_build.sh`: a merge or a tag whose code a pull request's run built). A pull request's `ci`
 # run names its packages `pr-linux-x64` (the release profile, for the runner's glibc), so they are
 # never taken for what ships. Needs `gh` with GH_TOKEN (actions: read) and GITHUB_REPOSITORY.
@@ -13,7 +13,7 @@ platform=$1 sha=${2:-$GITHUB_SHA} repo=$GITHUB_REPOSITORY
 artifact() { gh api "repos/$repo/actions/runs/$1/artifacts" --jq ".artifacts[] | select(.name == \"${2:-pondra-$platform}\" and (.expired | not)) | .id" 2>/dev/null | head -1; }
 # (once a minute: every wait polls the API, and the repository's allowance is 1,000 calls an hour)
 gone=0
-for _ in $(seq ${WAIT_MINUTES:-75}); do
+for _ in $(seq ${WAIT_MINUTES:-150}); do
   # (the newest run that builds: one stopped by a newer push, or skipped for a label, has nothing; and how many were stopped)
   # (security pass 3: a fork's run never supplies what ships, so only runs whose head repository is this one)
   # (nor the night's, which builds macOS and Windows alone: `ci_build.sh` finds those by name)
@@ -55,11 +55,11 @@ for _ in $(seq ${WAIT_MINUTES:-75}); do
   fi
   # (main builds only its newest commit: a run still waiting when a newer push comes is stopped, and that commit
   # never builds. Five minutes of nothing but stopped runs, and no passed run of its tree, is that: say so, rather
-  # than wait out the 75 minutes. 10-26's soak was a few minutes from it)
+  # than wait out the 150 minutes. 10-26's soak was a few minutes from it)
   if [ -z "$run" ] && [ "${stopped:-0}" -gt 0 ]; then gone=$((gone + 1)); else gone=0; fi
   if [ "$gone" -ge 5 ]; then
     echo "::error::every build run of $sha was stopped (main builds only its newest commit, and a newer push came before this one's run started), so it has no packages: start this on a commit whose build runs, such as main's newest" && exit 1
   fi
   sleep 60
 done
-echo "::error::no pondra-$platform packages for $sha after ${WAIT_MINUTES:-75} minutes" && exit 1
+echo "::error::no pondra-$platform packages for $sha after ${WAIT_MINUTES:-150} minutes" && exit 1
