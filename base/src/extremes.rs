@@ -700,7 +700,7 @@ mod tests {
         let list = |v: &[i64]| Some(v.iter().map(|x| Some(*x)).collect::<Vec<_>>());
         let lists = |rows: Vec<Option<Vec<Option<i64>>>>| Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(rows)) as ArrayRef;
         let ty = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
-        let mut nested = Nested::new(ty.clone(), ty.clone(), true).unwrap();
+        let mut nested = Nested::new(ty.clone(), ty.clone(), true, super::keys).unwrap();
         nested.update_batch(&[lists(vec![list(&[1]), None])], &[0, 1], None, 2).unwrap();
         let first = nested.evaluate(EmitTo::First(1)).unwrap();
         assert_eq!(first.as_list::<i32>().value(0).as_primitive::<Int64Type>().value(0), 1);
@@ -726,7 +726,7 @@ mod tests {
 
     #[test]
     fn a_moving_frame_over_intervals() {
-        let mut f = Frame { desc: true, dt: DataType::Decimal128(38, 0), deque: VecDeque::new(), arrived: 0, gone: 0 };
+        let mut f = Frame { desc: true, dt: DataType::Decimal128(38, 0), keys: super::keys, deque: VecDeque::new(), arrived: 0, gone: 0 };
         let a = Arc::new(datafusion::arrow::array::IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(0, 3, 0)), None, Some(IntervalMonthDayNano::new(0, 1, 0)), Some(IntervalMonthDayNano::new(0, 2, 0))])) as ArrayRef;
         f.update_batch(&[a]).unwrap();
         let want = datafusion::arrow::array::IntervalMonthDayNanoArray::from(vec![Some(IntervalMonthDayNano::new(0, 3, 0))]);
