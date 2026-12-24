@@ -551,6 +551,8 @@ struct Read {
     template: pg_formats::Template,
     /// The same, where it is digits, names and plain text.
     plain: Option<Format>,
+    /// Whether a text of all its digits is read by `plain`.
+    reads: bool,
 }
 
 impl Read {
@@ -558,7 +560,8 @@ impl Read {
     fn of(text: &str) -> Option<Read> {
         pg_formats::is_template(text).then(|| {
             let template = pg_formats::Template::read(text);
-            Read { text: text.into(), plain: Format::template(&template), template }
+            let plain = Format::template(&template);
+            Read { text: text.into(), reads: plain.as_ref().is_some_and(Format::reads), plain, template }
         })
     }
 }
@@ -630,7 +633,7 @@ fn read(values: &ArrayRef, templates: &Formats<Read>, f: impl Fn(&str, &pg_forma
     let texts = cast(values, &DataType::Utf8)?;
     let rows = texts.as_string::<i32>().iter().enumerate().map(|(i, s)| match (s, templates.at(i)) {
         (Some(s), Some(t)) => {
-            let plain = t.plain.as_ref().filter(|p| p.reads()).and_then(|p| p.read(s)).and_then(chrono::DateTime::from_timestamp_micros);
+            let plain = t.plain.as_ref().filter(|_| t.reads).and_then(|p| p.read(s)).and_then(chrono::DateTime::from_timestamp_micros);
             let at = match plain {
                 Some(at) => Ok(at.naive_utc()),
                 None => f(s, &t.template),
