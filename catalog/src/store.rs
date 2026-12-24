@@ -6454,6 +6454,7 @@ pub(crate) mod tests {
     /// committed nothing in between: the log then ends with a commit, not with the store's empty file, so the next one goes on from the log.
     #[tokio::test]
     async fn a_store_opened_since_the_last_snapshot_leaves_a_log_that_ends_with_a_commit() -> Result<()> {
+        use futures::TryStreamExt;
         let (store, node): (Store, _) = (Arc::new(object_store::memory::InMemory::new()), crate::node_state::NodeState::unhosted());
         // (a bucket's catalog: a folder's log is as cheap to read as a snapshot, so none is due for it)
         let open = |view| crate::kv::leader(view, store.clone(), "memory://t", None, false, node.clone());
