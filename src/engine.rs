@@ -887,6 +887,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;
         }
+        if let (Ok(stmt), true) = (&mut stmt, crate::whole_groups::wanted(sql)) {
+            crate::whole_groups::by_items(stmt)?;
+        }
         Ok(stmt)
     };
     let stmt = whole(stmt)?;
