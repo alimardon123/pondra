@@ -354,3 +354,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `string_agg`s all ask for one order is one step over its groups' rows sorted by group and then by that order; any other
    aggregate that heeds an order (`first_value`), a DISTINCT, or a second order keeps DataFusion's two steps.
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
+575. **A ROLLUP's rows are looked up once while its groups are few** (`sets_once.rs`). A partial aggregate of grouping sets, one of
+   which is of all the keys, finds its groups by all of them in `few_groups`' table, and groups those by each set, a
+   `PartialReduce` step of the same accumulators: what goes up is the partial aggregate's, state for state. The rows left once
+   there are too many groups go to DataFusion's, which looks each row up by every set, and so does a partition of no rows (the
+   grand total has a row there). DISTINCT and ordered aggregates, and those whose state is a list, stay with DataFusion's.
+   `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`

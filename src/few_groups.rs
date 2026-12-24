@@ -429,7 +429,7 @@ impl ExecutionPlan for Rest {
 
 /// How a partial aggregate runs whose groups are found with a table of its own while they are few (the module's doc).
 #[derive(Debug)]
-struct Few {
+pub(crate) struct Few {
     kinds: Vec<Kind>,
     most: usize,
     metrics: ExecutionPlanMetricsSet,
@@ -439,8 +439,11 @@ struct Few {
 
 impl Few {
     /// `plan` (a partial `AggregateExec` the module's doc names) with groups found here while there are `most` or
-    /// fewer; None for any other plan.
-    fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Arc<dyn Runs>>> {
+    /// fewer; None for any other plan, or one by a number alone, whose groups DataFusion's finds as fast.
+    fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> { Ok(Few::over(plan, most)?.filter(|f| f.kinds.len() > 1 || f.kinds == [Kind::View])) }
+
+    /// The same, by a number alone too (`sets_once`).
+    pub(crate) fn over(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> {
         let Some(a) = plan.downcast_ref::<AggregateExec>() else { return Ok(None) };
         let g = a.group_expr();
         if *a.mode() != AggregateMode::Partial
@@ -455,10 +458,7 @@ impl Few {
         }
         let schema = g.group_schema(&a.input_schema())?;
         let Some(kinds) = schema.fields().iter().map(|f| Kind::of(f.data_type())).collect::<Option<Vec<_>>>() else { return Ok(None) };
-        if kinds.len() < 2 && kinds != [Kind::View] {
-            return Ok(None);
-        }
-        Ok(Some(Arc::new(Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() })))
+        Ok(Some(Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
     }
 
     fn run(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
@@ -484,21 +484,17 @@ impl Few {
     }
 }
 
-impl Runs for Few {
-    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
-        Few::of(plan, self.most)
-    }
-
-    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+impl Few {
+    /// What `partition` of `shown` comes to: the groups found here, as `shown` puts them out, and the rows left once there were too
+    /// many.
+    pub(crate) fn begin(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<impl Future<Output = Result<(Vec<RecordBatch>, Option<SendableRecordBatchStream>)>> + Send + 'static> {
         let mut input = shown.children()[0].execute(partition, ctx.clone())?;
-        let mut run = self.run(shown, partition, &ctx)?;
-        let (shown, schema, most, size) = (shown.clone(), shown.schema(), self.most, ctx.session_config().batch_size());
+        let mut run = self.run(shown, partition, ctx)?;
+        let (schema, most, size) = (shown.schema(), self.most, ctx.session_config().batch_size());
         let handed = MetricBuilder::new(&self.metrics).counter("handed_on", partition);
         let groups = MetricBuilder::new(&self.metrics).counter("groups", partition);
         let elapsed = run.baseline.elapsed_compute().clone();
-        let handed_to = self.handed.clone();
-        let out_schema = schema.clone();
-        let out = futures::stream::once(async move {
+        Ok(async move {
             let mut seen = 0;
             while let Some(batch) = input.next().await {
                 let batch = batch?;
@@ -513,23 +509,40 @@ impl Runs for Few {
                 if over {
                     groups.add(run.table.len());
                     handed.add(1);
-                    let head = run.emit(&out_schema, size)?;
-                    drop(run);
                     let left = if took { None } else { Some(Ok(batch)) };
                     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(input.schema(), futures::stream::iter(left).chain(input)));
-                    let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: shown.children()[0].properties().clone() });
-                    let agg = shown.replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?;
-                    handed_to.lock().unwrap().push(agg.clone());
-                    let rest = agg.execute(partition, ctx)?;
-                    return Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(head.into_iter().map(Ok)).chain(rest).boxed());
+                    return Ok((run.emit(&schema, size)?, Some(rows)));
                 }
             }
             groups.add(run.table.len());
-            let out = run.emit(&out_schema, size)?;
-            Ok(futures::stream::iter(out.into_iter().map(Ok)).boxed())
+            Ok((run.emit(&schema, size)?, None))
+        })
+    }
+
+    /// Runs `plan` over `rows` as its input, for one of its partitions; what it did shows with what this did.
+    pub(crate) fn hand(&self, plan: &Arc<dyn ExecutionPlan>) -> impl FnOnce(SendableRecordBatchStream, usize, Arc<TaskContext>) -> Result<SendableRecordBatchStream> + Send + 'static {
+        let (plan, handed) = (plan.clone(), self.handed.clone());
+        move |rows, partition, ctx| {
+            let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: plan.children()[0].properties().clone() });
+            let over = plan.replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?;
+            handed.lock().unwrap().push(over.clone());
+            over.execute(partition, ctx)
+        }
+    }
+}
+
+impl Runs for Few {
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(Few::of(plan, self.most)?.map(|f| Arc::new(f) as _)) }
+
+    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let (begun, on) = (self.begin(shown, partition, &ctx)?, self.hand(shown));
+        let out = futures::stream::once(async move {
+            let (groups, rest) = begun.await?;
+            let rest = rest.map(|rows| on(rows, partition, ctx)).transpose()?;
+            Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(groups.into_iter().map(Ok)).chain(futures::stream::iter(rest).flatten()))
         })
         .try_flatten();
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
+        Ok(Box::pin(RecordBatchStreamAdapter::new(shown.schema(), out)))
     }
 
     /// Its own metrics, and those of the aggregates it handed rows on to (EXPLAIN ANALYZE adds them up by name).
@@ -555,16 +568,25 @@ impl Default for FewGroups {
     }
 }
 
-/// It changes a partial aggregate `Few::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
+impl FewGroups {
+    fn of(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
+        Ok(match Few::of(plan, self.most)? {
+            Some(few) => Some(Arc::new(few)),
+            None => crate::sets_once::of(plan, self.most)?,
+        })
+    }
+}
+
+/// It changes a partial aggregate `Few::of` or `sets_once::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
 impl crate::optimize::PhysicalLooks for FewGroups {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| ShownExec::as_is(p) && Few::of(p, self.most).map_or(true, |f| f.is_some()))
+        crate::optimize::any_exec(plan, &mut |p| ShownExec::as_is(p) && self.of(p).map_or(true, |f| f.is_some()))
     }
 }
 
 impl PhysicalOptimizerRule for FewGroups {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::shown::each(plan, &|p| Few::of(p, self.most))
+        crate::shown::each(plan, &|p| self.of(p))
     }
 
     fn name(&self) -> &str {
