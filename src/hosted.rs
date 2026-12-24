@@ -41,6 +41,7 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
             a.thread_net = Some(crate::jemalloc::thread_net);
             a.purge = Some(crate::jemalloc::purge);
             a.stats = Some(crate::jemalloc::stats);
+            a.pool = Some(crate::jemalloc::pool);
         }
         let metrics = r.section_mut::<crate::node_metrics::Entries>();
         metrics.add(&TURNS);

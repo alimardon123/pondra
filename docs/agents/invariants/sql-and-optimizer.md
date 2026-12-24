@@ -340,3 +340,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    a filter that may fail on some row (`undecided::may_fail`) always goes first. A comparison told from the distances covers a
    signed column and a constant of its very type alone, in the order Arrow's own has (a double's total order).
    `cargo test --lib kept_keys::tests::a_filter_that_may_fail`, `… narrow::tests::a_held_value_compares_as_its_wide_one`
+
+571. **A group's first row is one row of it, whole** (`first_rows.rs`). Where a filter keeps the rows a `row_number() OVER (PARTITION
+   BY k ORDER BY o)` numbers 1, or a GROUP BY's aggregates are all `first_value(… ORDER BY o)` of one order (`DISTINCT ON`), two
+   `FirstRowsExec`s take the place of the sort and what stood over it. The first may hand up more rows than one a group (most
+   rows are groups of their own, or no memory is left); the second, over each group's rows in one partition, answers one row a
+   group whatever happens: out of memory, it sorts what it holds with the rest of its input, which spills, and takes each
+   group's first. Its groups are a GROUP BY's and its order the row format's, which sorts merge by; a key that says something else
+   each time it is asked (`random()`) has no first row and is left alone. The rule runs before the one that places sorts and
+   exchanges, which puts a sort over the step where an order is asked for. `cargo test --lib first_rows::`,
+   tests/forms/first_rows.slt
+572. **Lists in an order come from rows sorted by group** (`ordered_aggs::ListsInOrder`). A GROUP BY whose `array_agg`s and
+   `string_agg`s all ask for one order is one step over its groups' rows sorted by group and then by that order; any other
+   aggregate that heeds an order (`first_value`), a DISTINCT, or a second order keeps DataFusion's two steps.
+   `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt

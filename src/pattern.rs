@@ -1475,9 +1475,13 @@ impl VisitorMut for Glue<'_> {
 
 /// The glue's name for a sub-expression of a DEFINE of symbol `k`: a row-only part is `__mr_r{j}` (its text an L1 column),
 /// a navigation or an aggregate is `__mr_s{index}` (its slot), and an operator or function over those is walked into
-/// (None). A literal stays as it is in the glue.
+/// (None). A literal stays as it is in the glue, in parentheses or not: a quoted one is read as the type beside it.
 fn glue_node(e: &Expr, k: usize, cx: &mut Cx) -> Result<Option<String>> {
-    if matches!(e, Expr::Value(_)) {
+    let mut inner = e;
+    while let Expr::Nested(x) = inner {
+        inner = x;
+    }
+    if matches!(inner, Expr::Value(_)) {
         return Ok(None);
     }
     if !reads_match(e, k, cx) {

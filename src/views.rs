@@ -2712,6 +2712,9 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         if rows.is_empty() && gone.is_empty() && looked.is_empty() {
             continue;
         }
+        if !v.looks_up.is_empty() {
+            crate::rerun::note_reads(lake, &v, None, &own_work(lake).1).await; // (the files written meanwhile keep those columns)
+        }
         let meta: TableMeta = lake.cat.get(&table_key(&target)).await?.context("view without table")?;
         // (worked out again only by a write under the lake's lock, no commit between the one it reads as of and its own; else
         // as before, the groups left as they were: the view is owed a part of the flush all the same, `Inline::by_source`)

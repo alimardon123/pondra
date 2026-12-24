@@ -3,10 +3,11 @@
 //! and the grapheme functions (`length_grapheme`, `left_grapheme`, `right_grapheme`, `substring_grapheme`). A NULL in
 //! gives a NULL out. The names that are rewrites of Pondra's SQL are `dialect_fns::call`'s.
 use crate::codes::{coded, for_datafusion};
-use chrono::format::{parse, Parsed, StrftimeItems};
+use crate::moment_format::{Format, Formats};
+use chrono::format::{parse, Item, Parsed, StrftimeItems};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
-use datafusion::common::{plan_err, DataFusionError, Result};
+use datafusion::common::{internal_err, plan_err, DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
@@ -254,17 +255,18 @@ impl ScalarUDFImpl for Strptime {
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Timestamp(TimeUnit::Microsecond, None)) }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         columnar::answered(args, |args| {
-            let cols = columns(&args, &DataType::Utf8)?;
-            let (text, format) = (cols[0].as_string::<i32>(), cols[1].as_string::<i32>());
-            let rows = (0..text.len())
-                .map(|i| {
-                    if text.is_null(i) || format.is_null(i) {
-                        return Ok(None);
-                    }
-                    match (parse_micros(text.value(i), format.value(i)), self.lenient) {
+            let Some(formats) = Formats::of(&args.args[1], |f| Some(Codes::read(f)))? else { return internal_err!("a format is not read") };
+            let text = args.args[0].cast_to(&DataType::Utf8, None)?.into_array(args.number_rows)?;
+            let rows = text
+                .as_string::<i32>()
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let (Some(text), Some(format)) = (text, formats.at(i)) else { return Ok(None) };
+                    match (format.micros(text), self.lenient) {
                         (Some(us), _) => Ok(Some(us)),
                         (None, true) => Ok(None),
-                        (None, false) => Err(refused("22007", format!("Could not parse \"{}\" according to format \"{}\"", text.value(i), format.value(i)))),
+                        (None, false) => Err(refused("22007", format!("Could not parse \"{text}\" according to format \"{}\"", format.text))),
                     }
                 })
                 .collect::<Result<Vec<Option<i64>>>>()?;
@@ -273,11 +275,26 @@ impl ScalarUDFImpl for Strptime {
     }
 }
 
-/// `text` read in `format` (chrono's codes) as a moment, in microseconds since 1970; None where it doesn't match. A part the
+/// A format in chrono's codes, read.
+struct Codes {
+    text: String,
+    items: Vec<Item<'static>>,
+    /// The same, where a text of all its digits is read by it.
+    plain: Option<Format>,
+}
+
+impl Codes {
+    fn read(f: &str) -> Codes { Codes { text: f.into(), items: StrftimeItems::new(f).map(Item::to_owned).collect(), plain: Format::chrono(f).filter(Format::reads) } }
+
+    /// `text` as a moment, in microseconds since 1970; None where it doesn't match.
+    fn micros(&self, text: &str) -> Option<i64> { self.plain.as_ref().and_then(|p| p.read(text)).or_else(|| parse_micros(text, &self.items)) }
+}
+
+/// `text` read by chrono's `items` as a moment, in microseconds since 1970; None where it doesn't match. A part the
 /// format leaves out is filled as DuckDB fills it: the year 1900, the month and the day 1, the time 00:00:00.
-fn parse_micros(text: &str, format: &str) -> Option<i64> {
+fn parse_micros(text: &str, items: &[Item]) -> Option<i64> {
     let mut p = Parsed::new();
-    parse(&mut p, text, StrftimeItems::new(format)).ok()?;
+    parse(&mut p, text, items.iter()).ok()?;
     // (only a part no code read: a two-digit year (`%y`), a day of the year (`%j`) or a week's day each name their own)
     if [p.year(), p.year_div_100(), p.year_mod_100(), p.isoyear(), p.isoyear_div_100(), p.isoyear_mod_100()].iter().all(Option::is_none) {
         p.set_year(1900).ok()?;

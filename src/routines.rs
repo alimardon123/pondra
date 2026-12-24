@@ -1354,6 +1354,22 @@ pub(crate) fn one_boxed<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<St
     Box::pin(one(app, sql, who, job))
 }
 
+/// `stmt`, the write that `sql` was read as before it came here (`forms::write`), as `one` runs `sql`: none of the statements `one`
+/// looks for first (a transaction's word, one that commits as it goes, a locking read, a script's) is a write of rows.
+pub(crate) fn write_boxed<'a>(app: &'a App, sql: &'a str, stmt: Stmt, who: &'a Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
+    Box::pin(crate::context::scope(guarded(app, who.by.as_ref(), who.scope.shows_code(), sql, Box::pin(wrote(app, sql, stmt, who, job)))))
+}
+
+/// What the write `stmt`, `sql` parsed, answers, by who may write it.
+async fn wrote(app: &App, sql: &str, stmt: Stmt, who: &Who, job: Option<String>) -> Result<Answer> {
+    crate::rights::may_write(&who.asker(), &stmt)?;
+    crate::history::parsed(&stmt); // (the history writer then doesn't parse the text again: `history::touched`)
+    let (kind, view) = (stmt.kind(sql), stmt.makes_view());
+    let out = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
+    let (kind, rows) = crate::write::ended_as(app, kind, view, &out, &who.scope).await;
+    Ok(Answer::done(out).kinded(kind, rows))
+}
+
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
 pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
     crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
@@ -1564,12 +1580,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         return Ok(Answer::rows(rows).kinded(kind, Some(wrote)));
     }
     if let Some(stmt) = crate::write::parse(sql) {
-        crate::rights::may_write(&who.asker(), &stmt)?;
-        crate::history::parsed(&stmt); // (the history writer then doesn't parse the text again: `history::touched`)
-        let (kind, view) = (stmt.kind(sql), stmt.makes_view());
-        let out = crate::write::on_node_as(app, stmt, job, who.files, &who.asker()).await?;
-        let (kind, rows) = crate::write::ended_as(app, kind, view, &out, &who.scope).await;
-        return Ok(Answer::done(out).kinded(kind, rows));
+        return wrote(app, sql, stmt, &who, job).await;
     }
     if let Some(answer) = Box::pin(crate::statements::installed(app, sql, &who, job.clone())).await? {
         return Ok(answer); // (a statement a lake's installed extension adds, none of the core's: step 15-5)

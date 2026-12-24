@@ -50,7 +50,7 @@ static CHOICES: LazyLock<[Arc<ScalarUDF>; 3]> = LazyLock::new(|| {
     let marked = |f: Field| named("jsonb").map_or(f.clone(), |t| mark(f, t));
     let best = |name, greatest| {
         with_field(name, Signature::variadic_any(Volatility::Immutable), |_| DataType::Utf8, move |f, _| marked(f), move |columns, rows| {
-            best_by(keys, &columns.iter().map(as_text).collect::<Result<Vec<_>>>()?, rows, greatest)
+            best_by(keys, &columns.iter().map(|c| Ok(cast(c, &DataType::Utf8)?)).collect::<Result<Vec<_>>>()?, rows, greatest) // (a table's are views, a constant's not)
         })
     };
     let one = with_field("pondra_is_jsonb", Signature::any(1, Volatility::Immutable), |t| t[0].clone(), move |f, _| marked(f), |x, _| Ok(x[0].clone()));

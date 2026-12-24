@@ -7,6 +7,7 @@
 //! repetition takes more and a reluctant one fewer; the first alternative before the next), one thread per state per
 //! row. So a partition takes time in proportion to its rows, and the match is the one the standard asks for.
 
+use crate::checked::MOST;
 use crate::codes::coded;
 use crate::fsum;
 use anyhow::{anyhow, bail, Context, Result};
@@ -515,7 +516,7 @@ fn num_add(acc: Option<Num>, v: &ScalarValue) -> Result<Num> {
         (None, ScalarValue::UInt64(Some(x))) => Num::Uint(*x),
         (Some(Num::Uint(s)), ScalarValue::UInt64(Some(x))) => Num::Uint(s.checked_add(*x).ok_or_else(|| coded("22003", "ubigint out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(*x),
-        (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.checked_add(*x).ok_or_else(|| coded("22003", "numeric out of range: a MATCH_RECOGNIZE sum"))?),
+        (Some(Num::Dec(s)), ScalarValue::Decimal128(Some(x), _, _)) => Num::Dec(s.checked_add(*x).filter(|v| v.unsigned_abs() < MOST).ok_or_else(|| coded("22003", "numeric out of range: a MATCH_RECOGNIZE sum"))?),
         (None, ScalarValue::Float64(Some(x))) => float_add(0.0, 0.0, *x),
         (Some(Num::Float(h, l)), ScalarValue::Float64(Some(x))) => float_add(f64::from_bits(h), f64::from_bits(l), *x),
         _ => bail!("MATCH_RECOGNIZE: a sum of {v} doesn't add to the sum so far"),
@@ -542,19 +543,34 @@ impl Num {
     }
 }
 
-/// A slot's types as planned: its result's type, and the type its value is cast to first (a sum's or an average's
-/// coerced argument; a value's own type otherwise).
+/// A slot's types as planned: its result's, as a field with no name (a jsonb is marked as one there), and the type its value is
+/// cast to first (a sum's or an average's coerced argument; a value's own type otherwise).
 #[derive(Clone, Debug)]
 struct Typed {
     arg: DataType,
-    result: DataType,
+    result: Field,
 }
 
 impl Typed {
-    fn same(t: DataType) -> Typed {
-        Typed { arg: t.clone(), result: t }
+    fn same(f: Field) -> Typed { Typed { arg: f.data_type().clone(), result: f } }
+
+    fn of(arg: DataType, result: DataType) -> Typed { Typed { arg, result: nameless(result) } }
+
+    /// The order MIN and MAX use: a float's NaN is the largest, a jsonb and an interval go by their keys, as in an ORDER BY,
+    /// and any other value is compared as SQL compares.
+    fn order(&self, a: &ScalarValue, b: &ScalarValue) -> Result<Ordering> {
+        if !crate::sql_order::keyed(&self.result) {
+            return Ok(order(a, b));
+        }
+        let key = |v: &ScalarValue| -> Result<ScalarValue> { Ok(ScalarValue::try_from_array(&crate::sql_order::order_key(&self.result, &v.to_array()?)?, 0)?) };
+        Ok(order(&key(a)?, &key(b)?))
     }
 }
+
+fn nameless(t: DataType) -> Field { Field::new("", t, true) }
+
+/// The type of a call's argument, and what it is marked as: what a DEFINE that reads the match plans over.
+fn argument(f: &FieldRef) -> Field { nameless(f.data_type().clone()).with_metadata(f.metadata().clone()) }
 
 /// A DEFINE's glue as planned: the schema it reads (`__mr_r{j}` for each row-only part, then its slots' columns), its
 /// physical expression, and its slots' indices.
@@ -1312,7 +1328,7 @@ impl Acc {
                     if let Some(v) = value_at(part, *value, i, &types.arg)? {
                         let better = match best.as_ref() {
                             None => true,
-                            Some(b) => match order(&v, b) {
+                            Some(b) => match types.order(&v, b)? {
                                 Ordering::Less => name == "min",
                                 Ordering::Greater => name == "max",
                                 Ordering::Equal => false,
@@ -1334,7 +1350,7 @@ impl Acc {
     /// The slot's value now, as a value of its result type: a navigation reads its value column at the row it names, moved by
     /// its offset (NULL outside the partition or with no such row); an aggregate is its state's value; MATCH_NUMBER is `m`.
     fn scalar(&self, slot: &SlotSpec, types: &Typed, part: &Part, m: i64) -> Result<ScalarValue> {
-        let null = ScalarValue::try_from(&types.result)?;
+        let null = ScalarValue::try_from(types.result.data_type())?;
         Ok(match (slot, self) {
             (SlotSpec::MatchNumber { .. }, _) => ScalarValue::Int64(Some(m)),
             (SlotSpec::Nav { first, m: want, offset, value, .. }, Acc::Rows(rows)) => {
@@ -1355,7 +1371,7 @@ impl Acc {
             }
             (_, Acc::Count(c)) => ScalarValue::Int64(Some(*c)),
             (_, Acc::Sum(None)) => null,
-            (_, Acc::Sum(Some(x))) => x.scalar(&types.result)?,
+            (_, Acc::Sum(Some(x))) => x.scalar(types.result.data_type())?,
             (_, Acc::Avg(hi, lo, n)) => ScalarValue::Float64(crate::fvar::double_mean(f64::from_bits(*hi), f64::from_bits(*lo), *n)),
             (_, Acc::Extreme(Some(v))) => v.clone(),
             (_, Acc::Extreme(None)) => null,
@@ -1374,7 +1390,7 @@ fn value_at(part: &Part, value: Option<usize>, i: usize, to: &DataType) -> Resul
     Ok(Some(ScalarValue::try_from_array(column.as_ref(), i)?.cast_to(to)?))
 }
 
-/// The order MIN and MAX use: a float's NaN is the largest (as arrow's), and any other value is compared as SQL compares.
+/// Two values' order: a float's NaN is the largest (as arrow's).
 fn order(a: &ScalarValue, b: &ScalarValue) -> Ordering {
     match (a, b) {
         (ScalarValue::Float64(Some(x)), ScalarValue::Float64(Some(y))) => float_order(*x, *y),
@@ -1405,6 +1421,8 @@ struct Evaluator {
     plan: Option<Arc<Plan>>,
     /// The spec's glue, planned against the input types, when a DEFINE reads the match.
     planned: Option<Arc<Planned>>,
+    /// The call's arguments' types (`argument`).
+    types: Vec<Field>,
     /// The statement's stop flag, when one is bound.
     stop: Option<Arc<AtomicBool>>,
 }
@@ -1499,8 +1517,7 @@ impl Evaluator {
         }
         let plan = self.plan.clone().context("MATCH_RECOGNIZE: no plan")?;
         if !plan.defines.is_empty() && self.planned.is_none() {
-            let types: Vec<DataType> = values.iter().map(|v| v.data_type().clone()).collect();
-            self.planned = Some(self.planner.planned(&self.text, &plan, &types)?);
+            self.planned = Some(self.planner.planned(&self.text, &plan, &self.types)?);
         }
         Ok(plan)
     }
@@ -1515,7 +1532,7 @@ struct Planner {
     base: Arc<SessionState>,
     kept: usize, // (the most rows of matches a partition's search keeps, in its session: `kept_most`)
     plans: Mutex<HashMap<String, Arc<Plan>>>,
-    cache: Mutex<HashMap<(String, Vec<DataType>), Arc<Planned>>>,
+    cache: Mutex<HashMap<(String, Vec<Field>), Arc<Planned>>>,
 }
 
 impl std::fmt::Debug for Planner {
@@ -1539,7 +1556,7 @@ impl Planner {
     }
 
     /// The spec's glue planned for these input types (see `plan_glue`), from the cache when it is there.
-    fn planned(&self, text: &str, plan: &Plan, types: &[DataType]) -> Result<Arc<Planned>> {
+    fn planned(&self, text: &str, plan: &Plan, types: &[Field]) -> Result<Arc<Planned>> {
         let key = (text.to_string(), types.to_vec());
         if let Some(p) = lock(&self.cache).get(&key) {
             return Ok(p.clone());
@@ -1566,7 +1583,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A spec's glue planned: each DEFINE's columns typed as the call's arguments say, and each slot's types. The call's arguments,
 /// in order: the spec, one condition per symbol, WITHIN's time and interval when within, the row-only columns, the values.
 /// A glue that names a function the engine lacks, or a slot the engine can't add up, is refused with the DEFINE's name.
-fn plan_glue(base: &SessionState, plan: &Plan, types: &[DataType]) -> Result<Planned> {
+fn plan_glue(base: &SessionState, plan: &Plan, types: &[Field]) -> Result<Planned> {
     let first = 1 + plan.syms.len() + if plan.within { 2 } else { 0 };
     let rows = types.get(first..first + plan.rows).context("MATCH_RECOGNIZE: the glue's row columns are missing")?;
     let values = types
@@ -1577,10 +1594,10 @@ fn plan_glue(base: &SessionState, plan: &Plan, types: &[DataType]) -> Result<Pla
     let mut by_symbol: Vec<Option<usize>> = vec![None; plan.syms.len()];
     for d in &plan.defines {
         let sym = plan.syms[d.symbol].as_str();
-        let mut fields: Vec<Field> = rows.iter().enumerate().map(|(j, t)| Field::new(format!("__mr_r{j}"), t.clone(), true)).collect();
+        let mut fields: Vec<Field> = rows.iter().enumerate().map(|(j, f)| f.clone().with_name(format!("__mr_r{j}"))).collect();
         for &s in &d.slots {
             let t = slot_types(&plan.slots[s], values, base).map_err(|e| define_error(sym, e))?;
-            fields.push(Field::new(format!("__mr_s{s}"), t.result.clone(), true));
+            fields.push(t.result.clone().with_name(format!("__mr_s{s}")));
             typed[s] = Some(t);
         }
         let schema: SchemaRef = Arc::new(Schema::new(fields.clone()));
@@ -1637,17 +1654,18 @@ fn define_error(sym: &str, e: anyhow::Error) -> anyhow::Error {
 /// A slot's types: a navigation's and a MIN's or MAX's are their value's; a count's and MATCH_NUMBER's are Int64. A sum's and an
 /// average's are the argument and result DataFusion's own aggregate gives the value. A sum of a type not added here, and an
 /// average of a DECIMAL, are refused.
-fn slot_types(slot: &SlotSpec, values: &[DataType], base: &SessionState) -> Result<Typed> {
+fn slot_types(slot: &SlotSpec, values: &[Field], base: &SessionState) -> Result<Typed> {
     Ok(match slot {
-        SlotSpec::MatchNumber { .. } => Typed::same(DataType::Int64),
+        SlotSpec::MatchNumber { .. } => Typed::of(DataType::Int64, DataType::Int64),
         SlotSpec::Nav { value, .. } => Typed::same(values.get(*value).context("MATCH_RECOGNIZE: a value is missing")?.clone()),
         SlotSpec::Agg { fun, value, .. } => match fun.as_str() {
-            "count" => Typed::same(DataType::Int64),
+            "count" => Typed::of(DataType::Int64, DataType::Int64),
             name => {
                 let j = (*value).context("MATCH_RECOGNIZE: an aggregate reads a value")?;
-                let vt = values.get(j).context("MATCH_RECOGNIZE: a value is missing")?;
+                let value = values.get(j).context("MATCH_RECOGNIZE: a value is missing")?;
+                let vt = value.data_type();
                 match name {
-                    "min" | "max" => Typed::same(vt.clone()),
+                    "min" | "max" => Typed::same(value.clone()),
                     "sum" => {
                         let (arg, result) = aggregate_types(base, "sum", vt)?;
                         let ok = match (&arg, &result) {
@@ -1661,7 +1679,7 @@ fn slot_types(slot: &SlotSpec, values: &[DataType], base: &SessionState) -> Resu
                                 format!("sum of {arg} isn't supported in a DEFINE yet: cast the value to DOUBLE or BIGINT, as sum(CAST(a.x AS DOUBLE))"),
                             ));
                         }
-                        Typed { arg, result }
+                        Typed::of(arg, result)
                     }
                     _ => {
                         if matches!(vt, DataType::Decimal128(_, _) | DataType::Decimal256(_, _)) {
@@ -1673,7 +1691,7 @@ fn slot_types(slot: &SlotSpec, values: &[DataType], base: &SessionState) -> Resu
                         if crate::avg::moment_type(vt).is_some() {
                             return Err(coded("0A000", "avg of a date or a time isn't supported in a DEFINE yet"));
                         }
-                        Typed { arg: DataType::Float64, result: DataType::Float64 }
+                        Typed::of(DataType::Float64, DataType::Float64)
                     }
                 }
             }
@@ -1763,13 +1781,13 @@ impl WindowUDFImpl for Matcher {
 /// The evaluator of a call of `pondra_match`, `pondra_matches` or `pondra_open`: the spec's plan and glue, planned here when the
 /// spec is a literal (so a bad one is refused at planning), and the statement's stop flag.
 fn evaluator_of(all: bool, open: bool, planner: &Arc<Planner>, stop: &Option<Arc<AtomicBool>>, args: PartitionEvaluatorArgs) -> DfResult<Evaluator> {
-    let types: Vec<DataType> = args.input_fields().iter().map(|f| f.data_type().clone()).collect();
+    let types: Vec<Field> = args.input_fields().iter().map(argument).collect();
     // (the spec is a literal, as `pattern.rs` writes it: planned here, from the planner's cache; another form is read at the first row)
     let literal = match args.input_exprs().first().and_then(|e| e.downcast_ref::<Literal>()).map(|l| l.value()) {
         Some(ScalarValue::Utf8(Some(text))) => Some(text.clone()),
         _ => None,
     };
-    let mut evaluator = Evaluator { all, open, planner: planner.clone(), text: String::new(), plan: None, planned: None, stop: stop.clone() };
+    let mut evaluator = Evaluator { all, open, planner: planner.clone(), text: String::new(), plan: None, planned: None, types, stop: stop.clone() };
     if let Some(text) = literal {
         let plan = planner.plan(&text).map_err(external)?;
         // (WITHIN's time and interval are checked here, at planning; `run` checks the time too)
@@ -1786,7 +1804,7 @@ fn evaluator_of(all: bool, open: bool, planner: &Arc<Planner>, stop: &Option<Arc
             }
         }
         if !plan.defines.is_empty() {
-            evaluator.planned = Some(planner.planned(&text, &plan, &types).map_err(external)?);
+            evaluator.planned = Some(planner.planned(&text, &plan, &evaluator.types).map_err(external)?);
         }
         evaluator.text = text;
         evaluator.plan = Some(plan);
@@ -1848,8 +1866,7 @@ impl WindowUDFImpl for Navigate {
     }
 
     fn field(&self, field_args: WindowUDFFieldArgs) -> DfResult<FieldRef> {
-        let t = field_args.input_fields()[0].data_type().clone();
-        Ok(Arc::new(Field::new(field_args.name(), t, true)))
+        Ok(Arc::new(argument(&field_args.input_fields()[0]).with_name(field_args.name()))) // (a jsonb measure is a jsonb)
     }
 }
 
@@ -2423,7 +2440,7 @@ mod tests {
         // refused past n + 1,000 kept rows.
         let text = r#"{"pattern":"a+ b","skip":{"to":"past_last"},"defines":[{"symbol":0,"glue":"(__mr_s0 < 1000000000)","slots":[{"index":0,"kind":"agg","fun":"count","var":0,"value":null}]}],"rows":0,"values":0}"#;
         let plan = compile(text).unwrap();
-        let planned = planner().planned(text, &plan, &[DataType::Utf8, DataType::Boolean, DataType::Boolean]).unwrap();
+        let planned = planner().planned(text, &plan, &[DataType::Utf8, DataType::Boolean, DataType::Boolean].map(nameless)).unwrap();
         let n = 200;
         let cond = vec![vec![true; n], vec![false; n]];
         let part = Part { cond: &cond, within: None, n, rows: &[], values: &[], planned: Some(&*planned), cap: STATE_CAP, keep: 1_000, reads: super::KEEP, stop: None };
@@ -2811,12 +2828,12 @@ mod tests {
         let text = spec("a", PAST);
         let values: Vec<ArrayRef> = vec![Arc::new(StringArray::from(vec![text.as_str()])), Arc::new(BooleanArray::from(vec![true; 3]))];
         let stop = Arc::new(AtomicBool::new(true));
-        let mut stopped = Evaluator { all: false, open: false, planner: Arc::new(planner()), text: String::new(), plan: None, planned: None, stop: Some(stop.clone()) };
+        let mut stopped = Evaluator { all: false, open: false, planner: Arc::new(planner()), text: String::new(), plan: None, planned: None, types: vec![], stop: Some(stop.clone()) };
         let Err(err) = stopped.run(&values, 3) else { panic!("a stopped search answered") };
         assert_eq!(crate::codes::of(&err), "57014");
         assert!(err.to_string().contains("its MATCH_RECOGNIZE search was stopped"), "{err}");
         stop.store(false, atomic::Ordering::Relaxed);
-        let mut free = Evaluator { all: false, open: false, planner: Arc::new(planner()), text: String::new(), plan: None, planned: None, stop: Some(stop) };
+        let mut free = Evaluator { all: false, open: false, planner: Arc::new(planner()), text: String::new(), plan: None, planned: None, types: vec![], stop: Some(stop) };
         assert!(free.run(&values, 3).is_ok());
     }
 
@@ -2917,7 +2934,7 @@ mod tests {
         assert!(lock(&planner.plans).len() <= CACHE_CAP);
         // (the same for the glue: a DEFINE of row-only columns, spelled CACHE_CAP + 1 ways)
         let glue = |i: usize| format!(r#"{{"pattern":"a","skip":{},"defines":[{{"symbol":0,"glue":"__mr_r0 > 0{}","slots":[]}}],"rows":1}}"#, PAST, " ".repeat(i));
-        let types = [DataType::Utf8, DataType::Boolean, DataType::Int64];
+        let types = [DataType::Utf8, DataType::Boolean, DataType::Int64].map(nameless);
         for i in 0..=CACHE_CAP {
             let t = glue(i);
             let plan = planner.plan(&t).unwrap();

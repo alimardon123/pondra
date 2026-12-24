@@ -55,6 +55,10 @@ import http.client as http_client
 import argparse, atexit, glob as glob_, http.client, io, itertools, json, math, os, random, re, shutil, signal, statistics, subprocess, sys, tempfile, threading, time, traceback, urllib.request, uuid
 import cover  # (tools/cover.py: what each section runs, for the impact map)
 
+# (PyIceberg 0.12 takes its signer off its S3 client and puts it back for each new thread that opens a file, and fsspec gives all threads one client: a request
+# of another thread in between goes out with no signature, and the bucket refuses it, 403. So its files are read and written by one thread: `remote_signed`.)
+os.environ.setdefault("PYICEBERG_MAX_WORKERS", "1")
+
 BIN = os.environ.get("PONDRA_BIN", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/pondra"))
 A = None  # parsed args
 JSON = {"content-type": "application/json"}  # (a POST /sql of JSON: its statement and the values sent apart, `"params"`)
@@ -39411,6 +39415,21 @@ def matches_random():
            f"matches) equal the oracle after each of the 10 commits, {rand_ok} of {10 * len(rand_views)} view-commits, with MATCH_NUMBER() "
            f"counting on with no gap"] = len(rand_views) >= 15 and rand_ok == 10 * len(rand_views)
     checks["every view of the 10 commits is listed in pondra.flows by its name"] = set(names) <= listed
+
+    # JSONB in a pattern, a row a commit: 10 comes after 9, and the rows of 1 and 1.0 are one partition, whose held row is found by either
+    pairs = ("SELECT * FROM pairs MATCH_RECOGNIZE (PARTITION BY g ORDER BY ts MEASURES A.i AS s, B.i AS e PATTERN (A B) "
+             "DEFINE B AS B.doc->'n' > A.doc->'n')")
+    q("CREATE TABLE pairs (g JSONB, i INT, ts TIMESTAMP, doc JSONB)")
+    q(f"CREATE MATERIALIZED VIEW ef_pairs WITH (lateness = '0 seconds') AS {pairs} EMIT FINAL")
+    for i, (g, n) in enumerate([("1", 9), ("1.0", 10), ("1.0", 3), ("1", 20)], 1):
+        q(f"INSERT INTO pairs VALUES ('{g}', {i}, TIMESTAMP '2026-10-01 00:0{i}:00', '{{\"n\": {n}}}')")
+        time.sleep(1.5)
+    read, until = "SELECT s, e FROM {} ORDER BY s", time.time() + 30
+    while len(q(read.format("ef_pairs"))) < 2 and time.time() < until:
+        time.sleep(0.2)
+    got = {name: [(r["s"], r["e"]) for r in q(read.format(of))] for name, of in (("view", "ef_pairs"), ("query", f"({pairs})"))}
+    info["JSONB in a pattern"] = got
+    checks["a view of a pattern over JSONB finds its query's matches: numbers by value, 1 and 1.0 one partition"] = got == {"view": [(1, 2), (3, 4)], "query": [(1, 2), (3, 4)]}
     checks["no run wrote an error to the node's stderr (`emission of <view>`)"] = not runs_err
     info["stderr: run errors"] = runs_err[:5]
     node.kill()

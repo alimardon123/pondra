@@ -72,6 +72,9 @@ pub struct Allocator {
     pub purge: Option<fn()>,
     /// Its own counts of what it holds, for /metrics (`metrics::allocator`).
     pub stats: Option<fn() -> Vec<(&'static str, u64)>>,
+    /// Moves this thread to a pool of its memory: the one given, or (None) one of those of the node's own work (`own_work`). Gives
+    /// the one it was in.
+    pub pool: Option<fn(Option<u32>) -> Option<u32>>,
 }
 
 impl crate::registry::Section for Allocator {
@@ -80,8 +83,26 @@ impl crate::registry::Section for Allocator {
 
 /// The process's allocator (`Allocator`): none of its counts where no host registered one.
 pub fn allocator() -> &'static Allocator {
-    static NONE: Allocator = Allocator { thread_net: None, purge: None, stats: None };
+    static NONE: Allocator = Allocator { thread_net: None, purge: None, stats: None, pool: None };
     crate::registry::get().find::<Allocator>().unwrap_or(&NONE)
+}
+
+/// The least bytes of rows for which a step of a load takes its memory from the pools of the node's own work (`own_work`).
+const OWN_FROM: usize = 1 << 20;
+
+/// Runs `work`, a step of a load (a request read, logged, or written into files) on `bytes` of rows, as far as it knows, with its memory
+/// from the pools of the node's own work, apart from the queries' (ADR-116). Such steps follow each other on whatever thread is free, and
+/// an allocator keeps what one frees for the next ask of the same pool, one a core: a load's buffers were kept once for each core. From
+/// one pool, a step takes what the last one gave back. A small step stays where it is.
+pub fn own_work<T>(bytes: usize, work: impl FnOnce() -> T) -> T {
+    struct Back(fn(Option<u32>) -> Option<u32>, u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            self.0(Some(self.1));
+        }
+    }
+    let _back = allocator().pool.filter(|_| bytes >= OWN_FROM).and_then(|pool| Some(Back(pool, pool(None)?)));
+    work()
 }
 
 /// The machine of a process whose host installed none (a unit test's lakes): it reads nothing but the cores the

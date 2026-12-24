@@ -2571,12 +2571,15 @@ pub fn rebase_file(f: &mut DataFile, id: &str) {
 /// new block when one runs out (or after a restart: ids are never reused). The log stamps a commit's
 /// rows with them (`log::commit`), and `sys.rs` says what they are.
 #[derive(Default)]
-pub struct Ids(std::sync::Mutex<Option<(u64, u64)>>); // (block, next n)
+pub struct Ids {
+    held: std::sync::Mutex<Option<(u64, u64)>>, // (block, next n)
+    pub asked: tokio::sync::Mutex<()>,          // held by who asks for a block (`log::ids`)
+}
 
 impl Ids {
     /// `rows` consecutive ids, if the block has them (else None: reserve a block first).
     pub fn take(&self, rows: u64) -> Option<i64> {
-        let mut b = self.0.lock().unwrap();
+        let mut b = self.held.lock().unwrap();
         let (block, next) = (*b)?;
         if next + rows > 1 << 32 {
             *b = None;
@@ -2586,7 +2589,7 @@ impl Ids {
         Some(((block << 32) + next) as i64)
     }
 
-    pub fn refill(&self, block: u64) { *self.0.lock().unwrap() = Some((block, 0)); }
+    pub fn refill(&self, block: u64) { *self.held.lock().unwrap() = Some((block, 0)); }
 }
 
 /// How long a statement on a node that just started waits for it to hold what its leader had committed (`Lake::caught_up`).
@@ -3335,7 +3338,7 @@ impl Lake {
                     self.states.files_gone(&m.garbage); // (the hot columns' old files: `LakeState::files_gone`)
                     // (files a tiering round writes; not a bulk load's big files, which only the queries that need them read)
                     if let Some(disk) = disk {
-                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| {
+                        m.files.into_iter().filter(|f| f.bytes <= disk.limit().min(256 << 20) && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| {
                             disk.fetch_later(f.path); // (started, or there already: nothing to say here)
                         });
                     }
@@ -3704,6 +3707,23 @@ impl Lake {
         Ok(bytes)
     }
 
+    /// A range of one of the lake's own objects, read once: from the SSD tier if it is there, else from the bucket (and not kept).
+    pub async fn object_piece(&self, path: &str, range: std::ops::Range<u64>) -> Result<Bytes> {
+        if let Some((file, _)) = self.disk.as_ref().and_then(|d| d.get(path)) {
+            let (mut held, want) = (Vec::with_capacity((range.end - range.start) as usize), range.end - range.start);
+            let read = async {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                let mut file = tokio::fs::File::open(file).await?;
+                file.seek(std::io::SeekFrom::Start(range.start)).await?;
+                file.take(want).read_to_end(&mut held).await
+            };
+            if read.await.is_ok_and(|n| n as u64 == want) {
+                return Ok(held.into());
+            }
+        }
+        Ok(self.store.get_range(&file_place(path), range).await?)
+    }
+
     /// Where `path` is read whole, past the caches: this lake's bucket, or a branch's base's (a
     /// backup copies through it, a piece at a time).
     pub fn reader(&self, path: &str) -> Result<(Store, Path)> {
@@ -3806,6 +3826,9 @@ impl Lake {
     }
 
     pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
+
+    /// Does this node keep segment `n`'s rows of `table` decoded?
+    pub fn at_hand(&self, n: u64, table: &str) -> bool { self.tail.lock().unwrap().rows.get(table).is_some_and(|t| t.contains_key(&n)) }
 
     /// A segment's rows of `table` as this node has them at hand: decoded, or as the log keeps them.
     pub async fn logged(&self, n: u64, seg: &Segment, table: &str) -> Result<Logged> {
@@ -4080,7 +4103,7 @@ pub struct Catalog {
     streamed: AtomicU64,          // the last commit streamed to us; with the view: the whole lake
     gap: AtomicU64,               // commits up to this one never arrived, and our view hasn't them yet: reads stay where the stream was (0: none; `apply`)
     hold: AtomicU64,              // the last gap our view passed: what is streamed lies over a view from there on
-    follows: bool,                // follower / read-only node that gets the commit stream
+    follows: AtomicBool,          // follower / read-only node that gets the commit stream, or follows its store's log (`follow`)
     pub mirror: AtomicBool,           // the overlay holds the whole catalog (but inline data): read only it
     loud: AtomicU64,              // the last commit a remembered answer may depend on (`quiet`, `version`)
     rights: AtomicU64,            // the last commit that changed who may do what (`moves_rights`, `rights_version`)
@@ -4694,12 +4717,26 @@ impl Catalog {
         Ok(cat)
     }
 
-    /// The catalog as a follower or a reader opens it, on `kv` (`kv::reader`).
+    /// The catalog as a follower or a reader opens it, on `kv` (`kv::reader`): a streamed one follows its store's log (`follow`).
     async fn reader(kv: Arc<dyn Kv>, streamed: bool, node: &NodeState) -> Result<Self> {
-        let mut cat = Self::new(kv, node);
-        cat.follows = streamed;
+        let cat = Self::new(kv, node);
+        if streamed && cat.follow().await? {
+            return Ok(cat);
+        }
+        cat.follows.store(streamed, Relaxed);
         cat.refresh().await?; // (one try at the in-memory catalog before serving; later refreshes retry)
         Ok(cat)
+    }
+
+    /// Follows the store's log from here, as a streamed follower does: true, with the catalog seeded from its view (`refresh`), where
+    /// the store moves on by itself (`Kv::poll`). False, and nothing done, where it can't (the caller reads as it did).
+    pub async fn follow(&self) -> Result<bool> {
+        if !self.kv.poll(FOLLOWER_POLL) {
+            return Ok(false);
+        }
+        self.follows.store(true, Relaxed);
+        self.refresh().await?;
+        Ok(true)
     }
 
     /// A reader, or why there can't be one: SlateDB tries again for as long as the bucket says no,
@@ -4725,7 +4762,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: Default::default(), mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5067,7 +5104,7 @@ impl Catalog {
     /// (`write::holds`). Nothing to do where the stream brings it.
     pub async fn look(&self) -> Result<()> {
         // (a catalog that follows no leader's stream reads the log itself: its view moves to the log's newest first)
-        if !self.follows {
+        if !self.follows.load(Relaxed) {
             self.kv.ahead().await?;
         }
         match self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
@@ -5095,7 +5132,7 @@ impl Catalog {
                 o.retain(|_, v| v.0 > upto);
             }
         }
-        if self.follows && !self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
+        if self.follows.load(Relaxed) && !self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
             self.seed().await?;
         }
         Ok(())
@@ -5321,7 +5358,7 @@ impl Catalog {
             false => match self.kv.get(key, false).await? {
                 // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096.
                 // Only a view that skips the log lacks it for long: any other reads the log at each poll)
-                None if self.follows => {
+                None if self.follows.load(Relaxed) => {
                     self.kv.ahead().await?;
                     Ok(self.kv.get(key, false).await?)
                 }
@@ -5678,7 +5715,9 @@ impl Catalog {
                 return Ok(None);
             }
             let held = self.snapshotted.lock().unwrap().last.filter(|&(held, t)| t == term && held >= c);
-            if held.is_some() {
+            // (nothing changed since, and the log has no file since either: a writer that wrote its snapshot and then opened the store
+            // has the store's fence as its last file, which is no commit)
+            if held.is_some() && self.kv.unsnapshotted() == 0 {
                 self.snapshotted.lock().unwrap().tried = Instant::now(); // (nothing changed since: the next one a minute on)
                 return Ok(None);
             }
@@ -5723,7 +5762,7 @@ impl Catalog {
     /// Leader, its last writes made: the memtable written out as it stops (5 s at most). One that may be too short-lived for a
     /// node's loops, a one-off writer or a program still on its log alone, first does for the store what they would once that is due
     /// (`crowded`): the log folded into it, its level 0 compacted, and the log's files that a minute passed over cleared. So
-    /// every 32nd file or so one program pays about two seconds, and no lake needs a node for it.
+    /// every 256th file (or 4 MB of its log) or so one program pays for it, 7 s on a far bucket, and no lake needs a node for it (ADR-113).
     pub async fn checkpoint_last(&self) -> Result<()> {
         match self.crowded() && (self.life.one_off() || self.kv.snapshot_apart()) {
             true => self.tidy(8, Duration::from_secs(60), true).await,
@@ -6433,6 +6472,51 @@ pub(crate) mod tests {
     use super::*;
     use object_store::local::LocalFileSystem;
     use pondra_platform::folders::Local;
+
+    /// A leader on its log that wrote its snapshot, and has opened the store since (`followed`), writes another as it stops, though it
+    /// committed nothing in between: the log then ends with a commit, not with the store's empty file, so the next one goes on from the log.
+    #[tokio::test]
+    async fn a_store_opened_since_the_last_snapshot_leaves_a_log_that_ends_with_a_commit() -> Result<()> {
+        use futures::TryStreamExt;
+        let (store, node): (Store, _) = (Arc::new(object_store::memory::InMemory::new()), crate::node_state::NodeState::unhosted());
+        // (a bucket's catalog: a folder's log is as cheap to read as a snapshot, so none is due for it)
+        let open = |view| crate::kv::leader(view, store.clone(), "memory://t", None, false, node.clone());
+        // (commit `n`, put by the store itself: a catalog's own commits wait for a lake's loops)
+        async fn commit(cat: &Catalog, n: u64) -> Result<()> {
+            let wrote = cat.kv.write(&[("c".to_string(), Bytes::from(n.to_string())), (format!("x/{n}"), Bytes::from_static(b"1"))], &[]).await?;
+            cat.kv.hurry();
+            Ok(wrote.durable().await?)
+        }
+        // (as a stop takes it: `Lake::leave`)
+        async fn taken(cat: &Catalog, term: u64) -> Result<bool> {
+            match cat.snapshot_taken(term, true).await? {
+                Some(write) => write.await.map(|()| true),
+                None => Ok(false),
+            }
+        }
+        let first = Catalog::writer(open(None).await?, Instant::now(), &node).await?;
+        commit(&first, 1).await?;
+        assert!(taken(&first, 1).await?, "a snapshot, which a view needs");
+        first.close().await?;
+        let view = crate::kv::view(&store).await;
+        assert!(view.is_some(), "the lake's view");
+        let cat = Catalog::writer(open(view).await?, Instant::now(), &node).await?;
+        let last = || async {
+            let log: Vec<_> = store.list(Some(&"catalog/wal".into())).try_collect().await.unwrap();
+            log.into_iter().max_by(|a, b| a.location.cmp(&b.location)).unwrap().size
+        };
+        commit(&cat, 2).await?;
+        assert!(taken(&cat, 2).await?, "its own");
+        cat.followed();
+        cat.tend().await?;
+        assert_eq!(last().await, 0, "the store's own file ends the log");
+        assert!(taken(&cat, 2).await?, "another, though nothing was committed");
+        assert!(last().await > 0, "a commit ends the log");
+        assert!(!taken(&cat, 2).await?, "and no third");
+        cat.close().await?;
+        assert_eq!(crate::kv::view(&store).await.map(|v| v.last()), cat.log_end(), "the next goes on from there");
+        Ok(())
+    }
 
     /// A snapshot is due with 32 log files since the last try after 3 s, and with fewer a minute after it; never within the wait
     /// (3 s, or a minute after an error), and a minute later only after an error.
