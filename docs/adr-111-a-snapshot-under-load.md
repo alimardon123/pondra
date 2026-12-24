@@ -1,6 +1,6 @@
 # ADR-111: a snapshot under load, and a new lake read from its log
 
-**Date:** 2026-12-24 · **Status:** built, numbers TODO · **Builds on:** ADR-094 (a one-off writer by the log), ADR-098 (a log file
+**Date:** 2026-12-24 · **Status:** built · **Builds on:** ADR-094 (a one-off writer by the log), ADR-098 (a log file
 per flush), ADR-106 (a reader follows the log), the snapshot object (`catalog/snapshot/`, `kv::snapshot`)
 
 ## Context
@@ -48,10 +48,18 @@ A steady load writes 5 to 25 log files a second, and a reader lays at most 64 of
 
 ## Consequences
 
-- A read under load: TODO (measure `SELECT count(*)` with a snapshot, after a steady load, against the four rows above).
-- A new lake killed after 8 s: TODO.
-- Requests a minute for the snapshots under load, and their bytes: TODO.
-- A snapshot takes at most a twentieth of the time of the leader's writes: TODO (the measured wait).
+- `SELECT count(*)` by `pondra sql` after the server was killed (197 ms a write, 100 ms a read; the program before is an optimised
+  build, the one after isn't):
+
+  | The server before it was killed | Before | After |
+  |---|---|---|
+  | a new lake, 8 s old | 1.45-1.66 s, 42 requests | 0.56 s, 29 requests |
+  | a row every 2 s | 0.46 s | 0.34 s |
+  | one writer, no pause | 2.9 s | 0.35 s, 21 requests |
+  | eight writers, no pause | 5.1 s | 0.35 s, 14 requests |
+
+- The writers of those runs wrote as many rows as before (one: 392 and 391; eight: 1,793 and 1,771 in 100 s).
+- Under eight writers a snapshot is written every 7 s: one PUT, about three GETs, and the listing that lets the older ones go.
 - Tests: `a_snapshot_taken_under_load_is_the_catalog_at_its_mark`, `a_log_put_that_lands_but_answers_with_an_error_is_no_snapshot_before_it`,
   `a_snapshot_is_due_by_its_files_after_its_wait_or_a_minute_after_its_try`, `a_lake_with_no_snapshot_is_read_from_its_whole_log`,
   `a_lake_with_no_snapshot_begins_from_the_stores_files`, `a_snapshot_and_the_log_after_it_are_the_whole_catalog`.
