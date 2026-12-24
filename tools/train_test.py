@@ -1259,6 +1259,45 @@ def red_nothing_to_blame(path):
 
 
 @case
+def stopped_at_its_limit(path):
+    """A run whose program built, with a job past its time limit (GitHub calls it cancelled): that job alone runs again,
+    once. Stopped a second time, the train is halved; with no program built, it is cut again."""
+    with Scenario(path) as sc:
+        sc.riders()
+        old = sc.tip()
+        built = {"name": "linux-x64", "conclusion": "success", "status": "completed", "steps": []}
+        late = {"name": "lean build", "conclusion": "cancelled", "status": "completed", "steps": []}
+        sc.add_run(9, old, conclusion="cancelled", failed=())
+        sc.gh.jobs[9] = [built, late]
+        out = sc.step()
+        expect(sc.gh.reruns == [9] and sc.tip() == old, f"reruns {sc.gh.reruns}")
+        expect("rerun the train's jobs that were stopped: lean build" in out, out)
+        sc.gh.runs[0]["run_attempt"] = 2
+        time.sleep(1.1)   # (a train cut again in the same second is the same commit: git dates to the second)
+        sc.step()
+        expect(sc.gh.reruns == [9] and sc.train_heads() == [1], f"reruns {sc.gh.reruns}, riding {sc.train_heads()}")
+        cut = sc.tip()
+        sc.add_run(10, cut, conclusion="cancelled", failed=())
+        sc.gh.jobs[10] = [{**built, "conclusion": "cancelled"}]
+        time.sleep(1.1)
+        sc.step()
+        expect(sc.gh.reruns == [9] and sc.tip() != cut, f"reruns {sc.gh.reruns}, tip {sc.tip()}")
+
+
+@case
+def front_stopped_at_its_limit(path):
+    """The front car's run has a job past its limit while a stacked car's goes: that job runs again, and nothing is cut."""
+    with Scenario(path) as sc:
+        stacked(sc)
+        tip = sc.tip()
+        next(r for r in sc.gh.runs if r["id"] == 9).update(status="completed", conclusion="cancelled")
+        sc.gh.jobs[9] = [{"name": "linux-x64", "conclusion": "success", "status": "completed", "steps": []},
+                         {"name": "lean build", "conclusion": "cancelled", "status": "completed", "steps": []}]
+        sc.step()
+        expect(sc.gh.reruns == [9] and sc.tip() == tip, f"reruns {sc.gh.reruns}")
+
+
+@case
 def main_changed_a_workflow(path):
     """Main changed a workflow since two riders branched: they ride on, cut again on the new main (their merges'
     first parent has main's workflows), with no comment; one that changes a workflow itself is still dropped."""

@@ -16,7 +16,7 @@
 //! (`source`), worked out over the whole lake, so what a user sees doesn't depend on what else it may read.
 use crate::store::{table_key, Lake, TableMeta};
 use anyhow::Result;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DFSchema, TableReference};
 use datafusion::config::CatalogOptions;
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
@@ -49,7 +49,7 @@ pub(crate) async fn origins(ctx: &SessionContext, plan: &LogicalPlan) -> Vec<Sou
 /// files and its tail. DataFusion writes that plan in the query's under the table's name, as it writes a subquery's.
 async fn worked_out(ctx: &SessionContext, plan: &LogicalPlan) -> HashMap<TableReference, LogicalPlan> {
     let mut named = HashSet::new();
-    let _ = plan.apply_with_subqueries(|p| {
+    let _ = crate::optimize::steps_seen(plan, &mut |p| {
         if let LogicalPlan::SubqueryAlias(a) = p {
             named.insert(a.alias.clone());
         }
@@ -155,6 +155,7 @@ impl<'a> Around<'a> {
             LogicalPlan::Distinct(Distinct::On(d)) => of(&d.input, &mut d.select_expr.iter()),
             LogicalPlan::Values(v) => (0..width).map(|i| v.values.iter().flat_map(|row| self.of_expr(&row[i], &v.schema, &[])).collect()).collect(),
             LogicalPlan::EmptyRelation(_) => vec![],
+            LogicalPlan::Extension(_) if crate::named_once::is_once(plan) => self.origins(plan.inputs()[0]), // (a Once passes its rows as they are)
             other => {
                 let inputs: Vec<Vec<Sources>> = other.inputs().into_iter().map(|i| self.origins(i)).collect();
                 match inputs.iter().all(|i| i.len() == width) {
@@ -185,7 +186,7 @@ impl<'a> Around<'a> {
     /// partitions or orders by), and nothing a count counts.
     fn of_expr(self, e: &Expr, schema: &DFSchema, from: &[Sources]) -> Sources {
         let mut out = Sources::new();
-        let _ = e.apply(|e| {
+        let _ = crate::optimize::expr_seen(e, &mut |e| {
             Ok(match e {
                 Expr::Column(c) => {
                     if let Some(s) = schema.maybe_index_of_column(c).and_then(|i| from.get(i)) {

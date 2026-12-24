@@ -111,6 +111,29 @@ pub(crate) fn in_session<'a>(type_name: &str, v: &'a str) -> std::borrow::Cow<'a
     }
 }
 
+/// Does a key's value, `v` as a statement writes it, name one stored value of a column of the type named, so that a lookup of it
+/// finds the rows `k = v` does? Every short way to a key's row asks (`Point::key_by`, `txn::key_text`); where it doesn't, SQL
+/// compares: an interval ('24 hours' equals a stored '1 day') and a bytea (its text is a spelling of its bytes); a decimal or a
+/// time with more digits than its column holds, and a number no REAL is (each rounds to a value it doesn't equal); a float's zero
+/// (`0` equals `-0`), `NaN`, and one too large or small; and a timestamp whose text names a zone its column has none of.
+pub(crate) fn exact(type_name: &str, v: &str) -> bool {
+    let (kind, of) = type_name.split_once('(').unwrap_or((type_name, ""));
+    let fraction = v.split_once('.').map_or("", |(_, f)| f);
+    let digits = |f: &str| f.bytes().take_while(u8::is_ascii_digit).count();
+    match kind {
+        "Interval" | "Binary" | "LargeBinary" | "BinaryView" | "FixedSizeBinary" => false,
+        "Float64" => v.parse().is_ok_and(f64::is_normal),
+        "Float32" => v.parse().is_ok_and(|x: f64| x.is_normal() && f64::from(x as f32) == x),
+        "Decimal128" | "Decimal256" => {
+            let scale = of.trim_end_matches(')').split_once(", ").and_then(|(_, s)| s.parse::<usize>().ok());
+            scale.is_some_and(|s| digits(fraction.trim_end_matches('0')) <= s) && !v.contains(['e', 'E'])
+        }
+        "Timestamp" => digits(fraction) <= 6 && (of.contains('"') || v.bytes().skip(10).all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b' ' | b'T'))),
+        "Time64" => digits(fraction) <= 6,
+        _ => true,
+    }
+}
+
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
 /// is most keys. None for anything else, and for any step that fails (a sign alone, a number out of its type's range): the
 /// parse and the cast then decide, and say what they always said. Every value it types, they type the same.
@@ -238,7 +261,7 @@ impl Point {
     /// Its key's values in key order, as its columns' types, each parameter's taken from `params` (a request's, by name: a
     /// statement's `$1` is "1", its `$id` "id"). None when SQL answers it: a parameter with no value there (a session's
     /// variable, say), one SQL reads otherwise than the same text written in its place (NULL, an expression but a whole-number
-    /// constant, a list, a number for a text key: `key_of`), or a value its column's type can't hold.
+    /// constant, a list, a number for a text key: `key_of`), or a value its column doesn't hold as written (`exact`).
     pub fn key_by(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<(&str, ScalarValue)>> {
         use serde_json::Value;
         let text = |c: &str| self.meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
@@ -251,7 +274,9 @@ impl Point {
                 _ => None,
             },
         });
-        typed(&self.meta, &parts.collect::<Option<Vec<String>>>()?).ok()
+        let parts = parts.collect::<Option<Vec<String>>>()?;
+        let types = self.meta.key.iter().map(|k| self.meta.columns().find(|(c, _)| c == k).map(|(_, t)| t));
+        types.zip(&parts).all(|(t, v)| t.is_some_and(|t| exact(t, v))).then(|| typed(&self.meta, &parts).ok()).flatten()
     }
 
     /// A row of its table (its columns by the table's names, as `lookup_versioned` or a transaction gives it) as its answer: its
@@ -600,7 +625,7 @@ pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> String {
 }
 
 /// The key a write's `WHERE` names on `meta`'s table, as a key lookup's (`point`) would: from the condition alone, with no
-/// statement around it to parse (an UPDATE's, `txn::point_key`). None: not one key's, or a parameter in it.
+/// statement around it to parse (an UPDATE's or a DELETE's, `txn::point_change`). None: not one key's, or a parameter in it.
 pub fn key_where(meta: &TableMeta, cond: &str) -> Option<Vec<String>> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
     if !pointable(meta) {
@@ -1325,6 +1350,29 @@ mod tests {
         let mut wrong = TableMeta::with_columns(vec![("k".into(), "Int64".into())]);
         wrong.key = vec!["k".into()];
         assert!(typed(&wrong, &["abc".to_string()]).is_err(), "abc isn't an Int64");
+    }
+
+    /// A key's value is looked up only where one stored value equals it as it is written: any other goes to SQL's comparison.
+    #[test]
+    fn a_keys_value_is_exact_where_one_stored_value_equals_it() {
+        let types = [
+            ("Int32", &["7", "-7", "x"][..], &[][..]),
+            ("Utf8", &["", "1.005", "a "], &[]),
+            ("Decimal128(10, 2)", &["1", "1.0", "-1.01", "1.0100", "7."], &["1.001", "-1.005", "1e0", "1E-3"]),
+            ("Decimal128(38, 0)", &["12345678901234567890", "5.0"], &["5.4"]),
+            ("Float64", &["0.1", "-7", "1e10"], &["0", "-0", "0.0", "NaN", "Infinity", "1e-400", "1e400", "x"]),
+            ("Float32", &["0.5", "7"], &["0.1", "0", "16777217"]),
+            ("Timestamp(µs)", &["2026-01-02", "2026-01-02 03:04:05", "2026-01-02T03:04:05.123456"], &["2026-01-02 03:04:05+02", "2026-01-02 03:04:05-02", "2026-01-02 03:04:05Z", "2026-01-02 03:04:05.1234567"]),
+            ("Timestamp(µs, \"+00:00\")", &["2026-01-02 03:04:05.123456+02", "2026-01-02 03:04:05"], &["2026-01-02 03:04:05.1234567+02"]),
+            ("Time64(µs)", &["03:04:05", "03:04:05.123456"], &["03:04:05.1234567"]),
+            ("Interval(MonthDayNano)", &[], &["1 day"]),
+            ("Binary", &[], &["\\x01"]),
+        ];
+        for (t, exactly, not) in types {
+            let _: DataType = t.parse().expect(t);
+            exactly.iter().for_each(|v| assert!(exact(t, v), "{t} {v:?}"));
+            not.iter().for_each(|v| assert!(!exact(t, v), "{t} {v:?}"));
+        }
     }
 
     /// `form` takes each number and plain string literal out, in order, and says None for any text it doesn't read as plain

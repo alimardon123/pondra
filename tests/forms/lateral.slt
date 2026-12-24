@@ -136,6 +136,15 @@ SELECT lt.id, x.amt FROM lt, (SELECT amt FROM lo WHERE lo.lid = lt.id ORDER BY t
 1 30
 2 5
 
+# (the list a FROM's function reads is a list whatever makes it: a generate_series alone in a SELECT list makes rows)
+query II
+SELECT x, n FROM unnest(generate_series(3, 4) || generate_series(7, 8)) WITH ORDINALITY AS t(x, n) ORDER BY n
+----
+3 1
+4 2
+7 3
+8 4
+
 # (WITH ORDINALITY over a set function of the row's column: its body's `unnest(l)` needs no columns asked of a FROM that
 # reads the outer row: a struct's unnest asks them only where it can)
 query III rowsort

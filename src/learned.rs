@@ -51,7 +51,7 @@ pub struct Fact {
 pub fn found(logical: &LogicalPlan, plan: &Arc<dyn ExecutionPlan>) -> Vec<Fact> {
     let mut tables: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut counted: HashMap<String, f64> = HashMap::new(); // (each table's rows, as the planner counts them)
-    let _ = logical.apply_with_subqueries(|n| {
+    let _ = crate::optimize::steps_seen(logical, &mut |n| {
         if let LogicalPlan::Filter(f) = n {
             if let (LogicalPlan::TableScan(s), Some(about)) = (f.input.as_ref(), about(&f.predicate)) {
                 let rows = datafusion::datasource::source_as_provider(&s.source).ok().and_then(|p| p.statistics()).and_then(|st| st.num_rows.get_value().copied());

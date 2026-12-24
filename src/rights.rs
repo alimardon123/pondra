@@ -645,7 +645,7 @@ impl Scope {
     }
 
     /// Does a grant filter the rows of `table` it may use, for any privilege? Then a write of it is planned, so each filter
-    /// reads the rows it changes: never a key's row read without planning (`txn::point_change`, `upsert_point`).
+    /// reads the rows it changes: never a key's row read without planning (`txn::point_change`).
     pub fn filtered(&self, table: &str) -> bool { Privilege::TABLE.iter().any(|p| self.rows(p, table).is_some()) }
 
     fn granted_rows(&self, privilege: &Privilege, table: &str, named: bool) -> Option<String> {

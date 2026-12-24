@@ -812,7 +812,7 @@ the same, are on the [names page](/pondra/reference/names/).
 |---|---|
 | `read_parquet(url…)` | Parquet files |
 | `read_csv(url…)` | CSV files |
-| `read_json(url…)` | newline-delimited JSON |
+| `read_json(url…)` | JSON files: an object a line, one list of objects, or objects over several lines |
 | `read_delta(url)` | a Delta Lake table |
 | `read_iceberg(url)` | an Iceberg table |
 
@@ -822,8 +822,8 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 | Function | Options |
 |---|---|
 | `read_parquet` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types` |
-| `read_json` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types` |
-| `read_csv` | `header` (default `true`: the first line names the columns), `delim` (or `sep`, `delimiter`), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
+| `read_json` | `format` (`newline_delimited`, `array` or `unstructured`; default: found from the files), `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types` |
+| `read_csv` | `header` (default: found from the file, see below), `delim` (or `sep`, `delimiter`, default: found from the file), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
 | `read_delta` | `version` |
 | `read_iceberg` | `version`, `snapshot_from_id`, `snapshot_from_timestamp`, `allow_moved_paths` |
 
@@ -835,6 +835,13 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 - `hive_types => {'day': 'DATE'}` names the keys of the `key=value` folders and their types. It turns on
   `hive_partitioning`.
 - `comment => '#'` (`read_csv`) skips the lines that start with it.
+- A CSV's options that aren't given are found from its first file, as DuckDB finds them: the delimiter (`,`, `|`, `;` or a tab, the
+  one that reads the most columns), a `#` that starts comment lines, and whether the first line is a header. It is one when its cells
+  don't fit the types of the lines below (`id,name` over `1,x`), or when every column is text; a file of `1,x` and `2,y` has none, and
+  its columns are `column0` and `column1`. Say `header => true` or `false` where the file can't show it. A column with a value like
+  `01234` is text.
+- A JSON file's form is found from its start: `format` says it (`'array'` for one list of objects, `'unstructured'` for objects over
+  several lines).Names come out as `column0`, `column1`, …, a repeat as `a_1`. A CSV file's leading zeros (`01234`) are text.
 - `new_line => '\r'` (`read_csv`) is only needed for files whose lines end in `\r`.
 - `all_varchar => true` (`read_csv`) reads every column as text, with no type inference.
 

@@ -31,7 +31,7 @@ Columns take these types. A list is written `type[]`, such as `REAL[]` for an em
 | `FLOAT` | | a `DOUBLE`, 8 bytes, as in Postgres; `FLOAT(1)` to `FLOAT(24)` is a `REAL`. (DuckDB's `FLOAT` is 4 bytes: its `REAL` is written `REAL` here) |
 | `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
-| `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters |
+| `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters; a `CHAR(n)` column is a `VARCHAR(n)` with no blanks added |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |
 | `INET` | | one IPv4 or IPv6 address, with no network's mask: `'10.0.0.1'`, `'2001:db8::1'`. Every IPv4 address sorts before every IPv6 one, and `ip::text` is the address alone, as in DuckDB (Postgres adds `/32`) |
 | `BOOLEAN` | `LOGICAL` | true or false |
@@ -76,7 +76,7 @@ query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the ins
 
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
-22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A longer length is taken at once: `ALTER TABLE t ALTER COLUMN c TYPE
+22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A `CHAR(n)` column is a `VARCHAR(n)` with no blanks added, so it refuses a longer text the same way. A longer length is taken at once: `ALTER TABLE t ALTER COLUMN c TYPE
 VARCHAR(m)` with an `m` above `n`, or `TEXT`, which drops it. A shorter length, or a first one on a `TEXT` column, is taken once
 its rows there fit it: a row longer than `m` refuses the ALTER with 22001, names how many rows are longer, and leaves the column as it
 was (`UPDATE t SET c = left(c, m) WHERE length(c) > m` first). A row longer only by its last spaces counts too here, though Postgres takes those. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
@@ -152,7 +152,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `~x`, `a # b` | bitwise NOT, in x's own type (Postgres's and DuckDB's), and Postgres's bitwise XOR (DuckDB's `xor(a, b)`); `^` is a power, as in Postgres |
 | `strftime(ts, '%Y-%m')`, `strptime(s, '%d/%m/%Y')`, `epoch(ts)`, `regexp_extract(s, '@(.+)$', 1)` | DuckDB's dates and patterns: `regexp_extract` gives the group's text (the whole match without a group number), and `''` when nothing matches. `regexp_extract(s, p, ['y', 'm'])` is a struct of the groups by those names, and a text in the third place is the options (`'i'`, the whole match). A format takes DuckDB's codes (`%f` microseconds, `%g` milliseconds, `%n` nanoseconds; SQLite's `strftime('%f', ts)` is seconds with milliseconds), and a code DuckDB hasn't, such as `%F`, is refused (`22023`) |
 | `ceiling(x)`, `least_common_multiple(a, b)`, `greatest_common_divisor(a, b)`, `lgamma(x)`, `gamma(x)`, `nextafter(x, y)`, `signbit(x)`, `round_even(x, n)`, `roundbankers(x, n)`, `unbin(s)`, `md5_number_lower(s)`, `md5_number_upper(s)`, `regexp_escape(s)`, `parse_formatted_bytes(s)`, `path_join(…)`, `parse_path(p[, sep])`, `parse_dirname(p[, sep])`, `parse_dirpath(p[, sep])`, `parse_filename(p[, trim[, sep]])`, `uuid_extract_version(u)`, `uuid_extract_timestamp(u)`, `normalized_interval(i)` | DuckDB's names and answers: `ceiling`, `least_common_multiple` and `greatest_common_divisor` are `ceil`, `lcm` and `gcd` under other names. `round_even` takes a half to the even neighbour (a DECIMAL keeps its type, at most `n` places; a FLOAT stays one). `md5_number_*` are the halves of an md5 as UBIGINTs (`md5_number` is a 128-bit number, which Pondra has no type for). Paths are cut at `/` (`system`, `forward_slash`), `\` (`backslash`), or either (`both_slash`, the default); `path_join` drops `.` and `..` as DuckDB does. `uuid_extract_timestamp` takes a version 7 only, and `uuid_extract_version` answers a letter digit as DuckDB does (49 for `a`). `parse_formatted_bytes` reads a memory limit's sizes (`16 KiB`, `1.5 GB`) |
-| `percentile_disc(p) WITHIN GROUP (ORDER BY x)`, `quantile_disc(x, p)`, `quantile(x, p)`, `reservoir_quantile(x, p)`, `mad(x)`, `weighted_avg(x, w)`, `wavg(x, w)` | Postgres's and DuckDB's discrete percentile: the value at index `max(ceil(p × n) − 1, 0)` of the sorted non-NULL values (`ORDER BY x DESC` sorts the other way), of any type that sorts; DuckDB's `reservoir_quantile` takes index `floor(p × (n − 1))` instead. A list of percentiles (`quantile_disc(x, [0.25, 0.75])`) gives a list, a value each. `mad` is the median absolute deviation, a `DOUBLE`. `weighted_avg` is `sum(x × w) / sum(w)` over the rows where both are not NULL |
+| `percentile_disc(p) WITHIN GROUP (ORDER BY x)`, `quantile_disc(x, p)`, `quantile(x, p)`, `reservoir_quantile(x, p)`, `mad(x)`, `weighted_avg(x, w)`, `wavg(x, w)` | Postgres's and DuckDB's discrete percentile: the value at index `max(ceil(p × n) − 1, 0)` of the sorted non-NULL values (`ORDER BY x DESC` sorts the other way), of any type that sorts; DuckDB's `reservoir_quantile` takes index `floor(p × (n − 1))` instead. A list of percentiles (`quantile_disc(x, [0.25, 0.75])`) gives a list, a value each. `mad` is the median absolute deviation, a `DOUBLE`. `percentile_cont(p)` and `median(x)` take a list of fractions (a value each) and an interval, a date, a timestamp or a time, as Postgres answers them (a date's median is a timestamp at noon). `weighted_avg` is `sum(x × w) / sum(w)` over the rows where both are not NULL |
 | `approx_quantile(x, p)`, `approx_top_k(x, k)`, `histogram_exact(x, bins)`, `sem(x)`, `lttb(x, y, n ORDER BY x)` | DuckDB's names: a quantile of x's type (an integer rounds half to even), the k most frequent values, a MAP of the count in each bin, the standard error of the mean, and the n points of Largest-Triangle-Three-Buckets downsampling |
 | `list_unique(l)`, `array_unique(l)`, `list_reverse_sort(l)`, `editdist3(a, b)`, `binom(n, k)`, `like_escape(s, p, e)` and its NOT and ILIKE forms, `constant_or_null(a, b, …)`, `datesub(part, a, b)`, `date_sub(part, a, b)`, `alias(x)`, `try_strptime(s, fmt)`, `length_grapheme(s)`, `left_grapheme(s, n)`, `right_grapheme(s, n)`, `substring_grapheme(s, start[, n])`, `equi_width_bins(min, max, n, nice)` | DuckDB's names: a list's distinct count and its sort, descending with NULLs last; the edit distance; n choose k (a BIGINT, refused past one); LIKE with an escape character; NULL where an argument is NULL; the whole parts from `a` to `b` (months, quarters and years whole, as DuckDB counts them); a column's name as text (`alias`); a `strptime` format that fills the parts it leaves out, and `try_strptime`'s NULL where the text doesn't match; graphemes, the characters a reader sees; the bins' upper bounds, with `nice` a round step |
 | `unnest(l, max_depth := 2)`, `unnest(l, recursive := true)` | a list of lists' items `n` levels down, or at its last level, a row each. `recursive` over a list of structs, whose fields DuckDB gives as columns, is refused by name (`0A000`): `max_depth := n` gives the structs, and `unnest(s)` a struct's fields |
@@ -160,7 +160,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `strlen`, `even`, `isinf`, `isfinite`, `prefix`, `suffix`, `unicode`, `ord`, `dayofmonth`, `weekofyear`, `yearweek`, `century`, `decade`, `millennium`, `julian`, `to_days` and the other `to_*` intervals, `epoch_us`, `epoch_ns`, `geomean`, `to_base64`, `base64`, `from_base64`, `monthname`, `date_part(['year', 'month'], d)` | DuckDB's answers, as Pondra's own texts. `list_sort(l)`, `array_sort(l)` and `list_reverse_sort(l)` sort their NULLs last, as DuckDB does (Pondra's own default put them first) |
 | `unnest(s)` of a struct, `s.*` | its fields as columns, named by them (`a`, `b`), as DuckDB names them; an alias on `unnest(s)` is left out, as DuckDB leaves it |
 | `length(l)`, `concat(l1, l2)`, `list_distinct(l)` | a list's number of items, the lists joined (a NULL one adds nothing), and its distinct items without NULL, as DuckDB answers them; text keeps Postgres's answers |
-| `list_median(l)`, `list_mode(l)`, `list_var_pop(l)`, `list_bit_and(l)`, `list_histogram(l)`, `list_string_agg(l)`, `list_last(l)`, `list_aggregate(l, 'median')` | the aggregate of a list's items, one answer per row (`list_<x>` for DuckDB's `x`: `approx_count_distinct`, `bit_and`, `bool_and`, `entropy`, `kurtosis`, `skewness`, `stddev_samp`, `var_pop` and the rest of DuckDB's); a NULL list is NULL, and NULL items are passed over. `list_string_agg(l)` joins with `,`; `list_last` takes the last item as it is |
+| `list_median(l)`, `list_mode(l)`, `list_var_pop(l)`, `list_bit_and(l)`, `list_histogram(l)`, `list_string_agg(l)`, `list_last(l)`, `list_aggregate(l, 'median')` | the aggregate of a list's items, one answer per row (`list_<x>` for DuckDB's `x`: `approx_count_distinct`, `bit_and`, `bool_and`, `entropy`, `kurtosis`, `skewness`, `stddev_samp`, `var_pop` and the rest of DuckDB's); a NULL list is NULL, and NULL items are passed over. `list_string_agg(l)` joins with `,`; `list_last` takes the last item as it is; `list_median` is `median`, so it takes dates and intervals too |
 | `dayofweek(d)`, `dayofyear(d)`, `days_in_month(d)`, `make_timestamptz(y, m, d, h, mi, s[, tz])`, `ago(i)`, `add(a, b)`, `subtract(a, b)`, `multiply(a, b)`, `divide(a, b)`, `fdiv(a, b)`, `fmod(a, b)`, `from_hex(s)`, `from_binary(s)`, `to_binary(x)`, `error(msg)`, `generate_subscripts(l, 1)`, `regexp_split_to_table(s, p)`, `map_concat(m1, m2)`, `map_contains_entry(m, k, v)`, `map_contains_value(m, v)`, `bar(x, min, max[, width])` | DuckDB's names, answering as DuckDB does: the day counts from Sunday as 0; `divide` is whole for whole numbers and a DOUBLE otherwise; `error(msg)` refuses with `msg` (SQLSTATE P0001) |
 | `list_select(l, idx)`, `list_where(l, mask)`, `list_grade_up(l[, 'DESC'[, 'NULLS FIRST']])`, `typeof(x)`, `strip_accents(s)`, `nfc_normalize(s)` | DuckDB's names: a list's items at the indices (NULL where an index is outside the list, 0 and negatives too), the items whose mask item is true (a NULL in the mask is read as false), the positions that sort a list (NULLs last unless asked), DuckDB's name of a value's type (`INTEGER`, as DuckDB's says it: [where Postgres and DuckDB differ](#where-postgres-and-duckdb-differ)), text without accents, and text in NFC |
 | `regexp_extract_all(s, re[, group[, options]])`, `jaro_similarity(a, b)`, `jaro_winkler_similarity(a, b)`, `damerau_levenshtein(a, b)`, `hamming(a, b)` (`mismatches`), `jaccard(a, b)`, `format_bytes(n)` (`formatreadablesize`), `formatreadabledecimalsize(n)`, `to_base(n, radix[, min_length])` | DuckDB's text functions Pondra lacked: each match's group as a list (`regexp_extract_all`'s options `i`, `c` and `l`); the similarities and distances counted in bytes, as DuckDB counts them (`damerau_levenshtein` keeps a table of both lengths multiplied, so it refuses texts past about 2,900 bytes each, 54000); sizes as `1.5 KiB` or `1.5 kB`; a number in a radix from 2 to 36 |
@@ -304,7 +304,7 @@ A parameter goes with the request, in JSON. The Python and JavaScript clients do
 ### Where Postgres and DuckDB differ
 
 Some texts mean one thing in Postgres and another in DuckDB. Pondra gives one answer for each, whichever door the query
-comes through: Postgres's where both answer (but for the last two rows, DuckDB's), and the one that answers where the
+comes through: Postgres's where both answer (a row that takes DuckDB's says so), and the one that answers where the
 other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` and `0.0` tie in a sort, a window's
 `PARTITION BY` and `GROUP BY`, as `=` makes them one in all three.
 
@@ -318,6 +318,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `CAST('abcdef' AS VARCHAR(3))` | `'abc'`: cut to its length | `'abcdef'` | `'abc'`, Postgres's. `CHAR(n)` is cut too, with no blanks added; a `CHAR` with no length isn't cut |
 | `x SIMILAR TO 'a%'` | the whole text against SQL's pattern (`%`, `_`, `.` literal) | a regular expression | Postgres's |
 | `'x' ~ '\bx'`, `'a b' ~ '\yb'` | `\b` is a backspace, so `'x' ~ '\bx'` is false; `\y` is a word boundary, so `'a b' ~ '\yb'` is true | `\b` is a word boundary, so `'x' ~ '\bx'` is true; `\y` is refused | `\b` is a word boundary, DuckDB's, so `'x' ~ '\bx'` is true; `\y` is one too, Postgres's |
+| `E'a\nb' ~ 'a.b'` | true: `.` takes a line's end too | false: `.` stops there unless the option `s` or `(?s)` says otherwise | true, Postgres's, in every function that takes a pattern; the option `p` (`regexp_extract_all(s, re, 0, 'p')`) stops `.` at a line's end |
 | `CAST(0.1 AS REAL) = 0.1` | false: compared as `DOUBLE`s | true: compared as `FLOAT`s | false, Postgres's. Where a `REAL` and a `DECIMAL` become one value (`coalesce`, `CASE`, `UNION`, a list, `VALUES`) it is a `REAL` in all three |
 | `CAST(INTERVAL '1 year 2 months' AS VARCHAR)`, `CAST(INTERVAL '-1 day' AS VARCHAR)` | `'1 year 2 mons'`, `'-1 days'` | `'1 year 2 months'`, `'-1 day'` | Postgres's |
 | `CAST(CAST('inf' AS DOUBLE) AS VARCHAR)`, of `'nan'` | `'Infinity'`, `'NaN'` | `'inf'`, `'nan'` | Postgres's; inside a list, whose text is DuckDB's, `[inf, nan]` |
@@ -326,6 +327,8 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `sign(x)` | a `DOUBLE` (a `NUMERIC` for one) | a `TINYINT` | Postgres's: `sign(-2.5) / 2` is `-0.5`, where a `TINYINT` divided as a whole number gave `0` |
 | `regexp_matches('abc', '(b)')` | a set of rows: each match's groups, `{b}` | `true` | Postgres's; `regexp_like(s, re)` says whether a text matches, and in a lambda (`COLUMNS(c -> …)`, `list_filter(l, x -> …)`) it is DuckDB's |
 | `concat(ARRAY[1, 2], NULL, ARRAY[3])` | `'{1,2}{3}'`: each argument's text | `[1, 2, 3]` | Postgres's; `list_concat` and `\|\|` join lists |
+| `SELECT generate_series(1, 3)` | three rows | `[1, 2, 3]` | three rows, Postgres's; `range(1, 4)` is the list |
+| `concat(1, true)` | `'1t'` | `'1true'` | Postgres's: a boolean is `t` or `f` in `concat`, `concat_ws`, `format` and `array_to_string`, and a list is `{1,2}` in the first three; `true::text` stays `true` |
 | `json_object('{a,1,b,2}')`, `json_object(keys, values)` of two arrays | `{"a" : "1", "b" : "2"}` | refused | Postgres's; `json_object('a', 1)` is DuckDB's `{"a":1}` |
 | `TRUE \|\| FALSE`, `1 \|\| 2` | refused | `'truefalse'`, `'12'` | DuckDB's: each side's text, joined |
 | `x / 0.0`, `ln(0.0)`, `sqrt(-1.0)`, `power(-8, 1.0 / 3)` of `DOUBLE`s | refused | `inf`, `-inf`, `NaN` | DuckDB's. A whole number or a `DECIMAL` over zero is refused (`22012`), as Postgres refuses it: DuckDB's `/` of them is a `DOUBLE`'s |
@@ -336,9 +339,12 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `date_trunc('century', DATE '2024-06-01')` | `2001-01-01` | `2000-01-01` | `2001-01-01`, Postgres's: a century and a millennium begin in their year 1, as `extract(century FROM d)` counts them in both |
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
+| `1.005::DOUBLE::NUMERIC(10, 2)`, `1.1::REAL::NUMERIC` | `1.01`: a DOUBLE takes the number of its first 15 digits, a REAL of its first 6 | `1.00`: the binary value is multiplied by the scale, so `1.1` is `1.1000000238` | `1.01`, `1.1`: the number the float's text shows, as Postgres has it; every digit it shows is kept, past 15 or 6 |
 | `DESCRIBE t`'s `column_type` | refused (psql's `\d t` says `integer`, `text`) | `INTEGER`, `VARCHAR` | `integer`, `text`: every door names a column's type by one name, Postgres's (`SHOW COLUMNS`, `SHOW ALL TABLES`, `pondra.parts`, `SUMMARIZE`, `SHOW CREATE`, an answer's header, the errors that name a type); `information_schema.columns` says it in Postgres's own words there (`numeric` with its precision and scale in columns of their own, `ARRAY`), at every door |
 | `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did; a `REAL` is `'REAL'`, since a `FLOAT` here is a `DOUBLE` |
 | A JSONB in a key (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`), `{"a": 1.0}` | reads back `1.0`; `{"a": 1.0}` and `{"a": 1}` are one key | refused (it has no `JSONB`) | kept with its numbers' last zeros cut, as `{"a": 1}`, so equal keys are one key, as in Postgres. A column that is no key keeps its zeros |
+| A CSV file's first line `,name,city` over `0,Bob,Paris`, as pandas and R write their row numbers | reads no file by its name | a row; the columns are `column0`, `column1`, … | a header: `column0`, `name`, `city` |
+| A CSV file's first line `1.5,x` over whole numbers | reads no file by its name | a header | a row: `1.5` is a number too |
 
 ### LATERAL over a function's rows
 
@@ -832,9 +838,8 @@ one script's (statements sent together over HTTP).
 | Drop a part | `DISCARD TEMP` (the temporary tables, views and functions), `DISCARD SEQUENCES` (each sequence's `currval`, and `lastval`), `DISCARD PLANS` (accepted: each statement is planned as it runs) |
 
 - A `datafusion.*` name is one of [DataFusion's options](https://datafusion.apache.org/user-guide/configs.html)
-  (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`,
-  `datafusion.sql_parser.dialect`, …), checked as it is set. The session's queries are planned with
-  it; they run on its node, and aren't answered from the results other queries left.
+  (`datafusion.execution.time_zone`, `datafusion.execution.batch_size`, …), checked as it is set. The session's
+  queries are planned with it; they run on its node, and aren't answered from the results other queries left.
 - `agent_answer_bytes` is how many bytes an `?format=agent` answer may take in this session (32768 by default; the first row is always sent).
 - `measure_checks` is how a query that likely counts wrong is told in this session: `notice`, `error` (it is refused
   before it runs, `42000`) or `off`. The stricter of it and the role's `MEASURE_CHECKS` holds, so a session tightens what its
@@ -890,8 +895,8 @@ one script's (statements sent together over HTTP).
   is always fractional (`7 / 2` is 3.5; two DECIMALs keep Spark's places), and a cast to an integer that cuts its
   fraction. It answers as `spark_sql('…')` does with the same query.
   `SET language = 'pondra'` (or `RESET language`) gives Pondra's SQL back, and `SHOW language` shows which it is.
-  `'databricks'` names Spark SQL too, and so does `SET datafusion.sql_parser.dialect = 'spark'` (or `'databricks'`).
-  Another language is refused (`22023`), naming those there are. The node's default is
+  `'databricks'` names Spark SQL too. `datafusion.sql_parser.dialect` is the same setting under DataFusion's name, and takes the
+  same names. Another value is refused (`22023`), naming those there are. The node's default is
   [`PONDRA_LANGUAGE`](/pondra/reference/environment/).
   - A request's statements are read in turn, each in the language its session has when it comes to it: after a
     `SET language` in the same request, the statements that follow are read in that language, until a `ROLLBACK` undoes it
@@ -903,9 +908,6 @@ one script's (statements sent together over HTTP).
   - The Postgres port's sessions read Pondra's SQL, whatever the node's language, until one sets its own: it is the
     SQL its clients' drivers write. A pooler's reset (`RESET ALL`, or PgBouncer's `DISCARD ALL`) gives it back, so
     the next client of a pooled connection reads Pondra's SQL.
-- `datafusion.sql_parser.dialect = 'duckdb'` takes DuckDB's `STRUCT(a INT)` in `CREATE TABLE`.
-  A dialect set this way changes which words are read, not how operators group: `4 | 5 & 3` is `(4 | 5) & 3`, as in
-  Postgres and DuckDB, under `'mysql'` too.
 - A prepared statement can be a query or a write. `EXECUTE` puts its values where `$1`, `$2`, …
   were, each cast to the type `PREPARE` gave, and runs it as if it were sent.
 - `PREPARE` and [`EXECUTE IMMEDIATE`](#scripts) both bind values as `$1`, `$2`, …, never pasted into
@@ -1392,7 +1394,7 @@ copied, and `information_schema` lists the table as a `VIEW`.
   files yet is an empty table. Without columns, no files is an error: `no files at …`.
 - **`PARTITIONED BY (day)`,** with `day` among the declared columns: the folders `day=…/` give it, typed as
   declared.
-- **`OPTIONS`.** CSV reads `'format.has_header'`, `'format.delimiter'`, `'format.quote'`, `'format.escape'`,
+- **`OPTIONS`.** CSV reads `'format.has_header'` (found from the file when not given), `'format.delimiter'` (found when not given), `'format.quote'`, `'format.escape'`,
   `'format.comment'` and `'format.terminator'`. Options about how files are written, such as Parquet's
   `'format.compression'` and `'format.max_row_group_size'`, are accepted and ignored. Any other option is
   refused by name.
@@ -1647,7 +1649,7 @@ follow this table, as the node lists them.
 | `CREATE TABLE … WITH (…)` with an option name Pondra doesn't know | refused, with the name; see [table options](/pondra/sql/table-options/) |
 | `CREATE TEMPORARY EXTERNAL TABLE` | refused; use `CREATE TEMP VIEW v AS SELECT * FROM read_parquet('…')` |
 | `INSTALL x`, `LOAD x` of a DuckDB extension Pondra doesn't have built in, such as `INSTALL spatial` | refused, SQLSTATE `0A000`, naming it; the built-in names are listed in [SQL in Pondra](/pondra/sql/) |
-| `CREATE EXTERNAL TABLE … STORED AS AVRO` | refused: `Pondra reads Parquet, CSV, JSON (a value a line) and Arrow` |
+| `CREATE EXTERNAL TABLE … STORED AS AVRO` | refused: `Pondra reads Parquet, CSV, JSON (objects a line, a list of them, or objects over lines) and Arrow` |
 | `CREATE TABLE t` when `t` is there | refused (`42P07`); say `IF NOT EXISTS` or `OR REPLACE` |
 | `SET datafusion.runtime.…` | refused: the node's memory and caches are set as it starts, with `--memory-gb` |
 | `MERGE` with no `WHEN` clause, a column set or inserted twice, a `SET` of the source's column, or a source named as the target | refused, saying which |

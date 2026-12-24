@@ -1,0 +1,73 @@
+# What stands in for a row lead and lag don't find: a default of another type than the column is that type (the column is cast
+# to it as well, as Postgres 16 has it); a default that reads the row is that row's own; a NULL offset finds nothing. Each answer
+# is Postgres's.
+
+statement ok
+CREATE TABLE shifts_t AS SELECT v AS x, v % 2 AS g FROM generate_series(1, 4) AS t(v)
+
+query T
+SELECT lead(x, 1, -1.4) OVER (ORDER BY x) FROM shifts_t ORDER BY x
+----
+2
+3
+4
+-1.4
+
+query T
+SELECT lag(x, 1, x * 10) OVER (ORDER BY x) FROM shifts_t ORDER BY x
+----
+10
+1
+2
+3
+
+query T
+SELECT lead(x, 1, x) OVER (PARTITION BY g ORDER BY x) FROM shifts_t ORDER BY x
+----
+3
+4
+3
+4
+
+query T
+SELECT lag(x, NULL, 9) OVER (ORDER BY x) FROM shifts_t ORDER BY x
+----
+NULL
+NULL
+NULL
+NULL
+
+query TT
+SELECT g, lag(sum(x), 1, avg(x)) OVER (ORDER BY g) FROM shifts_t GROUP BY g ORDER BY g
+----
+0 3
+1 6
+
+statement ok
+CREATE TABLE shifts_m (id INT, v INT)
+
+statement ok
+INSERT INTO shifts_m VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE MATERIALIZED VIEW shifts_mv AS SELECT id, lag(v, 1, 0.5) OVER (ORDER BY id) AS p FROM shifts_m
+
+statement ok
+INSERT INTO shifts_m VALUES (3, 30)
+
+statement ok
+REFRESH MATERIALIZED VIEW shifts_mv
+
+query TT
+SELECT id, p FROM shifts_mv ORDER BY id
+----
+1 0.5
+2 10
+3 20
+
+query TT
+SELECT id, lag(v, 1, 0.5) OVER (ORDER BY id) FROM shifts_m ORDER BY id
+----
+1 0.5
+2 10
+3 20

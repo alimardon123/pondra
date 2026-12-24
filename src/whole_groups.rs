@@ -72,7 +72,7 @@ impl Whole {
         }
         let plan = state.statement_to_plan(as_written).await?;
         let mut added = None;
-        plan.apply_with_subqueries(|p| {
+        crate::optimize::steps_seen(&plan, &mut |p| {
             if let LogicalPlan::Aggregate(a) = p {
                 added = added_to_each(a, &self.in_sets);
             }
