@@ -233,7 +233,6 @@ impl GroupsAccumulator for Many {
         Ok(Pairs::states(&each.all))
     }
 
-    fn supports_convert_to_state(&self) -> bool { true }
     fn size(&self) -> usize { self.all.capacity() * size_of::<Pairs>() }
 }
 
