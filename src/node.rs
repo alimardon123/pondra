@@ -5908,13 +5908,17 @@ mod tests {
                     lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(crate::views::job_id(name, &v)))).await.unwrap().unwrap_or(0)
                 }
             };
-            let views = ["hist", "moves", "first", "lived"];
+            let views = ["hist", "moves", "first", "lived", "logged", "early", "since"];
             // (each view's runs up to the last commit that moved its tables: customers', or for lived either's)
             let settle = |customers: u64, either: u64| {
                 let (app, progress) = (app.clone(), &progress);
                 async move {
                     for name in views {
-                        let upto = if name == "lived" { either } else { customers };
+                        let upto = match name {
+                            "lived" => either,
+                            "logged" | "early" | "since" => 1, // (its first run; its own table is written later, below)
+                            _ => customers,
+                        };
                         for i in 0.. {
                             app.run_tasks().await.unwrap(); // (the leader's turn at its views: a guest runs no loop)
                             if progress(name).await >= upto {
@@ -5935,11 +5939,20 @@ mod tests {
             run("CREATE TABLE addresses (customer_id BIGINT, street VARCHAR)".into()).await;
             run("INSERT INTO customers VALUES (1, 'ann', 'oslo'), (2, 'bo', 'rome')".into()).await;
             run("INSERT INTO addresses VALUES (1, 'main st')".into()).await;
+            // (rows of a key there before its view: 1's first was changed since, and 2 was deleted between two)
+            run("CREATE TABLE signs (id BIGINT, at BIGINT, op VARCHAR)".into()).await;
+            for rows in ["(1, 20, 'a'), (1, 10, 'b')", "(1, 30, 'c'), (2, 1, 'a')", "(2, 2, 'D')", "(2, 3, 'x')", "(2, 4, 'y'), (3, 5, 'a')"] {
+                run(format!("INSERT INTO signs VALUES {rows}")).await;
+            }
+            run("UPDATE signs SET op = 'A' WHERE id = 1 AND at = 20".into()).await;
             let made = [
                 ("hist", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT id, name, city FROM customers"),
                 ("moves", "(PRIMARY KEY (id)) WITH (scd = 2, track = (city))", "SELECT id, name, city FROM customers"),
                 ("first", "(PRIMARY KEY (id)) WITH (scd = 0)", "SELECT id, name, city FROM customers"),
                 ("lived", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT c.id, a.street FROM customers c JOIN addresses a ON a.customer_id = c.id"),
+                ("logged", "(PRIMARY KEY (id)) WITH (scd = 0)", "SELECT id, at, op FROM signs"),
+                ("early", "(PRIMARY KEY (id)) WITH (scd = 0, sequence_by = at)", "SELECT id, at, op FROM signs"),
+                ("since", "(PRIMARY KEY (id)) WITH (scd = 0, delete_when = gone)", "SELECT id, at, op, op = 'D' AS gone FROM signs"),
             ];
             let v0 = lake.visible();
             for (name, list, query) in &made {
@@ -5984,6 +5997,27 @@ mod tests {
                 format!("2 bob rome {m} -"),
             ], "moves: a name changed in place, only a city opens a version");
             assert_eq!(lines("SELECT id, name, city FROM first ORDER BY id".into()).await, ["1 ann oslo", "2 bo rome"], "first: each key's first row, 1's again after it left");
+            // (over rows that were there before the view, as over ones that come: the first of each key, not the last)
+            assert_eq!(lines("SELECT id, at, op FROM logged ORDER BY id".into()).await, ["1 20 A", "2 1 a", "3 5 a"], "logged: by when each came");
+            assert_eq!(lines("SELECT id, at, op FROM early ORDER BY id".into()).await, ["1 10 b", "2 1 a", "3 5 a"], "early: by sequence_by");
+            assert_eq!(lines("SELECT id, at, op FROM since ORDER BY id".into()).await, ["1 20 A", "2 3 x", "3 5 a"], "since: 2's first row since it was deleted");
+            for rows in ["(1, 5, 'n'), (3, 9, 'n'), (4, 8, 'n'), (4, 7, 'm')", "(2, 6, 'D')", "(2, 7, 'z'), (2, 8, 'w')"] {
+                run(format!("INSERT INTO signs VALUES {rows}")).await;
+            }
+            let last = lake.visible();
+            for name in ["logged", "early", "since"] {
+                for i in 0.. {
+                    app.run_tasks().await.unwrap();
+                    if progress(name).await >= last {
+                        break;
+                    }
+                    assert!(i < 400, "{name}: its runs never reached commit {last}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+            assert_eq!(lines("SELECT id, at, op FROM logged ORDER BY id".into()).await, ["1 20 A", "2 1 a", "3 5 a", "4 8 n"], "logged: later rows change none");
+            assert_eq!(lines("SELECT id, at, op FROM early ORDER BY id".into()).await, ["1 5 n", "2 1 a", "3 5 a", "4 7 m"], "early: a late row that is earlier by sequence_by takes the place");
+            assert_eq!(lines("SELECT id, at, op FROM since ORDER BY id".into()).await, ["1 20 A", "2 7 z", "3 5 a", "4 8 n"], "since: 2 left and came back");
             let l = &s0["lived"];
             assert_eq!(lines(q("lived", "id, street")).await, [format!("1 main st {l} {d}"), format!("1 main st {e} -"), format!("2 side st {g} -")], "lived: over a join, run whole");
             for (name, list, query) in &made {
@@ -5993,7 +6027,7 @@ mod tests {
                 let with = list.split(" WITH ").nth(1).unwrap();
                 assert!(said.contains("(\n  PRIMARY KEY (id)\n)") && said.contains(&format!(" WITH {with} AS\n{query}")), "{name}: {said}");
                 let shown: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| !c.starts_with("_") || c.starts_with("__")).collect();
-                assert_eq!(shown.iter().any(|c| c == "__end_at"), *name != "first", "{name}: {shown:?}");
+                assert_eq!(shown.iter().any(|c| c == "__end_at"), list.contains("scd = 2"), "{name}: {shown:?}");
                 run(format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {name} {list} AS {query}")).await; // (asked again, the same: nothing)
             }
             for name in views {

@@ -363,7 +363,7 @@ async fn type_of(app: &App, default: &str, scope: &crate::rights::Scope) -> Opti
 fn var_of(row: &RecordBatch) -> Result<Var> {
     use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
     let col = row.column(0);
-    let shown = match col.is_null(0) {
+    let shown = match col.is_null(0) || *col.data_type() == datafusion::arrow::datatypes::DataType::Null {
         true => None,
         false => Some(ArrayFormatter::try_new(col.as_ref(), &FormatOptions::default())?.value(0).to_string()),
     };

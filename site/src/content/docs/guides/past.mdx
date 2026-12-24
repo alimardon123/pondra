@@ -34,7 +34,7 @@ The three forms:
 
 | Form | Reads the table |
 |---|---|
-| `AT (VERSION => n)` | as it was after commit `n`, the number a row's `_version` shows |
+| `AT (VERSION => n)` | as it was after commit `n`, the number a row's `_version` shows; a number after the last commit reads it as it is now |
 | `AT (TIMESTAMP => '2026-10-02 12:00:00')` | as it was at that time, in UTC |
 | `AT (OFFSET => -3600)` | as it was that many seconds ago (a negative number) |
 
@@ -247,7 +247,7 @@ SELECT p.item, p.price AS real_price, t.price AS test_price FROM prices p JOIN p
 +------+------------+------------+
 ```
 
-A clone isn't published for other engines (a copy made with `CREATE TABLE c AS SELECT * FROM t` is), and
+A clone isn't published for other engines (a copy made with `CREATE TABLE c AS SELECT * FROM t` isn't either), and
 its past starts when it was made. To rebuild a table and check it before it replaces the old one, write
 the rebuild into a clone and `SWAP` the two: see [Write, audit, publish](/pondra/guides/tables/#write-audit-publish).
 

@@ -203,7 +203,7 @@ sync() {  # what the client VM needs to run scale.py: it runs inside the VPC, th
   run ssh $(cfg) "$login" 'mkdir -p pondra/tools/bench pondra/target/dist .ssh'
   run scp $(cfg) -q client_key "$login:.ssh/id_ed25519"
   run scp $(cfg) -rq "$here" "$login:pondra/tools/"
-  run scp $(cfg) -rq "$root/tools/bench" "$root/tools/harness.py" "$login:pondra/tools/"  # (the benches, and the node harness they start Pondra with)
+  run scp $(cfg) -rq "$root/tools/bench" "$root/tools/harness.py" "$root/tools/cover.py" "$login:pondra/tools/"  # (the benches, and the node harness they start Pondra with)
   run scp $(cfg) -q "$bin" "$login:pondra/target/dist/pondra"
   run scp $(cfg) -pq hosts.txt hosts.internal.txt env.sh "$login:pondra/"  # (-p: env.sh stays 0600 there)
   # (the client's ssh to the nodes over private addresses: its key, and their host keys asked for once)
