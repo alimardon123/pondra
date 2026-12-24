@@ -24,6 +24,8 @@ dir=${PONDRA_INSTALL:-$HOME/.local/bin}
 fetch() {
   if command -v curl > /dev/null; then curl -fsSL "$1" -o "$2"; else wget -qO "$2" "$1"; fi
 }
+# Is PONDRA_VERSION a release that carries no SHA256SUMS? Of any later one, a list that doesn't come is a failed download.
+unsummed() { case "${PONDRA_VERSION:-}" in 0.[0-9].* | 0.[12][0-9].* | 0.3[0-3].*) ;; *) return 1 ;; esac; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -55,7 +57,7 @@ elif [ -z "$want" ] && [ -z "${PONDRA_ARCHIVE:-}" ]; then
   if fetch "$releases/$at/SHA256SUMS" "$tmp/sums" 2> /dev/null; then
     want=$(awk -v f="$name" '$2 == f {print $1}' "$tmp/sums")
     [ -n "$want" ] || { echo "pondra: SHA256SUMS lists no $name" >&2; exit 1; }
-  elif [ -n "${PONDRA_VERSION:-}" ]; then
+  elif unsummed; then
     echo "pondra: v$PONDRA_VERSION has no SHA256SUMS (releases before 0.34.0 carry none): not checked" >&2
   else
     echo "pondra: couldn't download the release's SHA256SUMS: not installed" >&2; exit 1
