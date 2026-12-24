@@ -12491,7 +12491,7 @@ mod tests {
                 assert!(n > 300 && reach.is_some_and(|r| r < wm), "{n} sessions of {view}");
                 took.push(app.lake.visible() - before);
             }
-            assert!(took[0] == 1 && took[1] >= 20, "commits: {took:?}");
+            assert!(took[0] < 5 && took[1] >= 20, "commits: {took:?}"); // (the lake's own lines, of what ran, may be among them)
             let all = async |view: &str| run_sql(&app, &node, &format!("SELECT string_agg(concat_ws(' ', k, s, n), ',' ORDER BY k, s) FROM {view}")).await.unwrap();
             assert_eq!(all("steps").await, all("whole").await);
             marks.abort();
@@ -15519,9 +15519,9 @@ mod tests {
         assert!(flipped.is_empty() && gone.is_empty(), "paths changed (PONDRA_BLESS=1 writes them, once reviewed):\n\n{}\n{}", flipped.join("\n\n"), gone.iter().map(|g| format!("no longer pinned: {}", g.lines().next().unwrap_or_default())).collect::<Vec<_>>().join("\n"));
     }
 
-    /// A view's rows of a few touched keys are found by their keys first (`rerun::Touched::few_of`), and are those a read of the
-    /// whole table finds: in two files, in the log, a deleted one, a NULL key, a key no row has. Not where the keys are more than one
-    /// in 20,000 of its rows, nor where its rows are narrow.
+    /// A view's rows of a few touched keys are found by their keys first (`rerun::Touched::first_by_key`), and are those a read of
+    /// the whole table finds: in two files, in the log, a deleted one, a NULL key, a key no row has. Not where the keys are in most
+    /// of its pages, nor where the key is most of its rows.
     #[tokio::test]
     async fn a_views_few_touched_rows_are_those_of_a_whole_read() {
         use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
@@ -15550,8 +15550,8 @@ mod tests {
             };
             let few = |k: Option<i64>| touched(vec![k]);
             let (wide, narrow, by) = (entry("wide").await, entry("narrow").await, ["k".to_string()]);
-            for (keys, table, is) in [(1, &wide, true), (5, &wide, true), (6, &wide, false), (1, &narrow, false)] {
-                assert_eq!(touched(vec![Some(1); keys]).few_of(table, &by).unwrap(), is, "{keys} keys of {} columns", table.columns().count());
+            for (keys, table, is) in [(1, &wide, true), (3, &wide, true), (60, &wide, false), (1, &narrow, false)] {
+                assert_eq!(touched(vec![Some(1); keys]).first_by_key(&app.lake, table, &by).await.unwrap(), is, "{keys} keys of {} columns", table.columns().count());
             }
             let every = crate::rerun::old_rows(&app.lake, "wide", &by, None, app.lake.visible()).await.unwrap();
             let every = shown(every);

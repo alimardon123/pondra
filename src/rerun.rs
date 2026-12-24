@@ -3834,16 +3834,17 @@ pub(crate) struct Touched {
 }
 
 impl Touched {
-    /// Are they so few of `table`'s rows, and its rows so wide beside `keys`, that a read finds them by their keys first, and unpacks
-    /// their other columns then? Each lies in a page of its own, so most pages are left as they are. (Of 10 M rows with 100 letters
-    /// each, one is read for 60 ms of CPU so, where unpacking all takes 1,100; 66 for 240; 1,000 for as much as all. One number
-    /// beside the key is unpacked as soon as asked.)
-    pub(crate) fn few_of(&self, table: &TableMeta, keys: &[String]) -> Result<bool> {
-        const APART: u64 = 20_000;
-        const WIDE: usize = 24; // (bytes a row, unpacked; a text counts as four numbers)
+    /// Is a read of `table`'s rows of these keys quicker where it finds them by their keys first, and unpacks their other columns
+    /// then? It is where that leaves most of the file packed, as its largest file's pages tell: at up to `LEFT` of the work it took
+    /// 0.12 to 0.8 of the time, from a half on up to 1.26 (5 M rows, one number to a long text beside the key, 1 to 250 keys).
+    /// Each key is taken to have one row, and more than one in a thousand rows are in every page: nothing is asked.
+    pub(crate) async fn first_by_key(&self, lake: &Lake, table: &TableMeta, keys: &[String]) -> Result<bool> {
+        const LEFT: f64 = 0.45;
         let rows: u64 = table.files.iter().map(|f| f.rows).sum();
-        let wide = || anyhow::Ok(table.schema()?.fields().iter().filter(|f| !keys.contains(f.name())).map(|f| f.data_type().primitive_width().unwrap_or(32)).sum::<usize>() >= WIDE);
-        Ok(self.keys as u64 * APART <= rows && wide()?)
+        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| self.keys as u64 * 1_000 <= rows) else { return Ok(false) };
+        let here = (self.keys as u64 * largest.rows).div_ceil(rows.max(1)) as usize;
+        let by: Vec<&str> = keys.iter().map(String::as_str).collect();
+        Ok(crate::serve::share_of(lake, largest, &by, here).await?.is_some_and(|s| s <= LEFT))
     }
 }
 
@@ -4117,8 +4118,8 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
             plan = cut_to(&plan, &ident(&s.name), &s.out)?; // (G1e: the rows a run of the span works out; the rest stay)
         }
         plan = semi(&plan, &keys.iter().map(|k| ident(k)).collect::<Vec<_>>(), t)?;
-        let few = match lake.cat.meta(&table_key(view)).await? { Some(m) => t.few_of(&m, keys)?, None => false };
-        if few {
+        let first = match lake.cat.meta(&table_key(view)).await? { Some(m) => t.first_by_key(lake, &m, keys).await?, None => false };
+        if first {
             ctx.state_ref().write().config_mut().options_mut().execution.parquet.pushdown_filters = true; // (their keys first)
         }
     }

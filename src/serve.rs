@@ -2087,6 +2087,18 @@ async fn index(lake: &Lake, f: &DataFile) -> Result<Arc<dyn BlockIndex>> {
     Ok(m)
 }
 
+/// `BlockIndex::share_of` of a file (where its pages are is read once per node). None: its format has no such index.
+pub(crate) async fn share_of(lake: &Lake, f: &DataFile, by: &[&str], rows: usize) -> Result<Option<f64>> {
+    if crate::file_formats::of(f)?.blocks().is_none() {
+        return Ok(None);
+    }
+    let index = index(lake, f).await?;
+    if !index.pages_loaded() {
+        index.load_pages(&stored(lake, f)?).await?;
+    }
+    Ok(index.share_of(by, rows))
+}
+
 /// Block `g` of a file, decoded (through the SSD tier and read cache, like any query's reads, from `s`): whole when it is
 /// small (`WHOLE`), else its key columns `key` alone; by how many of those it is sorted (files are written sorted by key;
 /// older ones may not be); and whether it is whole.

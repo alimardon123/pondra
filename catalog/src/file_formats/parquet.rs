@@ -169,6 +169,25 @@ impl BlockIndex for Footer {
 
     fn pages_loaded(&self) -> bool { self.1.get().is_some() }
 
+    fn share_of(&self, by: &[&str], rows: usize) -> Option<f64> {
+        let meta = self.1.get()?.metadata();
+        let (places, n) = (meta.offset_index()?, meta.file_metadata().num_rows() as f64);
+        let (mut some, mut all) = (0.0, 0.0);
+        for (i, c) in meta.file_metadata().schema_descr().columns().iter().enumerate() {
+            let name = c.path().parts()[0].as_str();
+            if crate::text::NAMES.contains(&name) {
+                continue; // (a system column's runs of one value cost next to nothing)
+            }
+            // (a value costs what about eight bytes do, however few it is packed in)
+            let cost = 8.0 * n + meta.row_groups().iter().map(|g| g.column(i).uncompressed_size()).sum::<i64>() as f64;
+            let pages: usize = places.iter().map(|g| g.get(i).map_or(0, |p| p.page_locations().len())).sum();
+            // (of `pages` pages, those that `rows` rows drawn evenly fall in)
+            some += cost * if by.contains(&name) { 1.0 } else { 1.0 - (-(rows as f64) / pages.max(1) as f64).exp() };
+            all += cost;
+        }
+        (all > 0.0).then(|| some / all)
+    }
+
     fn bytes(&self) -> usize { self.2.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
@@ -467,6 +486,12 @@ pub const ROW_GROUP_BYTES: usize = 64 << 20;
 /// the write cost and the files' size within 1% (16 KB: 7.1 ms, files 4.5% bigger).
 const KEYED_PAGE: usize = 64 << 10;
 
+/// Any other table's data pages at most, counted the same way. A read of a few rows (a top-N's other columns, the rows a view's
+/// run touches) unpacks the pages they are in. A quarter of Parquet's 1 MB: a thousand rows anywhere in ten million of 130
+/// bytes take half the time, and scans as long as they did (TPC-H and TPC-DS from files level, files 1.4% bigger); at 64 KB
+/// scans took 6-10% longer, files 5% bigger.
+const PAGE: usize = 256 << 10;
+
 /// Parquet writer. Keyed tables are written for lookups as well as scans — sorted by key (see
 /// `latest_sql`), with a bloom filter per key column, and in small row groups and pages (`KEYED_PAGE`), so reading
 /// one key touches one page instead of a million rows. A key of one column has no dictionary: its values are unique in
@@ -480,7 +505,7 @@ const KEYED_PAGE: usize = 64 << 10;
 ///
 /// `first` is what the file begins with, which its columns of numbers are encoded by (`packs`).
 pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Result<ArrowWriter<Vec<u8>>> {
-    let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES));
+    let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES)).set_data_page_size_limit(PAGE);
     if !keys.is_empty() {
         props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
     }
