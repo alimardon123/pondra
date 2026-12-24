@@ -33294,12 +33294,18 @@ def measures():
 
     # 17. a query naming no measure pays nothing for 100 views with measures
     CNT = "SELECT count(*) AS n FROM orders WHERE amount > 100"
-    before_ms = [ms(CNT) for _ in range(15)]
+    # (the least of its runs, a moment apart: what the machine's other sections add to one is no cost of the views, which is in each)
+    def least():
+        runs = []
+        for _ in range(3):
+            time.sleep(0.3)
+            runs += [ms(CNT) for _ in range(10)]
+        return min(runs)
+    before_ms = least()
     call(A.port, "POST", "/sql", ";\n".join(f"CREATE VIEW mv_{i} AS SELECT status, sum(amount) AS MEASURE m FROM orders" for i in range(100)).encode(), timeout=600)
-    after_ms = [ms(CNT) for _ in range(15)]
-    before_med, after_med = median(before_ms), median(after_ms)
-    info["no_measure_ms"] = {"before": round(before_med, 2), "after": round(after_med, 2)}
-    checks["a query naming no measure pays nothing for 100 views with measures"] = after_med <= before_med * 1.25 + 2
+    after_ms = least()
+    info["no_measure_ms"] = {"before": round(before_ms, 2), "after": round(after_ms, 2)}
+    checks["a query naming no measure pays nothing for 100 views with measures"] = after_ms <= before_ms * 1.25 + 2
 
     for n in followers + [node]:
         n.kill()
