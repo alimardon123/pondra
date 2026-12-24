@@ -16572,8 +16572,8 @@ mod tests {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
                 assert_eq!((p.table.as_str(), p.sought(&Default::default()).map(|s| s.keys[0].text.clone())), (table, Some(vec!["1".to_string()])), "{sql}");
             }
-            // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, under the name SQL gives it)
-            for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("Int64(1)", "SELECT 1 FROM kv WHERE id = 1")] {
+            // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, headed by its AS or its own text)
+            for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("1", "SELECT 1 FROM kv WHERE id = 1")] {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
                 assert_eq!((p.schema().unwrap().field(0).name().as_str(), p.names.len(), p.types().len()), (called, 0, 1), "{sql}");
             }
