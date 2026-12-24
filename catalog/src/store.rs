@@ -3116,6 +3116,8 @@ impl Lake {
         let cache_dir = disk.as_ref().map(|d| d.dir.with_extension("catalog"));
         // (a view was checked for the torn move where it was made, `kv::view`)
         let check_torn = given.is_none() && view.is_none();
+        // (a folder, or a lake served from another machine's: a reader's look at the log is cheap there, `kv::slate::log_reader`)
+        let folder = local || served(&url);
         let opening = async {
             Ok::<_, anyhow::Error>(match writer {
                 true => {
@@ -3128,7 +3130,7 @@ impl Lake {
                 // so `opened`'s listing after 3 s would fail a slow open)
                 false => match given {
                     Some(kv) => Catalog::reader(kv, streamed, &node).await?,
-                    None => match Catalog::opened(store.clone(), streamed, kv::reader(store.clone(), streamed, cache_dir, poll), &node).await {
+                    None => match Catalog::opened(store.clone(), streamed, kv::reader(store.clone(), streamed, folder, cache_dir, poll), &node).await {
                         Ok(cat) => cat,
                         // (no catalog at all: say so, rather than the database's own words for it)
                         Err(e) => match futures::StreamExt::next(&mut store.list(Some(&object_store::path::Path::from("catalog/manifest")))).await {
@@ -5027,6 +5029,10 @@ impl Catalog {
     /// Non-leader: looks at our own view now, not at the next `refresh`: what waits for a commit asks this as it waits
     /// (`write::holds`). Nothing to do where the stream brings it.
     pub async fn look(&self) -> Result<()> {
+        // (a catalog that follows no leader's stream reads the log itself: its view moves to the log's newest first)
+        if !self.follows {
+            self.kv.ahead().await?;
+        }
         match self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
             true => Ok(()),
             false => self.mark().await.map(|_| ()),
@@ -5276,8 +5282,9 @@ impl Catalog {
         match self.kv.is_writer() {
             true => self.get_raw(key).await,
             false => match self.kv.get(key, false).await? {
-                // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096)
-                None => {
+                // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096.
+                // Only a view that skips the log lacks it for long: any other reads the log at each poll)
+                None if self.follows => {
                     self.kv.ahead().await?;
                     Ok(self.kv.get(key, false).await?)
                 }

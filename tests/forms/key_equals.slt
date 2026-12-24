@@ -1,0 +1,177 @@
+# A row found, changed and deleted by its key is the row `=` finds, whatever the key's type and however its value is
+# written: a lookup by key takes only a value one stored value equals as it is written, and SQL compares any other.
+
+# An interval by its length
+statement ok
+CREATE TABLE kv_span (k INTERVAL PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO kv_span VALUES ('1 day', 1), ('1 month', 2)
+
+query I
+SELECT v FROM kv_span WHERE k = '24 hours'
+----
+1
+
+statement count 1
+UPDATE kv_span SET v = 5 WHERE k = '24 hours'
+
+query I
+SELECT v FROM kv_span WHERE k = '1 day'
+----
+5
+
+statement count 1
+DELETE FROM kv_span WHERE k = '30 days'
+
+statement count 0
+DELETE FROM kv_span WHERE k = '30 days'
+
+statement ok
+DROP TABLE kv_span
+
+# A number with more digits than its column holds equals no row, and isn't rounded to one
+statement ok
+CREATE TABLE kv_num (k NUMERIC(10, 2) PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO kv_num VALUES (1.00, 1), (1.01, 2)
+
+query I
+SELECT v FROM kv_num WHERE k = 1.005
+----
+
+query I
+SELECT v FROM kv_num WHERE k = 1.001
+----
+
+statement count 0
+UPDATE kv_num SET v = 9 WHERE k = 1.0149
+
+statement count 0
+DELETE FROM kv_num WHERE k = 1.005
+
+query I
+SELECT v FROM kv_num WHERE k = 1.010
+----
+2
+
+statement count 1
+UPDATE kv_num SET v = v + 1 WHERE k = 1
+
+statement count 1
+DELETE FROM kv_num WHERE k = '1.0'
+
+query I
+SELECT v FROM kv_num
+----
+2
+
+statement ok
+DROP TABLE kv_num
+
+# A float's two zeros are equal; a number no float holds is refused
+statement ok
+CREATE TABLE kv_float (k DOUBLE PRECISION PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO kv_float VALUES (0, 1), (0.1, 2)
+
+query I
+SELECT v FROM kv_float WHERE k = '-0'
+----
+1
+
+statement count 1
+UPDATE kv_float SET v = 3 WHERE k = '-0'
+
+query I
+SELECT v FROM kv_float WHERE k = 0.1
+----
+2
+
+statement error
+SELECT v FROM kv_float WHERE k = 1e-400
+
+statement count 1
+DELETE FROM kv_float WHERE k = '-0'
+
+query I
+SELECT v FROM kv_float
+----
+2
+
+statement ok
+DROP TABLE kv_float
+
+# A REAL holds 0.5 and not 0.1, which a statement writes as a DOUBLE
+statement ok
+CREATE TABLE kv_real (k REAL PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO kv_real VALUES (0.5, 1), (0.1, 2)
+
+query I
+SELECT v FROM kv_real WHERE k = 0.5
+----
+1
+
+query I
+SELECT v FROM kv_real WHERE k = 0.1
+----
+
+query I
+SELECT v FROM kv_real WHERE k = '0.1'
+----
+2
+
+statement count 0
+DELETE FROM kv_real WHERE k = 0.1
+
+statement count 1
+DELETE FROM kv_real WHERE k = '0.1'
+
+statement ok
+DROP TABLE kv_real
+
+# A zone in the text of a time that has none isn't read
+statement ok
+CREATE TABLE kv_time (k TIMESTAMP PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO kv_time VALUES ('2026-01-02 03:04:05', 1)
+
+query I
+SELECT v FROM kv_time WHERE k = '2026-01-02 03:04:05+02'
+----
+1
+
+statement count 1
+UPDATE kv_time SET v = 2 WHERE k = '2026-01-02T03:04:05'
+
+statement count 1
+DELETE FROM kv_time WHERE k = '2026-01-02 03:04:05+02'
+
+statement ok
+DROP TABLE kv_time
+
+# Bytes, by any spelling of them
+statement ok
+CREATE TABLE kv_bytes (k BYTEA PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO kv_bytes VALUES ('\x01ff', 1)
+
+query I
+SELECT v FROM kv_bytes WHERE k = '\x01FF'
+----
+1
+
+statement count 1
+UPDATE kv_bytes SET v = 2 WHERE k = '\x01ff'
+
+statement count 1
+DELETE FROM kv_bytes WHERE k = '\x01ff'
+
+statement ok
+DROP TABLE kv_bytes

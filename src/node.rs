@@ -13228,7 +13228,7 @@ mod tests {
             let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
             let app = super::start_app(lake.clone(), alone, None, &super::Start::default()).await.unwrap();
             let node = crate::auth::Principal::node();
-            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"], ["_deleted", "Boolean"]], "key": ["id"]}"#).await.unwrap();
+            crate::write::create_table(&lake, "k", r#"{"columns": [["id", "Int64"], ["v", "Int64"], ["odd", "Boolean"], ["_deleted", "Boolean"]], "key": ["id"]}"#).await.unwrap();
             let run = |sql: String| {
                 let (app, node) = (&app, &node);
                 async move {
@@ -13248,16 +13248,16 @@ mod tests {
                 }
             };
             let (mut model, mut seen) = (BTreeMap::new(), vec![]);
-            run("INSERT INTO k (id, v) VALUES (1, 10), (2, 20), (3, 30)".into()).await;
+            run("INSERT INTO k (id, v, odd) VALUES (1, 10, false), (2, 20, false), (3, 30, false)".into()).await;
             model.extend([(1, 10), (2, 20), (3, 30)]);
             app.tier_all(0).await.unwrap(); // (its first round: its past is kept from here on)
             seen.push((lake.visible(), model.clone()));
             for round in 0..12i64 {
-                run(format!("UPDATE k SET v = {} WHERE id = 1", 100 + round)).await;
+                run(format!("UPDATE k SET v = {0}, odd = {0} % 2 = 1 WHERE id = 1", 100 + round)).await;
                 model.insert(1, 100 + round);
                 seen.push((lake.visible(), model.clone()));
                 if round % 3 == 0 {
-                    run(format!("UPDATE k SET v = {} WHERE id = 1", 200 + round)).await; // (twice in a round)
+                    run(format!("UPDATE k SET v = {0}, odd = {0} % 2 = 1 WHERE id = 1", 200 + round)).await; // (twice in a round)
                     model.insert(1, 200 + round);
                     seen.push((lake.visible(), model.clone()));
                 }
@@ -13267,7 +13267,7 @@ mod tests {
                     seen.push((lake.visible(), model.clone()));
                 }
                 if round == 7 {
-                    run("INSERT INTO k (id, v) VALUES (2, 77), (4, 40)".into()).await; // (2 comes back)
+                    run("INSERT INTO k (id, v, odd) VALUES (2, 77, true), (4, 40, false)".into()).await; // (2 comes back)
                     model.extend([(2, 77), (4, 40)]);
                     seen.push((lake.visible(), model.clone()));
                 }
@@ -13278,13 +13278,15 @@ mod tests {
                 }
                 app.tier_all(0).await.unwrap();
             }
-            run("UPDATE k SET v = 999 WHERE id = 4".into()).await; // (one in the log, not yet folded)
+            run("UPDATE k SET v = 999, odd = true WHERE id = 4".into()).await; // (one in the log, not yet folded)
             model.insert(4, 999);
             seen.push((lake.visible(), model.clone()));
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
             assert!(!meta.versions.is_empty() && meta.files.len() < 13, "it has a history, and a merge ran: {} files", meta.files.len());
             for (v, want) in &seen {
                 assert_eq!(&rows(format!("SELECT id, v FROM k AT (VERSION => {v}) ORDER BY id")).await, want, "as of version {v}");
+                // (a BOOLEAN's own newest too, which a fold and a read of the past take as a number: `query::newest`)
+                assert_eq!(rows(format!("SELECT id, v FROM k AT (VERSION => {v}) WHERE odd IS DISTINCT FROM (v % 2 = 1)")).await, BTreeMap::new(), "odd, as of version {v}");
             }
             // (as of a time: the newest change by then, and so the table as it was from it until the next)
             for (v, want) in seen.iter().step_by(5) {
@@ -15204,6 +15206,49 @@ mod tests {
             assert_eq!(json(Box::pin(app.query(seen, None, &ann.scope)).await.unwrap()), j!([{"object": "contacts", "column_name": "mail", "tag": "pii"}]));
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
+    /// An UPDATE and a DELETE of one key take its row without planning (`txn::point_change`), and only for a writer who may read the whole
+    /// table: the planned way asked for SELECT (42501, as Postgres does for a WHERE that reads the key), and an UPDATE by key asked for none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_keys_row_is_changed_unplanned_only_by_who_may_read_the_table() {
+        use crate::users::{Access, Grant, On};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (id BIGINT PRIMARY KEY, c INT)", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let user = |grants: &[(&str, Option<&str>)]| {
+                let grants = grants.iter().map(|(p, rows)| Grant { privilege: (*p).into(), on: On::Table("t".into()), columns: vec![], rows: rows.map(String::from) }).collect();
+                let scope = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants)));
+                crate::auth::Principal { name: "ann".into(), scope, ..crate::auth::Principal::of(crate::auth::Role::Read) }.asking()
+            };
+            let (blind, sees) = (user(&[("update", None), ("delete", None)]), user(&[("select", None), ("update", None), ("delete", None)]));
+            let some = user(&[("select", None), ("update", None), ("delete", Some("c > 1"))]);
+            let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
+            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change("t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).map(|(key, set)| (key, set.is_some()));
+            let (update, delete) = ("UPDATE t SET c = 9 WHERE id = 1", "DELETE FROM t WHERE id = 1");
+            for who in [&node, &sees] {
+                assert_eq!((unplanned(update, who), unplanned(delete, who)), (Some((vec!["1".to_string()], true)), Some((vec!["1".to_string()], false))));
+            }
+            for (who, sql) in [(&blind, update), (&blind, delete), (&some, update), (&some, delete), (&node, "DELETE FROM t WHERE id IN (1, 2)"), (&node, "DELETE FROM t"), (&node, "UPDATE t SET id = 5 WHERE id = 1")] {
+                assert_eq!(unplanned(sql, who), None, "{sql}");
+            }
+            for sql in [update, delete] {
+                let e = run_sql(&app, &blind, sql).await.unwrap_err();
+                assert!(crate::codes::of(&e) == "42501" && format!("{e:#}").contains("SELECT on t"), "{sql}: {e:#}");
+            }
+            run_sql(&app, &some, delete).await.unwrap(); // (its row isn't one it may delete)
+            run_sql(&app, &some, "DELETE FROM t WHERE id = 3").await.unwrap();
+            run_sql(&app, &sees, "UPDATE t SET c = 9 WHERE id = 2").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id || ':' || c FROM t ORDER BY id").await.unwrap(), "1:1\n2:9");
+            run_sql(&app, &sees, delete).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT id FROM t").await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         }
         .await
     }
@@ -19740,6 +19785,9 @@ mod tests {
     /// already, is answered as if the first had never been, and the rule it was answered for stays. It found the first's rule there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rule_added_while_a_stopped_alter_still_looked_stays() {
+        // (a look that never ends here: one over the table's rows, 0.7 s, was through before the clock it was stopped by
+        // had a turn, on a machine whose threads all read)
+        const LOOK: &str = "SELECT count(*) AS n FROM generate_series(1, 4000000000) g(v) WHERE length(v::TEXT) < 1";
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
@@ -19761,7 +19809,7 @@ mod tests {
                         true => m.checks.clear(),
                         false => m.set_not_null("a", false),
                     };
-                    let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), off, "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 200))) < 0"));
+                    let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), off, LOOK));
                     while crate::store::json(&*entry().await) == crate::store::json(&before) {
                         assert!(tokio::time::timeout(std::time::Duration::from_millis(1), looks.as_mut()).await.is_err(), "stopped as it looks at the rows");
                     }
@@ -19778,7 +19826,7 @@ mod tests {
             let now = (*entry().await).clone();
             {
                 let _again = app.lock.lock().await;
-                let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&now, &now), |m| m.set_not_null("a", false), "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 1000))) < 0"));
+                let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&now, &now), |m| m.set_not_null("a", false), LOOK));
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(100), looks.as_mut()).await.is_err(), "stopped as it looks");
             }
             drop(app.lock.lock().await);

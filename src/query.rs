@@ -1730,10 +1730,20 @@ pub fn latest_sql(meta: &TableMeta, raw_table: &str, sorted: bool, keep_deleted:
             SELECT {out} FROM (SELECT {picked} FROM c JOIN l ON {} AND c.\"_ord\" = l.__o){deleted}{order}", on("r", "m"), on("c", "l"), o = q(o));
     }
     // Newest version per key as a grouped aggregate (a hash table), not a window (a sort).
-    let newest = |c: &str| format!("first_value({} ORDER BY \"_ord\" DESC) AS {}", q(c), q(c));
-    let cols = meta.columns().map(|(c, _)| if meta.key.iter().any(|k| k == c) { q(c) } else { newest(c) });
+    let cols = meta.columns().map(|(c, t)| if meta.key.iter().any(|k| k == c) { q(c) } else { newest(c, t) });
     format!("SELECT {out} FROM (SELECT {} FROM {rt} GROUP BY {key}){deleted}{order}",
             cols.collect::<Vec<_>>().join(", "))
+}
+
+/// The newest of a key's values of column `c`, of type `t`, by their rows' place in the log: what a fold of the log and a read of it take.
+/// A BOOLEAN's, `_deleted` among them, goes as a TINYINT: DataFusion folds a boolean a key at a time, at ten times a number's cost.
+/// (`past::keyed` folds a table's history by the same rule, as expressions: change both.)
+pub fn newest(c: &str, t: &str) -> String {
+    let c = crate::text::quoted(c);
+    match t {
+        "Boolean" => format!("CAST(first_value(CAST({c} AS TINYINT) ORDER BY \"_ord\" DESC) AS BOOLEAN) AS {c}"),
+        _ => format!("first_value({c} ORDER BY \"_ord\" DESC) AS {c}"),
+    }
 }
 
 /// The current rows of a keyed table, over `raw_table`. When the source already holds one row
@@ -4282,6 +4292,32 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// A read of a keyed table's log takes each column's newest value, a NULL and a BOOLEAN's among them, and folds every one a batch at
+    /// a time: `_deleted`, which every keyed table has, was folded a key at a time, nine parts of ten of the read's work.
+    #[tokio::test]
+    async fn a_fold_of_the_log_takes_every_columns_newest_a_batch_at_a_time() -> anyhow::Result<()> {
+        use super::*;
+        use crate::store::TableMeta;
+        use datafusion::physical_plan::{aggregates::AggregateExec, ExecutionPlan};
+        let mut meta = TableMeta::with_columns(["k Int64", "b Boolean", "s Utf8", "_deleted Boolean"].map(|c| c.split_once(' ').map(|(c, t)| (c.into(), t.into())).unwrap()).to_vec());
+        meta.key = vec!["k".into()];
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        ctx.sql("CREATE TABLE raw AS SELECT * FROM (VALUES (1, true, 'x', NULL, 1), (1, NULL, 'y', false, 5), (2, false, 'x', true, 2), (2, true, NULL, NULL, 6), \
+            (3, true, 'x', false, 3), (3, false, 'z', false, 7), (4, true, 'x', false, 4), (4, true, 'x', true, 8)) AS t(k, b, s, \"_deleted\", \"_ord\")").await?.collect().await?;
+        let read = ctx.sql(&latest_sql(&meta, "raw", true, false)).await?;
+        let plan = read.clone().create_physical_plan().await?;
+        fn folds(p: &Arc<dyn ExecutionPlan>) -> Vec<(String, bool)> {
+            let own = p.downcast_ref::<AggregateExec>().map(|a| a.aggr_expr().iter().map(|e| (e.name().to_string(), e.groups_accumulator_supported())).collect::<Vec<_>>());
+            own.unwrap_or_default().into_iter().chain(p.children().into_iter().flat_map(folds)).collect()
+        }
+        let folds = folds(&plan);
+        assert!(folds.len() >= 3 && folds.iter().all(|(_, at_once)| *at_once), "{folds:?}");
+        let rows = datafusion::arrow::util::pretty::pretty_format_batches(&read.collect().await?)?.to_string();
+        let rows: Vec<String> = rows.lines().skip(3).filter(|l| l.starts_with('|')).map(|l| l.replace(' ', "")).collect();
+        assert_eq!(rows, ["|1||y|false|", "|2|true|||", "|3|false|z|false|"]);
         Ok(())
     }
 

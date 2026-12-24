@@ -240,7 +240,7 @@ fn select_star(body: &mut ast::SetExpr) {
 /// `sql` with its answers' columns named apart (`output_names`), if any needed it; else None, and
 /// the text is left as written.
 pub(crate) fn named_apart(sql: &str) -> Option<String> {
-    static MAY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)\bselect\b.*(?:::|\bcast\s*\(|,)").expect("a regex"));
+    static MAY: crate::text::Look = crate::text::Look::new(&["::", "cast", ","], || regex::Regex::new(r"(?is)\bselect\b.*(?:::|\bcast\s*\(|,)").expect("a regex"));
     if sql.len() > 64 << 10 || !MAY.is_match(sql) && !VALUES_SUB.is_match(sql) {
         return None; // (a SELECT with more than one column or a cast, or VALUES with a subquery; not a long INSERT's rows)
     }
@@ -270,7 +270,7 @@ fn names_apart(stmts: &mut [Statement]) -> bool {
 }
 
 /// VALUES that may hold a subquery (`values_apart`).
-pub(crate) static VALUES_SUB: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)\bvalues\b.*\bselect\b").expect("a regex"));
+pub(crate) static VALUES_SUB: crate::text::Look = crate::text::Look::new(&["values"], || regex::Regex::new(r"(?is)\bvalues\b.*\bselect\b").expect("a regex"));
 
 /// A VALUES list with a subquery in a row as `SELECT … AS column1, … UNION ALL SELECT …`, its
 /// ORDER BY and LIMIT kept: DataFusion works a VALUES list's rows out while it plans it, before

@@ -14,7 +14,7 @@ name: train
 # request (release/0.80) labelled `train` rides no train: labelled `ci` too, it is merged once its own run is green on
 # the branch's head, and the branch's run is started then.
 #
-# A run steps on a `train` label, at the end of every build run, every 15 minutes, and by hand. The train's own build
+# A run steps on a `train` label (label.yml starts it), at the end of every build run, every 15 minutes, and by hand. The train's own build
 # run ends without starting one (GitHub starts no workflow_run for a run the workflow's token began) and the schedule
 # can lag by hours, so while the train waits on its own run a step looks again each minute (--wait), landing a green
 # run within a minute of its end; after 50 minutes, or once main has another tools/train.py, it starts this workflow
@@ -22,8 +22,6 @@ name: train
 # run. The repository variable TRAIN = off stops it.
 # A pull request that changes the conductor runs its tests (tools/train_test.py) instead.
 on:
-  pull_request_target:
-    types: [labeled]
   workflow_run:
     workflows: [build]
     types: [completed]
@@ -38,10 +36,9 @@ permissions: {}
 jobs:
   step:
     if: >-
-      vars.TRAIN != 'off' && github.event_name != 'pull_request' &&
-      (github.event_name != 'pull_request_target' || github.event.label.name == 'train')
+      vars.TRAIN != 'off' && github.event_name != 'pull_request'
     # (one step at a time: two would cut two trains; one waiting does the next thing when it runs. On the job, so a
-    # label that isn't `train` never takes the waiting place)
+    # pull request's test of the conductor never takes the waiting place)
     concurrency:
       group: train
       cancel-in-progress: false
@@ -66,30 +63,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 tools/train.py step --wait 50
-
-  # The labels `soak` and `bench` on a pull request: soak.yml's day on R2, and singlenode-bench.yml, started on its
-  # branch. Here and not by those workflows themselves, whose every job stood on every pull request, skipped, once
-  # for each label it was given (2026-12-23). Nothing of the pull request runs here, and its branch is read as data;
-  # a fork's is refused, since a run started this way has the repository's secrets.
-  start:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.base.ref == 'main' && (github.event.label.name == 'soak' || github.event.label.name == 'bench')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          LABEL: ${{ github.event.label.name }}
-          FROM: ${{ github.event.pull_request.head.repo.full_name }}
-          BRANCH: ${{ github.event.pull_request.head.ref }}
-        run: |
-          if [ "$FROM" != "$GITHUB_REPOSITORY" ]; then echo "::error::the label $LABEL runs a branch of this repository, not a fork's"; exit 1; fi
-          run() { gh workflow run "$1" --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" "${@:2}"; }
-          case $LABEL in
-            soak) run soak.yml -f legs=5 -f hours=4.8 -f rate=500 -f batch=200 -f nodes=3 -f storage=r2 -f binary=ci ;;
-            bench) run singlenode-bench.yml ;;
-          esac
 
   test:
     if: github.event_name == 'pull_request'

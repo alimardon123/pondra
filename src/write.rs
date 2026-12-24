@@ -906,7 +906,7 @@ fn printed(text: String) -> String {
 /// Postgres's `CREATE UNLOGGED TABLE …`, which the parser doesn't take, as the CREATE TABLE it is here: a table as any other,
 /// its rows as safe. None: another CREATE.
 pub(crate) fn logged(create: &str) -> Option<String> {
-    static UNLOGGED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^(CREATE\s+)UNLOGGED\s+(TABLE\b)").expect("a regex"));
+    static UNLOGGED: crate::text::Look = crate::text::Look::new(&["unlogged"], || regex::Regex::new(r"(?i)^(CREATE\s+)UNLOGGED\s+(TABLE\b)").expect("a regex"));
     let create = first_word(create);
     UNLOGGED.is_match(create).then(|| UNLOGGED.replace(create, "$1$2").into_owned())
 }
@@ -1036,7 +1036,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         return Some(undrop(first_word(sql)));
     }
     // DuckDB's CREATE MACRO … IF NOT EXISTS (the parser takes only OR REPLACE): read without it, kept unless one is there.
-    static MACRO_QUIET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?is)^(\s*CREATE\s+(OR\s+REPLACE\s+)?(TEMP\s+|TEMPORARY\s+)?MACRO\s+)IF\s+NOT\s+EXISTS\s+").expect("a regex"));
+    static MACRO_QUIET: crate::text::Look = crate::text::Look::new(&["macro"], || regex::Regex::new(r"(?is)^(\s*CREATE\s+(OR\s+REPLACE\s+)?(TEMP\s+|TEMPORARY\s+)?MACRO\s+)IF\s+NOT\s+EXISTS\s+").expect("a regex"));
     if let Some(c) = (head == "create").then(|| MACRO_QUIET.captures(first_word(sql))).flatten() {
         if c.get(2).is_some() {
             return Some(Stmt::Invalid("CREATE OR REPLACE MACRO … IF NOT EXISTS: one or the other".into()));
@@ -3859,8 +3859,14 @@ pub(crate) async fn seen_there(other: &Lake, mark: Option<String>) {
 async fn seen_from(other: &Lake, key: &str, seq: u64) {
     let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(5);
     let holds = |v: Value| v.as_u64().is_none_or(|at| at >= seq);
-    while !other.cat.get::<Value>(key).await.is_ok_and(|v| v.is_some_and(holds)) && crate::clock::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let held = async || other.cat.get::<Value>(key).await.is_ok_and(|v| v.is_some_and(holds));
+    while !held().await && crate::clock::Instant::now() < deadline {
+        // (not in our view yet: a reader that follows the log looks at it, one look for all who wait here, and a commit that is in the
+        // log shows then; an error is no answer, and the next round asks again)
+        let _ = tokio::time::timeout_at(deadline, other.cat.look()).await;
+        if !held().await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
     // (and how far this node reads it, which its refresh moves every 250 ms: a read before then
     // took an UPDATE's old row out, from the view, but not its new one, from the log up to there)
