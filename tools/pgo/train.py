@@ -17,7 +17,8 @@ TOOLS = os.path.dirname(HERE)
 
 # Three lines of work, about as long as each other: (name, tool, arguments), `{data}` a folder of this run's own. Ports are each its own.
 LINES = [
-    [("hot", "bench/ab_compare.py", "--a {bin} --b {bin} --data {data}/tpch --port 21400 --rounds 2 --max-rounds 2 --min-effect 9 --out {data}/hot.json"),
+    # (TPC-H with its money as DOUBLE, in memory; `spread` and `cold` have tpchgen's own DECIMALs)
+    [("hot", "bench/ab_compare.py", "--a {bin} --b {bin} --data {data}/tpch-bench --port 21400 --rounds 2 --max-rounds 2 --min-effect 9 --out {data}/hot.json"),
      ("every", "pgo/every.py", "--port 23300"),
      ("spread", "spread_tpch.py", "--data {data}/tpch --queries {tools}/bench/tpch-queries --port 24100"),
      ("shuffles", "shuffle_spill.py", "--rows 2000000 --port 24300")],
@@ -75,8 +76,10 @@ def main():
             if name in only:
                 run(name, sys.executable, os.path.abspath(__file__), "bench", tool, *args.format(bin=binary, data=data, tools=TOOLS).split())
 
-    if only & {"hot", "cold"} and not os.path.exists(f"{data}/tpch/lineitem.parquet"):
+    if only & {"hot", "cold", "spread"} and not os.path.exists(f"{data}/tpch/lineitem.parquet"):
         run("make-tpch", shutil.which("tpchgen-cli") or os.path.join(os.path.dirname(sys.executable), "tpchgen-cli"), "parquet", "-s", "1", "--output-dir", f"{data}/tpch")
+    if "hot" in only and not failed and not os.path.exists(f"{data}/tpch-bench/lineitem.parquet"):
+        run("prepare-tpch", sys.executable, os.path.join(TOOLS, "bench", "singlenode.py"), "prepare", "--data", f"{data}/tpch")
     if "tpcds" in only and not os.path.exists(f"{data}/tpcds/queries"):
         run("make-tpcds", sys.executable, os.path.join(TOOLS, "tpcds_check.py"), "prepare", "--data", f"{data}/tpcds")
     if not failed:

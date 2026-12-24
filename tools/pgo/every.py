@@ -143,7 +143,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin", default=harness.BIN)
     ap.add_argument("--clients", type=int, default=3)
-    ap.add_argument("--each", type=float, default=10, help="the most seconds a statement gets")
+    ap.add_argument("--each", type=float, default=10, help="the most seconds a function's statement gets; one written here gets 120")
     ap.add_argument("--port", type=int, default=20900)
     ap.add_argument("--out", help="each statement's seconds, as JSON")
     ap.add_argument("--verbose", action="store_true", help="the refusal of each kind that never ran, and the longest statements")
@@ -153,12 +153,16 @@ def main():
     ask = lambda q: harness.call(a.port, "POST", "/sql", q.encode(), timeout=120, headers=AS_OWNER)
     secs, refused, lock, files = {}, {}, threading.Lock(), tempfile.TemporaryDirectory(prefix="pondra-every-")
     in_turn = [q.replace("{files}", files.name) for q in IN_TURN]
+    written = dict.fromkeys([k for k, _ in plain()] + in_turn)  # (each must run: with time, on a program that counts beside other work)
 
     def client(statements):
         conn = None
         while job := next(statements, None):
             kind, q = job
-            conn = conn or http.client.HTTPConnection("127.0.0.1", a.port, timeout=a.each)
+            conn = conn or http.client.HTTPConnection("127.0.0.1", a.port)
+            conn.timeout = 120 if kind in written else a.each
+            if conn.sock:
+                conn.sock.settimeout(conn.timeout)
             began = time.time()
             try:
                 conn.request("POST", "/sql", q.encode(), AS_OWNER)
@@ -197,15 +201,15 @@ def main():
     ran = {kind for kind, _ in secs.values()}
     never = sorted(set(refused) - ran)
     print(f"{len(jobs) + len(in_turn)} statements in {time.time() - began:.0f} s, {len(secs)} answered; {len(ran)} functions and kinds ran, {len(never)} never did: {' '.join(never)}")
-    written = [k for k in dict.fromkeys([k for k, _ in plain()] + in_turn) if k not in ran]
-    for kind in never if a.verbose else written:
+    missed = [k for k in written if k not in ran]
+    for kind in never if a.verbose else missed:
         print(f"  {kind}: {refused[kind][0]}: {refused[kind][1]}")
     if a.verbose:
         for q, (_, s) in sorted(secs.items(), key=lambda x: -x[1][1])[:12]:
             print(f"  {s:.2f} s {q[:150]}")
     if a.out:
         json.dump({q: s for q, (_, s) in secs.items()}, open(a.out, "w"))
-    sys.exit(1 if written or len(ran) < 600 else 0)
+    sys.exit(1 if missed or len(ran) < 600 else 0)
 
 
 if __name__ == "__main__":
