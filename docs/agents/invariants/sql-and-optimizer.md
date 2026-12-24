@@ -326,7 +326,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`window_frames::exact`), so a type joins those only where no rounding is in its sum. It names and shows itself as
    DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
-   (`window_frames::Kept`). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`
+   (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
+   windows' spill disk (423). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`, harness `max_memory`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN

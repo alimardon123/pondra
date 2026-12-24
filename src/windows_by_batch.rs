@@ -6,11 +6,11 @@
 //! `Kind::of` answers None for it, and the rule leaves that window as it is.
 //!
 //! The answers are DataFusion's. A lead and a frame wait for the rows they read ahead of a batch (`Run::pop_ready`); a lag keeps
-//! the `x` arrays of the batches it may still read (`Slot::entries`), and a frame what of its rows it still needs. The memory
-//! reservation counts them all.
+//! the `x` arrays of the batches it may still read (`Slot::entries`), and a frame what of its rows it still needs. All of it
+//! is counted (`held::Room`).
 
 use crate::checked::window_flags;
-use crate::held::refusal;
+use crate::held::Room;
 use crate::optimize::execs_up;
 use crate::window_frames::{let_go, repeated, Frame, Framed, Kept, Ties};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
@@ -20,7 +20,6 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::utils::get_row_at_idx;
 use datafusion::common::{internal_err, DataFusionError, Result, ScalarValue, Statistics};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::WindowFrameBound;
 use datafusion::physical_expr::expressions::Literal;
@@ -226,11 +225,10 @@ impl ExecutionPlan for ByBatchExec {
     fn metrics(&self) -> Option<MetricsSet> { Some(self.metrics.clone_inner()) }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let pool = Arc::clone(ctx.memory_pool());
         let holds = self.kinds.iter().any(|k| matches!(k, Kind::Shift { .. } | Kind::Framed(_)));
-        let reservation = holds.then(|| MemoryConsumer::new(format!("WindowsByBatch[{p}]")).with_can_spill(true).register(&pool));
-        // (one that holds rows needs room beside the sort below it: `store::window_sorts`)
-        let input = self.win.input().execute(p, if holds { crate::store::window_sorts(ctx) } else { ctx })?;
+        let room = holds.then(|| Room::new(format!("WindowsByBatch[{p}]"), ctx.memory_pool(), false));
+        // (the sorts below merge fewer spilled runs at once, so a small pool holds them: `store::window_sorts`)
+        let input = self.win.input().execute(p, crate::store::window_sorts(ctx))?;
         let window = self.win.window_expr();
         let ties = self.kinds.iter().any(Kind::ties);
         let order: Vec<Arc<dyn PhysicalExpr>> = if ties { window[0].order_by().iter().map(|s| Arc::clone(&s.expr)).collect() } else { vec![] };
@@ -253,8 +251,7 @@ impl ExecutionPlan for ByBatchExec {
             tie_at: 0,
             ties: 0,
             done: false,
-            reservation,
-            pool,
+            room,
             elapsed: baseline.elapsed_compute().clone(),
             baseline,
         };
@@ -343,8 +340,7 @@ struct Run {
     tie_at: u64,
     ties: u64,
     done: bool,
-    reservation: Option<MemoryReservation>,
-    pool: Arc<dyn MemoryPool>,
+    room: Option<Room>,
     elapsed: Time,
     baseline: BaselineMetrics,
 }
@@ -382,7 +378,11 @@ impl Run {
             xs.push(x);
         }
         self.last = Some(last);
-        let bytes = if self.reservation.is_some() { crate::answer::size(&batch) } else { 0 };
+        let bytes = self.room.as_mut().map_or(0, |room| {
+            let bytes = crate::answer::size(&batch);
+            room.came(bytes);
+            bytes
+        });
         self.queued += bytes;
         self.queue.push_back(Pending { at: self.received, bytes, xs, starts, ties: ties_at, batch });
         self.received += n as u64;
@@ -483,12 +483,12 @@ impl Run {
         Ok(RecordBatch::try_new(self.schema.clone(), cols)?.record_output(&self.baseline))
     }
 
-    /// Sets the reservation to what the queue, the lags' arrays and the frames hold; where the pool refuses it, the statement is out of memory.
-    fn reserve(&self) -> Result<()> {
-        let Some(r) = &self.reservation else { return Ok(()) };
+    /// Counts what the queue, the lags' arrays and the frames hold (`Room`).
+    fn reserve(&mut self) -> Result<()> {
+        let Some(room) = &mut self.room else { return Ok(()) };
         let queued = self.queue.front().map_or(self.received, |p| p.at);
         let slot = |s: &Slot| s.entries.iter().map(|k| k.bytes(queued)).sum::<usize>() + s.frame.as_ref().map_or(0, |f| f.size(queued));
-        r.try_resize(self.queued + self.slots.iter().map(slot).sum::<usize>()).map_err(|_| refusal(self.pool.as_ref(), false))
+        room.hold(self.queued + self.slots.iter().map(slot).sum::<usize>())
     }
 }
 

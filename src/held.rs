@@ -360,6 +360,35 @@ pub(crate) fn refusal(pool: &dyn MemoryPool, whole: bool) -> DataFusionError {
     }
 }
 
+/// The memory of a window's step that keeps rows from batch to batch. It counts what is held past two batches: no step of
+/// DataFusion's counts the batches in its hand, and one that takes part in the pool takes a share from the sort below it, whose merge
+/// then runs out of room (a lead over 700,000 rows was refused at 200 MB). So it takes part once it holds more.
+pub(crate) struct Room {
+    name: String,
+    pool: Arc<dyn MemoryPool>,
+    whole: bool,
+    hand: usize,
+    taken: Option<MemoryReservation>,
+}
+
+impl Room {
+    /// For the step `name`, over whole partitions or not (`refusal`).
+    pub(crate) fn new(name: String, pool: &Arc<dyn MemoryPool>, whole: bool) -> Self { Room { name, pool: Arc::clone(pool), whole, hand: 0, taken: None } }
+
+    /// A batch of so many bytes came in.
+    pub(crate) fn came(&mut self, bytes: usize) { self.hand = self.hand.max(2 * bytes); }
+
+    /// The step holds so many bytes now: refused where the pool has no room for them.
+    pub(crate) fn hold(&mut self, bytes: usize) -> Result<()> {
+        let more = bytes.saturating_sub(self.hand);
+        if more == 0 && self.taken.is_none() {
+            return Ok(());
+        }
+        let taken = self.taken.get_or_insert_with(|| MemoryConsumer::new(self.name.clone()).with_can_spill(true).register(&self.pool));
+        taken.try_resize(more).map_err(|_| refusal(self.pool.as_ref(), self.whole))
+    }
+}
+
 /// Hands up each batch with only its own rows' strings (`answer::compact`). A sort reads a string column as views into
 /// its input's buffers, and `take` and the merge's `interleave` copy the views but keep those buffers: a batch of
 /// 8,192 rows then points into every batch of the runs it merges. The merge above counts each batch's buffers whole,
