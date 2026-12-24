@@ -209,7 +209,7 @@ fn offset(f: &WindowFrame) -> bool {
 }
 
 /// The aggregates whose answer is the same in whatever order their rows come (a float's sum but for its last digit).
-pub(crate) const UNORDERED: &[&str] = &["count", "min", "max", "sum", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "median"];
+pub(crate) const UNORDERED: &[&str] = &["count", "min", "max", "sum", "avg", "bit_and", "bit_or", "bit_xor", "bool_and", "bool_or", "median", crate::one_set::NAME];
 
 /// Whether `f` is given an order it doesn't read (`count(x ORDER BY y)`). DataFusion hands a grouped one its sort columns as
 /// arguments, which these take none of.

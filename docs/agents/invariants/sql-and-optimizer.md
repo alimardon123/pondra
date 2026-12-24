@@ -358,3 +358,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `string_agg`s all ask for one order is one step over its groups' rows sorted by group and then by that order; any other
    aggregate that heeds an order (`first_value`), a DISTINCT, or a second order keeps DataFusion's two steps.
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
+579. **Several distinct counts of one column answer as each would alone** (`one_set.rs`, ADR-121). `count(DISTINCT x)` under two or more
+   FILTERs of one GROUP BY is `count_distinct_by(x, filters…)`: one set of (group, value) with a bit a filter. Only a plain column's
+   values, and only filters that can't fail, since both are worked out for every row there. Its text tells every cast's type and bracket
+   (`human_display`): `reuse.rs` runs two subplans of one text once. Each table hashes with a seed of its own, or a merge of one into
+   another is quadratic. `cargo test --lib one_set::`
