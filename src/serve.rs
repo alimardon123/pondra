@@ -1526,7 +1526,8 @@ async fn rows_at(lake: &Lake, f: &DataFile, index: &dyn BlockIndex, g: usize, fo
     let id = |from: usize| Held::Rows(f.path.clone(), g, from);
     let mut slabs: BTreeMap<usize, Option<RecordBatch>> = found.iter().map(|(_, i)| (i - i % slab, None)).collect(); // (each by its first row)
     {
-        let mut kept = groups(lake).kept.lock().unwrap();
+        let all = groups(lake);
+        let mut kept = all.kept.lock().unwrap();
         for (&from, rows) in &mut slabs {
             if let Some(Kept::Rows(b)) = kept.get(&id(from)) {
                 *rows = Some(b.clone());

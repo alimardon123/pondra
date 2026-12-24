@@ -19518,17 +19518,24 @@ mod tests {
         async {
             let (app, marks) = lake_app_from(1_000_000).await;
             let (of_one, all) = ("SELECT * FROM t WHERE id = 1 FOR UPDATE", "SELECT * FROM t");
-            for (holds, waits, answers, left) in [
-                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", of_one, "1 | 10", "1 | 10"),
-                ("UPDATE t SET v = v + 1 WHERE id = 1", of_one, "1 | 11", "1 | 11"),
-                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 | 15"),
-                ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "16", "1 | 16"),
+            for ((holds, waits, answers, left), kept) in [
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", of_one, "1 10", "1 10"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", of_one, "1 11", "1 11"),
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 15"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "16", "1 16"),
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "DELETE FROM t WHERE id = 1 RETURNING v", "10", ""),
-                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "INSERT INTO t VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v RETURNING v", "13", "1 | 13"),
-                ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", of_one, "1 | 10 | 7", "1 | 10 | 7"),
-                ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 | 15 | 7"),
-            ] {
-                let what = format!("{waits}, behind {holds}");
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "INSERT INTO t VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v RETURNING v", "13", "1 13"),
+                ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", of_one, "1 10 7", "1 10 7"),
+                ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 15 7"),
+            ]
+            .into_iter()
+            .flat_map(|case| [(case, true), (case, false)])
+            {
+                // (a transaction's change of a table altered since is refused at its COMMIT: 40001, whoever works its rows out)
+                if kept && holds.starts_with("ALTER") && waits != of_one {
+                    continue;
+                }
+                let what = format!("{waits}, behind {holds}, in a transaction: {kept}");
                 let ask = |session: &'static str, sql: &'static str| {
                     let app = &app;
                     async move { in_session_rows(app, session, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
@@ -19539,15 +19546,21 @@ mod tests {
                 // (altered in a transaction that holds the row's lock too)
                 ask("holds", "SELECT 1 FROM t WHERE id = 1 FOR UPDATE").await;
                 ask("holds", holds).await;
-                ask("waits", "BEGIN").await;
+                if kept {
+                    ask("waits", "BEGIN").await;
+                }
                 let release = async {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await; // (the other waits by now)
-                    forget_the_log(&app).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await; // (the other waits by now)
+                    if !holds.starts_with("ALTER") {
+                        forget_the_log(&app).await; // (which an ALTER's COMMIT takes for rows that came in)
+                    }
                     ask("holds", "COMMIT").await;
                 };
                 let (got, ()) = tokio::join!(ask("waits", waits), release);
                 assert_eq!(got, answers, "{what}");
-                ask("waits", "COMMIT").await;
+                if kept {
+                    ask("waits", "COMMIT").await;
+                }
                 assert_eq!(ask("waits", all).await, left, "{what}");
                 ask("holds", "DROP TABLE t").await;
             }

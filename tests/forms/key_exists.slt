@@ -92,5 +92,53 @@ SELECT 1 AS one FROM ke WHERE id = 1 LIMIT 1
 ----
 1
 
+# a number spelled with underscores or in another base is that number, not its first digits and a name
+query I
+SELECT 1_000 FROM ke WHERE id = 1
+----
+1000
+
+query I
+SELECT 0b11 FROM ke WHERE id = 1
+----
+3
+
+query I
+SELECT 0x1F FROM ke WHERE id = 1 LIMIT 1
+----
+31
+
+query T
+SELECT v FROM ke WHERE id = 0b10
+----
+two
+
+# a key that is no value of its column's type is refused, not a row that isn't there
+statement ok
+CREATE TABLE kj (id JSONB PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO kj VALUES ('{"a": 1}', 'one')
+
+query T
+SELECT v FROM kj WHERE id = '{"a":1}'
+----
+one
+
+statement error 22P02 invalid input syntax for type json
+SELECT v FROM kj WHERE id = '{"a":'
+
+statement error 22P02 invalid input syntax for type json
+SELECT v FROM kj WHERE id IN ('{"a":', '{"a": 1}')
+
+statement error 22P02 invalid input syntax for type json
+UPDATE kj SET v = 'two' WHERE id = '{"a":'
+
+statement error 22P02 invalid input syntax for type json
+DELETE FROM kj WHERE id = '{"a":'
+
+statement ok
+DROP TABLE kj
+
 statement ok
 DROP TABLE ke
