@@ -107,6 +107,7 @@ unled catalog
 files engine
 file_uses engine
 sequencer catalog
+sent catalog
 row_stamps catalog
 
 # engine: request, statements, rights, planning and running, writes, follow, the runner and its jobs
@@ -282,6 +283,7 @@ numbers_in_order engine
 oom engine
 checked engine
 first_rows engine
+moment_format engine
 moment_text engine
 decimal_sums engine
 undecided engine

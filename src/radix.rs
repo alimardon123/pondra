@@ -3,7 +3,9 @@
 //! as the statement arrives (`friendly::radix_numbers`: the tokenizer read `0x1F` as MySQL's binary string `X'1F'`, and
 //! `0b101` as `0 AS b101`). A text cast to an integer, as a query writes it or as type coercion adds it, is read the same way
 //! (`read`, in `casts::Rounds`, and `pondra_whole_text`): `CAST('0x1F' AS INT)` is 31, `CAST(' -0x10 ' AS INT)` -16, `CAST('1_000' AS INT)`
-//! 1000, as in Postgres (DuckDB takes `0x` and `_` too, and refuses the other two). A text that isn't one of these forms
+//! 1000, as in Postgres (DuckDB takes `0x` and `_` too, and refuses the other two). A text cast to a DECIMAL is read so too, and
+//! with an exponent (`1e2`, `2.5E-3`, as pandas and Excel write them), which Arrow's cast refuses. A value written into a column
+//! goes the same way (`texts`, `leaves::cast_as`). A text that isn't one of these forms
 //! goes to the cast as it is (`1__0`, `_1`, `1_` are refused there, as Postgres refuses them).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, LargeStringArray, StringArray, StringViewArray};
 use datafusion::arrow::datatypes::DataType;
@@ -53,10 +55,10 @@ fn grouped_decimal(text: &str) -> bool {
 }
 
 /// A text as the decimal number it writes, for a cast to read. To an integer (`for_decimal` false): `0x1F` and ` -0x10 ` as `31`
-/// and `-16`, `1_000` as `1000`. To a DECIMAL also a decimal's digits with underscores between them (`1_000.5_5` as `1000.55`).
-/// Any other text is as it is (the cast reads it, or refuses it).
+/// and `-16`, `1_000` as `1000`. To a DECIMAL also a decimal's digits with underscores between them (`1_000.5_5` as `1000.55`), and
+/// an exponent (`2.5e-3` as `0.0025`). Any other text is as it is (the cast reads it, or refuses it).
 fn written(s: &str, for_decimal: bool) -> Cow<'_, str> {
-    if !needs(s) {
+    if !needs(s, for_decimal) {
         return Cow::Borrowed(s);
     }
     let t = s.trim();
@@ -67,20 +69,50 @@ fn written(s: &str, for_decimal: bool) -> Cow<'_, str> {
     };
     let digits = match unsigned.strip_prefix('0').and_then(decimal) {
         Some(d) => d,
-        None if grouped(unsigned, 10) || for_decimal && grouped_decimal(unsigned) => unsigned.replace('_', ""),
+        None if grouped(unsigned, 10) || for_decimal && grouped_decimal(unsigned) => {
+            let digits = unsigned.replace('_', "");
+            if for_decimal { spread(&digits).unwrap_or(digits) } else { digits }
+        }
         None => return Cow::Borrowed(s),
     };
     Cow::Owned(format!("{sign}{digits}"))
 }
 
-/// Whether `s` may be one of `written`'s forms: it has an underscore, or a `0` and a radix letter after its sign.
-fn needs(s: &str) -> bool {
+/// `2.5e3` with its point where its exponent puts it: `2500`. None where it has no exponent, is no number, or its point would be more
+/// than `FAR` places away on the left of its digits: no DECIMAL holds that, and the refusal says the text as it is written.
+fn spread(number: &str) -> Option<String> {
+    const FAR: i64 = 80;
+    let (digits, power) = number.split_once(['e', 'E'])?;
+    let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
+    let power = power.parse::<i64>().ok()?.clamp(-FAR * 1_000, FAR * 1_000);
+    let figures = format!("{whole}{part}");
+    if figures.is_empty() || !figures.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if figures.bytes().all(|b| b == b'0') {
+        return Some("0".into());
+    }
+    let point = whole.len() as i64 + power; // (how many figures stand before the point)
+    Some(match usize::try_from(point) {
+        Ok(point) if point >= figures.len() => match point - figures.len() {
+            zeros if zeros as i64 > FAR => return None,
+            zeros => figures + &"0".repeat(zeros),
+        },
+        Ok(point) => format!("0{}.{}", &figures[..point], &figures[point..]),
+        // (past any DECIMAL's places its digits are none)
+        Err(_) if -point > FAR => "0".into(),
+        Err(_) => format!("0.{}{figures}", "0".repeat(-point as usize)),
+    })
+}
+
+/// Whether `s` may be one of `written`'s forms: it has an underscore, a `0` and a radix letter after its sign, or, `for_decimal`, an exponent.
+fn needs(s: &str, for_decimal: bool) -> bool {
     // (every letter and the underscore have the bit 0x40, no digit, sign, point or space has it: most texts are told here)
     if s.bytes().fold(0, |all, b| all | b) & 0x40 == 0 {
         return false;
     }
     let t = s.trim_start().trim_start_matches(['+', '-']).as_bytes();
-    (t.len() > 2 && t[0] == b'0' && matches!(t[1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')) || s.as_bytes().contains(&b'_')
+    (t.len() > 2 && t[0] == b'0' && matches!(t[1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')) || s.bytes().any(|b| b == b'_' || for_decimal && b | 0x20 == b'e')
 }
 
 /// `pondra_whole_text(x)` (`decimal` false) or `pondra_decimal_text(x)` (`decimal` true): `written` of each
@@ -128,15 +160,13 @@ impl ScalarUDFImpl for WholeText {
 }
 
 /// `written` of each text in `a`, or `a` itself when none needs it.
-fn texts(a: &ArrayRef, decimal: bool) -> ArrayRef {
-    fn any<'a>(mut texts: impl Iterator<Item = Option<&'a str>>) -> bool {
-        texts.any(|s| s.is_some_and(needs))
-    }
+pub(crate) fn texts(a: &ArrayRef, decimal: bool) -> ArrayRef {
+    let any = |mut texts: &mut dyn Iterator<Item = Option<&str>>| Iterator::any(&mut texts, |s| s.is_some_and(|s| needs(s, decimal)));
     let read = |s: Option<&str>| s.map(|s| written(s, decimal).into_owned());
     match a.data_type() {
-        DataType::Utf8 if any(a.as_string::<i32>().iter()) => Arc::new(a.as_string::<i32>().iter().map(read).collect::<StringArray>()),
-        DataType::LargeUtf8 if any(a.as_string::<i64>().iter()) => Arc::new(a.as_string::<i64>().iter().map(read).collect::<LargeStringArray>()),
-        DataType::Utf8View if any(a.as_string_view().iter()) => Arc::new(a.as_string_view().iter().map(read).collect::<StringViewArray>()),
+        DataType::Utf8 if any(&mut a.as_string::<i32>().iter()) => Arc::new(a.as_string::<i32>().iter().map(read).collect::<StringArray>()),
+        DataType::LargeUtf8 if any(&mut a.as_string::<i64>().iter()) => Arc::new(a.as_string::<i64>().iter().map(read).collect::<LargeStringArray>()),
+        DataType::Utf8View if any(&mut a.as_string_view().iter()) => Arc::new(a.as_string_view().iter().map(read).collect::<StringViewArray>()),
         _ => a.clone(),
     }
 }
@@ -172,17 +202,17 @@ pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     // (`pondra_truncate` and `pondra_unread` mark a cast Spark SQL wrote (`sparksql.rs`): Spark refuses `CAST('0x1F' AS INT)`
     // and `CAST('1_000' AS DECIMAL)`, so its casts read the text as the cast does)
     let done = matches!(value, Expr::ScalarFunction(f) if matches!(f.func.name(), "pondra_whole_text" | "pondra_decimal_text" | "pondra_truncate" | "pondra_unread"));
-    // (a literal none of whose digits need reading: its cast stays the constant's own, for the plan to fold and to prune by)
-    let plain = matches!(value, Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)), _) if !needs(s));
-    if !text || done || plain {
-        return Ok(Transformed::no(e));
-    }
     // (a DECIMAL's text reads its decimal form, an integer's its whole form)
     let decimal = match &e {
         Expr::Cast(c) => c.field.data_type().is_decimal(),
         Expr::TryCast(c) => c.field.data_type().is_decimal(),
         _ => false,
     };
+    // (a literal none of whose digits need reading: its cast stays the constant's own, for the plan to fold and to prune by)
+    let plain = matches!(value, Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)), _) if !needs(s, decimal));
+    if !text || done || plain {
+        return Ok(Transformed::no(e));
+    }
     let function = text_udf(decimal);
     let read = |v: Expr| Box::new(function.call(vec![v]));
     Ok(Transformed::yes(match e {
@@ -208,7 +238,13 @@ mod tests {
             assert_eq!(written(text, false), want, "{text}");
         }
         // (a DECIMAL's text: a decimal's digits with their underscores between digits go, and nothing else)
-        for (text, want) in [("1_000.5", "1000.5"), ("1_000.5_5", "1000.55"), ("-1_000.5", "-1000.5"), ("1e1_0", "1e10"), ("1_0e1", "10e1"), ("0x1F", "31"), ("1_000", "1000"), ("1_.5", "1_.5"), ("1._5", "1._5"), ("1_000e", "1000e"), ("1_0x1", "1_0x1"), ("1_000,5", "1_000,5"), ("1__0", "1__0"), ("1_", "1_")] {
+        for (text, want) in [
+            ("1e2", "100"), (" -1.5E+3 ", "-1500"), ("2.5e-3", "0.0025"), ("1e-05", "0.00001"), ("12.345e1", "0123.45"), (".5e1", "5"), ("5.e0", "5"), ("0e999999999", "0"), ("3e-200", "0"), ("1e200", "1e200"),
+            ("1e", "1e"), ("e5", "e5"), (".e5", ".e5"), ("1e5.0", "1e5.0"), ("1e2e3", "1e2e3"), ("one", "one"),
+        ] {
+            assert_eq!(written(text, true), want, "{text}");
+        }
+        for (text, want) in [("1_000.5", "1000.5"), ("1_000.5_5", "1000.55"), ("-1_000.5", "-1000.5"), ("1e1_0", "10000000000"), ("1_0e1", "100"), ("0x1F", "31"), ("1_000", "1000"), ("1_.5", "1_.5"), ("1._5", "1._5"), ("1_000e", "1000e"), ("1_0x1", "1_0x1"), ("1_000,5", "1_000,5"), ("1__0", "1__0"), ("1_", "1_")] {
             assert_eq!(written(text, true), want, "{text}");
         }
     }
@@ -242,6 +278,8 @@ mod tests {
             ("SELECT CAST('1_000' AS NUMERIC(10,2))", "1000.00"),
             ("SELECT CAST('1_000.5_5' AS DECIMAL(10,2))", "1000.55"),
             ("SELECT CAST('0x1F' AS NUMERIC(10,2))", "31.00"),
+            ("SELECT CAST(x AS NUMERIC(10,2)) FROM (VALUES ('1.005e0'), ('7e2')) v(x) ORDER BY 1 LIMIT 1", "1.01"),
+            ("SELECT count(*) FROM (VALUES (1.5), (5)) v(x) WHERE x = '15e-1'", "1"),
             ("SELECT CAST(' 1_000 ' AS DECIMAL(10,1))", "1000.0"),
             ("SELECT TRY_CAST('1_000' AS DECIMAL(10,2))", "1000.00"),
             ("SELECT CAST(x AS NUMERIC(10,2)) FROM (VALUES ('1_000'), ('7')) v(x) ORDER BY 1 LIMIT 1", "7.00"),

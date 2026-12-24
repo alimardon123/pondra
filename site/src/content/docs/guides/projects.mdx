@@ -190,7 +190,9 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
   at the end (`ALTER TYPE … ADD VALUE`), since files keep the labels they were written with. An index is
   made again: nothing is built for it.
 - **Anything else that changed is replaced.** A materialized view is made again from the rows already
-  there, with the materialized views that follow it.
+  there, with the materialized views that follow it: all of them, or none if one can't be made. If the
+  server stops in the middle, apply again. A view that follows it, a comment or a share made by hand, which
+  no file of the project says, has to be made again then.
 - **Drift shows.** An object an apply made and someone changed by hand is listed, and the apply puts it
   back.
 - **One apply at a time**, from the plan it showed. Each statement runs under its own part of the
