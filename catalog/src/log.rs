@@ -2173,7 +2173,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             acks[i].row = before(&p.table) + rows.iter().map(|p| p.2).sum::<u64>();
             rows.push((base + p.off, p.len, p.rows));
             into.part(&p.table, p.src.as_ref().and_then(|s| s.by.as_ref()));
-            lake.backlog.add(next, p.rows);
+            lake.backlog.add(*next, p.rows);
         }
         let seg = match (parts.is_empty() && filings.is_empty(), inlined) {
             (true, _) => 0,
