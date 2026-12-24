@@ -3648,7 +3648,10 @@ impl Backend {
     /// `param_types`, but for uuids and jsons (`pg_types`), which are text to the planner.
     async fn inferred(&self, sql: &str, stmt: &StoredStatement<Prepared>, planned: bool) -> Params {
         if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
-            return Params { types: p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect(), ..Default::default() }; // (a key lookup's: its key's types, unplanned)
+            // (a key lookup's: its key's types, or their casts', unplanned)
+            let mut types: Vec<Type> = p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect();
+            cast_types(sql, &mut types, |_| false);
+            return Params { types, ..Default::default() };
         }
         let n = stmt.statement.takes(0).unwrap_or_default();
         if n == 0 {

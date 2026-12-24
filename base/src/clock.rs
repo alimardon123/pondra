@@ -4,7 +4,7 @@
 //! sleeps would pass while the clock stood still, and no leader would ever be seen gone.
 //! - [`Instant`] is tokio's: on a node the same as std's and read as cheaply; in a test that pauses time, that time; on a
 //!   page, the page's (`web/tokio`).
-//! - [`wall_us`] and [`wall_ms`]: the machine's clock (the browser's on a page). In a test build and the sim's (`cfg(test)`,
+//! - [`wall_us`], [`wall_ms`] and [`wall`]: the machine's clock (the browser's on a page). In a test build and the sim's (`cfg(test)`,
 //!   feature `sim`) it also runs ahead with paused time: the later of the machine's time and its start plus the time
 //!   paused sleeps passed, so it never goes back. A release build reads the machine's clock alone.
 
@@ -33,6 +33,9 @@ pub fn wall_us() -> u64 {
 pub fn wall_us() -> u64 {
     tokio::clock::now_ms() * 1000
 }
+
+/// The wall clock's time, as what DataFusion takes for a statement's start (its `now()`).
+pub fn wall() -> chrono::DateTime<chrono::Utc> { chrono::DateTime::from_timestamp_micros(wall_us() as i64).unwrap_or_default() }
 
 /// How far paused time has run past the machine's own: what its sleeps skipped, less the time they took. Tokio's clock
 /// is read first, so time that isn't paused is never ahead (it reads no later than std's read after it).

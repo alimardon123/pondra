@@ -58,7 +58,7 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
     // (the statement's time is taken once, here: every row's now() is this one, as in a planned query)
     let ctx = SimplifyContext::builder()
         .with_config_options(Arc::clone(options))
-        .with_query_execution_start_time(Some(chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64).unwrap_or_default()))
+        .with_query_execution_start_time(Some(crate::clock::wall()))
         .build();
     let values = rows.into_iter().map(|row| row.into_iter().map(|v| plan(&planner, v, &ctx, zoned)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
     let rows = columns(typed(values, target)?)?;
