@@ -91,6 +91,8 @@ partition catalog
 records catalog
 replica catalog
 scan catalog
+narrow catalog
+packed_rows catalog
 sketch catalog
 store catalog
 stamps catalog
@@ -267,7 +269,6 @@ advisory engine
 median engine
 morsels engine
 multiply engine
-narrow engine
 once engine
 one_row engine
 short_lists engine

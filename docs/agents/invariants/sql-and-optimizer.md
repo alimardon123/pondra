@@ -334,3 +334,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
    bits go.
    `cargo test --lib kept_keys::`
+
+544. **A lookup of a join's keys never hides what a filter fails on, and a held number compares as its wide one does** (`unread.rs`,
+   `narrow::compared`, ADR-107): over a scan of held columns the filter and the lookup go first by which takes less time, but
+   a filter that may fail on some row (`undecided::may_fail`) always goes first. A comparison told from the distances covers a
+   signed column and a constant of its very type alone, in the order Arrow's own has (a double's total order).
+   `cargo test --lib kept_keys::tests::a_filter_that_may_fail`, `… narrow::tests::a_held_value_compares_as_its_wide_one`

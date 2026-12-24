@@ -6,11 +6,17 @@
 //! hands up are picked from the columns as they are held and made wide then. The keys of a join checked over a scan
 //! (`keys_below::KeysExec`), and those the scan looks up itself (`kept_keys`), pick theirs the same way.
 //!
+//! Where the scan both looks keys up and is filtered, whichever takes less time goes first (`First`): a year's orders are a
+//! seventh of them all, but those of the hundred customers a change is of are one in fifteen hundred, so their year is asked
+//! of those alone. A condition that may fail on a row goes first always: no key's lookup is to hide what it says.
+//!
 //! The rows, their order, their errors and the plan (`shown`) are the filter's own.
+use crate::clock::Instant;
 use crate::in_turn::{trues, turned, InTurn, Kept, Term};
 use crate::kept_keys::{Asks, Lookups};
-use crate::narrow::{wide, Base};
+use crate::narrow::{compared, wide, Base};
 use crate::shown::{each, in_place, Runs, ShownExec};
+use crate::undecided::may_fail;
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::{take, FilterBuilder};
@@ -18,6 +24,7 @@ use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::Operator;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use datafusion::physical_plan::filter::FilterExec;
@@ -48,6 +55,15 @@ impl Cell {
         self.from = Base::Itself;
         Ok(self.array.clone())
     }
+
+    /// The rows, `at` or all, whose value compares so with `than`, where that is told from how it is held (`narrow::compared`).
+    fn compared(&self, at: Option<&UInt32Array>, op: Operator, than: &ArrayRef) -> Result<Option<BooleanBuffer>> {
+        if matches!(self.from, Base::Itself) {
+            return Ok(None);
+        }
+        let some = at.map(|at| take(&self.array, at, None)).transpose()?;
+        Ok(compared(some.as_ref().unwrap_or(&self.array), &self.of, self.from, op, than))
+    }
 }
 
 /// A batch's columns as they are held (the module's doc), and its rows.
@@ -66,6 +82,11 @@ impl From<RecordBatch> for Unread {
 impl Unread {
     /// The rows (`at`, or all) a condition is true on: it is given the columns it reads, which `schema` names.
     pub fn trues(&mut self, t: &Term, schema: &SchemaRef, at: Option<&UInt32Array>) -> Result<BooleanBuffer> {
+        if let (Some((op, than)), &[c]) = (&t.than, &t.reads[..]) {
+            if let Some(is) = self.cells[c].compared(at, *op, than)? {
+                return Ok(is);
+            }
+        }
         let rows = at.map_or(self.rows, |at| at.len());
         let columns = t.reads.iter().map(|&c| self.cells[c].read(at)).collect::<Result<_>>()?;
         let read = RecordBatch::try_new_with_options(schema.clone(), columns, &RecordBatchOptions::new().with_row_count(Some(rows)))?;
@@ -170,6 +191,7 @@ pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskConte
 struct Sifted {
     turn: Arc<InTurn>,
     schemas: Arc<[Vec<SchemaRef>]>, // (each condition's columns, as each of its `ways` reads them)
+    fails: bool, // (some condition may, on some row)
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -177,8 +199,10 @@ struct Sifted {
 fn sifted(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
     let Some(f) = plan.downcast_ref::<FilterExec>().filter(|f| holds(f.input())) else { return Ok(None) };
     let turn = InTurn::of(f.predicate())?;
-    let schemas = turn.terms().iter().map(|t| t.ways().map(|t| Ok(Arc::new(f.input().schema().project(&t.reads)?))).collect()).collect::<Result<_>>()?;
-    Ok(Some(Arc::new(Sifted { turn: Arc::new(turn), schemas, metrics: ExecutionPlanMetricsSet::new() })))
+    let schema = f.input().schema();
+    let schemas = turn.terms().iter().map(|t| t.ways().map(|t| Ok(Arc::new(schema.project(&t.reads)?))).collect()).collect::<Result<_>>()?;
+    let fails = may_fail(f.predicate(), &schema);
+    Ok(Some(Arc::new(Sifted { turn: Arc::new(turn), schemas, fails, metrics: ExecutionPlanMetricsSet::new() })))
 }
 
 impl Runs for Sifted {
@@ -197,12 +221,24 @@ impl Runs for Sifted {
         let (turn, schemas, out) = (self.turn.clone(), self.schemas.clone(), f.projection().as_ref().map(|out| out.to_vec()));
         let baseline = BaselineMetrics::new(&self.metrics, p);
         let selectivity: RatioMetrics = MetricBuilder::new(&self.metrics).with_type(MetricType::Summary).ratio_metrics("selectivity", p);
+        let mut first = First::default();
+        let turns = !self.fails;
         let sifted = move |cx: &mut Context<'_>| {
             let time = baseline.elapsed_compute().timer();
             let got = sift.poll(cx, &mut |mut b| {
                 selectivity.add_total(b.rows);
-                let kept = turn.kept(b.rows, &mut |i, t, at| t.settled(&mut |way, t| b.trues(t, &schemas[i][way], at)))?;
-                let kept = keys.cut(&b, kept);
+                let of = b.rows;
+                let filter = |b: &mut Unread, kept| turn.kept(of, kept, &mut |i, t, at| t.settled(&mut |way, t| b.trues(t, &schemas[i][way], at)));
+                let kept = match turns && keys.told() {
+                    true => first.of(of, |keys_first| match keys_first {
+                        true => {
+                            let kept = keys.cut(&b, Kept::All);
+                            filter(&mut b, kept)
+                        }
+                        false => filter(&mut b, Kept::All).map(|kept| keys.cut(&b, kept)),
+                    })?,
+                    false => filter(&mut b, Kept::All).map(|kept| keys.cut(&b, kept))?,
+                };
                 b.kept(kept, out.as_deref())
             });
             drop(time);
@@ -215,6 +251,34 @@ impl Runs for Sifted {
     }
 
     fn metrics(&self) -> Option<MetricsSet> { Some(self.metrics.clone_inner()) }
+}
+
+/// Which goes first over a scan's batches, its filter or its lookup of keys: each does in turn for a few of them, and then the
+/// one that took less time a row. (What they cost and how many rows each leaves the other isn't known before.)
+struct First {
+    tried: usize,
+    least: [f64; 2], // (seconds a row: the filter first, the keys first. The least, as a thread may be made to wait)
+}
+
+impl Default for First {
+    fn default() -> First { First { tried: 0, least: [f64::INFINITY; 2] } }
+}
+
+impl First {
+    /// The batches each goes first for before one does.
+    const TRIES: usize = 3;
+
+    /// Does what `cut` does to a batch of `rows`, told whether the keys go first.
+    fn of<T>(&mut self, rows: usize, cut: impl FnOnce(bool) -> T) -> T {
+        if self.tried == 2 * Self::TRIES {
+            return cut(self.least[1] < self.least[0]);
+        }
+        let (keys, began) = (self.tried % 2, Instant::now());
+        let kept = cut(keys == 1);
+        self.least[keys] = self.least[keys].min(began.elapsed().as_secs_f64() / rows.max(1) as f64);
+        self.tried += 1;
+        kept
+    }
 }
 
 /// A partition of a scan whose batches are cut as they are read (a filter's conditions, a join's keys), and small ones put
@@ -493,6 +557,22 @@ pub(crate) mod tests {
             let schema = Arc::new(b.schema().project(&[3, 1]).unwrap());
             let expected: Vec<ArrayRef> = [3, 1].iter().map(|&c| take(b.column(c), &rows, None).unwrap()).collect();
             assert_eq!(some.whole(&schema).unwrap(), RecordBatch::try_new(schema, expected).unwrap());
+        }
+    }
+
+    /// The filter and the lookup of keys each go first for a few batches, and then the one that took less time a row does.
+    #[test]
+    fn what_takes_less_time_goes_first() {
+        for slow in [true, false] {
+            let mut first = First::default();
+            let went: Vec<bool> = (0..12).map(|_| first.of(100, |keys_first| {
+                if keys_first == slow {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+                keys_first
+            })).collect();
+            assert_eq!(went[..6], [false, true, false, true, false, true]);
+            assert_eq!(went[6..], [!slow; 6]);
         }
     }
 }
