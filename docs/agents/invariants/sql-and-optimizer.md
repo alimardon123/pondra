@@ -316,6 +316,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DECIMALs of 64 bits) are one number of 128 bits, compared as arrow compares them: NaN's sign and -0.0 too, for a sorted merge
    above compares the same rows its way. Keys that don't fit, or memory refused, hand the rows held and the rest to DataFusion's
    sort, which spills. The step names and shows itself as that sort. `cargo test --lib packed_sort::`
+574. **A window answered a batch at a time answers what DataFusion's does, for every type** (`windows_by_batch.rs`). It takes a
+   `BoundedWindowAggExec` whose rows come sorted by group and whose functions are all `row_number`, `rank`, `dense_rank`, `lag`,
+   `lead` or `first_value` from the group's start, and leaves any other whole (IGNORE NULLS, an argument that isn't a constant,
+   an aggregate beside them). A group's end is known by a row of the next one: a `lead`'s last rows wait for it. It names and shows
+   itself as DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
+   (`held::key_columns`). `cargo test --lib windows_by_batch::`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
