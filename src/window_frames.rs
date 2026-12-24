@@ -4,12 +4,13 @@
 //!
 //! A count, a sum of whole numbers or DECIMALs and an average of them need no adding and taking out (`Exact`): with each row's
 //! total of all the rows before it, a frame's sum is the difference of two. The aggregate then finishes them all at once, from
-//! the partial states it would merge from another node, so a sum past a BIGINT is refused in its own words. Any other aggregate
-//! is DataFusion's own accumulator, given the same rows as DataFusion's window gives it (`Fold::Each`).
+//! the partial states it would merge from another node, so a sum past a BIGINT is refused in its own words. A max or a min of
+//! numbers, dates and moments keeps the values that may yet be a frame's (`Best`). Any other aggregate is DataFusion's own accumulator, given the same rows as DataFusion's window gives it (`Fold::Each`).
 use crate::checked::unfiltered;
-use crate::packed_sort::{places, Places};
+use crate::order_keys::one_nan;
+use crate::packed_sort::{placed, places, Places};
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Decimal128Array, Int64Array, RecordBatch, Scalar};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{cast, SortOptions};
 use datafusion::arrow::compute::kernels::numeric::{add, sub};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Int64Type, Schema};
 use datafusion::common::{internal_err, Result, ScalarValue};
@@ -50,6 +51,15 @@ struct Key {
     places: Places,
 }
 
+/// How an aggregate over a frame is worked out (`Fold`).
+#[derive(Debug, Clone)]
+enum How {
+    Exact,
+    /// The greatest of the argument by this key, and the argument's type.
+    Best(Key, DataType),
+    Each,
+}
+
 /// An aggregate over a frame, as it is planned.
 #[derive(Debug, Clone)]
 pub(crate) struct Framed {
@@ -57,7 +67,7 @@ pub(crate) struct Framed {
     from: Edge,
     to: Edge,
     key: Option<Key>,
-    exact: bool,
+    how: How,
 }
 
 impl Framed {
@@ -95,7 +105,11 @@ impl Framed {
             true => Some(key_of(w.order_by(), schema, &[&from, &to])?),
             false => None,
         };
-        Some(Framed { from, to, key, exact: exact(of), of: Arc::new(of.clone()) })
+        let how = match exact(of, schema) {
+            true => How::Exact,
+            false => best(of, schema).unwrap_or(How::Each),
+        };
+        Some(Framed { from, to, key, how, of: Arc::new(of.clone()) })
     }
 
     /// Whether an edge is told by where the ties are.
@@ -133,18 +147,28 @@ fn moved(keys: &ArrayRef, far: &Far) -> Result<ArrayRef> {
 
 /// Whether `of` is a count, or a sum or an average of whole numbers or DECIMALs whose sum fits in 38 digits: it is finished from
 /// how many values there are and their sum (`finished`).
-fn exact(of: &AggregateFunctionExpr) -> bool {
-    let Ok(state) = of.state_fields() else { return false };
+fn exact(of: &AggregateFunctionExpr, schema: &Schema) -> bool {
+    let (Ok(state), [x]) = (of.state_fields(), &of.expressions()[..]) else { return false };
+    let small = || matches!(x.data_type(schema), Ok(DataType::Decimal128(p, _)) if p <= 19); // (so many rows as there can be add 19 digits)
     let state: Vec<&DataType> = state.iter().map(|f| f.data_type()).collect();
     let field = of.field();
     let kept = match (of.fun().name(), &state[..], field.data_type()) {
         ("count", [DataType::Int64], DataType::Int64) | ("sum", [DataType::Decimal128(..)], DataType::Int64) => true,
         ("sum", [DataType::Decimal128(p, _)], DataType::Decimal128(..)) => *p < 38,
         ("avg", [DataType::Int64 | DataType::UInt64, DataType::Decimal128(..)], DataType::Float64) => true,
-        ("avg", [DataType::Int64 | DataType::UInt64, DataType::Decimal128(p, _)], DataType::Decimal128(..)) => *p < 38,
+        ("avg", [DataType::Int64 | DataType::UInt64, DataType::Decimal128(..)], DataType::Decimal128(..)) => small(),
         _ => false,
     };
-    kept && of.expressions().len() == 1 && !of.is_distinct() && of.groups_accumulator_supported()
+    kept && !of.is_distinct() && of.groups_accumulator_supported()
+}
+
+/// How `of` picks one of its argument's values, where it is a max or a min and those are told as numbers.
+fn best(of: &AggregateFunctionExpr, schema: &Schema) -> Option<How> {
+    let (descending, [x]) = (of.fun().name() == "min", &of.expressions()[..]) else { return None };
+    let t = x.data_type(schema).ok()?;
+    let told = matches!(of.fun().name(), "max" | "min") && *of.field().data_type() == t && !matches!(t, DataType::Boolean | DataType::Decimal128(19.., _));
+    let key = PhysicalSortExpr::new(Arc::clone(x), SortOptions { descending, nulls_first: true }); // (the best is the last in this order)
+    Some(How::Best(Key { of: key, places: places(&t).filter(|_| told)? }, t))
 }
 
 /// Where a run of tied rows stands: its rows, the first of its group and the first past what is known of it, and its first and
@@ -173,6 +197,7 @@ pub(crate) struct Frame {
 
 enum Fold {
     Exact(Exact),
+    Best(Best),
     /// The accumulator over the frame at hand, the arguments of the rows still to be added or taken out, each batch's with the
     /// row it starts at, what the accumulator said last, and the values for the batch at hand.
     Each { all: Option<Box<dyn Accumulator>>, rows: VecDeque<(u64, Vec<ArrayRef>)>, said: ScalarValue, out: Vec<ScalarValue> },
@@ -189,15 +214,43 @@ struct Exact {
     sums: Vec<i128>,
 }
 
+/// The places of the rows that may be the best of a frame yet to come, each better than those after it; those of the rows from `at`
+/// on, which no frame has taken in; and the best of each of the batch at hand's frames.
+struct Best {
+    key: Key,
+    of: DataType,
+    at: u64,
+    places: VecDeque<i128>,
+    stand: VecDeque<(u64, i128)>,
+    picks: Vec<Option<u64>>,
+}
+
+impl Best {
+    /// Takes in the rows up to `to`. Where no frame leaves a row out (`slides`), only the best of them stands.
+    fn take_in(&mut self, to: u64, slides: bool) {
+        for (row, place) in (self.at..to).zip(self.places.drain(..(to - self.at) as usize)) {
+            if place < 0 || !slides && self.stand.front().is_some_and(|(_, best)| *best >= place) {
+                continue; // (a NULL is no value)
+            }
+            while self.stand.back().is_some_and(|(_, last)| *last <= place) {
+                self.stand.pop_back();
+            }
+            self.stand.push_back((row, place));
+        }
+        self.at = to;
+    }
+}
+
 impl Exact {
     fn before(&self, row: u64) -> (i64, i128) { self.before[(row - self.at) as usize] }
 }
 
 impl Frame {
     pub(crate) fn new(plan: Framed) -> Self {
-        let fold = match plan.exact {
-            true => Fold::Exact(Exact { before: VecDeque::from([(0, 0)]), ..Default::default() }),
-            false => Fold::Each { all: None, rows: VecDeque::new(), said: ScalarValue::Null, out: vec![] },
+        let fold = match &plan.how {
+            How::Exact => Fold::Exact(Exact { before: VecDeque::from([(0, 0)]), ..Default::default() }),
+            How::Best(key, of) => Fold::Best(Best { key: key.clone(), of: of.clone(), at: 0, places: VecDeque::new(), stand: VecDeque::new(), picks: vec![] }),
+            How::Each => Fold::Each { all: None, rows: VecDeque::new(), said: ScalarValue::Null, out: vec![] },
         };
         Frame { plan, from: 0, to: 0, fold, keys: VecDeque::new(), keys_at: 0, edges: VecDeque::new() }
     }
@@ -208,6 +261,7 @@ impl Frame {
         let args: Vec<ArrayRef> = self.plan.of.expressions().iter().map(|e| e.evaluate(batch)?.into_array(n)).collect::<Result<_>>()?;
         match &mut self.fold {
             Fold::Each { rows, .. } => rows.push_back((at, args)),
+            Fold::Best(best) => best.places.extend(best.key.of_values(&one_nan(&args[0]))?),
             Fold::Exact(exact) => {
                 let (mut count, mut sum) = *exact.before.back().unwrap_or(&(0, 0));
                 let mut put = |v: Option<i128>| {
@@ -247,6 +301,11 @@ impl Frame {
             (self.from, self.to) = (group, group);
             match &mut self.fold {
                 Fold::Exact(exact) => exact.first = exact.before(group),
+                Fold::Best(best) => {
+                    best.stand.clear();
+                    best.places.drain(..(group - best.at) as usize); // (rows no frame of the group before took in)
+                    best.at = group;
+                }
                 Fold::Each { all, .. } => *all = None,
             }
         }
@@ -291,6 +350,13 @@ impl Frame {
                 exact.counts.push(b.0 - a.0);
                 exact.sums.push(b.1.wrapping_sub(a.1));
             }
+            Fold::Best(best) => {
+                best.take_in(to.max(best.at), slides);
+                while slides && best.stand.front().is_some_and(|(row, _)| *row < from) {
+                    best.stand.pop_front();
+                }
+                best.picks.push(best.stand.front().map(|(_, place)| *place as u64));
+            }
             Fold::Each { all, rows, said, out } => {
                 let moved = all.is_none() || (from, to) != (self.from, self.to);
                 let all = match all {
@@ -327,6 +393,10 @@ impl Frame {
                 exact.at = need;
                 finished(&self.plan.of, std::mem::take(&mut exact.counts), std::mem::take(&mut exact.sums))
             }
+            Fold::Best(best) => {
+                let least = best.key.of.options.descending;
+                Ok(placed(&best.of, best.picks.drain(..).map(|p| p.map(|p| if least { !p } else { p })))?)
+            }
             Fold::Each { rows, out, .. } => {
                 while rows.front().is_some_and(|(at, args)| at + args.first().map_or(0, |a| a.len() as u64) <= need) {
                     rows.pop_front();
@@ -341,6 +411,7 @@ impl Frame {
         let keys = self.keys.capacity() + self.edges.iter().flatten().map(Vec::capacity).sum::<usize>();
         keys * size_of::<i128>() + match &self.fold {
             Fold::Exact(exact) => exact.before.capacity() * size_of::<(i64, i128)>(),
+            Fold::Best(best) => best.places.capacity() * size_of::<i128>() + best.stand.capacity() * size_of::<(u64, i128)>(),
             Fold::Each { rows, .. } => rows.iter().flat_map(|(_, args)| args).map(crate::answer::values_size).sum(),
         }
     }

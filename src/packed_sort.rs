@@ -13,9 +13,11 @@
 //! held and the rest: it spills.
 
 use crate::optimize::execs_up;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use datafusion::arrow::array::{make_array, Array, ArrayData, ArrayRef, AsArray, BooleanBufferBuilder, RecordBatch};
+use datafusion::arrow::buffer::{Buffer, NullBuffer};
 use datafusion::arrow::compute::interleave_record_batch;
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Schema, SchemaRef};
+use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Result, Statistics};
@@ -262,6 +264,30 @@ pub(crate) fn places(t: &DataType) -> Option<Places> {
         },
         _ => return None,
     })
+}
+
+/// The values of type `t`, not a BOOLEAN, that `places` tells these of: its other way round.
+pub(crate) fn placed(t: &DataType, places: impl Iterator<Item = Option<u64>>) -> Result<ArrayRef, ArrowError> {
+    let (mut valid, mut values) = (BooleanBufferBuilder::new(0), Vec::<i64>::new());
+    for place in places {
+        valid.append(place.is_some());
+        let v = (place.unwrap_or(1 << 63) ^ (1 << 63)) as i64;
+        values.push(match t {
+            _ if t.is_unsigned_integer() => place.unwrap_or(0) as i64,
+            DataType::Float32 => (v as i32 ^ ((v as i32 >> 31) as u32 >> 1) as i32).into(),
+            DataType::Float64 => v ^ ((v >> 63) as u64 >> 1) as i64,
+            _ => v,
+        });
+    }
+    let bytes = match t.primitive_width() {
+        Some(1) => Buffer::from_vec(values.iter().map(|v| *v as i8).collect()),
+        Some(2) => Buffer::from_vec(values.iter().map(|v| *v as i16).collect()),
+        Some(4) => Buffer::from_vec(values.iter().map(|v| *v as i32).collect()),
+        Some(16) => Buffer::from_vec(values.iter().map(|v| i128::from(*v)).collect()),
+        _ => Buffer::from_vec(values),
+    };
+    let nulls = NullBuffer::new(valid.finish());
+    Ok(make_array(ArrayData::builder(t.clone()).len(nulls.len()).add_buffer(bytes).nulls(Some(nulls)).build()?))
 }
 
 /// One key: how its values' places are told, and what has been met of them.
@@ -639,6 +665,10 @@ mod tests {
         let ctx = SessionContext::new().task_ctx();
         let mut s: u64 = 0x2545_f491_4f6c_dd1d;
         for t in types {
+            let (keys, mut told) = (keys_of(&t, 500, &mut 0x9e37_79b9_7f4a_7c15), vec![]);
+            assert!(places(&t).unwrap()(&keys, &mut told));
+            let given = |(i, place)| keys.is_valid(i).then_some(place);
+            assert!(t == DataType::Boolean || placed(&t, told.into_iter().enumerate().map(given)).unwrap() == keys, "{t}: a place's value");
             let input = source(uneven(vec![("k", keys_of(&t, 5000, &mut s)), ("s", three(5000, &mut s))], &SIZES));
             for (descending, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
                 let by = [("k", opts(descending, nulls_first)), ("s", opts(!descending, !nulls_first))];
