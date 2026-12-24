@@ -182,6 +182,74 @@ DESCRIBE lt
 ----
 total integer YES NULL NULL NULL
 
+# What the table was declared with, as DuckDB's DESCRIBE says it: every column was said to take a NULL, with no key and no
+# default. A temporary table's too, and a materialized view's group, which may be NULL, stays one that may
+statement ok
+CREATE TABLE ld (id INT PRIMARY KEY, a VARCHAR(3) NOT NULL, b INT UNIQUE, c INT DEFAULT 5, d INT, e INT, UNIQUE (d, e))
+
+query TTTTTT
+DESCRIBE ld
+----
+id integer NO PRI NULL NULL
+a character varying(3) NO NULL NULL NULL
+b integer YES UNI NULL NULL
+c integer YES NULL 5 NULL
+d integer YES NULL NULL NULL
+e integer YES NULL NULL NULL
+
+statement ok
+CREATE TEMP TABLE ldt (id INT PRIMARY KEY, a INT NOT NULL)
+
+query TTTTTT
+DESCRIBE ldt
+----
+id integer NO PRI NULL NULL
+a integer NO NULL NULL NULL
+
+# (as the open transaction has the table, and not of a temporary view that takes its name)
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE ld ALTER COLUMN c SET DEFAULT 6
+
+statement ok
+ALTER TABLE ld ALTER COLUMN a DROP NOT NULL
+
+query TTTTTT
+DESCRIBE ld
+----
+id integer NO PRI NULL NULL
+a character varying(3) YES NULL NULL NULL
+b integer YES UNI NULL NULL
+c integer YES NULL 6 NULL
+d integer YES NULL NULL NULL
+e integer YES NULL NULL NULL
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TEMP VIEW ld AS SELECT total AS id, total AS c FROM lt
+
+query TTTTTT
+DESCRIBE ld
+----
+id integer YES NULL NULL NULL
+c integer YES NULL NULL NULL
+
+statement ok
+DROP VIEW ld
+
+statement ok
+CREATE MATERIALIZED VIEW ldv AS SELECT d, count(*) AS n FROM ld GROUP BY d
+
+query TTTTTT
+DESCRIBE ldv
+----
+d integer YES NULL NULL NULL
+n bigint YES NULL NULL NULL
+
 # DuckDB's `* LIKE`, `* ILIKE`, `* SIMILAR TO` and their NOT: the select's columns by name. Snowflake's `* ILIKE` was read
 # and ignored before (every column)
 statement ok
