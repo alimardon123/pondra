@@ -659,17 +659,48 @@ fn shared_args(a: &Aggregate) -> Result<Option<Vec<Expr>>> {
 /// An arithmetic expression of constants, the only ones `Constants` looks at.
 fn arithmetic(e: &Expr) -> bool {
     match e {
-        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply) && settled(&b.left) && settled(&b.right),
+        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply) && settled(&b.right) && settled(&b.left), // (a long sum's right side is the short one)
         Expr::Negative(x) => settled(x),
         _ => false,
     }
 }
 
-/// Whether the simplifier may find `e` a constant: it names no column, or picks among values (a CASE, a COALESCE).
+/// Whether the simplifier may find `e` a constant: it names no column, or picks among values by what may be known before a row is
+/// read. Most CASEs and COALESCEs ask each row (`asks`), and a sum of hundreds of them is looked at once for each `+`.
 fn settled(e: &Expr) -> bool {
-    let picks = &mut |e: &Expr| matches!(e, Expr::Case(_)) || matches!(e, Expr::ScalarFunction(f) if f.func.short_circuits());
+    let picks = &mut |e: &Expr| match e {
+        Expr::Case(c) => match (&c.expr, c.when_then_expr.first()) {
+            (Some(of), Some((value, _))) => !(column(of) && known(value)),
+            (None, Some((when, _))) => !asks(when),
+            _ => true,
+        },
+        Expr::ScalarFunction(f) if matches!(f.name(), "coalesce" | "nvl" | "ifnull") => !f.args.first().is_some_and(column),
+        Expr::ScalarFunction(f) => f.func.short_circuits(),
+        _ => false,
+    };
     !e.any_column_refs() || crate::optimize::any_in(e, picks)
 }
+
+/// Whether `when` compares a column with a value, or is an AND or an OR of such: true of one row and not of another.
+fn asks(when: &Expr) -> bool {
+    match when {
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::And | Operator::Or) => asks(&b.left) && asks(&b.right),
+        Expr::BinaryExpr(b) if matches!(b.op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq) => (column(&b.left) && known(&b.right)) || (known(&b.left) && column(&b.right)),
+        Expr::InList(l) => column(&l.expr) && !l.list.is_empty() && l.list.iter().all(known),
+        _ => false,
+    }
+}
+
+/// A column, as a cast may read it.
+fn column(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(c) => column(&c.expr),
+        _ => matches!(e, Expr::Column(_)),
+    }
+}
+
+/// A value written down, and no NULL.
+fn known(e: &Expr) -> bool { matches!(e, Expr::Literal(v, _) if !v.is_null()) }
 
 /// `e` as the call that refuses, where it is a constant's arithmetic past its type; None otherwise.
 pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
@@ -1238,6 +1269,34 @@ pub(crate) mod tests {
         let batches = crate::engine::sql(ctx, sql).await?.collect().await?;
         let text = |c: &dyn datafusion::arrow::array::Array, r| if c.is_null(r) { "NULL".to_string() } else { array_value_to_string(c, r).unwrap() };
         Ok(batches.iter().flat_map(|b| (0..b.num_rows()).map(move |r| b.columns().iter().map(|c| text(c.as_ref(), r)).collect::<Vec<_>>().join(","))).collect())
+    }
+
+    /// A CASE or a COALESCE that asks each row is no constant, and isn't simplified to see whether it is, once for each `+` of a
+    /// long sum; one whose answer may be known before a row is read is.
+    #[test]
+    fn only_what_may_be_a_constant_is_looked_at() {
+        use datafusion::arrow::datatypes::DataType;
+        use datafusion::common::ScalarValue;
+        use datafusion::functions::core::expr_fn::coalesce;
+        use datafusion::logical_expr::Expr;
+        use datafusion::prelude::{cast, col, in_list, lit, when};
+        let picks = |w: Expr| when(w, lit(1i64)).otherwise(col("b")).unwrap();
+        let null = || lit(ScalarValue::Int64(None));
+        for (e, may) in [
+            (picks(col("a").eq(lit(3i64))), false),
+            (picks(cast(col("a"), DataType::Int64).gt(lit(3i64)).and(lit(5i64).not_eq(col("b")))), false),
+            (picks(in_list(col("a"), vec![lit(3i64), lit(4i64)], false)), false),
+            (coalesce(vec![col("a"), lit(0i64)]), false),
+            (col("a"), false),
+            (picks(lit(true)), true),
+            (picks(col("a").is_null()), true), // (never so of a NOT NULL column)
+            (picks(col("a").eq(null())), true),
+            (coalesce(vec![null(), lit(5i64), col("a")]), true),
+            (lit(3i64), true),
+        ] {
+            assert_eq!(super::settled(&e), may, "{e}");
+            assert_eq!(super::arithmetic(&(e.clone() + lit(1i64))), may, "{e} + 1");
+        }
     }
 
     /// Past a whole number's range, `+`, `-`, `*` and a sum's answer refuse (22003), where DataFusion's wrapped round: in each node
