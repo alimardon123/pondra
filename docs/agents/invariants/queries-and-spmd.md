@@ -366,7 +366,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WHERE customer = 77`, with an ORDER BY of stored columns and a page, or its `count(*)`, is looked up in the held columns
    with no plan. A row counts only when no newer part of the table (a newer file, the log, a later row of the log) holds its
    key, whether that newer row meets the condition or not: a row moved to another customer, deleted or written again is gone from
-   the old one's. What isn't sure is a plan's: a column not held, a row filter, a cap on rows, a transaction that wrote the table
+   the old one's. What isn't sure is a plan's: files that took rows, or let them go, after the commit it reads as of, a column not held, a row filter, a cap on rows, a transaction that wrote the table
    or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
    what it did. `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
 584. **A join by key answers as of one commit** (`serve::joined`, ADR-122): a row found by its key, a list of keys or a parent, with
