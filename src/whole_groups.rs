@@ -2,7 +2,8 @@
 //! its PRIMARY KEY) to the GROUP BY, so that a SELECT may name it, and beside ROLLUP, CUBE or GROUPING SETS it adds it to every
 //! set: `GROUP BY id, ROLLUP (id, c)` never rolled `c` up, without a word (55.1, 12-22). Here the plain keys are written as
 //! one set of their own, `GROUPING SETS ((id)), ROLLUP (id, c)`, which means the same and has nothing added to it. And the
-//! planner reads a place, `GROUP BY 1`, only where it stands plain: inside a set each is written as the item it names.
+//! planner reads a place, `GROUP BY 1`, only where it stands plain: inside a set each is written as the item it names; and it
+//! refuses a key of several columns, `ROLLUP ((a, b), c)`, which is written as the sets it stands for.
 
 use crate::text;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -18,7 +19,8 @@ pub fn wanted(sql: &str) -> bool { text::has_word_ci(sql, &["rollup", "cube", "g
 
 fn sets(e: &Expr) -> bool { matches!(e, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)) }
 
-/// Each place (`GROUP BY ROLLUP (1, 2)`) of `stmt`'s GROUP BYs with sets written as the item it names; refused where it names none.
+/// Each place (`GROUP BY ROLLUP (1, 2)`) of `stmt`'s GROUP BYs with sets written as the item it names, refused where it names
+/// none, and each key of several columns as sets (`listed`).
 pub fn by_items(stmt: &mut Statement) -> Result<()> {
     let mut at = stmt;
     while let Statement::Explain(e) = at {
@@ -68,8 +70,23 @@ impl VisitorMut for Places {
                 };
             }
         }
+        by.iter_mut().for_each(listed);
         ControlFlow::Continue(())
     }
+}
+
+/// A ROLLUP or CUBE with a key of several columns, `ROLLUP ((a, b), c)`, which the planner refuses, as the sets it stands for.
+/// (One of twelve keys at most, Postgres's own limit for a CUBE; a longer one stays, and is refused.)
+fn listed(by: &mut Expr) {
+    let (Expr::Rollup(keys) | Expr::Cube(keys)) = &*by else { return };
+    if keys.len() > 12 || keys.iter().all(|k| k.len() == 1) {
+        return;
+    }
+    let of = |keep: &dyn Fn(usize) -> bool| keys.iter().enumerate().filter(|(i, _)| keep(*i)).flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>();
+    *by = Expr::GroupingSets(match by {
+        Expr::Rollup(_) => (0..=keys.len()).rev().map(|n| of(&|i| i < n)).collect(),
+        _ => (0..1_u32 << keys.len()).rev().map(|set| of(&|i| set >> i & 1 == 1)).collect(),
+    });
 }
 
 /// The place a key is: `1`, `(1)`.
@@ -175,7 +192,8 @@ mod tests {
     fn a_place_in_a_set_is_the_item_it_names() {
         for (sql, want) in [
             ("SELECT a + 1 AS n, b, count(*) FROM t GROUP BY ROLLUP (1, 2)", Ok("GROUP BY ROLLUP (a + 1, b)")),
-            ("SELECT a, b, count(*) FROM t GROUP BY CUBE ((1, 2), 1)", Ok("GROUP BY CUBE ((a, b), a)")),
+            ("SELECT a, b, c, count(*) FROM t GROUP BY ROLLUP ((1, 2), c)", Ok("GROUP BY GROUPING SETS ((a, b, c), (a, b), ())")),
+            ("SELECT a, b, c, count(*) FROM t GROUP BY CUBE ((a, b), 3)", Ok("GROUP BY GROUPING SETS ((a, b, c), (c), (a, b), ())")),
             ("SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS ((1), (2), ())", Ok("GROUP BY GROUPING SETS ((a), (b), ())")),
             ("SELECT a, b, c, count(*) FROM t GROUP BY 1, ROLLUP (2, c)", Ok("GROUP BY a, ROLLUP (b, c)")),
             ("SELECT 7, count(*) FROM t GROUP BY ROLLUP (1)", Ok("GROUP BY ROLLUP (((7)))")),

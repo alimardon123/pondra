@@ -70,13 +70,51 @@ fn of_rows(items: Vec<SelectItem>) -> Query {
     q
 }
 
+/// `keys` as the places of the items they name, or say again. None where one is no item.
+fn places<'a>(items: &[SelectItem], keys: impl Iterator<Item = &'a mut Expr>) -> Option<()> {
+    if items.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+        return None;
+    }
+    let named = |e: &Expr, i: &SelectItem| match (e, i) {
+        (Expr::Identifier(n), SelectItem::ExprWithAlias { alias, .. }) => ident(n) == ident(alias),
+        _ => false,
+    };
+    let is = |e: &Expr, i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. } if item == e);
+    for key in keys.filter(|k| !matches!(k, Expr::Value(_))) {
+        let at = items.iter().position(|i| named(key, i)).or_else(|| items.iter().position(|i| is(key, i)))?;
+        // (a struct's `unnest` is as many columns as it has fields)
+        if items[..at].iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) if crate::headings::unnests(e))) {
+            return None;
+        }
+        *key = Expr::value(Value::Number((at + 1).to_string(), false));
+    }
+    Some(())
+}
+
 /// Says `q`, a SELECT, in two where an item beside an `unnest` has a column's name. Its ORDER BY and LIMIT stay with its rows.
+/// A DISTINCT ON is said of the rows an `unnest` made, which no plan did (12-24), and its ORDER BY and LIMIT with it.
 fn split(q: &mut Query) -> bool {
     let SetExpr::Select(s) = &mut *q.body else { return false };
-    if !q.locks.is_empty() || s.into.is_some() || !beside(s) {
+    let on = matches!(s.distinct, Some(Distinct::On(_))) && s.projection.iter().any(|i| read(i).rows);
+    if !q.locks.is_empty() || s.into.is_some() || !(on || beside(s)) {
         return false;
     }
     let Some((inner, outer)) = parted(&s.projection) else { return false };
+    let mut above = (None, None, None, None);
+    if let (true, Some(Distinct::On(keys))) = (on, &s.distinct) {
+        let (mut keys, mut by) = (keys.clone(), q.order_by.clone());
+        let sorted = match &mut by {
+            Some(OrderBy { kind: OrderByKind::Expressions(keys), .. }) => places(&s.projection, keys.iter_mut().map(|k| &mut k.expr)),
+            Some(_) => None,
+            None => Some(()),
+        };
+        if places(&s.projection, keys.iter_mut()).and(sorted).is_none() {
+            return false; // (refused, as it was)
+        }
+        q.order_by = None;
+        s.distinct = None;
+        above = (Some(Distinct::On(keys)), by, q.limit_clause.take(), q.fetch.take());
+    }
     // (a key that names such an item, or says it again, reads the inner query's name for it)
     let renamed: Vec<(Expr, Ident, Ident)> = s.projection.iter().zip(&inner).filter_map(|(was, now)| match (was, now) {
         (SelectItem::ExprWithAlias { expr, alias }, SelectItem::ExprWithAlias { alias: new, .. }) if alias != new => Some((expr.clone(), alias.clone(), new.clone())),
@@ -89,9 +127,6 @@ fn split(q: &mut Query) -> bool {
             *e = Expr::Identifier(new.clone());
         }
     };
-    if let Some(Distinct::On(keys)) = &mut s.distinct {
-        keys.iter_mut().for_each(key);
-    }
     if let Some(OrderBy { kind: OrderByKind::Expressions(keys), .. }) = &mut q.order_by {
         keys.iter_mut().for_each(|k| key(&mut k.expr));
     }
@@ -102,6 +137,9 @@ fn split(q: &mut Query) -> bool {
             std::mem::swap(&mut rows.body, &mut q.body);
             (rows.order_by, rows.limit_clause, rows.fetch) = (q.order_by.take(), q.limit_clause.take(), q.fetch.take());
         }
+    }
+    if let (true, SetExpr::Select(o)) = (on, &mut *over.body) {
+        (o.distinct, q.order_by, q.limit_clause, q.fetch) = above;
     }
     q.body = over.body;
     true
@@ -258,6 +296,10 @@ mod tests {
                 "SELECT unnest(l) AS a, t AS t FROM h UNION ALL SELECT 1, 'x' ORDER BY 1",
                 "SELECT a, __pondra_beside_1 AS t FROM (SELECT unnest(l) AS a, t AS __pondra_beside_1 FROM h) AS __pondra_beside UNION ALL SELECT 1, 'x' ORDER BY 1",
             ),
+            (
+                "SELECT DISTINCT ON (x::INT) x::INT, unnest(l) AS n FROM h ORDER BY 1 DESC, n LIMIT 3",
+                "SELECT DISTINCT ON (1) __pondra_beside_0 AS x, n FROM (SELECT x::INT AS __pondra_beside_0, unnest(l) AS n FROM h) AS __pondra_beside ORDER BY 1 DESC, 2 LIMIT 3",
+            ),
         ] {
             assert_eq!(said(sql), want, "{sql}");
         }
@@ -267,6 +309,9 @@ mod tests {
             "SELECT unnest(string_to_array(t, ',')) AS x, 1::INT, 'a'::TEXT FROM h",
             "SELECT upper(t) AS t, x::INT FROM h",
             "SELECT (SELECT unnest(l) LIMIT 1), x::INT FROM h",
+            // (a key that is no item, or whose place nothing here can tell: refused as before)
+            "SELECT DISTINCT ON (g) unnest(l) FROM h ORDER BY g",
+            "SELECT DISTINCT ON (g) unnest(s), g FROM h",
             "SELECT *, upper(t) AS t, unnest(l), x, h.* FROM h", // (two places for a `*`: refused as before)
         ] {
             assert_eq!(said(sql), crate::parsed::once(sql).unwrap()[0].to_string(), "{sql}");
@@ -283,6 +328,7 @@ mod tests {
             (format!("SELECT * FROM (SELECT unnest(l) AS n, sum(x)::int AS s, max(t) AS t FROM {h} GROUP BY l ORDER BY sum(x)::int) q ORDER BY s, n"), "3|0|a, 1|2|b, 2|2|b"),
             (format!("SELECT unnest(l) AS n, (x > 1)::int, x FROM {h} ORDER BY n DESC LIMIT 2"), "3|0|0.4, 2|1|1.6"),
             (format!("SELECT DISTINCT unnest(l) > 0 AS p, length(t) AS t FROM {h}"), "true|1"),
+            (format!("SELECT DISTINCT ON (t) t, unnest(l) AS n FROM {h} ORDER BY t DESC, n DESC"), "b|2, a|3"),
             (format!("SELECT t || '!', n FROM (SELECT unnest(l) AS n, upper(t) AS t FROM {h}) q ORDER BY n"), "B!|1, B!|2, A!|3"),
             (format!("SELECT unnest(l) AS n, upper(t) AS t FROM {h} UNION ALL SELECT 9, 'z' ORDER BY t DESC, n"), "9|z, 1|B, 2|B, 3|A"),
             ("SELECT unnest({'a': 1, 'b': 2}), x::int, x + 1 AS y FROM (VALUES (1.6)) h(x)".to_string(), "1|2|2|2.6"),

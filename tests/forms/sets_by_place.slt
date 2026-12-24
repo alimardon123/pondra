@@ -85,3 +85,60 @@ SELECT count(*) FROM (SELECT b, max(c) FROM sp GROUP BY CUBE (1)) q
 
 statement ok
 DROP TABLE sp
+
+# ROLLUP and CUBE of a key of several columns.
+statement ok
+CREATE TABLE sp2 (a INT, b TEXT, c INT)
+
+statement ok
+INSERT INTO sp2 VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30), (2, NULL, 40), (NULL, 'y', 50)
+
+query ITIIII
+SELECT a, b, c, count(*), grouping(a), grouping(c) FROM sp2 GROUP BY ROLLUP ((a, b), c) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3 NULLS LAST, 4
+----
+1 x 10 1 0 0
+1 x NULL 1 0 1
+1 y 20 1 0 0
+1 y NULL 1 0 1
+2 x 30 1 0 0
+2 x NULL 1 0 1
+2 NULL 40 1 0 0
+2 NULL NULL 1 0 1
+NULL y 50 1 0 0
+NULL y NULL 1 0 1
+NULL NULL NULL 5 1 1
+
+query ITII
+SELECT a, b, c, sum(c) FROM sp2 GROUP BY CUBE ((1, 2), 3) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3 NULLS LAST, 4
+----
+1 x 10 10
+1 x NULL 10
+1 y 20 20
+1 y NULL 20
+2 x 30 30
+2 x NULL 30
+2 NULL 40 40
+2 NULL NULL 40
+NULL y 50 50
+NULL y NULL 50
+NULL NULL 10 10
+NULL NULL 20 20
+NULL NULL 30 30
+NULL NULL 40 40
+NULL NULL 50 50
+NULL NULL NULL 150
+
+query ITI
+SELECT a, b, count(*) FROM sp2 GROUP BY a, ROLLUP ((b, c)) ORDER BY 1 NULLS LAST, 2 NULLS LAST, 3
+----
+1 x 1
+1 y 1
+1 NULL 2
+2 x 1
+2 NULL 1
+2 NULL 2
+NULL y 1
+NULL NULL 1
+
+statement ok
+DROP TABLE sp2
