@@ -225,9 +225,9 @@ impl ExecutionPlan for ByBatchExec {
     fn metrics(&self) -> Option<MetricsSet> { Some(self.metrics.clone_inner()) }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let holds = self.kinds.iter().any(|k| matches!(k, Kind::Shift { .. } | Kind::Framed(_)));
-        let room = holds.then(|| Room::new(format!("WindowsByBatch[{p}]"), ctx.memory_pool(), false));
-        // (the sorts below merge fewer spilled runs at once, so a small pool holds them: `store::window_sorts`)
+        // (a `row_number()` alone holds a batch and takes part all the same: a sort alone in the pool fills it, and has no room
+        // left to merge what it spilled. The sorts below merge fewer spilled runs at once too: `store::window_sorts`)
+        let room = Room::new(format!("WindowsByBatch[{p}]"), ctx.memory_pool(), false);
         let input = self.win.input().execute(p, crate::store::window_sorts(ctx))?;
         let window = self.win.window_expr();
         let ties = self.kinds.iter().any(Kind::ties);
@@ -340,7 +340,7 @@ struct Run {
     tie_at: u64,
     ties: u64,
     done: bool,
-    room: Option<Room>,
+    room: Room,
     elapsed: Time,
     baseline: BaselineMetrics,
 }
@@ -379,11 +379,8 @@ impl Run {
             xs.push(x);
         }
         self.last = Some(last);
-        let bytes = self.room.as_mut().map_or(0, |room| {
-            let bytes = crate::answer::size(&batch);
-            room.came(bytes);
-            bytes
-        });
+        let bytes = crate::answer::size(&batch);
+        self.room.came(bytes);
         self.queued += bytes;
         self.queue.push_back(Pending { at: self.received, bytes, xs, starts, ties: ties_at, batch });
         self.received += n as u64;
@@ -487,10 +484,9 @@ impl Run {
 
     /// Counts what the queue, the lags' arrays and the frames hold (`Room`).
     fn reserve(&mut self) -> Result<()> {
-        let Some(room) = &mut self.room else { return Ok(()) };
         let queued = self.queue.front().map_or(self.received, |p| p.at);
         let slot = |s: &Slot| s.entries.iter().map(|k| k.bytes(queued)).sum::<usize>() + s.frame.as_ref().map_or(0, |f| f.size(queued));
-        room.hold(self.queued + self.slots.iter().map(slot).sum::<usize>())
+        self.room.hold(self.queued + self.slots.iter().map(slot).sum::<usize>())
     }
 }
 
