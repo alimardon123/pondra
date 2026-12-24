@@ -139,9 +139,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 187. **A key lookup isn't planned, on any door** (ADR-036 §6): `serve::point` recognises one (a
    literal or a parameter); Postgres answers it before anything else in `pg::run`, its `Describe`
    and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE or DELETE of a
-   keyed table is `txn::point_change`, in a transaction or not, for a writer who may read the whole table; a `FOR UPDATE` of one
-   key's row is `txn::locked_key`. One reader names the
-   key for all of them, `serve::key_of`, so a spelling it takes (`"t"."id" = 5`, `id IN (5)`, `$1::INTEGER`, `1=1`) is taken by a
+   keyed table, or one of a few keys, is `txn::point_change`, in a transaction or not, for a writer who may read the whole table; a
+   `FOR UPDATE` of one key's row is `txn::locked_key`. One reader names the key for all of them, `serve::asked_of`, with what else the
+   WHERE asks of its row (`deleted_at IS NULL`, `version = 3`: each is held against the row found), so a spelling it takes (`"t"."id" = 5`, `id IN (5)`, `$1::INTEGER`, `1=1`) is taken by a
    read and a write alike: a statement a Python, Ruby, Java or TypeScript library sends must stay among them
    (`one_keys_row_is_found_unplanned_however_its_table_is_named`). A read of several keys (`id IN (1, 2)`, `id = ANY($1)`) is one
    lookup of them all (`serve::found_many`, up to `serve::BATCH`), each key once and in their order. A lookup

@@ -874,9 +874,9 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
     let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
-    // (one key's row: no planning, ADR-036 §6)
+    // (one key's row, or a few keys': no planning, ADR-036 §6)
     let point = match crate::txn::point_change(&table, &stored, &stmt, scope) {
-        Some((key, set)) => crate::txn::change_one(lake, &table, &stored, &key, None, set, None).await?,
+        Some(c) => crate::txn::change_keys(lake, &table, &stored, &c, None, None).await?,
         None => None,
     };
     let insert = matches!(stmt, crate::write::Stmt::Insert(..) | crate::write::Stmt::InsertInto(..));

@@ -1,0 +1,342 @@
+# A row by its key, with more asked of it: that a column holds a value (a soft delete, a tenant), or an equal one (an optimistic
+# lock's version). Each as Postgres 16 answers it.
+
+statement ok
+CREATE TABLE km (id INT PRIMARY KEY, name TEXT, version INT, deleted_at TIMESTAMP, archived BOOLEAN, tenant UUID, note VARCHAR(20))
+
+statement ok
+INSERT INTO km VALUES (1, 'one', 1, NULL, false, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'n'), (2, 'two', 2, '2026-01-02 03:04:05', true, NULL, NULL), (3, 'three', NULL, NULL, NULL, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', 'O''B'), (4, '4', 4, NULL, false, NULL, '')
+
+query T
+SELECT name FROM km WHERE id = 1 AND deleted_at IS NULL
+----
+one
+
+query T
+SELECT name FROM km WHERE id = 2 AND deleted_at IS NULL
+----
+
+query T
+SELECT "km"."name" FROM "km" WHERE "km"."deleted_at" IS NOT NULL AND "km"."id" = 2 LIMIT 1
+----
+two
+
+query T
+SELECT name FROM km WHERE id = 9 AND deleted_at IS NULL
+----
+
+query IT rowsort
+SELECT id, name FROM km WHERE id IN (1, 2, 3, 9) AND deleted_at IS NULL
+----
+1 one
+3 three
+
+query I
+SELECT id FROM km WHERE id = 1 AND version = 1
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 1 AND version = 2
+----
+
+query I
+SELECT id FROM km WHERE id = 3 AND version = 3
+----
+
+query I rowsort
+SELECT id FROM km WHERE id IN (1, 2, 4) AND version IN (1, '4', 7)
+----
+1
+4
+
+query I
+SELECT id FROM km WHERE id = 1 AND version IN (1) AND name = 'one' AND deleted_at IS NULL AND note = 'n'
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 1 AND name = 'One'
+----
+
+query I
+SELECT id FROM km WHERE id = 3 AND note = 'O''B'
+----
+3
+
+query I
+SELECT id FROM km WHERE id = 4 AND note = ''
+----
+4
+
+query I
+SELECT id FROM km WHERE id = 4 AND name = '4'
+----
+4
+
+statement error 22P02
+SELECT id FROM km WHERE id = 4 AND version = 'x'
+
+# booleans, as each library writes them
+query I
+SELECT id FROM km WHERE id = 1 AND NOT archived
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 2 AND archived
+----
+2
+
+query I
+SELECT id FROM km WHERE id = 1 AND archived = false
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 1 AND archived IS FALSE
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 3 AND NOT archived
+----
+
+query I
+SELECT id FROM km WHERE id = 3 AND archived IS TRUE
+----
+
+query I
+SELECT id FROM km WHERE id = 3 AND archived IS NULL
+----
+3
+
+query I rowsort
+SELECT id FROM km WHERE id IN (1, 2, 3, 4) AND "km"."archived" = FALSE
+----
+1
+4
+
+# a uuid however it is written
+query I
+SELECT id FROM km WHERE id = 1 AND tenant = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 1 AND tenant = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12'
+----
+
+# what SQL alone works out, beside a key
+query I
+SELECT id FROM km WHERE id = 1 AND (version = 1 OR version IS NULL)
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 2 AND version > 1
+----
+2
+
+query I
+SELECT id FROM km WHERE id = 1 AND version = NULL
+----
+
+query I
+SELECT id FROM km WHERE id = 1 AND version = id
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 1 AND id IS NOT NULL
+----
+1
+
+query I
+SELECT id FROM km WHERE id = 1 AND id = 2
+----
+
+statement error 42703
+SELECT id FROM km WHERE id = 1 AND missing IS NULL
+
+# is there such a row
+query I
+SELECT 1 AS one FROM "km" WHERE "km"."deleted_at" IS NULL AND "km"."id" = 1 LIMIT 1
+----
+1
+
+query I
+SELECT 1 AS one FROM "km" WHERE "km"."deleted_at" IS NULL AND "km"."id" = 2 LIMIT 1
+----
+
+# an optimistic lock: the row changes once
+statement count 1
+UPDATE km SET name = 'uno', version = 2 WHERE id = 1 AND version = 1
+
+statement count 0
+UPDATE km SET name = 'eins', version = 2 WHERE id = 1 AND version = 1
+
+query TI
+UPDATE km SET version = version + 1 WHERE id = 1 AND version = 2 AND deleted_at IS NULL RETURNING name, version
+----
+uno 3
+
+statement count 0
+UPDATE km SET name = 'x' WHERE id = 2 AND deleted_at IS NULL
+
+statement count 1
+UPDATE km SET deleted_at = '2026-05-06 07:08:09' WHERE id = 3 AND deleted_at IS NULL
+
+statement count 0
+UPDATE km SET deleted_at = '2027-05-06 07:08:09' WHERE id = 3 AND deleted_at IS NULL
+
+statement count 0
+DELETE FROM km WHERE id = 1 AND version = 1
+
+statement count 1
+DELETE FROM km WHERE id = 1 AND version = 3
+
+query ITI rowsort
+SELECT id, name, extract(year FROM deleted_at) + 0 FROM km
+----
+2 two 2026
+3 three 2026
+4 4 NULL
+
+# a few keys changed at once
+statement count 2
+UPDATE km SET version = COALESCE(version, 0) + id WHERE id IN (2, 3, 99, 2)
+
+statement count 1
+UPDATE km SET name = upper(name) || '!' WHERE id IN (2, 4) AND archived
+
+query ITI rowsort
+SELECT id, name, version FROM km
+----
+2 TWO! 4
+3 three 3
+4 4 4
+
+query IT rowsort
+UPDATE km SET note = name WHERE id IN (3, 4) RETURNING id, note
+----
+3 three
+4 4
+
+statement count 0
+UPDATE km SET note = 'z' WHERE id IN (98, 99)
+
+statement error 22012
+UPDATE km SET version = 1 / (id - 3) WHERE id IN (2, 3)
+
+statement error 22001
+UPDATE km SET note = 'a text of more than twenty characters' WHERE id IN (2, 3)
+
+statement count 2
+DELETE FROM km WHERE id IN (2, 4, 98)
+
+query I
+SELECT id FROM km
+----
+3
+
+# in a transaction: its own rows, and what they hold now
+statement ok
+INSERT INTO km (id, name, version) VALUES (10, 'ten', 1), (11, 'eleven', 1), (12, 'twelve', 1)
+
+statement ok
+BEGIN
+
+statement count 1
+UPDATE km SET version = 2 WHERE id = 10 AND version = 1
+
+query I
+SELECT id FROM km WHERE id = 10 AND version = 1
+----
+
+query I
+SELECT id FROM km WHERE id = 10 AND version = 2
+----
+10
+
+statement count 0
+UPDATE km SET version = 3 WHERE id = 10 AND version = 1
+
+query I
+SELECT id FROM km WHERE id = 10 AND version = 1 FOR UPDATE
+----
+
+query II
+SELECT id, version FROM km WHERE id = 10 AND version = 2 AND deleted_at IS NULL FOR UPDATE
+----
+10 2
+
+statement count 3
+UPDATE km SET version = version * 10 WHERE id IN (10, 11, 12) AND deleted_at IS NULL
+
+statement count 1
+DELETE FROM km WHERE id IN (11, 12) AND version = 10 AND name = 'eleven'
+
+query II rowsort
+SELECT id, version FROM km WHERE id IN (10, 11, 12) AND version IS NOT NULL
+----
+10 20
+12 10
+
+statement count 2
+DELETE FROM km WHERE id IN (10, 11, 12)
+
+query I rowsort
+SELECT id FROM km WHERE id IN (3, 10, 11, 12) AND deleted_at IS NULL
+----
+
+statement ok
+ROLLBACK
+
+query II rowsort
+SELECT id, version FROM km WHERE id IN (10, 11, 12) AND deleted_at IS NULL
+----
+10 1
+11 1
+12 1
+
+# a key of two columns, and a column an ALTER added
+statement ok
+CREATE TABLE k2m (a INT, b TEXT, v INT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO k2m VALUES (1, 'x', 10), (1, 'y', 11), (2, 'x', 20)
+
+statement ok
+ALTER TABLE k2m ADD COLUMN state TEXT DEFAULT 'new'
+
+statement ok
+INSERT INTO k2m VALUES (2, 'y', 21, 'old')
+
+query II rowsort
+SELECT a, v FROM k2m WHERE a IN (1, 2) AND b = 'y' AND state = 'new'
+----
+1 11
+
+query II rowsort
+SELECT a, v FROM k2m WHERE a IN (1, 2) AND b IN ('x', 'y') AND state IS NOT NULL AND v IN (10, 21)
+----
+1 10
+2 21
+
+statement count 3
+UPDATE k2m SET v = v + 1 WHERE a IN (1, 2) AND b IN ('x', 'y') AND state = 'new'
+
+query ITI rowsort
+SELECT a, b, v FROM k2m
+----
+1 x 11
+1 y 12
+2 x 21
+2 y 21
+
+statement ok
+DROP TABLE k2m
+
+statement ok
+DROP TABLE km
