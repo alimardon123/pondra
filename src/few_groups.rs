@@ -384,6 +384,12 @@ impl Rest {
         let properties = PlanProperties::new(same, datafusion::physical_plan::Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
         Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: Arc::new(properties) })
     }
+
+    /// `plan`, reading `rows` in the place of the input it has: for one run of one of its partitions.
+    pub(crate) fn under(plan: &Arc<dyn ExecutionPlan>, rows: SendableRecordBatchStream) -> Result<Arc<dyn ExecutionPlan>> {
+        let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: plan.children()[0].properties().clone() });
+        plan.clone().replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))
+    }
 }
 
 impl std::fmt::Debug for Rest {
@@ -517,8 +523,7 @@ impl Runs for Few {
                     drop(run);
                     let left = if took { None } else { Some(Ok(batch)) };
                     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(input.schema(), futures::stream::iter(left).chain(input)));
-                    let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: shown.children()[0].properties().clone() });
-                    let agg = shown.replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?;
+                    let agg = Rest::under(&shown, rows)?;
                     handed_to.lock().unwrap().push(agg.clone());
                     let rest = agg.execute(partition, ctx)?;
                     return Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(head.into_iter().map(Ok)).chain(rest).boxed());

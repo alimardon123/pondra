@@ -8,19 +8,62 @@
 //! own, the first grouping lets rows through as they are, as any partial aggregate does.
 //!
 //! `few_groups::FewGroups` takes both in its walk; to all that looks at a plan it stays the partial aggregate it was (`shown`).
-use crate::shown::{in_place, Runs};
+use crate::few_groups::Rest;
+use crate::shown::Runs;
+use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{Result, ScalarValue};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Aggregate;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, InputOrderMode};
-use std::sync::Arc;
+use futures::{future, stream, StreamExt, TryStreamExt};
+use std::sync::{Arc, Mutex};
 
 /// How `plan` runs where it is a partial aggregate of such sets; None for any other plan.
-pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { in_place(once, plan) }
+pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(once(plan)?.map(|sets| Arc::new(Once { sets, ran: Default::default() }) as _)) }
 
+/// Such an aggregate run as `sets`: the groups by all the keys, grouped by each of the sets.
+#[derive(Debug)]
+struct Once {
+    sets: Arc<dyn ExecutionPlan>,
+    /// The aggregate each partition ran, for what it did.
+    ran: Arc<Mutex<Vec<Arc<dyn ExecutionPlan>>>>,
+}
+
+impl Runs for Once {
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { of(plan) }
+
+    /// A partition of no rows is `shown`'s own: the set of no keys has a row there too (`count(*)` 0), which DataFusion makes only
+    /// in an aggregate that reads rows, not one that reads states.
+    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let mut groups = self.sets.children()[0].execute(partition, Arc::clone(&ctx))?.try_filter(|b| future::ready(b.num_rows() > 0)).fuse();
+        let (sets, shown, schema, ran) = (Arc::clone(&self.sets), Arc::clone(shown), shown.schema(), Arc::clone(&self.ran));
+        let out = stream::once(async move {
+            let (plan, first): (_, Option<RecordBatch>) = match groups.try_next().await? {
+                Some(first) => (sets, Some(first)),
+                None => (shown, None),
+            };
+            let rows = RecordBatchStreamAdapter::new(plan.children()[0].schema(), stream::iter(first.map(Ok)).chain(groups));
+            let plan = Rest::under(&plan, Box::pin(rows))?;
+            ran.lock().unwrap().push(Arc::clone(&plan));
+            plan.execute(partition, ctx)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out.try_flatten())))
+    }
+
+    fn metrics(&self) -> Option<MetricsSet> {
+        let mut all = MetricsSet::new();
+        self.ran.lock().unwrap().iter().filter_map(|plan| plan.metrics()).for_each(|m| m.iter().for_each(|m| all.push(Arc::clone(m))));
+        Some(all)
+    }
+}
+
+/// The partial aggregate `plan` over groups by all its keys.
 fn once(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(a) = plan.downcast_ref::<AggregateExec>() else { return Ok(None) };
     let sets = a.group_expr();
