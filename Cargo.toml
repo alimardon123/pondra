@@ -121,6 +121,7 @@ bytes.workspace = true
 uuid.workspace = true
 clap = { version = "4", features = ["derive", "string"], optional = true } # (`string`: flags named at run time, from the settings table)
 futures.workspace = true
+hashbrown = { version = "0.17", default-features = false } # (a hash table whose entries a set updates in place: `one_set.rs`; already built for datafusion)
 async-trait.workspace = true
 lru.workspace = true
 unicode-segmentation = "1.13" # (graphemes, `duck_names.rs`: already built for comfy-table's column widths)

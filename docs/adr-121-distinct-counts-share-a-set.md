@@ -19,7 +19,8 @@ What stays as it was, and why:
 
 - **No GROUP BY:** a set for each count takes 5 to 9 bytes a slot there, so two counts, one of them selective, are smaller apart.
 - **An `x` that isn't a plain column:** without the rule it is worked out only where the FILTER keeps the row, so `count(DISTINCT 100 / x) FILTER (WHERE x > 0)`
-  must not become an argument of every row. For the same reason a FILTER that can fail stays a FILTER (`undecided::may_fail`).
+  must not become an argument of every row. (Where several counts have one such `x`, an earlier rule has made it a column, worked out where one of their
+  FILTERs holds, and they share.) For the same reason a FILTER that can fail stays a FILTER (`undecided::may_fail`).
 - **Text, floats, decimals, 8 and 16-bit integers:** the set holds 64-bit values.
 
 Two things that are easy to get wrong:

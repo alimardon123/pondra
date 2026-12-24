@@ -4,7 +4,7 @@
 //! from the partial step to the final one. Here one set holds each (group, value) once, with a word of bits: bit i says that
 //! filter i's rows have had that value in that group. `CountsBy` is the aggregate, and `OneSet` the rule that writes it.
 
-use crate::hashes::mix;
+use crate::hashes::fold;
 use crate::hll::{filter_to_nulls, for_counted};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, StructArray, UInt32Array};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
@@ -22,6 +22,7 @@ use datafusion::logical_expr::{
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::functions::core::expr_fn::get_field;
+use hashbrown::hash_table::{Entry, HashTable};
 use std::hash::{BuildHasher, RandomState};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -98,112 +99,123 @@ fn row_words(values: &[ArrayRef], opt_filter: Option<&BooleanArray>, out: &mut V
     for (i, f) in values[1..].iter().enumerate() {
         // (no branch on the filter: a filter that keeps every other row would be guessed wrong every other row)
         let on = filter_to_nulls(f.as_boolean());
-        for_counted!(rows, live.as_ref(), row => out[row] |= (on.is_valid(row) as u32) << i);
+        for_counted!(rows, live.as_ref(), row => { out[row] |= (on.is_valid(row) as u32) << i });
     }
 }
 
-/// One value of one group, and the filters that kept it there. `bits` 0 marks an empty slot, so a stored value keeps at
-/// least one bit.
-#[derive(Clone, Copy, Default, Debug)]
-struct Slot {
-    value: i64,
-    group: u32,
-    bits: u32,
+/// A slot's tag: its group, above the word of the filters that kept its value there (a bit each). 32 bits hold both for a few
+/// filters of any usual number of groups (268 million of four); 64 always do.
+trait Tag: Copy + Into<u64> {
+    fn of(tag: u64) -> Self;
 }
 
-/// The set of (group, value) pairs: open addressing with linear probing, kept at most three-quarters full, its slot count a
-/// power of two (or none, while it is empty). Its seed is its own (`Default`).
-#[derive(Debug)]
-struct Table {
-    slots: Vec<Slot>,
-    len: usize,
+impl Tag for u32 {
+    fn of(tag: u64) -> u32 { tag as u32 } // (`Table::fits` says that none is cut)
+}
+
+impl Tag for u64 {
+    fn of(tag: u64) -> u64 { tag }
+}
+
+/// One value of one group: 12 bytes, or 16 where its tag takes 64 bits.
+#[derive(Clone, Copy)]
+#[repr(C, packed(4))]
+struct Slot<T> {
+    value: i64,
+    tag: T,
+}
+
+impl<T: Tag> Slot<T> {
+    fn tag(&self) -> u64 {
+        let tag = self.tag; // (a copy: the field may lie at any multiple of 4 bytes)
+        tag.into()
+    }
+}
+
+/// The set of (group, value) pairs. A hashbrown table, as the set of one plain distinct count is: a table of our own that looks
+/// at a slot at a time took over twice as long for a new value, since each look waits for the memory the one before it asked for.
+struct Set<T> {
+    slots: HashTable<Slot<T>>,
+    filters: usize,
+    /// Its own: a final step adds a partial step's values in the order of that table's slots, which with one seed for both is
+    /// the order of its own, and they would crowd its first slots.
     seed: u64,
 }
 
-/// A seed of its own, drawn fresh: `RandomState` gives each call new keys.
-fn fresh_seed() -> u64 {
-    RandomState::new().hash_one(0u8)
+impl<T: Tag> Set<T> {
+    /// An empty set of `filters` FILTERs with room for `n` values.
+    fn with_room(filters: usize, n: usize) -> Self { Set { slots: HashTable::with_capacity(n), filters, seed: RandomState::new().hash_one(0u8) } }
+
+    /// Adds rows of (value, group, word): the filters of the word kept that value in that group. A word of 0 is no filter's row:
+    /// nothing is stored.
+    fn add(&mut self, rows: impl Iterator<Item = (i64, u32, u32)>) {
+        let (filters, seed) = (self.filters, self.seed);
+        let hash = |value: i64, group: u64| fold(value as u64 ^ seed, (group.wrapping_mul(GROUP_MUL) ^ seed.rotate_left(32)) | 1);
+        let group_of = |s: &Slot<T>| s.tag() >> filters;
+        for (value, group, word) in rows.filter(|r| r.2 != 0) {
+            let group = u64::from(group);
+            let same = |s: &Slot<T>| group_of(s) == group && { s.value } == value;
+            match self.slots.entry(hash(value, group), same, |s| hash(s.value, group_of(s))) {
+                Entry::Vacant(free) => _ = free.insert(Slot { value, tag: T::of(group << filters | u64::from(word)) }),
+                Entry::Occupied(held) => {
+                    let held = held.into_mut();
+                    held.tag = T::of(held.tag() | u64::from(word));
+                }
+            }
+        }
+    }
+
+    /// Its (value, group, word)s.
+    fn rows(&self) -> impl Iterator<Item = (i64, u32, u32)> + '_ {
+        let filters = self.filters;
+        self.slots.iter().map(move |s| {
+            let tag = s.tag();
+            (s.value, (tag >> filters) as u32, (tag & ((1 << filters) - 1)) as u32)
+        })
+    }
 }
 
-impl Default for Table {
-    /// Each table has a seed of its own. A final step adds a partial step's values in the order of that partial table's slots,
-    /// which is the order of their hashes. With one seed for every table, a partial's values would all land in the first slots
-    /// of the final table, and merging would be quadratic: simulated at 16,000 values, 890 probes a value with one seed, 2.7
-    /// with a seed each.
-    fn default() -> Self {
-        Table { slots: Vec::new(), len: 0, seed: fresh_seed() }
-    }
+/// A set in its narrowest slots.
+enum Table {
+    Narrow(Set<u32>),
+    Wide(Set<u64>),
+}
+
+/// `$set`'s set, whichever its slots, as `$s` in `$do`.
+macro_rules! of_either {
+    ($set:expr, $s:ident => $do:expr) => {
+        match $set {
+            Table::Narrow($s) => $do,
+            Table::Wide($s) => $do,
+        }
+    };
+}
+
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} values", of_either!(self, s => s.slots.len())) }
 }
 
 impl Table {
-    /// An empty table with room for `n` values at once: it never grows while they go in.
-    fn with_room(n: usize) -> Table {
-        let mut cap = 16;
-        while n * 4 > cap * 3 {
-            cap *= 2;
+    /// Whether 32 bits hold every tag of `groups` groups.
+    fn fits(filters: usize, groups: usize) -> bool { (groups as u64) << filters <= 1 << 32 }
+
+    /// An empty set for `groups` groups and `filters` FILTERs, with room for `n` values.
+    fn with_room(filters: usize, groups: usize, n: usize) -> Table {
+        match Table::fits(filters, groups) {
+            true => Table::Narrow(Set::with_room(filters, n)),
+            false => Table::Wide(Set::with_room(filters, n)),
         }
-        Table { slots: vec![Slot::default(); cap], len: 0, seed: fresh_seed() }
     }
 
-    /// The hash of a (group, value) under this table's seed.
-    fn hash(&self, group: u32, value: i64) -> u64 {
-        mix(value as u64 ^ self.seed ^ (group as u64).wrapping_mul(GROUP_MUL))
-    }
-
-    /// The slot a hash starts its probe at: its top bits, for the table's power-of-two size.
-    fn home(&self, hash: u64) -> usize {
-        (hash >> (64 - self.slots.len().trailing_zeros())) as usize
-    }
-
-    /// The index of (group, value)'s slot if it holds it, else the empty slot it would take. Never called on a table with no
-    /// slots; the table keeps an empty slot, as it is at most three-quarters full.
-    fn find(&self, group: u32, value: i64) -> (usize, bool) {
-        let mask = self.slots.len() - 1;
-        let mut i = self.home(self.hash(group, value));
-        loop {
-            let s = self.slots[i];
-            if s.bits == 0 {
-                return (i, false);
+    /// The set, grown to `groups` groups: in wide slots from where narrow ones can't tell them apart.
+    fn grown(&mut self, groups: usize) {
+        if let Table::Narrow(old) = self {
+            if !Table::fits(old.filters, groups) {
+                let mut wide = Set::with_room(old.filters, old.slots.len());
+                wide.add(old.rows());
+                *self = Table::Wide(wide);
             }
-            if s.group == group && s.value == value {
-                return (i, true);
-            }
-            i = (i + 1) & mask;
         }
-    }
-
-    /// Adds `bits` to (group, value): the filters that kept that value in that group. Grows first, so a probe always meets an
-    /// empty slot. A word of 0 is no filter's row: nothing is stored.
-    fn add(&mut self, group: u32, value: i64, bits: u32) {
-        if bits == 0 {
-            return;
-        }
-        if (self.len + 1) * 4 > self.slots.len() * 3 {
-            self.grow();
-        }
-        let (i, found) = self.find(group, value);
-        if found {
-            self.slots[i].bits |= bits;
-        } else {
-            self.slots[i] = Slot { value, group, bits };
-            self.len += 1;
-        }
-    }
-
-    /// Doubles the slots (16 at least). Each full slot goes to the first empty slot from its place; every key differs, so none
-    /// is merged.
-    fn grow(&mut self) {
-        let size = (self.slots.len() * 2).max(16);
-        let old = std::mem::replace(&mut self.slots, vec![Slot::default(); size]);
-        for s in old.into_iter().filter(|s| s.bits != 0) {
-            let (i, _) = self.find(s.group, s.value);
-            self.slots[i] = s;
-        }
-    }
-
-    /// The values held, each with its group and bits, in slot order.
-    fn iter(&self) -> impl Iterator<Item = &Slot> + '_ {
-        self.slots.iter().filter(|s| s.bits != 0)
     }
 }
 
@@ -246,19 +258,25 @@ fn lists(sizes: &[usize], values: Vec<i64>, words: Vec<u32>) -> Result<Vec<Array
 /// Each group's count of the values each filter kept there, `take` groups by `filters`, in one pass over the set.
 fn bit_counts(old: &Table, take: usize, filters: usize) -> Vec<i64> {
     let mut counts = vec![0i64; take * filters];
-    for s in old.iter().filter(|s| (s.group as usize) < take) {
-        for i in 0..filters {
-            if ((s.bits >> i) & 1) == 1 {
-                counts[s.group as usize * filters + i] += 1;
-            }
+    of_either!(old, s => for (_, group, word) in s.rows().filter(|r| (r.1 as usize) < take) {
+        for (i, count) in counts[group as usize * filters..][..filters].iter_mut().enumerate() {
+            *count += i64::from((word >> i) & 1);
         }
-    }
+    });
     counts
 }
 
 impl Counts {
     fn new(filters: usize) -> Self {
-        Counts { filters, groups: 0, seen: Table::default(), words: Vec::new() }
+        Counts { filters, groups: 0, seen: Table::with_room(filters, 0, 0), words: Vec::new() }
+    }
+
+    /// The set's groups are now `total`.
+    fn grown(&mut self, total: usize) -> Result<()> {
+        check_total(total)?;
+        self.groups = total;
+        self.seen.grown(total);
+        Ok(())
     }
 
     /// The groups `emit_to` takes (the first `n` of them, or all), with the set they were in. What stays moves down by the
@@ -269,29 +287,27 @@ impl Counts {
             EmitTo::All => self.groups,
             EmitTo::First(n) => n.min(self.groups),
         };
-        let old = std::mem::take(&mut self.seen);
-        if let EmitTo::First(_) = emit_to {
-            let stay = || old.iter().filter(|s| (s.group as usize) >= take);
-            let mut kept = Table::with_room(stay().count());
-            for s in stay() {
-                kept.add(s.group - take as u32, s.value, s.bits);
-            }
-            self.seen = kept;
-        }
         self.groups -= take;
-        (take, old)
+        let kept = of_either!(&self.seen, s => {
+            let stay = || s.rows().filter(move |r| (r.1 as usize) >= take).map(move |(value, group, word)| (value, group - take as u32, word));
+            let n = if self.groups == 0 { 0 } else { stay().count() };
+            let mut kept = Table::with_room(self.filters, self.groups, n);
+            if n > 0 {
+                of_either!(&mut kept, k => k.add(stay()));
+            }
+            kept
+        });
+        (take, std::mem::replace(&mut self.seen, kept))
     }
 }
 
 impl GroupsAccumulator for Counts {
     fn update_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], opt_filter: Option<&BooleanArray>, total_num_groups: usize) -> Result<()> {
-        check_total(total_num_groups)?;
-        self.groups = total_num_groups;
+        self.grown(total_num_groups)?;
         row_words(values, opt_filter, &mut self.words);
         let xs = as_i64(&values[0])?;
-        for (row, (&g, &w)) in group_indices.iter().zip(&self.words).enumerate() {
-            self.seen.add(g as u32, xs.value(row), w);
-        }
+        let rows = xs.values().iter().zip(group_indices).zip(&self.words).map(|((&x, &g), &w)| (x, g as u32, w));
+        of_either!(&mut self.seen, s => s.add(rows));
         Ok(())
     }
 
@@ -310,9 +326,7 @@ impl GroupsAccumulator for Counts {
         let (take, old) = self.take_groups(emit_to);
         let mut sizes = vec![0usize; take];
         // (how many values each group has, then the values and their words laid out group by group)
-        for s in old.iter().filter(|s| (s.group as usize) < take) {
-            sizes[s.group as usize] += 1;
-        }
+        of_either!(&old, s => s.rows().filter(|r| (r.1 as usize) < take).for_each(|r| sizes[r.1 as usize] += 1));
         // (each group's run starts where the one before it ends; the second pass places each value at its group's cursor)
         let mut next: Vec<usize> = sizes
             .iter()
@@ -324,31 +338,26 @@ impl GroupsAccumulator for Counts {
             .collect();
         let total: usize = sizes.iter().sum();
         let (mut values, mut words) = (vec![0i64; total], vec![0u32; total]);
-        for s in old.iter().filter(|s| (s.group as usize) < take) {
-            let g = s.group as usize;
-            values[next[g]] = s.value;
-            words[next[g]] = s.bits;
-            next[g] += 1;
-        }
+        of_either!(&old, s => for (value, group, word) in s.rows().filter(|r| (r.1 as usize) < take) {
+            let at = &mut next[group as usize];
+            (values[*at], words[*at]) = (value, word);
+            *at += 1;
+        });
         lists(&sizes, values, words)
     }
 
     fn merge_batch(&mut self, values: &[ArrayRef], group_indices: &[usize], total_num_groups: usize) -> Result<()> {
-        check_total(total_num_groups)?;
-        self.groups = total_num_groups;
+        self.grown(total_num_groups)?;
         // (each list is read by its own array's offsets: a state may be a slice, whose values are the whole array's)
         let (keys, words) = (values[0].as_list::<i32>(), values[1].as_list::<i32>());
-        let (xs, ws) = (keys.values().as_primitive::<Int64Type>(), words.values().as_primitive::<UInt32Type>());
+        let (xs, ws) = (keys.values().as_primitive::<Int64Type>().values(), words.values().as_primitive::<UInt32Type>().values());
         let (ko, wo) = (keys.value_offsets(), words.value_offsets());
         for (row, &g) in group_indices.iter().enumerate() {
             if keys.is_null(row) {
                 continue;
             }
-            let (k0, k1) = (ko[row] as usize, ko[row + 1] as usize);
-            let (w0, w1) = (wo[row] as usize, wo[row + 1] as usize);
-            for (x, w) in (k0..k1).zip(w0..w1) {
-                self.seen.add(g as u32, xs.value(x), ws.value(w));
-            }
+            let (xs, ws) = (&xs[ko[row] as usize..ko[row + 1] as usize], &ws[wo[row] as usize..wo[row + 1] as usize]);
+            of_either!(&mut self.seen, s => s.add(xs.iter().zip(ws).map(|(&x, &w)| (x, g as u32, w))));
         }
         Ok(())
     }
@@ -370,7 +379,7 @@ impl GroupsAccumulator for Counts {
     }
 
     fn size(&self) -> usize {
-        self.seen.slots.capacity() * size_of::<Slot>() + self.words.capacity() * size_of::<u32>() + self.groups * self.filters * size_of::<i64>()
+        of_either!(&self.seen, s => s.slots.allocation_size()) + self.words.capacity() * size_of::<u32>() + self.groups * self.filters * size_of::<i64>()
     }
 }
 
@@ -843,28 +852,46 @@ mod tests {
         Ok(())
     }
 
-    /// A merge of 100,000 values of one group stays quick: each value stands within a few slots of its own place, so the
-    /// slots they stand from their places, added up, are under 10 a value.
+    /// 30 filters leave a narrow slot 2 bits for its group: a fifth group moves the set to wide slots, with what it held, and so
+    /// does a set that starts with more. Of 4 filters, 268 million groups are held in narrow ones.
     #[test]
-    fn a_merge_stays_quick() -> anyhow::Result<()> {
+    fn a_set_goes_to_wide_slots_before_two_groups_look_alike() -> anyhow::Result<()> {
+        assert_eq!([(30, 4), (30, 5), (32, 1), (4, 1 << 28), (4, (1 << 28) + 1)].map(|(f, g)| Table::fits(f, g)), [true, false, true, true, false]);
+        assert_eq!((size_of::<Slot<u32>>(), size_of::<Slot<u64>>()), (12, 16));
+        let mut x = 0x9E37_79B9_7F4A_7C15;
+        let mut wide = |groups: usize| {
+            let mut b = batch(&mut x, 500, groups, true, true);
+            for _ in 3..30 {
+                b.values.push(Arc::new(BooleanArray::from_iter((0..500).map(|_| Some(xorshift(&mut x) % 9 == 0)))));
+            }
+            b
+        };
+        let (mut c, mut model) = (Counts::new(30), Model::new());
+        for groups in [4, 9, 3] {
+            let b = wide(groups);
+            apply(&mut c, &b, &b.groups, groups.max(c.groups))?;
+            model_add(&mut model, &b.values, &b.groups, b.outer.as_ref());
+            assert_eq!(matches!(c.seen, Table::Wide(_)), groups != 4, "{groups} groups");
+        }
+        let mut merged = Counts::new(30);
+        merged.merge_batch(&c.state(EmitTo::All)?, &(0..9).collect::<Vec<_>>(), 9)?;
+        assert_eq!(got(&merged.evaluate(EmitTo::All)?, 9, 30), expect(&model, 9, 30));
+        Ok(())
+    }
+
+    /// Two tables hash with seeds of their own, so a merge of one into another doesn't crowd (`Set::seed`), and 100,000
+    /// values merged are counted once each.
+    #[test]
+    fn a_merge_adds_to_a_table_of_another_order() -> anyhow::Result<()> {
         let n = 100_000usize;
         let x: ArrayRef = Arc::new(Int64Array::from_iter_values((0..n as i64).map(|v| v * 7919 + 13)));
         let keep: ArrayRef = Arc::new(BooleanArray::from(vec![true; n]));
-        let mut c = Counts::new(1);
+        let (mut c, mut m) = (Counts::new(1), Counts::new(1));
+        assert_ne!(of_either!(&c.seen, s => s.seed), of_either!(&m.seen, s => s.seed));
         c.update_batch(&[x, keep], &vec![0usize; n], None, 1)?;
         let state = c.state(EmitTo::All)?;
-        let mut m = Counts::new(1);
         m.merge_batch(&state, &[0], 1)?;
-        let t = &m.seen;
-        let mask = t.slots.len() - 1;
-        let probes: usize = t
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.bits != 0)
-            .map(|(i, s)| i.wrapping_sub(t.home(t.hash(s.group, s.value))) & mask)
-            .sum();
-        assert!(probes < 10 * n, "{probes} slots from their places for {n} values");
+        m.merge_batch(&state, &[0], 1)?;
         assert_eq!(got(&m.evaluate(EmitTo::All)?, 1, 1), vec![vec![n as i64]]);
         Ok(())
     }
@@ -1041,9 +1068,8 @@ mod tests {
         Ok(())
     }
 
-    /// Counts that the rule must leave alone: no GROUP BY, one count alone, two columns, a string, a volatile FILTER, an
-    /// argument that is not a column, a FILTER that may fail, and ROLLUP. The plan has no `count_distinct_by`, and the answers
-    /// are those a session without the rule gives.
+    /// Counts that the rule must leave alone: no GROUP BY, one count alone, two columns, a string, a volatile FILTER, a FILTER
+    /// that may fail, and ROLLUP. The plan has no `count_distinct_by`, and the answers are those a session without the rule gives.
     #[tokio::test]
     async fn what_does_not_share() -> anyhow::Result<()> {
         let (with, without) = (session(true), session(false));
@@ -1056,7 +1082,6 @@ mod tests {
             "SELECT g, count(DISTINCT x), count(DISTINCT s) FROM w GROUP BY g",
             "SELECT g, count(DISTINCT s), count(DISTINCT s) FILTER (WHERE f) FROM w GROUP BY g",
             "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE random() < 2.0) FROM w GROUP BY g",
-            "SELECT g, count(DISTINCT 100 / x) FILTER (WHERE x > 0), count(DISTINCT 100 / x) FILTER (WHERE x > 1) FROM w GROUP BY g",
             "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE a > 0 AND 100 / b > 2) FROM w GROUP BY g",
             "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE f) FROM w GROUP BY ROLLUP (g)",
         ];
@@ -1068,6 +1093,21 @@ mod tests {
             theirs.sort();
             assert_eq!(mine, theirs, "{sql}");
         }
+        Ok(())
+    }
+
+    /// An argument that fails on the rows every FILTER drops shares a set without failing: it is a column by the time the rule
+    /// runs, worked out where one of the FILTERs holds.
+    #[tokio::test]
+    async fn an_argument_the_filters_guard_shares() -> anyhow::Result<()> {
+        let (with, without) = (session(true), session(false));
+        for ctx in [&with, &without] {
+            setup_w(ctx).await?;
+        }
+        let sql = "SELECT g, count(DISTINCT 100 / x) FILTER (WHERE x > 0), count(DISTINCT 100 / x) FILTER (WHERE x > 1) FROM w GROUP BY g ORDER BY g";
+        let plan = crate::engine::sql(&with, sql).await?.into_optimized_plan()?.display_indent().to_string();
+        assert!(plan.contains("count_distinct_by("), "{plan}");
+        assert_eq!(rows(&with, sql).await?, rows(&without, sql).await?);
         Ok(())
     }
 
