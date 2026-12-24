@@ -93,24 +93,18 @@ impl ScalarUDFImpl for RegexpExtractAll {
     }
 }
 
-/// `re` with the options applied (`i`, `c`, `l` and `s`, in order; `m`, `n` and `p` are accepted and change nothing, as Rust's
-/// regex is already newline-sensitive, the way DuckDB 2.0's are; `g` is refused as DuckDB refuses it outside regexp_replace,
-/// 12-06 audit L15; any other letter is refused).
+/// `pattern` with DuckDB's options, in Postgres's letters: its `l` (a literal text) is Postgres's `q`, and its `m`, `n` and `p`
+/// each keep `.` from a newline, Postgres's `p`. `g` is refused as DuckDB refuses it outside regexp_replace (12-06 audit
+/// L15), and so is any other letter.
 fn compile(pattern: &str, options: &str) -> Result<regex::Regex> {
-    let (mut insensitive, mut literal, mut dot_all) = (false, false, false);
-    for o in options.chars() {
-        match o {
-            'i' => insensitive = true,
-            'c' => insensitive = false,
-            'l' => literal = true,
-            's' => dot_all = true,
-            'm' | 'n' | 'p' => {}
-            'g' => return Err(bad("Option 'g' (global replace) is only valid for regexp_replace")),
-            other => return Err(bad(format!("Unrecognized Regex option {other}"))),
-        }
-    }
-    let pattern = if literal { regex::escape(pattern) } else { pattern.to_string() };
-    regex::RegexBuilder::new(&pattern).case_insensitive(insensitive).dot_matches_new_line(dot_all).build().map_err(|e| bad(format!("regexp_extract_all: {e}")))
+    let flags = options.chars().map(|o| match o {
+        'i' | 'c' | 's' => Ok(o),
+        'l' => Ok('q'),
+        'm' | 'n' | 'p' => Ok('p'),
+        'g' => Err(bad("Option 'g' (global replace) is only valid for regexp_replace")),
+        other => Err(bad(format!("Unrecognized Regex option {other}"))),
+    });
+    pondra_base::pg_matches::regex(pattern, &flags.collect::<Result<String>>()?)
 }
 
 /// The matches of `re` in `s` as RE2 gives them: an empty match right after a match that isn't empty is kept (`a*` in

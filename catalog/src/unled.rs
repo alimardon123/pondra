@@ -31,7 +31,7 @@ pub struct Began {
 impl Began {
     pub fn now() -> Began { Began { at: Instant::now(), wall_ms: now_ms() } }
 
-    fn age(&self) -> Duration { self.at.elapsed().max(Duration::from_millis(now_ms().saturating_sub(self.wall_ms))) }
+    pub(crate) fn age(&self) -> Duration { self.at.elapsed().max(Duration::from_millis(now_ms().saturating_sub(self.wall_ms))) }
 
     /// A look begun `d` ago, on both clocks.
     #[cfg(test)]

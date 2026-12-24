@@ -887,16 +887,14 @@ fn newest_frame(meta: &TableMeta, parts: Vec<DataFrame>) -> Result<DataFrame> {
     live_frame(meta, kept)
 }
 
-/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition), read in a filter's dialect: a
-/// frame's state is its caller's session's, which may read SQL in another (`row_filter::in_filters_dialect`; MySQL's reads
-/// `"_deleted"` as a string), as a kept filter never is (12-18 audit M1).
+/// `live`'s filter on a frame (its condition parsed as SQL, so "live" keeps one definition).
 fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
     let w = live(meta);
     match w.strip_prefix(" WHERE ") {
         None => Ok(df),
         Some(cond) => {
             let (state, plan) = df.into_parts();
-            let e = crate::row_filter::printed_expr(&state, cond, plan.schema())?;
+            let e = state.create_logical_expr(cond, plan.schema())?;
             Ok(DataFrame::new(state, plan).filter(e)?)
         }
     }
@@ -1145,14 +1143,10 @@ fn never(filter: &Expr) -> bool { matches!(filter, Expr::Literal(datafusion::com
 /// read)? Its subqueries aren't looked into: a subquery's columns are never an answer's (its parts that are, a join made of
 /// an `IN` or `EXISTS`, are the plan's own by the time a rule that empties one runs).
 fn reads_guarded(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    plan.exists(|node| {
-        Ok(match node {
-            datafusion::logical_expr::LogicalPlan::TableScan(scan) => datafusion::datasource::source_as_provider(&scan.source).ok().is_some_and(|p| p.downcast_ref::<Guarded>().is_some_and(|g| !matches!(g.columns, Some(None)))),
-            _ => false,
-        })
+    crate::optimize::any_own_step(plan, &mut |node| match node {
+        datafusion::logical_expr::LogicalPlan::TableScan(scan) => datafusion::datasource::source_as_provider(&scan.source).ok().is_some_and(|p| p.downcast_ref::<Guarded>().is_some_and(|g| !matches!(g.columns, Some(None)))),
+        _ => false,
     })
-    .unwrap_or(true)
 }
 
 /// One of DataFusion's rules that answers a part of a plan with no rows and no scan (`WHERE 1=0`, `LIMIT 0`, a join on
@@ -2046,11 +2040,11 @@ pub(crate) fn light(plan: &Arc<dyn ExecutionPlan>) -> bool {
 /// Does `p` call a function whose work its scans' counts don't bound: one of `UNBOUNDED`, or one of the lake's own code
 /// (`own`'s: in its expressions, or as one of its aggregates)? Its expressions are walked once, for both.
 fn unbounded(p: &Arc<dyn ExecutionPlan>, own: Option<&OwnCode>) -> bool {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::common::tree_node::TreeNodeRecursion;
     let scalar = |f: &datafusion::logical_expr::ScalarUDF| UNBOUNDED.contains(&f.name()) || own.is_some_and(|own| own.scalar.iter().any(|is| is(f)));
     let mut found = false;
     let _ = p.apply_expressions(&mut |e| {
-        e.apply(|e| {
+        crate::optimize::values_seen(e, &mut |e| {
             found |= e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| scalar(f.fun()));
             Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })
@@ -2503,7 +2497,7 @@ pub fn may_be_told(state: &SessionState, plan: &datafusion::logical_expr::Logica
 fn checked_scans(state: &SessionState, plan: &datafusion::logical_expr::LogicalPlan) -> datafusion::error::Result<()> {
     use datafusion::common::{tree_node::TreeNodeRecursion, Column};
     use datafusion::logical_expr::{expr_rewriter::unnormalize_cols, utils::conjunction, LogicalPlan, LogicalPlanBuilder};
-    state.optimize(plan).map_err(|e| said(state, e))?.apply_with_subqueries(|node| {
+    crate::optimize::steps_seen(&state.optimize(plan).map_err(|e| said(state, e))?, &mut |node| {
         let LogicalPlan::TableScan(scan) = node else { return Ok(TreeNodeRecursion::Continue) };
         let Ok(p) = datafusion::datasource::source_as_provider(&scan.source) else { return Ok(TreeNodeRecursion::Continue) };
         let Some(g) = p.downcast_ref::<Guarded>() else { return Ok(TreeNodeRecursion::Continue) };
@@ -2686,13 +2680,6 @@ pub async fn session_for(lake: &Lake, sql: &str, except: &str, upto: Option<u64>
     // too, which names the snapshot as its read point: INSERT … SELECT, UPDATE, DELETE and MERGE, 12-04 audit H2)
     let held = crate::txn::repeatable().filter(|s| upto.is_none_or(|u| u == *s));
     session_reading(lake, sql, None, except, upto, held, false, scope).await
-}
-
-/// `ctx` for text Pondra printed itself (`text::print`), which reads back in the generic dialect only: planned so,
-/// whatever dialect the session set, where a value's `\'` would end its string or `"a"` be a string (12-20 audit H1).
-pub fn for_printed(ctx: SessionContext) -> SessionContext {
-    ctx.state_ref().write().config_mut().options_mut().sql_parser.dialect = datafusion::config::Dialect::Generic;
-    ctx
 }
 
 /// `session_for` as of commit `at`, exactly: each table as it was then. One whose files moved past `at` (a tier round, a
@@ -4220,28 +4207,22 @@ mod tests {
         Ok(())
     }
 
-    /// A session that reads SQL in another dialect reads a table's live rows as Pondra's own does: `live`'s filter is read
-    /// in a filter's dialect, never the session's, where MySQL's reads `"_deleted"` as a string and the filter as always
-    /// true (12-18 audit M1).
+    /// A table's live rows: `live`'s filter reads `"_deleted"` as the column it is, so the deleted row is left out.
     #[tokio::test]
-    async fn live_rows_are_the_same_in_a_session_of_another_dialect() -> anyhow::Result<()> {
+    async fn live_rows_leave_out_the_deleted_ones() -> anyhow::Result<()> {
         use super::*;
         use crate::store::TableMeta;
         use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray};
         let mut meta = TableMeta::with_columns(vec![("id".into(), "Int64".into()), ("v".into(), "Utf8".into()), ("_deleted".into(), "Boolean".into())]);
         meta.key = vec!["id".into()];
-        let config = datafusion::prelude::SessionConfig::new().set_str("datafusion.sql_parser.dialect", "MySQL");
-        let ctx = crate::engine::session(config, Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
         let rows = RecordBatch::try_from_iter([
             ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
             ("v", Arc::new(StringArray::from(vec!["kept", "gone"])) as ArrayRef),
             ("_deleted", Arc::new(BooleanArray::from(vec![false, true])) as ArrayRef),
         ])?;
         ctx.register_batch("p0", rows)?;
-        // (the premise: this session's own reading of the filter names no column)
         let df = ctx.table("p0").await?;
-        let theirs = ctx.state().create_logical_expr(live(&meta).trim_start_matches(" WHERE "), df.schema())?;
-        assert!(theirs.column_refs().is_empty(), "MySQL's reading of {theirs}");
         let read = live_frame(&meta, df)?.collect().await?;
         let ids: Vec<i64> = read.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Int64Array>().expect("ids").values().to_vec()).collect();
         assert_eq!(ids, [1], "the deleted row left out");

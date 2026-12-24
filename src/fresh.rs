@@ -6,7 +6,7 @@ use crate::store::Lake;
 use anyhow::Result;
 use datafusion::arrow::{array::ArrayRef, datatypes::{Fields, Schema, SchemaRef}, record_batch::{RecordBatch, RecordBatchOptions}};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{tree_node::{Transformed, TreeNode, TreeNodeRecursion}, Statistics};
+use datafusion::common::{tree_node::{Transformed, TreeNodeRecursion}, Statistics};
 use datafusion::datasource::{memory::MemorySourceConfig, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
@@ -118,7 +118,7 @@ fn keep(plans: &Plans, key: Key, kept: Plan) {
 /// exact nor costly: one walk over the plan, when it is first kept.
 fn bytes_of(plan: &Arc<dyn ExecutionPlan>, task: &TaskContext) -> usize {
     let mut bytes = 4096 + 64 * task.scalar_functions().len();
-    let _ = plan.apply(|p| {
+    let _ = crate::optimize::execs_seen(plan, &mut |p| {
         bytes += std::mem::size_of_val(p.as_ref()) + 128 * p.schema().fields().len();
         p.apply_expressions(&mut |_| {
             bytes += 128;
@@ -159,7 +159,8 @@ fn registered_none(ctx: &SessionContext) -> bool {
 /// as it is made, and a kept plan would keep that time.
 fn steady(plan: &LogicalPlan) -> bool {
     let mut changing = |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable);
-    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing))
+    // (a `Once` holds the rows of its first run, which a kept plan would give again: `named_once`)
+    !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing) || crate::named_once::is_once(p))
 }
 
 /// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion

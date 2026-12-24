@@ -8,7 +8,8 @@ use datafusion::sql::sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::ControlFlow;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 /// A text as an SQL literal, as Postgres's quote_literal writes it: single quotes with `'` doubled. A backslash anywhere
 /// makes it the E'...' form, with each backslash doubled too (Pondra's dialect reads both, and keeps a backslash in a
@@ -686,20 +687,20 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// A `MEASURE(`, `AGG(` or `AGGREGATE(` call in a text, looked for before any view is read (`measures::wanted`) and in a
 /// question's query (`questions`): the semantic layer's words, read here so the engine needs nothing of the extension.
 pub fn calls_measure(sql: &str) -> bool {
-    static CALL: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:measure|agg|aggregate)\s*\(").expect("a regex"));
+    static CALL: crate::text::Look = crate::text::Look::new(&["measure", "agg"], || regex::Regex::new(r"(?i)\b(?:measure|agg|aggregate)\s*\(").expect("a regex"));
     CALL.is_match(sql)
 }
 
 /// An expression's place in its statement, which tells it from another of the same text.
 pub fn at(e: &Expr) -> usize { std::ptr::from_ref(e) as usize }
 
-/// The most characters a type's texts have: the `n` of a `VARCHAR(n)` under each of its names, and of a `CHAR(n)` where `fixed`
-/// asks for those too. None for a type with none; 0 is refused, as Postgres refuses it.
-pub fn length_of(t: &ast::DataType, fixed: bool) -> Result<Option<u64>> {
+/// The most characters a type's texts have: the `n` of a `VARCHAR(n)` under each of its names, and of a `CHAR(n)`, which is held
+/// as a VARCHAR(n) with no blanks added. None for a type with none; 0 is refused, as Postgres refuses it.
+pub fn length_of(t: &ast::DataType) -> Result<Option<u64>> {
     use ast::{CharacterLength::IntegerLength, DataType as D};
     let (D::Varchar(n) | D::CharacterVarying(n) | D::CharVarying(n) | D::Nvarchar(n) | D::Char(n) | D::Character(n)) = t else { return Ok(None) };
     match n {
-        Some(IntegerLength { length, .. }) if fixed || !matches!(t, D::Char(_) | D::Character(_)) => {
+        Some(IntegerLength { length, .. }) => {
             ensure!(*length > 0, crate::codes::coded("22023", format!("{t}: a length is at least 1")));
             Ok(Some(*length))
         }
@@ -1239,6 +1240,52 @@ pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<Stri
 /// belongs here.
 pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("a regex") }
 
+/// A regex a statement's text is asked by, compiled only once a text may match it: one that holds none of `needs` (case
+/// aside) can't. A process of a few short statements (`pondra sql`) compiles the few its statements need, 0.3 ms each; one
+/// that has asked `WARM` times compiles it whatever the text holds, so a server asks the regex alone, as it always did.
+pub struct Look {
+    needs: &'static [&'static str],
+    make: fn() -> regex::Regex,
+    asked: AtomicU8,
+    made: OnceLock<regex::Regex>,
+}
+
+/// The texts a `Look` answers by `needs` before it compiles its regex.
+const WARM: u8 = 32;
+
+impl Look {
+    pub const fn new(needs: &'static [&'static str], make: fn() -> regex::Regex) -> Look {
+        Look { needs, make, asked: AtomicU8::new(0), made: OnceLock::new() }
+    }
+
+    /// The regex, where `sql` may match it.
+    fn of(&self, sql: &str) -> Option<&regex::Regex> {
+        let checked = crate::env::front_checked();
+        if !checked {
+            if let Some(r) = self.made.get() {
+                return Some(r);
+            }
+            if self.asked.load(Ordering::Relaxed) < WARM && !self.may(sql) {
+                self.asked.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+        let r = self.made.get_or_init(self.make);
+        assert!(!checked || self.may(sql) || !r.is_match(sql), "a look's `needs` leave out a text it matches: {sql}");
+        Some(r)
+    }
+
+    /// (A text not ASCII always may: `(?i)` folds `ſ` to an `s` and `K` to a `k`. A long one is the regex's to read, once.)
+    fn may(&self, sql: &str) -> bool { sql.len() > SCANNED_BY_BYTES || !sql.is_ascii() || contains_any_ci(sql, self.needs) }
+
+    // (the regex's own methods, `None` or nothing where it wasn't asked)
+    pub fn is_match(&self, sql: &str) -> bool { self.of(sql).is_some_and(|r| r.is_match(sql)) }
+    pub fn find<'t>(&self, sql: &'t str) -> Option<regex::Match<'t>> { self.of(sql)?.find(sql) }
+    pub fn captures<'t>(&self, sql: &'t str) -> Option<regex::Captures<'t>> { self.of(sql)?.captures(sql) }
+    pub fn captures_iter<'t>(&self, sql: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + use<'_, 't> { self.of(sql).into_iter().flat_map(move |r| r.captures_iter(sql)) }
+    pub fn replace<'t>(&self, sql: &'t str, with: &str) -> std::borrow::Cow<'t, str> { self.of(sql).map_or(std::borrow::Cow::Borrowed(sql), |r| r.replace(sql, with)) }
+}
+
 /// Bytes for the places sqlparser gives tokens and nodes: lines from 1, columns from 1 counted in characters.
 pub struct Offsets<'a> {
     pub sql: &'a str,
@@ -1429,6 +1476,35 @@ mod tests {
             assert_eq!(needles.iter().any(|n| lower.contains(&n.to_ascii_lowercase())), found, "{needles:?} as a plain search");
         }
         assert!(contains_ci(&format!("{rows}xyz"), "XYZ") && !contains_ci(&rows, "xyz"));
+    }
+
+    #[test]
+    fn a_look_compiles_nothing_for_a_text_that_cant_match() {
+        let fresh = || Look::new(&["pivot"], || regex::Regex::new(r"(?i)\bpivot\b").expect("a regex"));
+        let checked = crate::env::front_checked();
+        let quiet = fresh();
+        assert!(!quiet.may("SELECT 1"));
+        assert!(!quiet.is_match("SELECT 1"));
+        if !checked {
+            assert!(quiet.made.get().is_none());
+        }
+        let hit = fresh();
+        assert!(hit.may("select PIVOT x"));
+        assert!(hit.is_match("select PIVOT x"));
+        assert!(hit.made.get().is_some());
+        let warm = fresh();
+        if !checked {
+            for _ in 0..WARM {
+                assert!(!warm.is_match("SELECT 1"));
+            }
+            assert!(warm.made.get().is_none());
+            assert!(!warm.is_match("SELECT 1"));
+            assert!(warm.made.get().is_some());
+        }
+        let unicode = fresh();
+        assert!(unicode.may("SELECT 'é'"));
+        assert!(unicode.of("SELECT 'é'").is_some());
+        assert!(unicode.made.get().is_some());
     }
 
     /// A whole word, any case, in a short text and a long one alike: not one inside a longer word (`_` and digits are a

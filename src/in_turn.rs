@@ -23,8 +23,8 @@ use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{internal_err, Result};
-use datafusion::logical_expr::ColumnarValue;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::logical_expr::{ColumnarValue, Operator};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
@@ -41,6 +41,8 @@ pub(crate) struct Term {
     whole: Arc<dyn PhysicalExpr>,
     pub(crate) reads: Vec<usize>,
     pub(crate) narrow: Arc<dyn PhysicalExpr>,
+    /// Where all it does is compare its one column with a constant: how, and the constant, of one row (`narrow::compared`).
+    pub(crate) than: Option<(Operator, ArrayRef)>,
     beside: Option<Box<Term>>,
 }
 
@@ -91,7 +93,7 @@ impl Term {
             })
         })
         .data()?;
-        Ok(Term { whole: Arc::clone(e), reads, narrow, beside: None })
+        Ok(Term { whole: Arc::clone(e), reads, than: than(e)?, narrow, beside: None })
     }
 
     /// Itself, and, where it may fail, itself beside the others: as `settled` tries them.
@@ -101,6 +103,20 @@ impl Term {
     pub(crate) fn settled(&self, on: &mut dyn FnMut(usize, &Term) -> Result<BooleanBuffer>) -> Result<BooleanBuffer> {
         on(0, self).or_else(|e| self.beside.as_deref().map_or(Err(e), |t| on(1, t)))
     }
+}
+
+/// How `e` compares a column with a constant, the column on the left, and the constant as an array of one row; None for a NULL,
+/// or where it does something else.
+fn than(e: &Arc<dyn PhysicalExpr>) -> Result<Option<(Operator, ArrayRef)>> {
+    let Some(b) = e.downcast_ref::<BinaryExpr>() else { return Ok(None) };
+    let column = |e: &Arc<dyn PhysicalExpr>| e.downcast_ref::<Column>().is_some();
+    let (op, than) = match (b.left().downcast_ref::<Literal>(), b.right().downcast_ref::<Literal>()) {
+        (None, Some(than)) if column(b.left()) => (Some(*b.op()), than),
+        (Some(than), None) if column(b.right()) => (b.op().swap(), than),
+        _ => return Ok(None),
+    };
+    let op = op.filter(|_| !than.value().is_null());
+    op.map(|op| Ok((op, than.value().to_array()?))).transpose()
 }
 
 /// A filter's conditions, ANDed, worked out in turn (the module's doc). Its value is a row's: true where every
@@ -120,12 +136,14 @@ impl InTurn {
 
     pub(crate) fn terms(&self) -> &[Term] { &self.terms }
 
-    /// The rows of a batch of `rows` that every condition is true on. `trues` works a condition (its place, and itself)
-    /// out: over the whole batch, or over the rows named, and says on which of them it is true.
-    pub(crate) fn kept(&self, rows: usize, trues: &mut dyn FnMut(usize, &Term, Option<&UInt32Array>) -> Result<BooleanBuffer>) -> Result<Kept> {
+    /// The rows of `kept`, of a batch of `rows`, that every condition is true on. `trues` works a condition (its place, and
+    /// itself) out: over the whole batch, or over the rows named, and says on which of them it is true.
+    pub(crate) fn kept(&self, rows: usize, mut kept: Kept, trues: &mut dyn FnMut(usize, &Term, Option<&UInt32Array>) -> Result<BooleanBuffer>) -> Result<Kept> {
         let none = || Ok(Kept::At(UInt32Array::from(Vec::<u32>::new())));
-        // (the rows kept so far: a mask while they are many, their indices once a fifth or fewer are left)
-        let mut kept = Kept::All;
+        // (those kept so far: a mask while they are many, their indices once a fifth or fewer are left)
+        if kept.count(rows) == 0 {
+            return none();
+        }
         for (i, t) in self.terms.iter().enumerate() {
             let all = match &kept {
                 Kept::At(at) => {
@@ -199,7 +217,7 @@ impl PhysicalExpr for InTurn {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let rows = batch.num_rows();
-        let kept = self.kept(rows, &mut |_, t, at| {
+        let kept = self.kept(rows, Kept::All, &mut |_, t, at| {
             let Some(at) = at else { return trues(t.whole.evaluate(batch)?, rows) };
             t.settled(&mut |_, t| {
                 let columns: Vec<ArrayRef> = t.reads.iter().map(|&c| take(batch.column(c), at, None)).collect::<std::result::Result<_, _>>()?;

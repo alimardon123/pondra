@@ -22,3 +22,48 @@ query TI
 SELECT s, n FROM v
 ----
 abc 1
+
+# A CHAR(n) column is a VARCHAR(n) with no blanks added: a longer text is refused (22001) at each write, and spaces past n are cut
+statement ok
+CREATE TABLE vc (c CHAR(4), k INT)
+
+statement error 22001
+INSERT INTO vc VALUES ('abcde', 1)
+
+statement ok
+INSERT INTO vc VALUES ('abc     ', 1)
+
+statement ok
+INSERT INTO vc SELECT x, 2 FROM (VALUES ('wxy')) v(x)
+
+statement error 22001
+INSERT INTO vc SELECT x, 3 FROM (VALUES ('abcde')) v(x)
+
+statement error 22001
+UPDATE vc SET c = 'abcde' WHERE k = 1
+
+statement ok
+UPDATE vc SET c = 'xy     ' WHERE k = 2
+
+query II
+SELECT length(c), k FROM vc ORDER BY k
+----
+4 1
+4 2
+
+# The column's length is what DESCRIBE and information_schema give (as for VARCHAR(4)); a CHAR with no length is a text of any length
+query I
+SELECT character_maximum_length FROM information_schema.columns WHERE table_name = 'vc' AND column_name = 'c'
+----
+4
+
+statement ok
+CREATE TABLE vt (c CHAR)
+
+statement ok
+INSERT INTO vt VALUES ('abcdef')
+
+query I
+SELECT length(c) FROM vt
+----
+6

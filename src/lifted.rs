@@ -53,7 +53,7 @@ impl AnalyzerRule for Lifted {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         // (most plans have no such subquery: they are handed back as they came, never rebuilt)
         let mut any = false;
-        plan.apply_with_subqueries(|p| {
+        crate::optimize::steps_seen(&plan, &mut |p| {
             any = lifts(p)?;
             Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
@@ -185,10 +185,15 @@ fn correlated(e: &Expr, scalar_only: bool) -> bool {
 }
 
 /// Is `f` a window aggregate with a FILTER whose FILTER or an argument works out arithmetic (`+`, `-`, `*`, `/`, `%`, a
-/// minus sign), which `checked` can't check in the window: `Lifted` works them out under it.
+/// minus sign, or a cast to a type that isn't text, which can fail on a value), which `checked` can't check in the window:
+/// `Lifted` works them out under it.
 fn reckoned(f: &WindowFunction) -> bool {
     let arithmetic = |e: &Expr| {
-        crate::optimize::any_in(e, &mut |e| matches!(e, Expr::Negative(_)) || matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide | Operator::Modulo)))
+        crate::optimize::any_in(e, &mut |e| {
+            matches!(e, Expr::Negative(_))
+                || matches!(e, Expr::Cast(c) if !c.field.data_type().is_string())
+                || matches!(e, Expr::BinaryExpr(b) if matches!(b.op, Operator::Plus | Operator::Minus | Operator::Multiply | Operator::Divide | Operator::Modulo))
+        })
     };
     matches!(f.fun, WindowFunctionDefinition::AggregateUDF(_)) && f.params.filter.as_deref().is_some_and(|w| arithmetic(w) || f.params.args.iter().any(arithmetic))
 }

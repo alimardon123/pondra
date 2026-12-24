@@ -25,7 +25,7 @@ use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, Strin
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
 use datafusion::common::{plan_err, ScalarValue};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::datasource::{provider_as_source, MemTable, TableType};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::execution::memory_pool::MemoryConsumer;
@@ -404,7 +404,7 @@ struct Held {
 /// step once, as its name's alias, and copies it where it is read).
 fn first_alias(plan: &LogicalPlan) -> Option<LogicalPlan> {
     let mut found = None;
-    let _ = plan.apply(|p| {
+    let _ = crate::optimize::own_steps_seen(plan, &mut |p| {
         if matches!(p, LogicalPlan::SubqueryAlias(_)) {
             found = Some(p.clone());
             return Ok(TreeNodeRecursion::Stop);

@@ -184,9 +184,6 @@ pub fn merge_refused(m: &ast::Merge) -> Option<String> {
                 if let Some((Some(q), c)) = set.iter().find(|(q, _)| q.as_ref().is_some_and(|q| *q != target)) {
                     return Some(format!("MERGE … UPDATE SET {q}.{c}: only the target's columns are set ({target}.{c}, or {c})"));
                 }
-                if let Some(c) = twice(set.into_iter().map(|(_, c)| c).collect()) {
-                    return Some(format!("MERGE … UPDATE SET {c} = …, {c} = …: one value a column"));
-                }
             }
             ast::MergeAction::Insert(i) => {
                 if i.insert_predicate.is_some() {
@@ -683,7 +680,7 @@ tokio::task_local! {
 /// A session for the change's queries, as of `upto`. Under a MERGE's clauses (`PROPOSED`), it holds the proposed rows as
 /// `__pondra_proposed`, registered as `query::SENT`'s tables are.
 async fn session(lake: &Lake, sql: &str, upto: u64, scope: &crate::rights::Scope) -> Result<datafusion::prelude::SessionContext> {
-    let ctx = crate::query::for_printed(crate::pg_catalog::session_for_write(lake, sql, Some(upto), scope).await?);
+    let ctx = crate::pg_catalog::session_for_write(lake, sql, Some(upto), scope).await?;
     let ctx = if FILES.try_with(|f| *f).unwrap_or(false) { crate::engine::with_files(ctx) } else { ctx };
     if let Ok(rows) = PROPOSED.try_with(|r| r.clone()) {
         ctx.deregister_table(PROPOSED_TABLE)?;
@@ -1177,7 +1174,7 @@ async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
     let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
-    let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, upto).await?);
+    let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
     let (old, new) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;
     if !meta.list().columns.iter().any(|c| c.held.as_deref().is_some_and(|h| crate::type_names::rounded_to(h).is_some())) {

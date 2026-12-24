@@ -496,7 +496,9 @@ mod languages {
         assert_eq!(l.named("pondra").map(|l| l.name), Some("pondra"));
         assert_eq!(l.named(" Spark ").map(|l| l.name), Some("spark"));
         assert_eq!(l.named("DATABRICKS").map(|l| l.name), Some("spark"));
-        assert!(l.named("mysql").is_none() && l.named("generic").is_none());
+        assert!(l.named("mysql").is_none() && l.named("bigquery").is_none());
+        assert_eq!(l.named("generic").map(|l| l.name), Some("pondra"), "Pondra's SQL's own names");
+        assert_eq!(l.named("duckdb").map(|l| l.name), Some("pondra"));
         assert_eq!(l.listed(), "pondra (Pondra's SQL) or spark (Spark SQL)");
     }
 
@@ -843,7 +845,7 @@ mod format {
         assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "REAL[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
-        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (ZONES, 5), "the lake made here moves on, the other stays");
+        assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (PACKED, 5), "the lake made here moves on, the other stays");
         for (lake, d) in [(new, here), (old, before)] {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(d);
@@ -2572,39 +2574,69 @@ mod store {
         Ok(())
     }
 
+    /// A catalog that holds what it was given and takes no writes, as a node's catalog reads to a joined page. What is `coming` is in it
+    /// from the next look (`Kv::ahead`), and `looks` counts them.
+    #[derive(Default)]
+    struct Given {
+        all: std::sync::Mutex<BTreeMap<String, Bytes>>,
+        coming: std::sync::Mutex<BTreeMap<String, Bytes>>,
+        looks: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Kv for Given {
+        async fn get(&self, key: &str, _: bool) -> Result<Option<Bytes>, kv::Error> {
+            Ok(self.all.lock().unwrap().get(key).cloned())
+        }
+        async fn ahead(&self) -> Result<(), kv::Error> {
+            self.looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.all.lock().unwrap().append(&mut self.coming.lock().unwrap());
+            Ok(())
+        }
+        async fn scan(&self, range: std::ops::Range<Vec<u8>>, _: bool) -> Result<BTreeMap<String, Bytes>, kv::Error> {
+            Ok(self.all.lock().unwrap().iter().filter(|(k, _)| range.contains(&k.as_bytes().to_vec())).map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+        fn is_writer(&self) -> bool {
+            false
+        }
+        async fn write(&self, _: &[(String, Bytes)], _: &[String]) -> Result<Arc<dyn Written>, kv::Error> {
+            Err(kv::Error::new(false, "a joined page's catalog takes no writes"))
+        }
+        async fn checkpoint(&self) -> Result<(), kv::Error> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<(), kv::Error> {
+            Ok(())
+        }
+    }
+
+    impl crate::ledger::Charged for Given {
+        fn held(&self) -> usize {
+            0
+        }
+    }
+
+    /// What waits for a write into another lake looks at that lake only when the write's mark isn't in this node's view yet, and has it
+    /// from that look: no wait for the next poll, and no request where the mark is there.
+    #[tokio::test]
+    async fn a_write_into_another_lake_asks_for_a_look_only_when_its_mark_isnt_there() -> Result<()> {
+        let kv = Arc::new(Given::default());
+        let looks = || kv.looks.load(std::sync::atomic::Ordering::Relaxed);
+        let other = Lake::open_on(&format!("memory://seen-there-{}", uuid::Uuid::new_v4().simple()), false, kv.clone(), crate::node_state::NodeState::unhosted()).await?;
+        kv.coming.lock().unwrap().insert("mark".into(), "1".into());
+        let was = looks();
+        crate::write::seen_there(&other, Some("mark".into())).await;
+        assert_eq!(other.cat.get::<u64>("mark").await?, Some(1), "answered before it was in");
+        assert_eq!(looks() - was, 1, "one look brings it");
+        crate::write::seen_there(&other, Some("mark".into())).await;
+        assert_eq!(looks() - was, 1, "there already: nothing asked");
+        Ok(())
+    }
+
     /// A joined page's reader (`open_on`): its catalog is the kv it is given (a node's, over `kv::remote`), and its tables
     /// are listed from that. Here the kv holds a folder lake's catalog as the writer sees it, and the folder is the files.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn open_on_lists_the_tables_of_the_catalog_it_is_given() -> Result<()> {
-        /// A catalog that holds what it was given and takes no writes, as a node's catalog reads to a joined page.
-        struct Given(BTreeMap<String, Bytes>);
-        #[async_trait::async_trait]
-        impl Kv for Given {
-            async fn get(&self, key: &str, _: bool) -> Result<Option<Bytes>, kv::Error> {
-                Ok(self.0.get(key).cloned())
-            }
-            async fn scan(&self, range: std::ops::Range<Vec<u8>>, _: bool) -> Result<BTreeMap<String, Bytes>, kv::Error> {
-                Ok(self.0.iter().filter(|(k, _)| range.contains(&k.as_bytes().to_vec())).map(|(k, v)| (k.clone(), v.clone())).collect())
-            }
-            fn is_writer(&self) -> bool {
-                false
-            }
-            async fn write(&self, _: &[(String, Bytes)], _: &[String]) -> Result<Arc<dyn Written>, kv::Error> {
-                Err(kv::Error::new(false, "a joined page's catalog takes no writes"))
-            }
-            async fn checkpoint(&self) -> Result<(), kv::Error> {
-                Ok(())
-            }
-            async fn close(&self) -> Result<(), kv::Error> {
-                Ok(())
-            }
-        }
-        impl crate::ledger::Charged for Given {
-            fn held(&self) -> usize {
-                0
-            }
-        }
-
         let dir = std::env::temp_dir().join(format!("pondra-joined-{}", uuid::Uuid::new_v4()));
         let folder = dir.to_str().unwrap().to_string();
         let writer = Lake::open(&folder, true, false, crate::node_state::NodeState::unhosted()).await?;
@@ -2612,7 +2644,7 @@ mod store {
         let copied = writer.cat.kv.scan(b"".to_vec()..vec![0xff], false).await?;
         assert!(copied.contains_key(&table_key("t")), "the writer's catalog holds its table");
 
-        let reader = Lake::open_on(&folder, false, Arc::new(Given(copied)), crate::node_state::NodeState::unhosted()).await?;
+        let reader = Lake::open_on(&folder, false, Arc::new(Given { all: copied.into(), ..Default::default() }), crate::node_state::NodeState::unhosted()).await?;
         let tables = reader.cat.scan::<TableMeta>("t/", "t0").await?;
         assert_eq!(tables.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), vec![table_key("t").as_str()]);
 

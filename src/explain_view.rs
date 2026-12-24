@@ -12,14 +12,14 @@ use crate::store::{table_key, Lake, TableMeta, DRY};
 use crate::views::{view_key, Expect, OnViolation, View};
 use crate::write::Stmt;
 use anyhow::Result;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 const SHAPE: &str = "EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW v AS SELECT …";
 
 /// When `sql` is an `EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW`, the query that answers it: one row for each thing said,
 /// as `plan_type` and `plan` (EXPLAIN's two columns).
 pub async fn answer(lake: &Lake, sql: &str, scope: &Scope) -> Result<Option<String>> {
-    static ASKED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^EXPLAIN\s+(ANALYZE\s+)?(CREATE\s+(?:OR\s+REPLACE\s+)?MATERIALIZED\s+VIEW\b.*?)[\s;]*$").expect("a regex"));
+    static ASKED: crate::text::Look = crate::text::Look::new(&["explain"], || regex::Regex::new(r"(?is)^EXPLAIN\s+(ANALYZE\s+)?(CREATE\s+(?:OR\s+REPLACE\s+)?MATERIALIZED\s+VIEW\b.*?)[\s;]*$").expect("a regex"));
     let Some(c) = ASKED.captures(crate::text::first_word(sql)) else { return Ok(None) };
     let rows = Box::pin(explained(lake, &c[2], c.get(1).is_some(), scope)).await?;
     Ok(Some(said(&rows)))

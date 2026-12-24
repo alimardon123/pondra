@@ -125,6 +125,7 @@ impl Keeps {
             P::Limit(_) => true, // (the first rows of an order are its own)
             P::Projection(_) | P::Filter(_) | P::SubqueryAlias(_) | P::Unnest(_) => turn,
             P::Window(w) => turn && !w.window_expr.iter().any(sorts), // (a window's own order is what its rows come out in)
+            P::Extension(_) if crate::named_once::is_once(&plan) => turn, // (a WITH query named twice: its rows as they are)
             P::Explain(_) | P::Analyze(_) | P::Statement(_) | P::Dml(_) | P::Ddl(_) | P::Copy(_) | P::Extension(_) | P::RecursiveQuery(_) => true,
             _ => false, // (a join, a union of rows in no order, a GROUP BY, a DISTINCT, a sort)
         };

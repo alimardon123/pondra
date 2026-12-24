@@ -13,12 +13,12 @@ use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::{ConfigExtension, ConfigOptions};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{extensions_options, Column, NullEquality, Result};
+use datafusion::common::{extensions_options, Column, DFSchema, NullEquality, Result};
 use datafusion::functions_aggregate::expr_fn::count;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::expr::{AggregateFunction, Sort, WindowFunction, WindowFunctionDefinition};
-use datafusion::logical_expr::{cast, lit, Aggregate, Distinct, Expr, ExprFunctionExt, JoinType, LogicalPlan, LogicalPlanBuilder, Window, WindowFrameBound};
+use datafusion::logical_expr::{cast, lit, Aggregate, Distinct, Expr, ExprFunctionExt, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, Window, WindowFrameBound};
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
@@ -124,7 +124,7 @@ fn rewritten(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Result<Option<
     let Some((keys, calls)) = whole(window) else { return Ok(None) };
     // The input is read twice (`build`), both reads at the one end the session fixed (`session_for`, invariant 265),
     // so under ingest they see the same commit.
-    if any_node(plan, differs_by_reading)? {
+    if any_node(plan, &mut differs_by_reading)? {
         return Ok(None);
     }
     let Ok(new) = build(window, &keys, calls, frugal, config) else { return Ok(None) }; // (a rewrite that can't be made leaves the query as it was: refused as before, never another error)
@@ -169,9 +169,9 @@ fn whole_call(w: &WindowFunction) -> Option<Expr> {
 }
 
 /// Whether some node of the plan meets `bad`: the plan's inputs and the subqueries in its expressions included.
-fn any_node(plan: &LogicalPlan, bad: impl Fn(&LogicalPlan) -> bool) -> Result<bool> {
+fn any_node(plan: &LogicalPlan, bad: &mut dyn FnMut(&LogicalPlan) -> bool) -> Result<bool> {
     let mut found = false;
-    plan.apply_with_subqueries(|n| {
+    crate::optimize::steps_seen(plan, &mut |n| {
         found |= bad(n);
         Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     })?;
@@ -182,12 +182,12 @@ fn any_node(plan: &LogicalPlan, bad: impl Fn(&LogicalPlan) -> bool) -> Result<bo
 /// projections and aliases, nothing that works rows out of others (a join, a GROUP BY, a window, a union) and so would
 /// cost as much again when read twice.
 fn read_alone(plan: &LogicalPlan) -> Result<bool> {
-    let other = |n: &LogicalPlan| match n {
+    let mut other = |n: &LogicalPlan| match n {
         LogicalPlan::TableScan(t) => !read_again_alike(t),
         LogicalPlan::Filter(_) | LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => false,
         _ => true,
     };
-    Ok(!any_node(plan, other)?)
+    Ok(!any_node(plan, &mut other)?)
 }
 
 /// Whether a scan, read a second time, gives the same rows as cheaply: one of the lake's own tables, which a query reads
@@ -292,25 +292,26 @@ impl OptimizerRule for MiddleRows {
 fn rewritten_medians(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
     let LogicalPlan::Aggregate(agg) = plan else { return Ok(None) };
     let sets = agg.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_)));
-    if sets || !agg.aggr_expr.iter().any(|e| median_of(e).is_some()) {
+    if sets || !agg.aggr_expr.iter().any(|e| median_of(e, agg.input.schema()).is_some()) {
         return Ok(None);
     }
     // The keys and the input are read again for each median (`build_medians`), so they must give the same rows each time.
-    if any_node(plan, differs_by_reading)? {
+    if any_node(plan, &mut differs_by_reading)? {
         return Ok(None);
     }
     let Ok(new) = build_medians(agg, config) else { return Ok(None) }; // (a rewrite that can't be made leaves the query as it was)
     Ok(same_fields(&new, plan).then_some(new))
 }
 
-/// The median a rewrite takes: `median(x)`, under an alias if any, over one argument, with no DISTINCT, FILTER, ORDER BY
-/// or null handling. A median over the rule's own output (its `__pondra_middle` column) is not taken again.
-fn median_of(e: &Expr) -> Option<&AggregateFunction> {
+/// The median a rewrite takes: `median(x)`, under an alias if any, over one argument of a number (`schema`: the input's), with
+/// no DISTINCT, FILTER, ORDER BY or null handling. A median over the rule's own output (its `__pondra_middle` column) is not taken again.
+fn median_of<'e>(e: &'e Expr, schema: &DFSchema) -> Option<&'e AggregateFunction> {
     let e = if let Expr::Alias(a) = e { a.expr.as_ref() } else { e };
     let Expr::AggregateFunction(f) = e else { return None };
     let p = &f.params;
     let own = matches!(p.args.first(), Some(Expr::Column(c)) if c.relation.is_none() && c.name.starts_with("__pondra_middle"));
-    let ok = f.func.name() == "median" && p.args.len() == 1 && !p.distinct && p.filter.is_none() && p.order_by.is_empty() && p.null_treatment.is_none() && !own;
+    let numeric = p.args.first().is_some_and(|x| x.get_type(schema).is_ok_and(|t| t.is_numeric()));
+    let ok = f.func.name() == "median" && p.args.len() == 1 && !p.distinct && p.filter.is_none() && p.order_by.is_empty() && p.null_treatment.is_none() && !own && numeric;
     ok.then_some(f)
 }
 
@@ -325,7 +326,7 @@ fn named(name: &str) -> Expr {
 /// one row, and the rows are joined by a cross join.
 fn build_medians(agg: &Aggregate, config: &dyn OptimizerConfig) -> Result<LogicalPlan> {
     let n = agg.group_expr.len();
-    let picked: Vec<Option<&AggregateFunction>> = agg.aggr_expr.iter().map(median_of).collect();
+    let picked: Vec<Option<&AggregateFunction>> = agg.aggr_expr.iter().map(|e| median_of(e, agg.input.schema())).collect();
     let mut rest: Vec<Expr> = agg.aggr_expr.iter().zip(&picked).filter(|(_, m)| m.is_none()).map(|(e, _)| e.clone()).collect();
     if rest.is_empty() && n == 0 {
         rest.push(count(lit(1_i64)).alias(config.alias_generator().next("__pondra_middle_count"))); // (no keys and no aggregate is no plan: a count stands in, not projected)

@@ -292,3 +292,21 @@ SELECT * FROM ac9 ORDER BY id
 ----
 1 5
 2 5
+
+# ADD COLUMN of a CHAR(n) checks its default as a VARCHAR(n)'s: a default longer than n is refused (22001)
+statement ok
+CREATE TABLE ach (id INT)
+
+statement ok
+INSERT INTO ach VALUES (1)
+
+statement error 22001
+ALTER TABLE ach ADD COLUMN x CHAR(2) DEFAULT 'abc'
+
+statement ok
+ALTER TABLE ach ADD COLUMN y CHAR(2) DEFAULT 'ab'
+
+query I
+SELECT length(y) FROM ach
+----
+2

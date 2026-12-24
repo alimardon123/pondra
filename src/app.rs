@@ -315,7 +315,7 @@ const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transac
 pub(crate) fn moves(text: &str) -> bool {
     // (AT (OFFSET => -n) is n seconds before now: a moment that moves. Expanded, a table as it was is named `"at:…"`, which holds
     // its AT (…) as written: `past_names::spelled`)
-    static OFFSET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));
+    static OFFSET: crate::text::Look = crate::text::Look::new(&["offset"], || regex::Regex::new(r"(?i)\bAT\s*\(\s*OFFSET\s*=>").expect("a regex"));
     static WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(MOVING).expect("the words"));
     let starts = |i: usize| !text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
     WORDS.find_overlapping_iter(text).any(|m| starts(m.start())) || OFFSET.is_match(text) || crate::ext_names::mentioned(text)
