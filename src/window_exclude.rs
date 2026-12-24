@@ -53,15 +53,15 @@ fn refused(words: &str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("0A000", words))
 }
 
-/// The analyzer rule (before type coercion, beside `SimilarTo`): each window call whose first argument is marked becomes
-/// `Excluding` over the function it names, with the call's frame, partition and order as they were.
+/// The analyzer rule (before type coercion, beside `SimilarTo`) for the frames DataFusion doesn't answer: each window call whose
+/// first argument is marked becomes `Excluding` over the function it names, with the call's frame, partition and order as they
+/// were, and an aggregate over a frame whose first row moves one that lets rows go (`slides`).
 #[derive(Debug)]
 pub struct Excluded;
 
-/// Whether an expression is a window call with a marked first argument: the expression `Excluded` changes (its look, and its
-/// skip).
+/// Whether an expression is a window call `Excluded` changes (its look, and its skip).
 fn marks(e: &Expr) -> bool {
-    matches!(e, Expr::WindowFunction(w) if marked(w))
+    matches!(e, Expr::WindowFunction(w) if marked(w) || crate::slides::moves(w))
 }
 
 impl Looks for Excluded {
@@ -82,6 +82,7 @@ impl AnalyzerRule for Excluded {
             let t = named_exprs(plan, &mut |e| {
                 expr_up(e, &mut |e| match e {
                     Expr::WindowFunction(w) if marked(&w) => Ok(Transformed::yes(Expr::WindowFunction(Box::new(excluding(*w)?)))),
+                    Expr::WindowFunction(w) if crate::slides::moves(&w) => Ok(Transformed::yes(Expr::WindowFunction(Box::new(crate::slides::sliding(*w))))),
                     e => Ok(Transformed::no(e)),
                 })
             })?;

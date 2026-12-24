@@ -1,0 +1,119 @@
+# Aggregates that can't take a row back (bool_or, bit_and, string_agg, any_value) over a frame whose first row moves: Postgres 16's answers.
+statement ok
+CREATE TABLE mf AS SELECT v AS id, v % 2 AS g, v / 3 AS k, CASE WHEN v % 7 = 0 THEN NULL ELSE v * 5 % 11 END AS x, CASE WHEN v % 5 = 0 THEN NULL ELSE v % 4 = 1 END AS y, 's' || v AS s FROM generate_series(1, 12) q(v)
+
+query ITTT
+SELECT id, bool_or(y) OVER w, bool_and(y) OVER w, every(y) OVER w FROM mf WINDOW w AS (ORDER BY id ROWS 2 PRECEDING) ORDER BY id
+----
+1 true true true
+2 true false false
+3 true false false
+4 false false false
+5 false false false
+6 false false false
+7 false false false
+8 false false false
+9 true false false
+10 true false false
+11 true false false
+12 false false false
+
+query IIII
+SELECT id, bit_or(x) OVER w, bit_and(x) OVER w, bit_xor(x) OVER w FROM mf WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+----
+1 5 4 1
+2 11 8 3
+3 7 0 2
+4 11 8 11
+5 7 0 7
+6 15 0 6
+7 3 1 2
+8 15 0 9
+9 1 0 1
+10 7 4 4
+11 1 0 1
+12 7 4 3
+
+query ITIT
+SELECT id, string_agg(s, ',') OVER w, any_value(x) OVER w, array_agg(x) OVER w FROM mf WINDOW w AS (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) ORDER BY id
+----
+1 s2,s3,s4 10 [10, 4, 9]
+2 s3,s4,s5 4 [4, 9, 3]
+3 s4,s5,s6 9 [9, 3, 8]
+4 s5,s6,s7 3 [3, 8, NULL]
+5 s6,s7,s8 8 [8, NULL, 7]
+6 s7,s8,s9 7 [NULL, 7, 1]
+7 s8,s9,s10 7 [7, 1, 6]
+8 s9,s10,s11 1 [1, 6, 0]
+9 s10,s11,s12 6 [6, 0, 5]
+10 s11,s12 0 [0, 5]
+11 s12 5 [5]
+12 NULL NULL NULL
+
+query ITT
+SELECT id, string_agg(s, '') FILTER (WHERE x > 4) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), bool_or(y) FILTER (WHERE x > 4) OVER (PARTITION BY g ORDER BY id DESC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM mf ORDER BY id
+----
+1 s1 true
+2 s2s4s6s8s10s12 false
+3 NULL NULL
+4 s4s6s8s10s12 false
+5 NULL NULL
+6 s6s8s10s12 false
+7 NULL NULL
+8 s8s10s12 false
+9 NULL NULL
+10 s10s12 false
+11 NULL NULL
+12 s12 false
+
+query IITTI
+SELECT id, k, bool_and(y) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), string_agg(s, ',') OVER (ORDER BY k, id GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING), bit_or(x) OVER (ORDER BY k DESC RANGE BETWEEN 5 PRECEDING AND 3 PRECEDING) FROM mf ORDER BY id
+----
+1 0 false NULL 7
+2 0 false s1 7
+3 1 false s1,s2 5
+4 1 false s2,s3 5
+5 1 false s3,s4 5
+6 2 false s4,s5 NULL
+7 2 false s5,s6 NULL
+8 2 false s6,s7 NULL
+9 3 false s7,s8 NULL
+10 3 false s8,s9 NULL
+11 3 false s9,s10 NULL
+12 4 false s10,s11 NULL
+
+# (DuckDB 2.0's answers: Postgres has none of these)
+query IRTTT
+SELECT id, product(x) OVER w, histogram(x) OVER w, first(s) OVER w, last(s) OVER w FROM mf WINDOW w AS (ORDER BY id ROWS 2 PRECEDING) ORDER BY id
+----
+1 5 {5: 1} s1 s1
+2 50 {5: 1, 10: 1} s1 s2
+3 200 {4: 1, 5: 1, 10: 1} s1 s3
+4 360 {4: 1, 9: 1, 10: 1} s2 s4
+5 108 {3: 1, 4: 1, 9: 1} s3 s5
+6 216 {3: 1, 8: 1, 9: 1} s4 s6
+7 24 {3: 1, 8: 1} s5 s7
+8 56 {7: 1, 8: 1} s6 s8
+9 7 {1: 1, 7: 1} s7 s9
+10 42 {1: 1, 6: 1, 7: 1} s8 s10
+11 0 {0: 1, 1: 1, 6: 1} s9 s11
+12 0 {0: 1, 5: 1, 6: 1} s10 s12
+
+query IRRRI
+SELECT id, round(kurtosis(x) OVER w, 9), round(entropy(x) OVER w, 9), mad(x) OVER w, approx_count_distinct(x) OVER w FROM mf WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) ORDER BY id
+----
+1 NULL 1 0.5 2
+2 NULL 1 0.5 2
+3 NULL 1.584962501 1 3
+4 NULL 1.584962501 1 3
+5 NULL 1.584962501 1 3
+6 -1.2 2 1 4
+7 0.342857143 2 1 4
+8 -1.2 2.321928095 1 5
+9 -3.3 2 1.5 4
+10 -1.2 2.321928095 1 5
+11 NULL 1.584962501 1 3
+12 -1.2 2 1 4
+
+statement ok
+DROP TABLE mf
