@@ -142,6 +142,11 @@ pub fn fill_pending(name: &str, column: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("{name} has writes pending in this transaction, whose rows ADD COLUMN {column} with a DEFAULT would have to fill. In the same transaction, run ADD COLUMN {column} without it, UPDATE {name} SET {column} = …, then ALTER COLUMN {column} SET DEFAULT … and SET NOT NULL; or COMMIT first"))
 }
 
+/// DDL that runs at once in a transaction that gave `name`'s rows the value of a column it added, and changed them since (0A000).
+pub fn fill_changed(name: &str, column: &str) -> anyhow::Error {
+    crate::codes::coded("0A000", format!("this DDL runs at once, and before it the ADD COLUMN {column} of {name}, whose rows this transaction changed since: run it after COMMIT"))
+}
+
 /// DDL that runs at once in a transaction that adds a constraint to `name` which the rows there break until its COMMIT (0A000).
 pub fn rule_pending(name: &str) -> anyhow::Error {
     crate::codes::coded("0A000", format!("this DDL runs at once, and before it the constraints this transaction adds to {name}, which rows of {name} break until the COMMIT that changes them: run it after COMMIT"))

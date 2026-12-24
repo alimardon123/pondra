@@ -601,7 +601,7 @@ pub enum Change {
 /// `ADD COLUMN c type` that owes the rows there a value (ADR-090): NOT NULL, a DEFAULT, or both. A file has no value for a
 /// column that came after it, and reads as NULL in it. So a table with no rows takes the column in its entry alone
 /// (`defaults::fill`, `txn::Alter::Fill`), and one with rows is made again with it, each row given its value
-/// (`replace::add_filled`).
+/// (`replace::add_filled`), or has its rows changed by the transaction that adds it (`txn::filled_kept`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)] // (`txn::Commit::sent`)
 pub struct Filled {
@@ -617,6 +617,10 @@ pub struct Filled {
     /// where the ALTER is carried out, once, so a transaction's own rows are held to the id its COMMIT writes.
     #[serde(default)]
     pub id: String,
+    /// The commit as of which the transaction that keeps the ALTER gave the rows there the value itself (`txn::filled_kept`): its
+    /// COMMIT is refused where one came since (`defaults::unwritten`). None: there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<u64>,
 }
 
 /// Where a column goes among a table's columns as SQL lists them: `ALTER COLUMN c FIRST | AFTER b`, `ADD COLUMN … FIRST |

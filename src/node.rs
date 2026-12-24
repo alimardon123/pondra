@@ -17,6 +17,7 @@ use crate::members::Members;
 
 #[cfg(feature = "doors")] mod run;
 #[cfg(feature = "doors")] pub(crate) mod kept;
+#[cfg(feature = "doors")] pub(crate) mod late;
 #[cfg(feature = "doors")] pub use run::{Node, Options};
 #[cfg(feature = "doors")] pub use kept::State;
 #[cfg(feature = "doors")] pub(crate) use run::{request, Held, Ports};
@@ -458,8 +459,10 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     // Followers keep the leader's changes that aren't in the bucket yet (replicated acks);
     // a new leader first commits what they hold from the previous one.
     lake.node.trace("warming");
+    // (a node that starts late has no term to recover for until it claims one: `late::lead` does this, as the claim's first step)
+    let late = lake.cat.late().is_some();
     let recovered = match (leader, &replica) {
-        (true, Some(own)) => {
+        (true, Some(own)) if !late => {
             // (the members are asked with the nodes' key: one that just restarted holds an
             // unsigned call until it has caught up, and it catches up from this leader)
             if crate::calls::node_key(&lake.node).is_none() {
@@ -494,8 +497,8 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     lake.node.trace("followers' changes recovered");
     let lock = Arc::new(crate::lake_lock::LakeLock::of(&lake)); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
-    if leader && lives {
-        lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
+    if leader && lives && !late {
+        lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them; `late::lead` for a late node)
         lake.node.trace("the catalog's records kept");
     }
     let seq = if leader { Some(log::Sequencer::start(lake.clone(), pace).await?) } else { None };
@@ -1030,13 +1033,13 @@ mod tests {
         crate::terms::step_down(&store, first.n, &before.claims, None).await;
         drop(before); // (the process that led it ended)
         let start = reads();
-        let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
-        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader().n, 2, "the next term, claimed");
         // (then, beside its claim, where the log of the term before ended: `kv::claimed`, no round trip more)
         assert!(reads() - start > 2, "the term's record and its mark, and `left` beside the claim: {}", reads() - start);
         let start = reads();
-        let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
-        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader().n, 2, "its own term, taken back");
         assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
     }
 
@@ -6634,7 +6637,7 @@ mod tests {
     /// Rows shaped before an ADD COLUMN that gives each row a value came don't land without it (invariant 535): a transaction's
     /// INSERT into a table another session gave such a column meanwhile is 40001 at COMMIT. And an ALTER kept until COMMIT, as the
     /// table had no rows, is 40001 where one came meanwhile; with none, it lands with the transaction's own rows, and ROLLBACK
-    /// forgets it.
+    /// forgets it. Of a table with rows the transaction gives them the value, and COMMIT is 40001 where another write came since.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_added_columns_value_is_in_every_row_that_races_it() {
         async {
@@ -6672,6 +6675,71 @@ mod tests {
             steps(&["BEGIN", "ALTER TABLE t ADD COLUMN d INT NOT NULL DEFAULT 8", "INSERT INTO t (id) VALUES (2)", "CREATE TABLE made (id BIGINT)", "ALTER TABLE made ADD COLUMN c INT NOT NULL DEFAULT 4", "INSERT INTO made (id) VALUES (1)", "COMMIT"]).await;
             assert_eq!(run("SELECT * FROM t").await, "2 7 8");
             assert_eq!(run("SELECT * FROM made").await, "1 4");
+
+            // (a table with rows: the transaction gives them the value, and COMMIT finds no row it hasn't given it to)
+            for (other, left) in [("INSERT INTO t (id) VALUES (3)", "2"), ("UPDATE t SET c = 70 WHERE id = 2", "2"), ("DELETE FROM t WHERE id = 3", "1")] {
+                steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9"]).await;
+                assert_eq!(in_session_rows(&app, "txn-1", "SELECT DISTINCT e FROM t").await.unwrap(), "9", "each row, before its COMMIT");
+                run(other).await;
+                let e = in_session(&app, "txn-1", "COMMIT").await.expect_err("a row came, changed or went");
+                assert_eq!(crate::codes::of(&e), "40001", "{other}: {e:#}");
+                assert_eq!(run("SELECT count(*) FROM t").await, left, "{other}");
+            }
+            assert_eq!(run("SELECT * FROM t").await, "2 70 8", "nothing of it landed");
+            // (a DDL that runs at once takes the column with it, its value in each row; not over rows the transaction changed since)
+            run("CREATE TABLE k (id BIGINT)").await;
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9", "UPDATE t SET e = 10"]).await;
+            let e = in_session(&app, "txn-1", "ALTER TABLE k ADD PRIMARY KEY (id)").await.expect_err("its rows changed since");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            steps(&["ROLLBACK", "BEGIN", "ALTER TABLE t ADD COLUMN e INT NOT NULL DEFAULT 9", "SAVEPOINT s", "ALTER TABLE k ADD PRIMARY KEY (id)"]).await;
+            assert_eq!(in_session_rows(&app, "txn-1", "SELECT * FROM t").await.unwrap(), "2 70 8 9");
+            steps(&["UPDATE t SET e = 11", "COMMIT"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "2 70 8 11");
+            // (a key that leaves a row out: an UPDATE would take away the one whose parent went, so the table is made again at once)
+            for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1), (2)", "CREATE TABLE left_out (p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)", "INSERT INTO left_out VALUES (1), (2)", "DELETE FROM p WHERE id = 1"] {
+                run(sql).await;
+            }
+            steps(&["BEGIN", "ALTER TABLE left_out ADD COLUMN c INT NOT NULL DEFAULT 5", "COMMIT"]).await;
+            assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
+            run("ALTER TABLE left_out ADD PRIMARY KEY (p)").await; // (made again too, with every row it had)
+            assert_eq!(run("SELECT count(*), sum(c) FROM left_out").await, "2 10");
+            // (nothing ran at once before a refusal: the transaction's own table is not in the lake)
+            steps(&["BEGIN", "CREATE TABLE mine (p BIGINT REFERENCES p NOT ENFORCED ON VIOLATION DROP ROW)", "INSERT INTO mine VALUES (2)"]).await;
+            let e = in_session(&app, "txn-1", "ALTER TABLE mine ADD COLUMN c INT DEFAULT 5").await.expect_err("its rows are the transaction's");
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}");
+            steps(&["ROLLBACK"]).await;
+            let e = run_sql(&app, &node, "SELECT * FROM mine").await.expect_err("gone with its transaction");
+            assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
+            // (a savepoint from before the column went in at once: its rows are read again, and the column stays)
+            steps(&["BEGIN", "SELECT * FROM t WHERE id = 2 FOR UPDATE", "SAVEPOINT s", "ALTER TABLE t ADD COLUMN f INT DEFAULT 1", "CREATE VIEW seen AS SELECT f FROM t", "ROLLBACK TO s", "UPDATE t SET c = 71 WHERE id = 2", "COMMIT"]).await;
+            assert_eq!(run("SELECT * FROM t").await, "2 71 8 11 1");
+            // (a key whose parent's row is the transaction's own: a DDL that runs at once would leave it in the lake, and a ROLLBACK take the row)
+            for sql in ["CREATE TABLE up (id BIGINT PRIMARY KEY)", "CREATE TABLE down (up BIGINT)", "INSERT INTO down VALUES (7)"] {
+                run(sql).await;
+            }
+            for (own, held) in [(&["BEGIN", "INSERT INTO up VALUES (7)"], false), (&["BEGIN", "UPDATE down SET up = NULL"], false), (&["BEGIN", "INSERT INTO up VALUES (8)"], true)] {
+                steps(own).await;
+                if held {
+                    run("INSERT INTO up VALUES (7)").await;
+                }
+                steps(&["ALTER TABLE down ADD CONSTRAINT k FOREIGN KEY (up) REFERENCES up"]).await;
+                let ran = in_session(&app, "txn-1", "CREATE VIEW w AS SELECT 1 AS one").await;
+                assert_eq!(ran.as_ref().err().map(|e| crate::codes::of(e)), (!held).then_some("0A000"), "{own:?}: {ran:?}");
+                steps(&["ROLLBACK"]).await;
+                assert_eq!(run("SELECT count(*) FROM pg_constraint WHERE conname = 'k'").await, if held { "1" } else { "0" }, "{own:?}");
+            }
+            // (a refusal once some of it is in: no savepoint brings back what ran, and only a ROLLBACK is left)
+            run("CREATE TABLE u (id BIGINT)").await;
+            run("INSERT INTO u VALUES (1)").await;
+            steps(&["BEGIN", "ALTER TABLE t ADD COLUMN g INT DEFAULT 1", "SAVEPOINT s", "ALTER TABLE u ADD COLUMN g INT DEFAULT 1"]).await;
+            run("INSERT INTO u VALUES (2)").await;
+            for (sql, code) in [("CREATE VIEW v AS SELECT 1 AS one", "40001"), ("ROLLBACK TO s", "3B001")] {
+                let e = in_session(&app, "txn-1", sql).await.expect_err("a row came into u");
+                assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
+            }
+            steps(&["ROLLBACK"]).await;
+            assert_eq!(run("SELECT g FROM t").await, "1");
+            assert_eq!(run("SELECT count(*) FROM u").await, "2");
             marks.abort();
         }
         .await
@@ -8227,6 +8295,50 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT sum(id) AS n FROM t -- after a fold").await.unwrap(), "220573506", "the rows before the fold and after it");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id -- after a fold").await.unwrap(), "21004", "a self join by column after a fold");
         }
+        .await
+    }
+
+    /// The `v` values of one of a table's files, read on its own in one partition: nulls as None, in the file's order.
+    async fn values_of(lake: &crate::store::Lake, meta: &crate::store::TableMeta, f: &crate::store::DataFile) -> Vec<Option<i64>> {
+        use datafusion::arrow::array::{Array, Int64Array};
+        let (ctx, schema) = (lake.session_with(1), meta.schema().unwrap());
+        let batches = crate::query::files_once(lake, &ctx, &[f], meta, &schema).await.unwrap().collect().await.unwrap();
+        batches.iter().flat_map(|b| {
+            let v = b.column_by_name("v").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            (0..v.len()).map(|i| v.is_valid(i).then(|| v.value(i))).collect::<Vec<_>>()
+        }).collect()
+    }
+
+    /// A bulk write into a table clustered by `v` writes each file in `v`'s order, nulls last, whichever statement wrote it:
+    /// CREATE TABLE … AS, INSERT … SELECT and a partitioned table's rows (`write_streams_as`).
+    /// The rows out are the rows in: the same count and sums as the source. Shuffled input (`(value * 7919) % 365`) is written
+    /// as it comes without the sort, so each file's `v` runs through the whole range.
+    #[tokio::test]
+    async fn a_bulk_writes_files_are_in_the_clusters_order() {
+        crate::ext::scope(true, async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = "SELECT value AS id, CASE WHEN value % 50 = 0 THEN NULL ELSE (value * 7919) % 365 END AS v FROM range(0, 300000)";
+            run_sql(&app, &node, &format!("CREATE TABLE src AS {rows}")).await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ct WITH (cluster_by = 'v') AS SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ins (id BIGINT, v BIGINT) WITH (cluster_by = 'v')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ins SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE pt (id BIGINT, v BIGINT) WITH (cluster_by = 'v', partition_by = 'bucket(4, id)')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO pt SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE pct WITH (cluster_by = 'v', partition_by = 'bucket(4, id)') AS SELECT id, v FROM src").await.unwrap();
+            let want = run_sql(&app, &node, "SELECT count(*), sum(id), sum(v), count(v) FROM src").await.unwrap();
+            for name in ["ct", "ins", "pt", "pct"] {
+                assert_eq!(run_sql(&app, &node, &format!("SELECT count(*), sum(id), sum(v), count(v) FROM {name}")).await.unwrap(), want, "{name}: the rows in are the rows out");
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().expect("its entry");
+                assert!(!meta.files.is_empty(), "{name} has files");
+                for f in &meta.files {
+                    let v = values_of(&app.lake, &meta, f).await;
+                    assert!(v.windows(2).all(|w| (w[0].is_none(), w[0].unwrap_or(0)) <= (w[1].is_none(), w[1].unwrap_or(0))), "{name}: a file's v is in order, nulls last");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
         .await
     }
 

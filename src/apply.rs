@@ -1704,7 +1704,7 @@ mod tests {
             let steps = table_change(&lake, &declared("CREATE TABLE t (a INT, b BIGINT, c INT NOT NULL DEFAULT 0, d SERIAL)"), &m, &scope).await.unwrap();
             let added: Vec<&str> = steps.iter().map(|s| s.split_once(" ADD COLUMN ").expect("a column added").1).collect();
             assert_eq!(added, ["b bigint", "c INT NOT NULL DEFAULT 0", "d SERIAL"]);
-            let c = crate::ddl::Filled { column: "c".into(), sql_type: "INT".into(), not_null: true, default: Some("0".into()), place: None, id: "c1".into() };
+            let c = crate::ddl::Filled { column: "c".into(), sql_type: "INT".into(), not_null: true, default: Some("0".into()), place: None, id: "c1".into(), read: None };
             crate::defaults::column_filled(&lake, "t", &mut m, &c).await.unwrap();
             assert_eq!(table_change(&lake, &declared("CREATE TABLE t (a INT, c INT NOT NULL DEFAULT 0)"), &m, &scope).await.unwrap(), Vec::<String>::new());
         }

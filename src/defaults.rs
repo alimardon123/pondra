@@ -71,6 +71,7 @@ pub struct Node<'a> {
     scope: crate::rights::Scope, // (whom a DEFAULT's `nextval` moves a sequence for: the writer's, `seq::may_move`)
     at: Option<chrono::DateTime<chrono::Utc>>,
     spans: bool,
+    copies: bool, // (`copying`)
 }
 
 /// The node's own work's scope (`Principal::node`: whole, asked as an admin's). Kept here once, so `Node::of_node` and the
@@ -80,10 +81,10 @@ fn node_scope() -> crate::rights::Scope { crate::auth::Principal::node().scope }
 impl<'a> Node<'a> {
     /// The host of a write on `lake` for whom `scope` is: `now()` in a DEFAULT is the time its values are worked out, and a
     /// DEFAULT's `nextval` moves a sequence for `scope` (`Scope::onto`, `seq::may_move`).
-    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, asked: None, scope: scope.clone(), at: None, spans: false } }
+    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, asked: None, scope: scope.clone(), at: None, spans: false, copies: false } }
 
     /// `new`, for the node's own work (what no request asked for): its DEFAULTs move sequences as the node.
-    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, asked: None, scope: node_scope(), at: None, spans: false } }
+    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, asked: None, scope: node_scope(), at: None, spans: false, copies: false } }
 
     /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
     /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
@@ -95,6 +96,10 @@ impl<'a> Node<'a> {
 
     /// `at`'s, for a bulk write's batches: `rules::Host::spans`.
     pub fn spanning(self) -> Self { Node { spans: true, ..self } }
+
+    /// `at`'s, for rows copied from the table their own is made of (`replace::copy_rows`), when `copies`: a FOREIGN KEY that leaves a
+    /// row out (ON VIOLATION DROP ROW) did so as each was written, so one there stays though its parent has gone since.
+    pub fn copying(self, copies: bool) -> Self { Node { copies, ..self } }
 }
 
 impl crate::rules::Host for Node<'_> {
@@ -103,7 +108,8 @@ impl crate::rules::Host for Node<'_> {
     fn spans(&self) -> bool { self.spans }
 
     fn waits(&self, name: &str, link: &crate::rules::Link) -> bool {
-        link.enforced && (crate::txn::waits(&crate::links::mark(name, &link.rule.id), link.held.defer) || crate::txn::switched_off(name))
+        self.copies && link.rule.on == crate::rules::OnViolation::Drop
+            || link.enforced && (crate::txn::waits(&crate::links::mark(name, &link.rule.id), link.held.defer) || crate::txn::switched_off(name))
     }
 
     // (the smaller: the snapshot is the session's lake's, `lake` may be another database's)
@@ -215,7 +221,7 @@ pub async fn alter(lake: &Lake, table: &str, column: &str, change: Change) -> Re
 /// `ADD COLUMN` with a value for the rows there (`f`), of a table that has none (leader, under the lake's lock): its entry alone
 /// changes, in one commit. 40001 where it has some: the node that asked makes the table again (`replace::add_filled`).
 async fn fill(lake: &Lake, table: &str, f: &Filled) -> Result<Value> {
-    let _held = unwritten(lake, table).await?;
+    let _held = unwritten(lake, table, f.read).await?;
     let key = crate::store::table_key(table);
     let mut m: TableMeta = lake.cat.get(&key).await?.with_context(|| format!("no table {table}"))?; // (read once its appends are held)
     let (puts, readers) = column_filled(lake, table, &mut m, f).await?;
@@ -224,12 +230,17 @@ async fn fill(lake: &Lake, table: &str, f: &Filled) -> Result<Value> {
     Ok(json!({"table": table, "publish": m.publish}))
 }
 
-/// Table `table`'s appends held (`ddl::still`), and no row in it as they are (40001 otherwise): what an ADD COLUMN that owes the
-/// rows there a value needs to change the entry alone, at once (`fill`) and at a transaction's COMMIT (`txn::write_changes`). A
-/// row that comes meanwhile waits for the commit, and then goes back to be shaped with the column (`TableMeta::filled`).
-pub(crate) async fn unwritten(lake: &Lake, table: &str) -> Result<crate::log::Hold> {
+/// Table `table`'s appends held (`ddl::still`), and no row in it as they are, or with `read` none written since that commit, whose
+/// rows a transaction gave the value itself (40001 otherwise): what an ADD COLUMN that owes the rows there a value needs to change
+/// the entry alone, at once (`fill`) and at a transaction's COMMIT (`txn::write_changes`). A row that comes meanwhile waits for the
+/// commit, and then goes back to be shaped with the column (`TableMeta::filled`).
+pub(crate) async fn unwritten(lake: &Lake, table: &str, read: Option<u64>) -> Result<crate::log::Hold> {
     let held = crate::ddl::still(lake, &[table.to_string(), crate::sys::deleted(table)]).await?;
-    if crate::write::holds_rows(lake, table).await? {
+    let came = match (read, lake.cat.get::<TableMeta>(&crate::store::table_key(table)).await?) {
+        (Some(at), Some(m)) => crate::replace::written_since(lake, table, &m, at).await?,
+        _ => crate::write::holds_rows(lake, table).await?,
+    };
+    if came {
         return Err(crate::codes::coded("40001", format!("could not serialize the ALTER TABLE {table}: rows came into it while it ran. Run it again")));
     }
     Ok(held)
