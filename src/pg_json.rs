@@ -16,7 +16,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::{Column, DFSchema, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::expr::{Alias, GetFieldAccess, ScalarFunction};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
-use datafusion::logical_expr::{lit, Expr, ExprSchemable, ScalarUDF, Signature, Volatility};
+use datafusion::logical_expr::{lit, ColumnarValue, Expr, ExprSchemable, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
@@ -114,10 +114,14 @@ fn operator(op: &BinaryOperator) -> Option<(&'static str, bool)> {
     })
 }
 
-/// The element function `->` and `->>` call when a jsonb document takes an integer index: Postgres has no `jsonb -> integer`
-/// for a scalar's `0`, so the index reads a scalar as a one-element array, and json's and text's stay as they are.
+/// The element function `->` and `->>` call when a jsonb document takes an integer index: Postgres reads a jsonb scalar there
+/// as an array of one item, which 0 and -1 reach. An index written as another number reaches none, so it stays the operator's
+/// own, as json's and a text's do.
 fn element_of(e: &RawBinaryExpr, schema: &DFSchema) -> Option<&'static str> {
     if !matches!(e.op, BinaryOperator::Arrow | BinaryOperator::LongArrow) || !e.right.get_type(schema).is_ok_and(|t| is_integer(&t)) {
+        return None;
+    }
+    if matches!(&e.right, Expr::Literal(v, _) if !matches!(v.cast_to(&DataType::Int64), Ok(ScalarValue::Int64(Some(0 | -1))))) {
         return None;
     }
     if !e.left.to_field(schema).is_ok_and(|(_, f)| json_mark(&f) == Some("jsonb")) {
@@ -225,10 +229,10 @@ static FUNCTIONS: LazyLock<Vec<Arc<ScalarUDF>>> = LazyLock::new(|| {
     // (a path's keys are any number of text arguments: `json_extract_path(doc, 'a', 'b')`; zero keys are refused in `extract`)
     let any = || Signature::variadic_any(Volatility::Immutable);
     vec![
-        Arc::new(follows_json("json_object_field", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Arrow, false).map_err(fail)).with_aliases(["jsonb_object_field", "json_array_element"])),
-        Arc::new(follows_json("jsonb_array_element", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Element, false).map_err(fail))),
-        Arc::new(function("jsonb_array_element_text", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Element, true).map_err(fail))),
-        Arc::new(follows_json("pondra_jsonb_subscript", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Subscript, false).map_err(fail))),
+        Arc::new(follows_json("json_object_field", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Arrow).map_err(fail)).with_aliases(["jsonb_object_field", "json_array_element"])),
+        Arc::new(follows_json("jsonb_array_element", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Element).map_err(fail))),
+        Arc::new(ScalarUDF::new_from_impl(ElementText { found: datafusion_functions_json::udfs::json_as_text_udf(), signature: two() })),
+        Arc::new(follows_json("pondra_jsonb_subscript", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Subscript).map_err(fail))),
         Arc::new(follows_json("pondra_json_path", two(), |_| DataType::Utf8, |a, n| path(a, n, false).map_err(fail))),
         Arc::new(function("pondra_json_path_text", two(), |_| DataType::Utf8, |a, n| path(a, n, true).map_err(fail))),
         Arc::new(marked("pondra_json_at", two(), |_| DataType::Utf8, Some("json"), |a, n| json_at(a, n, false).map_err(fail))),
@@ -318,8 +322,12 @@ enum Step<'a> {
     Path(&'a str),
     /// A pointer's digit part: an object's member, or an array's element when the digits spell an index (`pointer_index`).
     Digits(&'a str),
+    /// `Path` of a whole number: an array's element, or the member of an object the number is written as.
+    Number(i64),
     /// jsonb's `jsonb_array_element`: an array's element, or a scalar as a one-element array (index 0 or -1 reaches it).
     Item(i64),
+    /// `Item` of a scalar alone: an array has nothing there.
+    Scalar(i64),
 }
 
 /// `#>` (`text` false) and `#>>` (true): what the path reaches in each document, NULL where it reaches nothing.
@@ -427,7 +435,7 @@ fn keys_path(keys: &[ArrayRef], n: usize) -> anyhow::Result<Lists> {
 
 /// Which step `field` makes of its key. `->` (`Arrow`) takes an object's text key or an array's integer index;
 /// `jsonb_array_element` (`Element`) takes an integer index only, and reaches a scalar as a one-element array;
-/// a jsonb subscript (`Subscript`) takes its key as text, an integer spelled as text, which an array reads where it spells one.
+/// a jsonb subscript (`Subscript`) takes a text or an integer for either: an index of an array, a member of an object.
 #[derive(Clone, Copy)]
 enum Via {
     Arrow,
@@ -435,52 +443,84 @@ enum Via {
     Subscript,
 }
 
-/// `->`, `jsonb_array_element`, a jsonb subscript and their kin: the value a step reaches in each document, as JSON text, or
-/// as `->>` (`text`) answers it. Each row reads its own document; NULL where a key is NULL or the document has nothing there.
-fn field(a: &[ArrayRef], n: usize, via: Via, text: bool) -> anyhow::Result<ArrayRef> {
+/// `->`, `jsonb_array_element`, a jsonb subscript and their kin: the value a step reaches in each document, as JSON text.
+/// Each row reads its own document; NULL where a key is NULL or the document has nothing there.
+fn field(a: &[ArrayRef], n: usize, via: Via) -> anyhow::Result<ArrayRef> {
     // A table's text is a string view, and a batch of one is read where it lies: a copy of every document per batch
     // cost `->` half its speed on a million rows.
     if a[0].data_type() == &DataType::Utf8View {
-        return field_of(a[0].as_string_view(), &a[1], n, via, text);
+        return field_of(a[0].as_string_view(), &a[1], n, via);
     }
     let docs = cast(&a[0], &DataType::Utf8)?;
-    field_of(docs.as_string::<i32>(), &a[1], n, via, text)
+    field_of(docs.as_string::<i32>(), &a[1], n, via)
 }
 
 /// `field` over a column of documents, whichever string array holds them.
-fn field_of<'a, D>(docs: D, key: &ArrayRef, n: usize, via: Via, text: bool) -> anyhow::Result<ArrayRef>
+fn field_of<'a, D>(docs: D, key: &ArrayRef, n: usize, via: Via) -> anyhow::Result<ArrayRef>
 where
     D: ArrayAccessor<Item = &'a str> + Array + Copy,
 {
-    if matches!(via, Via::Subscript) {
-        let keys = cast(key, &DataType::Utf8)?;
-        let keys = keys.as_string::<i32>();
-        return Ok(each_row(docs, n, |i| keys.is_valid(i).then(|| Step::Path(keys.value(i))), text));
-    }
     // (`jsonb_array_element` takes its index as an integer, a text one as Postgres's unknown literal reads as one)
     if matches!(via, Via::Element) || is_integer(key.data_type()) {
         let keys = cast(key, &DataType::Int64)?;
         let keys = keys.as_primitive::<Int64Type>();
-        let step = |i: usize| keys.is_valid(i).then(|| if matches!(via, Via::Element) { Step::Item(keys.value(i)) } else { Step::Index(keys.value(i)) });
-        return Ok(each_row(docs, n, step, text));
+        let step = |at| match via {
+            Via::Arrow => Step::Index(at),
+            Via::Element => Step::Item(at),
+            Via::Subscript => Step::Number(at),
+        };
+        return Ok(each_row(docs, n, |i| keys.is_valid(i).then(|| step(keys.value(i)))));
     }
     let keys = cast(key, &DataType::Utf8)?;
     let keys = keys.as_string::<i32>();
-    Ok(each_row(docs, n, |i| keys.is_valid(i).then(|| Step::Key(keys.value(i))), text))
+    let step = |key| if matches!(via, Via::Subscript) { Step::Path(key) } else { Step::Key(key) };
+    Ok(each_row(docs, n, |i| keys.is_valid(i).then(|| step(keys.value(i)))))
 }
 
-/// One step per row over a column of documents. `step(i)` is row `i`'s step, None where its key is NULL. As text (`text`),
-/// each answer is `->>`'s: a JSON string's content, NULL for a JSON null, else as written (`text_of`, which cannot refuse
-/// when `jsonb` is false).
-fn each_row<'a, 's, D>(docs: D, n: usize, step: impl Fn(usize) -> Option<Step<'s>>, text: bool) -> ArrayRef
+/// One step per row over a column of documents, as text. `step(i)` is row `i`'s step, None where its key is NULL.
+fn each_row<'a, 's, D>(docs: D, n: usize, step: impl Fn(usize) -> Option<Step<'s>>) -> ArrayRef
 where
     D: ArrayAccessor<Item = &'a str> + Array + Copy,
 {
-    let found = (0..n).map(|i| if docs.is_null(i) { None } else { step(i).and_then(|s| find(docs.value(i), &[s])) });
-    if text {
-        return texts_out(found.map(|raw| raw.and_then(|raw| text_of(raw, false).ok().flatten())));
+    let out = (0..n).map(|i| if docs.is_null(i) { None } else { step(i).and_then(|s| find(docs.value(i), &[s])) });
+    Arc::new(StringArray::from_iter(out))
+}
+
+/// `jsonb_array_element_text`, jsonb's `->>` of an index: `found`, functions-json's `->>`, with its speed and its place in a
+/// plan, and where that finds nothing at 0 or -1, a scalar document's own text.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ElementText {
+    found: Arc<ScalarUDF>,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for ElementText {
+    fn name(&self) -> &str { "jsonb_array_element_text" }
+    fn signature(&self) -> &Signature { &self.signature }
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Utf8) }
+    fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement { self.found.placement(args) }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        args.args[1] = args.args[1].cast_to(&DataType::Int64, None)?;
+        let (doc, index, n) = (args.args[0].clone(), args.args[1].clone(), args.number_rows);
+        let found = self.found.invoke_with_args(args)?.cast_to(&DataType::Utf8, None)?;
+        let none_missing = match &found {
+            ColumnarValue::Array(a) => a.null_count() == 0,
+            ColumnarValue::Scalar(v) => !v.is_null(),
+        };
+        if none_missing {
+            return Ok(found);
+        }
+        let one = matches!(found, ColumnarValue::Scalar(_));
+        let n = if one { 1 } else { n }; // (constants are read once, for no rows too)
+        let (doc, index, found) = (as_text(&doc.into_array(n)?)?, index.into_array(n)?, found.into_array(n)?);
+        let (index, found) = (index.as_primitive::<Int64Type>(), found.as_string::<i32>());
+        let scalar = |i: usize| (!is_null_at(&doc, i) && index.is_valid(i)).then(|| child(text_at(&doc, i), Step::Scalar(index.value(i)))).flatten();
+        let out: ArrayRef = Arc::new(StringArray::from_iter((0..n).map(|i| match found.is_valid(i) {
+            true => Some(Cow::Borrowed(found.value(i))),
+            false => scalar(i).and_then(unquoted).map(Cow::Owned),
+        })));
+        Ok(if one { ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?) } else { ColumnarValue::Array(out) })
     }
-    Arc::new(StringArray::from_iter(found))
 }
 
 pub(crate) fn is_integer(d: &DataType) -> bool {
@@ -597,12 +637,13 @@ fn child<'a>(doc: &'a str, step: Step) -> Option<&'a str> {
             b'[' => element(doc, pointer_index(text)?),
             _ => None,
         },
-        Step::Item(at) => match doc.trim_start_matches(JSON_SPACE).as_bytes().first()? {
-            b'[' => element(doc, at),
-            b'{' => None,
-            // (a scalar is a one-element array: `'5'::jsonb -> 0` and `-> -1` are 5, and no other index reaches it)
-            _ => (at == 0 || at == -1).then(|| doc.trim_matches(JSON_SPACE)),
-        },
+        Step::Number(at) => element(doc, at).or_else(|| member(doc, &at.to_string())),
+        Step::Item(at) => element(doc, at).or_else(|| child(doc, Step::Scalar(at))),
+        // (`'5'::jsonb -> 0` and `-> -1` are 5, and no other index reaches it)
+        Step::Scalar(at) => {
+            let doc = doc.trim_matches(JSON_SPACE);
+            ((at == 0 || at == -1) && !doc.is_empty() && !doc.starts_with(['[', '{'])).then_some(doc)
+        }
     }
 }
 

@@ -75,6 +75,10 @@ fn written(s: &str, for_decimal: bool) -> Cow<'_, str> {
 
 /// Whether `s` may be one of `written`'s forms: it has an underscore, or a `0` and a radix letter after its sign.
 fn needs(s: &str) -> bool {
+    // (every letter and the underscore have the bit 0x40, no digit, sign, point or space has it: most texts are told here)
+    if s.bytes().fold(0, |all, b| all | b) & 0x40 == 0 {
+        return false;
+    }
     let t = s.trim_start().trim_start_matches(['+', '-']).as_bytes();
     (t.len() > 2 && t[0] == b'0' && matches!(t[1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')) || s.as_bytes().contains(&b'_')
 }
@@ -125,12 +129,14 @@ impl ScalarUDFImpl for WholeText {
 
 /// `written` of each text in `a`, or `a` itself when none needs it.
 fn texts(a: &ArrayRef, decimal: bool) -> ArrayRef {
-    let any = |mut v: Box<dyn Iterator<Item = Option<&str>> + '_>| v.any(|s| s.is_some_and(needs));
+    fn any<'a>(mut texts: impl Iterator<Item = Option<&'a str>>) -> bool {
+        texts.any(|s| s.is_some_and(needs))
+    }
     let read = |s: Option<&str>| s.map(|s| written(s, decimal).into_owned());
     match a.data_type() {
-        DataType::Utf8 if any(Box::new(a.as_string::<i32>().iter())) => Arc::new(a.as_string::<i32>().iter().map(read).collect::<StringArray>()),
-        DataType::LargeUtf8 if any(Box::new(a.as_string::<i64>().iter())) => Arc::new(a.as_string::<i64>().iter().map(read).collect::<LargeStringArray>()),
-        DataType::Utf8View if any(Box::new(a.as_string_view().iter())) => Arc::new(a.as_string_view().iter().map(read).collect::<StringViewArray>()),
+        DataType::Utf8 if any(a.as_string::<i32>().iter()) => Arc::new(a.as_string::<i32>().iter().map(read).collect::<StringArray>()),
+        DataType::LargeUtf8 if any(a.as_string::<i64>().iter()) => Arc::new(a.as_string::<i64>().iter().map(read).collect::<LargeStringArray>()),
+        DataType::Utf8View if any(a.as_string_view().iter()) => Arc::new(a.as_string_view().iter().map(read).collect::<StringViewArray>()),
         _ => a.clone(),
     }
 }
