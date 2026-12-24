@@ -86,7 +86,7 @@ fn each(stmt: &mut Statement, said: &Said, f: impl FnMut(&mut Select, usize, &mu
 /// Is one of the relations `s` reads the one `said` names? One with no name of its own may be.
 fn from(s: &Select, said: &Said) -> bool {
     let Said::Column { of, .. } = said else { return true };
-    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).any(|r| crate::measures::relation_name(r).is_none_or(|n| n == *of))
+    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).any(|r| crate::whole_rows::item_name(r).is_none_or(|n| n == *of))
 }
 
 #[cfg(test)]
