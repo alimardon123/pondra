@@ -108,7 +108,8 @@ pub(super) type Read = (Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log);
 /// them, the records (`BTreeMap` by key), and the log (`after` of the log's files, listed beside the snapshots, and the newest's mark). With
 /// no snapshot listed, the state starts empty at mark 0, when the log holds file 1 and at most `LOG_FILES` files (`from_nothing`).
 /// None when one of them can't be had, or the newest is over `most` bytes (none is read then): the caller opens the store. An error
-/// when the bucket itself refuses (a listing, or the snapshot's read: no rights, no network). Two round trips, three requests and one a log file since.
+/// when the bucket itself refuses (a listing, or a read of the snapshot or the log: no rights, no network). Two round trips, three
+/// requests and one a log file since.
 pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>, most: u64)
     -> Result<Option<Read>, Error> {
     let (listed, files) = tokio::try_join!(listed(store), files)?;
@@ -123,10 +124,13 @@ pub(super) async fn read(store: &Store, files: impl std::future::Future<Output =
         Err(object_store::Error::NotFound { .. }) => return Ok(None), // (a newer one took its place since the listing)
         Err(e) => return Err(Error::new(false, e)),
     };
-    // (a log file that can't be read was taken since the listing: the log can't be laid over, as with a hole in it)
-    let (Some(all), Ok(Some(log))) = (decode(&got), log) else { return Ok(None) };
+    // (a log file that isn't there was taken since the listing: the log can't be laid over, as with a hole in it)
+    let log = match log {
+        Err(e) if e.refused() => return Err(e),
+        log => log.ok().flatten(),
+    };
+    let (Some(all), Some(mut log)) = (decode(&got), log) else { return Ok(None) };
     let mut state = Snapshot::new(all);
-    let mut log = log;
     if state.lay(std::mem::take(&mut log.changes)).is_none() {
         return Ok(None);
     }

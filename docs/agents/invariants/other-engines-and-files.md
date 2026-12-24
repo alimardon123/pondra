@@ -138,7 +138,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 161. **A published version never looks like a change it isn't** (`iceberg::publish`,
    `delta::publish`): a file listed again is an existing entry with the sequence number and snapshot
    that first added it (`Published::since`, and the manifests a version drops, read); a version whose
-   rows didn't change (`TableMeta::rows_at`, the last purge) only rewrote files: Iceberg's `replace`,
+   rows didn't change (`TableMeta::came`, the last purge) only rewrote files: Iceberg's `replace`,
    Delta's `dataChange: false`. Writers' own conflict checks pass over Pondra's merges.
    `formats_check.py --spark … --only commits`.
 162. **A writer's change to files Pondra rewrote since is carried over** (`adopt::carry`): a file it

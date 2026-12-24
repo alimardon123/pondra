@@ -2,7 +2,7 @@
 //! (`PONDRA_SIM_SEED` runs one alone). The harness's own copies (tools/harness.py) stay for what the sim can't be: real
 //! processes, sockets and buckets.
 use super::cluster::Cluster;
-use super::faults::{Faults, Odds};
+use super::faults::{Faults, Odds, Op};
 use crate::terms::LEASE;
 use std::time::Duration;
 
@@ -2646,6 +2646,55 @@ async fn a_program_whose_first_writes_answer_is_lost_knows_its_own_file() {
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         assert_eq!(ids_of(&c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap()), vec![1, 2, 3], "seed {seed}: a guest's read\n{}", c.met());
+    }
+}
+
+/// As `a_program_whose_first_writes_answer_is_lost_knows_its_own_file`, and what fails is the look beside the write: the bucket refuses to say
+/// what comes after the log's last file, then takes the write's. The write is in, so it is told so, and no error that a client sends it again on.
+#[tokio::test(start_paused = true)]
+async fn a_program_whose_look_fails_beside_a_write_that_lands_says_it_landed() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.owned();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1], "seed {seed}: the first read\n{}", c.met());
+        c.faults(0).set(Op::Get, Odds { fail: 1.0, ..Default::default() });
+        let (status, code, said) = c.ask_with(0, "POST", "/sql", &[], b"INSERT INTO t VALUES (2)".to_vec()).await.unwrap();
+        c.faults(0).calm();
+        assert_eq!((status, code), (200, None), "seed {seed}: the write: {}\n{}", String::from_utf8_lossy(&said), c.met());
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1, 2], "seed {seed}: the read after the write\n{}", c.met());
+        // (a read has nothing of its own in the log to go by: it says that it can't look)
+        c.faults(0).set(Op::Get, Odds { fail: 1.0, ..Default::default() });
+        let (status, code, _) = c.ask_with(0, "POST", "/sql", &[], b"SELECT id FROM t".to_vec()).await.unwrap();
+        c.faults(0).calm();
+        assert!((status, code.as_deref()) == (503, Some("08006")) || status == 200, "seed {seed}: the read: {status} {code:?}\n{}", c.met());
+    }
+}
+
+/// A node stopped while the bucket answers nothing, with a file of its log on the way and the claim of its late start waiting for that file,
+/// ends all the same: each wait of a stop has its bound.
+#[tokio::test(start_paused = true)]
+async fn a_program_stopped_while_its_claim_waits_for_the_bucket_ends() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.owned();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        c.faults(0).freeze();
+        let write = async {
+            let _ = c.ask_with(0, "POST", "/sql", &[], b"INSERT INTO t VALUES (1)".to_vec()).await;
+        };
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(8)).await; // (it claims five seconds after its start)
+            c.stop(0);
+            c.until("member 0 ends", Duration::from_secs(120), || async { !c.up(0) }).await
+        };
+        tokio::select! {
+            ended = stop => { ended.unwrap_or_else(|e| panic!("seed {seed}: {e}")); }
+            () = async { write.await; std::future::pending().await } => {}
+        }
     }
 }
 

@@ -242,8 +242,12 @@ impl Fold {
         }
         let rows = self.files.iter().map(|f| f.rows).sum();
         meta.files.extend(self.files);
-        // (its rows may be older than those a bulk write put there meanwhile: on from that one, never back, `TableMeta::rows_at`)
-        (meta.tiered, meta.rows_at) = (self.upto, self.upto.max(meta.rows_at + 1));
+        meta.tiered = self.upto;
+        // (its rows may be older than those a bulk write put there meanwhile: `rows_at` never goes back, nor past the lake's commits)
+        match self.upto > meta.rows_at {
+            true => meta.rows_at = self.upto,
+            false => meta.folded_late = self.upto,
+        }
         // (Counted off before the commit is awaited: a round that fails on another table drops this
         // future while it waits, the commit lands all the same, and a count taken off after it was
         // never taken off, so the log looked forever undrained. Fewer counted is only a gauge's lag.)

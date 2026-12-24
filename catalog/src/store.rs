@@ -899,12 +899,14 @@ pub struct TableMeta {
     pub tiered: u64, // every segment <= `tiered` is already inside `files` (or sealed)
     #[serde(default)]
     pub garbage: Vec<(String, u64)>, // replaced files + when; deleted after the retention period
-    /// The commit that last put rows into its files (tiered from the log, or a file commit), or one after it: it moves on with
-    /// each, never back, so its files hold no row of a commit past it (a fold lands older rows beside a newer file commit's:
-    /// `tier::Fold::land`). With its purges, what tells a version that changed its rows from one that only rewrote its files
-    /// (`stamps::stamp`; `iceberg::publish`: a `replace`, which writers' conflict checks pass over).
+    /// The newest commit with rows in its files (tiered from the log, or a file commit's): it never goes back, so they hold no
+    /// row of a commit past it, and is never past the lake's own last commit.
     #[serde(default)]
     pub rows_at: u64,
+    /// Where the last fold ended that found `rows_at` as new, of a file commit that landed before it did (`tier::Fold::land`): its
+    /// rows came too (`came`). 0: none did. A release from before drops it as it writes the entry again.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub folded_late: u64,
     /// An upsert table whose older versions are positions (`tier::shadow`): each round since it
     /// held one generation of files (made, or compacted), so every generation it has is published.
     #[serde(default)]
@@ -1172,6 +1174,11 @@ impl TableMeta {
         let rules = |e: &[crate::table_record::Expect]| sorted(e.iter().map(|e| format!("{} {}", e.on.word(), e.check)).collect());
         sorted(checks.into_iter().map(|(_, c)| c).collect()) == sorted(self.checks.iter().map(|(_, c)| c.clone()).collect()) && rules(&expect) == rules(&self.expect)
     }
+
+    /// A number that moves on with each commit that puts rows into its files, a fold's or a file commit's, and with no other: with its
+    /// purges, what tells a version that changed its rows from one that only rewrote its files (`stamps::stamp`; `iceberg::publish`: a
+    /// `replace`, which writers' conflict checks pass over).
+    pub fn came(&self) -> u64 { self.rows_at + self.folded_late }
 
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }

@@ -12300,6 +12300,74 @@ mod tests {
         .await
     }
 
+    /// A fold whose rows are older than those of a file commit that landed beside it says so by no commit number the lake doesn't have yet: the
+    /// next file commit takes that number, and its rows would be told to Delta and Iceberg as only rewritten, which a stream passes over.
+    #[tokio::test]
+    async fn a_file_filed_right_after_a_fold_is_told_as_rows_that_came() {
+        use object_store::ObjectStoreExt;
+        async {
+            let (app, marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            crate::format::set(&lake, crate::format::TOLD).await.unwrap(); // (where versions say how they came)
+            for sql in ["CREATE TABLE src (id BIGINT)", "INSERT INTO src VALUES (7)", "CREATE TABLE t (id BIGINT)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            app.tier_all(0).await.unwrap();
+            let meta = |t: &'static str| {
+                let lake = lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap() }
+            };
+            let of = meta("src").await.files[0].clone();
+            let body = lake.store.get(&object_store::path::Path::from(of.path.clone())).await.unwrap().bytes().await.unwrap();
+            // (as another engine's append is filed, under the lake's lock)
+            let filed = |name: &'static str| {
+                let (app, lake, of, body) = (app.clone(), lake.clone(), of.clone(), body.clone());
+                async move {
+                    let path = format!("data/t/{name}.parquet");
+                    lake.store.put(&object_store::path::Path::from(path.clone()), body.into()).await.unwrap();
+                    let added = crate::adopt::FileCommit { table: "t".into(), job: name.into(), added: vec![crate::store::DataFile { path, since: 0, ..of }], ..Default::default() };
+                    crate::adopt::file(&lake, app.seq.as_ref().expect("the leader's sequencer"), &[added]).await.unwrap().expect("filed once")
+                }
+            };
+            run_sql(&app, &node, "INSERT INTO t VALUES (1)").await.unwrap();
+            crate::history::end_writers(&lake).await; // (the history's own lines would be the commit between the fold and the file)
+            let held = app.lock.lock().await;
+            let fold = tokio::spawn({
+                let app = app.clone();
+                async move { app.tier(0, false).await }
+            });
+            let folder = object_store::path::Path::from("data/t");
+            for i in 0.. {
+                if futures::StreamExt::count(lake.store.list(Some(&folder))).await > 0 {
+                    break;
+                }
+                assert!(i < 3000, "no fold ran beside the lock's holder");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // (a loader waits for the lock behind the fold, so its file is the first commit after the fold landed)
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let next = tokio::spawn({
+                let (app, two) = (app.clone(), filed("two"));
+                async move {
+                    let _held = app.lock.lock().await;
+                    two.await
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let one = filed("one").await;
+            drop(held);
+            let two = next.await.unwrap();
+            fold.await.unwrap().unwrap();
+            let now = meta("t").await;
+            assert_eq!(now.files.len(), 3, "the fold's and the two filed");
+            assert!(now.moved.is_empty(), "each put rows in: commit {two}, right after the fold beside {one}, is said to only rewrite: {:?}", now.moved);
+            assert_eq!(now.rows_at, two, "the newest rows are the last file's");
+            assert_eq!(run_sql(&app, &node, "SELECT string_agg(id::text, ' ') FROM (SELECT id FROM t ORDER BY id) AS s").await.unwrap(), "1 7 7");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `batches`' columns `cols` as text, a row a line (`,` between values), sorted (J8 piece 2's moved rows).
     fn moved_text(batches: &[datafusion::arrow::array::RecordBatch], cols: &[&str]) -> Vec<String> {
         use datafusion::arrow::util::display::array_value_to_string;
@@ -14128,6 +14196,7 @@ mod tests {
         async {
             let (app, _marks) = lake_app().await;
             let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            crate::format::set(&lake, crate::format::TOLD).await.unwrap(); // (where versions say how they came)
             let meta = |t: &'static str| {
                 let lake = lake.clone();
                 async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap() }
@@ -14219,7 +14288,7 @@ mod tests {
             }
             let now = meta("plain").await.unwrap();
             assert!(now.files.iter().any(|f| f.path == beside), "landed beside the file committed meanwhile");
-            assert!(now.rows_at > bulk && now.moved.is_empty(), "with rows of its own, no rewrite, and never said to hold none past an older commit: {} after {bulk}, {:?}", now.rows_at, now.moved);
+            assert!(now.rows_at == bulk && now.moved.is_empty(), "with rows of its own, no rewrite, and never said to hold none past an older commit: {} after {bulk}, {:?}", now.rows_at, now.moved);
             assert!(meta("altered").await.unwrap().files.iter().all(|f| !folded.contains(&f.path)), "folded again, as the table is now");
             assert_eq!(objects("dropped").await, Vec::<String>::new(), "a dropped table's fold is let go");
             assert!(meta("purged").await.unwrap().purged() > was.1.purged(), "folded and purged");

@@ -89,6 +89,7 @@ pub(crate) async fn before(State(app): State<App>, req: Request, next: Next) -> 
             Err(e) => crate::server::E(e).into_response(),
         };
     }
+    let before = unled.last_in();
     // (the answer and the look side by side: nothing is returned before both are done, and the time only the look was waited for is
     // counted, so that a read which is only a look away from current asks for the lake to be led)
     let ((answer, answered), (current, looked)) = futures::join!(
@@ -112,6 +113,8 @@ pub(crate) async fn before(State(app): State<App>, req: Request, next: Next) -> 
             });
             crate::server::E(crate::codes::coded("57P03", "this node is starting again: ask again")).into_response()
         }
+        // (a file of its own has landed since: nobody else's had its number, so what it read is current, and a write that is in is told so)
+        Err(_) if unled.last_in() > before => answer,
         Err(e) => crate::server::E(e).into_response(),
     }
 }

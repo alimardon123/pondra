@@ -275,6 +275,11 @@ impl Error {
         Error { closed: false, fenced: false, gone: true, source: source.into() }
     }
 
+    /// Whether the bucket itself refused, and didn't say that the object isn't there: no rights, no network.
+    pub(crate) fn refused(&self) -> bool {
+        self.source.downcast_ref::<object_store::Error>().is_some_and(|e| !matches!(e, object_store::Error::NotFound { .. }))
+    }
+
     /// Whether the store's runtime ended under it (`gone`).
     pub fn is_gone(&self) -> bool {
         self.gone
