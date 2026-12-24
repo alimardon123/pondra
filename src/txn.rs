@@ -7539,7 +7539,7 @@ pub(crate) async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &
         }
     };
     let zone = crate::set::clock(); // (None in UTC, whose values are worked out here as SQL would)
-    let started = chrono::Utc::now(); // (one `now()` for every column it sets)
+    let started = crate::clock::wall(); // (one `now()` for every column it sets)
     let mut new = row.clone();
     for (c, e) in set_to {
         // (a value that won't evaluate here goes the planned way, which works it out or says what is wrong)

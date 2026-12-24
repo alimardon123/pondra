@@ -384,7 +384,7 @@ struct Copied {
 async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied, job: &str, by: &crate::auth::Principal) -> Result<u64> {
     use futures::StreamExt;
     let lake = &app.lake;
-    let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64);
+    let now = Some(crate::clock::wall());
     let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?.copying(now);
     let given: Vec<String> = writer.rules().order.iter().filter(|c| !writer.rules().marker(c) && copied.without.as_ref() != Some(*c)).cloned().collect();
     let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));

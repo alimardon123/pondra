@@ -144,7 +144,7 @@ pub fn fit_with(target: &SchemaRef, all: &RecordBatch) -> Result<(RecordBatch, V
 pub fn evaluate(base: &SessionContext, rows: &RecordBatch, expr: &str) -> Result<Option<ArrayRef>> {
     use datafusion::common::DFSchema;
     let schema = DFSchema::try_from(rows.schema().as_ref().clone())?;
-    evaluate_in(base, rows, &schema, expr, chrono::Utc::now())
+    evaluate_in(base, rows, &schema, expr, crate::clock::wall())
 }
 
 /// `expr` over `rows`, whose columns `schema` names: qualified names among them (`t.v` and `excluded.v` for an upsert's
@@ -196,7 +196,7 @@ pub fn values_of(base: &SessionContext, e: datafusion::logical_expr::Expr, n: us
     use datafusion::arrow::record_batch::RecordBatchOptions;
     use datafusion::common::DFSchema;
     let schema = Arc::new(DFSchema::empty());
-    let Ok(e) = simplified(base, e, &schema, at.unwrap_or_else(chrono::Utc::now)) else { return Ok(None) };
+    let Ok(e) = simplified(base, e, &schema, at.unwrap_or_else(crate::clock::wall)) else { return Ok(None) };
     let Ok(e) = crate::zeros_in::alone(e, &schema) else { return Ok(None) };
     let Ok(phys) = crate::checked::physical(&*base.state_ref().read(), e, &schema) else { return Ok(None) };
     let rows = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?;

@@ -219,7 +219,7 @@ pub async fn sign(lake: &Lake, table: &str, asked_for: &Value, who: &crate::auth
         }
     }
     let key = b.s3.credentials().get_credential().await.context("the lake's credentials, to sign with")?;
-    let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64).context("the clock")?;
+    let now = crate::clock::wall();
     sigv4(&method, &url, &mut headers, &key, &b.region, now)?;
     let headers: Map<String, Value> = headers.into_iter().map(|(n, v)| (n, json!(v))).collect();
     Ok(json!({"uri": url.as_str(), "headers": headers})) // (as parsed: what was checked and signed is where it goes)
