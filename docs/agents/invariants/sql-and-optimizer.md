@@ -328,7 +328,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
    (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
    windows' spill disk (423). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`, harness `max_memory`
-578. **A group's first and last value by an order answer as DataFusion's, and their states mix with its** (`first_values.rs`; `arg_max`
+581. **A group's first and last value by an order answer as DataFusion's, and their states mix with its** (`first_values.rs`; `arg_max`
    and `max_by` are written as them). A row's keys are one number (`packed_sort::places`, 127 bits), in the order arrow's
    comparison has; keys that don't fit, and a call without an ORDER BY, are DataFusion's. Of rows with equal keys the first met
    stays, or for a last value the last. The rows a later one beat are let go of once they are most of what is held, so a
