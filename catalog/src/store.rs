@@ -3445,12 +3445,14 @@ impl Lake {
     /// for rows is woken after both.
     fn readable(&self, d: &Delta) {
         self.cat.apply(d); // our in-memory catalog
-        let last = next_in(&d.puts).map_or(0, |n| n.saturating_sub(1));
-        let mut more = false;
-        self.hwm.send_if_modified(|h| {
-            more = last > *h;
-            *h = last.max(*h);
-            false
+        let more = next_in(&d.puts).is_some_and(|n| {
+            let (last, mut more) = (n.saturating_sub(1), false);
+            self.hwm.send_if_modified(|h| {
+                more = last > *h;
+                *h = last.max(*h);
+                false
+            });
+            more
         });
         self.cat.committed.store(d.id, Release);
         if more {

@@ -13623,7 +13623,7 @@ mod tests {
                 // (meanwhile, under the lock: the change's fold, as a round's; or a compaction of the files it read, as
                 // CHECKPOINT's)
                 match let_go {
-                    false => drop(crate::tier::tier_table(&lake, "k", *lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap()),
+                    false => drop(crate::tier::tier_table(&lake, "k", lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap()),
                     true => assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap()),
                 }
                 let before = entry().await;
@@ -20583,7 +20583,7 @@ mod tests {
             };
             let fold = async || {
                 let me = app.members.me().to_string();
-                crate::tier::tier_table(&app.lake, "t", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+                crate::tier::tier_table(&app.lake, "t", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
             };
             run("CREATE TABLE t (id BIGINT, nation BIGINT)").await;
             assert!(node.scope.nodes_own() && !crate::auth::Principal::token(crate::auth::Role::Admin).scope.nodes_own(), "whose own work a read is (`hot::Seen`)");
@@ -20626,7 +20626,7 @@ mod tests {
             }
             run("UPDATE a SET v = 0 WHERE id = 1").await;
             let me = app.members.me().to_string();
-            crate::tier::tier_table(&app.lake, "a", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            crate::tier::tier_table(&app.lake, "a", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
             assert!(seen[0].marks == seen[2].marks && seen[0].whose() != seen[2].whose(), "{:?}", seen.iter().map(|m| m.whose()).collect::<Vec<_>>());
             assert_eq!(entry().await.whose(), seen[2].whose());
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -22715,7 +22715,7 @@ mod tests {
             crate::write::create_table(&app.lake, "late", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
             run_sql(&app, &node, &wide("late", 500)).await.unwrap();
             let me = app.members.me().to_string();
-            crate::tier::tier_table(&app.lake, "late", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            crate::tier::tier_table(&app.lake, "late", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
             let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
             let [after] = of(&log, "late").try_into().unwrap();
             gone(&after).await;
