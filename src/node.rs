@@ -17448,7 +17448,7 @@ mod tests {
                 let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &breaking, None));
                 assert!(!(commit.is_ok() && bad.is_ok()), "round {r}, {adds}: a COMMIT that went in and a row that breaks its rule");
                 for said in [code_of(&commit), code_of(&bad)].into_iter().flatten() {
-                    assert!(said == code || said == "40001", "round {r}, {adds}: refused {said}");
+                    assert!(said == code || said == "40001", "round {r}, {adds}: refused {said}: {:?} {:?}", commit.as_ref().err(), bad.as_ref().err());
                 }
             }
             marks.abort();
