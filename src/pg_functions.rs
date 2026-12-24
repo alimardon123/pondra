@@ -112,9 +112,9 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(function("scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::scale));
     ctx.register_udf(function("min_scale", pure(1), |_| DataType::Int32, pondra_base::pg_numbers::min_scale));
     ctx.register_udf(function("quote_ident", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_ident(s)))));
-    ctx.register_udf(function("quote_literal", pure(1), |_| DataType::Utf8, |a, _| each(&a[0], |s| Some(pg_text::quote_literal(s)))));
+    ctx.register_udf(function("quote_literal", pure(1), |_| DataType::Utf8, |a, _| Ok(texts_out(quoted_arg(&a[0])?.into_iter().map(|v| v.map(|s| pg_text::quote_literal(&s)))))));
     ctx.register_udf(function("quote_nullable", pure(1), |_| DataType::Utf8, |a, _| {
-        Ok(texts_out(as_text(&a[0])?.into_iter().map(|v| Some(v.map_or_else(|| "NULL".into(), |s| pg_text::quote_literal(&s))))))
+        Ok(texts_out(quoted_arg(&a[0])?.into_iter().map(|v| Some(v.map_or_else(|| "NULL".into(), |s| pg_text::quote_literal(&s))))))
     }));
     let one_or_two = Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable);
     ctx.register_udf(function("parse_ident", one_or_two, |_| DataType::new_list(DataType::Utf8, true), parse_ident));
@@ -406,6 +406,15 @@ fn each(a: &ArrayRef, f: impl Fn(&str) -> Option<String>) -> Result<ArrayRef> {
     Ok(texts_out(as_text(a)?.into_iter().map(|v| v.and_then(|s| f(&s)))))
 }
 
+/// What `quote_literal` and `quote_nullable` quote: a boolean as `true` or `false`, as Postgres quotes it. Elsewhere a boolean
+/// is `t` or `f` (`as_text`, which `format` and `concat_ws` write), so this is the quoting's own.
+fn quoted_arg(a: &ArrayRef) -> Result<Vec<Option<String>>> {
+    match a.data_type() {
+        DataType::Boolean => Ok(a.as_boolean().iter().map(|v| v.map(|b| b.to_string())).collect()),
+        _ => as_text(a),
+    }
+}
+
 /// A value as Postgres writes it as text: booleans as `t` and `f`, timestamps with a space, not a `T`, a list as `{1,2}`.
 fn as_text(a: &ArrayRef) -> Result<Vec<Option<String>>> {
     Ok(match a.data_type() {
@@ -679,7 +688,7 @@ pub(crate) fn apart(n: &str) -> bool { crate::measure_views::is_aggregate(n) || 
 /// 5. `generate_subscripts(x, 1)` is the places of `x`'s elements (`subscripts`).
 ///
 /// Another argument count stays as written. A lambda's `regexp_matches` is no set (`friendly::lambda_matches`), which
-/// `pg_json_sets`, next, would read it as. Whether anything changed.
+/// `pg_json_sets`, next, would read it as; `jsonb '…'` is a cast (`pg_casts::typed_constant`). Whether anything changed.
 pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
     struct FromCalls {
         changed: bool,
@@ -696,7 +705,7 @@ pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
         }
 
         fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
-            self.changed |= crate::friendly::lambda_matches(e);
+            self.changed |= crate::friendly::lambda_matches(e) | crate::pg_casts::typed_constant(e);
             ControlFlow::Continue(())
         }
     }

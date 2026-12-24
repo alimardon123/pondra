@@ -544,6 +544,15 @@ impl VisitorMut for Turn<'_> {
     /// Before its parts are turned, while they are Spark's words: the values Spark's array, map and if give one type, an
     /// interval's range and sign, a date's text and assert_true's message.
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        // (a call of a function named SYMMETRIC or ASYMMETRIC is quoted, `"symmetric"(3)`: Pondra's SQL reads those words after a
+        // BETWEEN as its SYMMETRIC bounds, `x BETWEEN SYMMETRIC(3) AND -1`, so the call would print as another tree)
+        if let Expr::Function(f) = e {
+            if let Some(ast::ObjectNamePart::Identifier(id)) = f.name.0.last_mut() {
+                if id.quote_style.is_none() && matches!(id.value.to_ascii_lowercase().as_str(), "symmetric" | "asymmetric") {
+                    id.quote_style = Some('"');
+                }
+            }
+        }
         // (a minus over a number's cast folds into the cast of the negative number before the number is turned, which would
         // write `128` past its cast's reach: `-128Y` is TINYINT -128, not `-CAST(128 AS TINYINT)`, which overflows first)
         let folded = match &*e {
@@ -678,6 +687,21 @@ fn bare(x: &Expr) -> Expr {
     }
 }
 
+/// `left || right` as Spark's `concat` of both, or of every part of a chain in one call, as its optimizer combines them: each part
+/// is copied once.
+fn concat(left: Expr, right: Expr) -> Expr {
+    const NAME: &str = "spark_concat";
+    match left {
+        Expr::Function(mut f) if crate::text::object(&f.name) == NAME && matches!(f.args, FunctionArguments::List(_)) => {
+            if let FunctionArguments::List(l) = &mut f.args {
+                l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(right)));
+            }
+            Expr::Function(f)
+        }
+        left => crate::text::function(NAME, vec![left, right]),
+    }
+}
+
 /// One expression, its parts turned already: Spark's meaning as Pondra's SQL (None: as it is).
 fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result<Option<Expr>> {
     let spark = |name: &str| names.get(name).cloned();
@@ -716,6 +740,9 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
             };
             Some(crate::text::function(f, vec![bare(left), bare(right)]))
         }
+        // (Spark's `||` is its `concat`: of two bytes bytes, of a text and bytes the text they hold, where Pondra's `||` reads a
+        // quoted text beside bytes as bytes and writes bytes beside a text as `\x` and their hex)
+        Expr::BinaryOp { left, op: BinaryOperator::StringConcat, right } => Some(concat(bare(left), bare(right))),
         // (Spark's shifts are its functions, `shiftleft(a, b)` as written out: the name Spark's own map gives it)
         Expr::BinaryOp { left, op: op @ (BinaryOperator::PGBitwiseShiftLeft | BinaryOperator::PGBitwiseShiftRight), right } => {
             let f = if *op == BinaryOperator::PGBitwiseShiftLeft { "shiftleft" } else { "shiftright" };
@@ -731,12 +758,19 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
         Expr::BinaryOp { left, op: BinaryOperator::MyIntegerDivide, right } => Some(expr(&format!("CAST(pondra_truncate(({}) / ({})) AS BIGINT)", crate::text::print(&**left), crate::text::print(&**right)))?), // (DIV: a whole number, toward zero: the cut first, as Pondra's cast would round)
         // (Spark's cast to an integer cuts a fraction toward zero; Pondra's would round it, so the cut goes in first)
         // (a whole number written out needs no cut: `CAST(10 AS INT)` stays as it is)
-        Expr::Cast { kind, expr: x, data_type, array: false, format: None } if whole_number(data_type) && !(self::kind(x) == Kind::Whole && x.to_string().parse::<i64>().is_ok()) => {
+        // (Spark's cast to a DECIMAL refuses a text with an underscore or a radix (`'1_000'`), where Pondra's reads it: its value
+        // goes under `pondra_unread`, which leaves it as it is and cuts nothing, a decimal keeps its fraction. A number written out,
+        // or a cast of a number, is no text: no call, so a constant stays a constant)
+        Expr::Cast { kind, expr: x, data_type, array: false, format: None }
+            if (whole_number(data_type) && !(self::kind(x) == Kind::Whole && x.to_string().parse::<i64>().is_ok()))
+                || (decimal_type(data_type) && !matches!(self::kind(x), Kind::Whole | Kind::Decimal | Kind::Fractional)) =>
+        {
             let cast = match kind {
                 CastKind::TryCast | CastKind::SafeCast => "TRY_CAST",
                 _ => "CAST",
             };
-            Some(expr(&format!("{cast}(pondra_truncate({}) AS {data_type})", crate::text::print(&**x)))?)
+            let mark = if decimal_type(data_type) { "pondra_unread" } else { "pondra_truncate" };
+            Some(expr(&format!("{cast}({mark}({}) AS {data_type})", crate::text::print(&**x)))?)
         }
         // (Spark's cast to text writes a struct, an array or a map as its values, `csv::SparkCastText` inside the cast; anything
         // else passes through it to the cast as it was, TRY_ kept. A CHAR(n) or VARCHAR(n) is a STRING in Spark's cast: no
@@ -1331,6 +1365,9 @@ fn zipped(args: &[FunctionArg], texts: &[String]) -> Result<Expr> {
     ))
 }
 
+/// Spark's DECIMAL types (`NUMERIC` and `DEC` are its names too): what a cast to a decimal names.
+fn decimal_type(t: &DataType) -> bool { matches!(t, DataType::Decimal(_) | DataType::Numeric(_) | DataType::Dec(_)) }
+
 /// Spark's integer types, the unsigned forms too (sqlparser reads them): what a cast to an integer names.
 fn whole_number(t: &DataType) -> bool {
     matches!(
@@ -1839,6 +1876,8 @@ mod tests {
         assert!(json.contains(r#"AS "from_json({""time"":""26/08/2015""})""#), "{json}");
         assert!(q("SELECT nvl(x, 1) FROM t").contains("coalesce(x, 1)"), "{}", q("SELECT nvl(x, 1) FROM t"));
         assert!(q("SELECT CAST(s AS STRING) AS t FROM t2").contains("CAST(spark_cast_text(s) AS STRING) AS t"), "{}", q("SELECT CAST(s AS STRING) AS t FROM t2"));
+        // (`||` is `concat`, a chain of them one call)
+        assert_eq!(q("SELECT a || '-' || (b || c) || concat(d, 'x') AS t FROM t2"), "SELECT spark_concat(a, '-', spark_concat(b, c), spark_concat(d, 'x')) AS t FROM t2");
         // (TRY_ kept; a cast of a column with no alias is named the column, as Spark names it)
         assert_eq!(q("SELECT TRY_CAST(b AS STRING), CAST(t2.s AS STRING) FROM t2"), r#"SELECT TRY_CAST(spark_cast_text(b) AS STRING) AS "b", CAST(spark_cast_text(t2.s) AS STRING) AS "s" FROM t2"#);
         let typed = q("SELECT typeof(1) AS a, try_add(2147483647, 1) AS b FROM t");

@@ -623,6 +623,17 @@ pub struct Filled {
     pub read: Option<u64>,
 }
 
+/// `ALTER COLUMN c TYPE type [USING expr]` whose rows are written again (`replace::retyped`), or that `write::on_node_listed`'s
+/// pass leaves to the entry alone when `reads_as` says so. `using` is the expression as Pondra's SQL prints it, if one is given.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(deny_unknown_fields)] // (`txn::Commit::sent`)
+pub struct Retyped {
+    pub column: String,
+    pub sql_type: String,
+    #[serde(default)]
+    pub using: Option<String>,
+}
+
 /// Where a column goes among a table's columns as SQL lists them: `ALTER COLUMN c FIRST | AFTER b`, `ADD COLUMN … FIRST |
 /// AFTER b` (Databricks' and MySQL's words).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -3663,10 +3674,10 @@ pub(crate) async fn relation_kind(lake: &Lake, name: &str) -> Result<Option<&'st
 /// checked as `t`. A uuid's words are as they were; JSON's name the type.
 fn not_held(column: &str, t: &str) -> String {
     if t == "uuid" {
-        return format!("{column} can't become a uuid: a column is a uuid only from when it is made, since the rows there were never checked as uuids (a new UUID column can take them: UPDATE … SET new = {column}::uuid)");
+        return format!("{column} can't become a uuid by changing its type: the rows there were never checked as uuids, so ALTER TABLE t ALTER COLUMN {column} TYPE uuid USING {column}::uuid checks and writes them");
     }
     let shown = t.to_lowercase();
-    format!("{column} can't become {shown}: a column is {shown} only from when it is made, since the rows there were never checked as {shown} (a new {shown} column can take them: UPDATE … SET new = {column}::{t})")
+    format!("{column} can't become {shown} by changing its type: the rows there were never checked as {shown}, so ALTER TABLE t ALTER COLUMN {column} TYPE {shown} USING {column}::{t} checks and writes them")
 }
 
 /// What a column's rows must fit for a type that holds less than its own to be taken (`narrowed`).
@@ -3712,7 +3723,7 @@ impl Narrowed {
     fn refused(&self, table: &str, column: &str, rows: u64) -> anyhow::Error {
         match self {
             Narrowed::Length(n) => crate::codes::coded("22001", format!("value too long for type character varying({n}) ({rows} rows of {table} are longer): UPDATE {table} SET {column} = left({column}, {n}) WHERE length({column}) > {n} first")),
-            Narrowed::Places(t, p) => crate::codes::coded("22008", format!("{rows} rows of {table} have more than {p} digits past the second in {column}: UPDATE {table} SET {column} = CAST({column} AS {}) first, which rounds them", crate::types::written(t))),
+            Narrowed::Places(t, p) => crate::codes::coded("42804", format!("{rows} rows of {table} have more than {p} digits past the second in {column}: ALTER TABLE {table} ALTER COLUMN {column} TYPE {} rounds them, writing the rows again", crate::types::written(t))),
         }
     }
 }
@@ -3808,6 +3819,83 @@ async fn rows_fit(lake: &Lake, table: &str, before: &TableMeta, after: &TableMet
     }
 }
 
+/// What refuses a change of `columns[0]` by whoever reads it, for `column_changed` and `retypable` alike: the views, functions and
+/// tasks that name it (`readers`, from `column_reader_keys`; a RENAME's views are carried when `carries`), who the history saw
+/// read it (`read_by::check`), and the table's own links that name it as a parent (a self-reference), for a DROP or a TYPE.
+pub(crate) async fn readers_refuse(lake: &Lake, name: &str, m: &TableMeta, columns: &[&str], change: &Change, readers: &std::collections::BTreeSet<String>, carries: bool) -> Result<()> {
+    let column = columns[0];
+    // (a link refuses a TYPE as a DROP does, 2BP01: a view alone keeps 0A000)
+    let drop = matches!(change, Change::Drop { .. }) || (matches!(change, Change::Type(_)) && readers.iter().any(|k| k.starts_with("t/")));
+    if !carries && !readers.is_empty() {
+        return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], columns, readers).await?, drop));
+    }
+    Box::pin(crate::read_by::check(lake, name, m, column, change)).await?; // (and who the history saw read it: Q4, in a protected database)
+    // (its own links, the ones naming its own table (a self-reference): a DROP or TYPE of one of their parent keys refuses as
+    // another table's link does; their own columns go as any child's do, `constraints::without_column`)
+    if matches!(change, Change::Drop { .. } | Change::Type(_)) {
+        let own: Vec<String> = m.links().filter(|c| c.references.as_ref().is_some_and(|(p, k)| p == name && k.iter().any(|x| x == column))).map(|c| link_label(&c.name, name)).collect();
+        if !own.is_empty() {
+            return Err(crate::rules::alter::used_by(name, &own, matches!(change, Change::Drop { .. })));
+        }
+    }
+    Ok(())
+}
+
+/// Do the rows there already read as `sql_type`, so that the column's entry alone changes and no row is written (`Retype`)? True
+/// where the stored type is the column's own or widens (`widens`), and no other check of the rows is needed: false for an enum;
+/// a type the lake checks as it is written (uuid, JSON, JSONB, one `column_types::stored` knows) when the column doesn't hold
+/// that very type; a moment that loses digits past the second (`Narrowed::Places`: rounded, so the rows are written again); and a
+/// column a partition, a spec or a whole-table rule reads.
+pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type: &str) -> Result<bool> {
+    let Some(stored) = m.stored(column).map(str::to_string) else { return Ok(false) };
+    let (planned, held, enumerated) = crate::write::column_type(lake, sql_type).await?;
+    let own = m.col(&stored).and_then(|c| c.held.clone());
+    let checked = |h: &str| matches!(h, "uuid" | "json" | "jsonb") || crate::column_types::stored(h).is_some();
+    if enumerated.is_some() || (held != own && (held.as_deref().is_some_and(checked) || own.as_deref().is_some_and(checked))) {
+        return Ok(false);
+    }
+    if matches!(narrowed(m, column, sql_type)?, Some(Narrowed::Places(..))) {
+        return Ok(false);
+    }
+    let partition = m.partition.iter().chain(m.specs.values()).filter_map(|p| crate::partition::Spec::parse(p).ok()).any(|s| s.columns().iter().any(|c| *c == stored));
+    let whole = m.expect.iter().any(|e| crate::rules::alter::check_reads(&e.check, column) && crate::rules::whole::is_whole(e));
+    if partition || whole {
+        return Ok(false);
+    }
+    let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, crate::answer::dtype(&planned)?);
+    Ok(old == new || widens(&old, &new))
+}
+
+/// What refuses a column's type changing by a table made again (`replace::retyped`): what `column_changed` refuses for a type
+/// (`readers_refuse`, over the readers of the column), the column's grants' row filters, the expectations that drop a row
+/// reading it (the copy would drop rows), a table that merges its columns, and an identity column's type, a whole number.
+pub(crate) async fn retypable(lake: &Lake, name: &str, m: &TableMeta, r: &Retyped) -> Result<()> {
+    let column = r.column.as_str();
+    let Some(stored) = m.stored(column).map(str::to_string) else { bail!(crate::rules::alter::no_column(name, column)) };
+    if let Some(f) = m.kept_by() {
+        return Err(TableMeta::kept_elsewhere(name, f, "its columns are Iceberg's: ALTER COLUMN would change only Pondra's record"));
+    }
+    column_alterable(lake, name, column).await?;
+    let change = Change::Type(r.sql_type.clone());
+    let readers = column_reader_keys(lake, name, &[column]).await?;
+    readers_refuse(lake, name, m, &[column], &change, &readers, false).await?;
+    let (_, refused, _) = crate::users::columns_followed(lake, name, column, None).await?;
+    if !refused.is_empty() {
+        return Err(crate::codes::coded("0A000", format!("cannot alter type of a column used in a policy definition: {column} of {name} is read by {}", refused.join(", "))));
+    }
+    if let Some(e) = m.expect.iter().find(|e| matches!(e.on, crate::table_record::OnViolation::Drop) && crate::rules::alter::check_reads(&e.check, column)) {
+        return Err(crate::codes::coded("0A000", format!("{column} is read by {} in {name}, which drops the rows it refuses: the copy of {name} would drop them: drop the expectation, change the type, then add it again", e.name)));
+    }
+    if !m.merge.is_empty() {
+        return Err(crate::codes::coded("0A000", format!("{name} merges its columns by key: a table that merges can't have {column}'s type changed by a copy: change the table's merge first")));
+    }
+    use datafusion::arrow::datatypes::DataType as Arrow;
+    if m.col(&stored).is_some_and(|c| c.identity.is_some()) && !matches!(crate::answer::dtype(&crate::write::column_type(lake, &r.sql_type).await?.0)?, Arrow::Int16 | Arrow::Int32 | Arrow::Int64) {
+        return Err(crate::codes::coded("22023", "identity column type must be smallint, integer, or bigint"));
+    }
+    Ok(())
+}
+
 /// `ALTER TABLE t RENAME COLUMN a TO b`, `DROP COLUMN [IF EXISTS] a`, `ALTER COLUMN a TYPE t` made to table `name`'s entry `m`, as
 /// `alter_column` makes it at once, but not written: what changed (None: nothing did, a column dropped IF EXISTS that isn't
 /// there or a type it has). A transaction keeps it until COMMIT (step 10, T3b: `txn::kept_ddl`), and the leader makes it again
@@ -3831,20 +3919,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
     }
     let mut readers = column_reader_keys(lake, name, &columns).await?;
     let carries = carry && matches!(change, Change::Rename(_)); // (the rename refuses for the views it can't carry, after it)
-    // (a link refuses a TYPE as a DROP does, 2BP01: a view alone keeps 0A000)
-    let drop = matches!(change, Change::Drop { .. }) || (matches!(change, Change::Type(_)) && readers.iter().any(|k| k.starts_with("t/")));
-    if !carries && !readers.is_empty() {
-        return Err(crate::rules::alter::used_by(name, &labelled(lake, &[name.to_string()], &columns, &readers).await?, drop));
-    }
-    Box::pin(crate::read_by::check(lake, name, m, column, &change)).await?; // (and who the history saw read it: Q4, in a protected database)
-    // (its own links, the ones naming its own table (a self-reference): a DROP or TYPE of one of their parent keys refuses as
-    // another table's link does; their own columns go as any child's do, `constraints::without_column`)
-    if matches!(change, Change::Drop { .. } | Change::Type(_)) {
-        let own: Vec<String> = m.links().filter(|c| c.references.as_ref().is_some_and(|(p, k)| p == name && k.iter().any(|x| x == column))).map(|c| link_label(&c.name, name)).collect();
-        if !own.is_empty() {
-            return Err(crate::rules::alter::used_by(name, &own, matches!(change, Change::Drop { .. })));
-        }
-    }
+    readers_refuse(lake, name, m, &columns, &change, &readers, carries).await?;
     let mut puts = vec![];
     // (its own: the edits below take the entry; a spec before it too, `TableMeta::specs`, whose files are read, and published,
     // by its columns)
@@ -3920,6 +3995,10 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 // A length on text, or a moment's digits: one that holds more is taken at once; one that holds less, once the rows
                 // there fit it, which `alter_column` looks at first (`narrowed`). A column held as uuid, JSON or an enum is text
                 // too (Postgres casts them by assignment), so its held type and labels are taken off before the length is put on.
+                if let Some(Narrowed::Places(..)) = narrowed(m, column, &sql_type)? {
+                    // (its rows are written again, rounded, by the ALTER: `replace::retyped`; an entry alone can't round them)
+                    return Err(crate::codes::coded("42804", format!("{column} has more digits past the second than {sql_type}: ALTER TABLE {name} ALTER COLUMN {column} TYPE {sql_type} rounds its rows, writing them again")));
+                }
                 if !carry && narrowed(m, column, &sql_type)?.is_some() {
                     return Err(crate::codes::coded("42804", format!("{column}'s type changed meanwhile: its rows are looked at for one that holds less when its ALTER runs, so run the ALTER again")));
                 }
@@ -3936,7 +4015,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                 if !(old == new || widens(&old, &new)) {
                     // (a type of the types section by its own name, a FILE's not its struct: `column_types`)
                     let shown = held.as_deref().filter(|h| crate::column_types::stored(h).is_some()).map_or_else(|| crate::type_names::name(&old), str::to_lowercase);
-                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, REAL to DOUBLE, a DECIMAL to more digits), which every file already written still reads as")));
+                    return Err(crate::codes::coded("42804", format!("{column} is {shown}: a column's type can only widen (a smaller integer to a bigger one, REAL to DOUBLE, a DECIMAL to more digits), which every file already written still reads as: ALTER TABLE {name} ALTER COLUMN {column} TYPE {sql_type} USING {column}::{sql_type} writes its rows again")));
                 }
                 if old != new && partition.contains(&stored) {
                     return Err(crate::codes::coded("0A000", format!("{column} is {name}'s partition_by column, and its files are in folders named by its values as they are written now: its type stays (CREATE TABLE … WITH (partition_by = …) AS SELECT … with a CAST makes a table with the other)")));

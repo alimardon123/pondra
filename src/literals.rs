@@ -58,7 +58,7 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
     // (the statement's time is taken once, here: every row's now() is this one, as in a planned query)
     let ctx = SimplifyContext::builder()
         .with_config_options(Arc::clone(options))
-        .with_query_execution_start_time(Some(chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64).unwrap_or_default()))
+        .with_query_execution_start_time(Some(crate::clock::wall()))
         .build();
     let values = rows.into_iter().map(|row| row.into_iter().map(|v| plan(&planner, v, &ctx, zoned)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
     let rows = columns(typed(values, target)?)?;
@@ -144,6 +144,10 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
         Expr::Cast(c) if zoned && matches!(c.field.data_type(), DataType::Timestamp(_, Some(_))) => None,
         Expr::Cast(c) => {
             let v = fold(&c.expr, ctx, zoned)?;
+            // (`'\x61'::bytea::text` is the bytes' hex, where the cast here reads the text they hold: `casts::TextCasts`)
+            if crate::engine::bytes(&v.data_type()) && !crate::engine::bytes(c.field.data_type()) {
+                return None;
+            }
             // (as the planned path's `casts::Rounds` reads it; a cast that fails is the planned path's error to report)
             let cast = crate::leaves::cast_as(&v.to_array().ok()?, c.field.data_type(), false).ok()?;
             ScalarValue::try_from_array(&cast, 0).ok()

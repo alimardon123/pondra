@@ -10,8 +10,8 @@ use crate::text::print;
 /// The rules: a call's name, and its SQL for each number of arguments it takes, `$_1`, `$_2`, … standing for them
 /// (`expander::filled`). An OVER, a FILTER, an ORDER BY or IGNORE NULLS on the call goes on the SQL's own call.
 pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
-    ("spark_lcase", &[(1, "lower(CAST($_1 AS VARCHAR))")]),
-    ("spark_ucase", &[(1, "upper(CAST($_1 AS VARCHAR))")]),
+    ("spark_lcase", &[(1, "lower(CAST(spark_cast_text($_1) AS VARCHAR))")]),
+    ("spark_ucase", &[(1, "upper(CAST(spark_cast_text($_1) AS VARCHAR))")]),
     ("spark_isnull", &[(1, "($_1 IS NULL)")]),
     ("spark_isnotnull", &[(1, "($_1 IS NOT NULL)")]),
     ("spark_equal_null", &[(2, "($_1 IS NOT DISTINCT FROM $_2)")]),
@@ -89,7 +89,7 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
         (4, "spark_concat(spark_substring($_1, 1, $_3 - 1), $_2, spark_substring($_1, $_3 + CASE WHEN $_4 < 0 THEN spark_length($_2) ELSE $_4 END))"),
     ]),
     // (text: bytes are read as their text, as Spark casts them)
-    ("spark_btrim", &[(1, "btrim(CAST($_1 AS VARCHAR))"), (2, "btrim(CAST($_1 AS VARCHAR), CAST($_2 AS VARCHAR))")]),
+    ("spark_btrim", &[(1, "btrim(CAST(spark_cast_text($_1) AS VARCHAR))"), (2, "btrim(CAST(spark_cast_text($_1) AS VARCHAR), CAST(spark_cast_text($_2) AS VARCHAR))")]),
     ("spark_array_sort", &[(1, "array_sort($_1, 'ASC', 'NULLS LAST')")]), // (ascending with the NULLs last; a comparator is refused)
     ("spark_sort_array", &[
         (1, "array_sort($_1, 'ASC', 'NULLS FIRST')"),
@@ -535,14 +535,14 @@ mod tests {
 
     #[test]
     fn rules_are_written_out() {
-        assert_eq!(w("SELECT spark_lcase(a) FROM t"), "SELECT lower(CAST(a AS VARCHAR)) FROM t");
+        assert_eq!(w("SELECT spark_lcase(a) FROM t"), "SELECT lower(CAST(spark_cast_text(a) AS VARCHAR)) FROM t");
         // (Spark's get_json_object: the path's keys, the value as Spark's writer gives it; `$` is the whole text)
         assert_eq!(w("SELECT spark_get_json_object(j, '$.a.b[0]') FROM t"), "SELECT spark_json_text(json_get_json(j, 'a', 'b', 0)) FROM t");
         assert_eq!(w("SELECT spark_get_json_object(j, '$') FROM t"), "SELECT spark_json_text(j) FROM t");
         assert_eq!(w("SELECT spark_count_if(a > 1) FROM t"), "SELECT count(CASE WHEN (a > 1) THEN 1 END) FROM t");
         assert_eq!(w("SELECT spark_log(x), spark_log(b, x) FROM t"), "SELECT ln(x), log(b, x) FROM t");
         // (an argument's own call first; an OVER on the call goes on the SQL's call)
-        assert_eq!(w("SELECT spark_lcase(spark_ucase(a)) FROM t"), "SELECT lower(CAST(upper(CAST(a AS VARCHAR)) AS VARCHAR)) FROM t");
+        assert_eq!(w("SELECT spark_lcase(spark_ucase(a)) FROM t"), "SELECT lower(CAST(spark_cast_text(upper(CAST(spark_cast_text(a) AS VARCHAR))) AS VARCHAR)) FROM t");
         assert_eq!(w("SELECT spark_count_if(a) OVER (PARTITION BY b) FROM t"), "SELECT count(CASE WHEN a THEN 1 END) OVER (PARTITION BY b) FROM t");
         assert_eq!(w("SELECT spark_first(a, true) FROM t"), "SELECT first_value(a) IGNORE NULLS FROM t");
         assert_eq!(w("SELECT spark_last(a ORDER BY b) FROM t"), "SELECT last_value(a ORDER BY b) FROM t");

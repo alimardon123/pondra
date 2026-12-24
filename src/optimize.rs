@@ -499,17 +499,17 @@ impl AnalyzerRule for FoldedCasts {
 /// Whether the analyzer's rules may answer `e`, an expression over `schema`, otherwise than planning it alone does
 /// (`create_physical_expr`, which coerces types as the analyzer's type coercion does): a cast (`casts::Rounds` rounds one to
 /// an integer, `casts::TextCasts` writes a timestamp's text), a float, a decimal or a timestamp among its columns and literals
-/// (`WiderWins`, `WholeLiterals`, `divide::Quotients`), a jsonb or an interval (`sql_order::SqlOrder`) among its columns and
-/// literals where it compares, or anything whose type comes from elsewhere (a function, a parameter, a subquery). An expression of
+/// (`WiderWins`, `WholeLiterals`, `divide::Quotients`), a jsonb or an interval (`sql_order::SqlOrder`), a time or a bytea
+/// (`casts::TextCasts` writes what a text is joined to) among them beside an operator, or anything whose type comes from elsewhere (a function, a parameter, a subquery). An expression of
 /// none of these, `n + 1` over an integer or `excluded.v` over text, skips the analyzer (`rules::fit::evaluate_in`). A rule that
 /// rewrites anything else says so here.
 pub fn analyzed_alone(e: &Expr, schema: &DFSchema) -> bool {
     let typed = |t: &DataType| t.is_decimal() || wins(t);
-    // (a bare column or literal alone compares nothing: `SET doc = excluded.doc` skips the analyzer)
-    let compares = any_in(e, &mut |x| matches!(x, Expr::BinaryExpr(_)));
+    // (a bare column or literal alone compares and joins nothing: `SET doc = excluded.doc` skips the analyzer)
+    let beside = any_in(e, &mut |x| matches!(x, Expr::BinaryExpr(_)));
     !any_told(e, &mut |x| {
         Ok(match x {
-            Expr::Column(_) | Expr::Literal(..) => x.to_field(schema).map_or(true, |(_, f)| typed(f.data_type()) || compares && crate::sql_order::keyed(&f)),
+            Expr::Column(_) | Expr::Literal(..) => x.to_field(schema).map_or(true, |(_, f)| typed(f.data_type()) || beside && (crate::sql_order::keyed(&f) || crate::casts::said(f.data_type()))),
             Expr::BinaryExpr(_) | Expr::Not(_) | Expr::Negative(_) | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Alias(_) => false,
             _ => true,
         })
@@ -574,14 +574,43 @@ impl AnalyzerRule for Runnable {
 /// it is that number at scale 0 (as a decimal of 38 digits or fewer, of 76, and past that a float
 /// read from its text). Done first, so WiderWins and type coercion see whole decimals.
 ///
+/// A cast to such a scale (`x::numeric(5,-1)`, to tens) is likewise the whole number it rounds to, a DECIMAL(6,0) (`whole_cast`).
+///
 /// The places of a `round(x, 2)` are written as the INTEGER that function reads, too (`places`).
 #[derive(Debug)]
 struct WholeLiterals;
 
-/// Whether an expression is a number with an exponent in it, or a `round` whose places aren't an INTEGER yet: `WholeLiterals`
-/// changes only a step holding one (its look (`looks_in`), and the rule's skip).
+/// Whether an expression is a number with an exponent in it, a cast to a negative scale, or a `round` whose places aren't an
+/// INTEGER yet: `WholeLiterals` changes only a step holding one (its look (`looks_in`), and the rule's skip).
 fn whole_at(e: &Expr) -> bool {
-    matches!(e, Expr::Literal(v, _) if whole(v).is_some()) || rounds_to(e).is_some()
+    matches!(e, Expr::Literal(v, _) if whole(v).is_some()) || cast_to(e).and_then(crate::type_names::whole_type).is_some() || rounds_to(e).is_some()
+}
+
+/// The type a CAST or a TRY_CAST gives.
+fn cast_to(e: &Expr) -> Option<&DataType> {
+    match e {
+        Expr::Cast(c) => Some(c.field.data_type()),
+        Expr::TryCast(c) => Some(c.field.data_type()),
+        _ => None,
+    }
+}
+
+/// Each cast of `e` to a negative scale cast on to `type_names::whole_type`; one that is already stays as it is.
+fn whole_casts(e: Expr) -> Result<Transformed<Expr>> {
+    let mut done = false; // (the next expression, the first under this one, is a cast whose whole one is above it)
+    expr_down(e, &mut |e| {
+        if std::mem::take(&mut done) {
+            return Ok(Transformed::no(e));
+        }
+        done = matches!(&e, Expr::Cast(c) if cast_to(&c.expr).and_then(crate::type_names::whole_type).is_some_and(|t| t == *c.field.data_type()));
+        Ok(match cast_to(&e).and_then(crate::type_names::whole_type) {
+            Some(t) => {
+                done = true;
+                Transformed::yes(datafusion::logical_expr::cast(e, t))
+            }
+            None => Transformed::no(e),
+        })
+    })
 }
 
 /// The places of `e`, where it is a `round` whose places are a constant that isn't an INTEGER number.
@@ -962,6 +991,7 @@ pub(crate) fn whole_literals(e: Expr) -> Result<Expr> {
             e => Transformed::no(e),
         })
     })
+    .and_then(|t| whole_casts(t.data))
     .data()
 }
 
@@ -1083,18 +1113,29 @@ pub(crate) fn rewrite_typed(plan: LogicalPlan, looks: fn(&Expr) -> bool, rewrite
 }
 
 /// `p` with its schema taken again from its expressions and inputs (`LogicalPlan::recompute_schema`; a UNION's and a
-/// VALUES' too, which that keeps as they were): a column that may now be NULL says so.
+/// VALUES' too, which that keeps as they were): a column that may now be NULL says so, and one of a VALUES a rule gave another
+/// type (`'x' || b` is bytes, not text) has it in every row.
 pub(crate) fn reschema(p: LogicalPlan) -> Result<LogicalPlan> {
     use datafusion::logical_expr::{ExprSchemable, Union, Values};
     Ok(match p {
         LogicalPlan::Union(u) => LogicalPlan::Union(Union::try_new_with_loose_types(u.inputs)?), // (before type coercion its inputs' types may differ)
-        LogicalPlan::Values(Values { schema, values }) => {
+        LogicalPlan::Values(Values { schema, mut values }) => {
             let empty = datafusion::common::DFSchema::empty();
-            let fields = schema.iter().enumerate().map(|(i, (q, f))| {
+            let mut fields = Vec::with_capacity(schema.fields().len());
+            for (i, (q, f)) in schema.iter().enumerate() {
                 let nullable = f.is_nullable() || values.iter().any(|row| row.get(i).is_none_or(|e| e.nullable(&empty).unwrap_or(true)));
-                (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(nullable)))
-            });
-            let schema = datafusion::common::DFSchema::new_with_metadata(fields.collect(), schema.metadata().clone())?;
+                let is = |e: &Expr, t: &DataType| e.get_type(&empty).is_ok_and(|u| u == *t);
+                let other = values.iter().filter_map(|row| row.get(i)?.get_type(&empty).ok()).find(|t| t != f.data_type() && !t.is_null());
+                let mut f = f.as_ref().clone().with_nullable(nullable);
+                if let Some(t) = other {
+                    for e in values.iter_mut().filter_map(|row| row.get_mut(i)).filter(|e| !is(e, &t)) {
+                        *e = std::mem::take(e).cast_to(&t, &empty)?;
+                    }
+                    f = f.with_data_type(t);
+                }
+                fields.push((q.cloned(), Arc::new(f)));
+            }
+            let schema = datafusion::common::DFSchema::new_with_metadata(fields, schema.metadata().clone())?;
             LogicalPlan::Values(Values { schema: Arc::new(schema), values })
         }
         p => p.recompute_schema()?,
@@ -1794,6 +1835,17 @@ impl OptimizerRule for DecimalIdentities {
     fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         rewrite_typed(plan, with_a_constant, decimal_identity)
     }
+}
+
+/// `e` over `schema` as a query's optimizer has it once `simplifier` ran, for an expression worked out with no query around it (a
+/// SET of one row, a DEFAULT, a CHECK): what the simplifier does wrongly is mended first here too (`rules`: `checked::Constants`,
+/// `DecimalIdentities`), or `COALESCE(n, 0) % 1` is 0 and a constant past its type wraps.
+pub(crate) fn simplified(e: Expr, schema: &DFSchema, simplifier: &datafusion::optimizer::simplify_expressions::ExprSimplifier) -> Result<Expr> {
+    let mended = expr_up(e, &mut |e| match crate::checked::overflowed(&e, schema).or_else(|| decimal_identity(&e, schema)) {
+        Some(new) => Ok(Transformed::yes(new)),
+        None => Ok(Transformed::no(e)),
+    })?;
+    simplifier.simplify(mended.data)
 }
 
 /// A product with a constant on one side, or a remainder by a constant: the only expressions `DecimalIdentities` looks at.

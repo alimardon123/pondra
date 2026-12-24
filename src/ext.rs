@@ -199,7 +199,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
 /// a view is refused (it would make a table by that name). None: not a view.
 pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Result<Option<(String, String, BTreeMap<String, String>)>> {
     use crate::write::Stmt;
-    let (Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::AddFilled(t, ..)) = stmt else { return Ok(None) };
+    let (Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::AddColumn(t, ..) | Stmt::AddFilled(t, ..) | Stmt::Retype(t, _)) = stmt else { return Ok(None) };
     let Ok((None, name)) = crate::ddl::resolve(lake, t).await else { return Ok(None) };
     let Some(view) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await? else { return Ok(None) };
     ensure!(view.external, "{name} is a view: write to the tables it reads");
@@ -1783,6 +1783,7 @@ fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
     ensure!(t != "git" || scope.is_some(), "a git secret says where its token may go: SCOPE 'https://github.com/acme'");
     if let Some(s) = &scope {
         ensure!(!is_blob(s), crate::codes::coded("0A000", format!("{s}: a blob: URL is a browser tab's own file: only that tab's page reads it, so no secret's SCOPE may be one: give the secret a URL the node reaches")));
+        ensure!(!schemes.is_empty(), "a {t} secret has no SCOPE: it is sent to no URL by itself, what names it (a procedure's pondra.secret, a connection's or a channel's SECRET) reads its values");
         ensure!(scheme(s).is_some_and(|x| schemes.contains(&x)), "a {t} secret's SCOPE is a URL of {}", schemes.iter().map(|s| format!("{s}://")).collect::<Vec<_>>().join(" or "));
     }
     let (sealed, key) = seal_new(&serde_json::to_vec(&params)?)?;

@@ -155,6 +155,16 @@ Each one returns key 1's row: `ann`, on the `team` plan. From `curl` it is JSON:
 {"id":1,"name":"ann","plan":"team"}
 ```
 
+An application's library may write the statement its own way: Django, Rails, Hibernate, SQLAlchemy and Prisma name the
+table before each column, add an alias, a cast or a `LIMIT`, or ask with `IN (1)`. All of these skip planning too, and so
+does an `UPDATE` or a `DELETE` of one key, a `SELECT … FOR UPDATE` of one, and the `SELECT 1` that asks whether a key is there:
+
+```sql
+SELECT "users"."id", "users"."name" FROM "users" WHERE "users"."id" = 1 LIMIT 21;
+UPDATE "users" SET "plan" = 'team' WHERE "users"."id" IN (1);
+SELECT 1 AS one FROM "users" WHERE "users"."id" = 1 LIMIT 1;
+```
+
 Measured with 2 million keys on one 2-vCPU machine, with the load generator on the same machine:
 
 | `/lookup` | Median, one client | Throughput, 32 to 64 clients |

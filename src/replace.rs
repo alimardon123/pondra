@@ -48,7 +48,7 @@ async fn rewrites_itself(lake: &Lake, name: &str, query: &str) -> Result<Option<
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(&local)).await?.filter(|_| other.is_none()) else { return Ok(None) };
     let read_at = lake.visible(); // (before the query is planned: a commit it reads too is refused then, never lost)
     let (reads, _) = crate::rerun::reads(lake, query, &local).await?;
-    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), of: Some(m.itself(&local)), anew: true, filled: None }))
+    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), of: Some(m.itself(&local)), anew: true, filled: None, retyped: false }))
 }
 
 /// What a replace makes in the table's place: a CREATE OR REPLACE TABLE's table, or the table itself made again with
@@ -85,17 +85,21 @@ pub struct Rewrite {
     /// over, since the statement says all of the new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anew: bool,
-    /// An ADD COLUMN's: the id its table's entry has of it from the replace on (`TableMeta::filled`).
+    /// An ADD COLUMN's, or an ALTER COLUMN … TYPE's: the id its table's entry has of it from the replace on (`TableMeta::filled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filled: Option<String>,
+    /// An ALTER COLUMN … TYPE's (`retyped`): `filled` too, so that rows shaped by the old type are sent back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retyped: bool,
 }
 
 impl Rewrite {
     /// The statement, as its refusals name it.
     fn said(&self) -> &'static str {
-        match (self.anew, &self.filled) {
-            (true, _) => "CREATE OR REPLACE TABLE",
-            (_, Some(_)) => "ALTER TABLE … ADD COLUMN",
+        match (self.anew, self.retyped, &self.filled) {
+            (true, _, _) => "CREATE OR REPLACE TABLE",
+            (_, true, _) => "ALTER TABLE … ALTER COLUMN … TYPE",
+            (_, _, Some(_)) => "ALTER TABLE … ADD COLUMN",
             _ => "ALTER TABLE … ADD PRIMARY KEY",
         }
     }
@@ -155,9 +159,10 @@ where
         return Err(crate::codes::coded("0A000", format!("{name} is in share {s}, whose recipients read its files: take it out of the share (ALTER SHARE {s} REMOVE TABLE {name}), add the key, and add it to the share again")));
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one followed: refused before any row is read)
-    Box::pin(keyable(lake, name, key, &crate::table_record::pkey(named, name), read_at)).await?;
-    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: None };
-    let mut out = rewritten(run, app, name, New::Rewrite(rewrite_spec(&m, key, named), rewrite), Copied { at: read_at, without: None, in_order: false }, job, armed, by).await?;
+    Box::pin(keyable(lake, name, &crate::write::sql_name(name), key, &crate::table_record::pkey(named, name), read_at)).await?;
+    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: None, retyped: false };
+    let copied = Copied { at: read_at, without: None, in_order: false, worked: None };
+    let mut out = rewritten(run, app, name, New::Rewrite(rewrite_spec(&m, key, named), rewrite), copied, job, armed, by).await?;
     if out["duplicate"] != true {
         out["key"] = j!(key);
     }
@@ -174,7 +179,7 @@ pub(crate) fn run_of(job: &str) -> String { format!("{job}:run-{}", crate::log::
 fn statement_of(run: &str) -> &str { run.rsplit_once(":run-").map_or(run, |(job, _)| job) }
 
 /// Did a run of the statement that `run` is one of make the table `m` is? Then it is done, and was sent again.
-fn made_again(m: &TableMeta, run: &str) -> bool { m.made_by.as_deref().is_some_and(|by| statement_of(by) == statement_of(run)) }
+pub(crate) fn made_again(m: &TableMeta, run: &str) -> bool { m.made_by.as_deref().is_some_and(|by| statement_of(by) == statement_of(run)) }
 
 /// The table an ALTER (`what`) makes again, `add_key`'s or `add_filled`'s: its name as its lake keeps it (`public.t` is `t`,
 /// with any search_path), and its entry now.
@@ -205,6 +210,95 @@ where
     };
     Box::pin(replacing_with(run, &app.lake, new, name, job, false, armed, &by.scope, fill)).await
 }
+
+/// `ALTER TABLE t ALTER COLUMN c TYPE type [USING expr]` whose rows are written again (`r`), as `add_filled` makes its table again:
+/// the table's entry and its refusals first (`ddl::retypable`, the USING's own, `using_checks`), then the copy. The new table is the
+/// old one with the column's type, held type and labels changed (as `rewrite_spec` takes them); its rows are copied with the column's value as `copied_value` gives it, and a keyed table's new keys are looked at first.
+#[allow(clippy::too_many_arguments)] // (`add_filled`'s, and what the column becomes)
+pub(crate) async fn retyped<F>(run: &F, app: &crate::app::App, name: &str, r: &crate::ddl::Retyped, job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
+where
+    F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
+{
+    let lake = &app.lake;
+    let (local, m) = entry_to_rewrite(lake, name, "ALTER COLUMN … TYPE").await?;
+    if made_again(&m, job) || crate::write::ran_apart(lake, statement_of(job)).await? {
+        return Ok(j!({"table": local, "duplicate": true})); // (sent again: a run of it wrote the rows)
+    }
+    let (name, c) = (local.as_str(), r.column.as_str());
+    if let Some(held) = held_by_others(lake, name).await? {
+        return Err(crate::codes::coded("0A000", format!("{name} {held}, so {c} isn't written again with its new type: ALTER TABLE {name} ADD COLUMN new with the type, then UPDATE {name} SET new = …, then DROP COLUMN {c}, then RENAME new TO {c}")));
+    }
+    crate::ddl::retypable(lake, name, &m, r).await?;
+    let (planned, held, enumerated) = crate::write::column_type(lake, &r.sql_type).await?;
+    let value = copied_value(r, held.as_deref(), enumerated.is_some())?;
+    using_checks(lake, name, &value, r.using.as_deref()).await?;
+    let m = m.logical(); // (as SQL names it)
+    let stored = m.stored(c).map(str::to_string).ok_or_else(|| anyhow::anyhow!(crate::rules::alter::no_column(name, c)))?;
+    if let Some(default) = m.col(&stored).filter(|c| c.identity.is_none()).and_then(|c| c.default.clone()) {
+        crate::defaults::validate(c, &planned, &default).await.map_err(|_| crate::codes::coded("42804", format!("default for column \"{c}\" cannot be cast automatically to type {}: ALTER TABLE {name} ALTER COLUMN {c} DROP DEFAULT first", r.sql_type)))?;
+    }
+    let mut to = m.clone(); // (the entry the table is made with: the column's type, held type and labels as the ALTER says)
+    to.retype_column(&stored, planned);
+    to.hold_column(&stored, None);
+    to.label_column(&stored, enumerated);
+    if held.is_some() {
+        to.hold_column(&stored, held);
+    }
+    let read_at = lake.visible(); // (the rows copied, and the keys looked at: those of this commit)
+    let keyed = m.key.iter().any(|k| k == c);
+    if keyed {
+        let cols = m.key.iter().map(|k| if k == c { format!("{value} AS {}", quoted(k)) } else { quoted(k) }).collect::<Vec<_>>().join(", ");
+        let from = format!("(SELECT {cols} FROM {}) AS {}", crate::write::sql_name(name), quoted(name));
+        Box::pin(keyable(lake, name, &from, &m.key, &crate::table_record::pkey(&m.key_name, name), read_at)).await?;
+    }
+    replaceable(lake, name).await?; // (a view, a hidden table, one another format keeps: refused before any row is read)
+    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(crate::log::new_marks()), retyped: true };
+    let copied = Copied { at: read_at, without: None, in_order: false, worked: Some((c.to_string(), value)) };
+    rewritten(run, app, name, New::Rewrite(rewrite_spec(&to, &to.key, &to.key_name), rewrite), copied, job, armed, by).await
+}
+
+/// The part of an ALTER COLUMN … TYPE's copy that gives the column its value (`CAST((x) AS T)`, x the USING or the column), as the
+/// staged table's writer takes it: a moment's digits rounded to them (`meant::ROUNDED`), a uuid, JSON or JSONB checked by its own
+/// function, text for a length or an enum (the staged table checks it as an INSERT does: 22001, 22P02), else the type as written.
+fn copied_value(r: &crate::ddl::Retyped, held: Option<&str>, enumerated: bool) -> Result<String> {
+    let x = r.using.clone().unwrap_or_else(|| crate::objects::ident(&r.column));
+    if let Some(declared) = crate::types::declared(&r.sql_type)? {
+        if let Some(p) = crate::type_names::rounded_to(&declared) {
+            let plain = crate::rules::create::plain_moment(&declared).map(|t| t.to_string()).unwrap_or_default();
+            return Ok(format!("{}(CAST(({x}) AS {plain}), {p})", crate::meant::ROUNDED));
+        }
+    }
+    Ok(match held {
+        Some(h @ ("uuid" | "json" | "jsonb")) => format!("pondra_{h}(CAST(({x}) AS TEXT))"),
+        _ if held.is_some() || enumerated => format!("CAST(({x}) AS TEXT)"),
+        _ => format!("CAST(({x}) AS {})", r.sql_type),
+    })
+}
+
+/// What an ALTER COLUMN … TYPE's USING may not be, before anything is made, in Postgres's words: a subquery, a window call, an
+/// aggregate, a call that gives rows (`not_a_row_rule`); then the copy's value planned over the table, reading no row: a name
+/// that isn't there (42703), a cast that can't be planned.
+async fn using_checks(lake: &Lake, name: &str, value: &str, using: Option<&str>) -> Result<()> {
+    if let Some(e) = using.and_then(|u| crate::rules::not_a_row_rule(u, "transform expression")) {
+        return Err(e);
+    }
+    let sql = format!("SELECT {value} FROM {}", crate::write::sql_name(name));
+    crate::engine::sql(&crate::constraints::every_row(lake, &sql, lake.visible()).await?, &sql).await?;
+    Ok(())
+}
+
+/// Why `name` can't be made again by an ALTER that writes its rows (`add_filled`, `retyped`): it is in a share, whose recipients read
+/// its files, or a materialized view, a task or a stream follows it, which keep rows derived from it. None: it can be.
+async fn held_by_others(lake: &Lake, name: &str) -> Result<Option<String>> {
+    let followers = crate::ddl::followed_by(lake, name).await?;
+    Ok(match crate::ddl::share_of(lake, name).await? {
+        Some(s) => Some(format!("is in share {s}, whose recipients read its files")),
+        None => (!followers.is_empty()).then(|| format!("is followed by {}", followers.join(", "))),
+    })
+}
+
+/// A name as SQL quotes it: in double quotes, a quote in it doubled.
+fn quoted(c: &str) -> String { format!("\"{}\"", c.replace('"', "\"\"")) }
 
 /// `ALTER TABLE t ADD [COLUMN] c type` with a value for the rows there (`f`): NOT NULL, a DEFAULT, or an identity
 /// (`identity`), ADR-090. Postgres keeps a constant beside the table and reads it in the rows from before; here a file without a
@@ -248,19 +342,14 @@ where
     } else {
         crate::defaults::owed(name, &f)?;
     }
-    let followers = crate::ddl::followed_by(lake, name).await?;
-    let held = match crate::ddl::share_of(lake, name).await? {
-        Some(s) => Some(format!("is in share {s}, whose recipients read its files")),
-        None => (!followers.is_empty()).then(|| format!("is followed by {}", followers.join(", "))),
-    };
-    if let Some(held) = held {
+    if let Some(held) = held_by_others(lake, name).await? {
         return Err(crate::codes::coded("0A000", format!("{name} {held}, so it isn't made again with a value for {c} in each row: ALTER TABLE {name} ADD COLUMN {c} with its type alone, then UPDATE {name} SET {c} = …, then ALTER COLUMN {c} SET DEFAULT … and SET NOT NULL")));
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one another format keeps: refused before any row is read)
     let (m, to) = (m.logical(), to.logical()); // (as SQL names them)
-    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(f.id.clone()) };
+    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(f.id.clone()), retyped: false };
     let counts = identity.is_some() || f.default.as_deref().is_some_and(crate::seq::calls);
-    let copied = Copied { at: read_at, without: Some(c.to_string()), in_order: counts && m.ids };
+    let copied = Copied { at: read_at, without: Some(c.to_string()), in_order: counts && m.ids, worked: None };
     rewritten(run, app, name, New::Rewrite(rewrite_spec(&to, &to.key, &to.key_name), rewrite), copied, job, armed, by).await
 }
 
@@ -316,25 +405,26 @@ where
     Ok(out)
 }
 
-/// Can `key` be `name`'s key, named `called`, by its rows as of commit `at`: no row without a key column's value (23502), and no key given
+/// Can `key` be `name`'s key, named `called`, by its rows as of commit `at` (read from `from`, the table's FROM item: the table
+/// itself, or the copy's values for a column changed, `retyped`)? No row without a key column's value (23502), and no key given
 /// twice (23505)? Asked as Postgres's ADD PRIMARY KEY asks, in its words; read as the node, every row, as a constraint's check
 /// is (`constraints::apply`).
-async fn keyable(lake: &Lake, name: &str, key: &[String], called: &str, at: u64) -> Result<()> {
-    let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+async fn keyable(lake: &Lake, name: &str, from: &str, key: &[String], called: &str, at: u64) -> Result<()> {
+    let q = quoted;
     let short = name.rsplit('.').next().unwrap_or(name);
     let rows = |sql: String| async move {
         let ctx = crate::constraints::every_row(lake, &sql, at).await?;
         anyhow::Ok(crate::engine::sql(&ctx, &sql).await?.collect().await?)
     };
     let nulls = key.iter().map(|c| format!("{} IS NULL", q(c))).collect::<Vec<_>>();
-    let found = rows(format!("SELECT {} FROM {} WHERE {} LIMIT 1", nulls.join(", "), crate::write::sql_name(name), nulls.join(" OR "))).await?;
+    let found = rows(format!("SELECT {} FROM {from} WHERE {} LIMIT 1", nulls.join(", "), nulls.join(" OR "))).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let first = (0..key.len()).find(|i| b.column(*i).as_any().downcast_ref::<datafusion::arrow::array::BooleanArray>().is_some_and(|n| n.value(0))).unwrap_or(0);
         let e = crate::codes::coded("23502", format!("column \"{}\" of relation \"{short}\" contains null values", key[first]));
         return Err(crate::codes::About::column(name, &key[first]).on(e));
     }
     let cols = key.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
-    let found = rows(format!("SELECT {cols} FROM {} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1", crate::write::sql_name(name))).await?;
+    let found = rows(format!("SELECT {cols} FROM {from} GROUP BY {cols} HAVING count(*) > 1 LIMIT 1")).await?;
     if let Some(b) = found.iter().find(|b| b.num_rows() > 0) {
         let twice = crate::rules::keys::shown(b.columns(), 0);
         return Err(crate::rules::keys::duplicated(name, called, key, twice));
@@ -374,6 +464,8 @@ struct Copied {
     at: u64,
     without: Option<String>,
     in_order: bool,
+    /// A column whose values are given by SQL (an ALTER COLUMN … TYPE's): its name, and the expression that gives it.
+    worked: Option<(String, String)>,
 }
 
 /// A rewrite's rows (`add_key`, `add_filled`): `from`'s (`copied`), every column, into the staged table `to`, as a load's (a
@@ -384,12 +476,15 @@ struct Copied {
 async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied, job: &str, by: &crate::auth::Principal) -> Result<u64> {
     use futures::StreamExt;
     let lake = &app.lake;
-    let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64);
+    let now = Some(crate::clock::wall());
     let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?.copying(now);
     let given: Vec<String> = writer.rules().order.iter().filter(|c| !writer.rules().marker(c) && copied.without.as_ref() != Some(*c)).cloned().collect();
-    let q = |c: &String| format!("\"{}\"", c.replace('"', "\"\""));
     let order = if copied.in_order { " ORDER BY \"_created_at\", \"_row_id\"" } else { "" }; // (each node gives ids from blocks of its own: the time first)
-    let sql = format!("SELECT {} FROM {}{order}", given.iter().map(q).collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
+    let list = given.iter().map(|c| match &copied.worked {
+        Some((w, value)) if w == c => format!("{value} AS {}", quoted(c)), // (a column whose values SQL gives: `retyped`)
+        _ => quoted(c),
+    });
+    let sql = format!("SELECT {} FROM {}{order}", list.collect::<Vec<_>>().join(", "), crate::write::sql_name(from));
     let ctx = crate::constraints::every_row(lake, &sql, copied.at).await?;
     if writer.rules().key.is_empty() && !copied.in_order {
         // (its files read one after another: rows that came in order of time stay so in the new files, so a filter skips as many.
@@ -407,7 +502,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied,
             set.push(b);
         }
         if set.is_empty() && end {
-            return Ok(rows);
+            break;
         }
         if !end && bytes < REWRITE_SET {
             continue;
@@ -417,9 +512,17 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied,
         let src = crate::log::Src { producer: format!("rewrite:{job}"), seq, prev: None, door: false, for_table: None, by: None, keys: None };
         writer.put(crate::rules::Rows::Named(batch, crate::rules::left_out(writer.rules(), &given)), src).await?.ack.await?;
         if end {
-            return Ok(rows);
+            break;
         }
     }
+    if copied.worked.as_ref().is_some_and(|(c, _)| writer.rules().key.contains(c)) {
+        // (a keyed table keeps one row of a key: two values given apart that are stored as one, a CHAR(n)'s, would lose a row)
+        let kept = crate::constraints::counted(lake, &format!("SELECT count(*) FROM {}", crate::write::sql_name(to)), lake.visible()).await?;
+        if kept < rows {
+            return Err(crate::codes::coded("23505", format!("could not create unique index \"{to}\": {rows} rows give {kept} keys")));
+        }
+    }
+    Ok(rows)
 }
 
 /// How many bytes of rows a rewrite writes in one commit (`copy_rows`): a COPY's set (`pg.rs`) is up to 32 MB of text.

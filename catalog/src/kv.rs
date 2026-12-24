@@ -186,6 +186,9 @@ pub trait Kv: crate::ledger::Charged {
     /// The files of a writer's log since its last `checkpoint`, whoever's: what the next to open it replays, one by one (0: a
     /// store whose log no one replays so).
     fn unfolded(&self) -> u64 { 0 }
+    /// The log's files a writer put since its last snapshot: what makes a snapshot due (`Catalog::snapshot_due`). 0 for a store
+    /// that is no log, or a folder on this machine, where a log is read as cheaply as a snapshot.
+    fn unsnapshotted(&self) -> u64 { 0 }
     /// A one-off writer's catalog should be tidied (`compact`) before it lets go: SlateDB's once half the level-0 files a
     /// flush waits at are there (`Catalog::checkpoint_last`). A store without levels never is.
     fn crowded(&self) -> bool { false }
@@ -203,11 +206,11 @@ pub trait Kv: crate::ledger::Charged {
     /// Its garbage collector once, now: old WAL, manifests and compacted files that no reader needs. A store that deletes
     /// what it folded as it folds has nothing to do.
     async fn collect(&self) {}
-    /// Leader, with nothing in flight (the commit turn held, every write made in the bucket): the store as it stands, to
-    /// write as the catalog's snapshot object for commit `c` under term `term` (`kv::snapshot`), which a reader of one view
-    /// opens the lake from. What it returns reads the store as it stood and writes the object, once the turn is let go.
-    /// None: a store without (a page's catalog is its log, read whole already).
-    async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> { Ok(None) }
+    /// Leader, under the commit turn: the store as it stands, to write as the catalog's snapshot object for commit `c` under term
+    /// `term` (`kv::snapshot`), which a reader of one view opens the lake from. Its log's files since are laid over it, so the
+    /// object is the catalog at the log's last file then, whatever writes were in flight. What it returns, once the turn is let
+    /// go, writes that object, and answers the commit it holds. None: a store without (a page's catalog is its log, read whole already).
+    async fn snapshot(&self, _c: u64, _term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> { Ok(None) }
     /// Whether what `snapshot` returned may still be running while the store closes, and after: it holds all it writes. False: it
     /// reads the store, and ends before the close.
     fn snapshot_apart(&self) -> bool { false }

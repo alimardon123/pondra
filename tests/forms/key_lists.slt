@@ -1,0 +1,431 @@
+# Keys in a list: SELECT … WHERE <primary key> IN (…), answered without the planner, in and out of a transaction. Its answers are Postgres's.
+# Section 1: one table of five rows and its spellings: the table's name or an alias before the columns, brackets, AND 1=1, negatives, texts for numbers.
+
+statement ok
+CREATE TABLE kl (id INT PRIMARY KEY, name TEXT, n INT)
+
+statement ok
+INSERT INTO kl VALUES (1, 'ann', 10), (2, 'bob', 20), (3, 'cy', 30), (4, 'dee', 40), (5, 'eve', 50), (6, 'fay', NULL)
+
+# two keys, one of them not there
+query ITI rowsort
+SELECT * FROM kl WHERE id IN (2, 9)
+----
+2 bob 20
+
+# three keys
+query ITI rowsort
+SELECT * FROM kl WHERE id IN (1, 4, 5)
+----
+1 ann 10
+4 dee 40
+5 eve 50
+
+# all missing
+query ITI
+SELECT * FROM kl WHERE id IN (7, 8)
+----
+
+# the same key twice
+query ITI
+SELECT * FROM kl WHERE id IN (4, 4)
+----
+4 dee 40
+
+# a list of one
+query ITI
+SELECT * FROM kl WHERE id IN (5)
+----
+5 eve 50
+
+# some columns, one renamed, in another order
+query II rowsort
+SELECT n AS amount, id FROM kl WHERE id IN (2, 3)
+----
+20 2
+30 3
+
+query I rowsort
+SELECT "kl"."id" FROM kl WHERE "kl"."id" IN (1, 2)
+----
+1
+2
+
+query T rowsort
+SELECT k.name FROM kl AS k WHERE k.id IN (1, 2)
+----
+ann
+bob
+
+query T rowsort
+SELECT name FROM kl WHERE (id IN (3, 4))
+----
+cy
+dee
+
+query T rowsort
+SELECT name FROM kl WHERE id IN (3, 4) AND 1=1
+----
+cy
+dee
+
+query I
+SELECT id FROM kl WHERE id IN (-1, 2)
+----
+2
+
+query T rowsort
+SELECT name FROM kl WHERE id IN ('1', '2')
+----
+ann
+bob
+
+query T rowsort
+SELECT name FROM kl WHERE id IN (1 + 1, 3)
+----
+bob
+cy
+
+# Section 2: what the fast way must leave to the planner, and still answer right.
+
+query I rowsort
+SELECT id FROM kl WHERE id NOT IN (1, 2, 3, 4, 5)
+----
+6
+
+query I
+SELECT id FROM kl WHERE id IN (1, NULL)
+----
+1
+
+query I
+SELECT id FROM kl WHERE id IN (1, 2) AND n > 10
+----
+2
+
+query I rowsort
+SELECT id FROM kl WHERE id IN (1, 2) OR n = 50
+----
+1
+2
+5
+
+query I
+SELECT id FROM kl WHERE id IN (1, 3, 5) ORDER BY id DESC
+----
+5
+3
+1
+
+query I
+SELECT id FROM kl WHERE id IN (2, 4, 6) ORDER BY id LIMIT 1
+----
+2
+
+query I
+SELECT id FROM kl WHERE id IN (1, 2, 3) ORDER BY id LIMIT 3
+----
+1
+2
+3
+
+query I
+SELECT id FROM kl WHERE id IN (1, 2) LIMIT 0
+----
+
+query I
+SELECT id FROM kl WHERE id IN (1, 2, 3) ORDER BY id OFFSET 1
+----
+2
+3
+
+query I
+SELECT count(*) FROM kl WHERE id IN (1, 2, 9)
+----
+2
+
+# a join: each row with the row whose key is one more
+query TI rowsort
+SELECT a.name, b.id FROM kl AS a JOIN kl AS b ON b.id = a.id + 1 WHERE a.id IN (1, 3)
+----
+ann 2
+cy 4
+
+query T rowsort
+SELECT name FROM kl WHERE id IN (SELECT id FROM kl WHERE n > 35)
+----
+dee
+eve
+
+query I
+SELECT id FROM kl WHERE id IN (1, 1.5)
+----
+1
+
+query I rowsort
+SELECT id FROM kl WHERE id = ANY(ARRAY[1, 2])
+----
+1
+2
+
+query I rowsort
+SELECT id FROM kl WHERE id = ANY('{1,3}')
+----
+1
+3
+
+query I
+SELECT id FROM kl WHERE id = ANY('{}')
+----
+
+query I
+SELECT id FROM kl WHERE id IN (1, 3000000000)
+----
+1
+
+# Section 3: a key of two columns.
+
+statement ok
+CREATE TABLE kt (tenant INT, id INT, v TEXT, PRIMARY KEY (tenant, id))
+
+statement ok
+INSERT INTO kt VALUES (1, 1, 'a'), (1, 2, 'b'), (1, 3, 'c'), (2, 1, 'd'), (2, 2, 'e')
+
+query T rowsort
+SELECT v FROM kt WHERE tenant = 1 AND id IN (1, 2)
+----
+a
+b
+
+query T rowsort
+SELECT v FROM kt WHERE tenant IN (1, 2) AND id IN (1, 2)
+----
+a
+b
+d
+e
+
+# one column's list given twice
+query T
+SELECT v FROM kt WHERE tenant = 1 AND id IN (1, 2) AND id IN (2, 3)
+----
+b
+
+# only one of the two columns
+query T rowsort
+SELECT v FROM kt WHERE id IN (1)
+----
+a
+d
+
+# Section 4: keys of TEXT, UUID and BIGINT.
+
+statement ok
+CREATE TABLE kx (k TEXT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO kx VALUES ('O''Brien', 1), ('', 2), ('Abc', 3), ('abc', 4), ('x', 5)
+
+query I rowsort
+SELECT v FROM kx WHERE k IN ('O''Brien', 'abc')
+----
+1
+4
+
+query I
+SELECT v FROM kx WHERE k IN ('')
+----
+2
+
+query I rowsort
+SELECT v FROM kx WHERE k IN ('Abc', 'ABC', 'x')
+----
+3
+5
+
+statement ok
+CREATE TABLE ku (u UUID PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO ku VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'one'), ('b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a22', 'two')
+
+# the key written in upper case
+query T
+SELECT v FROM ku WHERE u IN ('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11')
+----
+one
+
+statement ok
+CREATE TABLE kb (id BIGINT PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO kb VALUES (2147483647, 'max'), (2147483648, 'past'), (5000000000, 'big')
+
+# past 2^31
+query T
+SELECT v FROM kb WHERE id IN (2147483648)
+----
+past
+
+# Section 5: after a change, the keys changed, unchanged and deleted.
+
+statement count 1
+UPDATE kl SET name = 'bobby' WHERE id = 2
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (1, 2, 3)
+----
+1 ann
+2 bobby
+3 cy
+
+statement count 1
+DELETE FROM kl WHERE id = 3
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (2, 3, 4)
+----
+2 bobby
+4 dee
+
+statement ok
+INSERT INTO kl VALUES (3, 'cyd', 33)
+
+query ITI rowsort
+SELECT * FROM kl WHERE id IN (3, 2, 9)
+----
+2 bobby 20
+3 cyd 33
+
+# Section 6: transactions. COMMIT keeps the writes, ROLLBACK leaves nothing.
+
+statement ok
+BEGIN
+
+statement count 1
+UPDATE kl SET name = 'own' WHERE id = 1
+
+statement ok
+INSERT INTO kl VALUES (7, 'gia', 70)
+
+statement count 1
+DELETE FROM kl WHERE id = 5
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (1, 2, 5, 7)
+----
+1 own
+2 bobby
+7 gia
+
+statement ok
+ROLLBACK
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (1, 5, 7)
+----
+1 ann
+5 eve
+
+statement ok
+BEGIN
+
+statement count 1
+UPDATE kl SET name = 'own' WHERE id = 1
+
+statement ok
+INSERT INTO kl VALUES (7, 'gia', 70)
+
+statement count 1
+DELETE FROM kl WHERE id = 5
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (1, 2, 5, 7)
+----
+1 own
+2 bobby
+7 gia
+
+statement ok
+COMMIT
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (1, 5, 7)
+----
+1 own
+7 gia
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (1, 2)
+----
+1 own
+2 bobby
+
+statement ok
+COMMIT
+
+statement ok
+BEGIN READ ONLY
+
+query IT rowsort
+SELECT id, name FROM kl WHERE id IN (2, 7)
+----
+2 bobby
+7 gia
+
+statement ok
+COMMIT
+
+# Section 7: prepared statements, with a list of parameters and with an array.
+
+statement ok
+PREPARE p (INT, INT) AS SELECT id, name FROM kl WHERE id IN ($1, $2)
+
+query IT rowsort
+EXECUTE p(1, 2)
+----
+1 own
+2 bobby
+
+query IT rowsort
+EXECUTE p(7, 99)
+----
+7 gia
+
+query IT rowsort
+EXECUTE p(NULL, 4)
+----
+4 dee
+
+statement ok
+PREPARE a (INT[]) AS SELECT id FROM kl WHERE id = ANY($1)
+
+query I rowsort
+EXECUTE a('{1,2}')
+----
+1
+2
+
+query I
+EXECUTE a('{}')
+----
+
+query I rowsort
+EXECUTE a('{1,NULL}')
+----
+1
+
+query I rowsort
+EXECUTE a(ARRAY[2,3])
+----
+2
+3
+
+statement ok
+DEALLOCATE p
+
+statement ok
+DEALLOCATE a

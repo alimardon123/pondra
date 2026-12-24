@@ -244,9 +244,9 @@ Pondra hasn't been measured against Snowflake.
 - **Evidence at scale.** The multi-machine runs so far are GitHub's runners over the internet, on TPC-H
   SF10. With 3 or 6 nodes the cluster was 6 to 8% faster than one node, with the same answers. Spreading
   every query over the nodes was slower (33 to 35 s). Runs on machines in one data centre are still to come.
-- **Governance.** Users, roles and grants down to a column, TLS on every door and between nodes, an
-  audit log and quotas are built ([Security](/pondra/guides/security/)). Single sign-on, row filters
-  and masking policies aren't, and Unity Catalog's and Snowflake's governance go further.
+- **Governance.** Users, roles, single sign-on, grants down to a column and to some of a table's rows, TLS on
+  every door and between nodes, an audit log and quotas are built ([Security](/pondra/guides/security/)).
+  Masking policies aren't, and Unity Catalog's and Snowflake's governance go further.
 - **Transactions.** `SERIALIZABLE` isn't built: a program that asks for it is refused, not given snapshot
   isolation. Row locks are kept by the leader, so a write in a transaction on another node costs a round trip
   to it.

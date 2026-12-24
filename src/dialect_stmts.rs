@@ -200,7 +200,7 @@ fn refusal(sql: &str) -> Option<String> {
 fn refusal_in(sql: &str, code: &str) -> Option<String> {
     static LOOK: crate::text::Look = crate::text::Look::new(&["delete", "update", "alter", "apply", "[", "]", "output", "flatten", "database", "schema", "user", "option", "pivot"], || {
         Regex::new(concat!(
-            r"(?is)\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify|using)\b|\b(?:cross|outer)\s+apply\b",
+            r"(?is)\bdelete\s+\w+\s+from\b|\bupdate\b[^;]*\bjoin\b[^;]*\bset\b|\balter\s+table\b[^;]*\b(?:change|modify)\b|\b(?:cross|outer)\s+apply\b",
             r"|\]\s*\.|\.\s*\[|\[dbo\]|\b(?:from|join|into|update|table)\s+\[",
             r"|\boutput\s+(?:inserted|deleted)\s*\.|\bflatten\s*\(\s*input\b|\b(?:database|schema|user|current_user|session_user|system_user)\s*\(\s*\)",
             r"|\boption\s*\(|\b(?:un)?pivot\b[^;]*\bin\s*\(\s*\["))
@@ -400,10 +400,6 @@ fn clauses(s: &[Token]) -> Option<String> {
             match w(after).as_deref() {
                 Some("CHANGE") => Some(format!("ALTER TABLE … CHANGE is MySQL's: write ALTER TABLE {t} RENAME COLUMN a TO b, then ALTER TABLE {t} ALTER COLUMN b TYPE type")),
                 Some("MODIFY") => Some(format!("ALTER TABLE … MODIFY is MySQL's: write ALTER TABLE {t} ALTER COLUMN c TYPE type (SET NOT NULL, SET DEFAULT v; AFTER b or FIRST moves it)")),
-                // (Postgres's USING on a change of type: read where it says what TYPE does by itself, `friendly::own_cast`)
-                Some("ALTER") => (after..s.len()).find(|&i| is(i, "USING") && (after..i).any(|k| is(k, "TYPE")) && crate::friendly::own_cast(s, i).is_none()).map(|_| {
-                    format!("ALTER COLUMN … TYPE … USING takes the column's own cast, as TYPE makes it (USING c::type): for another value write ALTER TABLE {t} ADD COLUMN new type, then UPDATE {t} SET new = …")
-                }),
                 _ => None,
             }
         }
@@ -526,8 +522,9 @@ mod tests {
         assert!(said("UPDATE orders o JOIN customers c ON c.id = o.customer_id SET o.tags = 'uk'").starts_with("UPDATE … JOIN … SET is MySQL's: write UPDATE orders SET … FROM other"));
         assert!(said("ALTER TABLE t_case_401 CHANGE COLUMN flag is_flagged TINYINT(1)").contains("RENAME COLUMN a TO b, then ALTER TABLE t_case_401 ALTER COLUMN b TYPE type"));
         assert!(said("ALTER TABLE s.t MODIFY note TEXT").contains("ALTER TABLE s.t ALTER COLUMN c TYPE type"));
-        assert!(said("ALTER TABLE s.t ALTER COLUMN c TYPE BIGINT USING length(c)").contains("ALTER TABLE s.t ADD COLUMN new type"));
-        assert!(said("ALTER TABLE t ALTER c TYPE INT USING (c::TEXT)::INT").starts_with("ALTER COLUMN … TYPE … USING takes the column's own cast"));
+        // (a USING of any expression is Pondra's to plan: `write::parse` takes it, as Postgres does)
+        assert_eq!(refusal("ALTER TABLE s.t ALTER COLUMN c TYPE BIGINT USING length(c)"), None);
+        assert_eq!(refusal("ALTER TABLE t ALTER c TYPE INT USING (c::TEXT)::INT"), None);
         assert!(said("SELECT c.name, x.id FROM customers AS c CROSS APPLY (SELECT TOP 1 o.id FROM orders AS o) AS x").starts_with("CROSS APPLY is SQL Server's: write CROSS JOIN LATERAL"));
         assert!(said("SELECT [o].[id] FROM [dbo].[orders] AS [o]").starts_with("[o] is SQL Server's quoting of a name: write \"o\""));
         let pivot = "SELECT * FROM (SELECT customer_id, status, amount FROM orders) AS src PIVOT (SUM(amount) FOR status IN ([paid], [shipped])) AS p";

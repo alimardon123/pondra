@@ -639,7 +639,7 @@ fn arithmetic(e: &Expr) -> bool {
 }
 
 /// `e` as the call that refuses, where it is a constant's arithmetic of whole numbers past its type; None otherwise.
-fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
+pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if !arithmetic(e) {
         return None; // (every expression of a plan that has one comes here: a `/` of two constants is no overflow)
     }

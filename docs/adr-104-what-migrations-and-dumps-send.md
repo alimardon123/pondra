@@ -22,10 +22,10 @@ Postgres 16, and what each tool then read back was compared. What still stopped 
 1. **A statement whose work is already done is a notice** (`built_in_already.rs`). `CREATE`, `DROP`, `ALTER` and `COMMENT ON EXTENSION`
    of the four extensions whose functions are built in, and `OWNER TO` of every kind that has an owner. Any other extension's name is
    refused as Postgres refuses one it hasn't (42704), so nothing is said to be there that isn't.
-2. **A type that holds less is taken once the rows fit it.** `ddl::narrowed` says what they must fit: a length, or a moment's digits.
-   The rows are looked at as SET NOT NULL's are (`constraints::held_from_now`), with no lock over the read. A row that doesn't fit
-   refuses the ALTER, with how many there are and the UPDATE that mends them; nothing is cut or rounded unasked. Postgres rounds a
-   moment's digits there instead: rewriting the rows is `USING`'s, and comes with it.
+2. **A type that holds less is taken once the rows fit it.** `ddl::narrowed` says what they must fit: a length. The rows are looked
+   at as SET NOT NULL's are (`constraints::held_from_now`), with no lock over the read. A row that doesn't fit refuses the ALTER, with
+   how many there are; nothing is cut unasked. A moment's fewer digits are rounded as Postgres rounds them, by the ALTER writing the
+   rows again (`replace::retyped`, no USING needed); a `USING` that cuts the rows is the way to cut them.
 3. **A column keeps the digits it was declared with** (`Col::held`: `timestamp(p)`, `timestamptz(p)`, `time(p)`, p from 0 to 6), and each
    value is rounded to them as it is written, at every door, as Postgres does. Storage stays microseconds, so no file is another shape.
 4. **`FLOAT` is 8 bytes** and `FLOAT(1)` to `FLOAT(24)` are 4, as in Postgres; `REAL` and `FLOAT4` stay 4. Where Postgres and DuckDB both

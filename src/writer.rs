@@ -657,23 +657,22 @@ impl Writer {
     /// `_deleted`, or one added since: an Arrow batch's by its columns (`left_out`), a JSON row's key by row. Rows
     /// that can't be read as the table's are the sender's: 22P02, never the node's 500. What `put_sent` takes.
     #[cfg(feature = "doors")]
-    pub fn read_sent(&self, body: &[u8], arrow: bool) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
+    pub fn read_sent(&self, body: bytes::Bytes, arrow: bool) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
         let schema = self.rules.schema.clone(); // (rows come under SQL's names; the log keeps stored ones: ADR-022)
         let read = || -> Result<_> {
             Ok(if arrow {
-                let ipc = datafusion::arrow::ipc::reader::StreamReader::try_new(body, None)?;
-                let given: Vec<String> = ipc.schema().fields().iter().map(|f| f.name().clone()).collect();
-                let ipc = ipc.collect::<Result<Vec<_>, _>>()?;
+                let (sent, ipc) = crate::log::decode_sent(&body)?;
+                let given: Vec<String> = sent.fields().iter().map(|f| f.name().clone()).collect();
                 (ipc.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?, Some(given))
             } else {
-                (vec![crate::json_rows::from_json(body, &schema)?], None)
+                (vec![crate::json_rows::from_json(&body, &schema)?], None)
             })
         };
         let (batches, given) = read().map_err(|e| crate::codes::coded("22P02", format!("the rows can't be read as {}'s: {}", self.table, crate::codes::said(&e))))?;
         let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
         let left_out = match given {
             Some(given) => crate::rules::left_out(&self.rules, &given),
-            None if self.rules.fills() => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, body)?), // (a JSON row without the key)
+            None if self.rules.fills() => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, &body)?), // (a JSON row without the key)
             None => crate::rules::LeftOut::None,
         };
         Ok((batch, left_out))
