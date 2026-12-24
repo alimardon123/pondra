@@ -11,7 +11,7 @@ use crate::chosen::reads;
 use crate::keys_below::KeysExec;
 use crate::optimize::{any_exec, PhysicalLooks};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::Result;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::{lit, DynamicFilterPhysicalExpr};
@@ -41,7 +41,7 @@ impl PhysicalOptimizerRule for IdleKeys {
         if !config.optimizer.enable_join_dynamic_filter_pushdown || config.execution.parquet.pushdown_filters || crate::optimize::spread(&plan) {
             return Ok(plan);
         }
-        plan.transform_up(|p| {
+        crate::optimize::execs_up(plan, &mut |p| {
             let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
             if !idle(j)? {
                 return Ok(Transformed::no(p));
@@ -67,7 +67,7 @@ impl PhysicalOptimizerRule for IdleKeys {
 /// partition, its build side is a whole table (`whole`), no `KeysExec` is on its probe side (one would take its filter),
 /// and it has no filter of its own yet (a scan may hold that one already).
 fn idle(j: &HashJoinExec) -> Result<bool> {
-    Ok(*j.partition_mode() == PartitionMode::Partitioned && j.right().properties().output_partitioning().partition_count() > 1 && whole(j.left()) && j.dynamic_expressions_produced().is_empty() && !j.right().exists(|p| Ok(p.is::<KeysExec>()))?)
+    Ok(*j.partition_mode() == PartitionMode::Partitioned && j.right().properties().output_partitioning().partition_count() > 1 && whole(j.left()) && j.dynamic_expressions_produced().is_empty() && !crate::optimize::any_exec(j.right(), &mut |p| p.is::<KeysExec>()))
 }
 
 /// Whether `p` is a whole table, and only that: a scan with no predicate and no limit, under projections, repartitions,

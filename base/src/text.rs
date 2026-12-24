@@ -694,13 +694,13 @@ pub fn calls_measure(sql: &str) -> bool {
 /// An expression's place in its statement, which tells it from another of the same text.
 pub fn at(e: &Expr) -> usize { std::ptr::from_ref(e) as usize }
 
-/// The most characters a type's texts have: the `n` of a `VARCHAR(n)` under each of its names, and of a `CHAR(n)` where `fixed`
-/// asks for those too. None for a type with none; 0 is refused, as Postgres refuses it.
-pub fn length_of(t: &ast::DataType, fixed: bool) -> Result<Option<u64>> {
+/// The most characters a type's texts have: the `n` of a `VARCHAR(n)` under each of its names, and of a `CHAR(n)`, which is held
+/// as a VARCHAR(n) with no blanks added. None for a type with none; 0 is refused, as Postgres refuses it.
+pub fn length_of(t: &ast::DataType) -> Result<Option<u64>> {
     use ast::{CharacterLength::IntegerLength, DataType as D};
     let (D::Varchar(n) | D::CharacterVarying(n) | D::CharVarying(n) | D::Nvarchar(n) | D::Char(n) | D::Character(n)) = t else { return Ok(None) };
     match n {
-        Some(IntegerLength { length, .. }) if fixed || !matches!(t, D::Char(_) | D::Character(_)) => {
+        Some(IntegerLength { length, .. }) => {
             ensure!(*length > 0, crate::codes::coded("22023", format!("{t}: a length is at least 1")));
             Ok(Some(*length))
         }

@@ -1057,7 +1057,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(sql) => sql,
         Err(e) => return Some(Stmt::of_error(&e, format!("{e:#}"))),
     };
-    let parsed = crate::parsed::read(sql).or_else(|e| crate::set::dialect().map_or(Err(e), |d| Parser::parse_sql(d.as_ref(), sql).and_then(crate::parsed::settled))); // (as the front reads it, parsed once for its looks, `parsed.rs`; DuckDB's STRUCT(a INT), …: the session's dialect)
+    let parsed = crate::parsed::read(sql); // (as the front reads it, parsed once for its looks, `parsed.rs`)
     let parsed = match parsed {
         Ok(mut s) => s.pop()?,
         Err(_) => return crate::view_clauses::refused(sql).map(|e| Stmt::of_error(&e, format!("{e:#}"))),
@@ -1366,7 +1366,7 @@ async fn declared_of(columns: &[ast::ColumnDef]) -> Result<Vec<datafusion::arrow
 /// dialect, so DuckDB's `STRUCT(a INT)` reads here as it does in a query.
 pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::FieldRef>> {
     let state = crate::engine::typed(datafusion::prelude::SessionConfig::new()).build(); // (TIMESTAMPTZ in UTC, DuckDB's MAP(K, V) as a query's cast reads it)
-    let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (the session's dialect: DuckDB's STRUCT(a INT), …)
+    let ctx = crate::set::apply(SessionContext::new_with_state(state)).await?; // (DuckDB's STRUCT(a INT), …: read as Pondra's SQL reads them)
     crate::ext_names::declared(ctx, &spelled_columns(cols)?).await
 }
 
@@ -2437,7 +2437,7 @@ pub async fn rows_raw(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Opt
 /// `rows_raw`'s planned way: `sql` planned in a session of `lake` as of `upto` (`files`: this machine's files too), for rows
 /// the literal reader has already said no to (`change::proposed_rows`, whose trees it read), so it isn't asked again.
 pub(crate) async fn rows_planned(lake: &Lake, t: &crate::rules::Table, sql: &str, upto: Option<u64>, files: bool, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
-    let ctx = crate::query::for_printed(crate::pg_catalog::session_for_write(lake, sql, upto, scope).await?);
+    let ctx = crate::pg_catalog::session_for_write(lake, sql, upto, scope).await?;
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
     planned(&ctx, &t.schema, sql).await
 }
@@ -4168,7 +4168,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
 /// (`zones::Constants`). None: as it is, a condition that doesn't plan too, which what keeps it refuses in its own words.
 async fn condition_told(lake: &Lake, columns: &datafusion::common::DFSchema, condition: &str, zone: &str) -> Option<String> {
     let constants = crate::zones::Constants::of(condition, zone)?;
-    let ctx = crate::set::planned_in(crate::row_filter::filters_ctx(&lake.session_with(1)), zone).await.ok()?;
+    let ctx = crate::set::planned_in(lake.session_with(1), zone).await.ok()?;
     let e = ctx.parse_sql_expr(&crate::row_filter::read_by_none(&constants.stood_in()).ok()?, columns).ok()?;
     let e = crate::rules::fit::analyzed(&ctx, e, columns).ok()?;
     let mut texts = std::collections::HashSet::new();
@@ -4220,7 +4220,7 @@ pub(crate) async fn view_told(lake: &Lake, sql: &mut String, text: &mut Option<S
 async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -> Result<datafusion::logical_expr::LogicalPlan> {
     let expanded = crate::routines::expand(lake, &sql, scope).await?;
     let planned = crate::sys::planned(&expanded)?;
-    let ctx = crate::query::for_printed(session_for(lake, &planned, "", None, scope).await?);
+    let ctx = session_for(lake, &planned, "", None, scope).await?;
     let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
     let state = ctx.state();
     Ok(state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?)
@@ -5916,7 +5916,9 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
         Outcome::Refused(why) => bail!(why),
     };
     ensure!(!acks.iter().any(|a| a.kept), "{}", crate::log::kept("its table"));
-    ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
+    if acks.iter().any(|a| a.refused) {
+        return Err(crate::codes::coded("40001", crate::log::unchecked("its table"))); // (an ALTER's or a COMMIT's key came as this was sent)
+    }
     if acks.iter().any(|a| a.gone) {
         return Err(crate::codes::coded("40001", crate::log::gone("its table"))); // (renamed, dropped or replaced as this was sent)
     }
@@ -6611,7 +6613,7 @@ mod tests {
             (zoned, "VALUES (TIMESTAMP '2024-01-01'), ('2024-01-01 00:00:00+05'), (DATE '2024-01-02')", &["2024-01-01 00:00:00+00", "2023-12-31 19:00:00+00", "2024-01-02 00:00:00+00"]),
             (DataType::Timestamp(Microsecond, None), "VALUES (DATE '2024-01-01'), ('2024-01-01 10:00'), ('2024-01-02 11:00+05')", &["2024-01-01 00:00:00", "2024-01-01 10:00:00", "2024-01-02 11:00:00"]),
             (DataType::Date32, "VALUES (DATE '2024-01-01'), ('2024-01-02'), (TIMESTAMP '2024-01-03 10:00')", &["2024-01-01", "2024-01-02", "2024-01-03"]),
-            (DataType::Boolean, "VALUES (now() = now()), ('f'), (NULL)", &["true", "false", "NULL"]),
+            (DataType::Boolean, "VALUES (now() = now()), ('f'), (NULL)", &["t", "f", "NULL"]),
             (DataType::Time64(Microsecond), "VALUES (TIME '10:30'), ('11:00')", &["10:30:00", "11:00:00"]),
             (DataType::Interval(IntervalUnit::MonthDayNano), "VALUES (INTERVAL '1 day'), ('2 days 03:04')", &["1 day", "2 days 03:04:00"]),
             (list.clone(), "VALUES (ARRAY[1, 2]), ('{3,4}')", &["[1, 2]", "[3, 4]"]),

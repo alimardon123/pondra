@@ -572,10 +572,10 @@ impl Backend {
     /// Parses `statements` before the first of them runs, as Postgres parses the whole of a Query first: one that can't be read
     /// refuses them all, and nothing of them is written (`INSERT …; SELEC 2`). What each parsed to is kept for its run, in the
     /// context it then runs in, so none is parsed twice: for the first `parsed::SHORT` bytes of them, and up to one that may
-    /// change how what follows it is read. The rest are read as they run, as is all in another language or dialect than Pondra's.
+    /// change how what follows it is read. The rest are read as they run, as is all in another language than Pondra's.
     async fn read_ahead(&self, user: &str, query: &str, statements: &[String]) -> PgWireResult<VecDeque<Arc<crate::context::Context>>> {
         let (mut read, mut left) = (VecDeque::new(), crate::parsed::SHORT);
-        if self.language().is_some() || crate::temp::SESSION.sync_scope(self.named(), || crate::set::dialect().is_some()) {
+        if self.language().is_some() {
             return Ok(read);
         }
         for (i, q) in statements.iter().map(|q| q.trim()).enumerate() {

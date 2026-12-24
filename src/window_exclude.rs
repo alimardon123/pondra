@@ -111,6 +111,12 @@ fn excluding(w: WindowFunction) -> Result<WindowFunction> {
         None => false,
     };
     let distinct = std::mem::take(&mut params.distinct);
+    if distinct {
+        if let WindowFunctionDefinition::AggregateUDF(a) = &fun {
+            // (the call's own arguments: the filter, pushed among them above, is not one)
+            crate::distinct::no_window(a.name(), params.args.len() - usize::from(filtered))?;
+        }
+    }
     let of = match fun {
         WindowFunctionDefinition::AggregateUDF(a) => Of::Aggregate(a),
         WindowFunctionDefinition::WindowUDF(u) => Of::Window(u),

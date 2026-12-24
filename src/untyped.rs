@@ -18,7 +18,7 @@
 use crate::optimize::{self, Looks, PlanStep};
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{plan_err, DFSchema, DataFusionError, Result, ScalarValue, TableReference};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::SessionState;
@@ -226,7 +226,7 @@ fn read(args: Vec<Expr>, options: &ConfigOptions) -> Result<Vec<Expr>> {
 /// one it can't work out as it is, and the FROM's function would refuse the expression, not the value.
 fn refused(e: &Expr) -> Result<()> {
     let mut steady = true;
-    e.apply(|e| {
+    crate::optimize::expr_seen(e, &mut |e| {
         steady &= match e {
             Expr::Literal(..) | Expr::Alias(_) | Expr::Cast(_) | Expr::TryCast(_) | Expr::BinaryExpr(_) | Expr::Negative(_) => true,
             Expr::ScalarFunction(f) => f.func.signature().volatility == Volatility::Immutable,

@@ -54,7 +54,7 @@ pub fn with_files(ctx: SessionContext) -> SessionContext {
 pub fn typed(config: SessionConfig) -> SessionStateBuilder {
     let config = crate::optimize::config(config);
     let types = Arc::new(crate::column_sql::Named(config.options().clone()));
-    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)])
+    SessionStateBuilder::new().with_config(config).with_default_features().with_type_planner(types).with_relation_planners(vec![Arc::new(crate::true_keys::Relations)]).with_query_planner(Arc::new(crate::named_once::Planner)) // (a `Once` is planned as a held copy: `named_once`)
 }
 
 /// The session every query starts from: DataFusion's, with Pondra's rules and planners, and every function set of the
@@ -70,6 +70,8 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::duck_lists::operators())); // (tags @> ARRAY['a'], tags && ARRAY['a'])
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, Arc::new(crate::quoted::Quoted)); // (ok = 'yes', at + '1 day')
     state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::duck_dates::extracts()); // (extract(second FROM x) with its fraction)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::whole_rows::counts()); // (count(b.*): refused, so the statement is written, `planned_in`)
+    state.expr_planners().get_or_insert_with(Vec::new).insert(0, crate::shifts::planner()); // (lead and lag with a default of the row: a CASE, `shifts.rs`)
     let mut ctx = SessionContext::new_with_state(state.build());
     for set in &crate::registry::get().section::<Functions>().0 {
         if let Tier::Process(add) = set.tier {
@@ -84,13 +86,17 @@ pub fn session(config: SessionConfig, rt: Arc<RuntimeEnv>) -> SessionContext {
 /// or a node's tiers (`files()`, `secrets()`, Python, Flight, extensions). A statement that calls only these reads no
 /// lake's rows beyond its tables (`Reads`); a view calling one of them has no `calls` edge to keep (`ddl::calls_of`).
 /// Built once, as `defaults::BASE` is: the one list both read.
-pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> {
-    static OWN: std::sync::LazyLock<std::collections::HashSet<String>> = std::sync::LazyLock::new(|| {
-        let state = session(SessionConfig::new(), Arc::new(RuntimeEnv::default())).state();
-        state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys()).map(|n| n.to_lowercase()).collect()
-    });
-    &OWN
-}
+pub(crate) fn own_functions() -> &'static std::collections::HashSet<String> { &OWN[0] }
+
+/// Whether `name` (in lower case) is an aggregate of `own_functions`.
+pub(crate) fn own_aggregate(name: &str) -> bool { OWN[1].contains(name) }
+
+/// `own_functions`, and those of them that are aggregates.
+static OWN: std::sync::LazyLock<[std::collections::HashSet<String>; 2]> = std::sync::LazyLock::new(|| {
+    let state = session(SessionConfig::new(), Arc::new(RuntimeEnv::default())).state();
+    let all = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys()).chain(state.table_functions().keys());
+    [all.map(|n| n.to_lowercase()).collect(), state.aggregate_functions().keys().map(|n| n.to_lowercase()).collect()]
+});
 
 /// The registry's plan errors (`planned_in`): each entry rewords a plan error in its own part's terms, or answers None for one it
 /// leaves alone. The first that rewords one wins; a build with none keeps DataFusion's error as it is.
@@ -578,14 +584,11 @@ struct Substrings;
 
 impl ExprPlanner for Substrings {
     // (Postgres reads `substring(x FROM p)` with a text p as a regular expression: its first group's match, else the whole
-    // match, NULL where none; DuckDB reads an integer text as a position)
+    // match, NULL where none, whatever p looks like: `substring('foo2bar' FROM '2')` is '2'. DuckDB reads a text p that is
+    // a whole number as a position, so this is not DuckDB's answer. A `substr`'s quoted place is a number by now: `quoted_numbers::positions`)
     fn plan_substring(&self, args: Vec<Expr>) -> Result<PlannerResult<Vec<Expr>>> {
-        use datafusion::logical_expr::lit;
         if let [x, pattern] = args.as_slice() {
-            if let Some(p) = crate::pg_regex::text_of(pattern) {
-                if let Ok(n) = p.trim().parse::<i64>() {
-                    return Ok(PlannerResult::Planned(substr().call(vec![x.clone(), lit(n)])));
-                }
+            if crate::pg_regex::text_of(pattern).is_some() {
                 return Ok(PlannerResult::Planned(crate::pg_regex::substring().call(vec![x.clone(), pattern.clone()])));
             }
         }
@@ -602,6 +605,8 @@ impl ExprPlanner for Substrings {
     fn plan_field_access(&self, e: RawFieldAccessExpr, schema: &DFSchema) -> Result<PlannerResult<RawFieldAccessExpr>> {
         use datafusion::functions::unicode::expr_fn::character_length;
         use datafusion::logical_expr::{lit, when, GetFieldAccess};
+        // (a cast to `T[]` keeps the depth of what it casts, so `(ARRAY[[…]]::text[])[1][2]` subscripts the list first)
+        let e = RawFieldAccessExpr { expr: crate::casts::as_deep(e.expr, schema)?.data, field_access: e.field_access };
         let field = e.expr.to_field(schema).map(|(_, f)| f);
         match field.as_ref().map(|f| f.data_type()) {
             Ok(DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) => return Ok(crate::duck_lists::subscript(e)),
@@ -732,9 +737,8 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 
 /// A user's query planned (`read_only`), with a higher-order function's `x -> …` as a lambda
 /// (`friendly::lambdas`: the generic dialect's text keeps it as JSON's arrow, so it is planned from
-/// the tree). A session in another dialect reads its own lambdas, and its own strings: read as the
-/// generic dialect, Databricks' `"a"` became a column. Pondra's own queries go through here; a statement's own query
-/// goes through `sql_from`, which also notes the columns it names.
+/// the tree). A session's language reads its own text before it gets here (Spark's `"a"` is a string by then).
+/// Pondra's own queries go through here; a statement's own query goes through `sql_from`, which also notes the columns it names.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
     planned_sql(ctx, sql, None, &[], true).await
 }
@@ -854,12 +858,10 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
 /// `planned_with`'s plan, in `state`. `again`: a VALUES refused for the two types of a column is read once more, its bare
 /// texts of the type its other rows have (`untyped::values`).
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<LogicalPlan> {
-    use datafusion::config::Dialect;
-    let generic = matches!(state.config().options().sql_parser.dialect, Dialect::Generic);
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
-    let read = || match crate::friendly::lambdas(sql, tree).filter(|_| generic) {
+    let read = || match crate::friendly::lambdas(sql, tree) {
         Some(stmt) => (Some(stmt), false),
         None => match as_looks.then(|| parsed_query(tree.cloned().or_else(|| crate::parsed::already(sql)))).flatten() {
             Some(stmt) => (Some(stmt), true),
@@ -879,9 +881,16 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         if let (Ok(stmt), true) = (&mut stmt, crate::short_lists::wanted(sql)) {
             crate::short_lists::made(stmt);
         }
+        if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
+            crate::quoted_numbers::positions(stmt)?;
+        }
         Ok(stmt)
     };
     let stmt = whole(stmt)?;
+    // (the user's totals inside a subquery, asked before the statement is planned: `outer_totals`)
+    let asked = stmt.as_ref().ok().filter(|_| crate::outer_totals::wanted(sql)).and_then(|s| {
+        crate::outer_totals::asked(s, &|name: &str| state.aggregate_functions().get(name).map(|f| f.name().to_string()))
+    });
     let grouped = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
     let planned = match (stmt, grouped) {
         (Ok(stmt), Some(grouped)) => Box::pin(grouped.planned(state, stmt)).await,
@@ -894,12 +903,36 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
             Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
             Err(_) => Err(refused), // (it parsed before)
         },
+        // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
+        Err(refused) if crate::whole_rows::refused(&refused.to_string()) => {
+            let mut stmt = whole(read().0)??;
+            match crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
+                true => match state.statement_to_plan(stmt).await {
+                    Ok(plan) => Ok(plan),
+                    Err(_) => Err(refused), // (the first refusal is the one given)
+                },
+                false => Err(refused),
+            }
+        }
         // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
             match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
                 Some(true) => Box::pin(state.statement_to_plan(stmt)).await,
                 _ => Err(refused),
+            }
+        }
+        // (a quoted number where a number belongs, `round(x, '2')`: written as a number, and planned once more: `quoted_numbers`)
+        Err(refused) if crate::quoted_numbers::wanted(sql) => {
+            let mut stmt = whole(read().0)??;
+            match crate::quoted_numbers::written(&mut stmt) {
+                true => {
+                    // (a rewrite that gives two columns one name, `abs('2'), abs(2)` written `abs(2), abs(2)`, names them apart as
+                    // the alike case above does)
+                    crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()?;
+                    Box::pin(state.statement_to_plan(stmt)).await.map_err(|_| refused) // (the first refusal is the one given)
+                }
+                false => Err(refused),
             }
         }
         planned => planned,
@@ -911,6 +944,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         let rewords = crate::registry::get().find::<Rewords>().map_or(&[][..], |r| &r.0[..]);
         rewords.iter().find_map(|r| r(&e, sql)).unwrap_or_else(|| anyhow::Error::new(e))
     })?;
+    if let Some(asked) = &asked {
+        asked.checked(&plan)?;
+    }
+    // (a WITH query named more than once, held once for its uses: before the order is kept, which reads the plan's `Once`s)
+    let plan = match crate::named_once::wanted(sql) {
+        true => crate::named_once::marked(plan)?,
+        false => plan,
+    };
     let plan = crate::kept_order::kept(plan)?;
     // (read before the optimizer folds `now()` into the moment it planned at; and only for a run whose answer may be kept:
     // a write's or a transaction's plan isn't walked)
@@ -956,7 +997,7 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
 }
 
 /// `sql` as `state`'s parser reads it, held as each parse of the front's is (`balanced`), for a text whose parse nothing
-/// handed on: another dialect's, an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
+/// handed on: an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
 pub(crate) fn statement_of(state: &datafusion::execution::SessionState, sql: &str) -> Result<datafusion::sql::parser::Statement> {
     let mut stmt = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect)?;
     crate::balanced::settle_theirs(&mut stmt)?;
@@ -996,11 +1037,10 @@ fn parsed_query(parsed: Option<crate::context::Parsed>) -> Option<datafusion::sq
     }
 }
 
-/// Whether `state` parses a text as the front's looks do: the generic dialect at their depth, so that a parse of theirs is
-/// the statement DataFusion makes of the text (`parsed_query`).
+/// Whether `state` parses a text as the front's looks do: at their depth, so that a parse of theirs is the statement
+/// DataFusion makes of the text (`parsed_query`).
 fn parses_as_looks(state: &datafusion::execution::SessionState) -> bool {
-    let options = &state.config().options().sql_parser;
-    matches!(options.dialect, datafusion::config::Dialect::Generic) && options.recursion_limit.get() == LOOKS_DEPTH
+    state.config().options().sql_parser.recursion_limit.get() == LOOKS_DEPTH
 }
 
 /// Whether `sql` begins as a query does (`SELECT`, `WITH`, `VALUES`, DuckDB's `FROM`): a text DataFusion parses as the
@@ -1035,7 +1075,7 @@ pub(crate) fn handed_query(state: &datafusion::execution::SessionState, sql: &st
 /// `sql` as `state`'s parser reads it, from the statement's own parse when `state` parses as its looks do (`parsed_query`,
 /// as `planned` takes it): the one its looks made, or, for a query no look parsed (`SELECT 1`, which the front leaves
 /// alone), the one made here and kept for the planner. So what a query names (`query::named_records`) and its plan read
-/// one parse. None: parsed by DataFusion here (another dialect or depth, a statement that isn't one query). A door's
+/// one parse. None: parsed by DataFusion here (another depth, a statement that isn't one query). A door's
 /// query has its parse handed down instead (`handed_query`); this is that look with none handed.
 pub(crate) fn kept_query(state: &datafusion::execution::SessionState, sql: &str) -> Option<datafusion::sql::parser::Statement> {
     handed_query(state, sql, &std::sync::OnceLock::new())
@@ -1444,12 +1484,11 @@ mod tests {
         }).await // (one statement: the front's parse is kept in its context)
     }
 
-    /// A session that parses otherwise than the front's looks (another dialect, another depth) plans each text from its
+    /// A session that parses otherwise than the front's looks (another depth) plans each text from its
     /// own parse, even with the front's parse of that text at hand: `planned` takes the kept parse only as the looks parse.
     #[tokio::test]
     async fn a_session_that_parses_otherwise_plans_from_the_text() {
         crate::context::scope(async {
-            use datafusion::config::Dialect;
             let with = |set: &dyn Fn(&mut SessionConfig)| {
                 let mut config = SessionConfig::new();
                 set(&mut config);
@@ -1458,12 +1497,6 @@ mod tests {
                 ctx.register_batch("t", batch).unwrap();
                 ctx
             };
-            // (MySQL reads "x" as a string, the generic dialect as a column)
-            let mysql = with(&|c| c.options_mut().sql_parser.dialect = Dialect::MySQL);
-            let sql = r#"SELECT "x" AS v FROM t WHERE 'mysql' = 'mysql'"#;
-            assert!(crate::parsed::generic(sql).is_ok());
-            let plan = planned(&mysql, sql).await.unwrap().display_indent().to_string();
-            assert!(plan.contains(r#"Utf8("x")"#), "{plan}");
             // (a depth the looks take but a session set shallower refuses)
             let shallow = with(&|c| c.options_mut().sql_parser.recursion_limit = datafusion::config::ConfigNonZeroUsize::try_new(10).unwrap());
             let sql = format!("SELECT {}x{} FROM t WHERE 'shallow' = 'shallow'", "(".repeat(20), ")".repeat(20));

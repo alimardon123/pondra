@@ -82,8 +82,7 @@ async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::S
     for name in tables {
         let probe = format!("SELECT 1 FROM {} WHERE false", crate::text::print(name));
         let probe = crate::path::door(lake, &probe, &Default::default(), scope).await?; // (an ANALYZE's names come here as they were sent)
-        // (the probe is Pondra's print of the name, read as Pondra's SQL whatever the session's dialect: `query::for_printed`)
-        let planned = async { crate::query::for_printed(crate::query::session_for(lake, &probe, "", None, scope).await?).state().create_logical_plan(&probe).await.map_err(anyhow::Error::from) };
+        let planned = async { crate::query::session_for(lake, &probe, "", None, scope).await?.state().create_logical_plan(&probe).await.map_err(anyhow::Error::from) };
         if let Err(e) = planned.await {
             if crate::codes::of(&e) == "42P01" {
                 return Err(crate::codes::coded("42P01", format!("relation \"{name}\" does not exist")));
@@ -335,7 +334,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         return Ok(Done::Said(Kind::new("SET")));
     }
     // `UNLISTEN *`, which a pool sends as it resets a connection (asyncpg): nobody listens here (LISTEN is refused:
-    // `kept.rs`), so it is done as Postgres does one that stops nothing. (Its own dialect reads it.)
+    // `kept.rs`), so it is done as Postgres does one that stops nothing. (Postgres's dialect reads it.)
     if crate::text::head(sql) == "unlisten" {
         Parser::parse_sql(&datafusion::sql::sqlparser::dialect::PostgreSqlDialect {}, sql).and_then(crate::parsed::settled)?;
         return Ok(Done::Said(Kind::new("UNLISTEN")));
@@ -437,7 +436,6 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             let kept = crate::temp::with(&session()?, false, |s| Ok(s.prepared.get(&name).cloned()))?;
             let kept = kept.ok_or_else(|| crate::codes::coded("26000", format!("Prepared statement '{name}' does not exist")))?;
             let run = filled(&name, &kept, parameters, false)?;
-            written_as_read(&run)?; // (its PREPARE was asked in the dialect the session had then)
             Done::Run(run)
         }
         Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
@@ -555,7 +553,7 @@ pub fn of_extension(of: &str) -> Vec<(String, String)> {
 fn reset(session: &str, variable: Option<&str>, local: bool) -> Result<bool> {
     let start = crate::temp::peek(session, |x| Some(x.start.clone())).unwrap_or_default();
     let Some(variable) = variable else { return change(session, local, |x| x.clone_from(&start)) };
-    let (n, _) = defaults_kept(name(variable), "default".into())?;
+    let (n, _) = defaults_kept(named_setting(variable), "default".into())?;
     if let Some((code, why)) = refused(variable, "default") {
         return Err(crate::codes::coded(code, why));
     }
@@ -563,7 +561,6 @@ fn reset(session: &str, variable: Option<&str>, local: bool) -> Result<bool> {
         datafusion::config::ConfigField::reset(&mut datafusion::config::ConfigOptions::new(), &n)?; // (a name DataFusion has)
     }
     let names = match n.as_str() {
-        DIALECT => vec![DIALECT, "language"], // (the dialect's setting names the language too)
         PATH => vec![PATH, DATABASE], // (back in the database it began in, past any USE)
         n => vec![n],
     };
@@ -1099,7 +1096,7 @@ fn defaults_kept(n: String, value: String) -> Result<(String, String)> {
 /// the node's own, or a name no setting has that the session didn't set.
 pub fn now(n: &str) -> Option<String> {
     let n = n.to_lowercase();
-    if n == "language" {
+    if named_setting(&n) == "language" {
         return Some(language().into());
     }
     if let Some(v) = crate::txn::shown(&n).or_else(|| shown(&n)) {
@@ -1139,27 +1136,12 @@ fn set(session: &str, variable: &str, value: String, local: bool) -> Result<bool
     if is_default(&value) {
         return reset(session, Some(variable), local);
     }
-    let mut n = name(variable);
-    // (the session's language, `languages.rs`: by its name, or by DataFusion's dialect where that names one (`spark`). A
-    // language picks the parse, so DataFusion's dialect is then generic, the one its print is read in; another dialect
-    // (`mysql`, until step 8's PR 9) is Pondra's SQL read so)
-    let value = if n == "language" {
-        language_named(&value)?
-    } else if n == DIALECT {
-        match crate::languages::get().named(&value) {
-            Some(l) => {
-                n = "language".into();
-                l.name.to_string()
-            }
-            // (Spark SQL's dialect in a lean build: refused by name, not kept as a dialect of Pondra's SQL, which would read
-            // `7 / 2` as 3 where Spark SQL reads 3.5: 12-11 audit H1)
-            None => match spark_left_out(&value, cfg!(feature = "spark")) {
-                Some(refused) => return Err(refused),
-                None => value,
-            },
-        }
-    } else {
-        spelled(&n, value)
+    let n = named_setting(variable);
+    // (the session's language, `languages.rs`, by its name: DataFusion's dialect setting names one too, and a name no language
+    // has is refused as `SET language` refuses it, a lean build's Spark SQL by name)
+    let value = match n.as_str() {
+        "language" => language_named(variable, &value)?,
+        _ => spelled(&n, value),
     };
     let (n, value) = defaults_kept(n, value)?;
     if let Some((code, why)) = refused(variable, &value) {
@@ -1173,12 +1155,7 @@ fn set(session: &str, variable: &str, value: String, local: bool) -> Result<bool
     if n.starts_with("datafusion.") {
         datafusion::config::ConfigOptions::new().set(&n, &value)?; // (a value DataFusion takes for a name it has)
     }
-    // (the language and the dialect are one choice: setting either lets the other go)
-    let other = [("language", DIALECT), (DIALECT, "language")].into_iter().find(|(of, _)| *of == n).map(|(_, other)| other);
     change(session, local, |x| {
-        if let Some(other) = other {
-            x.remove(other);
-        }
         x.insert(n.clone(), value.clone());
     })
 }
@@ -1290,8 +1267,7 @@ const RUN_AND_WRITE: [&str; 7] = ["enable_ansi_mode", "enable_recursive_ctes", "
 
 /// Can DataFusion's option `k` change what a statement writes, and not only how it runs (`optimizer`, most of `execution`) or
 /// is shown (`explain`, `format`)? How names, literals and the order of NULLs are read, what a function answers, and which rows
-/// and values a file's read gives. Not the time zone, which `zone` says, nor the dialect: a change's text is Pondra's own
-/// print, read as that at its leader (`query::for_printed`).
+/// and values a file's read gives. Not the time zone, which `zone` says, nor the dialect, which names the language (`language`).
 fn writes(k: &str) -> bool {
     match k.strip_prefix("datafusion.").and_then(|k| k.split_once('.')) {
         Some(("sql_parser", _)) => k != DIALECT,
@@ -1312,114 +1288,8 @@ fn node_option(name: &str) -> Option<String> { crate::optimize::options().iter()
 /// The node's DataFusion dialect (`node_option`).
 fn node_dialect() -> Option<String> { node_option(DIALECT) }
 
-/// The SQL dialect the session set (or the node: `PONDRA_SQL_OPTIONS`), for a statement the generic parser doesn't take
-/// (DuckDB's `STRUCT(a INT)`, …). A dialect that names a language (`spark`) is the language's, read as the statement
-/// arrives (`language`), and none here.
-pub fn dialect() -> Option<Box<dyn datafusion::sql::sqlparser::dialect::Dialect>> {
-    datafusion::sql::sqlparser::dialect::dialect_from_str(dialect_name()?)
-}
-
-/// The name of `dialect`'s: the session's setting, else the node's, unless it names a language.
-fn dialect_name() -> Option<String> {
-    let session = crate::temp::mine(|x| x.settings.get(DIALECT).cloned()).filter(|_| OF_NODE.try_with(|_| ()).is_err()); // (`planning`'s)
-    session.or_else(node_dialect).filter(|d| crate::languages::get().named(d).is_none())
-}
-
-/// A row write sent in a session whose queries plan in another SQL dialect (its `SET datafusion.sql_parser.dialect`, or the
-/// node's `PONDRA_SQL_OPTIONS`: `dialect`), refused (0A000) where that dialect reads its text as another statement than
-/// Pondra's reader does: MySQL's `"bob"` a string where Pondra's is a column, its `'a\\b'` the value `a\b` where Pondra's
-/// is `a\\b`. The session's queries plan in its dialect and a write's
-/// rows are picked by Pondra's reading (`write::parse`, `query::for_printed`), so the one condition would pick other rows
-/// in a write than in a query (12-21 audit M1). Asked of the text a door sent (`statement::run`) before any of it runs, of
-/// each statement of a script a door sent as it is about to (`script::Runner`: a SET before it may have changed the dialect),
-/// and of what an EXECUTE runs: the texts Pondra writes and runs are its own SQL (`statement::run_rows`), a stored body
-/// too, and none of them is asked. A text that holds no row write by its words is not parsed for it (`may_write`), and in a
-/// session with no dialect none is.
-pub fn written_as_read(sql: &str) -> Result<()> {
-    use datafusion::sql::sqlparser::dialect::dialect_from_str;
-    let Some(name) = dialect_name().filter(|n| !n.eq_ignore_ascii_case("generic")) else { return Ok(()) };
-    if !may_write(sql) {
-        return Ok(());
-    }
-    let Some(theirs) = dialect_from_str(&name) else { return Ok(()) };
-    let Ok(ours) = crate::parsed::read(sql) else { return Ok(()) }; // (Pondra's reader refuses it: the write path reads it in the session's dialect)
-    if !ours.iter().any(writes_rows) {
-        return Ok(());
-    }
-    match read_in(theirs.as_ref(), sql) {
-        Ok(read) if read != ours => Err(crate::codes::coded("0A000", format!("this write reads otherwise in the session's SQL dialect ({name}) than Pondra reads a write, so it could change other rows than the same condition picks in a query: write each string in single quotes without backslash escapes, each name in backticks or bare, or SET datafusion.sql_parser.dialect = 'generic'"))),
-        _ => Ok(()),
-    }
-}
-
-/// Does `stmt` write rows, itself or in a statement it holds: a WITH's (`WITH … DELETE`, `WITH d AS (DELETE …)`), a PREPARE's,
-/// an EXPLAIN's?
-fn writes_rows(stmt: &Statement) -> bool {
-    struct Write;
-    impl ast::Visitor for Write {
-        type Break = ();
-        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
-            match s {
-                Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => ControlFlow::Break(()),
-                _ => ControlFlow::Continue(()),
-            }
-        }
-    }
-    crate::walk::visit(stmt, &mut Write).is_break()
-}
-
-/// Whether a statement of `sql` begins with the word of a row write (REPLACE is read as an INSERT), or with that of one that
-/// may hold one and has such a word in it: the first, or one after a `;` of code (`text::stretches`: not one in a string or
-/// a comment). One inside a body (a procedure's) counts too, and costs `written_as_read` its parse alone.
-fn may_write(sql: &str) -> bool {
-    const WRITES: [&str; 5] = ["insert", "update", "delete", "merge", "replace"];
-    let (mut first, mut holds) = (false, false);
-    let mut look = |from: usize| {
-        let head = crate::text::head(&sql[from..]);
-        first |= WRITES.contains(&head.as_str());
-        holds |= ["with", "prepare", "explain"].contains(&head.as_str());
-    };
-    look(0);
-    if sql.contains(';') {
-        crate::text::stretches(sql, |s, r| {
-            if s == crate::text::Stretch::Code {
-                sql[r.clone()].match_indices(';').for_each(|(i, _)| look(r.start + i + 1));
-            }
-        });
-    }
-    first || holds && crate::text::has_word_ci(sql, &WRITES)
-}
-
-/// `sql` as `theirs` reads it, but for its placeholders, read as Pondra reads them: MySQL, Hive and Teradata begin a name
-/// with `$`, so `$1` and `$day` are names to them. Pondra's reader finds a placeholder and writes its value in
-/// (`routines::bind_given`) before the session's dialect reads the text, a query's and a write's alike.
-fn read_in(theirs: &dyn datafusion::sql::sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<Statement>> {
-    use datafusion::sql::sqlparser::tokenizer::Tokenizer;
-    let mut tokens = Tokenizer::new(theirs, sql).tokenize_with_location()?;
-    crate::dialect::without_only(&mut tokens); // (a dialect of sqlparser's reads a table named `only`, Postgres's own too)
-    for t in &mut tokens {
-        let name = match &t.token {
-            Token::Word(w) if w.quote_style.is_none() && w.value.starts_with('$') => w.value.clone(),
-            _ => continue,
-        };
-        t.token = Token::Placeholder(name);
-    }
-    Ok(crate::parsed::settled(Parser::new(theirs).with_tokens_with_locations(tokens).parse_statements()?)?)
-}
-
-/// Whether the session's dialect (`dialect`) would read the string value `s`, written into a text as Pondra's own SQL
-/// writes it (`'…'`, its quotes doubled: the generic dialect's), as something else: a `\` where that dialect reads
-/// backslash escapes (MySQL, BigQuery, Snowflake, ClickHouse, Redshift), where `\'` ends the string; a leading `'` where
-/// `'''` opens a string (BigQuery's triple quotes), where `'''x` does. Read otherwise, what follows the value is read as
-/// SQL (12-20 audit H1).
-pub fn reads_otherwise(s: &str) -> bool {
-    // (the cheap tests on the value first: a value with neither never asks for the session)
-    let (backslash, quote) = (s.contains('\\'), s.starts_with('\''));
-    (backslash || quote) && dialect().is_some_and(|d| backslash && d.supports_string_literal_backslash_escape() || quote && d.supports_triple_quoted_string())
-}
-
-/// The language the session's statements are written in (`languages.rs`): its own `SET language` (or the dialect's
-/// setting that names one), else the node's (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect where that names one),
+/// The language the session's statements are written in (`languages.rs`): its own `SET language` (or DataFusion's dialect
+/// setting, which is the same), else the node's (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect where that names one),
 /// else Pondra's SQL.
 pub fn language() -> &'static str {
     own_language().unwrap_or_else(node_language)
@@ -1433,8 +1303,8 @@ pub fn node_language() -> &'static str {
 }
 
 /// What a statement does to the session's language, as `statement` does it: `Some(Some(name))` when it sets one (by
-/// `language`, or by DataFusion's dialect where that names one), `Some(None)` when it lets the session's own go (RESET
-/// language or ALL, DISCARD ALL, a dialect that names none), `None` when it doesn't touch it; and whether it is a SET
+/// `language`, or by DataFusion's dialect setting, which is the same), `Some(None)` when it lets the session's own go (RESET
+/// language or ALL, DISCARD ALL, or a SET DEFAULT), `None` when it doesn't touch it, or names no language; and whether it is a SET
 /// LOCAL's, over with its transaction. A request's statements after it are read in the language it leaves
 /// (`statement::Reading`), as each would be sent on its own.
 pub(crate) fn language_change(one: &str) -> Option<(Option<String>, bool)> {
@@ -1444,9 +1314,9 @@ pub(crate) fn language_change(one: &str) -> Option<(Option<String>, bool)> {
     }
     let mut parsed = crate::parsed::once(one).ok()?;
     let assigned = |n: &str, value: String, scope: &Option<ast::ContextModifier>| {
-        let to = match name(n).as_str() {
-            "language" => (!is_default(&value)).then_some(value),
-            DIALECT => crate::languages::get().named(&value).map(|l| l.name.to_string()),
+        let to = match named_setting(n).as_str() {
+            "language" if is_default(&value) => None,
+            "language" => Some(crate::languages::get().named(&value)?.name.to_string()), // (a name no language has: nothing to read in)
             _ => return None,
         };
         Some((to, is_local(scope)))
@@ -1456,7 +1326,7 @@ pub(crate) fn language_change(one: &str) -> Option<(Option<String>, bool)> {
         (1, Statement::Set(Set::MultipleAssignments { assignments })) => assignments.iter().filter_map(|a| assigned(&a.name.to_string(), text(&a.value).ok()?, &a.scope)).last(),
         (1, Statement::Reset(r)) => match r.reset {
             Reset::ALL => Some((None, false)),
-            Reset::ConfigurationParameter(n) => matches!(name(&n.to_string()).as_str(), "language" | DIALECT).then_some((None, false)),
+            Reset::ConfigurationParameter(n) => (named_setting(&n.to_string()) == "language").then_some((None, false)),
         },
         (1, Statement::Discard { object_type: ast::DiscardObject::ALL }) => Some((None, false)),
         _ => None,
@@ -1473,42 +1343,50 @@ pub(crate) fn language_ends() -> Option<(&'static str, &'static str)> { crate::t
 /// leave the session, where the transaction had SET anything (`txn::points`).
 pub(crate) fn language_points() -> Vec<(String, Option<(&'static str, &'static str)>)> { crate::txn::points(language_in) }
 
-/// The language the session itself set (`SET language`, or the dialect's setting that names one), not the node's.
+/// The language the session itself set (`SET language`, or DataFusion's dialect setting, which is the same), not the node's.
 pub fn own_language() -> Option<&'static str> {
     let session = crate::temp::current().and_then(|s| crate::temp::peek(&s, |x| x.settings.get("language").cloned()))?;
     crate::languages::get().named(&session).map(|l| l.name)
 }
 
-/// The language `SET language` names, by its name: one no language has is refused, naming those there are.
-fn language_named(value: &str) -> Result<String> {
+/// The language a SET of `parameter` (as the caller wrote it) names, by its name: one no language has is refused, naming those
+/// there are.
+fn language_named(parameter: &str, value: &str) -> Result<String> {
     let languages = crate::languages::get();
     match languages.named(value) {
         Some(l) => Ok(l.name.to_string()),
         None => match spark_left_out(value, cfg!(feature = "spark")) {
             Some(refused) => Err(refused),
-            None => Err(crate::codes::coded("22023", format!("invalid value for parameter \"language\": \"{value}\" (the languages are {})", languages.listed()))),
+            None => Err(crate::codes::coded("22023", format!("invalid value for parameter \"{parameter}\": \"{value}\" (the languages are {})", languages.listed()))),
         },
     }
 }
 
-/// The 0A000 refusal of Spark SQL's name (`spark`, `databricks`) in a build without it: a lean build leaves it out, and says
+/// The setting `variable` names, as kept: DataFusion's dialect is another name of `language`, so it is kept as that.
+fn named_setting(variable: &str) -> String {
+    let n = name(variable);
+    if n == DIALECT { "language".into() } else { n }
+}
+
+/// The 0A000 refusal of Spark SQL's name (`spark`, `databricks`, `sparksql`) in a build without it: a lean build leaves it out, and says
 /// so. None for any other name, and in a build with Spark SQL (`spark_built`).
 fn spark_left_out(value: &str, spark_built: bool) -> Option<anyhow::Error> {
     let v = value.trim().to_ascii_lowercase();
-    (!spark_built && ["spark", "databricks"].contains(&v.as_str())).then(|| crate::codes::coded("0A000", format!("language {value}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)))
+    (!spark_built && ["spark", "databricks", "sparksql"].contains(&v.as_str())).then(|| crate::codes::coded("0A000", format!("language {value}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)))
 }
 
 /// A lean build refuses a node's Spark SQL language (`PONDRA_LANGUAGE`, or `PONDRA_SQL_OPTIONS`'s dialect), which it would
 /// otherwise read every statement as Pondra's SQL (12-10 audit H4): a node's start runs it (`node/run.rs`), so the node
 /// stops by name before it serves. A session that sets its own language is not the node's.
 pub(crate) fn node_language_refused() -> Result<()> {
+    if let Some(v) = node_dialect() {
+        language_named(DIALECT, &v)?; // (a dialect that names no language is refused in every build, as `SET` refuses it)
+    }
     if cfg!(feature = "spark") || own_language().is_some() {
         return Ok(());
     }
-    for (from, v) in [("PONDRA_LANGUAGE", crate::env::get("PONDRA_LANGUAGE")), ("PONDRA_SQL_OPTIONS dialect", node_dialect())] {
-        if let Some(v) = v.filter(|v| spark_left_out(v, false).is_some()) {
-            return Err(crate::codes::coded("0A000", format!("{from} {v}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)));
-        }
+    if let Some(v) = crate::env::get("PONDRA_LANGUAGE").filter(|v| spark_left_out(v, false).is_some()) {
+        return Err(crate::codes::coded("0A000", format!("PONDRA_LANGUAGE {v}: this lean build leaves out Spark SQL (built without the spark feature): {}", crate::codes::IN_THE_STANDARD_BUILD)));
     }
     Ok(())
 }
@@ -1524,10 +1402,14 @@ pub fn type_name(t: &DataType) -> String {
 /// each is now (`pondra.settings`), and `SHOW name` of a node's own is its row's value there (`SHOW cores`), which its door
 /// refuses first to who may not examine it (`may_show`). `SHOW threads`
 /// is the threads a query runs on (DuckDB's name; DataFusion's `target_partitions`, which a session's `SET threads` sets).
-/// DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting has are left to DataFusion's `SHOW`.
+/// DataFusion's own (`datafusion.*`, `TIME ZONE`) and a name never set that no setting has are left to DataFusion's `SHOW`,
+/// but for its dialect, another name of `language`.
 pub fn show(sql: &str) -> Option<String> {
     if crate::text::head(sql) != "show" {
         return None;
+    }
+    if sql.trim().trim_end_matches(';').split_whitespace().skip(1).eq([DIALECT]) {
+        return Some(format!("SELECT '{}' AS \"{DIALECT}\"", language()));
     }
     static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
     static DOTTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
@@ -2048,74 +1930,75 @@ mod tests {
         assert!(is_format_default("default_file_format") && !is_format_default("search_path"));
     }
 
-    /// A session's language is its own (`SET language`, or the dialect's setting that names one), else the node's, else
-    /// Pondra's SQL; a dialect that names none is DataFusion's, read in Pondra's SQL, and the two never stand together.
+    /// A session's language is its own (`SET language`, or DataFusion's dialect setting, which is the same), else the node's,
+    /// else Pondra's SQL. The two names are one setting: a name no language has is refused under either, by the parameter
+    /// the caller wrote, and a SET LOCAL outside a transaction is over with its statement.
     #[tokio::test]
     async fn a_session_s_language_is_its_own_or_pondra_s_sql() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
-            assert_eq!((language(), own_language()), ("pondra", None));
+            assert_eq!((language(), own_language(), now("language")), ("pondra", None, Some("pondra".into())));
             set(&s, "language", " Spark".into(), false).unwrap();
             assert_eq!((language(), own_language()), ("spark", Some("spark")));
-            set(&s, DIALECT, "mysql".into(), false).unwrap();
-            assert_eq!((language(), dialect().is_some()), ("pondra", true), "another dialect: Pondra's SQL read so");
+            set(&s, DIALECT, "duckdb".into(), false).unwrap();
+            assert_eq!((language(), own_language()), ("pondra", Some("pondra")), "DuckDB's name is Pondra's SQL's");
             set(&s, DIALECT, "databricks".into(), false).unwrap();
-            assert_eq!((language(), dialect().is_none()), ("spark", true), "a dialect that names a language is the language's alone");
+            assert_eq!((language(), own_language()), ("spark", Some("spark")), "a dialect that names a language is the language");
             set(&s, "LANGUAGE", "pondra".into(), false).unwrap();
             assert_eq!((language(), own_language()), ("pondra", Some("pondra")));
             let refused = set(&s, "language", "cobol".into(), false).unwrap_err();
             assert_eq!(crate::codes::of(&refused), "22023");
             assert!(refused.to_string().contains("(the languages are pondra (Pondra's SQL) or spark (Spark SQL))"), "{refused}");
+            let refused = set(&s, DIALECT, "mysql".into(), false).unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "22023");
+            assert!(refused.to_string().starts_with("invalid value for parameter \"datafusion.sql_parser.dialect\": \"mysql\" (the languages are"), "{refused}");
+            assert_eq!((own_language(), now(DIALECT)), (Some("pondra"), Some("pondra".into())), "a refused SET keeps the language it had, which SHOW of either name says");
+            assert!(!set(&s, DIALECT, "databricks".into(), true).unwrap(), "a SET LOCAL outside a transaction is over with its statement");
+            assert_eq!(language(), "pondra");
         });
         at.end(&s);
     }
 
-    /// A write with placeholders is taken where the session's dialect begins a name with `$` (MySQL, Hive), as in one that
-    /// doesn't (`read_in`): refused with words about its quotes before, though it has none. What those dialects do read
-    /// otherwise beside one is refused still. Postgres's ONLY before the table is no table named `only` in any of them.
+    /// The names of Pondra's SQL and Spark SQL, through either setting: a name no language has is 22023 under both, and RESET of
+    /// either name gives the node's language back.
     #[tokio::test]
-    async fn a_write_s_placeholders_are_placeholders_in_every_dialect() {
+    async fn the_dialect_setting_names_the_languages() {
         let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
         crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
-            for d in ["mysql", "hive", "postgresql"] {
+            for d in ["mysql", "bigquery", "nonsense"] {
+                for n in ["language", DIALECT] {
+                    let e = set(&s, n, d.into(), false).expect_err(d);
+                    assert_eq!(crate::codes::of(&e), "22023", "{n} = {d}");
+                }
+            }
+            for d in ["duckdb", "PostgreSQL", "generic"] {
                 set(&s, DIALECT, d.into(), false).unwrap();
-                for sql in ["DELETE FROM t WHERE name = $1", "UPDATE t SET name = $1 WHERE name IN ($2, 'a')", "INSERT INTO t VALUES ($1, 'a')", "DELETE FROM t WHERE name < $top", "UPDATE ONLY t SET name = $1", "DELETE FROM ONLY (t) WHERE name = 'a'"] {
-                    written_as_read(sql).unwrap_or_else(|e| panic!("{d}, {sql}: {e:#}"));
-                }
+                assert_eq!((language(), now("language")), ("pondra", Some("pondra".into())), "{d}");
             }
-            set(&s, DIALECT, "mysql".into(), false).unwrap();
-            for sql in [r#"DELETE FROM t WHERE name = $1 OR name = "a""#, r"UPDATE t SET name = $1 WHERE name = 'a\\b'", "DELETE FROM t WHERE name = $a$b$a$"] {
-                assert_eq!(crate::codes::of(&written_as_read(sql).expect_err(sql)), "0A000", "{sql}");
+            for d in ["databricks", "sparksql", "spark"] {
+                set(&s, DIALECT, d.into(), false).unwrap();
+                assert_eq!(language(), "spark", "{d}");
             }
+            reset(&s, Some(DIALECT), false).unwrap();
+            assert_eq!(own_language(), None, "RESET of the dialect's name gives the node's back");
+            set(&s, "language", "spark".into(), false).unwrap();
+            reset(&s, Some("language"), false).unwrap();
+            assert_eq!(own_language(), None, "RESET of the language's name does too");
         });
         at.end(&s);
     }
 
-    /// In a session with its own dialect, `written_as_read` parses only a text one of whose statements begins as a row write
-    /// does, wherever it stands: a read, a setting or a definition isn't parsed for it, nor one whose string or comment
-    /// holds a write's words; a write after another statement or a comment is still read, and refused.
-    #[tokio::test]
-    async fn only_a_text_with_a_write_is_parsed_for_the_sessions_dialect() {
-        let (s, at) = ("pg-set".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
-        crate::temp::SESSION.sync_scope(Some(crate::temp::Named::new(s.clone(), at.clone())), || {
-            set(&s, DIALECT, "mysql".into(), false).unwrap();
-            for sql in ["SELECT name FROM t WHERE name = 'a'", "SET ack = 'durable'", "CREATE TABLE u (a INT);", "SELECT 1; SELECT 2", "SELECT 'a; DELETE FROM t'", "SELECT 1; -- b; DELETE FROM t\nSELECT 2"] {
-                crate::context::sync_scope(|| {
-                    written_as_read(sql).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-                    assert!(crate::parsed::already(sql).is_none(), "{sql}: parsed for nothing");
-                });
-            }
-            for sql in ["WITH x AS (SELECT 1 AS a) SELECT a FROM x", "PREPARE p AS SELECT name FROM t WHERE updated = $1", "EXPLAIN SELECT name FROM t"] {
-                assert!(!may_write(sql), "{sql}");
-            }
-            for write in [r#"DELETE FROM t WHERE name = "a""#, r#"update t SET name = "a""#, r#"INSERT INTO t VALUES ("a")"#, r#"REPLACE INTO t VALUES ("a")"#, r#"MERGE INTO t USING u ON t.name = "a" WHEN MATCHED THEN DELETE"#,
-                r"WITH x AS (SELECT 1) DELETE FROM t WHERE name = 'a\\b'", r#"WITH d AS (DELETE FROM t WHERE name = "a" RETURNING *) SELECT * FROM d"#, r#"PREPARE p AS DELETE FROM t WHERE name = "a""#, r"EXPLAIN DELETE FROM t WHERE name = 'a\\b'"] {
-                for sql in [write.to_string(), format!("SELECT 1; {write}"), format!("SELECT ';'; /* b; c */ {write};"), format!("; -- b\n{write}")] {
-                    assert_eq!(crate::codes::of(&written_as_read(&sql).expect_err(&sql)), "0A000", "{sql}");
-                }
-            }
-        });
-        at.end(&s);
+    /// The statements that set or reset the language, as `language_change` reads them: DataFusion's dialect name is the
+    /// language's, a name no language has is read as nothing, and RESET of either name lets the session's own go.
+    #[test]
+    fn language_change_reads_either_name() {
+        assert_eq!(language_change("SET datafusion.sql_parser.dialect = 'Databricks'"), Some((Some("spark".into()), false)));
+        assert_eq!(language_change("SET LOCAL language = 'duckdb'"), Some((Some("pondra".into()), true)));
+        assert_eq!(language_change("SET datafusion.sql_parser.dialect = 'mysql'"), None, "refused as it runs: read as before");
+        assert_eq!(language_change("SET language = 'mysql'"), None);
+        assert_eq!(language_change("RESET datafusion.sql_parser.dialect"), Some((None, false)));
+        assert_eq!(language_change("RESET language"), Some((None, false)));
+        assert_eq!(language_change("SET search_path = 'x'"), None);
     }
 
     /// An `EXECUTE` is what its PREPARE runs, so a durable session's prepared write waits for the bucket as the write
