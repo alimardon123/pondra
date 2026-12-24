@@ -13,6 +13,7 @@ log's last file was then the store's fence, which is empty, and a writer goes on
 
 1. **The log folds at 256 files, or once one writer put 4 MB of it** (`log_writer::FOLD`, `FOLD_BYTES`), in short programs and in servers that lead on the log. A read is as quick with a long log: it
    reads the newest snapshot and the few files after it. The bytes are for a server under big commits, whose log is held in memory until the fold and replayed after a crash.
+   They count one writer's own files: 256 short programs that each commit the most a commit holds inside (1 MB of rows) leave 256 MB for the next fold to replay, once.
 2. **The log is read ahead of SlateDB's replay** (`WholeWal::read_ahead`), 32 files at once, where the replay asks for four: from the first file whose size the open asks for, which is where the replay
    begins, 16 MB at most. While the open runs, a file read so says its own size; after it, the bucket says every size again. It holds for every whole open: a fold, a new leader's after a crash, a reader's.
 3. **A clean stop leaves a log that ends with a commit.** A store that takes a snapshot while its log ends with its own fence first writes the last commit's record again, as it is (`Writer::snapshot`): no

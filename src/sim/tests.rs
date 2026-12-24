@@ -1130,6 +1130,31 @@ async fn writers_whose_clocks_are_ahead_never_take_a_live_leaders_lake() {
     }
 }
 
+/// A guest that follows its leader ends its statement without waiting for its own history line: the line goes to the leader as
+/// `later` (`Kept::leaving`, `Node::stop`), so the leader's commit of it, which the far bucket makes slowly, is not waited for. The
+/// line is in the history a second later, once. An INSERT still waits for its own rows, which are a commit of the leader's.
+#[tokio::test(start_paused = true)]
+async fn a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        c.faults(0).far(TRIP);
+        for (sql, mark) in [("SELECT count(*) AS n FROM t", "select"), ("INSERT INTO t VALUES (2)", "insert")] {
+            let began = crate::clock::now();
+            let answer = c.guest(1, &format!("{sql} -- {mark}"), mark).await;
+            let took = began.elapsed();
+            assert!(answer.is_ok(), "seed {seed}: {mark}: {answer:?}\n{}", c.met());
+            // (its statement's own calls: 105 ms on the sim's clock; waiting for the leader's commit of its line would add the leader's puts)
+            assert!(took < Duration::from_millis(130), "seed {seed}: {mark} ended after {took:?}, waiting on the leader's commit\n{}", c.met());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let line = c.sql(0, &format!("SELECT statement FROM pondra.history WHERE statement LIKE '%-- {mark}'")).await.unwrap();
+            assert_eq!(rows(&line).len(), 1, "seed {seed}: {mark}'s history line a second later, once\n{}", c.met());
+        }
+    }
+}
+
 /// `pondra sql` without the token its cluster's nodes were started with is refused by its leader: its statement says so
 /// (28P01, naming the token), not "still catching up" (57P03), after the statement's wait for its catalog (10 s), which a
 /// follower that just started is refused through until it reads the nodes' key (`copy_into_from_two_members_…`). (A
@@ -2115,6 +2140,36 @@ async fn a_cold_read_opens_from_the_catalogs_snapshot_and_its_log_never_the_stor
     }
 }
 
+/// A guest beside a leader that wrote its snapshot reads the catalog from that snapshot and the leader's log, and follows the log from
+/// there (`Catalog::follow`): its SELECT and its INSERT read no manifest and no compacted file of the store, and see every row committed
+/// before they began, the INSERT's row once. Another client writes meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_guest_beside_a_leader_reads_its_snapshot_and_log_not_the_stores_files() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1), (2), (3)").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(70)).await; // (the leader's snapshot of those commits)
+        c.sql(0, "INSERT INTO t VALUES (4)").await.unwrap(); // (its log, after the snapshot)
+        c.guest(2, "INSERT INTO t VALUES (5)", "another client").await.unwrap();
+        c.guest_faults(1).far(TRIP); // (each call listed: `Faults::trips`)
+        let met = |calls: &[String]| format!("{}\n{}", calls.join("\n"), c.met());
+        let began = crate::clock::now();
+        let read = c.guest(1, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        assert_eq!(ids_of(&read), vec![1, 2, 3, 4, 5], "seed {seed}: a guest's SELECT beside the leader\n{}", met(&calls));
+        assert!(calls.iter().any(|t| t.contains("Get lake/catalog/snapshot/")), "seed {seed}: the snapshot read\n{}", met(&calls));
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: the store's own files read by a SELECT\n{}", met(&calls));
+        let began = crate::clock::now();
+        c.guest(1, "INSERT INTO t VALUES (6)", "beside").await.unwrap();
+        let calls = c.guest_faults(1).trips(began);
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: the store's own files read by an INSERT\n{}", met(&calls));
+        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read all").await.unwrap();
+        assert_eq!(ids_of(&all), vec![1, 2, 3, 4, 5, 6], "seed {seed}: every row, the INSERT's once\n{}", c.met());
+    }
+}
+
 /// A reader node that starts over a lake nobody leads answers its first count in at most 20 bucket requests; idle for 20 s it asks
 /// at most 5 a second; and another program's one-off INSERT shows to it within 2 s (ADR-106).
 #[tokio::test(start_paused = true)]
@@ -2199,7 +2254,7 @@ async fn a_one_off_write_adds_to_the_log_and_opens_no_store() {
         let began = crate::clock::now();
         c.guest(3, "INSERT INTO t VALUES (6)", "beside").await.unwrap();
         let calls = c.guest_faults(3).trips(began);
-        assert!(!calls.iter().any(|t| t.contains("Get lake/catalog/snapshot")), "seed {seed}: a write beside a node read the catalog's snapshot\n{}", met(&calls));
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest") || t.contains("lake/catalog/compacted/")), "seed {seed}: a write beside a node read the store's own files\n{}", met(&calls));
         c.stop(0);
         c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         c.guest(1, "INSERT INTO t VALUES (7)", "seven").await.unwrap();

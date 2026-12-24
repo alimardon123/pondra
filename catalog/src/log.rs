@@ -15,7 +15,7 @@ use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use futures::future::Either;
 use datafusion::arrow::buffer::Buffer;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use datafusion::arrow::ipc::{reader::{StreamDecoder, StreamReader}, CompressionType};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -367,6 +367,10 @@ pub struct Flush {
     /// holds as it holds the others, but which that hold does not (it is its own). Never sent.
     #[serde(skip)]
     pub alone: bool,
+    /// Sent by a node that is leaving, for its own lines (`later_ok`): nobody waits for its rows, so the leader answers once they
+    /// are queued, not once committed (`answer_flush`). An older leader ignores it, and answers as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
 }
 
 impl Flush {
@@ -671,11 +675,20 @@ fn reserved(o: Outcome) -> Result<Reserved> {
 }
 
 /// `rows` new row ids for rows this process stamps (a new block from `to` when its own runs out: a leader's own costs no
-/// commit, `Sequencer::block`).
+/// commit, `Sequencer::block`). For no rows it only asks for a block where none is held, so that the rows to come find one: a guest
+/// that follows its leader in a bucket asks as it starts (`Node::start`), and the block's commit goes in beside its statement.
+/// Who comes while a block is asked for waits for it: one of its own would be a commit more, after that one. Where none came, each
+/// asks for itself.
 pub async fn ids(lake: &Lake, to: &To, rows: u64) -> Result<i64> {
+    let mut waited = false;
     loop {
         if let Some(first) = lake.ids.take(rows) {
             return Ok(first);
+        }
+        let asks = lake.ids.asked.try_lock();
+        if asks.is_err() && !std::mem::replace(&mut waited, true) {
+            drop(lake.ids.asked.lock().await);
+            continue;
         }
         lake.ids.refill(match to {
             To::Local(seq) => seq.block().await?,
@@ -829,7 +842,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
         let mut unanswered = false;
         let outcome = async {
             stamp(lake, to, &mut pending).await?;
-            let f = pack(lake, &pending).await?;
+            let mut f = pack(lake, &pending).await?;
             if let Some(turn) = turn.take() {
                 let _ = turn.await; // (an error: the previous one gave up; its turn is over either way)
             }
@@ -843,6 +856,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                     anyhow::Ok(outcome)
                 }
                 To::Leader(addr, untaken, node) => {
+                    f.later = later_ok(lake, &f);
                     let request = calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
                     drop(done.take()); // (sent in order; over HTTP they may still arrive out of order, rarely)
                     unanswered = true;
@@ -911,6 +925,23 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
             }
         }
     }
+}
+
+/// Whether a flush a leaving node sends its leader is one nobody waits for (`Flush::later`): only its own lines, which are all for
+/// `pondra$` tables. A user's rows are never let go: their statement waits for their commit.
+fn later_ok(lake: &Lake, f: &Flush) -> bool {
+    lake.log.leaving.load(Ordering::Relaxed) && f.parts.iter().all(|p| p.table.starts_with("pondra$"))
+}
+
+/// The leader's answer to a flush sent to it (`peers::commit`). One with `later` is queued and let go, and answered with no
+/// acks: nobody waits for its rows. Any other waits for its commit, as `submit` does.
+pub async fn answer_flush(seq: &Sequencer, f: Flush) -> Result<Outcome> {
+    if !f.later {
+        return seq.submit(f).await;
+    }
+    let parts = f.parts.len();
+    seq.enqueue(f).await?.unawaited();
+    Ok(Outcome::Acks(vec![Ack::default(); parts]))
 }
 
 /// What rows for a table another format keeps are answered (I9d: its rows never go through Pondra's log).
@@ -1381,6 +1412,9 @@ pub struct Queued {
 }
 
 impl Queued {
+    /// Nobody waits for its answer: it is let go, and its flush goes on as any other (`answer_flush`).
+    pub fn unawaited(self) { self.reply.unawaited() }
+
     /// What its commit made of it. None came when the sequencer failed as it committed, and the flush may be in the lake: the
     /// error is what its producer hears of an answer lost, as a write sent to another node is told (`ask_leader`).
     pub async fn outcome(self) -> Result<Outcome> {
@@ -1409,12 +1443,15 @@ pub struct Kept {
     copies: Arc<std::sync::atomic::AtomicUsize>,
     /// Its node's acks, as the node was given them (`Ack::given`).
     ack: crate::replica::Ack,
+    /// Set as its node stops, when it follows a leader in a bucket (`Node::stop`): from then its own lines go to the leader as
+    /// `later` (`later_ok`), since their commit is the bucket's and nothing waits for them.
+    pub leaving: std::sync::atomic::AtomicBool,
 }
 
 impl Kept {
     /// What a lake whose node acks as `ack` keeps: nothing yet.
     pub fn of(ack: crate::replica::Ack) -> Kept {
-        Kept { forgotten: Default::default(), renamed: Default::default(), untaken: Default::default(), copies: Default::default(), ack }
+        Kept { forgotten: Default::default(), renamed: Default::default(), untaken: Default::default(), copies: Default::default(), ack, leaving: Default::default() }
     }
 
     /// Its node's acks (`--ack`, `PONDRA_REPLICAS`).
@@ -2321,24 +2358,6 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
     Ok(StreamReader::try_new(ipc, None)?.collect::<Result<_, _>>()?)
 }
 
-/// The batches of an Arrow IPC stream a program sent, and their schema. What isn't compressed stays where it is, in `ipc`:
-/// a reader copies each message out first, 150 MB more for a million line items while the body is held beside them.
-pub fn decode_sent(ipc: &Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let in_place = || -> Result<_> {
-        let (mut rest, mut decoder, mut batches) = (Buffer::from(ipc.clone()), StreamDecoder::new(), vec![]);
-        while let Some(b) = decoder.decode(&mut rest)? {
-            batches.push(b);
-        }
-        decoder.finish()?;
-        Ok((decoder.schema().context("a stream with no schema")?, batches))
-    };
-    // (a stream with no end mark, whose last batch has no bytes of its own, reads as cut short there: the reader has the say)
-    in_place().or_else(|_| {
-        let stream = StreamReader::try_new(&ipc[..], None)?;
-        Ok((stream.schema(), stream.collect::<Result<_, _>>()?))
-    })
-}
-
 /// The batches of one part of a segment (`pack_with`: one batch, `sys::compact`ed, maybe in row slices), as they were
 /// appended: each batch's packed numbers made as they were (`packed_rows::unpack`), each slice's `_row_id`s run on from the
 /// slices before it (`sys::expand`). With `only`, its columns alone: the others' bytes are passed over, not unpacked (one is
@@ -2354,14 +2373,41 @@ pub fn part_slices(ipc: Bytes, only: Option<&Schema>) -> Result<impl Iterator<It
         let asked = if asked.is_empty() { (0..held.fields().len().min(1)).collect() } else { asked };
         stream = StreamReader::try_new(ipc, Some(asked))?;
     }
-    let mut at = 0i64;
-    Ok(stream.map(move |b| {
-        let b = crate::packed_rows::unpack(b?)?;
-        let n = b.num_rows() as i64;
-        let b = crate::row_stamps::expand(b, at);
-        at += n;
-        b
-    }))
+    let mut at = 0;
+    Ok(stream.map(move |b| as_appended(b?, &mut at)))
+}
+
+/// A slice of a part as it was appended, its rows from the part's `at`th on, which it moves past them.
+fn as_appended(b: RecordBatch, at: &mut i64) -> Result<RecordBatch> {
+    let b = crate::packed_rows::unpack(b)?;
+    let from = *at;
+    *at += b.num_rows() as i64;
+    crate::row_stamps::expand(b, from)
+}
+
+/// `part_slices` of a part whose bytes come in pieces: `push` takes the next one once `next` gave every slice whose bytes are here.
+#[derive(Default)]
+pub struct PartReader {
+    stream: StreamDecoder,
+    piece: Buffer,
+    at: i64,
+}
+
+impl PartReader {
+    /// The next piece of the part it reads, or the first of another (`first`), which that one must have come to its end for.
+    pub fn push(&mut self, piece: Bytes, first: bool) -> Result<()> {
+        if first {
+            self.end()?;
+            *self = Self::default();
+        }
+        self.piece = piece.into();
+        Ok(())
+    }
+
+    pub fn next(&mut self) -> Result<Option<RecordBatch>> { self.stream.decode(&mut self.piece)?.map(|b| as_appended(b, &mut self.at)).transpose() }
+
+    /// Refuses a part cut short.
+    pub fn end(&mut self) -> Result<()> { Ok(self.stream.finish()?) }
 }
 
 /// Milliseconds since the Unix epoch: the machine's clock on a node, the browser's on a page (`clock::wall_ms`).
@@ -2432,6 +2478,68 @@ mod tests {
         let next = open(None).await?;
         assert_eq!(Sequencer::start(next.clone(), None).await?.block().await?, own + 2, "no write followed them, so no row has an id of theirs");
         next.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// Rows that come while a block of row ids is asked for take theirs from that block, not from one of their own each. Where no
+    /// block comes, each asks for itself and says why.
+    #[tokio::test]
+    async fn rows_wait_for_the_block_of_ids_already_asked_for() -> Result<()> {
+        let url = format!("memory://ids-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let gone = To::leader(&lake, "127.0.0.1:1".into());
+        let (a, b) = tokio::join!(ids(&lake, &gone, 1), ids(&lake, &gone, 1));
+        assert!(a.is_err() && b.is_err(), "no leader, no block");
+        let to = To::Local(Sequencer::start(lake.clone(), None).await?);
+        let (none, three, two) = tokio::join!(ids(&lake, &to, 0), ids(&lake, &to, 3), ids(&lake, &to, 2));
+        let (none, three, two) = (none?, three?, two?);
+        assert!(none >> 32 == three >> 32 && three >> 32 == two >> 32 && three != two, "one block for all: {none} {three} {two}");
+        lake.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// A node that is leaving sends its own lines to its leader as `later`: nobody waits for them, so the leader answers once they are
+    /// queued. A user's rows it sends are still answered once committed, and a flush sent twice lands once. Nothing is left unseen.
+    #[tokio::test]
+    async fn a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit() -> Result<()> {
+        let url = format!("memory://later-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let made = |name: &str| (name.to_string(), Arc::new(TableMeta::with_columns(vec![("k".into(), "BIGINT".into())])));
+        seq.submit(Flush { defined: vec![made("t"), made("pondra$history")], ..Default::default() }).await?;
+        let line = |table: &str, n: u64| {
+            let batch = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(1..=2)) as ArrayRef)]).unwrap();
+            let src = Src { producer: "guest".into(), seq: n, prev: None, door: false, for_table: None, by: None, keys: None };
+            Append { table: table.into(), src, batch, ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
+        };
+        let outcome = |o: Outcome| match o {
+            Outcome::Acks(acks) => acks,
+            _ => panic!("acks expected"),
+        };
+        lake.log.leaving.store(true, Ordering::Relaxed);
+        // (a user's rows: not let go, though the node is leaving, so the leader answers once they are committed)
+        let rows = pack(&lake, &[line("t", 1)]).await?;
+        assert!(!later_ok(&lake, &rows), "a user's rows are never let go");
+        let acks = outcome(answer_flush(&seq, rows).await?);
+        assert!(acks[0].seg > 0 && !acks[0].duplicate, "answered by its commit");
+        let again = outcome(answer_flush(&seq, pack(&lake, &[line("t", 1)]).await?).await?);
+        assert!(again[0].duplicate, "the same producer and seq again: a duplicate, so it lands once");
+        // (a line of the node's own: let go once queued, and the same line sent again lands once more)
+        let committed = lake.cat.committed();
+        let mut mine = pack(&lake, &[line("pondra$history", 1)]).await?;
+        mine.later = later_ok(&lake, &mine);
+        assert!(mine.later, "a leaving node's own line is let go");
+        let quick = outcome(answer_flush(&seq, mine).await?);
+        assert!(quick.iter().all(|a| a.seg == 0 && !a.duplicate), "answered with no commit of its own");
+        let mut sent_again = pack(&lake, &[line("pondra$history", 1)]).await?;
+        sent_again.later = true;
+        answer_flush(&seq, sent_again).await?;
+        seq.submit(Flush::default()).await?; // (a barrier: every flush sent before it is committed)
+        assert_eq!(lake.cat.committed(), committed + 1, "the line lands once");
+        assert_eq!(seq.left_unseen() + lake.cat.left.unseen(), 0, "nobody is left waiting for a write");
+        lake.cat.close().await?;
         crate::memory_lake::forget_memory(&url);
         Ok(())
     }
@@ -2772,33 +2880,28 @@ mod tests {
         }
     }
 
+    /// A part read in pieces, cut anywhere, gives the slices it gives whole, and another part after it; one cut short is refused.
     #[test]
-    fn a_sent_stream_is_read_where_it_lies() {
-        use datafusion::arrow::array::{ArrayRef, Int64Array, NullArray, StringArray};
-        use datafusion::arrow::ipc::writer::StreamWriter;
-        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..5000));
-        let names: ArrayRef = Arc::new(StringArray::from_iter_values((0..5000).map(|i| format!("name {i}"))));
-        let b = RecordBatch::try_from_iter([("id", ids), ("name", names)]).unwrap();
-        let written = |b: &RecordBatch, how: IpcWriteOptions| {
-            let mut w = StreamWriter::try_new_with_options(vec![], &b.schema(), how).unwrap();
-            w.write(b).unwrap();
-            w.write(&b.slice(0, 3)).unwrap();
-            w.into_inner().unwrap()
-        };
-        let sent = Bytes::from(written(&b, IpcWriteOptions::default()));
-        let (schema, read) = decode_sent(&sent).unwrap();
-        assert_eq!((&schema, &read), (&b.schema(), &vec![b.clone(), b.slice(0, 3)]));
-        let text = read[0].column(1).to_data().buffers()[1].as_ptr();
-        assert!(sent.as_ptr_range().contains(&text), "the column's text is the body's own, not a copy");
-        // (compressed, as a client may send it; and with no end mark, a last batch of no bytes among them)
-        let packed = Bytes::from(written(&b, IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD)).unwrap()));
-        assert_eq!(decode_sent(&packed).unwrap().1, read);
-        let nulls = RecordBatch::try_from_iter([("n", Arc::new(NullArray::new(7)) as ArrayRef)]).unwrap();
-        for b in [&b, &nulls] {
-            let whole = written(b, IpcWriteOptions::default());
-            let open = Bytes::copy_from_slice(&whole[..whole.len() - 8]);
-            assert_eq!(decode_sent(&open).unwrap(), (b.schema(), vec![b.clone(), b.slice(0, 3)]), "no end mark");
-            assert!(decode_sent(&open.slice(..open.len() / 2)).is_err() || b.num_columns() == 1, "cut short");
+    fn a_part_read_in_pieces_gives_the_slices_it_gives_whole() {
+        let b = mixed(1003);
+        let part = |rows: &[RecordBatch]| Bytes::from(encode_ipc(rows).unwrap());
+        let parts = [part(&[b.clone(), b.slice(0, 1), b.slice(500, 3)]), part(&[b.slice(7, 90)])];
+        let whole: Vec<RecordBatch> = parts.iter().flat_map(|p| part_slices(p.clone(), None).unwrap().map(Result::unwrap)).collect();
+        for size in [1, 7, 1000, 1 << 20] {
+            let (mut reader, mut read) = (PartReader::default(), vec![]);
+            for part in &parts {
+                for from in (0..part.len()).step_by(size) {
+                    reader.push(part.slice(from..(from + size).min(part.len())), from == 0).unwrap();
+                    while let Some(b) = reader.next().unwrap() {
+                        read.push(b);
+                    }
+                }
+            }
+            reader.end().unwrap();
+            assert_eq!(read, whole, "in pieces of {size}");
+            reader.push(parts[0].slice(..parts[0].len() / 2), true).unwrap();
+            while reader.next().unwrap().is_some() {}
+            assert!(reader.push(parts[1].clone(), true).is_err(), "cut short");
         }
     }
 

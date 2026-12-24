@@ -128,6 +128,7 @@ mod asks;
 mod friendly;
 mod sort_names;
 mod mixed;
+mod moment_text; // (a column of timestamps or times written as text at once)
 mod meant;
 mod series_rows;
 mod matcher;
@@ -195,6 +196,7 @@ mod unnest_rows; // (a volatile item beside an unnest drawn for each row it make
 #[cfg(feature = "lake")] mod numbers_in_order;
 mod set_all;
 mod checked;
+mod decimal_sums;
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
 mod optimize;
 mod or_ranges;
@@ -202,6 +204,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;
 mod true_orders;
@@ -336,6 +339,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod advisory;
 #[cfg(feature = "lake")] mod serve;
+#[cfg(feature = "lake")] mod forms;
 #[cfg(feature = "doors")] mod served;
 #[cfg(feature = "doors")] use pondra_platform::served_store;
 #[cfg(all(feature = "doors", test))] mod served_tests;
@@ -430,6 +434,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_catalog::naming; // (what a lake and its objects may be called)
 #[cfg(feature = "lake")] use pondra_catalog::pins;
 #[cfg(feature = "doors")] use pondra_base::store_wire; // (served.rs's wire names: the store moved to catalog, which takes it itself)
+#[cfg(feature = "doors")] use pondra_catalog::sent;
 #[cfg(feature = "doors")] mod sync;
 #[cfg(feature = "lake")] use pondra_catalog::row_stamps;
 #[cfg(feature = "lake")] mod sys;

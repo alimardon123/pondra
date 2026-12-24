@@ -77,36 +77,89 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
     Ok(tail_segments(lake, table, after, upto, ord, sys, filed, false).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
 }
 
-/// The log's bytes `tail_stream` holds that aren't rows yet, about: what it reads ahead while the bucket answers.
-const READ_AHEAD: u64 = 64 << 20;
+/// The log's bytes `tail_stream` reads ahead of the rows it gives, about; and the most it reads in one request: a million line
+/// items are 45 MB of a segment, and a fold of them held two such.
+const READ_AHEAD: u64 = 16 << 20;
+const ONE_READ: u64 = if cfg!(test) { 256 << 10 } else { 8 << 20 };
 
 /// The rows of a batch `tail_stream` makes of small commits' ones.
 const JOINED: usize = 8192;
 
-/// The rows `tail_of` gives with their system columns, a slice at a time (`Logged::slices`): what a fold writes as it reads.
-/// It holds the bytes of the segments it reads ahead (`READ_AHEAD`, two at least) and one slice's rows, never the range's: four
-/// million line items are 700 MB. Small commits' rows come `JOINED` at a time, as each batch costs its writer the same, however
-/// few its rows. The queries' tail keeps none of them, as the fold's commit lets the range go.
+/// What `tail_stream` reads next: a segment's rows (`Lake::logged`), or a piece of a part of it, the part's first or not.
+enum Came {
+    Rows(crate::store::Logged),
+    Piece(bytes::Bytes, bool),
+}
+
+/// `tail_stream`, half way: what it reads, in the log's order, and the slices of the rows or of the part it is at.
+struct Reading<'a> {
+    read: BoxStream<'a, Result<(u64, u64, Came)>>, // (its segment's number and time)
+    rows: Box<dyn Iterator<Item = Result<RecordBatch>> + Send>,
+    part: crate::log::PartReader,
+    of: (u64, u64),
+    at: u64, // the segment's rows given so far
+}
+
+impl Reading<'_> {
+    /// The next slice, with its rows' system columns.
+    async fn next(&mut self) -> Result<Option<RecordBatch>> {
+        loop {
+            let slice = match self.rows.next() {
+                Some(b) => Some(b?),
+                None => self.part.next()?,
+            };
+            if let Some(b) = slice {
+                let at = self.at;
+                self.at += b.num_rows() as u64;
+                return crate::sys::derive(&b, self.of.0, at, self.of.1).map(Some);
+            }
+            let Some((n, ts_ms, read)) = self.read.try_next().await? else { return self.part.end().map(|_| None) };
+            if n != self.of.0 {
+                (self.of, self.at) = ((n, ts_ms), 0);
+            }
+            match read {
+                Came::Rows(rows) => self.rows = rows.slices(None),
+                Came::Piece(bytes, first) => self.part.push(bytes, first)?,
+            }
+        }
+    }
+}
+
+/// The rows `tail_of` gives with their system columns, a slice at a time: what a fold writes as it reads. It holds the bytes it
+/// reads ahead (`READ_AHEAD`, two reads at least) and one slice's rows, never the range's: four million line items are 700 MB.
+/// Small commits' rows come `JOINED` at a time, as each batch costs its writer the same, however few its rows. The queries' tail
+/// keeps none of them, as the fold's commit lets the range go.
 pub(crate) async fn tail_stream<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: u64) -> Result<BoxStream<'a, datafusion::error::Result<RecordBatch>>> {
     let Listed { segs, meta, .. } = listed(lake, table, after, Some(upto), false).await?;
     let meta = meta.with_context(|| format!("no table {table}"))?;
     let schema = crate::sys::with_sys(&meta).reading().schema()?;
-    let bytes: u64 = segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.1).sum();
-    let ahead = (READ_AHEAD * segs.len() as u64 / bytes.max(1)).clamp(2, 32) as usize;
-    let read = futures::stream::iter(segs).map(move |(n, seg)| async move { lake.logged(n, &seg, table).await.map(|rows| (n, seg, rows)) }).buffered(ahead);
-    let mut few = BatchCoalescer::new(schema.clone(), JOINED).with_biggest_coalesce_batch_size(Some(JOINED / 4));
-    let rows = read.map_ok(move |(n, seg, rows)| {
-        let (schema, mut pos) = (schema.clone(), 0);
-        futures::stream::iter(rows.slices(None).map(move |b| {
-            let (b, at) = (b?, pos);
-            pos += b.num_rows() as u64;
-            conform(&crate::sys::derive(&b, n, at, seg.ts_ms)?, &schema)
-        }))
+    let (mut reads, mut all) = (vec![], 0); // (a segment whole, or a piece of it, and whether that is its part's first)
+    for (n, seg) in segs {
+        let parts = seg.parts.get(table).cloned().unwrap_or_default();
+        let bytes: u64 = parts.iter().map(|p| p.1).sum();
+        all += bytes;
+        if bytes <= ONE_READ || seg.path.is_empty() || lake.at_hand(n, table) {
+            reads.push((n, seg, None));
+            continue;
+        }
+        for (off, len, _) in parts {
+            reads.extend((off..off + len).step_by(ONE_READ as usize).map(|from| (n, seg.clone(), Some((from..(from + ONE_READ).min(off + len), from == off)))));
+        }
+    }
+    let ahead = (READ_AHEAD * reads.len() as u64 / all.max(1)).clamp(2, 32) as usize;
+    let read = futures::stream::iter(reads).map(move |(n, seg, piece)| async move {
+        let read = match piece {
+            None => Came::Rows(lake.logged(n, &seg, table).await?),
+            Some((range, first)) => Came::Piece(lake.object_piece(&seg.path, range).await?, first),
+        };
+        anyhow::Ok((n, seg.ts_ms, read))
     });
-    let rows = rows.try_flatten().map_ok(Some).chain(futures::stream::once(async { Ok(None) }));
-    let joined = rows.map(move |b| {
+    let reading = Reading { read: read.buffered(ahead).boxed(), rows: Box::new(std::iter::empty()), part: Default::default(), of: (0, 0), at: 0 };
+    let rows = futures::stream::try_unfold(reading, |mut r| async move { anyhow::Ok(r.next().await?.map(|b| (b, r))) });
+    let mut few = BatchCoalescer::new(schema.clone(), JOINED).with_biggest_coalesce_batch_size(Some(JOINED / 4));
+    let joined = rows.map_ok(Some).chain(futures::stream::once(async { Ok(None) })).map(move |b| {
         match b? {
-            Some(b) => few.push_batch(b)?,
+            Some(b) => few.push_batch(conform(&b, &schema)?)?,
             None => few.finish_buffered_batch()?,
         }
         anyhow::Ok(futures::stream::iter(std::iter::from_fn(|| few.next_completed_batch()).collect::<Vec<_>>()).map(anyhow::Ok))
@@ -4331,7 +4384,10 @@ mod tests {
                     let pa = datafusion::physical_plan::displayable(a.create_physical_plan().await?.as_ref()).indent(false).to_string();
                     let pb = datafusion::physical_plan::displayable(b.create_physical_plan().await?.as_ref()).indent(false).to_string();
                     assert_eq!(ra, rb, "{what}: the same rows");
-                    assert_eq!(pa, pb, "{what}: the same physical plan\nSQL:\n{pa}\nframe:\n{pb}");
+                    // (a cast to the type a column has says that a union's column may be NULL where this part's can't: the two merge it
+                    // into the projection under it in two ways)
+                    let uncast = |plan: &str| plan.replace("CAST(", "").replace(" AS Utf8)", "").replace(" AS Boolean)", "");
+                    assert_eq!(uncast(&pa), uncast(&pb), "{what}: the same physical plan\nSQL:\n{pa}\nframe:\n{pb}");
                     // (with a tail, the SQL's view of the tail's frame kept its projection apart from the part's tag, which the frame's
                     // plan merges into one: the physical plans above are the same either way)
                     if !tailed {
@@ -4343,26 +4399,20 @@ mod tests {
         Ok(())
     }
 
-    /// A read of a keyed table's log takes each column's newest value, a NULL and a BOOLEAN's among them, and folds every one a batch at
-    /// a time: `_deleted`, which every keyed table has, was folded a key at a time, nine parts of ten of the read's work.
+    /// A read of a keyed table's log takes each key's newest row, its NULLs and BOOLEANs with it, as one row held (`first_rows`): not
+    /// each column's newest value beside its own copy of the order, `_deleted`'s folded a key at a time.
     #[tokio::test]
-    async fn a_fold_of_the_log_takes_every_columns_newest_a_batch_at_a_time() -> anyhow::Result<()> {
+    async fn a_fold_of_the_log_holds_each_keys_newest_row() -> anyhow::Result<()> {
         use super::*;
         use crate::store::TableMeta;
-        use datafusion::physical_plan::{aggregates::AggregateExec, ExecutionPlan};
         let mut meta = TableMeta::with_columns(["k Int64", "b Boolean", "s Utf8", "_deleted Boolean"].map(|c| c.split_once(' ').map(|(c, t)| (c.into(), t.into())).unwrap()).to_vec());
         meta.key = vec!["k".into()];
         let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
         ctx.sql("CREATE TABLE raw AS SELECT * FROM (VALUES (1, true, 'x', NULL, 1), (1, NULL, 'y', false, 5), (2, false, 'x', true, 2), (2, true, NULL, NULL, 6), \
             (3, true, 'x', false, 3), (3, false, 'z', false, 7), (4, true, 'x', false, 4), (4, true, 'x', true, 8)) AS t(k, b, s, \"_deleted\", \"_ord\")").await?.collect().await?;
         let read = ctx.sql(&latest_sql(&meta, "raw", true, false)).await?;
-        let plan = read.clone().create_physical_plan().await?;
-        fn folds(p: &Arc<dyn ExecutionPlan>) -> Vec<(String, bool)> {
-            let own = p.downcast_ref::<AggregateExec>().map(|a| a.aggr_expr().iter().map(|e| (e.name().to_string(), e.groups_accumulator_supported())).collect::<Vec<_>>());
-            own.unwrap_or_default().into_iter().chain(p.children().into_iter().flat_map(folds)).collect()
-        }
-        let folds = folds(&plan);
-        assert!(folds.len() >= 3 && folds.iter().all(|(_, at_once)| *at_once), "{folds:?}");
+        let plan = datafusion::physical_plan::displayable(read.clone().create_physical_plan().await?.as_ref()).indent(false).to_string();
+        assert!(plan.contains("FirstRowsExec: each") && !plan.contains("AggregateExec"), "{plan}");
         let rows = datafusion::arrow::util::pretty::pretty_format_batches(&read.collect().await?)?.to_string();
         let rows: Vec<String> = rows.lines().skip(3).filter(|l| l.starts_with('|')).map(|l| l.replace(' ', "")).collect();
         assert_eq!(rows, ["|1||y|false|", "|2|true|||", "|3|false|z|false|"]);

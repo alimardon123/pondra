@@ -283,8 +283,23 @@ pub fn takes_values(sql: &str) -> bool { sql.contains('$') && placeholders(sql).
 /// the same values as sent, bound into the text its audit line and history keep, as the script runner's are.
 #[allow(clippy::too_many_arguments)]
 async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sent_params: &HashMap<String, serde_json::Value>, how: &How<'_>, who: &Who, takes: Takes<'_>, as_sent: bool) -> Result<Option<Ran>> {
-    let Some(sent) = single_statement(sql) else { return Ok(None) };
     let job = || how.job.map(str::to_string);
+    // (a write of rows whose form was read before: what its text says, with no look at it but its literals. A plain form is one
+    // statement, whose names a session's path or its own tables could make others)
+    let one = sql.trim().trim_end_matches(';').trim_end();
+    let known = match params.is_empty() && (how.placed || crate::path::current(&app.lake, &who.scope).is_none()) && !temp::mentioned(one) && !crate::query::sent() {
+        true => crate::forms::write(&app.lake, one)?,
+        false => crate::forms::Known::Read,
+    };
+    if let crate::forms::Known::Write(stmt) = known {
+        crate::query::mark("a write read before");
+        let answer = crate::authored::sent(one, routines::write_boxed(app, one, stmt, who, job())).await.map_err(|e| match as_sent {
+            true => spanned(sql, one, crate::codes::Places::Sent, e),
+            false => e,
+        })?;
+        return Ok(Some(Ran::Script(answer.whole().await?)));
+    }
+    let Some(sent) = single_statement(sql) else { return Ok(None) };
     if crate::text::control(&sent).is_some() {
         crate::dialect_stmts::refused(sql)?; // (as `routines::script` refuses another database's statement)
         let answer = routines::one_boxed(app, crate::text::first_word(&sent), who.clone(), job()).await?;
@@ -348,6 +363,9 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
     // (from its first word, as a script's statement is: its leading comment is no part of what is audited and kept in
     // history; a read keeps it, as the plain path's does)
     let (stated, run) = (crate::text::first_word(&sent), crate::text::first_word(&one.text));
+    if let crate::forms::Known::New = known {
+        crate::forms::keep(&app.lake, run, places == crate::codes::Places::Sent && one.text == sent)?;
+    }
     let answer = crate::authored::sent(stated, routines::one_boxed(app, run, who.clone(), job())).await.map_err(|e| match as_sent {
         true => spanned(sql, stated, places, e),
         false => e,

@@ -17,7 +17,7 @@ use object_store::{ObjectMeta, ObjectStoreExt};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 /// Past this long since the log was listed, a file that isn't there proves nothing: half the time a file stays in the bucket.
@@ -46,7 +46,8 @@ const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 /// A catalog that follows the log: its state is `at`, which a look or a listing moves on.
-pub(super) struct LogReader {
+pub(in crate::kv) struct LogReader {
+    me: Weak<LogReader>, // (for `poll`'s task, which holds the reader weakly: it ends once the reader is dropped)
     store: Store,
     folder: bool, // a folder's log is listed at every look: a listing costs nothing there
     cache_dir: Option<PathBuf>,
@@ -84,18 +85,16 @@ struct Pause {
 /// (`begin`). The caller opens the catalog some other way then.
 pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> Option<Arc<dyn Kv>> {
     let at = begin(&store, cache_dir.clone(), AT_OPEN).await.ok()??;
-    let reader = Arc::new(LogReader { store, folder, cache_dir, at: RwLock::new(at), looking: Default::default(), begun: AtomicU64::new(0), looks: OnceLock::new() });
-    // (the task holds the reader weakly: it ends once the reader is dropped, and `close` stops it)
-    let held = Arc::downgrade(&reader);
-    let task = crate::spawns::untracked(async move {
-        loop {
-            tokio::time::sleep(poll).await;
-            let Some(reader) = held.upgrade() else { return };
-            let _ = reader.look().await; // (an error: the next look tries again, and the log says so when none gets through, `Looks::failed`)
-        }
-    });
-    let _ = reader.looks.set(task.abort_handle());
+    let reader = over(store, folder, cache_dir, at.all.into_all(), at.last, at.tag, at.listed);
+    reader.poll(poll);
     Some(reader as Arc<dyn Kv>)
+}
+
+/// A reader over a state already read (`snapshot::opened`'s, or `begin`'s): the catalog's records as `all`, its log's last file
+/// `last` with its ETag `tag`, and `listed` the time the log was listed before. It has no task: `poll` starts one.
+pub(in crate::kv) fn over(store: Store, folder: bool, cache_dir: Option<PathBuf>, all: BTreeMap<Vec<u8>, Bytes>, last: u64, tag: Option<String>, listed: Began) -> Arc<LogReader> {
+    let at = At { all: Snapshot::new(all), last, tag, listed };
+    Arc::new_cyclic(|me| LogReader { me: me.clone(), store, folder, cache_dir, at: RwLock::new(at), looking: Default::default(), begun: AtomicU64::new(0), looks: OnceLock::new() })
 }
 
 /// The state a reader begins with: the newest snapshot with the log after its mark laid over it, or, with no snapshot, the whole
@@ -349,6 +348,22 @@ impl Kv for LogReader {
 
     async fn ahead(&self) -> Result<(), Error> { self.look().await }
 
+    fn poll(&self, every: Duration) -> bool {
+        // (one task, the first time: it looks every `every`, and ends once the reader is dropped or closed)
+        self.looks.get_or_init(|| {
+            let held = self.me.clone();
+            crate::spawns::untracked(async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    let Some(reader) = held.upgrade() else { return };
+                    let _ = reader.look().await; // (an error: the next look tries again, and the log says so when none gets through, `Looks::failed`)
+                }
+            })
+            .abort_handle()
+        });
+        true
+    }
+
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> { Ok(self.at.read().unwrap().all.scanned(range)) }
 
     fn is_writer(&self) -> bool { false }
@@ -490,7 +505,7 @@ mod tests {
     /// The reader's state as `open` begins it, with no task to look every `poll`: the tests look themselves.
     async fn follow(store: &Store) -> anyhow::Result<Arc<LogReader>> {
         let at = begin(store, None, AT_OPEN).await?.expect("a state to read");
-        Ok(Arc::new(LogReader { store: store.clone(), folder: false, cache_dir: None, at: RwLock::new(at), looking: Default::default(), begun: AtomicU64::new(0), looks: OnceLock::new() }))
+        Ok(over(store.clone(), false, None, at.all.into_all(), at.last, at.tag, at.listed))
     }
 
     /// The reader's listing is `secs` old.
@@ -833,6 +848,48 @@ mod tests {
         c.refuses.store(false, Relaxed);
         r.look().await?;
         assert_eq!(told(&r), None);
+        Ok(())
+    }
+
+    /// The snapshot's reader has no task: it moves on by `ahead` and by nothing else, and once `poll` starts its task, by itself too.
+    /// A lake with no snapshot whose log doesn't start at file 1 has no state to open from, so SlateDB's reader opens it, once: a
+    /// reader that polls nothing (`poll` false), for the store's own open and two listings more (the snapshot's and the log's).
+    #[tokio::test]
+    async fn the_snapshots_reader_moves_on_by_ahead_and_by_its_task_once_polled() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1")]).await?;
+        let r = snapshot::opened(&store, false, None).await.expect("the snapshot, and the log after it");
+        let w = writer(&store).await?;
+        durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        assert_model(&*r, &model(&[("a", "1")])).await?;
+        r.ahead().await?;
+        assert_model(&*r, &model(&[("a", "1"), ("b", "2")])).await?;
+        assert!(r.poll(Duration::from_millis(10)), "a log reader is polled");
+        durable_now(&w, w.write(&puts(&[("c", "3")]), &[]).await?).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_model(&*r, &model(&[("a", "1"), ("b", "2"), ("c", "3")])).await?;
+        w.close().await?;
+        // (a log that lost its first file: no state, so the store's reader opens it, and nothing else does)
+        let c2 = counted();
+        let s2: Store = c2.clone();
+        let w2 = writer(&s2).await?;
+        durable_now(&w2, w2.write(&puts(&[("a", "1")]), &[]).await?).await?;
+        w2.checkpoint().await?; // (in the store's files)
+        w2.close().await?;
+        s2.delete(&slate::wal_path(1)).await?;
+        assert!(snapshot::opened(&s2, false, None).await.is_none(), "a log without its first file has no state to open from");
+        let before = asked(&c2);
+        let direct = slate::Reader::open(s2.clone(), false, None, crate::store::READER_ONE_SNAPSHOT).await?;
+        let direct_asks = (asked(&c2).0 - before.0, asked(&c2).1 - before.1);
+        direct.close().await?;
+        let before = asked(&c2);
+        let kv = slate::open_reader(s2.clone(), false, false, None, crate::store::READER_ONE_SNAPSHOT).await?;
+        let asks = (asked(&c2).0 - before.0, asked(&c2).1 - before.1);
+        assert!(!kv.poll(Duration::from_secs(1)), "SlateDB's reader that doesn't stream polls nothing: it is the store's own reader");
+        assert_model(&*kv, &model(&[("a", "1")])).await?;
+        assert_eq!(asks, (direct_asks.0, direct_asks.1 + 2), "the store's reader opened once, after the snapshot's and the log's listings found no state");
+        kv.close().await?;
         Ok(())
     }
 }

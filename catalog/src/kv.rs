@@ -176,6 +176,9 @@ pub trait Kv: crate::ledger::Charged {
     /// too, and answers from there until the store's own files say as much. What a node asks for when it can't wait for its leader to
     /// fold the log. Nothing for any other store, whose view has the log, or where the log can't be read so (`log_after`).
     async fn ahead(&self) -> Result<(), Error> { Ok(()) }
+    /// From here the view moves on by itself, looking every `every`: true, and it does so from this call on (a task, or the
+    /// store's own poll). False: it can't, and a reader asks for each look (`ahead`). The default: a store that moves only when asked.
+    fn poll(&self, _every: std::time::Duration) -> bool { false }
     /// The keys in `range`, in order, with their values; `remote` as for `get`.
     async fn scan(&self, range: std::ops::Range<Vec<u8>>, remote: bool) -> Result<BTreeMap<String, Bytes>, Error>;
     /// The keys in `range` as `scan` reads them, for a read of most of the store at once (a node's catalog in memory as

@@ -45,6 +45,7 @@ pub mod table_record;
 #[cfg(feature = "lake")] pub mod members;
 #[cfg(feature = "lake")] pub mod kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] pub mod sequencer;
+#[cfg(feature = "lake")] pub mod sent; // (the rows of an Arrow stream a program sends, read as it comes)
 #[cfg(feature = "lake")] pub mod kv;
 #[cfg(feature = "lake")] pub mod store;
 #[cfg(feature = "lake")] pub mod stamps; // (a table's versions told file by file: step 14b-3)
