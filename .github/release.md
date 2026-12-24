@@ -43,6 +43,7 @@ The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.
 
 **Sign-in**
 
+- **A lake in a folder could be read by every user of its machine**, the catalog and the lake's keys too. 0.90.0 makes a new lake's folder its user's alone and leaves those there are as they are: `chmod 700` each that others shouldn't read.
 - **A node on the network with no token now asks everyone to sign in.** Its leader makes the lake's first user, `pondra`, before it serves, and prints its token once on its standard error; `pondra token --dir LAKE` makes another, with the node up or down. Before you upgrade such a cluster, give every node `--admin-token` (the same one), or read the token from the new leader's log.
 - **With an admin token and no `PONDRA_SECRET_KEY`, the admin token is the master key:** it seals the lake's own keys and its secrets, so every node needs the same one. To change it, start the leader with the new one and the old one in `PONDRA_ADMIN_TOKEN_PREVIOUS`.
 - **`pondra sql --dir` beside a server with an admin token asks for it, for a read too** (`PONDRA_ADMIN_TOKEN`). 0.33.0 read without it, so set it in the jobs that do.
