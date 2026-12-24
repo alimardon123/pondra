@@ -4044,7 +4044,7 @@ pub struct Catalog {
     streamed: AtomicU64,          // the last commit streamed to us; with the view: the whole lake
     gap: AtomicU64,               // commits up to this one never arrived, and our view hasn't them yet: reads stay where the stream was (0: none; `apply`)
     hold: AtomicU64,              // the last gap our view passed: what is streamed lies over a view from there on
-    follows: bool,                // follower / read-only node that gets the commit stream
+    follows: AtomicBool,          // follower / read-only node that gets the commit stream, or follows its store's log (`follow`)
     pub mirror: AtomicBool,           // the overlay holds the whole catalog (but inline data): read only it
     loud: AtomicU64,              // the last commit a remembered answer may depend on (`quiet`, `version`)
     rights: AtomicU64,            // the last commit that changed who may do what (`moves_rights`, `rights_version`)
@@ -4658,12 +4658,26 @@ impl Catalog {
         Ok(cat)
     }
 
-    /// The catalog as a follower or a reader opens it, on `kv` (`kv::reader`).
+    /// The catalog as a follower or a reader opens it, on `kv` (`kv::reader`): a streamed one follows its store's log (`follow`).
     async fn reader(kv: Arc<dyn Kv>, streamed: bool, node: &NodeState) -> Result<Self> {
-        let mut cat = Self::new(kv, node);
-        cat.follows = streamed;
+        let cat = Self::new(kv, node);
+        if streamed && cat.follow().await? {
+            return Ok(cat);
+        }
+        cat.follows.store(streamed, Relaxed);
         cat.refresh().await?; // (one try at the in-memory catalog before serving; later refreshes retry)
         Ok(cat)
+    }
+
+    /// Follows the store's log from here, as a streamed follower does: true, with the catalog seeded from its view (`refresh`), where
+    /// the store moves on by itself (`Kv::poll`). False, and nothing done, where it can't (the caller reads as it did).
+    pub async fn follow(&self) -> Result<bool> {
+        if !self.kv.poll(FOLLOWER_POLL) {
+            return Ok(false);
+        }
+        self.follows.store(true, Relaxed);
+        self.refresh().await?;
+        Ok(true)
     }
 
     /// A reader, or why there can't be one: SlateDB tries again for as long as the bucket says no,
@@ -4689,7 +4703,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: Default::default(), mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5031,7 +5045,7 @@ impl Catalog {
     /// (`write::holds`). Nothing to do where the stream brings it.
     pub async fn look(&self) -> Result<()> {
         // (a catalog that follows no leader's stream reads the log itself: its view moves to the log's newest first)
-        if !self.follows {
+        if !self.follows.load(Relaxed) {
             self.kv.ahead().await?;
         }
         match self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
@@ -5059,7 +5073,7 @@ impl Catalog {
                 o.retain(|_, v| v.0 > upto);
             }
         }
-        if self.follows && !self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
+        if self.follows.load(Relaxed) && !self.mirror.load(Relaxed) && self.gap.load(Relaxed) == 0 {
             self.seed().await?;
         }
         Ok(())
@@ -5285,7 +5299,7 @@ impl Catalog {
             false => match self.kv.get(key, false).await? {
                 // (a leader on the catalog's log writes it to that log alone until a node follows it, which takes this key: ADR-096.
                 // Only a view that skips the log lacks it for long: any other reads the log at each poll)
-                None if self.follows => {
+                None if self.follows.load(Relaxed) => {
                     self.kv.ahead().await?;
                     Ok(self.kv.get(key, false).await?)
                 }

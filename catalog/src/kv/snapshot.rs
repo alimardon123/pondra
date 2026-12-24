@@ -12,8 +12,8 @@
 //! A gap in the log, or too much of it, sends the reader to open the store as before. Nothing in it is new: it is the
 //! store's own records, as a read of the whole store gives them at that commit.
 
-use super::slate::{self, Files, Log};
-use super::{Error, Kv, Written};
+use super::slate::{self, log_reader, Files, Log};
+use super::{Error, Kv};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::store::Store;
+use crate::unled::Began;
 
 /// Where they are kept: beside the store's own files.
 pub const DIR: &str = "catalog/snapshot";
@@ -147,11 +148,13 @@ async fn from_nothing(files: Files, after: impl FnOnce(Files, u64) -> BoxFuture<
     Ok(Some((Vec::new(), Name { mark: 0, c: 0, term: 0 }, state.into_all(), log)))
 }
 
-/// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`); None when
-/// `read` has none, and the caller opens the store.
-pub async fn opened(store: &Store) -> Option<Arc<dyn Kv>> {
-    let (_, _, all, _) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true), u64::MAX).await.ok()??;
-    Some(Arc::new(Snapshot::new(all)))
+/// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`), as a reader that
+/// moves on by `ahead`, or by itself once it is polled (`log_reader::over`); None when `read` has none, and the caller opens the
+/// store. `listed` is the time before its first request: what the log's listing says is no older than that.
+pub async fn opened(store: &Store, folder: bool, cache_dir: Option<std::path::PathBuf>) -> Option<Arc<dyn Kv>> {
+    let listed = Began::now();
+    let (_, _, all, log) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true), u64::MAX).await.ok()??;
+    Some(log_reader::over(store.clone(), folder, cache_dir, all, log.last, log.tag, listed))
 }
 
 fn encode<K: AsRef<[u8]>>(all: &BTreeMap<K, Bytes>) -> std::io::Result<Vec<u8>> {
@@ -237,21 +240,6 @@ pub(super) fn scan_in(all: &BTreeMap<Vec<u8>, Bytes>, range: std::ops::Range<Vec
     all.range(range).map(|(k, v)| (text(k), v.clone())).collect()
 }
 
-#[async_trait::async_trait]
-impl Kv for Snapshot {
-    async fn get(&self, key: &str, _remote: bool) -> Result<Option<Bytes>, Error> { Ok(self.all.get(key.as_bytes()).cloned()) }
-
-    async fn scan(&self, range: std::ops::Range<Vec<u8>>, _remote: bool) -> Result<BTreeMap<String, Bytes>, Error> { Ok(scan_in(&self.all, range)) }
-
-    fn is_writer(&self) -> bool { false }
-
-    async fn write(&self, _puts: &[(String, Bytes)], _deletes: &[String]) -> Result<Arc<dyn Written>, Error> { Err(Error::new(false, "read-only node")) }
-
-    async fn checkpoint(&self) -> Result<(), Error> { Err(Error::new(false, "read-only node")) }
-
-    async fn close(&self) -> Result<(), Error> { Ok(()) }
-}
-
 impl crate::ledger::Charged for Snapshot {
     fn held(&self) -> usize { self.held }
 }
@@ -281,7 +269,8 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_scans_as_the_store_does() {
         let all: BTreeMap<String, Bytes> = ["a", "b/1", "b/2", "c"].into_iter().map(|k| (k.to_string(), Bytes::from(k))).collect();
-        let s = Snapshot::new(decode(&encode(&all).unwrap()).unwrap());
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let s = slate::log_reader::over(store, false, None, decode(&encode(&all).unwrap()).unwrap(), 0, None, Began::now());
         let keys = |m: BTreeMap<String, Bytes>| m.into_keys().collect::<Vec<_>>();
         assert_eq!(keys(s.scan(b"b/".to_vec()..b"b0".to_vec(), false).await.unwrap()), ["b/1", "b/2"]);
         assert_eq!(keys(s.scan(b"".to_vec()..vec![0xff], false).await.unwrap()), ["a", "b/1", "b/2", "c"]);

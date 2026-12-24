@@ -315,6 +315,13 @@ fn close_after(open: tokio::task::JoinHandle<anyhow::Result<Arc<store::Lake>>>) 
     });
 }
 
+/// Closes a lake's catalog in a task of its own, as `close_after` does (for a lake the start doesn't keep).
+fn close_lake(lake: Arc<store::Lake>) {
+    crate::spawns::untracked(async move {
+        let _ = lake.cat.close().await;
+    });
+}
+
 impl Beside {
     /// `reader`: a node that lives and only reads (no handover), which opens its lake here too, polled as a reader is
     /// (`READER_POLL`): a guest that reads polls never, for its one statement (`READER_ONE_SNAPSHOT`).
@@ -331,17 +338,34 @@ impl Beside {
     }
 
     /// The open, if the start keeps it: `streamed` false is a lake read beside its leader or with nobody leading, the
-    /// open's own case. None when the start opens the lake itself (streamed, or nothing was begun).
-    async fn keep(&mut self, streamed: bool) -> Option<anyhow::Result<Arc<store::Lake>>> {
+    /// open's own case. A guest that reads and is streamed keeps it too once it follows the log from here (`Catalog::follow`):
+    /// where the store can't, it is closed, and the start opens it streamed as before. None when the start opens the lake itself
+    /// (streamed, or nothing was begun).
+    async fn keep(&mut self, streamed: bool, reads: bool) -> Option<anyhow::Result<Arc<store::Lake>>> {
         let open = self.0.take()?;
-        if streamed {
+        if !streamed {
+            return Some(match open.await {
+                Ok(lake) => lake,
+                Err(e) => Err(anyhow::Error::new(e)),
+            });
+        }
+        if !reads {
             close_after(open);
             return None;
         }
-        Some(match open.await {
-            Ok(lake) => lake,
-            Err(e) => Err(anyhow::Error::new(e)),
-        })
+        let Ok(Ok(lake)) = open.await else { return None };
+        let followed = lake.cat.follow().await;
+        match followed {
+            Ok(true) => Some(Ok(lake)),
+            Ok(false) => {
+                close_lake(lake);
+                None
+            }
+            Err(e) => {
+                close_lake(lake);
+                Some(Err(e))
+            }
+        }
     }
 }
 
@@ -473,15 +497,17 @@ impl Node {
         // beside to follow a term does too: its leader may answer a moment later, and what this node's reads show never goes
         // back from what the one before it showed)
         let streamed = !leader && !cluster.leader().addr.is_empty() && (!reader || found || (lives && cluster.leader_alive().await));
-        // (a guest that reads one snapshot for one statement never polls the bucket for newer manifests: `READER_ONE_SNAPSHOT`;
-        // an inbox guest polls as a follower does: its `seen_there` waits for the leader's mark, which a snapshot never shows)
+        // (a guest that reads one snapshot for one statement, or is streamed, reads the catalog's snapshot and its log, and follows the log
+        // from there: `READER_ONE_SNAPSHOT`; an inbox guest polls as a follower does: its `seen_there` waits for the leader's mark, which a
+        // snapshot never shows)
         // (a node that follows the commit stream answers from it, and polls less: `FOLLOWER_POLL`)
         let poll = match guest {
-            Some(Guest::Reads) if !streamed => store::READER_ONE_SNAPSHOT,
+            Some(Guest::Reads) => store::READER_ONE_SNAPSHOT,
+            Some(_) if streamed => store::READER_ONE_SNAPSHOT,
             None if streamed => store::FOLLOWER_POLL,
             _ => store::READER_POLL,
         };
-        let opened = match beside.keep(streamed).await {
+        let opened = match beside.keep(streamed, guest == Some(Guest::Reads)).await {
             Some(lake) => lake,
             // (a leader opens over the catalog it read beside its claim, or whole: `kv::claimed`, ADR-096)
             None if leader => store::Lake::open_as(&dir, view, here.clone()).await,
