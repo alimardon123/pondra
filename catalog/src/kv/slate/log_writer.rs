@@ -50,9 +50,10 @@ struct Seen {
     unled: Option<Arc<Unled>>, // or none (`unled`)
 }
 
-/// The catalog as a reader of one view sees it: the newest snapshot, with the log after its mark laid over it, and the
-/// bytes of the log's last commit. None when that can't be had (no snapshot, a gap in the log or too much of it, no
-/// commit to seed the staged database with) or the lake has a torn move, which is refused where the store is opened.
+/// The catalog as a reader of one view sees it: the newest snapshot, with the log after its mark laid over it (or the whole log
+/// from its first file, with no snapshot: `snapshot::read`), and the bytes of the log's last commit. None when that can't be had
+/// (a gap in the log or too much of it, no commit to seed the staged database with) or the lake has a torn move, which is refused
+/// where the store is opened.
 /// The caller opens the store whole then. `told` is sent to once both are listed (`kv::view_then`).
 async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
     let began = Began::now();
@@ -179,6 +180,9 @@ impl ObjectStore for Staged {
                 self.put.trying(id);
                 let put = self.lake.put_opts(&lake_at, body, opts).await;
                 self.gate.after_a_file(id, &put).await;
+                if put.is_err() {
+                    self.put.refused(id); // (an answer lost: the file may be there all the same)
+                }
                 let put = put?;
                 self.put.landed(id);
                 Ok(put)
@@ -446,7 +450,7 @@ impl Kv for LogWriter {
         }
     }
 
-    async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> {
+    async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> {
         if let Some(whole) = self.whole.get() {
             return whole.snapshot(c, term).await;
         }
@@ -462,16 +466,25 @@ impl Kv for LogWriter {
             return Ok(None);
         }
         let all: BTreeMap<Vec<u8>, Bytes> = self.all.lock().unwrap().clone().ok_or_else(|| Error::new(false, LET_GO))?;
+        let held = c.max(slate::commit_of(all.get(b"c".as_slice()).cloned())?);
         let (store, names, snapshotted) = (self.store.clone(), self.names.clone(), self.snapshotted.clone());
         Ok(Some(Box::pin(async move {
             // (the names change only once the object is written, to those that stay: `snapshot::write` lets the rest go)
             let known = names.lock().unwrap().clone();
-            let name = Name { mark, c, term };
-            snapshot::write(&store, name, &all, Some(known.clone())).await?;
+            let name = Name { mark, c: held, term };
+            snapshot::write(&store, name, all, Some(known.clone())).await?;
             *names.lock().unwrap() = snapshot::kept(known, name);
             snapshotted.store(mark, Relaxed);
-            Ok::<(), Error>(())
+            Ok::<u64, Error>(held)
         })))
+    }
+
+    fn unsnapshotted(&self) -> u64 {
+        match self.whole.get() {
+            Some(whole) => whole.unsnapshotted(),
+            None if self.local => 0,
+            None => self.staged.put.last().saturating_sub(self.snapshotted.load(Relaxed)),
+        }
     }
 
     fn snapshot_apart(&self) -> bool { self.whole.get().is_none() } // (its state copied)
@@ -892,7 +905,7 @@ mod tests {
         leader(&store, &[("a", "1")]).await?;
         let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         let mut want = model(&[("a", "1")]);
-        for (i, key) in ["b", "c", "d"].into_iter().enumerate() {
+        for (i, key) in ["b", "e", "d"].into_iter().enumerate() { // (not "c": the commit's own record, a number)
             durable_now(&*kv, kv.write(&puts(&[(key, "v")]), &[]).await?).await?;
             want.insert(key.as_bytes().to_vec(), Bytes::from_static(b"v"));
             let done = kv.snapshot(10 + i as u64, 1).await?.expect("a snapshot, for a write since the last");

@@ -688,7 +688,7 @@ pub(crate) fn apart(n: &str) -> bool { crate::measure_views::is_aggregate(n) || 
 /// 5. `generate_subscripts(x, 1)` is the places of `x`'s elements (`subscripts`).
 ///
 /// Another argument count stays as written. A lambda's `regexp_matches` is no set (`friendly::lambda_matches`), which
-/// `pg_json_sets`, next, would read it as. Whether anything changed.
+/// `pg_json_sets`, next, would read it as; `jsonb '…'` is a cast (`pg_casts::typed_constant`). Whether anything changed.
 pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
     struct FromCalls {
         changed: bool,
@@ -705,7 +705,7 @@ pub(crate) fn from_calls(s: &mut ast::Statement) -> bool {
         }
 
         fn pre_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<()> {
-            self.changed |= crate::friendly::lambda_matches(e);
+            self.changed |= crate::friendly::lambda_matches(e) | crate::pg_casts::typed_constant(e);
             ControlFlow::Continue(())
         }
     }
