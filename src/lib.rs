@@ -31,6 +31,7 @@ mod held_states;
 mod quantile_sketch;
 mod string_agg;
 mod ordered_aggs;
+mod own_order;
 mod distinct;
 pub mod casts;
 pub mod intervals;

@@ -343,6 +343,7 @@ core_statements engine
 connections catalog
 string_agg engine
 ordered_aggs engine
+own_order engine
 distinct engine
 sys engine
 signin engine
