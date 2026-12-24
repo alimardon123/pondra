@@ -3793,8 +3793,14 @@ pub(crate) async fn seen_there(other: &Lake, mark: Option<String>) {
 async fn seen_from(other: &Lake, key: &str, seq: u64) {
     let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(5);
     let holds = |v: Value| v.as_u64().is_none_or(|at| at >= seq);
-    while !other.cat.get::<Value>(key).await.is_ok_and(|v| v.is_some_and(holds)) && crate::clock::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let held = async || other.cat.get::<Value>(key).await.is_ok_and(|v| v.is_some_and(holds));
+    while !held().await && crate::clock::Instant::now() < deadline {
+        // (not in our view yet: a reader that follows the log looks at it, one look for all who wait here, and a commit that is in the
+        // log shows then; an error is no answer, and the next round asks again)
+        let _ = tokio::time::timeout_at(deadline, other.cat.look()).await;
+        if !held().await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
     // (and how far this node reads it, which its refresh moves every 250 ms: a read before then
     // took an UPDATE's old row out, from the view, but not its new one, from the log up to there)
