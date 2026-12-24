@@ -2106,7 +2106,7 @@ pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str,
             let db = table.split('.').next().unwrap_or_default();
             crate::users::across(lake, &other, db, scope).await?;
             crate::users::named_there(db, &name, &[crate::rights::Action::Insert], scope)?;
-            let meta = other.cat.meta(&table_key(&name)).await?.with_context(none)?;
+            let meta = entry_there(&other, &name).await?.with_context(none)?;
             let named = crate::seq::attached(db, &meta)?;
             whole_rows_of(lake, table, named.as_ref(), names, query, None, scope).await
         })
@@ -3739,7 +3739,7 @@ pub(crate) fn own_refused(app: &crate::app::App, table: &str, inserts: bool, by:
 /// Is there a table for SQL's INSERT into `table` to write? A file, another engine's table
 /// attached, and a name this lake can't resolve answer yes: their own paths take them (or refuse
 /// them by name).
-async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
+pub(crate) async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
     if crate::ext_names::spec(table).is_some() || crate::ext::outside_target(lake, table).await?.is_some() {
         return Ok(true);
     }
@@ -3747,7 +3747,21 @@ async fn is_there(lake: &Lake, table: &str) -> Result<bool> {
     if let Some(own) = other.is_none().then(|| crate::txn::own_in(lake, &name)).flatten() {
         return Ok(own.is_some()); // (made by this session's transaction, or dropped by it)
     }
-    Ok(other.as_deref().unwrap_or(lake).cat.get::<TableMeta>(&table_key(&name)).await?.is_some())
+    match other {
+        Some(other) => Ok(entry_there(&other, &name).await?.is_some()),
+        None => Ok(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some()),
+    }
+}
+
+/// Another database's table's entry. Our view of that database's log is up to a look behind it, so a table the view doesn't have is
+/// looked for in the log as it is now: it may have been made a moment ago, through another node or by another program.
+async fn entry_there(other: &Lake, name: &str) -> Result<Option<Arc<TableMeta>>> {
+    let key = table_key(name);
+    if let Some(entry) = other.cat.meta(&key).await? {
+        return Ok(Some(entry));
+    }
+    other.cat.look().await?;
+    other.cat.meta(&key).await
 }
 
 /// Refuses a write of rows read before its run (the Postgres door's Parse) whose table there is none of, or that gives a value to a

@@ -41,18 +41,20 @@ CRATE_DIRS = list(SHOWN.values())
 
 MAX_AGE_DAYS = 4
 
-# The most shards a run deals the harness's sections into (by their measured times: harness.py `shard`), and how many go
-# side by side on one machine (tools/together.py): a whole run's, the train's and main's, takes them all; a pull
-# request's as many as its sections fill, about `--part-secs` each. Six, a machine each, from 12-15 to 12-23: they waited
-# on their nodes, and four at once on 4 cores took as long as apart.
-SHARDS = 8
+# The most lanes a run's harness sections fill, and how many go side by side on one machine (tools/together.py), which
+# take its share of the sections in turn (harness.py `shard`, `taken`): a whole run's, the train's and main's, takes them
+# all; a pull request's as many as its sections fill, about `--part-secs` each. Six, a machine each, from 12-15 to 12-23:
+# they waited on their nodes, and four at once on 4 cores took as long as apart. (A fixed list a lane, to 12-24: a
+# machine's last lane ended 11 to 56 s after its lanes' mean. And eight lanes, on two machines: about 460 s of sections
+# each, the longest part of a run once its build is done; twelve have 305 s, for the same machine time.)
+SHARDS = 12
 BESIDE = 4
 
 
 def machines(n, **only):
-    """`n` shards as build.yml's suite matrix takes them, a machine an entry: its name, and its `k/n` shards."""
+    """`n` lanes as build.yml's suite matrix takes them, a machine an entry: its name, its share and the lanes that take it."""
     of = -(-n // BESIDE)
-    return [{"part": f"harness, {m} of {of}", "shard": " ".join(f"{k}/{n}" for k in range(m, n + 1, of)), **only} for m in range(1, of + 1)]
+    return [{"part": f"harness, {m} of {of}", "shard": f"{m}/{of}", "lanes": " ".join(map(str, range(1, min(n, BESIDE) + 1))), **only} for m in range(1, of + 1)]
 
 
 # The checks besides the harness's sections, by unit: the scripts each runs (a change to one runs the unit). The suite's
@@ -954,7 +956,7 @@ def plan(a):
         "resilience_legs": [{"name": leg, "parts": " ".join(x for x in ps if x in res)} for leg, ps in RESILIENCE_LEGS.items() if any(x in res for x in ps)],
         "summary": (f"Every check runs{f' ({why})' if why else ''}." if p["every"] else
                     f"Only what this pull request's changes reach runs, by main's coverage map of {p['map'][:9]} ({p['made']}): "
-                    f"{len(sections)} of {len(every)} harness sections (about {total} s, in {n} shard{'' if n == 1 else 's'}); "
+                    f"{len(sections)} of {len(every)} harness sections (about {total} s, in {n} lane{'' if n == 1 else 's'}); "
                     f"the suite's other part: {', '.join(part) or 'nothing'}; upgrade: {', '.join(ups) or 'nothing'}; "
                     f"resilience: {', '.join(res) or 'nothing'}. The train and main run every check."
                     + (f" Whole files: {why}." if why else "")),
