@@ -682,6 +682,13 @@ pub(crate) fn guest_for(sql: &str) -> crate::lifecycle::Guest {
     }
 }
 
+/// Does `sql` need its lake led before it runs, on a node that leads late (ADR-105)? A script, or several statements, or anything
+/// that is neither one plain read nor one write of rows, may write, so it waits for the claim; so does an export (`COPY … TO`), which
+/// reads the whole lake. A plain read, or one write of rows, runs on the node's look (`guest_for`, as `pondra sql` judges its text).
+pub(crate) fn leads_first(sql: &str) -> bool {
+    guest_for(sql) == crate::lifecycle::Guest::Writes || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+}
+
 /// A key lookup sent as SQL (`serve::Point`), answered ahead of the front, a plan and a script: its parameters bound from
 /// the request (a prepared point plan, worked out once for its text whatever values it is sent with), audited as sent.
 /// Only where nothing the front writes in could change what it reads, and its door takes JSON or the Postgres door's rows (`takes_point`): no search path of the
@@ -987,11 +994,11 @@ pub(crate) async fn unreadable(app: &App, read: &str, scope: &crate::rights::Sco
 
 /// Changes data, the lake or a transaction (INSERT, CREATE, CALL, EXECUTE TASK, CHECKPOINT, BEGIN…) in any of `sql`'s
 /// statements: anything but a query, or a setting or variable of the session's own, and a query that moves a sequence
-/// (`nextval`, `setval`). A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
+/// (`nextval`, `setval`) or takes an advisory lock. A read door (MCP's query tool, a Flight ticket) refuses it by name, as Postgres's read-only
 /// transaction does. (What it takes is listed, not what it refuses, so a statement kind added later is refused until it
 /// is called a read.)
 pub(crate) fn is_write(sql: &str) -> bool {
-    routines::split(sql).iter().any(|one| crate::seq::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
+    routines::split(sql).iter().any(|one| crate::seq::calls(one) || crate::advisory::calls(one) || !(plain_statement(one) || crate::set::is(one) || crate::vars::change(one).is_some() || crate::cursors::of(one).is_some()))
 }
 
 /// `is_write`, or an EXECUTE of a statement this session prepared that is one (`set::executed`, which reads one statement, so
@@ -1000,10 +1007,10 @@ pub(crate) fn writes(sql: &str) -> bool {
     routines::split(sql).iter().any(|one| is_write(one) || crate::set::executed(one).is_some_and(|run| is_write(&run)))
 }
 
-/// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`)? Such a query is a write (`is_write`): a read door that
-/// answers a query from its plan alone, without running it (Flight's info for a JSON ticket), asks this first.
+/// Does `sql` move a sequence (`nextval`, `setval`: `seq::calls`) or take an advisory lock? Such a query is a write (`is_write`):
+/// a read door that answers a query from its plan alone, without running it (Flight's info for a JSON ticket), asks this first.
 #[cfg(feature = "doors")]
-pub fn moves_sequence(sql: &str) -> bool { crate::seq::calls(sql) }
+pub fn moves_sequence(sql: &str) -> bool { crate::seq::calls(sql) || crate::advisory::calls(sql) }
 
 /// The refusal a statement of `sql` gets at every door that runs it, if one is refused by its words (`write::parse`'s
 /// `Refused`, as `routines::one_of` raises it: its code and its words). A read-only door asks it of a text `is_write`
@@ -1756,6 +1763,12 @@ pub(crate) async fn handed_then_failed(plan: Arc<dyn datafusion::physical_plan::
 async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth::Principal, headers: http::HeaderMap, body: Bytes) -> anyhow::Result<Option<crate::answer::Answer>> {
     let kind = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default();
     let req = crate::routines::Request::read(kind, &body)?;
+    // (a node that starts late claims its term before a statement that may write, or reads the whole lake: `leads_first`)
+    if let Some(late) = app.lake.cat.late() {
+        if leads_first(&req.sql) {
+            late.leads().await?;
+        }
+    }
     // (a Python procedure's own calls, through the token lent to it; anyone else's is a first call)
     let lent = crate::auth::lent(&app.lake, crate::auth::Credential::of_headers(&headers).token()).is_some();
     let depth = headers.get("x-pondra-depth").filter(|_| lent).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);

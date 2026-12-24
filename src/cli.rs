@@ -590,7 +590,7 @@ async fn run() -> anyhow::Result<()> {
             let state = Arc::new(std::sync::Mutex::new(node::State::Starting));
             let running = node::kept::Slot::default();
             let (first, started) = std::sync::mpsc::channel();
-            let mut options = node::Options { dir, listen: addr, advertise, start: node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth, clients: Default::default() }, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: Some(host.clone()), given: Default::default(), ports: None, handover: None };
+            let mut options = node::Options { dir, listen: addr, advertise, start: node::Start { reader, flush_ms, tier_secs, task_ms, retain_secs, backlog, python, auth, clients: Default::default() }, pg, kafka, kafka_advertise, flight, attach: attached, attach_found, guest: None, settings: crate::settings::Values::now(), move_failed: None, host: Some(host.clone()), given: Default::default(), ports: None, handover: None, late: true };
             // (the ports are bound before the node joins its cluster: a taken one fails the command, naming it, with no term taken)
             node::Ports::bind(&mut options)?;
             // (a pinned future, not a task: `Node::stop` ends every task a node started, and a restarted node starts again, so
@@ -747,7 +747,7 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str)
     // `USE` sets a session's path, and this command has no session (`path.rs`).
     anyhow::ensure!(!path::is_use(query) && path::set_schema(query).is_none(), "{}", set::NO_SESSION);
     // DuckDB's INSTALL and LOAD answer a row naming what happened, as a page answers them (`extension.rs`).
-    let query = match extension::row(query) { Some(row) => row?, None => query.to_string() };
+    let query = match extension::row(query).or_else(|| crate::built_in_already::row(query)) { Some(row) => row?, None => query.to_string() };
     let guest = statement::guest_for(&query);
     let life = node::native(true).life.clone(); // (a guest's, as its node's: a run again gives up after five)
     let node = match node::Node::open(node::Options::guest(dir, attached.to_vec(), guest)).await {

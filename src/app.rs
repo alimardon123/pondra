@@ -304,9 +304,9 @@ pub(crate) fn postgres_catalog(query: &str) -> bool { catalog_reads(query).0 }
 /// results cache keeps their answers under who asks and from where too (`App::version_for`).
 fn catalog_reads(query: &str) -> (bool, bool) { crate::pg_catalog::reads(query) }
 
-/// The words that make an answer move, as `moves` finds them: the clock, by its names in other databases too, random values, the session's user, sequences, the
+/// The words that make an answer move, as `moves` finds them: the clock, by its names in other databases too, random values, the session's user, sequences, advisory locks, the
 /// catalog's views that change without a commit. A word that is one of a longer name's end (`mynow()`) isn't one.
-const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "get_current_time(", "localtime", "getdate(", "sysdatetime(", "curdate(", "unix_timestamp()", "ago(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "lastval(", "setval("]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing)
+const MOVING: &[&str] = &["now()", "pg_sleep(", "statement_timestamp(", "transaction_timestamp(", "clock_timestamp(", "timeofday(", "get_current_timestamp(", "get_current_time(", "localtime", "getdate(", "sysdatetime(", "curdate(", "unix_timestamp()", "ago(", "today(", "random(", "current_", "session_user", "uuid(", "gen_random_uuid(", "uuid_generate_v4(", "gen_random_bytes(", "uuidv7(", "explain", "pondra.runs", "pondra.tasks", "pondra.audit", "pondra$audit", "pondra.history", "pondra$history", "pondra.lineage", "pondra.usage", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.variables", "pondra.find", "pondra.describe", "pondra.tags", "pondra.dropped", "files(", "nextval(", "currval(", "lastval(", "setval(", "pg_advisory_", "pg_try_advisory_"]; // (files outside the lake change on their own; `files()` lists objects put since, and `pondra.dropped` those deleted; a view's failing runs, `pondra.flows`' `error`, commit nothing; an advisory lock taken or let go is no answer again)
 
 /// Does `text` name a word that makes its answer move (`MOVING`), an `AT (OFFSET => …)` (a moment that moves: n seconds before
 /// now) or a file's `ext:` name? A word counts only where a word starts (`pondra_uuid(x)` reads its argument, `uuid()` makes one),
@@ -399,6 +399,9 @@ impl App {
         }
         if let Some(name) = crate::temp::called(query) {
             return Some(Why::TempCall(name));
+        }
+        if crate::advisory::calls(query) {
+            return Some(Why::Advisory);
         }
         if crate::temp::holds_secrets() {
             return Some(Why::Secrets);
@@ -612,7 +615,7 @@ impl App {
                 };
                 let batches = if explained { crate::explain::answered(batches)? } else { batches }; // (files as SQL named them: a node's EXPLAIN and a page's alike)
                 // (a spread one's members made theirs, which aren't known here: none said, not a part)
-                let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts())? } else { batches };
+                let batches = if explained && !spread { crate::explain::with_requests(batches, query, requests.counts(), crate::store::bucket_url(&self.lake.url).is_some() && !crate::memory_lake::in_memory(&self.lake.url))? } else { batches };
                 // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
                 // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
                 debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
@@ -1303,5 +1306,6 @@ mod tests {
             assert!(!moves(sql), "{sql}");
         }
         assert!(moves("select pondra_uuid(x), uuid()"), "the second one starts a word");
+        assert!(moves("SELECT pg_try_advisory_lock(1)"), "an advisory lock's answer moves: the results cache must not answer the second call");
     }
 }

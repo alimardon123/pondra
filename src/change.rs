@@ -571,7 +571,10 @@ async fn compared_as_keys(lake: &Lake, meta: &TableMeta, sources: &[(String, (St
     let plan = crate::engine::planned(&ctx, &sql).await?; // (as the MERGE itself plans its source: a VALUES' bare texts too)
     let schema = crate::query::run_schema(&ctx, &plan)?; // (the types the query gives: a literal's as the analyzer types it)
     let fields = schema.fields();
-    Ok(sources.iter().zip(fields.iter()).all(|((k, _), f)| {
+    // (a key held as a moment's places or a VARCHAR(n) compares what it stores, not what is written: `'abc  '` is `'abc'` once
+    // stored, and `12.4` is `12` at 0 places, so such a key is looked up once its rows are checked, as a plain INSERT's)
+    let rounds = |k: &str| meta.held_of(k).is_some_and(|h| crate::type_names::rounded_to(h).is_some() || crate::rules::typed::length(h).is_some());
+    Ok(!sources.iter().any(|(k, _)| rounds(k)) && sources.iter().zip(fields.iter()).all(|((k, _), f)| {
         let key = meta.columns().find(|(c, _)| c == k).map(|(_, t)| crate::answer::dtype(t));
         matches!(key, Some(Ok(t)) if same_key_type(&t, f.data_type()))
     }))
@@ -1063,6 +1066,9 @@ pub async fn rows_of(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<cra
         crate::write::Stmt::Merge(m) => crate::query::TARGET.scope((table.to_string(), columns_named(m), reads_itself(m, table)), merge(lake, table, meta, rules, m, upto, scope)).await?,
         _ => bail!("not an UPDATE, DELETE or MERGE"),
     };
+    // (a new row's moments are rounded to their places before its keys are named or locked: two values that round to one are one key,
+    // `rules::typed::rounded`)
+    let new = new.into_iter().map(|b| crate::rules::typed::rounded(rules, b, true)).collect::<Result<Vec<_>>>()?;
     // (its new versions: UPDATE's, and SELECT's too, so no UPDATE, MERGE or upsert moves a row out of what its writer may
     // read, as Postgres checks a SELECT policy on an UPDATE's new rows (11-20 audit M1); the rows a MERGE inserts, which
     // carry no id: INSERT's)
@@ -1150,7 +1156,7 @@ async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &
     while let Some(b) = found.next().await {
         batches.push(b?);
         rows += batches.last().map_or(0, RecordBatch::num_rows);
-        held += batches.last().map_or(0, RecordBatch::get_array_memory_size);
+        held += batches.last().map_or(0, crate::answer::size);
         if most.is_some_and(|most| rows > most) {
             return Err(crate::locks::Wide.into()); // (its query stops here, however many more rows it would find)
         }
@@ -1173,7 +1179,14 @@ pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: 
     let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
     let ctx = crate::query::for_printed(crate::constraints::every_row(lake, &sql, upto).await?);
     ctx.register_batch("__pondra_keys", keys.clone())?;
-    read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await
+    let (old, new) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;
+    if !meta.list().columns.iter().any(|c| c.held.as_deref().is_some_and(|h| crate::type_names::rounded_to(h).is_some())) {
+        return Ok((old, new)); // (nothing to round, and no rules to make)
+    }
+    // (the new rows' moments rounded to their places, as `rows_of` rounds a write's: before their keys are locked)
+    let rules = meta.to_rules()?;
+    let new = new.into_iter().map(|b| crate::rules::typed::rounded(&rules, b, true)).collect::<Result<Vec<_>>>()?;
+    Ok((old, new))
 }
 
 /// The table's columns from the query's `prefix` ones, cast to their types as every write casts them

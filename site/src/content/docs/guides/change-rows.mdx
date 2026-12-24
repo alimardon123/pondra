@@ -789,6 +789,35 @@ that only Pondra reads, a Python function, one with an untyped parameter or no `
 Two kinds of DDL are refused (`0A000`): DDL that runs at once on a table the transaction has already written
 to, and any DDL under `REPEATABLE READ`. `COMMIT` first, or run the DDL before `BEGIN`.
 
+### Advisory locks
+
+`pg_advisory_lock` and its kin take a lock on a number the application chooses, not on a table or a row. Migration tools take one
+before their first statement (Rails' `db:migrate`, Prisma Migrate, Flyway, golang-migrate), so two runs of the same migrations
+wait for each other. A lock is held over every node of the lake.
+
+| Function | here |
+|---|---|
+| `pg_advisory_lock(k)` | waits as `lock_timeout` says, and takes the lock for the session |
+| `pg_try_advisory_lock(k)` | takes it if it is free now, and answers `false` if another session has it |
+| `pg_advisory_unlock(k)` | lets one of the session's takes go: `false`, with a warning, if it holds none |
+| `pg_advisory_unlock_all()` | lets all of the session's takes go, not its transaction's |
+| `pg_advisory_xact_lock(k)`, `pg_try_advisory_xact_lock(k)` | as the first two, but held until the transaction ends (COMMIT, ROLLBACK, or an error that ends it) |
+
+`k` is one bigint, or two ints (`(a, b)`), and `(0, 5)` is not `5`. A NULL argument answers NULL and takes nothing. A lock the
+session has is counted: it is free after as many unlocks as takes. The shared forms (`pg_advisory_lock_shared` and its kin) are
+refused (`0A000`) until 1.1.
+
+A wait that is longer than `lock_timeout` is refused (`55P03`), and a wait that would close a loop with another transaction is
+refused (`40P01`), as for rows.
+
+What differs from Postgres:
+
+- `ROLLBACK TO` a savepoint keeps the locks; they go when the transaction ends, as for `LOCK TABLE`.
+- A COMMIT doesn't check them, as it does for a row.
+- The locks live in the lake's leader and are renewed while their session is there. A leader that restarts, or a node that
+  can't reach the leader for a minute, loses them silently: the session isn't told.
+- Over HTTP, a lock belongs to a session, so the client sends `x-pondra-session`. A session unused for an hour loses its locks.
+
 ### Idle transactions
 
 A transaction with no statement for `PONDRA_TXN_IDLE_SECS` (600 seconds) ends. Its writes are dropped

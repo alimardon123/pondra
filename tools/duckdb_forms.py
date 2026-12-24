@@ -10,7 +10,8 @@ A form is a query, or a list: statements run first on both, then the query. The 
 A type's name is compared by its meaning: every door names a column's type by one name, Postgres's (`integer`, `text`,
 `double precision`), so DESCRIBE's column_type is checked with DuckDB's word read as that name (`one_name`). `typeof`,
 DuckDB's function, keeps DuckDB's words on purpose and is compared as it is (Postgres has none: a ported
-`typeof(x) = 'VARCHAR'` must answer as DuckDB's does)."""
+`typeof(x) = 'VARCHAR'` must answer as DuckDB's does). One word differs on purpose: a REAL is `REAL` here, DuckDB's
+FLOAT, since FLOAT is Postgres's DOUBLE in Pondra (the GAPS entry "typeof of a REAL is REAL"); no form asks for it."""
 
 import re
 
@@ -164,7 +165,7 @@ FORMS = {
     "list[1] is the first": "SELECT [7, 8][1] AS a",
     "nested aggregate in list_aggr": "SELECT list_transform(list(id), x -> x * 2) AS a FROM u",
     "map_keys, map_values, map_entries": "SELECT map_keys(MAP {'a': 1}) AS a, map_values(MAP {'a': 1}) AS b",
-    "array_cosine_similarity": "SELECT array_cosine_similarity([1.0, 0.0]::FLOAT[2], [1.0, 0.0]::FLOAT[2]) AS a",
+    "array_cosine_similarity": "SELECT array_cosine_similarity([1.0, 0.0]::REAL[2], [1.0, 0.0]::REAL[2]) AS a",
     "uuid(), gen_random_uuid() length": "SELECT length(CAST(uuid() AS VARCHAR)) AS a",
     "string format with ::VARCHAR on a list": "SELECT [1, 2]::VARCHAR AS a",
     "SELECT DISTINCT * ": "SELECT DISTINCT k FROM t",
@@ -228,7 +229,7 @@ FORMS = {
     "bit_count, xor, shifts": "SELECT bit_count(7) AS a, 5 & 3 AS b, 5 | 3 AS c, xor(5, 3) AS x, 1 << 3 AS d",
     "bit_count of an integer is a TINYINT": "SELECT bit_count(CAST(-1 AS INTEGER)) AS a, typeof(bit_count(CAST(-1 AS INTEGER))) AS b, bit_count(CAST(NULL AS BIGINT)) AS c, typeof(bit_count(CAST(7 AS UBIGINT))) AS d",
     "instr is a BIGINT": "SELECT instr('abc', 'b') AS a, typeof(instr('abc', 'b')) AS b, instr('abc', 'z') AS c, typeof(instr(NULL, 'b')) AS d",
-    "divide of two SMALLINTs, a SMALLINT and a UINTEGER":"SELECT divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT)) AS a, typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS b, typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS UINTEGER))) AS c, typeof(divide(CAST(7 AS UINTEGER), CAST(2 AS UINTEGER))) AS d, typeof(divide(CAST(7 AS FLOAT), CAST(2 AS FLOAT))) AS e, typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS f, divide(CAST(-7 AS SMALLINT), CAST(2 AS SMALLINT)) AS g, typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS h",
+    "divide of two SMALLINTs, a SMALLINT and a UINTEGER":"SELECT divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT)) AS a, typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS SMALLINT))) AS b, typeof(divide(CAST(7 AS SMALLINT), CAST(2 AS UINTEGER))) AS c, typeof(divide(CAST(7 AS UINTEGER), CAST(2 AS UINTEGER))) AS d, typeof(divide(CAST(7 AS INTEGER), CAST(2 AS DOUBLE))) AS f, divide(CAST(-7 AS SMALLINT), CAST(2 AS SMALLINT)) AS g, typeof(divide(CAST(NULL AS SMALLINT), CAST(2 AS SMALLINT))) AS h",
     "divide of a NULL over zero": "SELECT divide(CAST(NULL AS INTEGER), CAST(0 AS INTEGER)) AS a, divide(CAST(7 AS DOUBLE), CAST(NULL AS DOUBLE)) AS b",
     "trunc of a DECIMAL takes its scale from the places": "SELECT trunc(CAST(2.5 AS DECIMAL(4,1))) AS a, typeof(trunc(CAST(2.5 AS DECIMAL(4,1)))) AS b, trunc(CAST(2.75 AS DECIMAL(4,2)), 1) AS c, typeof(trunc(CAST(2.75 AS DECIMAL(4,2)), 1)) AS d, trunc(CAST(2.75 AS DECIMAL(4,2)), 5) AS e, trunc(CAST(125.75 AS DECIMAL(5,2)), -1) AS f, trunc(CAST(-2.75 AS DECIMAL(4,2)), 0) AS g, trunc(CAST(NULL AS DECIMAL(4,2)), 1) AS h",
     "generate_series over timestamps": "SELECT generate_series AS ts FROM generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '12 hours')",
@@ -318,7 +319,7 @@ FORMS = {
     "the negated dot products, NULL and empty": "SELECT array_negative_inner_product([1, 2]::DOUBLE[2], [3, 4]::DOUBLE[2]) AS a, array_negative_dot_product(NULL::DOUBLE[2], [3, 4]::DOUBLE[2]) AS b, list_negative_inner_product([]::INT[], []::INT[]) AS c, list_negative_dot_product(NULL, [1.0]) AS d",
     "list_bit_and, list_bit_or, list_bool_and, list_entropy, list_histogram": "SELECT list_bit_and([7, 3, 6]) AS a, list_bit_or([1, 2, NULL]) AS b, list_bool_and([true, NULL, false]) AS c, list_bool_and([true]) AS d, list_bit_and([]::INT[]) AS e, list_bit_and(NULL::INT[]) AS f, list_entropy([1, 1, 2, 3]) AS g, list_entropy([]::INT[]) AS h, list_histogram([1, 1, 2, NULL]) AS i, list_histogram([]::INT[]) AS j",
     "list_kurtosis, list_mad, list_sem, list_skewness, list_stddev_*, list_var_pop": "SELECT list_kurtosis([1, 2, 3, 10, 4]) AS a, list_kurtosis_pop([1, 2, 3, 10, 4]) AS b, list_mad([1, 2, 3, 10]) AS c, list_sem([1, 2, 3, 10]) AS d, list_skewness([1, 2, 3, 10]) AS e, list_kurtosis([1, 2]) AS f, list_skewness([1]) AS g, list_stddev_pop([1, 2, 3, 10]) AS h, list_stddev_samp([1]) AS i, list_var_pop([]::INT[]) AS j, list_sem([1]) AS k",
-    "nextafter, signbit, gamma, lgamma": "SELECT nextafter(1.0::DOUBLE, 2.0::DOUBLE) - 1 > 0 AS a, nextafter(NULL, 1.0) AS b, typeof(nextafter(1::FLOAT, 0)) AS c, typeof(nextafter(1.5, 2)) AS d, signbit(-0.0::DOUBLE) AS e, signbit(-0.0) AS f, signbit(-1) AS g, signbit(NULL::DOUBLE) AS h, gamma(5) AS i, isnan(gamma(-1)) AS j, gamma(0) = CAST('Infinity' AS DOUBLE) AS k, gamma(NULL) AS l, lgamma(-1) = CAST('Infinity' AS DOUBLE) AS m",
+    "nextafter, signbit, gamma, lgamma": "SELECT nextafter(1.0::DOUBLE, 2.0::DOUBLE) - 1 > 0 AS a, nextafter(NULL, 1.0) AS b, typeof(nextafter(1.5, 2)) AS d, signbit(-0.0::DOUBLE) AS e, signbit(-0.0) AS f, signbit(-1) AS g, signbit(NULL::DOUBLE) AS h, gamma(5) AS i, isnan(gamma(-1)) AS j, gamma(0) = CAST('Infinity' AS DOUBLE) AS k, gamma(NULL) AS l, lgamma(-1) = CAST('Infinity' AS DOUBLE) AS m",
     "unbin": "SELECT unbin('101') AS a, unbin('') AS b, unbin(NULL) AS c, unbin('0000000100000010') AS d",
     "parse_dirname, left_grapheme, right_grapheme": "SELECT parse_dirname('/a/b/c.txt') AS a, parse_dirname('c.txt') AS b, parse_dirname('a\\b\\c', 'system') AS c, parse_dirname(NULL) AS d, parse_dirname('/') AS e, left_grapheme('héllo', 2) AS f, right_grapheme('héllo', 3) AS g, left_grapheme('abc', -1) AS h, right_grapheme('abc', 0) AS i, left_grapheme(NULL, 1) AS j",
     "uuid_extract_timestamp and make_timestamptz as instants": "SELECT epoch_ms(uuid_extract_timestamp('019a1b2c-3d4e-7f00-8000-000000000000'::UUID)) AS a, epoch_ms(uuid_extract_timestamp(NULL::UUID)) AS b, epoch_ms(make_timestamptz(2024, 1, 2, 3, 4, 5.5, 'America/New_York')) AS c",
@@ -373,15 +374,15 @@ FORMS = {
     "a text cast to an integer reads 0x and _": "SELECT CAST('0x1F' AS INTEGER) AS a, CAST('1_000' AS INTEGER) AS b",
     "lower and upper map each letter on its own": "SELECT lower('ΑΣ') AS a, upper('é') AS b, lower('İ') AS c",
     "a BLOB's \\xHH escapes, where Postgres refuses the text": "SELECT octet_length(CAST('\\xAA\\xBB' AS BLOB)) AS a, hex(CAST('a\\xAAb' AS BLOB)) AS b, md5(CAST('\\xAA\\xBB' AS BLOB)) AS c",
-    "the vector functions' FLOAT, NaN and empty answers": "SELECT typeof(list_cosine_similarity([1, 0]::FLOAT[], [1, 1]::FLOAT[])) AS a, array_distance([1, 2]::FLOAT[2], [4, 6]::FLOAT[2]) AS b, typeof(list_inner_product([1, 2]::FLOAT[], [3, 4]::DOUBLE[])) AS c, isnan(list_cosine_similarity([0.0, 0.0], [1.0, 2.0])) AS d, list_cosine_similarity([]::DOUBLE[], []::DOUBLE[]) AS e, list_negative_inner_product([1, 2]::FLOAT[], [3, 4]::FLOAT[]) AS f",
+    "the vector functions' FLOAT, NaN and empty answers": "SELECT array_distance([1, 2]::REAL[2], [4, 6]::REAL[2]) AS b, typeof(list_inner_product([1, 2]::REAL[], [3, 4]::DOUBLE[])) AS c, isnan(list_cosine_similarity([0.0, 0.0], [1.0, 2.0])) AS d, list_cosine_similarity([]::DOUBLE[], []::DOUBLE[]) AS e, list_negative_inner_product([1, 2]::REAL[], [3, 4]::REAL[]) AS f",
     "array_slice and list_slice of a string": "SELECT array_slice('DuckDB', 3, 4) AS a, array_slice('DuckDB', 0, -3) AS b, list_slice('héllo', 2, 3) AS c, list_slice('DuckDB', 2, NULL) AS d",
     "make_date of a struct of parts": "SELECT make_date({'year': 2024, 'month': 11, 'day': 14}) AS a, make_date({'month': 2, 'day': 29, 'year': 2024}) AS b",
     "list_zip's NULL lists and truncate": "SELECT len(list_zip([1, 2], [3, 4, 5], true)) AS a, len(list_zip([1, 2], NULL)) AS b, len(array_zip(NULL::INT[], NULL::INT[])) AS c, len(list_zip([1, 2], NULL, true)) AS d",
     "|| of two values neither of them text": "SELECT TRUE || FALSE AS a, 1 || 2 AS b, DATE '2024-01-01' || 7 AS c, 1.5 || NULL AS d, CAST(2.5 AS DOUBLE) || TRUE AS e",
     "a DOUBLE's edges: inf and NaN, not an error": "SELECT sqrt(CAST(-1 AS DOUBLE)) AS a, ln(CAST(0 AS DOUBLE)) AS b, CAST(1 AS DOUBLE) / 0 AS c, power(-8, 1.0 / 3) AS d",
     "interval comparisons by span": "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS a, INTERVAL '1 day' < INTERVAL '25 hours' AS b, INTERVAL '1 month' = INTERVAL '30 days' AS c, INTERVAL '1 month' > INTERVAL '29 days' AS d, INTERVAL '24 hours' BETWEEN INTERVAL '1 day' AND INTERVAL '2 days' AS e, INTERVAL '1 day' IN (INTERVAL '24 hours') AS f, INTERVAL '1 day' IS NOT DISTINCT FROM INTERVAL '24 hours' AS g, INTERVAL '1 day' <> INTERVAL '24 hours' AS h",
-    "a float beside a DECIMAL in a list, a map or VALUES is the float": "SELECT CAST([CAST(0.1 AS DOUBLE), 1.5] AS VARCHAR) AS a, typeof([1.5, CAST(0.1 AS REAL)]) AS b, CAST(MAP {'a': CAST(0.1 AS DOUBLE), 'b': 1.5} AS VARCHAR) AS c, CAST(list_concat([CAST(0.1 AS DOUBLE)], [1.5]) AS VARCHAR) AS d, (SELECT CAST(min(x) AS VARCHAR) FROM (VALUES (CAST(0.1 AS DOUBLE)), (1.5)) v(x)) AS e",
-    "a REAL stays a REAL beside a DECIMAL in coalesce, CASE and UNION": "SELECT typeof(coalesce(CAST(0.1 AS REAL), 1.5)) AS a, CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR) AS b, (SELECT typeof(x) FROM (SELECT CAST(0.1 AS REAL) AS x UNION ALL SELECT 1.5) LIMIT 1) AS c",
+    "a float beside a DECIMAL in a list, a map or VALUES is the float": "SELECT CAST([CAST(0.1 AS DOUBLE), 1.5] AS VARCHAR) AS a, CAST(MAP {'a': CAST(0.1 AS DOUBLE), 'b': 1.5} AS VARCHAR) AS c, CAST(list_concat([CAST(0.1 AS DOUBLE)], [1.5]) AS VARCHAR) AS d, (SELECT CAST(min(x) AS VARCHAR) FROM (VALUES (CAST(0.1 AS DOUBLE)), (1.5)) v(x)) AS e",
+    "a REAL stays a REAL beside a DECIMAL in coalesce, CASE and UNION": "SELECT CAST(CASE WHEN true THEN CAST(0.1 AS REAL) ELSE 1.5 END AS VARCHAR) AS b",
     # (a window frame's EXCLUDE, read by `friendly::excluded_frame` and `window_exclude`)
     "window EXCLUDE CURRENT ROW": "SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) AS v FROM t ORDER BY id",
     "window EXCLUDE GROUP, TIES, NO OTHERS": "SELECT id, sum(x) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) AS a, count(*) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES) AS b, first_value(id) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS c, sum(id) OVER (ORDER BY id ROWS 2 PRECEDING EXCLUDE NO OTHERS) AS d FROM t ORDER BY id",
@@ -429,6 +430,7 @@ GAPS = {
     "LIKE's escape is a backslash": ("SELECT 'a_b' LIKE 'a\\_b' AS a, 'a\\b' LIKE 'a\\b' AS b", "2027-06-01", "differs", "a backslash in a LIKE pattern makes the next character literal unless ESCAPE says another, as in Postgres; DuckDB has no escape unless ESCAPE gives one"),
     "substring from before the first character": ("SELECT substring('abcdef', -1, 3) AS a", "2027-06-01", "differs", "a start before 1 counts the positions before the text, as Postgres counts them ('a'); DuckDB counts a negative start from the end ('f')"),
     "split_part of field 0": ("SELECT split_part('a,b,c', ',', 0) AS a", "2027-06-01", "refused", "field 0 is refused (22023), as Postgres refuses it; DuckDB answers ''"),
+    "typeof of a REAL is REAL": ("SELECT typeof(CAST(1 AS REAL)) AS a", "2027-06-01", "differs", "FLOAT is Postgres's here, a DOUBLE, so a REAL's name is REAL; DuckDB's FLOAT is its REAL"),
     "a REAL compared with a DECIMAL compares DOUBLEs": ("SELECT CAST(0.1 AS REAL) = 0.1 AS a", "2027-06-01", "differs", "a REAL meeting a DECIMAL in a comparison or arithmetic is read as a DOUBLE, as Postgres reads it (false); DuckDB compares FLOATs (true)"),
 }
 

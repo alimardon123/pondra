@@ -747,7 +747,7 @@ impl<'a> Trace<'a> {
             // (`a || b` is jsonb's when Postgres's operator is: `concat_rule`; any other is text, or refused)
             Expr::BinaryOp { left, op: ast::BinaryOperator::StringConcat, right } => matches!(self.concat_of(left, right, rels), Ok(true)).then_some(Ty::Jsonb),
             Expr::Function(f) => match object(&f.name).as_str() {
-                "gen_random_uuid" | "uuidv4" | "uuidv7" | "uuid" | "pondra_uuid" => Some(Ty::Uuid),
+                "gen_random_uuid" | "uuid_generate_v4" | "uuidv4" | "uuidv7" | "uuid" | "pondra_uuid" => Some(Ty::Uuid),
                 "json_object_field" | "jsonb_object_field" | "json_array_element" | "jsonb_array_element" | "pondra_json_path" => first_arg(f).and_then(|a| self.document(a, rels)),
                 "nullif" => first_arg(f).and_then(|a| self.expr(a, rels)),
                 "coalesce" => args(f).and_then(|a| same_taking_literals(a.iter().filter(|a| !null(a)).map(|a| (string(a).is_some(), self.expr(a, rels))))),

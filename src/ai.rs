@@ -2,7 +2,7 @@
 //! vLLM or Ollama, or a hosted one), so the binary stays small and the GPU stays outside it.
 //!
 //! * `ai_complete(prompt [, model])` — the model's answer as text.
-//! * `ai_embed(text [, model])` — the embedding, a `FLOAT[]` to store in a column.
+//! * `ai_embed(text [, model])` — the embedding, a `REAL[]` to store in a column.
 //! * `cosine_similarity(a, b)`, `cosine_distance`, `l2_distance`, `dot_product` — over those columns,
 //!   for the "most like this" queries (`ORDER BY cosine_distance(v, $query) LIMIT 10`), under
 //!   DuckDB's and DataFusion's names too (`array_cosine_similarity`, `array_distance`, …).
@@ -91,7 +91,7 @@ pub fn register(ctx: &SessionContext) {
         ctx.register_udf(AsyncScalarUDF::new(Arc::new(f)).into_scalar_udf());
     }
     // One function per meaning (invariant 126), in two forms: ours and pgvector's (a DOUBLE, NULL for a vector
-    // with no length), and DuckDB's names with DuckDB's answers (a FLOAT for two FLOAT vectors, NaN for a vector with
+    // with no length), and DuckDB's names with DuckDB's answers (a REAL for two REAL vectors, NaN for a vector with
     // no length, NULL for two empty ones). DataFusion's own were a second, slower code for three of them.
     let metrics: [(&'static str, Metric, bool, &[&'static str]); 9] = [
         ("cosine_similarity", Metric::Cosine, false, &[]),
@@ -374,7 +374,7 @@ fn default_model(embed: bool) -> String {
 
 fn vector(of: DataType) -> DataType { DataType::List(Arc::new(Field::new("item", of, true))) }
 
-/// JSON arrays of numbers as a `FLOAT[]` column.
+/// JSON arrays of numbers as a `REAL[]` column.
 fn vectors<'a>(answers: impl Iterator<Item = Option<&'a Value>>) -> ArrayRef {
     let mut out = ListBuilder::new(Float32Builder::new()).with_field(Arc::new(Field::new("item", DataType::Float32, true)));
     for a in answers {
@@ -421,7 +421,7 @@ impl ScalarUDFImpl for Distance {
         }
     }
 
-    /// Both sides become lists of one float type: `FLOAT` if either is (a query's vector, a list of
+    /// Both sides become lists of one float type: `REAL` if either is (a query's vector, a list of
     /// doubles, is cast once rather than every row of the column), else `DOUBLE`. DuckDB's form is a `DOUBLE`
     /// where either side is one, as DuckDB binds it.
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
