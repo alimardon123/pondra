@@ -13,7 +13,7 @@ An object mapper writes one for each page it draws. It was planned as any join i
    (`found_many`). A row a LEFT JOIN finds nothing for has NULLs, one an INNER JOIN finds nothing for goes.
 2. **What it takes** is what these answer exactly: `JOIN`, `INNER JOIN` and `LEFT JOIN`, one after another, each `ON` naming every column of the joined table's key once, equal to a column of a table before it, both whole numbers or
    both texts; a condition, an order and a page of the first table; columns and stars of any of them. The page is cut before the joins where no row can go, after them where one can.
-3. **All its tables are as of one commit** (invariant 581). They are looked up one after another, each as it is by then, so the answer counts only where the catalog says none of them changed since before the first (`Catalog::still`).
+3. **All its tables are as of one commit** (invariant 584). They are looked up one after another, each as it is by then, so the answer counts only where the catalog says none of them changed since before the first (`Catalog::still`).
    Where one did, it looks once more, and then plans.
 4. **One kept plan for both kinds** (`serve::Plan`): a statement's lookups are kept by its form (its text without its values), so the next order's costs no parse, and the Postgres door describes it from there.
 

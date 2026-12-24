@@ -747,7 +747,7 @@ enum Tried { Answer(Option<RecordBatch>), Changed }
 
 /// A row with its parents' columns (`serve::joined`). Its tables are looked up one after another, each as it is by then, so the
 /// answer counts only where none of them changed since `at`, the catalog's version before the plan was taken: they are then all as of
-/// one commit (invariant 581). In a transaction that may be a later one than its snapshot, which READ COMMITTED takes anew for each statement.
+/// one commit (invariant 584). In a transaction that may be a later one than its snapshot, which READ COMMITTED takes anew for each statement.
 async fn joined(lake: &crate::store::Lake, j: &crate::serve::joined::Joined, params: &crate::engine::Params, at: u64) -> Result<Tried> {
     for t in j.tables() {
         if read_point(lake, t).await?.is_none() {

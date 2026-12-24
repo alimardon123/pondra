@@ -6,7 +6,7 @@
 //! It takes only what it can answer exactly as the plan would: an `ON` that is each key column of the table it joins, equal to a
 //! column of a table before it; a condition on `a` alone; items and sorts of the columns of the tables named. Anything else is a
 //! plan's (None). Its lookups follow one another, each of its table as it is by then: the caller keeps the answer only where none
-//! of the tables changed meanwhile (`statement::unplanned`, invariant 581).
+//! of the tables changed meanwhile (`statement::unplanned`, invariant 584).
 use super::*;
 use crate::history::Columns;
 use crate::pg_types::{Places, Shape, Ty};
@@ -14,7 +14,6 @@ use datafusion::arrow::array::{RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{cast, take_record_batch};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::sql::sqlparser::ast::{Expr, Join, JoinConstraint, JoinOperator, Query, Select, SelectItem, SelectItemQualifiedWildcardKind};
-use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 /// A join answered by key: its first table's rows (`first`: by its key or by another column, as a point's, with the page the

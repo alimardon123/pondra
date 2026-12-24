@@ -2635,7 +2635,9 @@ pub struct Lake {
     pub url: String, // absolute local dir or "s3://bucket/prefix" (gs://, az://, abfss:// too; memory://id in this process)
     pub store: Store,
     pub cat: Catalog,
-    pub hwm: watch::Sender<u64>, // the last committed segment this node knows of
+    /// The last committed segment this node knows of. Read it through `visible`, and never hold a `borrow()` across an await: the
+    /// commit loop moves it before it answers, so it would wait for that borrow, and every write behind it.
+    pub hwm: watch::Sender<u64>,
     pub backlog: crate::log::Backlog, // leader: rows in the log not yet tiered (all tables)
     pub rt: Arc<RuntimeEnv>,         // shared by all queries: object store registry + Parquet metadata cache
     tail: Arc<TailCell>, // decoded log rows
