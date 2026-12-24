@@ -700,8 +700,8 @@ pub(crate) fn leads_first(sql: &str) -> bool {
 }
 
 /// `sql`'s answer with no plan: a point by another column than a key (`by_column`), or a row with its parents' columns (`joined`). None
-/// where a plan answers it: a statement that is neither, a table that isn't the lake's or that the transaction changed, a reader its
-/// rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
+/// where a plan answers it: a statement that is neither, a table that isn't the lake's, a join of one that the transaction changed,
+/// a reader its rows are filtered or cut for, or a value, a sort or a page that isn't answered so.
 pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &crate::engine::Params, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
     use crate::serve::Plan;
     if temp::mentioned(sql) || crate::query::sent() || scope.max_rows().is_some() {
@@ -732,8 +732,13 @@ async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &
     }
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
-    let Some(upto) = read_point(lake, &p.table).await? else { return Ok(None) };
-    let rows = crate::serve::by_column::rows(lake, p, &checks, cut, upto).await?;
+    let (upto, rows) = match read_point(lake, &p.table).await? {
+        Some(upto) => (upto, crate::serve::by_column::rows(lake, p, &checks, cut, upto, None).await?),
+        None => match crate::txn::met_here(lake, p, &checks, cut).await? {
+            Some((upto, rows)) => (upto, Some(rows)),
+            None => return Ok(None),
+        },
+    };
     if rows.is_some() {
         crate::chosen::note(|| "a lookup by a column's value".into());
         crate::query::read_whole(&p.table);

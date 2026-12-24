@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) mod by_column;
 pub(crate) mod joined;
+pub(crate) use by_column::Rest;
 
 /// Decoded blocks and the rows lookups found in blocks too big to keep whole, in one budget (least recently used out past
 /// `new`'s bytes), and files' indexes, per node. The indexes are charged their bytes too, and given back once the rest is
@@ -190,7 +191,7 @@ async fn found_one(lake: &Lake, table: &str, meta: &TableMeta, key: &[ScalarValu
     Ok((!gone(meta, &hit, now)?).then_some(hit))
 }
 
-/// What a statement writes for a value: a column's (`asked_of`), or a LIMIT's or an OFFSET's number (`page`).
+/// What a statement writes for a value: a column's (`conditions`), or a LIMIT's or an OFFSET's number (`page`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Said {
     /// The value itself, as text, a key's as its column holds it (`spelled`).
@@ -202,7 +203,7 @@ pub enum Said {
 impl Said {
     /// Its values for column `c`, added to `out`, a parameter's taken from `params` (a request's, by name). None when SQL answers
     /// it: a parameter with no value there (a session's variable, say), one SQL reads otherwise than the same text written in its
-    /// place (NULL, an expression but a whole-number constant, a number for a text column, a text for a boolean one: `asked_of`), or one its cast changes or refuses.
+    /// place (NULL, an expression but a whole-number constant, a number for a text column, a text for a boolean one: `conditions`), or one its cast changes or refuses.
     fn values(&self, meta: &TableMeta, c: &str, params: &HashMap<String, serde_json::Value>, out: &mut Vec<String>) -> Option<()> {
         use serde_json::Value;
         let (sent, cast) = match self {
@@ -244,7 +245,7 @@ pub struct Key {
     pub value: Vec<ScalarValue>,
 }
 
-/// What a condition asks of a table's rows (`asked_of`): their key, each of its columns' values in key order (a row's is any of
+/// What a condition asks of a table's rows (`point_asked`): their key, each of its columns' values in key order (a row's is any of
 /// them), and what it asks of other columns (`deleted_at IS NULL`, `version = 3`), which the rows of the key then meet or don't.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asked {
@@ -490,7 +491,7 @@ pub struct Point {
     offset: Option<Said>,
     schema: datafusion::arrow::datatypes::SchemaRef, // its answer's columns (`shown`), made once here, not per lookup
     read: datafusion::arrow::datatypes::SchemaRef,   // the columns it reads, by their table's names, as the same types: `names`, then those it asks more of, then the order's
-    rest: Arc<by_column::Rest>,  // (a by-column point's: whether to look at all)
+    rest: Arc<Rest>,             // (a by-column point's: whether to look at all)
     places: crate::pg_types::Places, // which of its table's columns each is, as Postgres's catalog numbers them
     pub uses: crate::history::Columns, // (`named`, as the history keeps them)
 }
@@ -881,25 +882,26 @@ pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     let (Some(stmt), true) = (stmts.pop(), stmts.is_empty()) else { return Ok(None) };
     let Statement::Query(q) = &stmt else { return Ok(None) };
     let SetExpr::Select(s) = q.body.as_ref() else { return Ok(None) };
-    let (Some(from), Some(filter)) = (s.from.first(), &s.selection) else { return Ok(None) };
-    if !from.joins.iter().all(|j| joined::taken(j).is_some()) {
+    let ([from, more @ ..], Some(filter)) = (s.from.as_slice(), &s.selection) else { return Ok(None) };
+    if !from.joins.iter().all(|j| joined::taken(j).is_some()) || more.iter().any(|t| !t.joins.is_empty()) {
         return Ok(None);
     }
     let items = s.projection.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
     let paged = q.limit_clause.as_ref().map(|l| l.to_string()).unwrap_or_default();
     let sorted = q.order_by.as_ref().map(|o| format!(" {o}")).unwrap_or_default();
-    if stmt.to_string() != format!("SELECT {items} FROM {from} WHERE {filter}{sorted}{paged}") {
+    let tables = s.from.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+    if stmt.to_string() != format!("SELECT {items} FROM {tables} WHERE {filter}{sorted}{paged}") {
         return Ok(None);
     }
     let Some(read) = read_of(lake, &from.relation).await? else { return Ok(None) };
-    if from.joins.is_empty() {
+    if from.joins.is_empty() && more.is_empty() {
         return Ok(point_read(read, q, s, filter).map(|p| Plan::Point(Arc::new(p))));
     }
     // (a join reads its tables one after another: the catalog's version tells whether any changed meanwhile, `unplanned`)
     if lake.cat.version().is_none() {
         return Ok(None);
     }
-    Ok(joined::of(lake, read, &from.joins, q, s, filter).await?.map(|j| Plan::Joined(Arc::new(j))))
+    Ok(joined::of(lake, read, &from.joins, more, q, s, filter).await?.map(|j| Plan::Joined(Arc::new(j))))
 }
 
 #[cfg(test)]
@@ -911,6 +913,7 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
 }
 
 /// A table a statement reads: its name, what its columns may be named after (`known_as`), and its entry.
+#[derive(Clone)]
 pub(super) struct Read {
     pub table: String,
     pub from: Vec<String>,
@@ -1214,18 +1217,8 @@ fn compared(meta: &TableMeta, c: &str) -> bool {
     whole(meta, c) || boolean(meta, c) || text(meta, c) && meta.held_of(c).map_or(true, |h| h == "uuid" || h.starts_with("varchar"))
 }
 
-/// What `filter` asks of the relation called `from` (`column`): `<key> = <value> [AND …]`, each of `meta`'s key columns once, in the
-/// spellings applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`), or any of a list of values (`id IN (5, 6)`,
-/// `id = ANY($1)`); and of any column that it holds no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
-/// `NOT archived`), another than it names (`state <> 'closed'`), or a whole number less or greater (`stock >= 1`, `id BETWEEN 5 AND 9`).
-/// None: any other condition.
-fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
-    let (mut key, rest, made) = conditions(meta, from, filter)?;
-    Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, made })
-}
-
-/// What a point's condition asks (`point_of`): the key's values, when it names every key column; else what it asks by another
-/// column. Then the key columns it names are compared as the rest are (`compared`), and at least one of the rest must hold
+/// What a point's condition asks (`plan_of`), and a write's (`sought_where`): the key's values, when it names every key column; else
+/// what it asks by another column. Then the key columns it names are compared as the rest are (`compared`), and at least one of the rest must hold
 /// a value (`Asks::Any`): a condition that is only NULL tests or comparisons is SQL's. None when SQL answers it.
 fn point_asked(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
     let (mut key, mut rest, made) = conditions(meta, from, filter)?;
@@ -1244,8 +1237,11 @@ fn point_asked(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlp
     rest.iter().any(|(_, a)| matches!(a, Asks::Any(_))).then(|| Asked { key: vec![], rest, made })
 }
 
-/// The conditions of `filter` (`asked_of`), each as the key's column or the rest's: the key's values by column, the rest's
-/// asks, and whether a value is cast or worked out. None: a condition that is none of these.
+/// What `filter` asks of the relation called `from` (`column`): `<key> = <value> [AND …]`, a key column once, in the spellings
+/// applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`), or any of a list of values (`id IN (5, 6)`,
+/// `id = ANY($1)`); and of any column that it holds no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
+/// `NOT archived`), another than it names (`state <> 'closed'`), or a whole number less or greater (`stock >= 1`, `id BETWEEN 5 AND 9`).
+/// The key's values by column, the rest's asks, and whether a value is cast or worked out. None: any other condition.
 fn conditions(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<(HashMap<String, Vec<Said>>, Vec<(String, Asks)>, bool)> {
     use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
     let (mut key, mut rest, mut made): (HashMap<String, Vec<Said>>, Vec<(String, Asks)>, bool) = Default::default();
@@ -1400,14 +1396,25 @@ pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> Option<Strin
     })
 }
 
-/// What a write's `WHERE` asks for on `meta`'s table, `name` in the lake, as a key lookup's (`point`) would: from the condition alone, with
+/// The rows a write's `WHERE` names: by their keys; or by another column or a part of the key, which are looked for as the write is
+/// worked out (`by_column::keys`), unless its form's looks gave up (`Rest`).
+pub(crate) enum Named { Keys(Sought), Meeting(Vec<Check>, Arc<Rest>) }
+
+/// What a write's `WHERE` asks for on `meta`'s table, `name` in the lake, as a point (`plan_of`) would: from the condition alone, with
 /// no statement around it to parse (an UPDATE's or a DELETE's, `txn::point_change`), and parsed once for its form (`forms::asks`). None:
 /// SQL's to find, or a parameter in it.
-pub(crate) fn sought_where(lake: &Lake, meta: &Arc<TableMeta>, name: &str, cond: &str) -> Option<Sought> {
-    sought_by(meta, || crate::forms::asks(lake, meta, name, cond, || asked_where(meta, name, cond)).ok()?)
+pub(crate) fn sought_where(lake: &Lake, meta: &Arc<TableMeta>, name: &str, cond: &str) -> Option<Named> {
+    if !pointable(meta) {
+        return None;
+    }
+    let (asked, rest) = crate::forms::asks(lake, meta, name, cond, || asked_where(meta, name, cond)).ok()??;
+    match asked.key.is_empty() {
+        true => Some(Named::Meeting(asked.checks(meta, &HashMap::new())?, rest)),
+        false => sought_by(meta, || Some(asked)).map(Named::Keys),
+    }
 }
 
-/// `sought_where` of what `asked` says a condition asks.
+/// The keys named by what `asked` says a condition asks.
 fn sought_by(meta: &TableMeta, asked: impl FnOnce() -> Option<Asked>) -> Option<Sought> {
     let asked = pointable(meta).then(asked)??;
     (!asked.several() || batched(meta, 1)).then(|| asked.sought(meta, &HashMap::new())).flatten()
@@ -1418,7 +1425,7 @@ fn asked_where(meta: &TableMeta, name: &str, cond: &str) -> Option<Asked> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(cond).ok()?;
     let filter = crate::parsed::next_expression(&mut p).ok()?;
-    (p.peek_token().token == Token::EOF).then(|| asked_of(meta, &known_as(name, None)?, &filter)).flatten()
+    (p.peek_token().token == Token::EOF).then(|| point_asked(meta, &known_as(name, None)?, &filter)).flatten()
 }
 
 /// The log tail's rows of one table by the hash of their key, each hash to its newest row
