@@ -241,10 +241,10 @@ unsafe-libyaml = { opt-level = "s" }
 # (ADR-099), and a parsed statement's text reads back as the same statement (ADR-102). docs/agents/raise-datafusion.md says how
 # to raise one. The commit is whole, and on a branch of its own: what Cargo fetches for it is these crates alone.
 [patch.crates-io]
-arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
-arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
-crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
-datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
-datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
-datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
-sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "f3c2e097726a10b40c2da7322937803a0b261ce0" }
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "dca6f602f7e4d249d79507c3fe04824724bf9159" }
+arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "dca6f602f7e4d249d79507c3fe04824724bf9159" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "dca6f602f7e4d249d79507c3fe04824724bf9159" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "dca6f602f7e4d249d79507c3fe04824724bf9159" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "dca6f602f7e4d249d79507c3fe04824724bf9159" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "dca6f602f7e4d249d79507c3fe04824724bf9159" }
+sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "dca6f602f7e4d249d79507c3fe04824724bf9159" }

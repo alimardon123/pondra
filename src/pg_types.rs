@@ -57,7 +57,10 @@ impl Shape {
     pub fn unnamed(types: Vec<Option<Ty>>, places: Places) -> Shape { Shape { types, names: None, places } }
 
     /// One column's that no table holds and the statement doesn't name (`SELECT 1`), as Postgres names it.
-    pub fn nameless() -> Shape { Shape { types: vec![None], names: Some(vec![pg_names::Item::Named(pg_names::NAMELESS.into())]), places: Arc::new([None]) } }
+    pub fn nameless() -> Shape { Shape::named(pg_names::NAMELESS) }
+
+    /// One column's that no table holds, called `name` as the statement names it (`count` for `count(*)`).
+    pub fn named(name: &str) -> Shape { Shape { types: vec![None], names: Some(vec![pg_names::Item::Named(name.into())]), places: Arc::new([None]) } }
 }
 
 /// `schema` as an answer sends it: the columns `shape` marks with a type, and each column's Postgres name in its

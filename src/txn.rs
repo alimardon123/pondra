@@ -7734,6 +7734,9 @@ pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Sc
         return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
     }
     let Some(crate::serve::Sought { keys, checks }) = p.sought(&HashMap::new()) else { return Ok(None) };
+    if keys.len() > 1 && p.sorts() {
+        return Ok(None); // (`lookup_rows` reads them one by one, in the keys' order: SQL sorts them)
+    }
     let Ok(keys) = keys.iter().map(|k| key_text(&p.meta, &k.text)).collect::<Result<Vec<_>>>() else { return Ok(None) }; // (a key the text can't say: SQL answers it)
     Ok(Some((p, keys, checks)))
 }

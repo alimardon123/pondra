@@ -55,6 +55,25 @@ pub fn purge() {
     write(c"arena.4096.purge", ());
 }
 
+/// Moves this thread to the arena `to`, or (None) to one of the node's own work (`machine::own_work`), of which there is one for each
+/// eight cores, as a lock is held for each big buffer an arena gives or takes back: first the one jemalloc has for any thread's buffers
+/// of 8 MB and more (`oversize_threshold`: the arena after the automatic ones), so a load's are kept once, then new ones. Gives the
+/// one the thread was in, or None where it stays: jemalloc refuses, or has no threads of its own to give freed pages back, as it then
+/// empties an arena whenever its last thread leaves.
+pub fn pool(to: Option<u32>) -> Option<u32> {
+    static OWN: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let was = read::<u32>(c"thread.arena")?;
+    let to = to.or_else(|| {
+        let own = OWN.get_or_init(|| {
+            let arenas = if read(c"background_thread") == Some(true) { crate::machine::process().cores().div_ceil(8) } else { 0 };
+            let big = read::<usize>(c"opt.oversize_threshold").filter(|&from| from > 0).and_then(|_| read(c"opt.narenas"));
+            big.into_iter().chain(std::iter::from_fn(|| read(c"arenas.create"))).take(arenas).collect()
+        });
+        own.get(was as usize % own.len().max(1)).copied()
+    })?;
+    write(c"thread.arena", to).then_some(was)
+}
+
 /// jemalloc's count of what it holds, when it keeps one (built with its statistics: the `heap-profile` build), and in
 /// every build its free pages not yet given back to the OS (`free`: dirty and muzzy, which the memory watch's purge
 /// hands back, `oom::purge`). Beside the process's resident memory it says whether the heap grew or pages were held,
@@ -86,4 +105,33 @@ fn write<T>(name: &CStr, mut value: T) -> bool {
     let new = if len == 0 { null_mut() } else { &mut value as *mut T as *mut c_void };
     // SAFETY: jemalloc reads `len` bytes of `value` (none for a command) and writes nothing back.
     unsafe { tikv_jemalloc_sys::mallctl(name.as_ptr(), null_mut(), null_mut(), new, len) == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::own_work;
+
+    /// The steps of a load, on any thread, ask one of the node's own arenas, no query's; each thread is back in its own arena after the
+    /// step, one that panics too; and a small step stays where it is.
+    #[test]
+    fn a_loads_steps_share_the_nodes_own_arenas_and_give_their_threads_back() {
+        assert!(write(c"background_thread", true)); // (as the program has it: Cargo.toml, `background_threads`)
+        let here = || read::<u32>(c"thread.arena").unwrap();
+        let step = move |bytes: usize| {
+            let (was, inside) = (here(), own_work(bytes, || own_work(bytes, here)));
+            let _ = std::panic::catch_unwind(|| own_work(bytes, || panic!("a step that fails")));
+            assert_eq!(here(), was);
+            (was, inside)
+        };
+        let threads: Vec<_> = (0..32).map(|_| std::thread::spawn(move || (step(100 << 20), step(1000)))).collect();
+        let (mut own, automatic) = (std::collections::BTreeSet::new(), read::<u32>(c"opt.narenas").unwrap());
+        for t in threads {
+            let ((_, big), (was, small)) = t.join().unwrap();
+            assert_eq!(small, was);
+            assert!(was < automatic && big >= automatic, "a query's arena {was}, a load's {big} of {automatic}");
+            own.insert(big);
+        }
+        assert!(own.len() <= crate::machine::process().cores().div_ceil(8), "{own:?}");
+    }
 }

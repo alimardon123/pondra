@@ -131,6 +131,60 @@ def hot_settled(port):
     return held[0]
 
 
+class Popen(subprocess.Popen):
+    """A Pondra program that doesn't end in its time says where it waits before its test gives up and kills it (`where_it_waits`).
+    A `pondra sql` beside three nodes didn't end once, on 12-24, and the test's log told nothing but that."""
+    def communicate(self, input=None, timeout=None):
+        try:
+            return super().communicate(input, timeout)
+        except subprocess.TimeoutExpired as e:
+            if isinstance(self.args, list) and self.args[:1] == [BIN] and os.path.isdir(f"/proc/{self.pid}/task"):
+                print(where_it_waits(self.pid, e), file=sys.stderr, flush=True)
+            raise
+
+
+subprocess.Popen = Popen  # (`subprocess.run` starts its program with it too)
+
+
+def where_it_waits(pid, e):
+    """What program `pid`, which didn't end in time (`e`), printed so far, what each of its threads does, its connections, and whether the
+    nodes of this run still answer a query and a change: enough to tell whether it waits for a node, for a file or for itself."""
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError as why:
+            return f"({why.strerror})"
+    def link(path):
+        try:
+            return os.readlink(path)
+        except OSError:
+            return ""
+    said = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b or "")[-2000:]
+    out = [f"{e}\nit printed: {said(e.output)!r}\non stderr: {said(e.stderr)}"]
+    for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
+        at = f"/proc/{pid}/task/{t}"
+        out.append(f"thread {t} {read(at + '/comm')}: {read(at + '/stat').rpartition(')')[2].split()[:1]} {read(at + '/wchan')} syscall {read(at + '/syscall')}")
+    open_ = {link(f"/proc/{pid}/fd/{f}"): f for f in os.listdir(f"/proc/{pid}/fd")}
+    out += [f"open: {f} {name}" for name, f in open_.items()]
+    for row in read(f"/proc/{pid}/net/tcp").splitlines()[1:]:
+        c = row.split()
+        if f"socket:[{c[9]}]" in open_:
+            # (each address as its port alone: all are this machine's. State 01: connected, 08: the other side closed)
+            out.append(f"connection {open_[f'socket:[{c[9]}]']}: :{int(c[1].rpartition(':')[2], 16)} to :{int(c[2].rpartition(':')[2], 16)}, state {c[3]}, waiting to send and to be read {c[4]}")
+    for n in NODES:
+        if n.p.poll() is None:
+            # (a query, and a change that needs the lake's lock at its leader: which of the two still go through)
+            for ask in ("SELECT pid, state, query FROM pg_stat_activity", "CREATE OR REPLACE VIEW where_it_waits AS SELECT 1 AS one"):
+                try:
+                    answer = call(n.port, "POST", "/sql", ask.encode(), timeout=5)
+                except Exception as why:
+                    answer = f"no answer: {why}"
+                out.append(f"node :{n.port}, asked {ask}: {str(answer)[:1000]}")
+            out.append(f"node :{n.port}'s stderr: {read(n.log)[-1000:]}")
+    return "\n".join(out)
+
+
 LAKES, NODES, S3 = [], [], []  # what this run made: removed when it exits, unless --keep or PONDRA_KEEP=1
 
 
@@ -6700,7 +6754,7 @@ def changes():
     first, again = q("UPDATE acct SET bal = bal + 1000 WHERE id % 2 = 0", 1, job="bump-1"), q("UPDATE acct SET bal = bal + 1000 WHERE id % 2 = 0", 2, job="bump-1")
     for k, v in model.items():
         v[1] += 1000 if k % 2 == 0 else 0
-    cli = subprocess.run([BIN, "sql", "--dir", lake, "UPDATE acct SET bal = bal - 1000 WHERE id % 2 = 0"], capture_output=True, text=True, timeout=120)
+    cli = subprocess.run([BIN, "sql", "--dir", lake, "UPDATE acct SET bal = bal - 1000 WHERE id % 2 = 0"], capture_output=True, text=True, timeout=120, env={**os.environ, "PONDRA_TRACE_START": "1"})
     for k, v in model.items():
         v[1] -= 1000 if k % 2 == 0 else 0
     checks["a retried job changes rows once; `pondra sql` changes them through the leader"] = "duplicate" in again and "duplicate" not in first and cli.returncode == 0 \
@@ -6808,8 +6862,10 @@ def changes():
         rnd.choice([insert, update, reown, delete, merge])(rnd.randrange(3))
         if step % 4 == 3:
             under.append(until(lambda: q("SELECT owner, m, l, n FROM top ORDER BY owner", rnd.randrange(3)), tops(), 10) == tops())
+    insert(0)  # (the MERGE below needs a row that is there: the steps above may have deleted any)
+    one = next_id[0] - 1
     refused = [err("UPDATE rich SET bal = 0"), err("UPDATE acct SET _row_id = 1"),
-               err("MERGE INTO acct t USING (VALUES (1, 'x', 1.0), (1, 'y', 2.0)) AS s(id, owner, bal) ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal")]
+               err(f"MERGE INTO acct t USING (VALUES ({one}, 'x', 1.0), ({one}, 'y', 2.0)) AS s(id, owner, bal) ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal")]
     q("DROP MATERIALIZED VIEW top")
     checks["a change under a view keeping a max and a min goes through: the view == its query on every node, while tiering (M18a)"] = all(under)
     checks["refused: a view's table; a system column; a MERGE matching a row twice"] = \
@@ -42327,28 +42383,27 @@ def memorylake():
             print(f"memorylake: {name_}: {'OK' if good else 'FAIL'}")
 
 
-# About how long each section of `all` takes, in seconds, on CI's runner: the median over the five parts of ten green
-# runs of 2026-12-14, three of pull requests', six of the train's and one of main's (`all` prints each one's time as it
+# About how long each section of `all` takes, in seconds, on CI's runner: the median of the last five green runs of the
+# train on 2026-12-24 where it moved by 4 s or more, else of ten runs of 2026-12-14 (`all` prints each one's time as it
 # goes). `--shard K/N` deals the sections out by it, so CI runs the suite in parts side by side that end together. A
-# section not listed counts as 5 s. (Dealt by the table of 2026-12-04, whose sections since counted 5 s, among them
-# idle_cost's 120 and telemetry's 87, the parts took 441 to 830 s of sections, the fourth the longest in each of the ten;
-# each run's own times dealt by this one, 590 to 651.)
-SECS = {"memory": 240, "patterns": 172, "scale": 150, "idle_cost": 120, "doors": 114, "upkeep": 102, "matches": 92,
-        "sso": 89, "telemetry": 87, "stopped": 77, "guesses": 76, "hot": 72, "serverless": 72, "refreshed": 70,
-        "every_table": 61, "files_asked": 61, "waits": 59, "agents": 48, "kafkas": 47, "agent_branch": 46, "served": 43,
-        "guarded": 39, "answers_big": 38, "crash": 38, "kafka": 38, "outbox": 70, "functions": 36, "server": 36, "backpressure": 34,
-        "compacting": 34, "behind": 31, "copies": 31, "finals": 31, "users": 29, "pace": 26, "found": 24, "writes": 24,
-        "begin": 22, "flows": 21, "tails": 21, "fence": 20, "load": 20, "objects": 20, "history": 18, "live": 17,
-        "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 12,
-        "clusters": 12, "friendly": 12, "lateral": 12, "measures": 12, "rollups": 40, "publishing": 12, "columns": 11, "followers": 11,
-        "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 9, "outside": 9,
-        "temps": 9, "bykey": 8, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 7, "sequences": 7,
+# section not listed counts as 5 s. (The eight parts, dealt by the older table, took 416 to 480 s of sections; by this
+# one, 440 to 447.)
+SECS = {"memory": 240, "patterns": 185, "scale": 201, "idle_cost": 141, "doors": 186, "upkeep": 102, "matches": 99,
+        "sso": 89, "telemetry": 107, "stopped": 77, "guesses": 76, "hot": 72, "serverless": 72, "refreshed": 66,
+        "every_table": 65, "files_asked": 61, "waits": 59, "agents": 31, "kafkas": 51, "agent_branch": 41, "served": 43,
+        "guarded": 39, "answers_big": 55, "crash": 44, "kafka": 38, "outbox": 70, "functions": 36, "server": 36, "backpressure": 15,
+        "compacting": 38, "behind": 31, "copies": 31, "finals": 35, "users": 29, "pace": 26, "found": 24, "writes": 24,
+        "begin": 35, "flows": 21, "tails": 21, "fence": 10, "load": 20, "objects": 20, "history": 18, "live": 17,
+        "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 17,
+        "clusters": 8, "friendly": 12, "lateral": 17, "measures": 12, "rollups": 34, "publishing": 12, "columns": 11, "followers": 11,
+        "sessions": 11, "alter": 10, "files": 10, "procedures": 10, "safety": 10, "catalogs": 17, "outside": 14,
+        "temps": 9, "bykey": 13, "cursors": 8, "dedup": 8, "loads": 8, "pkey": 7, "schemas": 11, "sequences": 7,
         "sso_flow": 7, "sso_pg": 7, "windows": 7, "dialects": 6, "find": 6, "recursive": 6, "unique_doors": 6,
         "attached": 5, "clouds": 5, "ddlgaps": 5, "guard": 5, "learn": 5, "memorylake": 5, "plans": 5, "rejects": 5,
-        "scripts": 5, "tiering": 5, "upserts": 5, "use_path": 5, "across": 4, "changes": 4, "fills_big": 4,
+        "scripts": 5, "tiering": 15, "upserts": 5, "use_path": 5, "across": 4, "changes": 4, "fills_big": 4,
         "finishes": 4, "first": 4, "ids": 4, "jsons": 4, "minmax": 4, "registry": 4, "upsert": 4, "bi": 3, "inets": 3,
-        "insert": 3, "own_iceberg": 3, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2,
-        "external": 2, "fdw": 2, "fkeys": 45, "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2,
+        "insert": 3, "own_iceberg": 33, "reached": 3, "sums": 3, "adopted": 2, "answers": 2, "asof": 2, "constraints": 2,
+        "external": 2, "fdw": 2, "fkeys": 41, "filecols": 2, "formats": 2, "jsonedits": 2, "kept": 2, "layouts": 2, "max_memory": 2,
         "planned": 2, "read_only": 2, "renames": 2, "returning": 2, "sealed": 2, "sparksql": 2, "streams": 2,
         "table_checks": 2, "bytea": 1, "colnames": 1, "connections": 1, "deal": 1, "described": 1, "diffs": 1,
         "duckdb_forms": 1, "enums": 1, "facts": 1, "flight": 1, "jsonfns": 1, "max_rows": 1, "measure_checks": 1,

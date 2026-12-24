@@ -70,16 +70,16 @@ pub fn is_template(f: &str) -> bool {
 
 /// to_char(timestamp, template), as Postgres 16 formats it. `zone` is asked by the patterns that write one (OF, TZH, TZM,
 /// TZ): how many seconds east of UTC the clock `t` was read on is, and its name (`EST`; none for a time with no zone).
-pub fn to_char(t: NaiveDateTime, template: &str, zone: &dyn Fn() -> (i32, String)) -> Result<String, String> { written(template, |p| render::pattern(&t, p, zone)) }
+pub fn to_char(t: NaiveDateTime, template: &Template, zone: &dyn Fn() -> (i32, String)) -> Result<String, String> { written(template, |p| render::pattern(&t, p, zone)) }
 
 /// to_char(interval, template), and a time of day's: the length's own fields (a hundred hours are HH24's `100`), each with its
 /// own sign. A pattern that needs a calendar (a month's or a day's name, a zone, an era, an ISO week) is refused.
-pub fn span_to_char(s: Span, template: &str) -> Result<String, String> { written(template, |p| render::span(s, p)) }
+pub fn span_to_char(s: Span, template: &Template) -> Result<String, String> { written(template, |p| render::span(s, p)) }
 
 /// A template with each of its patterns as `pattern` writes it.
-fn written(template: &str, pattern: impl Fn(&Pat) -> Result<String, String>) -> Result<String, String> {
+fn written(template: &Template, pattern: impl Fn(&Pat) -> Result<String, String>) -> Result<String, String> {
     let mut out = String::new();
-    for piece in &tokenize(template).pieces {
+    for piece in &template.pieces {
         match piece {
             Piece::Text(c) => out.push(*c),
             Piece::Pat(p) => out.push_str(&pattern(p)?),
@@ -104,20 +104,16 @@ pub fn offset_text(east: i32, fm: bool) -> String {
 
 /// to_timestamp(text, template): the timestamp Postgres 16 reads. Fields missing
 /// default as the server does: year 1 BC, month 1, day 1, time 00:00:00.
-pub fn to_timestamp(s: &str, template: &str) -> Result<NaiveDateTime, String> {
-    parse::timestamp(s, &tokenize(template))
-}
+pub fn to_timestamp(s: &str, template: &Template) -> Result<NaiveDateTime, String> { parse::timestamp(s, template) }
 
 /// to_date(text, template): the date Postgres 16 reads (any time fields are read and dropped).
-pub fn to_date(s: &str, template: &str) -> Result<NaiveDate, String> {
-    parse::date(s, &tokenize(template))
-}
+pub fn to_date(s: &str, template: &Template) -> Result<NaiveDate, String> { parse::date(s, template) }
 
-/// A template split into literal characters and patterns.
-pub(crate) struct Template {
+/// A template split into literal characters and patterns, as `Template::read` reads it.
+pub struct Template {
     /// FX at the start: punctuation and digit counts must match exactly.
-    pub fx: bool,
-    pub pieces: Vec<Piece>,
+    pub(crate) fx: bool,
+    pub(crate) pieces: Vec<Piece>,
 }
 
 /// One piece of a template.
@@ -144,34 +140,36 @@ pub(crate) enum Suffix {
     Lower,
 }
 
-/// Reads a template: FX, FM and TM are modifiers, `"..."` is literal text, the
-/// longest keyword at each place is a pattern, and anything else is a literal.
-fn tokenize(template: &str) -> Template {
-    let cs: Vec<char> = template.chars().collect();
-    let fx = modifier_at(&cs, 0, "FX");
-    let mut i = if fx { 2 } else { 0 };
-    let mut pieces = Vec::new();
-    let mut fm = false;
-    while i < cs.len() {
-        if cs[i] == '"' {
-            i = quoted(&cs, i, &mut pieces);
-        } else if modifier_at(&cs, i, "FM") {
-            fm = true;
-            i += 2;
-        } else if modifier_at(&cs, i, "TM") {
-            // TM asks for translated names; the server's C locale prints the English ones.
-            i += 2;
-        } else if let Some(kw) = keyword_at(&cs, i) {
-            i += kw.chars().count();
-            let suffix = suffix_at(&cs, &mut i);
-            pieces.push(Piece::Pat(Pat { kw, fm, suffix }));
-            fm = false;
-        } else {
-            pieces.push(Piece::Text(cs[i]));
-            i += 1;
+impl Template {
+    /// Reads a template: FX, FM and TM are modifiers, `"..."` is literal text, the
+    /// longest keyword at each place is a pattern, and anything else is a literal.
+    pub fn read(template: &str) -> Template {
+        let cs: Vec<char> = template.chars().collect();
+        let fx = modifier_at(&cs, 0, "FX");
+        let mut i = if fx { 2 } else { 0 };
+        let mut pieces = Vec::new();
+        let mut fm = false;
+        while i < cs.len() {
+            if cs[i] == '"' {
+                i = quoted(&cs, i, &mut pieces);
+            } else if modifier_at(&cs, i, "FM") {
+                fm = true;
+                i += 2;
+            } else if modifier_at(&cs, i, "TM") {
+                // TM asks for translated names; the server's C locale prints the English ones.
+                i += 2;
+            } else if let Some(kw) = keyword_at(&cs, i) {
+                i += kw.chars().count();
+                let suffix = suffix_at(&cs, &mut i);
+                pieces.push(Piece::Pat(Pat { kw, fm, suffix }));
+                fm = false;
+            } else {
+                pieces.push(Piece::Text(cs[i]));
+                i += 1;
+            }
         }
+        Template { fx, pieces }
     }
-    Template { fx, pieces }
 }
 
 /// Literal text in double quotes starting at `start`; a backslash takes the next
@@ -276,17 +274,40 @@ mod postgres16 {
     fn templates_answer_as_postgres_16_does() {
         let all = cases("templates");
         assert_eq!(all.len(), 2_000);
+        let mut quick = 0;
         let differ: Vec<String> = all.iter().filter_map(|c| {
             let (input, template, want) = (c[1].as_str().unwrap(), c[2].as_str().unwrap(), c[3].as_str());
+            let read = super::Template::read(template);
             let ours = match c[0].as_str().unwrap() {
-                "to_char" => super::to_char(stamp(input), template, &|| (0, String::new())),
-                "to_timestamp" => super::to_timestamp(input, template).map(stamp_text),
-                "to_date" => super::to_date(input, template).map(date_text),
+                "to_char" => super::to_char(stamp(input), &read, &|| (0, String::new())),
+                "to_timestamp" => super::to_timestamp(input, &read).map(stamp_text),
+                "to_date" => super::to_date(input, &read).map(date_text),
                 other => panic!("no such case kind: {other}"),
             };
+            quick += usize::from(quickly(c, &read, want));
             differs(c, want, ours)
         }).collect();
         report("template", differ, all.len());
+        assert!(quick > 100, "{quick} cases of formats of digits and plain text");
+    }
+
+    /// Whether `moment_format` writes or reads a case itself: its answer is the server's too.
+    fn quickly(case: &[Value], template: &super::Template, want: Option<&str>) -> bool {
+        use datafusion::arrow::array::{Array, ArrayRef, AsArray, TimestampMicrosecondArray};
+        let Some(format) = crate::moment_format::Format::template(template) else { return false };
+        let (kind, input) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
+        if kind == "to_char" {
+            let at: ArrayRef = std::sync::Arc::new(TimestampMicrosecondArray::from(vec![stamp(input).and_utc().timestamp_micros()]));
+            let text = format.write(&at, &|_| Ok("its own".into())).unwrap().unwrap();
+            let text = text.as_string::<i32>().value(0);
+            assert!(text == "its own" || Some(text) == want, "{case:?}: Postgres 16 {want:?}, ours {text}");
+            return text != "its own";
+        }
+        let Some(at) = format.reads().then(|| format.read(input)).flatten() else { return false };
+        let at = chrono::DateTime::from_timestamp_micros(at).unwrap().naive_utc();
+        let text = if kind == "to_date" { date_text(at.date()) } else { stamp_text(at) };
+        assert_eq!(Some(text.as_str()), want, "{case:?}");
+        true
     }
 
     /// The patterns that write a zone, on clocks away from UTC (Postgres 16.15's, `SET TIME ZONE` to a zone of each offset).
@@ -298,7 +319,7 @@ mod postgres16 {
             (-9_000, "NDT", "-02:30 -2:30 -02:30 NDT ndt"),
             (19_800, "+05:30", "+05:30 +5:30 +05:30 +05:30 +05:30"),
         ] {
-            let ours = super::to_char(stamp("2024-07-01 00:00:00"), "OF FMOF TZH:TZM TZ tz", &|| (east, name.to_string()));
+            let ours = super::to_char(stamp("2024-07-01 00:00:00"), &super::Template::read("OF FMOF TZH:TZM TZ tz"), &|| (east, name.to_string()));
             assert_eq!(ours.as_deref(), Ok(want));
         }
     }

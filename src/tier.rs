@@ -242,8 +242,12 @@ impl Fold {
         }
         let rows = self.files.iter().map(|f| f.rows).sum();
         meta.files.extend(self.files);
-        // (its rows may be older than those a bulk write put there meanwhile: on from that one, never back, `TableMeta::rows_at`)
-        (meta.tiered, meta.rows_at) = (self.upto, self.upto.max(meta.rows_at + 1));
+        meta.tiered = self.upto;
+        // (its rows may be older than those a bulk write put there meanwhile: `rows_at` never goes back, nor past the lake's commits)
+        match self.upto > meta.rows_at {
+            true => meta.rows_at = self.upto,
+            false => meta.folded_late = self.upto,
+        }
         // (Counted off before the commit is awaited: a round that fails on another table drops this
         // future while it waits, the commit lands all the same, and a count taken off after it was
         // never taken off, so the log looked forever undrained. Fewer counted is only a gauge's lag.)
@@ -281,6 +285,13 @@ pub async fn all_to_files(lake: &Lake, table: &str, upto: u64, nodes: &[String],
         while !tier_table(lake, t, upto, nodes, me, None).await?.1 {}
     }
     Ok(())
+}
+
+/// `rows`, each batch worked out with the memory of the node's own work (`machine::own_work`), where the files they go to are made.
+fn own_rows(mut rows: SendableRecordBatchStream) -> SendableRecordBatchStream {
+    let schema = rows.schema();
+    let next = futures::stream::poll_fn(move |cx| crate::machine::own_work(usize::MAX, || rows.poll_next_unpin(cx)));
+    Box::pin(RecordBatchStreamAdapter::new(schema, next))
 }
 
 /// Keep a table's file count down, once its new rows are committed (so fresh rows never wait
@@ -494,8 +505,11 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
     if groups.is_empty() {
         return Ok(None);
     }
-    let jobs = groups.iter().map(|g| Job::new(table, meta, Kind::Merge { files: g.clone() })).collect();
-    let came = crate::pace::slice(&lake.node, "merge", deal(lake, jobs, nodes, me)).await?;
+    let jobs: Vec<Job> = groups.iter().map(|g| Job::new(table, meta, Kind::Merge { files: g.clone() })).collect();
+    // (one after another on a node, each with the row group it reads and the one it writes, unless its caller or the table's
+    // writes wait for them: nobody waits for a round's, and beside a load two held an eighth of its memory, ADR-117)
+    let a_node = if now_anyway || checking || behind(small.len(), generations) { usize::MAX } else { 1 };
+    let came = crate::pace::slice(&lake.node, "merge", deal_in_turn(lake, jobs, nodes, me, a_node)).await?;
     Ok(Some(Swap { gone: groups.concat(), came, history: vec![], shape, shadows: was }))
 }
 
@@ -873,7 +887,8 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
 /// table is still whole (`past_from`). The newest purge every reader has passed, and those after it,
 /// are kept. Whether anything changed.
 fn settle(meta: &mut TableMeta, dmeta: &mut TableMeta, now: u64, retain_ms: u64) -> bool {
-    let Some(i) = meta.purges.iter().rposition(|p| now - p.1 >= retain_ms) else { return false };
+    // (a purge of a leader whose clock was ahead of this one's is as new as can be, not as old)
+    let Some(i) = meta.purges.iter().rposition(|p| now.saturating_sub(p.1) >= retain_ms) else { return false };
     let settled = meta.purges[i].0 as i64;
     let kept = now.saturating_sub(meta.retention_secs.map_or(crate::ddl::KEEP_MS, |s| s * 1000)) as i64 * 1000;
     use crate::bounds::Ranged;
@@ -1187,11 +1202,16 @@ enum Kind {
 /// on), a disk the lake had filled filled again with the files of the rounds that failed on it.
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
 fn deal<'a>(lake: &'a Lake, jobs: Vec<Job>, nodes: &'a [String], me: &'a str) -> futures::future::BoxFuture<'a, Result<Vec<DataFile>>> {
-    Box::pin(deal_body(lake, jobs, nodes, me))
+    deal_in_turn(lake, jobs, nodes, me, usize::MAX)
+}
+
+/// `deal`, with at most `a_node` of the jobs on a node at once.
+fn deal_in_turn<'a>(lake: &'a Lake, jobs: Vec<Job>, nodes: &'a [String], me: &'a str, a_node: usize) -> futures::future::BoxFuture<'a, Result<Vec<DataFile>>> {
+    Box::pin(deal_body(lake, jobs, nodes, me, a_node))
 }
 
 /// `deal`'s body, as its box polls it.
-async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> Result<Vec<DataFile>> {
+async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str, a_node: usize) -> Result<Vec<DataFile>> {
     let rounds = lake.state::<Rounds>()?;
     // (a `Positions` job hands its files back with a delete file more: never theirs to delete)
     let given: std::collections::HashSet<String> = jobs.iter().flat_map(|j| match &j.kind {
@@ -1211,7 +1231,9 @@ async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str) -> R
             run_job(lake, job, &crate::auth::Principal::node().scope).await // (the node's own work: a tiering round's)
         }
     });
-    let (written, failed): (Vec<_>, Vec<_>) = futures::future::join_all(runs).await.into_iter().partition(|r| r.is_ok());
+    // (any `nodes.len()` jobs in a row are on as many nodes)
+    let ran: Vec<Result<Vec<DataFile>>> = futures::stream::iter(runs).buffered(nodes.len().saturating_mul(a_node)).collect().await;
+    let (written, failed): (Vec<_>, Vec<_>) = ran.into_iter().partition(|r| r.is_ok());
     let written: Vec<DataFile> = written.into_iter().flat_map(Result::unwrap).collect();
     if let Some(Err(e)) = failed.into_iter().next() {
         delete_all(lake, written.iter().flat_map(paths).filter(|p| !given.contains(p)).collect()).await;
@@ -1400,7 +1422,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
             // (files split by an earlier spec are split again by the table's own as they merge: ALTER TABLE … SET
             // (partition_by = …) moves the small ones over this way, and the others prune by their own spec)
             let respec = spec != meta.spec;
-            let mut merged = write_stream(lake, &table, rows, 4_000_000, &keys, meta.partition.as_deref().filter(|_| respec)).await?;
+            let mut merged = write_stream(lake, &table, own_rows(rows), 4_000_000, &keys, meta.partition.as_deref().filter(|_| respec)).await?;
             merged.iter_mut().for_each(|f| match respec {
                 true => (f.ord, f.spec) = (ord, meta.spec),
                 false => (f.ord, f.part, f.spec) = (ord, part.clone(), spec),
@@ -2366,7 +2388,9 @@ impl Encoding {
         Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, sending: None })
     }
 
-    fn write(&mut self, b: &RecordBatch) -> Result<()> {
+    fn write(&mut self, b: &RecordBatch) -> Result<()> { crate::machine::own_work(self.bytes().max(crate::answer::size(b)), || self.add(b)) }
+
+    fn add(&mut self, b: &RecordBatch) -> Result<()> {
         self.seen.add(b)?;
         if let Some(sketches) = &mut self.sketches {
             sketches.add(b);
@@ -2403,7 +2427,7 @@ impl Encoding {
     /// The file's bytes, finished, and its entry but for where it goes: its ranges typed in a lake of format 8 (`typed`).
     fn finish(self, typed: bool) -> Result<(Vec<u8>, DataFile)> {
         let Encoding { w, rows, sys, mut seen, sketches, format, .. } = self;
-        let done = w.finish()?; // (its statistics: the file's min and max, as its format kept them, without a second pass)
+        let done = crate::machine::own_work(w.bytes(), || w.finish())?; // (its statistics: the file's min and max, as its format kept them, without a second pass)
         let ((stats, bounds), nulls, sketch) = (crate::bounds::kept(&seen.ranges(done.stats.as_ref()), typed), Some(seen.nulls()), sketches.map(|s| s.done()).unwrap_or_default());
         let (bytes, sizes) = (done.bytes.len() as u64, done.stats.sizes());
         let buf = done.bytes;
@@ -2777,6 +2801,17 @@ mod tests {
         assert_eq!([(300, 40, 1), (4_000_000, mb(150), 1), (5_900_000, mb(200), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 1, 1]);
         assert_eq!([(8_000_000, mb(300), 1), (10_000_000, mb(400), 1), (16_000_000, mb(600), 1)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [2, 3, 4]);
         assert_eq!([(300, 40, 3), (1_000_000, mb(12), 3), (4_000_000, mb(150), 3), (24_000_000, mb(900), 3)].map(|(rows, bytes, nodes)| super::fold_files(rows, bytes, nodes)), [1, 2, 3, 6]);
+    }
+
+    /// A purge a leader wrote by a clock ahead of its successor's isn't settled at once: `now - when` below zero is no age at all.
+    #[test]
+    fn a_purge_from_a_clock_ahead_of_this_leaders_is_new() {
+        let (mut t, mut dead) = (super::TableMeta::default(), super::TableMeta::default());
+        t.purges.extend([(5, 1_000), (9, 100_000)]);
+        assert!(!super::settle(&mut t, &mut dead, 99_000, 50_000), "nothing of it is to go yet");
+        assert_eq!(t.purges, [(5, 1_000), (9, 100_000)]);
+        assert!(super::settle(&mut t, &mut dead, 150_000, 50_000), "50 s on, every reader has passed it");
+        assert_eq!(t.purges, [(9, 100_000)]);
     }
 
     /// A history merge leaves out the versions whose next came before the past it keeps (`Kind::History`).
@@ -3440,6 +3475,14 @@ mod tests {
         let after = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
         assert!(after.files.len() < 16 && after.files.iter().map(|f| f.rows).sum::<u64>() == 46, "{:?}", after.files.iter().map(|f| f.rows).collect::<Vec<_>>());
         assert!(lake.node.pacer.times().iter().any(|(k, ran, _)| *k == "merge" && *ran > 0.0), "the merges' time is counted");
+        // (two merges of a round, one after the other as beside a load, or at once: each its own files' rows, in the jobs' order)
+        let meta = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
+        let (one, rest) = meta.files.split_at(1);
+        for a_node in [1, usize::MAX] {
+            let jobs = [rest, one].map(|files| Job::new("t", &meta, Kind::Merge { files: files.to_vec() }));
+            let came = deal_in_turn(&lake, jobs.into(), &me, "me", a_node).await?;
+            assert_eq!(came.iter().map(|f| f.rows).collect::<Vec<_>>(), [rest, one].map(|files| files.iter().map(|f| f.rows).sum::<u64>()), "{a_node} at once");
+        }
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

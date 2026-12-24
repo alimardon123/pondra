@@ -173,6 +173,20 @@ Measured with 2 million keys on one 2-vCPU machine, with the load generator on t
 | On a read-only node, local disk | 0.14 ms | 35,600 a second (p99 6.4 ms) |
 | On a read-only node, Cloudflare R2 (500,000 keys) | 0.14 ms | 31,800 a second (p99 4.0 ms) |
 
+## Find rows by another column
+
+An application's other question is for a parent's rows: a customer's orders, a post's comments. There is no index to make for
+it. While the table's columns are held in memory, which a query of them does by itself, a condition on any stored column is answered
+from there and skips planning too:
+
+```sql
+SELECT id, name FROM users WHERE plan = 'team' ORDER BY id DESC LIMIT 10;
+SELECT count(*) FROM users WHERE plan = 'team';
+```
+
+It takes `=`, `IN`, `= ANY` and `IS [NOT] NULL` joined by `AND`, an `ORDER BY` of stored columns, `LIMIT` and `OFFSET`, up to 2,000
+rows found. Anything else is planned as any query is, with the same answer.
+
 ## Add up numbers: merge tables
 
 Give a keyed table's columns `MERGE` and the rows for a key combine instead of replacing each

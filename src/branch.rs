@@ -786,7 +786,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 match m.data {
                     true => listed(&mut meta, &id),
                     false => {
-                        (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at) = (vec![], vec![], None, end, vec![], false, Default::default(), 0);
+                        (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at, meta.folded_late) = (vec![], vec![], None, end, vec![], false, Default::default(), 0, 0);
                         meta.past_from = (!crate::tier::upsert(&meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
                     }
                 }
