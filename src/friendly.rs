@@ -6988,6 +6988,7 @@ mod tests {
         assert!(fires("friendly.between", "SELECT 2 BETWEEN SYMMETRIC 3 AND 1"));
         // (a long text is read in its shape, its strings' contents out of it: a bulk INSERT's strings fire nothing, as a short one's do not)
         let long = format!("INSERT INTO t VALUES ('{}', 'a@b', '|/', 'x BETWEEN SYMMETRIC 1 AND 2')", "x ".repeat(crate::text::SHAPED));
-        assert!(!fires("friendly.roots", &long) && !fires("friendly.between", &long), "a bulk INSERT's strings fire nothing");
+        // (in a statement's context, which keeps the shape: an unchecked build makes none outside one)
+        crate::context::sync_scope(|| assert!(!fires("friendly.roots", &long) && !fires("friendly.between", &long), "a bulk INSERT's strings fire nothing"));
     }
 }
