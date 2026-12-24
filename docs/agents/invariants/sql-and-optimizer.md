@@ -328,7 +328,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
    (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
    windows' spill disk (423). `cargo test --lib windows_by_batch::`, `tests/forms/window_frames.slt`, harness `max_memory`
-577. **A window function that reads whole groups answers many of them in one call, each as it would alone** (`windows_whole.rs`).
+580. **A window function that reads whole groups answers many of them in one call, each as it would alone** (`windows_whole.rs`).
    MATCH_RECOGNIZE's functions and `ntile` are `InGroups`: `Groups::answer` gets the arguments' columns over some groups, where
    each group starts, and where to cut the answer, and must keep nothing of one group for the next (a budget, a match's number, a
    row counted from the group's start). A window all of whose functions are such runs as `ByGroups`, which holds no rows but
