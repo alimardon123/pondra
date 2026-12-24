@@ -28,7 +28,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, o: Options, scope: &crat
     crate::once::final_options(&o, "each match once, when it's decided")?;
     let written = format!("{}\nEMIT FINAL", sql.trim_end());
     if let Some(v) = lake.cat.get::<View>(&crate::views::view_key(name)).await? {
-        ensure!(v.matches.as_ref().is_some_and(|m| (m.lateness_secs, m.idle_secs) == (o.lateness_secs, o.idle_secs)) && v.query() == written, "view {name} already exists, with other SQL or options");
+        ensure!(v.matches.as_ref().is_some_and(|m| (m.lateness_secs, m.idle_secs) == (o.lateness_secs, o.idle_secs)) && crate::headings::same(v.query().trim_end_matches("\nEMIT FINAL"), sql.trim_end()), "view {name} already exists, with other SQL or options");
         return Ok(()); // (asked again as it is: a notebook cell run twice)
     }
     ensure!(lake.cat.get::<TableMeta>(&table_key(name)).await?.is_none(), "table {name} already exists");

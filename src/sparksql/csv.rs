@@ -357,10 +357,11 @@ impl SparkCastText {
 }
 
 /// Whether a type is one Spark's cast writes as text of its own (`SparkCastText`): bytes, which it reads as UTF-8 (Pondra's
-/// cast writes their hex), an interval, or a struct, an array or a map that `unwritable` takes.
+/// cast writes their hex), a date or a timestamp, whose far years are Java's, an interval, or a struct, an array or a map that
+/// `unwritable` takes.
 fn own_text(t: &DataType) -> bool {
     use DataType::*;
-    matches!(t, Struct(_) | List(_) | Map(..) | Interval(IntervalUnit::MonthDayNano) | Binary | LargeBinary | BinaryView) && unwritable(t, true).is_none()
+    matches!(t, Struct(_) | List(_) | Map(..) | Interval(IntervalUnit::MonthDayNano) | Binary | LargeBinary | BinaryView | Date32 | Timestamp(_, None)) && unwritable(t, true).is_none()
 }
 
 impl ScalarUDFImpl for SparkCastText {
@@ -388,6 +389,9 @@ impl ScalarUDFImpl for SparkCastText {
         let x = args.args[0].to_array(n)?;
         if !own_text(x.data_type()) {
             return Ok(ColumnarValue::Array(x));
+        }
+        if let Some(moments) = crate::moment_text::sparks(&x)? {
+            return Ok(ColumnarValue::Array(moments));
         }
         // (a timestamp inside as Spark's cast writes it: Java's pattern read as the `timestampFormat` option is)
         let pattern = crate::dialect_fns::java_format("yyyy-MM-dd HH:mm:ss").map_err(|e| datafusion::common::DataFusionError::Internal(e.to_string()))?;

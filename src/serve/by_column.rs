@@ -129,7 +129,7 @@ fn within(least: &ScalarValue, most: &ScalarValue, values: &ArrayRef, v: usize) 
 }
 
 /// The columns `names` of `whole`, each once. None: one that `whole` doesn't have.
-fn columns<'a>(whole: &Schema, names: impl Iterator<Item = &'a str>) -> Option<SchemaRef> {
+pub(super) fn columns<'a>(whole: &Schema, names: impl Iterator<Item = &'a str>) -> Option<SchemaRef> {
     let mut fields = vec![];
     for name in names {
         let field = whole.field_with_name(name).ok()?;
@@ -203,15 +203,15 @@ const LONGEST: u32 = 64;
 
 impl Rest {
     /// Is this asking one of those? It is counted then.
-    fn asleep(&self) -> bool { self.left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() }
+    pub(super) fn asleep(&self) -> bool { self.left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() }
 
-    fn sleep(&self) {
+    pub(super) fn sleep(&self) {
         let next = (self.last.load(Relaxed) * 2).clamp(1, LONGEST);
         self.last.store(next, Relaxed);
         self.left.store(next, Relaxed);
     }
 
-    fn wake(&self) { self.last.store(0, Relaxed) }
+    pub(super) fn wake(&self) { self.last.store(0, Relaxed) }
 }
 
 /// The rows that meet the checks, whatever newer row of their key there may be: as batches of the columns read, where each

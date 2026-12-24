@@ -200,6 +200,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    goes up with a commit and down with a fold, and nobody folds what a table dropped with PURGE, or a view dropped or made again,
    left in the log. So each round's look counts the tables there are, and what a commit adds meanwhile stays.
    `cargo test --lib rows_of_a_dropped_table`, `a_look_at_the_log_sets`
+583. **A keyed table's files are merged by key, and the merge checks their order** (`tier::keyed_files`, `by_key::parted`, ADR-123). Each file
+   is read as it stands, sorted by key, and rows of one key come oldest file first; of each key the last row stays, and the others go to
+   the table's history. A row is decided once the next one is known, across batches too. Keys compare as SQL compares them
+   (`sql_order::order_key`), and a key after a greater one, or a key's rows not in their places' order, is an error (`OutOfOrder`): the
+   rows are sorted instead, so no file's order is trusted, only used. Both files are put once both are whole.
+   `cargo test --lib by_key::`, `a_merge_of_sorted_files`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
    what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
    that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they

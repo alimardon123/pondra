@@ -1520,7 +1520,7 @@ const t1 = performance.now();
 const series = await ask('generate_series of 10M rows', 'POST', '/sql?format=csv', undefined,
   'SELECT count(*), sum(x) FROM generate_series(1, 10000000) t(x)');
 const series_10m_ms = Number((performance.now() - t1).toFixed(1));
-if (series) judge('generate_series of 10M rows', series, { status: 200, sqlstate: null, out: 'count(*),sum(t.x)\n10000000,50000005000000\n' });
+if (series) judge('generate_series of 10M rows', series, { status: 200, sqlstate: null, out: 'count(*),sum(x)\n10000000,50000005000000\n' });
 
 // A web server over a folder, as a bucket's public address is: files by their bytes (GET, HEAD, a Range), and nothing
 // listed (a folder, a path ending in `/`, a name not there: 404). It counts the requests it answers, and the CORS
