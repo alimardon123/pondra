@@ -944,3 +944,33 @@ abc abc
 
 statement ok
 DROP TABLE cut_t
+
+# A USING's now() is one moment for every row, its random() a new one for each, a key's too.
+statement ok
+CREATE TABLE told (k INT PRIMARY KEY, s TEXT)
+
+statement ok
+INSERT INTO told VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+ALTER TABLE told ALTER COLUMN s TYPE TIMESTAMPTZ USING now()
+
+statement ok
+ALTER TABLE told ALTER COLUMN k TYPE DOUBLE PRECISION USING k + random() / 2
+
+query III
+SELECT count(*), count(DISTINCT s), count(DISTINCT k - floor(k)) FROM told
+----
+3 1 3
+
+# Rows whose new keys come out alike refuse the ALTER, and the rows stay.
+statement error [23505]
+ALTER TABLE told ALTER COLUMN k TYPE INT USING floor(random())::int
+
+query I
+SELECT count(*) FROM told
+----
+3
+
+statement ok
+DROP TABLE told
