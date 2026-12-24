@@ -283,7 +283,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    whole values and deletes only (a merge is refused). A put that answered an error may have landed all the same, so no snapshot is written until a later file lands (`Put::sure`).
    One is due once 32 log files came since the last (3 s after the last try at the soonest, and five times what it took), a minute after the last while the catalog changes, and at a clean stop; it has a loop of
    its own (`node.rs`). Its mark is a file that holds a commit, which the next one-off writer goes on from (562): where the log ends with the store's own fence, the last commit's record is written once more first, and a
-   leader whose log has a file since its last snapshot takes one though no commit came (ADR-112). A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
+   leader whose log has a file since its last snapshot takes one though no commit came (ADR-113). A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
    log at once (`kv::slate::log_files`), then reads the newest and the WAL files after its mark (`log_after`) side by side, and lays their changes over it. With no snapshot listed it lays the whole log
    over nothing, if that starts at file 1 (the first writer's fence, which the collector never takes).
    The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered

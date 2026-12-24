@@ -1,4 +1,4 @@
-# ADR-112: the log's fold, seldom, quick, and a quick write after it
+# ADR-113: the log's fold, seldom, quick, and a quick write after it
 
 **Date:** 2026-12-24 · **Status:** accepted, built and measured · **Builds on:** ADR-094 (a one-off writer adds to the log), ADR-096 (every leader starts on the
 log alone), ADR-111 (a snapshot under load)

@@ -30,7 +30,7 @@ use std::time::Duration;
 const LET_GO: &str = "the catalog's state is let go, and its store is not open";
 
 /// Every this many of the log's files, a writer on the log opens the whole store (`Kv::crowded`), which folds them in: so a whole open replays
-/// a few hundred files at most, read ahead of it (`slate::WholeWal`), and no read lists many more (ADR-112).
+/// a few hundred files at most, read ahead of it (`slate::WholeWal`), and no read lists many more (ADR-113).
 pub(crate) const FOLD: u64 = 256;
 
 /// Or once it wrote this many bytes of them: a server's log of big commits is held in memory until then, and replayed after a crash.
