@@ -158,7 +158,15 @@ fn texts_of(a: &ArrayRef, other: &dyn Fn(usize) -> Result<String>, write: Writes
 }
 
 /// The two digits of `n`, below 100.
-pub(crate) fn pair(out: &mut Vec<u8>, n: i64) { out.extend_from_slice(&[b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]); }
+pub(crate) fn pair(out: &mut Vec<u8>, n: i64) { out.extend_from_slice(&two(n)); }
+
+fn two(n: i64) -> [u8; 2] { [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8] }
+
+/// Three numbers below 100 with a mark between them: a time, and a day after its century.
+fn three(a: i64, b: i64, c: i64, mark: u8) -> [u8; 8] {
+    let ([a, d], [b, e], [c, f]) = (two(a), two(b), two(c));
+    [a, d, mark, b, e, mark, c, f]
+}
 
 /// Whose the text of a year past 9999, or before 1, is.
 #[derive(Clone, Copy)]
@@ -188,11 +196,7 @@ fn dated(out: &mut Vec<u8>, days: i64, years: Years, rest: impl FnOnce(&mut Vec<
         out.extend_from_slice((counted / 10_000).to_string().as_bytes());
     }
     pair(out, counted / 100 % 100);
-    pair(out, counted % 100);
-    out.push(b'-');
-    pair(out, month);
-    out.push(b'-');
-    pair(out, day);
+    out.extend_from_slice(&three(counted % 100, month, day, b'-'));
     rest(out);
     if year < 1 && matches!(years, Years::Postgres) {
         out.extend_from_slice(b" BC");
@@ -214,11 +218,7 @@ fn clocked(out: &mut Vec<u8>, seconds: i64, fraction: (i64, usize), between: cha
 
 /// `03:04:05.5` for the time `second` seconds after midnight and a `fraction`.
 fn clock(out: &mut Vec<u8>, second: i64, (fraction, places): (i64, usize)) {
-    pair(out, second / 3600);
-    out.push(b':');
-    pair(out, second / 60 % 60);
-    out.push(b':');
-    pair(out, second % 60);
+    out.extend_from_slice(&three(second / 3600, second / 60 % 60, second % 60, b':'));
     fractional(out, fraction, places);
 }
 
