@@ -31,7 +31,7 @@ query ITTTT
 SELECT id % 3 AS k, arg_max(s, f * 100000000 + id), arg_min(s, o), first_value(d ORDER BY m DESC, id), last_value(s ORDER BY f, d, id) FILTER (WHERE id < 100) FROM fv GROUP BY k ORDER BY k
 ----
 0 xxxxxxxxxxxxxxx59745 12900 2024-03-06 xxxxxxxxxxxxxxxxxxxxxxxx24
-1 xxxxxxxxxxxxxxxxxxx59209 xxxxxxxxxxxxxxxxxxxxxxxxxxxxx58198 2025-06-18 xxxxxxxxxxxxx73
+1 xxxxxxxxxxxxxxxxxxx59209 xxxxxxxxxxxxxxxxxxxxxxxxxxxx58198 2025-06-18 xxxxxxxxxxxxx73
 2 xxxxxxxx58478 xxxxxxxxxxxxxxxxxxxxxxxxxxxxx35549 2024-10-23 xxxxxxxxxxxxxxxxxxxxxxx23
 
 query IT
