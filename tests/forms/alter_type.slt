@@ -964,7 +964,7 @@ SELECT count(*), count(DISTINCT s), count(DISTINCT k - floor(k)) FROM told
 3 1 3
 
 # Rows whose new keys come out alike refuse the ALTER, and the rows stay.
-statement error [23505]
+statement error 23505
 ALTER TABLE told ALTER COLUMN k TYPE INT USING floor(random())::int
 
 query I
