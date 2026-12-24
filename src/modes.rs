@@ -188,6 +188,7 @@ impl Met {
         self.firsts_size = 0;
         let values = match self.firsts.as_mut().map(taken) {
             Some(firsts) if !firsts.is_empty() => concat(&firsts.iter().map(|f| f.as_ref()).collect::<Vec<_>>())?,
+            _ if keys.is_empty() => new_empty_array(self.field.data_type()), // (its keys may be of a type none of its values is read from)
             _ if keys.data_type() == self.field.data_type() => keys.clone(),
             _ => cast(&keys, self.field.data_type())?,
         };
