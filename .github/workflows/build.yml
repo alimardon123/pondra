@@ -225,8 +225,9 @@ jobs:
           # (but in the dist profile, with zig for glibc 2.17, when the change is to what only that build tries: the lock
           # file, a build script or the dist profile. A new dependency that links a newer glibc symbol (invariant 48), or a
           # link the dist profile can't make, is then found before main, not on it)
+          tuning='^tools/(pgo/|startup_order\.py$|startup_layout\.rs$|cover\.py$)' # (what makes a release's profile, ADR-110)
           dist_profile() { git show "$1:Cargo.toml" 2>/dev/null | awk '/^\[/ { on = index($0, "[profile.dist") == 1 } on'; }
-          if [ "$profile" = release ] && { has '(^|/)build\.rs$|^Cargo\.lock$|^tools/pgo/' || [ "$(dist_profile "$since")" != "$(dist_profile HEAD)" ]; }; then
+          if [ "$profile" = release ] && { has "(^|/)build\.rs\$|^Cargo\.lock\$|$tuning" || [ "$(dist_profile "$since")" != "$(dist_profile HEAD)" ]; }; then
             profile=dist
             echo "linux-x64 in the dist profile, against glibc 2.17: this changes the lock file, a build script, the dist profile or its tuning, which only that build tries." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -247,7 +248,7 @@ jobs:
           # (linux-x64's are built from a profile of the same code at work, ADR-110: a release's, and a change's to how that
           # is made, which tries it all)
           profiled=$release
-          if [ "$event" = pull_request ] && [ "$files" != ALL ] && has '^tools/pgo/'; then profiled=true; fi
+          if [ "$event" = pull_request ] && [ "$files" != ALL ] && has "$tuning"; then profiled=true; fi
           if [ "$profiled" = true ]; then echo "linux-x64 is built from a profile of itself at work (\`profile\`, about 45 minutes, before it)." >> "$GITHUB_STEP_SUMMARY"; fi
           echo "profiled=$profiled" >> "$GITHUB_OUTPUT"
           # (a release's packages, a version commit's or a run started by hand, link with fat LTO, his pick 11-14: TPC-DS at
