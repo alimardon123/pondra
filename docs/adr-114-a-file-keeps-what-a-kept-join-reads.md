@@ -28,7 +28,7 @@ two rows of that comparison where Pondra was behind. The other was the peak memo
 5. **`/append` reads its rows as they arrive** (`writer::Sent`, `log::SentReader`): each batch of an Arrow stream once its last byte is here,
    and the batches joined a column at a time (`rules::fit::joined`). It had the whole request first, as it had arrived and in one piece, and
    then its rows beside it: 330 of the 633 MB that a load's peak held. A second stream after the first's end mark, which was passed
-   over without a word, is refused.
+   over without a word, is refused. The rows are still checked together before the first goes in, which ADR-112 left the request whole for.
 
 A note is of the node that works the view's changes out: another node of a cluster, given the fold as a job, keeps what it reads itself, as
 before.
