@@ -28,6 +28,6 @@ update_preimage 2 b
 insert 3 d
 
 query TIT
-SELECT _change_type, x, y FROM pondra.diff((SELECT x, y FROM da), (SELECT 2 AS x, 'b' AS y)) ORDER BY 2, 1
+SELECT _change_type, x, y FROM pondra.diff((SELECT x, y FROM da), (SELECT 2::INT AS x, 'b' AS y)) ORDER BY 2, 1
 ----
 delete 1 a

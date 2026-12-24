@@ -5,12 +5,12 @@ CREATE PROCEDURE sl_add($v BIGINT) LANGUAGE sql AS $$ SELECT $v + 1 $$
 query TTT
 SHOW PROCEDURES
 ----
-sl_add sql v bigint
+sl_add sql v BIGINT
 
 query TTT
 SHOW PROCEDURES LIKE 'sl%'
 ----
-sl_add sql v bigint
+sl_add sql v BIGINT
 
 statement error a generic secret has no SCOPE
 CREATE SECRET sl_secret (TYPE generic, KEY 'x', SCOPE 'https://example.com')

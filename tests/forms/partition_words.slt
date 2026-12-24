@@ -11,8 +11,12 @@ SELECT id, name FROM pw WHERE id >= 10
 ----
 12 bob
 
+# As an option it is written the same way, quoted or not.
 statement ok
 ALTER TABLE pw SET (partition_by = (truncate(2, name), at::DATE))
+
+statement ok
+CREATE TABLE pw_with (id INT, at TIMESTAMP) WITH (partition_by = (bucket(4, id), days(at)))
 
 statement ok
 CREATE TABLE pw_made PARTITION BY (truncate(100, id)) AS SELECT * FROM pw

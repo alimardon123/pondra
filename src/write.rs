@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::text::{first_word, head, ident, object};
 use crate::file_formats::{TableFileFormat, TableWriter};
 pub(crate) use crate::rules::fit::{by_position, implicit};
-pub(crate) use crate::rules::create::{definition, option_text};
+pub(crate) use crate::rules::create::{definition, option, option_text};
 #[cfg(test)] pub(crate) use crate::rules::fit::fit;
 
 // ---------------------------------------------------------------- tables
@@ -1198,12 +1198,12 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             // (a list that says what the table means: its label, synonyms, … (`about.rs`), beside its options)
             [ast::AlterTableOperation::SetOptionsParens { options }] if crate::about::says_meaning(options) => crate::about::table_set(object(&a.name), options),
             [ast::AlterTableOperation::SetOptionsParens { options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
-                ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
+                ast::SqlOption::KeyValue { key, value } => Some(option(key, value)),
                 _ => None,
             }).collect::<Option<_>>()?, false),
             // (Spark's and Hive's TBLPROPERTIES: a bag of properties, so another engine's key is kept whether it is dotted or not)
             [ast::AlterTableOperation::SetTblProperties { table_properties: options }] => Stmt::SetOptions(object(&a.name), options.iter().map(|o| match o {
-                ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
+                ast::SqlOption::KeyValue { key, value } => Some(option(key, value)),
                 _ => None,
             }).collect::<Option<_>>()?, true),
             _ => return None,
@@ -1248,7 +1248,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             };
             let mut options: std::collections::BTreeMap<String, String> = match &v.options {
                 ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) => o.iter().filter_map(|o| match o {
-                    ast::SqlOption::KeyValue { key, value } => Some((key.value.to_lowercase(), option_text(value))),
+                    ast::SqlOption::KeyValue { key, value } => Some(option(key, value)),
                     _ => None,
                 }).collect(),
                 _ => Default::default(),
