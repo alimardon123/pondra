@@ -3543,7 +3543,7 @@ impl Backend {
 
     /// Is `sql` a key lookup this connection's user may read (`serve::point`)? Its plan is worked out once for its text,
     /// whatever values it is sent with, and its run reads no tree.
-    async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.scope()).await, Ok(Some(_))) }
+    async fn pointed(&self, sql: &str) -> bool { matches!(crate::serve::point(&self.app.lake, sql, &self.scope()).await, Ok(Some(p)) if !p.by_column()) }
 
     /// What a Describe says of a statement: the types of its parameters, those the client gave at its Parse as it gave them and
     /// the rest as the statement implies them; its columns; and what of them its runs keep to.
