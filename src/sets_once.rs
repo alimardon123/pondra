@@ -102,7 +102,7 @@ mod tests {
     #[tokio::test]
     async fn sets_answer_as_a_group_by_of_each() {
         let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(3).with_batch_size(512), Arc::new(RuntimeEnv::default()));
-        let made = "CREATE TABLE t AS SELECT CASE WHEN v % 7 = 0 THEN NULL ELSE v % 5 END AS a, 'key ' || (v % 11) AS b, v * 7919 % 30011 AS c, DATE '2024-01-01' + CAST(v % 9 AS INT) AS d,
+        let made = "CREATE TABLE t AS SELECT CASE WHEN v % 7 = 0 THEN NULL ELSE v % 5 END AS a, arrow_cast('key ' || (v % 11), 'Utf8View') AS b, v * 7919 % 30011 AS c, DATE '2024-01-01' + CAST(v % 9 AS INT) AS d,
             CASE WHEN v % 13 = 0 THEN NULL ELSE v * 31 % 1000 END AS x, CAST(v * 37 % 1001 AS DECIMAL(12, 2)) / 4 AS m, CAST(v % 64 AS DOUBLE) / 8 AS f FROM generate_series(1, 40000) s(v)";
         ctx.sql(made).await.unwrap().collect().await.unwrap();
         let rows = |sql: String| {
