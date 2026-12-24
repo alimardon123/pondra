@@ -23,10 +23,15 @@ What stays as it was, and why:
   FILTERs holds, and they share.) For the same reason a FILTER that can fail stays a FILTER (`undecided::may_fail`).
 - **Text, floats, decimals, 8 and 16-bit integers:** the set holds 64-bit values.
 
-Two things that are easy to get wrong:
+Three things that are easy to get wrong:
 
-- **Each table hashes with a seed of its own.** A final aggregate adds a partial one's values in the order of that table's slots, which is the order of their hashes: with one seed
-  for both they crowd the first slots of the smaller, growing table, and a merge takes 890 steps a value at 16,000 values, more with more.
+- **One seed for all sets, and room made first.** A final aggregate gets a partial one's values in the order of that set's slots, which is the order of
+  their hashes. With one seed for both that is the order of its own slots too, so it fills them front to back, a quarter faster than in a scattered order. But
+  then room for all of a run that is new must be there before it: else the front of the set is full while its back is empty, and each value that finds no
+  place there looks for one through all of it. A run's first 1,024 values say how much of it is new, and the set grows once by that. (DataFusion's own set
+  has the order and not the room: two plain counts of 10 million different values in one group take it 44 CPU seconds, this one 1.5.)
+- **A state is bytes.** With many groups a state is moved between the steps a group at a time, and Arrow moves a run of bytes with the least work: a group's
+  state is one LargeBinary, 12 bytes a value. Two lists, or one of structs, took a tenth to a fifth more of the whole query.
 - **The aggregate tells its whole text.** `reuse.rs` runs two subplans of one text once, and DataFusion's short text of an expression leaves out casts' types and
   brackets, so two branches of a UNION ALL under different filters would have been one.
 
@@ -46,7 +51,9 @@ MEASURED
 
 - **A table of our own**, open addressing with a slot looked at at a time: a new value took over twice as long as in hashbrown's, since each look waits for
   the memory the one before it asked for. Looking ahead at the slots of the next 16 to 256 rows made up half of that, and nothing on top of hashbrown's.
-- **Sharing from three counts on only**, as two with a selective filter gain least: not needed at 12 bytes a slot.
+- **Sharing from three counts on only**, as two with a selective filter gain least: not needed, they are level.
+- **Counting at the end**, by a walk over the set, and not as each value comes: with 5 million groups that walk was an eighth of the query, each value's
+  group being one more wait for memory.
 - **A set of rows of a Roaring bitmap a group and filter.** Smaller for dense ids, larger for sparse ones, and a new dependency.
 - **Keeping the pairs of (group, value) as a hidden view** and counting from its changes, so that a run costs what came and not the whole. It is the larger gain for a
   view that runs often, and may come on top: a run that starts over, a query, and the first run of a view all need this one.
