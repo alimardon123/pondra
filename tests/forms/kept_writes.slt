@@ -902,7 +902,8 @@ DROP TABLE kw15
 statement ok
 CREATE VIEW kw15 AS SELECT 7 AS id, 8 AS n
 
-statement error 55000
+# (Postgres says 55000)
+statement error 42809
 UPDATE kw15 SET n = 9 WHERE id = 7
 
 statement ok
