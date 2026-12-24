@@ -28,7 +28,7 @@ pub struct Joined {
     types: Vec<Option<Ty>>,
     schema: SchemaRef,
     places: Places,
-    pub uses: Columns,          // the columns it names, each joined table's key among them
+    pub uses: Columns,          // every column it reads: those it names, and those its joins are by
     rest: Arc<by_column::Rest>, // (a join that gave up rests, as a point's look does)
 }
 
@@ -130,7 +130,8 @@ pub(super) async fn of(lake: &Lake, first: Read, joins: &[Join], q: &Query, s: &
     let types = gives.iter().map(|(t, c)| reads[*t].meta.col(c).and_then(crate::host::held)).collect();
     let of = |t: usize, c: &String| (reads[t].table.clone(), c.clone());
     let keys = reads.iter().enumerate().skip(1).flat_map(|(t, r)| r.meta.key.iter().map(move |c| (t, c)));
-    let uses = keys.map(|(t, c)| of(t, c)).chain(gives.iter().map(|(t, c)| of(*t, c))).chain(first.uses.iter().cloned()).collect();
+    let named = gives.iter().chain(steps_on.iter().flatten()).map(|(t, c)| of(*t, c));
+    let uses = keys.map(|(t, c)| of(t, c)).chain(named).chain(first.uses.iter().cloned()).collect();
     let joined = Joined { first, steps, gives, shown, types, schema, places, uses: Arc::new(uses), rest: Default::default() };
     Ok(Some(joined))
 }
@@ -252,7 +253,7 @@ impl Joined {
     /// Its answer's columns.
     pub fn schema(&self) -> SchemaRef { self.schema.clone() }
 
-    /// Whether `scope` may read every table of it: its key and the columns it names (`Plan::readable`).
+    /// Whether `scope` may read every table of it: its key and the columns it is read by (`Plan::readable`).
     pub fn readable(&self, scope: &crate::rights::Scope) -> bool {
         self.first.readable(scope) && self.steps.iter().all(|s| scope.reads(&s.table, self.uses.iter().filter(|(t, _)| *t == s.table).map(|(_, c)| c.as_str())))
     }
