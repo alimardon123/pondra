@@ -305,6 +305,20 @@ pub fn mentions(sql: &str, t: &str) -> bool {
     sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).any(|w| w == last)
 }
 
+/// Might `sql` read the table or view `t`: is it named where a name can be read, not as an alias after AS (`(SELECT …) AS t`)
+/// nor as the first part of a longer name (`t.amount`). (A view with measures is written out under its own name so.)
+pub fn reads(sql: &str, t: &str) -> bool {
+    let (sql, last) = (sql.to_lowercase(), split(t).1.to_lowercase());
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    !last.is_empty() && sql.match_indices(&last).any(|(at, _)| {
+        let (before, after) = (&sql[..at], &sql[at + last.len()..]);
+        let head = before.strip_suffix('"').unwrap_or(before);
+        let alias = head.trim_end().strip_suffix("as").is_some_and(|h| !h.ends_with(word));
+        let first = after.strip_prefix('"').unwrap_or(after).starts_with('.');
+        !before.ends_with(word) && !after.starts_with(word) && !alias && !first
+    })
+}
+
 /// The words of `sql`, lower-cased, as `mentions` reads them: for asking of many names at once.
 pub fn words_of(sql: &str) -> std::collections::HashSet<String> {
     sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).map(str::to_string).collect()
@@ -1365,6 +1379,17 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
+    #[test]
+    fn a_name_that_is_only_an_alias_reads_nothing() {
+        for sql in ["SELECT * FROM v", "select v.a from public.V", "SELECT 1 FROM \"v\"", "TABLE v", "SELECT f('v')", "CREATE TABLE x AS TABLE v", "SELECT v.a FROM t AS v, v", "SELECT 1 FROM has v"] {
+            assert!(reads(sql, "v") && reads(sql, "sales.v"), "{sql}");
+        }
+        for sql in ["SELECT v.a FROM (SELECT 1 AS a) AS v", "SELECT \"v\".a FROM t AS \"v\"", "SELECT vv, a_v FROM v2", "SELECT 1"] {
+            assert!(!reads(sql, "v"), "{sql}");
+        }
+    }
 
     /// A name written into a text reads back as itself (`object_of`): quoted only where a capital or another sign needs it.
     #[test]
