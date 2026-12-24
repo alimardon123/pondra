@@ -139,3 +139,35 @@ SELECT id, (SELECT count(*) FROM (SELECT unnest(b.tags) AS tag, b.x::int) q) AS 
 2 1
 3 0
 4 2
+
+# DISTINCT ON of rows an unnest made.
+statement ok
+CREATE TABLE don (a INT, x DOUBLE PRECISION, l INT[])
+
+statement ok
+INSERT INTO don VALUES (1, 1.6, '{1,2}'), (1, 0.4, '{5}'), (2, 2.5, '{7,3}'), (3, NULL, '{}')
+
+query II
+SELECT DISTINCT ON (a) a, unnest(l) AS n FROM don ORDER BY a, n DESC
+----
+1 5
+2 7
+
+query IIR
+SELECT DISTINCT ON (1) a, unnest(l) AS n, x FROM don ORDER BY 1 DESC, 2 LIMIT 1
+----
+2 3 2.5
+
+query II
+SELECT DISTINCT ON (n % 2) n % 2 AS odd, n FROM (SELECT unnest(l) AS n FROM don) q ORDER BY n % 2, n
+----
+0 2
+1 1
+
+query II
+SELECT a, n FROM (SELECT DISTINCT ON (a) a, unnest(l) AS n FROM don ORDER BY a, n) q WHERE n > 1 ORDER BY a
+----
+2 3
+
+statement ok
+DROP TABLE don

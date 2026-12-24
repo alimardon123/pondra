@@ -70,23 +70,21 @@ fn of_rows(items: Vec<SelectItem>) -> Query {
     q
 }
 
-/// `keys` as the places of the items they name, or say again. None where one is no item.
-fn places<'a>(items: &[SelectItem], keys: impl Iterator<Item = &'a mut Expr>) -> Option<()> {
-    if items.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
-        return None;
-    }
-    let named = |e: &Expr, i: &SelectItem| match (e, i) {
-        (Expr::Identifier(n), SelectItem::ExprWithAlias { alias, .. }) => ident(n) == ident(alias),
-        _ => false,
-    };
-    let is = |e: &Expr, i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. } if item == e);
-    for key in keys.filter(|k| !matches!(k, Expr::Value(_))) {
-        let at = items.iter().position(|i| named(key, i)).or_else(|| items.iter().position(|i| is(key, i)))?;
-        // (a struct's `unnest` is as many columns as it has fields)
-        if items[..at].iter().any(|i| matches!(i, SelectItem::UnnamedExpr(e) if crate::headings::unnests(e))) {
-            return None;
+/// `keys`, each an item of `items` by its name, its place or its expression, as what `outer` has for that item. None where one is
+/// no item, or an `unnest` with no name: a struct's is as many columns as it has fields.
+fn said_above<'a>(items: &[SelectItem], outer: &[SelectItem], keys: impl Iterator<Item = &'a mut Expr>) -> Option<()> {
+    for key in keys {
+        let named = |i: &SelectItem| matches!((&*key, i), (Expr::Identifier(n), SelectItem::ExprWithAlias { alias, .. }) if ident(n) == ident(alias));
+        let is = |i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. } if *item == *key);
+        let at = match crate::meant::place(key) {
+            Some(at) => at,
+            None => items.iter().position(named).or_else(|| items.iter().position(is))?,
+        };
+        // (`outer` has an item for each up to the first of those)
+        match outer.get(at).filter(|_| !outer[..at].iter().any(|i| matches!(i, SelectItem::Wildcard(_))))? {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => *key = e.clone(),
+            _ => return None,
         }
-        *key = Expr::value(Value::Number((at + 1).to_string(), false));
     }
     Some(())
 }
@@ -104,11 +102,11 @@ fn split(q: &mut Query) -> bool {
     if let (true, Some(Distinct::On(keys))) = (on, &s.distinct) {
         let (mut keys, mut by) = (keys.clone(), q.order_by.clone());
         let sorted = match &mut by {
-            Some(OrderBy { kind: OrderByKind::Expressions(keys), .. }) => places(&s.projection, keys.iter_mut().map(|k| &mut k.expr)),
+            Some(OrderBy { kind: OrderByKind::Expressions(keys), .. }) => said_above(&s.projection, &outer, keys.iter_mut().map(|k| &mut k.expr)),
             Some(_) => None,
             None => Some(()),
         };
-        if places(&s.projection, keys.iter_mut()).and(sorted).is_none() {
+        if said_above(&s.projection, &outer, keys.iter_mut()).and(sorted).is_none() {
             return false; // (refused, as it was)
         }
         q.order_by = None;
@@ -226,15 +224,14 @@ fn parted(items: &[SelectItem]) -> Option<(Vec<SelectItem>, Vec<SelectItem>)> {
                 continue;
             }
             SelectItem::ExprWithAlias { expr, alias } => (expr, alias.clone()),
-            SelectItem::UnnamedExpr(e) if !crate::headings::unnests(e) => match crate::text::column_of(e) {
-                Some(name) => {
-                    inner.push(item.clone());
-                    outer.push(SelectItem::UnnamedExpr(Expr::Identifier(name.clone())));
-                    rest.push(name.clone());
-                    continue;
-                }
-                None => (e, called_as(e)),
-            },
+            SelectItem::UnnamedExpr(Expr::Identifier(name)) => {
+                inner.push(item.clone());
+                outer.push(SelectItem::UnnamedExpr(Expr::Identifier(name.clone())));
+                rest.push(name.clone());
+                continue;
+            }
+            // (`t.c` too: it may be a struct's field, which the inner query names by its whole path)
+            SelectItem::UnnamedExpr(e) if !crate::headings::unnests(e) => (e, called_as(e)),
             SelectItem::UnnamedExpr(e) if star.is_some_and(|at| at + 1 != i) => (e, Ident::with_quote('"', format!("UNNEST({})", crate::text::print(e)))),
             _ if star.is_none_or(|at| at + 1 == i) => {
                 inner.push(item.clone());
@@ -298,7 +295,7 @@ mod tests {
             ),
             (
                 "SELECT DISTINCT ON (x::INT) x::INT, unnest(l) AS n FROM h ORDER BY 1 DESC, n LIMIT 3",
-                "SELECT DISTINCT ON (1) __pondra_beside_0 AS x, n FROM (SELECT x::INT AS __pondra_beside_0, unnest(l) AS n FROM h) AS __pondra_beside ORDER BY 1 DESC, 2 LIMIT 3",
+                "SELECT DISTINCT ON (__pondra_beside_0) __pondra_beside_0 AS x, n FROM (SELECT x::INT AS __pondra_beside_0, unnest(l) AS n FROM h) AS __pondra_beside ORDER BY __pondra_beside_0 DESC, n LIMIT 3",
             ),
         ] {
             assert_eq!(said(sql), want, "{sql}");
@@ -309,7 +306,7 @@ mod tests {
             "SELECT unnest(string_to_array(t, ',')) AS x, 1::INT, 'a'::TEXT FROM h",
             "SELECT upper(t) AS t, x::INT FROM h",
             "SELECT (SELECT unnest(l) LIMIT 1), x::INT FROM h",
-            // (a key that is no item, or whose place nothing here can tell: refused as before)
+            // (a key that is no item, or behind an `unnest` with no name: refused as before)
             "SELECT DISTINCT ON (g) unnest(l) FROM h ORDER BY g",
             "SELECT DISTINCT ON (g) unnest(s), g FROM h",
             "SELECT *, upper(t) AS t, unnest(l), x, h.* FROM h", // (two places for a `*`: refused as before)
@@ -326,6 +323,7 @@ mod tests {
         for (sql, want) in [
             (format!("SELECT unnest(l), upper(t) AS t, x::int FROM {h} ORDER BY 1"), "1|B|2, 2|B|2, 3|A|0"),
             (format!("SELECT * FROM (SELECT unnest(l) AS n, sum(x)::int AS s, max(t) AS t FROM {h} GROUP BY l ORDER BY sum(x)::int) q ORDER BY s, n"), "3|0|a, 1|2|b, 2|2|b"),
+            (format!("SELECT unnest(l) AS n, x::int, h.t, s.f FROM (SELECT *, {{'f': x + 1}} AS s FROM {h}) h ORDER BY n LIMIT 2"), "1|2|b|2.6, 2|2|b|2.6"),
             (format!("SELECT unnest(l) AS n, (x > 1)::int, x FROM {h} ORDER BY n DESC LIMIT 2"), "3|0|0.4, 2|1|1.6"),
             (format!("SELECT DISTINCT unnest(l) > 0 AS p, length(t) AS t FROM {h}"), "true|1"),
             (format!("SELECT DISTINCT ON (t) t, unnest(l) AS n FROM {h} ORDER BY t DESC, n DESC"), "b|2, a|3"),
