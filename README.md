@@ -4,7 +4,7 @@
 install it, load and query data, stream, run a cluster, and every statement, function, flag and
 endpoint, each example tested.
 
-One Rust binary (~82,000 lines) that ingests streams, stores them as a lakehouse (Parquet files
+One Rust binary that ingests streams, stores them as a lakehouse (Parquet files
 plus a catalog, on object storage; Delta Lake and Iceberg metadata for other engines on request),
 keeps SQL views and streaming state up to date, answers SQL, and scales out by starting more
 copies of itself on the same bucket. It reads and writes what is outside it too: files on any
@@ -317,7 +317,7 @@ differences entirely.
 | Python and JavaScript | `pip install pondra` / `npm install pondra`: `connect("lake")` opens a lake with its node here, `connect(url)` reaches one; `sql()` → pandas / Polars / Arrow, `append()` exactly-once, `view(name, sql)` (`materialized=True`: kept up to date, as `CREATE MATERIALIZED VIEW`), `write_table()`, `watch()`, `live()`, `lookup()`, `$name` parameters, `run("model.sql", …)`, `call(procedure, …)`: the same names as SQL and frames (ADR-025, ADR-028) | PySpark / PyFlink clients for the common jobs |
 | Live queries | `GET /live?sql=…` (`db.live(sql)` in Python, `for await (const rows of db.live(sql))` in JavaScript): the answer now, then again within milliseconds of each commit that changes it — not for commits to other tables, and not when the answer comes out the same. Nothing runs once the client goes | PGlite's live queries, a dashboard's polling |
 | Temporary tables | `CREATE TEMP TABLE t AS …`, `CREATE TEMP VIEW v AS …`: a session's own (a Postgres connection, or a client's), in the node's memory; `INSERT`, `UPDATE`, `DELETE`, `MERGE` and joins with the lake's tables; gone when the session ends | Postgres / DuckDB temporary tables |
-| DataFrames, and SQL mixed with them | `pondra.frame`: Polars' lazy API (`db.table("orders").filter(col("amount") > 100).group_by("user").agg(col("amount").sum())`), each step a CTE of one SQL statement (`frame.sql`) that runs, spreads and is remembered like any query. `pondra.spark`: PySpark's names over the same frames (`from pondra.spark import SparkSession, functions as F, Window`), PySpark's meanings where they differ (null order, `/`, column names). Either way round: `db.sql(…)` is a frame; SQL names Python frames and pandas / Polars / Arrow data by their variable names (or `{name}`); frame methods take SQL snippets; `to_view()` makes a frame a view every client reads; `%load_ext pondra` gives notebooks `%%sql` cells. All 22 TPC-H queries give the same answers as SQL, as frames and as PySpark code; 51 PySpark pipelines (files read and written too) give PySpark's own answers and column names | Polars / PySpark on a lake, SQLMesh / dbt's Python models |
+| DataFrames, and SQL mixed with them | `pondra.frame`: Polars' lazy API (`db.table("orders").filter(col("amount") > 100).group_by("user").agg(col("amount").sum())`), each step a CTE of one SQL statement (`frame.sql`) that runs, spreads and is remembered like any query. `pondra.spark`: PySpark's names over the same frames (`from pondra.spark import SparkSession, functions as F, Window`), PySpark's meanings where they differ (null order, `/`, column names). Either way round: `db.sql(…)` is a frame; SQL names Python frames and pandas / Polars / Arrow data by their variable names (or `{name}`); frame methods take SQL snippets; `to_view()` makes a frame a view every client reads; `%load_ext pondra` gives notebooks `%%sql` cells. All 22 TPC-H queries give the same answers as SQL, as frames and as PySpark code; 80 PySpark pipelines (files read and written too) give PySpark's own answers and column names | Polars / PySpark on a lake, SQLMesh / dbt's Python models |
 | SQL functions | Postgres's `CREATE FUNCTION net(x DOUBLE, rate DOUBLE DEFAULT 0.2) RETURNS DOUBLE RETURN x * (1 - rate)`, `… RETURNS TABLE (id BIGINT, …) LANGUAGE sql AS $$ SELECT … $$`, `SETOF`, `$1`, `STRICT`, `IMMUTABLE`; DuckDB's `CREATE MACRO` too. Kept in the lake: every node and every client has them, replaced by their bodies where SQL comes in (so queries using them spread as any other). Stored views read them as they are now; materialized views keep them as made | Postgres / DuckDB SQL functions |
 | Python functions | `CREATE FUNCTION slug(t VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$ … $$`: per row, a batch at once (`WITH (vectorized = true)`: pyarrow in and out) or a table (`RETURNS TABLE`); `WITH (packages = 'requests')`; `WITH (cache = '10 minutes')`: an answer reused for the same arguments (an API or model called once, not once a query); PL/Python's `plpy`. Run on warm workers beside every node (each node its own rows), anywhere SQL's own functions go; no connection back, a time limit per batch; `@db.function` on a notebook's function (its imports, helpers and constants go along), PySpark's `udf` / `pandas_udf` | Snowflake / Databricks Python UDFs and UDTFs, PySpark UDFs |
 | Procedures | `CREATE PROCEDURE p(day DATE, n BIGINT DEFAULT 10) LANGUAGE sql AS $$ …; …; $$` or `LANGUAGE python` (anything Python can do — mail, HTTP, files; `pondra.sql(…)` is the caller's connection, `pondra.secret(…)` a `CREATE SECRET`'s values, never shown; `return` optional); `CALL p(DATE '2026-09-27')` from SQL, Postgres, Python (`db.call`; `@db.procedure`, or `db.create_procedure(name, file="job.py")`), JavaScript, the shell, and as MCP tools. What it prints comes back as notices (psql's NOTICE). Arguments worked out once; the caller's rights; exactly-once with a job; `SELECT pondra.start('p', …)` / `db.call(…, wait=False)` without waiting; every call in `pondra.runs`; a warm call in about 2 ms | Snowflake / Postgres stored procedures, Databricks jobs |
@@ -335,9 +335,8 @@ differences entirely.
 | Stream joins | `CREATE MATERIALIZED VIEW v WITH (join = 'streams', time = 'ts', within_secs = 600) AS SELECT … FROM orders o JOIN payments p ON …`: a row of either table pairs with the other's rows when it arrives and with those that arrive after, each pair once, exactly-once through restarts; `within_secs` bounds what is read to pair them | Flink regular and interval joins |
 | Session windows | `SELECT user, count(*) … GROUP BY user, SESSION(ts, INTERVAL '30 seconds') EMIT FINAL`: each user's rows with no 30 s gap between them are a session; `{v}` gets each once, whole, with `session_start` and `session_end`, when the watermark passes its last row plus the gap | Flink / Spark session windows |
 | Point-in-time joins | `FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym` (also `>`, `<=`, `<`): each row gets the other table's row as it was at that moment, NULL if none; in ad hoc queries, across the nodes, and in views over a stream, where each event gets the table as of its own time however late it arrives | Snowflake / DuckDB ASOF JOIN, Flink temporal joins |
-| JSON | `json_get(col, 'a', 0)`, `json_get_str/int/float/bool`, `json_contains`, `json_length`, `->`, `->>` | VARIANT / JSON functions |
 | Arrow Flight | `--flight`: Flight SQL for ADBC and JDBC drivers (queries, writes, `adbc_ingest`, catalog); pyarrow `DoPut` to `[table, producer, first seq]` (exactly-once, acks as batches commit), `DoGet` with `{"sql": …}`, or a table's log as a columnar stream with only the columns asked for (`{"table": t, "after": N, "columns": [...], "follow": true}`) | Arrow Flight SQL servers (Dremio, InfluxDB 3), Fluss's columnar log |
-| AI agents | `POST /mcp` (the Model Context Protocol): tools `list_tables`, `query`, `write`, `changes`, and every stored procedure as a tool of its own (its parameters the tool's), under the same tokens | an MCP server in front of the warehouse |
+| AI agents | `POST /mcp` (the Model Context Protocol): tools to find, describe, query, change and follow what a lake holds (`query`, `write`, `find`, `describe`, `measures`, `changes` and more), and every stored procedure as a tool of its own (its parameters the tool's), under the same tokens | an MCP server in front of the warehouse |
 | Vector search | `REAL[]` embedding columns (`Float32[]`, published as a Delta `array` and an Iceberg `list`); `ORDER BY cosine_similarity(emb, [...]) DESC LIMIT k` (also `l2_distance`, `dot_product`, `cosine_distance`, `inner_product`, `array_distance`), exact, over the log and the files; Postgres array parameters work | a vector database next to the lake; Flink `VECTOR_SEARCH` |
 | Files (images, PDFs, audio) | `PUT /files/<path>` and `GET /files/<path>` put objects in the lake next to the tables; `SELECT * FROM files('photos/')` lists them (path, size, written); `file_read(path)` reads one where a query needs it. `BINARY` columns hold bytes, with `byte_length`, `sha256`, `md5`, `encode(…, 'base64')`, `decode`, `substr` | Databricks file types, Hudi blobs, a blob store beside the warehouse |
 | Semi-structured | `VARIANT` columns (JSON text): `json_get(col, 'a', 0)`, `json_get_str/int/float/bool`, `json_contains`, `json_length`, `->`, `->>` | VARIANT / JSON functions |
@@ -395,7 +394,7 @@ differences entirely.
 | `inbox.rs` | The bucket inbox: writers that can't reach the leader leave requests in the bucket; the leader answers them |
 | `pg.rs` | The Postgres wire protocol (queries and writes, text and binary results, typed `$1` parameters, a small `pg_catalog`) |
 | `auth.rs` | Read / write / admin tokens, over HTTP, Postgres and MCP |
-| `mcp.rs` | MCP for AI agents: JSON-RPC over HTTP, four tools |
+| `mcp.rs` | MCP for AI agents: JSON-RPC over HTTP |
 | `kafka.rs` | The Kafka protocol: produce (record batches → rows, exactly-once), fetch, offsets, consumer groups, SASL/PLAIN |
 | `fsum.rs` | `sum` over DOUBLE that gives the same answer in any order: each addition's rounding error is carried in a second double and added back at the end |
 | `shell.rs` | `pondra [lake]`: a SQL shell, with a node on the lake in the background |
@@ -425,7 +424,7 @@ python3 tools/harness.py names | answers         # read_*/write_* == the tools' 
 python3 tools/harness.py writes | live           # PyIceberg (and Pondra) appending through the Iceberg catalog; live queries
 python3 tools/harness.py temps | across          # temporary tables and views in sessions; UPDATE/DELETE/MERGE on another lake from any node
 python3 tools/frames_check.py                   # pondra.frame == Polars; one question asked ten ways (SQL, frames, pandas, .sql, %%sql, procedures)
-<venv with pyspark>/python tools/spark_check.py # pondra.spark == PySpark 4: 55 pipelines, values and column names
+<venv with pyspark>/python tools/spark_check.py # pondra.spark == PySpark 4: 80 pipelines, values and column names
 python3 tools/harness.py outside | clouds | kafkas   # files on S3/HTTP/this machine, GCS and Azure (emulated), other Kafka clusters
 python3 tools/formats_check.py --spark <python with pyspark>   # Delta and Iceberg by Spark 4, delta-rs, PyIceberg == Pondra's reads; INSERT; Spark appending to Pondra's tables
 python3 tools/bench/files_tpch.py --data <tpch>  # TPC-H from files outside the lake against the lake's own tables
@@ -483,65 +482,24 @@ bucket to its newest lakes.
 
 ## Not yet
 
-- A `LIMIT` inside a subquery over sliced data and order-preserving shuffles run on one node; a
-  join with a hot key on both sides shares out only one. Clusters have run on 3 and 6 GitHub
-  runners over the internet (`.github/workflows/cluster-bench.yml`), not yet in one data centre.
-- A query's own answer passes through the coordinator's memory once (an HTTP answer is one body,
-  shared by identical queries); what the nodes send does not.
-- Files written in key order split tables by ranges across nodes but aren't declared as sorted
-  to DataFusion (it made TPC-H slower), so an aggregation on that key still hashes.
-- Changes and what follows a table: a view that emits windows or sessions once, keeps a min or
-  max, joins another table or joins two streams, and a streaming task, can't take a row back, so
-  a change is refused while one follows the table. Kafka consumers see an UPDATE's new rows, not its deletes.
-  Tables made before 0.19 (without row ids) change after a copy (`CREATE TABLE t2 AS SELECT …`).
-  Clustering across files.
-- A write to two lakes is two commits, not one transaction.
-- Other engines' writes through the Iceberg REST catalog: another engine's compaction is refused
-  (Pondra merges its tables itself); an append to a table with a renamed column is copied, and
-  changes to it refused; a keyed table's changes are copied through the log (as upserts), not
-  recorded as written. Iceberg v3 (row ids kept through other engines' updates), vended credentials
-  and scan planning are ADR-029's phase 3. Delta writers need Delta's catalog-managed commits,
-  which aren't out yet. delta-rs's `to_pyarrow_table` refuses a table with deletion vectors (its
-  `QueryBuilder` reads it).
-- A materialized view that is a session window or a stream join starts from its creation; others
-  are filled from the rows already there by the leader: a row-by-row or GROUP BY view streams its
-  query into its files, the rest (windows emitted once, history views, a view something follows)
-  in one go in memory. Narrowing a type,
-  `search_path` and grants per schema.
-- The owner has installed the Windows wheel from PyPI on a real machine; the macOS packages, and
-  the installers on anything but CI's machines, haven't run elsewhere yet. No winget or Homebrew
-  package. The node's JSON leaves out nulls (the Python client puts them back as None; the
-  JavaScript client doesn't yet).
-- Only `sum` over DOUBLE is order-independent; `avg`, `stddev` and friends over DOUBLE can still
-  differ in their last bits from run to run.
-- Per-table grants, quotas and TLS (tokens are per role; put a TLS proxy in front, and keep a
-  cluster's nodes on a private network: they talk plain HTTP to each other). Power BI Desktop
-  itself hasn't run against Pondra (its drivers, Npgsql and psqlODBC, are tested).
-- The console: two people's changes to one file aren't merged (the second save is refused, and
-  says so); a Parquet file, or a data file over 10 MB, opens read-only.
-- Files run as jobs: a file's old versions aren't kept (the run log names the version that ran;
-  keep the files in git), and a notebook's run doesn't write its outputs into a copy of it, as
-  papermill does.
-- Kafka: one partition per topic, no transactions; offsets are positions in the log (increasing,
-  not dense). Consumer groups live in the leader's memory (members rejoin after a failover).
-- An approximate vector index (see the plan in `docs/comparison-spark-flink-fluss.md`).
-- Frames: the JavaScript client has parameters, `run` and `call`, not the frame builder;
-  a sort inside `db.sql(…)`'s own SQL by an expression (not a column) ends at the next frame step.
-  A folder of `.sql` and `.py` models run in order of what reads what (`pondra run models/`) is
-  next; files run one by one (`CALL run`), or one file runs the others in its order.
-- Functions and procedures: a Python table function takes values, not another table's rows (no
-  LATERAL); `plpy.subtransaction` is refused (each statement commits on its own); a cast to an
-  integer truncates where Postgres rounds; a task's ticks missed while no node led run once.
-- Streaming: a watermark per source, not per partition or node, and a source that goes quiet
-  holds it (its last windows and sessions wait for more rows); Top-N by event time, timers,
-  `MATCH_RECOGNIZE`; stream joins run on the leader alone; an as-of join
-  looks up a table's rows, so a keyed table, which keeps only its latest row per key, gives the
-  latest, not the one of that moment — keep a table's history as rows for that.
-- On object storage a *durable* ack costs one PUT; `--ack replicated` trades a small window
-  (the leader and every holder dying before that PUT) for milliseconds. Clusters of 3+ nodes get
-  replicated acks by default (`--ack auto`); a lone node stays durable.
-- A one-off `pondra sql` on far-away object storage spends 1–3 s opening the catalog; join
-  (`pondra serve --reader`) for millisecond reads.
+[Pondra compared](https://alimardon123.github.io/pondra/concepts/compared/) says where other tools are the better choice.
+What Pondra itself doesn't do yet:
+
+- **Scale:** the biggest cluster measured is three machines in one data centre, at TPC-H's and TPC-DS's scale factor 10.
+  All commits of a lake go through one leader. A query's own answer passes through its coordinator's memory once.
+- **Transactions:** a write to two lakes is two commits, and `SERIALIZABLE` is refused.
+- **Streaming:** no timers and no Top-N by event time; a watermark per source, not per partition, so a source that goes
+  quiet holds its last windows; stream joins run on the leader alone. A table that a stream join, a task or a view that
+  emits each row once follows can't have its rows changed.
+- **Kafka:** one partition a topic and no transactions; offsets increase but aren't dense; consumer groups live in the
+  leader's memory, so members rejoin after a failover.
+- **Security:** no masking policies.
+- **Other databases:** Postgres and MySQL can't be attached. Their changes come in through Debezium and the Kafka port.
+- **Iceberg:** other engines can't compact a Pondra table (Pondra merges its files itself).
+- **Search:** vector search is exact; there is no approximate index.
+- **Functions:** a Python table function takes values, not another table's rows (no `LATERAL`).
+- **Clients:** JavaScript rows leave nulls out (`row.x ?? null`).
+- **Packages:** no winget or Homebrew package.
 
 ## License
 

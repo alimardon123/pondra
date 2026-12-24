@@ -138,14 +138,14 @@ print(db.sql(f"SELECT id, name FROM users AT (VERSION => {v})").rows())
 
 <Aside type="caution">
 A keyed table that another engine reads (published as Delta or Iceberg, or in a share) keeps only each
-key's newest row, so `AT` refuses it. It also refuses a keyed table with a `ttl`, for now, and a history
+key's newest row, so `AT` refuses it. It also refuses a merge table, a keyed table with a `ttl`, and a history
 view, which keeps every version already. `AT` reads only this lake's own tables: another lake's are read by a
 node of that lake. With [`PONDRA_KEYED_PAST`](/pondra/reference/environment/) set to `0`, no keyed table
 keeps its past.
 </Aside>
 
 A client can read a whole query as of one moment, so every table it reads is read at that commit. In
-Python, `db.at(version=5)` (or `timestamp=…`, or `offset=-30`) gives a handle with `sql()` and `table()`; in
+Python, `db.at(version=5)` (or `timestamp=…`, or `offset=30` for 30 seconds back) gives a handle with `sql()` and `table()`; in
 JavaScript, `db.at({ version: 5 })`; in the CLI, `--at` (`--at -30` for 30 seconds back). A statement (an `INSERT`, a `SHOW`) is refused.
 
 ```python
@@ -186,7 +186,7 @@ print(db.sql("SELECT item, price FROM prices ORDER BY item").rows())
 ## Bring back a dropped table
 
 `DROP TABLE` keeps the table for a while, with its rows, ids and versions. `UNDROP TABLE` brings it back
-as it was. `pondra.dropped` lists the tables that can still come back.
+as it was. `pondra.dropped` lists what can still come back.
 
 ```sql
 CREATE TABLE notes (id BIGINT, body VARCHAR);
@@ -217,6 +217,8 @@ SELECT body FROM notes;
 +---------+
 ```
 
+- `UNDROP` brings back every other kind of object too (`UNDROP VIEW`, `UNDROP SCHEMA` with all it held,
+  `UNDROP DATABASE`), and `pondra.dropped` gives the statement for each in its `undrop` column.
 - `UNDROP` takes the table dropped last under that name. It is refused while something else has the
   name: rename that one first (`ALTER TABLE notes RENAME TO notes_new`), then `UNDROP TABLE notes`.
 - A table dropped with `DROP TABLE … PURGE` keeps nothing, and neither does one with
@@ -273,4 +275,7 @@ or change it later. The units are `seconds`, `minutes`, `hours` or `days`, as in
 
 - [Tables](/pondra/guides/tables/) for `CREATE TABLE`, `SWAP` and dropping a table.
 - [Change rows](/pondra/guides/change-rows/) for how a change keeps the old version.
+- `pondra.diff((SELECT * FROM t AT (VERSION => n)), 't', key => 'id')` for the rows that differ between
+  two versions of a table.
+- [Backups](/pondra/guides/backups/) for a copy of a whole database in another place, and bringing one back.
 - [SQL statements](/pondra/sql/statements/#a-tables-past) for the syntax of each form.

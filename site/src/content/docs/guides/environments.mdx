@@ -144,8 +144,9 @@ DROP DATABASE fixtures;
 DROP DATABASE dev;
 ```
 
-Only what the branch wrote goes. Its base lets go of the files it kept for it. A database that still has
-branches can't be dropped; drop the branches first. A user who isn't an admin drops only the branches it
+Only what the branch wrote goes, 7 days later: until then `UNDROP DATABASE dev` brings it back, and its base keeps
+the files it reads. `DROP DATABASE dev PURGE` keeps nothing. A database that still has branches, a dropped one
+kept for those days too, can't be dropped; drop the branches first, with `PURGE`. A user who isn't an admin drops only the branches it
 made.
 
 ## What a branch leaves behind

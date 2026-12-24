@@ -119,14 +119,101 @@ Other engines' writes, the team's workflow, history, and the SQL people write.
 | [ADR-059](https://github.com/alimardon123/pondra/blob/main/docs/adr-059-views-run-whole.md) | Views that run their whole query again, for the views that can't be kept by key | Proposed; built on its recommended answer (round 33) |
 | [ADR-060](https://github.com/alimardon123/pondra/blob/main/docs/adr-060-branch-apply-merge.md) | The team's workflow: branch, apply and merge, in a terminal and in the console | Accepted, built |
 
-## Built from 1.1
+## Towards 1.0
+
+What 1.0 will keep, and the parts a team needs.
 
 | Note | What it decides | Status |
 |---|---|---|
+| [ADR-061](https://github.com/alimardon123/pondra/blob/main/docs/adr-061-pondra-in-your-process.md) | Pondra as a library in your process, with the program as one user of it | Accepted, built |
+| [ADR-065](https://github.com/alimardon123/pondra/blob/main/docs/adr-065-semantic-layer.md) | The semantic layer: finding any object, keys as facts on views, and measures in views | Accepted, built |
+| [ADR-067](https://github.com/alimardon123/pondra/blob/main/docs/adr-067-transactions-that-wait.md) | Transactions that wait for a row's lock, as Postgres's `READ COMMITTED` does | Accepted, built |
+| [ADR-068](https://github.com/alimardon123/pondra/blob/main/docs/adr-068-what-1-0-keeps.md) | What 1.0 promises to keep, and how anything changes after it | Accepted |
+| [ADR-070](https://github.com/alimardon123/pondra/blob/main/docs/adr-070-backups.md) | A backup is a lake: it reads like any other and refuses writes | Accepted, built |
+| [ADR-073](https://github.com/alimardon123/pondra/blob/main/docs/adr-073-row-patterns.md) | Patterns in rows: `MATCH_RECOGNIZE`, as a query and as a view | Accepted, built |
+| [ADR-074](https://github.com/alimardon123/pondra/blob/main/docs/adr-074-single-sign-on.md) | Single sign-on through every door | Accepted, built |
 | [ADR-075](https://github.com/alimardon123/pondra/blob/main/docs/adr-075-extensions.md) | Extensions: one line to install, one build for every version and every form; replaces ADR-031 | Accepted; before 1.0, `INSTALL … FROM` a `.wasm` with scalar and table functions written in Rust ([Write an extension](/pondra/guides/extensions/)), and DuckDB's `INSTALL`/`LOAD` of what is built in |
-| [ADR-076](https://github.com/alimardon123/pondra/blob/main/docs/adr-076-joins-kept-by-key.md) | A `GROUP BY` over joins kept by key at its ticks: a `SCHEDULE` or `AFTER` view works out again only the groups its tables' changes touched, traced through the joins | Accepted, built (J8 piece 2, format 28) |
-| [ADR-077](https://github.com/alimardon123/pondra/blob/main/docs/adr-077-restart-and-lead-in-place.md) | A node restarts in place in every form, the program too; a claimer leads beside its follower node instead of restarting | Accepted; part 1 built |
 | [ADR-078](https://github.com/alimardon123/pondra/blob/main/docs/adr-078-zstd-the-default-codec.md) | ZSTD(1) the default Parquet codec: every engine reads it, files a quarter smaller, a bucket read 9% faster; `PONDRA_CODEC=lz4` the flag | Accepted, built (replaces ADR-013's LZ4 default) |
+| [ADR-080](https://github.com/alimardon123/pondra/blob/main/docs/adr-080-who-made-a-commits-rows.md) | Who made each row's change, in the change feed (`_changed_by`) | Accepted, built |
+| [ADR-104](https://github.com/alimardon123/pondra/blob/main/docs/adr-104-what-migrations-and-dumps-send.md) | What migration tools and database dumps send, taken as they mean it | Accepted, built |
+
+## Transactions and constraints
+
+What a write promises.
+
+| Note | What it decides | Status |
+|---|---|---|
+| [ADR-082](https://github.com/alimardon123/pondra/blob/main/docs/adr-082-a-stops-lock-waits-go-on-within-its-bound.md) | A stop lets a statement's wait for a row lock go on, within the stop's own limit | Accepted, built |
+| [ADR-079](https://github.com/alimardon123/pondra/blob/main/docs/adr-079-a-stop-finishes-the-transactions-at-work.md) | A stop finishes the transactions at work | Accepted, built |
+| [ADR-084](https://github.com/alimardon123/pondra/blob/main/docs/adr-084-a-lost-session-is-said.md) | A client is told when its session is lost, and nothing runs in an empty one | Accepted, built |
+| [ADR-086](https://github.com/alimardon123/pondra/blob/main/docs/adr-086-a-timestamptz-in-its-sessions-zone.md) | A `TIMESTAMPTZ` read and written in its session's time zone | Accepted, built |
+| [ADR-087](https://github.com/alimardon123/pondra/blob/main/docs/adr-087-statements-sent-as-one-are-one-transaction.md) | Statements sent as one message are one transaction | Accepted, built |
+| [ADR-090](https://github.com/alimardon123/pondra/blob/main/docs/adr-090-an-added-column-has-its-value-in-every-row.md) | An added column has its default in every row | Accepted, built |
+| [ADR-092](https://github.com/alimardon123/pondra/blob/main/docs/adr-092-a-write-lands-on-what-it-read.md) | A write lands only on what it read | Accepted, built |
+| [ADR-100](https://github.com/alimardon123/pondra/blob/main/docs/adr-100-foreign-keys-are-enforced.md) | Foreign keys enforced on both sides, with their actions | Accepted, built |
+
+## Views and streams
+
+How a view stays current, and what it costs.
+
+| Note | What it decides | Status |
+|---|---|---|
+| [ADR-076](https://github.com/alimardon123/pondra/blob/main/docs/adr-076-joins-kept-by-key.md) | A `GROUP BY` over joins kept by key at its ticks: a `SCHEDULE` or `AFTER` view works out again only the groups its tables' changes touched, traced through the joins | Accepted, built (J8 piece 2, format 28) |
+| [ADR-088](https://github.com/alimardon123/pondra/blob/main/docs/adr-088-a-view-follows-every-table-it-reads.md) | A view follows every table it reads, in a subquery too | Accepted, built |
+| [ADR-101](https://github.com/alimardon123/pondra/blob/main/docs/adr-101-a-views-own-reads-have-a-share.md) | A view's own reads have a share of the memory, not all of it | Accepted, built |
+| [ADR-114](https://github.com/alimardon123/pondra/blob/main/docs/adr-114-a-file-keeps-what-a-kept-join-reads.md) | A new file keeps in memory what a kept join will read of it | Accepted, built |
+| [ADR-120](https://github.com/alimardon123/pondra/blob/main/docs/adr-120-a-view-far-behind-catches-up-in-steps.md) | A view that is far behind catches up in steps, in bounded memory | Accepted, built |
+
+## Loads, files and memory
+
+How rows come in and how they are kept.
+
+| Note | What it decides | Status |
+|---|---|---|
+| [ADR-089](https://github.com/alimardon123/pondra/blob/main/docs/adr-089-a-load-never-waits-for-its-files.md) | A load never waits for its files to be written | Accepted, built |
+| [ADR-091](https://github.com/alimardon123/pondra/blob/main/docs/adr-091-memory-holds-what-is-read.md) | The columns held in memory take the bytes their numbers need | Accepted, built |
+| [ADR-093](https://github.com/alimardon123/pondra/blob/main/docs/adr-093-other-engines-are-told-whole-versions.md) | Other engines are told only whole versions of a table | Accepted, built |
+| [ADR-097](https://github.com/alimardon123/pondra/blob/main/docs/adr-097-numbers-are-packed.md) | Whole numbers packed in files as distances from the value before | Accepted, built |
+| [ADR-103](https://github.com/alimardon123/pondra/blob/main/docs/adr-103-a-bulk-write-keeps-the-clusters-order.md) | A bulk write keeps the table's `cluster_by` order | Accepted, built |
+| [ADR-108](https://github.com/alimardon123/pondra/blob/main/docs/adr-108-a-logged-batchs-numbers-are-packed.md) | Numbers packed in the log too | Accepted, built |
+| [ADR-112](https://github.com/alimardon123/pondra/blob/main/docs/adr-112-a-fold-holds-a-slice.md) | The log becomes files a slice at a time | Accepted, built |
+| [ADR-116](https://github.com/alimardon123/pondra/blob/main/docs/adr-116-a-loads-steps-share-their-memory.md) | A load's steps share their memory | Accepted, built |
+| [ADR-117](https://github.com/alimardon123/pondra/blob/main/docs/adr-117-a-loads-log-goes-out-as-it-was-made.md) | A load's log goes out in the pieces it was made in | Accepted, built |
+| [ADR-119](https://github.com/alimardon123/pondra/blob/main/docs/adr-119-a-small-write-after-a-load.md) | A small write after a big load doesn't wait for it | Accepted, built |
+| [ADR-123](https://github.com/alimardon123/pondra/blob/main/docs/adr-123-a-keyed-tables-files-merge-by-key.md) | The files of a table with a primary key merge by key, without gathering every row | Accepted, built |
+
+## The catalog and the bucket
+
+Fewer requests, and faster starts.
+
+| Note | What it decides | Status |
+|---|---|---|
+| [ADR-077](https://github.com/alimardon123/pondra/blob/main/docs/adr-077-restart-and-lead-in-place.md) | A node restarts in place in every form, the program too; a claimer leads beside its follower node instead of restarting | Accepted; part 1 built |
+| [ADR-083](https://github.com/alimardon123/pondra/blob/main/docs/adr-083-a-gap-in-the-stream-waits.md) | A node that missed commits waits for them, so no read goes back in time | Accepted, built |
+| [ADR-094](https://github.com/alimardon123/pondra/blob/main/docs/adr-094-a-one-off-writer-adds-to-the-log.md) | A one-off write adds to the catalog's log without opening the catalog | Accepted, built |
+| [ADR-095](https://github.com/alimardon123/pondra/blob/main/docs/adr-095-the-catalogs-log-once-a-second.md) | The catalog's log written once a second when nothing waits for it | Accepted, built |
+| [ADR-096](https://github.com/alimardon123/pondra/blob/main/docs/adr-096-every-leader-starts-on-the-log-alone.md) | Every leader starts from the log alone | Accepted, built |
+| [ADR-098](https://github.com/alimardon123/pondra/blob/main/docs/adr-098-a-one-off-write-takes-no-term.md) | A one-off write with no node running claims nothing | Accepted, built |
+| [ADR-105](https://github.com/alimardon123/pondra/blob/main/docs/adr-105-a-node-answers-before-it-leads.md) | A node answers before it leads | Accepted, built |
+| [ADR-106](https://github.com/alimardon123/pondra/blob/main/docs/adr-106-a-reader-follows-the-catalogs-log.md) | A reader follows the catalog's log, one request a look | Accepted, built |
+| [ADR-111](https://github.com/alimardon123/pondra/blob/main/docs/adr-111-a-snapshot-under-load.md) | The catalog's snapshot written while commits go on | Accepted, built |
+| [ADR-113](https://github.com/alimardon123/pondra/blob/main/docs/adr-113-the-logs-fold.md) | When a one-off writer folds the catalog's log | Accepted, built |
+| [ADR-115](https://github.com/alimardon123/pondra/blob/main/docs/adr-115-a-statement-beside-a-server.md) | `pondra sql` beside a running server reads the log, too | Accepted, built |
+
+## Queries and the build
+
+Faster answers, and a smaller program.
+
+| Note | What it decides | Status |
+|---|---|---|
+| [ADR-081](https://github.com/alimardon123/pondra/blob/main/docs/adr-081-the-page-keeps-a-snappy-chunk.md) | The browser page keeps a loaded file's compressed chunks as they are | Accepted, built |
+| [ADR-085](https://github.com/alimardon123/pondra/blob/main/docs/adr-085-a-lost-members-scans-are-shared.md) | A lost node's share of a query is dealt again to the others | Accepted, built |
+| [ADR-099](https://github.com/alimardon123/pondra/blob/main/docs/adr-099-datafusion-with-our-changes.md) | DataFusion and Arrow taken with small changes of our own | Accepted, built |
+| [ADR-102](https://github.com/alimardon123/pondra/blob/main/docs/adr-102-the-parser-with-our-changes.md) | The SQL parser taken the same way | Accepted, built |
+| [ADR-107](https://github.com/alimardon123/pondra/blob/main/docs/adr-107-the-cheaper-cut-first.md) | Of a filter and a join's lookup, the cheaper one runs first | Accepted, built |
+| [ADR-110](https://github.com/alimardon123/pondra/blob/main/docs/adr-110-a-release-is-built-from-a-profile.md) | A release's program built from a profile of what runs | Accepted, built |
+| [ADR-118](https://github.com/alimardon123/pondra/blob/main/docs/adr-118-rows-by-another-column.md) | Rows found by another column, with no plan and no index | Accepted, built |
+| [ADR-122](https://github.com/alimardon123/pondra/blob/main/docs/adr-122-a-row-with-its-parents-columns.md) | A row with its parents' columns, answered by lookups | Accepted, built |
 
 ## Other documents
 
