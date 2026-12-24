@@ -210,9 +210,9 @@ impl Disk {
     }
 
     /// Fetch a whole object into the tier in the background (at most 4 at a time), unless it is already here or on its way.
-    /// True when it started a fetch (not there, not on its way).
+    /// True when it started a fetch (not there, not on its way, and the tier has room for something).
     pub fn fetch_later(self: &Arc<Self>, key: String) -> bool {
-        if self.get(&key).is_some() || self.busy.lock().unwrap().contains(&key) {
+        if self.limit() == 0 || self.get(&key).is_some() || self.busy.lock().unwrap().contains(&key) {
             return false;
         }
         let disk = self.clone();
@@ -583,10 +583,14 @@ impl CachedStore {
     /// A file fetched for a read goes to the SSD tier whole, as the statement's share allows: a statement's fetches stay
     /// within a quarter of the tier (`SHARE`), past that the file is read through and remembered in `seen`, and the next
     /// read by ANOTHER statement keeps it, whatever that statement's share. Work with no statement (the node's own) fetches as before.
-    /// A whole file the read has (`whole_file`) is kept from its bytes, with no request (`Disk::keep_later`).
+    /// A whole file the read has (`whole_file`) is kept from its bytes, with no request (`Disk::keep_later`). One that the whole
+    /// tier has no room for (a full disk's tier has none) is left where it is: it was fetched after each read, and let go of.
     fn admit(&self, location: &Path, entry: &Entry, head: bool) {
         let Some((disk, key)) = self.tier_of(location) else { return };
         let size = entry.1.size;
+        if size > disk.limit() {
+            return;
+        }
         let whole = whole_file(entry, head).then(|| entry.0.clone());
         // (the one place that fills the tier under a key: from the bytes read, or by a fetch)
         let fill = |k: String| match &whole {
@@ -1163,6 +1167,32 @@ mod tests {
         assert_eq!(reads(&metrics), 1, "the tier answers the second store");
         std::fs::remove_dir_all(&dir).unwrap();
         Ok(())
+    }
+
+    /// A file that the tier has no room for is read as it is asked for and never fetched whole beside that, however often it is
+    /// read: a tier of no bytes, and one smaller than the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_past_the_tiers_room_is_not_fetched_for_it() {
+        use crate::requests::{counting, Requests};
+        use object_store::ObjectStoreExt as _;
+        use object_store_df::ObjectStoreExt as _;
+        for (room, fetched) in [(0, 0), (FILE - 1, 0), (FILE * 8, 1)] {
+            let inner = Arc::new(object_store::memory::InMemory::new());
+            inner.put(&object_store::path::Path::from("lk/data/t/f.parquet"), vec![1u8; FILE as usize].into()).await.unwrap();
+            let metrics: Arc<crate::metrics::Metrics> = Default::default();
+            let folder = crate::store::counted(Arc::new(object_store::prefix::PrefixStore::new(inner.clone(), "lk")), &metrics);
+            let dir = std::env::temp_dir().join(format!("pondra-room-{}", uuid::Uuid::new_v4().simple()));
+            let disk = Disk::open(dir.clone(), Some(room), folder, crate::node_state::NodeState::unhosted()).unwrap();
+            let store = CachedStore::new(inner, 0, Some((disk.clone(), "lk".into())), "lk");
+            for _ in 0..3 {
+                counting(Requests::within_current(), store.get_range(&Path::from("lk/data/t/f.parquet"), 10..20)).await.unwrap();
+            }
+            assert_eq!(disk.fetch_later("data/t/other.parquet".into()), room > 0);
+            assert_eq!(on_tier(&disk, "data/t/f.parquet").await, fetched > 0, "a tier of {room} bytes");
+            let asked = metrics.object_reads.load(Ordering::Relaxed);
+            assert_eq!(asked, fetched + u64::from(room > 0), "a tier of {room} bytes: the file's fetches, and the other's");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// A base's files go on the base's own SSD tier (`add_lake`'s), a lake's on its own, and a lake with no tier on neither.

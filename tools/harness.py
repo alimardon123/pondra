@@ -2489,7 +2489,7 @@ def memory():
         said = subprocess.run([BIN, "--version"], env={**os.environ, "_RJEM_MALLOC_CONF": "stats_print:true"}, capture_output=True, text=True, timeout=60)
         checks['jemalloc keeps its pages off huge pages (opt.thp "never"), whatever the system does'] = 'opt.thp: "never"' in said.stdout + said.stderr
         arenas = re.search(r"opt\.narenas: (\d+)", said.stdout + said.stderr)
-        checks[f"jemalloc keeps an arena for two cores ({cores} here)"] = bool(arenas) and int(arenas[1]) == (cores + 1) // 2
+        checks[f"jemalloc keeps an arena a core ({cores})"] = bool(arenas) and int(arenas[1]) == cores
     for name, good in checks.items():
         print(f"memory: {name}: {'OK' if good else 'FAIL'}")
     print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed) and {most_queries} of the queries' runtime ({pool} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")
@@ -12162,7 +12162,7 @@ def found():
     q("CREATE TABLE kept_files (s VARCHAR, b BYTEA)")
     q("INSERT INTO kept_files VALUES (up('x'), file_read('photos/a.txt')), ('y', NULL)")
     seen["nested"] = [q("SELECT rev(up(s)) AS a FROM words ORDER BY a"), q("SELECT rev(up(rev(s))) AS a FROM words ORDER BY a"), q("SELECT s FROM words WHERE rev(up(s)) = 'BA'"),
-                      q("SELECT rev(up(s)) AS a, count(*) AS n FROM words GROUP BY rev(up(s)) ORDER BY a"), q("SELECT up(CAST(file_read('photos/a.txt') AS VARCHAR)) AS a"),
+                      q("SELECT rev(up(s)) AS a, count(*) AS n FROM words GROUP BY rev(up(s)) ORDER BY a"), q("SELECT up(decode(file_read('photos/a.txt'))) AS a"),
                       q("SELECT s, byte_length(b) AS n FROM kept_files ORDER BY s")]
     as_("a", "CREATE FUNCTION up(s VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$\n    return s.upper()\n$$")
     seen["no python"] = _raises_text(lambda: as_("r", "SELECT up('a') AS a"))
@@ -34067,7 +34067,7 @@ def sparksql():
         "try": [r[0] for r in spark.sql("SELECT try_aes_decrypt(aes_encrypt('x', 'abcdefghijklmnop'), '0000111122223333') AS t").collect()],
         "short key": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'short') AS t").collect()),
         "ecb iv": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'abcdefghijklmnop', 'ECB', 'PKCS', unhex('00000000000000000000000000000000')) AS t").collect()),
-        "Pondra's SQL": q("SELECT CAST(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop') AS VARCHAR) AS t"),
+        "Pondra's SQL": q("SELECT convert_from(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop'), 'UTF8') AS t"),
     })
     ae = got["aes"]
     checks["Spark's aes_encrypt writes Spark's bytes (the docstring's GCM, with an AAD and without), each mode decrypts what it encrypts under each key length, an empty IV is random, try_aes_decrypt is NULL under a wrong key, a short key and an ECB IV are errors; Pondra's SQL has spark_aes_encrypt and spark_aes_decrypt"] = \

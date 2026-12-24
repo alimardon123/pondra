@@ -3323,7 +3323,7 @@ impl Lake {
                     self.states.files_gone(&m.garbage); // (the hot columns' old files: `LakeState::files_gone`)
                     // (files a tiering round writes; not a bulk load's big files, which only the queries that need them read)
                     if let Some(disk) = disk {
-                        m.files.into_iter().filter(|f| f.bytes <= 256 << 20 && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| {
+                        m.files.into_iter().filter(|f| f.bytes <= disk.limit().min(256 << 20) && !f.path.is_empty() && !f.path.starts_with("_base/")).for_each(|f| {
                             disk.fetch_later(f.path); // (started, or there already: nothing to say here)
                         });
                     }
