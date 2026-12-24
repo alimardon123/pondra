@@ -794,8 +794,8 @@ impl App {
         if first.folds.is_empty() && first.purges.is_empty() {
             return Ok((0, Duration::ZERO, Duration::ZERO)); // (the pressure check, most of the time: the lock isn't taken for nothing)
         }
-        if self.seq.as_ref().is_some_and(|s| s.behind(&self.lake)) {
-            first.folds.clear(); // (tiering is behind its writers: they wait for its folds, under the lock: `log::Pace`)
+        if self.seq.as_ref().is_some_and(|s| s.behind(&self.lake, 0)) {
+            first.folds.clear(); // (tiering is behind even its small writers: they wait for its folds, under the lock: `log::Pace`)
         }
         // Up to 4 tables at once: on object storage each round is a few storage round trips, so tables side by side finish in
         // the time of one (memory stays bounded: `tier::FOLD_ROWS` a job). Each table's work is its own: one that fails (rows

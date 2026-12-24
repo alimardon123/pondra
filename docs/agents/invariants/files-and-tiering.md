@@ -193,7 +193,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    time (`App::folding`). `cargo test --lib a_fold_runs_outside a_fold_lands_beside`, `harness.py backpressure`
 576. **A small write goes past the line a load waits at** (`log::line`, ADR-119). `--backlog` rows may wait in the log, a quarter more
    for a write of a hundredth of them or fewer. A load leaves the log filled up to the line, and the small write that crossed it
-   waited for all the load's folds: 3 s for a thousand rows. A big append waits in the sequencer, and one that takes the lake's
+   waited for all the load's folds: 3 s for 77,000 rows. A big append waits in the sequencer (with those queued beside it), and one that takes the lake's
    lock waits before it does (`Sequencer::paced`), as under it the pause lets it by. So tiering takes the lock for its folds only
    past the small writes' line (`Sequencer::behind`). `cargo test --lib a_small_write_goes_past`, `harness.py backpressure`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps

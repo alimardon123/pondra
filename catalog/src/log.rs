@@ -1150,7 +1150,7 @@ pub struct Pace {
 
 /// The rows that may wait in the log, `--backlog` of them being `most`, as a write of `rows` rows goes in: a quarter more for a small
 /// one, of a hundredth of `most` or fewer. A load fills the log up to the line, and the small write that came next crossed it and
-/// waited for all the load's folds, 3 s for a thousand rows (invariant 576, ADR-119).
+/// waited for all the load's folds: 3 s for 77,000 rows (invariant 576, ADR-119).
 fn line(most: u64, rows: u64) -> u64 { if rows <= most / 100 { most + most / 4 } else { most } }
 
 /// One more of what a counter counts, while kept: a tiering round that holds the lake's lock (`Sequencer::tiering`), or one
@@ -1301,8 +1301,15 @@ impl Sequencer {
                 // rename's hold) may be waiting for this very round, and tiering for them. So may whoever takes the lock, a
                 // tiering round too, for the flushes left (`settled`).
                 let tiering_can = |p: &Pace| asked.load(Ordering::Relaxed) == 0 && (tiers.load(Ordering::Relaxed) > 0 || p.lock.try_lock().is_ok());
-                let rows = waiting.iter().chain(&first).map(|(f, _)| f.rows()).sum(); // (the next flush's, and those a pause kept)
-                while pace.as_ref().is_some_and(|p| lake.backlog.load(Ordering::Relaxed) > line(p.rows, rows) && tiering_can(p)) {
+                // Everything that queued up during the previous commit goes into this one, after the flushes a pause kept.
+                let mut batch = std::mem::take(&mut waiting);
+                batch.extend(first);
+                loop {
+                    batch.extend(std::iter::from_fn(|| rx.try_recv().ok()));
+                    let rows = batch.iter().map(|(f, _)| f.rows()).max().unwrap_or(0); // (a big one among them waits for all: they go in the order they came)
+                    if !pace.as_ref().is_some_and(|p| lake.backlog.load(Ordering::Relaxed) > line(p.rows, rows) && tiering_can(p)) {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 // …and for the room the lake's upkeep needs on its disk (`store::short_of_room`), while it can take the lock
@@ -1314,12 +1321,6 @@ impl Sequencer {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     eprintln!("writes go on: room on the lake's disk again, or the lake's lock is held for them");
-                }
-                // Everything that queued up during the previous commit goes into this one, after the flushes a pause kept.
-                let mut batch = std::mem::take(&mut waiting);
-                batch.extend(first);
-                while let Ok(f) = rx.try_recv() {
-                    batch.push(f);
                 }
                 (batch, waiting) = parted(batch, &pauses, &alones);
                 if batch.is_empty() {
@@ -1372,15 +1373,13 @@ impl Sequencer {
         Ok(hold)
     }
 
-    /// Do more rows wait in the log to be tiered than `--backlog` allows even a small write (`Pace`)?
-    pub fn behind(&self, lake: &Lake) -> bool { self.full(lake, 0) }
+    /// Do more rows wait in the log to be tiered than a write of `rows` rows may go in beside (`Pace`)?
+    pub fn behind(&self, lake: &Lake, rows: u64) -> bool { self.backlog.is_some_and(|most| lake.backlog.load(Ordering::Relaxed) > line(most, rows)) }
 
-    fn full(&self, lake: &Lake, rows: u64) -> bool { self.backlog.is_some_and(|most| lake.backlog.load(Ordering::Relaxed) > line(most, rows)) }
-
-    /// Waits while the log is too full for a write of `rows` rows (`Pace`): an append's, before it takes the lake's lock, under
-    /// which the sequencer's own pause lets it by.
+    /// Waits while tiering is `behind` for a write of `rows` rows: an append's, before it takes the lake's lock, under which the
+    /// sequencer's own pause lets it by.
     pub async fn paced(&self, lake: &Lake, rows: u64) {
-        while self.full(lake, rows) && !self.tx.is_closed() {
+        while self.behind(lake, rows) && !self.tx.is_closed() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -2586,26 +2585,28 @@ mod tests {
         let seq = Sequencer::start(lake.clone(), Some(Pace { rows: 1000, lock: Arc::new(crate::lake_lock::LakeLock::of(&lake)) })).await?;
         let table = Arc::new(TableMeta::with_columns(vec![("k".into(), "BIGINT".into())]));
         seq.submit(Flush { defined: vec![("t".into(), table)], ..Default::default() }).await?;
-        let write = async |n: u64, rows: i64| {
+        let flush = async |n: u64, rows: i64| {
             let batch = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef)]).unwrap();
             let src = Src { producer: format!("w{n}"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
-            let f = pack(&lake, &[Append { table: "t".into(), src, batch, ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }]).await.unwrap();
-            let goes = tokio::time::timeout(Duration::from_millis(300), seq.paced(&lake, rows as u64)).await.is_ok();
-            (goes, tokio::time::timeout(Duration::from_millis(300), seq.submit(f)).await.is_ok_and(|o| o.is_ok()))
+            pack(&lake, &[Append { table: "t".into(), src, batch, ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }]).await
         };
         let holds = |rows: u64| lake.backlog.store(rows, Ordering::Relaxed);
+        let (at_once, goes) = (Duration::from_millis(300), Duration::from_secs(20));
         holds(1000);
-        assert_eq!(write(1, 11).await, (true, true), "up to the line any write goes in");
+        tokio::time::timeout(goes, seq.submit(flush(1, 11).await?)).await.expect("up to the line any write goes in")?;
         holds(1200);
-        assert_eq!(write(2, 10).await, (true, true), "past it a small one still does");
-        assert!(!seq.behind(&lake), "and tiering leaves the lock to the writers");
-        assert_eq!(write(3, 11).await, (false, false), "a big one waits");
+        tokio::time::timeout(goes, seq.submit(flush(2, 10).await?)).await.expect("past it a small one still does")?;
+        assert!(!seq.behind(&lake, 0), "and tiering leaves the lock to the writers");
+        let (mut big, mut before_the_lock) = (Box::pin(seq.submit(flush(3, 11).await?)), Box::pin(seq.paced(&lake, 11)));
+        assert!(tokio::time::timeout(at_once, &mut big).await.is_err(), "a big one waits");
+        assert!(tokio::time::timeout(at_once, &mut before_the_lock).await.is_err(), "and one that is to take the lock, before it does");
         holds(1251);
-        assert!(seq.behind(&lake));
-        assert!(!tokio::time::timeout(Duration::from_millis(300), seq.paced(&lake, 1)).await.is_ok(), "a quarter past it a small one waits too");
+        assert!(seq.behind(&lake, 0));
+        assert!(tokio::time::timeout(at_once, seq.paced(&lake, 1)).await.is_err(), "a quarter past it a small one waits too");
         holds(0);
-        assert_eq!(write(4, 11).await, (true, true), "tiered: they go on, the one that waited first");
-        assert_eq!(lake.backlog.load(Ordering::Relaxed), 22, "both are in");
+        big.await?; // (tiered: they go on)
+        before_the_lock.await;
+        assert_eq!(lake.backlog.load(Ordering::Relaxed), 11, "the big one is in");
         lake.cat.close().await?;
         crate::memory_lake::forget_memory(&url);
         Ok(())

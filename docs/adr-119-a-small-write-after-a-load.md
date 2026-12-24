@@ -17,19 +17,22 @@ lock for its view waits for the files of the load's last rows. An app that write
 ## Decision
 
 1. **A small write's line is a quarter further** (`log::line`). Small is a hundredth of `--backlog` or fewer rows: 100,000 by default, which
-   covers every statement of an app and most batches of a stream. A bigger write waits at the line, as before.
-2. **A big append waits before it takes the lake's lock** (`Sequencer::paced`), where it must take it (its table has a UNIQUE, or a view joins
-   it). The sequencer's own pause can't stop a write that holds the lock, so until now only tiering's hold of the lock stopped such a load,
+   covers every statement of an app and most batches of a stream. A bigger write waits at the line, as before, and so do the small ones
+   queued beside it: the queue keeps its order.
+2. **A big append waits before it takes the lake's lock** (`Sequencer::paced`), where it must take it (its table has a UNIQUE, or a view looks
+   its rows up). The sequencer's own pause can't stop a write that holds the lock, so until now only tiering's hold of the lock stopped such a load,
    and every other writer with it.
 3. **Tiering takes the lock for its folds only past the small writes' line** (`Sequencer::behind`). Before that they run outside it.
 
-So the log holds a quarter more rows at the most, and only while small writes alone outrun tiering. A load's own peak is what it was.
+So a load alone holds in the log what it did. A quarter more waits there where small writes outrun tiering, or where big writes run beside
+others that take the lock (an UPDATE, a COMMIT, a view run again): while one holds it the pause lets every write by, as it must, and
+tiering's own hold used to stand in the way of that.
 
 ## What stays
 
 - Small writes that outrun tiering for long wait at their own line, as all writes did.
-- A small append queued behind a big one that waits goes on when that one does: the sequencer keeps one queue, and a node one turn for
-  the appends that take the lock. Small writes beside a running load may still wait for a fold.
+- Small writes beside a running load may still wait for a fold, as they share the load's queue (the sequencer's, and a node's turn for the
+  appends that take the lock).
 
 ## Considered
 
