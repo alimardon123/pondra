@@ -465,7 +465,7 @@ jobs:
           name: wasm-bytes
           path: wasm-bytes.txt
           retention-days: 30
-      - uses: actions/upload-artifact@v6 # (not pondra-…, which release.yml takes)
+      - uses: actions/upload-artifact@v6 # (release.yml takes it by this name, not among its pondra-*)
         if: ${{ !cancelled() }} # (kept when its check fails too, to compare a module byte for byte)
         with:
           name: web-pkg
