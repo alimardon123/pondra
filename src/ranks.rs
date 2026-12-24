@@ -2,80 +2,97 @@
 //! DataFusion counts them as unsigned bigints, a type Postgres hasn't: a client was told numeric, a table made of one held
 //! numerics, and a division by one was no whole number's (`row_number() OVER () / 2` of the first row was 0.5, not 0).
 //!
-//! Each is DataFusion's own function under its own name, its answers read as signed: a partition's column of them is the
-//! same bytes under the other type, copied nowhere. A cast around the call would say the same type, but the rules that look
+//! Each is DataFusion's own function under its own name, its answers read as signed (a partition's column of them is the same
+//! bytes under the other type, copied nowhere), `ntile`'s written here (`Tiles`). A cast around the call would say the same type, but the rules that look
 //! for a ranking (a view's first rows, `top.rs`; a filter on a rank, `optimize.rs`) read the window's own column.
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array};
+use crate::windows_whole::{pieces, spans, window, Groups, InGroups};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array};
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UInt64Type};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
-use datafusion::logical_expr::{Documentation, LimitEffect, PartitionEvaluator, Signature, WindowUDF, WindowUDFImpl};
+use datafusion::logical_expr::{ColumnarValue, Documentation, LimitEffect, PartitionEvaluator, Signature, WindowUDF, WindowUDFImpl};
+use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
+use std::iter::repeat_n;
 use std::ops::Range;
 use std::sync::Arc;
 
 pub fn register(ctx: &SessionContext) {
-    for (name, answers) in [("row_number", DataType::Int64), ("rank", DataType::Int64), ("dense_rank", DataType::Int64), ("ntile", DataType::Int32)] {
-        let of = ctx.udwf(name).expect("DataFusion's own");
-        ctx.register_udwf(WindowUDF::new_from_impl(Signed { of, answers }));
+    let own = |name| ctx.udwf(name).expect("DataFusion's own");
+    for name in ["row_number", "rank", "dense_rank"] {
+        ctx.register_udwf(WindowUDF::new_from_impl(Signed(own(name))));
     }
+    ctx.register_udwf(window(Tiles(own("ntile"))));
 }
 
-/// `of`, a window function that answers unsigned bigints, answering `answers`.
+/// DataFusion's window function whose unsigned bigints are answered as bigints.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct Signed {
-    of: Arc<WindowUDF>,
-    answers: DataType,
-}
+struct Signed(Arc<WindowUDF>);
 
 impl WindowUDFImpl for Signed {
-    fn name(&self) -> &str { self.of.name() }
-    fn aliases(&self) -> &[String] { self.of.aliases() }
-    fn signature(&self) -> &Signature { self.of.signature() }
-    fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> { Ok(Arc::new(Field::new(args.name(), self.answers.clone(), false))) }
-    fn sort_options(&self) -> Option<SortOptions> { self.of.sort_options() }
-    fn documentation(&self) -> Option<&Documentation> { self.of.documentation() }
-    fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect { self.of.inner().limit_effect(args) }
-    fn partition_evaluator(&self, args: PartitionEvaluatorArgs) -> Result<Box<dyn PartitionEvaluator>> {
-        Ok(Box::new(Counts { of: self.of.partition_evaluator_factory(args)?, answers: self.answers.clone() }))
-    }
+    fn name(&self) -> &str { self.0.name() }
+    fn aliases(&self) -> &[String] { self.0.aliases() }
+    fn signature(&self) -> &Signature { self.0.signature() }
+    fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> { Ok(Arc::new(Field::new(args.name(), DataType::Int64, false))) }
+    fn sort_options(&self) -> Option<SortOptions> { self.0.sort_options() }
+    fn documentation(&self) -> Option<&Documentation> { self.0.documentation() }
+    fn limit_effect(&self, args: &[Arc<dyn PhysicalExpr>]) -> LimitEffect { self.0.inner().limit_effect(args) }
+    fn partition_evaluator(&self, args: PartitionEvaluatorArgs) -> Result<Box<dyn PartitionEvaluator>> { Ok(Box::new(Counts(self.0.partition_evaluator_factory(args)?))) }
 }
 
 #[derive(Debug)]
-struct Counts {
-    of: Box<dyn PartitionEvaluator>,
-    answers: DataType,
-}
+struct Counts(Box<dyn PartitionEvaluator>);
 
-impl Counts {
-    fn signed(&self, counts: ArrayRef) -> Result<ArrayRef> {
-        if self.answers != DataType::Int64 {
-            return Ok(datafusion::arrow::compute::cast(&counts, &self.answers)?); // (an `ntile`'s, at most its argument)
-        }
-        let counts = counts.as_primitive::<UInt64Type>();
-        Ok(Arc::new(Int64Array::new(ScalarBuffer::new(counts.values().inner().clone(), 0, counts.len()), counts.nulls().cloned())))
-    }
+fn signed(counts: ArrayRef) -> ArrayRef {
+    let counts = counts.as_primitive::<UInt64Type>();
+    Arc::new(Int64Array::new(ScalarBuffer::new(counts.values().inner().clone(), 0, counts.len()), counts.nulls().cloned()))
 }
 
 impl PartitionEvaluator for Counts {
-    fn is_causal(&self) -> bool { self.of.is_causal() }
-    fn evaluate_all(&mut self, values: &[ArrayRef], rows: usize) -> Result<ArrayRef> {
-        let counts = self.of.evaluate_all(values, rows)?;
-        self.signed(counts)
-    }
-    fn evaluate(&mut self, values: &[ArrayRef], range: &Range<usize>) -> Result<ScalarValue> {
-        match self.of.evaluate(values, range)? {
-            ScalarValue::UInt64(n) if self.answers == DataType::Int64 => Ok(ScalarValue::Int64(n.map(|n| n as i64))),
-            n => n.cast_to(&self.answers),
+    fn is_causal(&self) -> bool { self.0.is_causal() }
+    fn evaluate_all(&mut self, values: &[ArrayRef], rows: usize) -> Result<ArrayRef> { Ok(signed(self.0.evaluate_all(values, rows)?)) }
+    fn evaluate(&mut self, values: &[ArrayRef], range: &Range<usize>) -> Result<ScalarValue> { self.0.evaluate(values, range)?.cast_to(&DataType::Int64) }
+    fn evaluate_all_with_rank(&self, rows: usize, ranks: &[Range<usize>]) -> Result<ArrayRef> { Ok(signed(self.0.evaluate_all_with_rank(rows, ranks)?)) }
+    fn supports_bounded_execution(&self) -> bool { self.0.supports_bounded_execution() }
+    fn include_rank(&self) -> bool { self.0.include_rank() }
+}
+
+/// `ntile(n)`: DataFusion's, which reads `n` and refuses what isn't one, answered many groups at a time.
+#[derive(Debug)]
+struct Tiles(Arc<WindowUDF>);
+
+impl InGroups for Tiles {
+    fn name(&self) -> &str { self.0.name() }
+    fn signature(&self) -> &Signature { self.0.signature() }
+    fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> { Ok(Arc::new(Field::new(args.name(), DataType::Int32, false))) }
+    fn documentation(&self) -> Option<&Documentation> { self.0.documentation() }
+    fn groups(&self, args: PartitionEvaluatorArgs) -> Result<Box<dyn Groups>> {
+        let n = args.input_exprs().first().and_then(|e| e.downcast_ref::<Literal>()).map(|l| l.value().cast_to(&DataType::Int64));
+        self.0.partition_evaluator_factory(args)?;
+        match n.transpose()? {
+            Some(ScalarValue::Int64(Some(n))) if n > 0 => Ok(Box::new(Tiled(n as usize))),
+            _ => exec_err!("NTILE requires a positive integer"),
         }
     }
-    fn evaluate_all_with_rank(&self, rows: usize, ranks: &[Range<usize>]) -> Result<ArrayRef> { self.signed(self.of.evaluate_all_with_rank(rows, ranks)?) }
-    fn supports_bounded_execution(&self) -> bool { self.of.supports_bounded_execution() }
-    fn include_rank(&self) -> bool { self.of.include_rank() }
+}
+
+/// So many tiles: each of a group's gets as many rows as the others, the first ones a row more where they don't divide.
+struct Tiled(usize);
+
+impl Groups for Tiled {
+    fn answer(&mut self, _: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> Result<Vec<ArrayRef>> {
+        let rows = cuts.last().copied().unwrap_or(0);
+        let mut tiles: Vec<i32> = Vec::with_capacity(rows);
+        for (from, to) in spans(starts, rows) {
+            let (each, more) = ((to - from) / self.0, (to - from) % self.0);
+            (0..self.0.min(to - from)).for_each(|t| tiles.extend(repeat_n(t as i32 + 1, each + usize::from(t < more))));
+        }
+        Ok(pieces(cuts).map(|(from, to)| Arc::new(Int32Array::from(tiles[from..to].to_vec())) as ArrayRef).collect())
+    }
 }
 
 #[cfg(test)]
