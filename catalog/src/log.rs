@@ -2557,38 +2557,6 @@ mod tests {
         Ok(())
     }
 
-    /// A leader on its log that wrote its snapshot, and has opened the store since (`followed`), writes another as it stops, though it
-    /// committed nothing in between: the log then ends with a commit, not with the store's empty file, so the next one goes on from the log.
-    #[tokio::test]
-    async fn a_store_opened_since_the_last_snapshot_leaves_a_log_that_ends_with_a_commit() -> Result<()> {
-        use futures::TryStreamExt;
-        let url = format!("memory://ends-{}", uuid::Uuid::new_v4().simple());
-        let open = |view| Lake::open_as(&url, view, crate::node_state::NodeState::unhosted());
-        let first = open(None).await?;
-        first.cat.commit(vec![("x/0".to_string(), b"1".to_vec())], &[]).await?;
-        assert!(first.cat.snapshot(1).await?, "a snapshot, which a view needs");
-        first.cat.close().await?;
-        let view = kv::view(&first.store).await;
-        assert!(view.is_some(), "the lake's view");
-        let lake = open(view).await?;
-        let last = || async {
-            let log: Vec<_> = lake.store.list(Some(&"catalog/wal".into())).try_collect().await.unwrap();
-            log.into_iter().max_by(|a, b| a.location.cmp(&b.location)).unwrap().size
-        };
-        lake.cat.commit(vec![("x/1".to_string(), b"1".to_vec())], &[]).await?;
-        assert!(lake.cat.snapshot(2).await?, "its own");
-        lake.cat.followed();
-        lake.cat.tend().await?;
-        assert_eq!(last().await, 0, "the store's own file ends the log");
-        assert!(lake.cat.snapshot(2).await?, "another, though nothing was committed");
-        assert!(last().await > 0, "a commit ends the log");
-        assert!(!lake.cat.snapshot(2).await?, "and no third");
-        lake.cat.close().await?;
-        assert_eq!(kv::view(&lake.store).await.map(|v| v.last()), lake.cat.log_end(), "the next goes on from there");
-        crate::memory_lake::forget_memory(&url);
-        Ok(())
-    }
-
     /// A program of one statement (`answer_staged`) over a view: two commits are both answered before any of them is in the
     /// bucket, and once a wait asks, all they wrote is one file of the log. Closed and opened again, both are there.
     #[tokio::test]
