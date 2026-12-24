@@ -1104,6 +1104,31 @@ async fn writers_whose_clocks_are_ahead_never_take_a_live_leaders_lake() {
     }
 }
 
+/// A guest that follows its leader ends its statement without waiting for its own history line: the line goes to the leader as
+/// `later` (`Kept::leaving`, `Node::stop`), so the leader's commit of it, which the far bucket makes slowly, is not waited for. The
+/// line is in the history a second later, once. An INSERT still waits for its own rows, which are a commit of the leader's.
+#[tokio::test(start_paused = true)]
+async fn a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.start(0).await.unwrap();
+        c.sql(0, "CREATE TABLE t (id BIGINT)").await.unwrap();
+        c.sql(0, "INSERT INTO t VALUES (1)").await.unwrap();
+        c.faults(0).far(TRIP);
+        for (sql, mark) in [("SELECT count(*) AS n FROM t", "select"), ("INSERT INTO t VALUES (2)", "insert")] {
+            let began = crate::clock::now();
+            let answer = c.guest(1, &format!("{sql} -- {mark}"), mark).await;
+            let took = began.elapsed();
+            assert!(answer.is_ok(), "seed {seed}: {mark}: {answer:?}\n{}", c.met());
+            // (its statement's own calls: 105 ms on the sim's clock; waiting for the leader's commit of its line would add the leader's puts)
+            assert!(took < Duration::from_millis(130), "seed {seed}: {mark} ended after {took:?}, waiting on the leader's commit\n{}", c.met());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let line = c.sql(0, &format!("SELECT statement FROM pondra.history WHERE statement LIKE '%-- {mark}'")).await.unwrap();
+            assert_eq!(rows(&line).len(), 1, "seed {seed}: {mark}'s history line a second later, once\n{}", c.met());
+        }
+    }
+}
+
 /// `pondra sql` without the token its cluster's nodes were started with is refused by its leader: its statement says so
 /// (28P01, naming the token), not "still catching up" (57P03), after the statement's wait for its catalog (10 s), which a
 /// follower that just started is refused through until it reads the nodes' key (`copy_into_from_two_members_…`). (A
