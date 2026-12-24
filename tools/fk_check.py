@@ -38,13 +38,18 @@ Allowed, each named in the report and counted; anything else is a difference:
                    its rows still wait for COMMIT, and the left side takes it: COMMIT checks what is there then. The
                    round ends there, as above.
   ddl-after-writes the left refuses a change of a table's definition with 0A000, as its transaction has written rows
-                   of the table that wait for COMMIT, or mended rows for a constraint it adds; the right takes it. Not a matter of keys. The round ends there.
+                   of the table that wait for COMMIT, or mended rows for a constraint it adds; the right takes it, or refuses the rows
+                   it looks at. Not a matter of keys. The round ends there.
   at-once          the left ran a change of a table's definition in a transaction at once (its notice says so), and the
                    transaction then ended without a COMMIT, or went back to a savepoint: the left keeps the change. The
                    round ends there.
   switched-off     the left refuses a COMMIT, or a SET CONSTRAINTS ... IMMEDIATE, with 23503 in a transaction that switched keys
                    off, the right takes it, and holds an orphan then. (The left holding one is the difference it always is,
                    and a refusal where the right holds none is one too.) The round ends there.
+  written-before   the same in a transaction that added a NOT VALID key: the left asks at COMMIT for the keys of every row the
+                   transaction wrote, the right only of those written after the key was added. The round ends there.
+  one-name         the left refuses a CHECK the name of a unique index of its table, or the index the CHECK's (42710): its
+                   index is a constraint, and the right's is none. The round ends there.
   memory, 40001    none: an out-of-memory (53200) or a serialization failure (40001) on either side is a difference,
                    a 40001 with one session being a bug.
 
@@ -301,12 +306,15 @@ def execute(conn, sql):
 
 def judge(it, L, R):
     """The verdict on one statement's two answers: ok, refused (both, the same SQLSTATE), codes, late? and pending? (the
-    left took what the right refused with 23503 or 55006: the caller decides), ddl-after-writes, or the name of a difference."""
+    left took what the right refused with 23503 or 55006), switched-off? and one-name? (the left refused what the right took: the
+    caller decides these), ddl-after-writes, or the name of a difference."""
     states = {L.get("state"), R.get("state")} - {None}
     if states & NEVER:
         return "40001/memory"
     if L["ok"] and R["ok"]:
         return "ok" if L["count"] == R["count"] else "rowcount"
+    if L.get("state") == "0A000" and ("has writes pending in this transaction" in L["msg"] or "this DDL runs at once, and before it" in L["msg"]):
+        return "ddl-after-writes"  # (whatever the right says of the rows it looked at)
     if not L["ok"] and not R["ok"]:
         if L["state"] == R["state"]:
             return "refused"
@@ -317,10 +325,10 @@ def judge(it, L, R):
         return "late?"
     if R["ok"] and L.get("state") == "23503" and it.op in ("commit", "set"):
         return "switched-off?"
+    if R["ok"] and L.get("state") == "42710" and it.op == "add_rule":
+        return "one-name?"
     if L["ok"] and R.get("state") == "55006":
         return "pending?"
-    if R["ok"] and L.get("state") == "0A000" and ("has writes pending in this transaction" in L["msg"] or "this DDL runs at once, and before it" in L["msg"]):
-        return "ddl-after-writes"
     return "outcome"
 
 
@@ -342,7 +350,7 @@ class Round:
         self.conns, self.names, self.rnd, self.auto = conns, names, rnd, auto
         self.m, self.script = Model(), []
         self.counts, self.refused, self.rules = collections.Counter(), collections.Counter(), collections.Counter()
-        self.tx_n, self.last_refused, self.at_once, self.switched = 0, False, False, False
+        self.tx_n, self.last_refused, self.at_once, self.switched, self.unproven = 0, False, False, False, False
 
     def do(self, it):
         """Runs `it` on both servers, judges the answers and applies the agreed effect. Returns None, "ends" (the round
@@ -354,10 +362,16 @@ class Round:
         L, R = [execute(c, sql) for c in self.conns]
         self.at_once = was_tx and (self.at_once or any("ran at once" in n for n in NOTES))
         self.switched = (was_tx and self.switched) or it.op == "switch"
+        self.unproven = was_tx and (self.unproven or it.op == "alter" and bool(it.a["key"].get("not_valid")))
         verdict = judge(it, L, R)
         if verdict == "switched-off?":
-            if self.switched and self.orphans(right=True):
-                self.rules["switched-off"] += 1
+            if (self.switched or self.unproven) and self.orphans(right=True):
+                self.rules["switched-off" if self.switched else "written-before"] += 1
+                return "ends"
+            verdict = "outcome"
+        if verdict == "one-name?":
+            if {it.a["kind"], self.m.tables[it.a["table"]].get("rules", {}).get(it.a["name"])} == {"check", "index"}:
+                self.rules["one-name"] += 1
                 return "ends"
             verdict = "outcome"
         if verdict in ("late?", "pending?"):
