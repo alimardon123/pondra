@@ -6,7 +6,8 @@ order, onto main in a branch named `train`, starts CI on that branch once, and w
 moves main to the train's tip (a fast-forward). So main becomes exactly the tree CI tested, and GitHub
 marks each PR merged by itself. A check that can't flake (the build, the unit tests and static checks, the
 forms check: anything outside FLAKY) fails the train the minute it fails: the run is stopped and judged then,
-with no rerun. A red run whose failures can flake (the suites that run nodes) is retried once. Then the train
+with no rerun. A red run whose failures can flake (the suites that run nodes) is retried once. So is a
+job stopped at its time limit, when the program built and nothing failed: stopped twice, it is a failure. Then the train
 is halved (its first half is tested alone), so one PR can't hold the others for long. A train red only where
 main's own latest run is red waits for main's fix, and a PR labelled train that changes a file main's failure names
 is cut alone ahead of it, so main's fix never waits behind a train that waits for it. A PR labelled in the
@@ -259,6 +260,26 @@ class Train:
         """The run's failed jobs, so far, as {name: final}. A failure is final when a step failed in a job outside
         FLAKY: running it again changes nothing. A job that died with no failed step (its runner lost) may flake."""
         return {j["name"]: final(j) for j in self.jobs(run_id) if j["conclusion"] in RED}
+
+    def late_jobs(self, run_id):
+        """The jobs that never ended in a run whose program built: past their limit on a slow machine, GitHub calls them
+        cancelled. The green rest needs no second run. (On 12-23 a build of 20 minutes took over 50 on one machine, with
+        every other job green, and seven PRs waited for it.)"""
+        jobs = self.jobs(run_id)
+        built = any(j["name"] == "linux-x64" and j["conclusion"] == "success" for j in jobs)
+        return [j["name"] for j in jobs if j["conclusion"] == "cancelled"] if built else []
+
+    def again(self, run, names):
+        """Runs those jobs of the train's run again; False when GitHub won't (but for a run it began again already)."""
+        try:
+            self.write("POST", f"repos/{self.repo}/actions/runs/{run['id']}/rerun-failed-jobs")
+        except GitHubError as e:
+            say(f"no rerun of {run['html_url']}: {e}")
+            if "already running" not in str(e):
+                return False
+        self.waiting = True
+        say(f"rerun the train's jobs that were stopped: {', '.join(names)}")
+        return True
 
     def blamed(self, prs, heads, run):
         """The riders whose changes a final failure's log points at (`pointed`), when that is some of them and not
@@ -541,9 +562,11 @@ class Train:
         runs = {}
         for r in self.train_runs():
             runs.setdefault(r["head_sha"], r)   # (the newest run on each commit)
-        # Each car's last merge. A run stopped since PRs joined its car ends none (one stopped for a final failure does).
+        # Each car's last merge. A run stopped since PRs joined its car ends none (one stopped for a final failure does,
+        # and one with a job past its limit: a joiner stops a run before its program is built).
         ends = [i for i, (_, _, sha) in enumerate(merges) if sha in runs and (
-            runs[sha]["conclusion"] != "cancelled" or i == len(merges) - 1 or any(self.failed_jobs(runs[sha]["id"]).values()))]
+            runs[sha]["conclusion"] != "cancelled" or i == len(merges) - 1 or any(self.failed_jobs(runs[sha]["id"]).values())
+            or self.late_jobs(runs[sha]["id"]))]
         green = [i for i in ends if runs[merges[i][2]]["conclusion"] == "success"]
         if green:
             at = green[-1]
@@ -567,6 +590,11 @@ class Train:
             self.cancel(run)
             say(f"stopped the train's run: {', '.join(final)} failed")
         self.waiting = False
+        if not failed and (late := self.late_jobs(run["id"])):
+            if run["run_attempt"] == 1 and self.again(run, late):
+                return None
+            if run["run_attempt"] > 1:
+                failed = dict.fromkeys(late, False)   # (past its limit twice: a rider's change hangs it, more than a machine)
         if not failed:
             return self.cut(self.queue())   # cancelled, skipped, or red with no job to blame: cut and run it again
         if run["run_attempt"] == 1 and not final:

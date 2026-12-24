@@ -1,0 +1,35 @@
+name: label
+
+# What a label on a pull request starts: `train` a step of the merge train (train.yml, main's copy), `soak` a day's soak
+# on R2 (soak.yml) and `bench` the single-node benchmark (singlenode-bench.yml), both on the pull request's branch.
+# `ci` and `full-ci` are build.yml's own.
+# One small job here, and not a trigger in each of those: their jobs would stand on every pull request, skipped, once for
+# each label it is given (2026-12-23). And not on `pull_request_target`, which train.yml used: GitHub blocks that event in
+# public repositories since 2026-12-02 (https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/),
+# and each such run ended before it began, so a label waited for the train's next step. Nothing of the pull request
+# runs here, and its branch's name is read as data. A fork's token can't start a workflow, so its labels do nothing.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  start:
+    if: github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["train", "soak", "bench"]'), github.event.label.name)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ github.event.label.name }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          run() { gh workflow run "$1" --repo "$GITHUB_REPOSITORY" --ref "${@:2}"; }
+          case $LABEL in
+            train) run train.yml main ;;
+            soak) run soak.yml "$BRANCH" -f legs=5 -f hours=4.8 -f rate=500 -f batch=200 -f nodes=3 -f storage=r2 -f binary=ci ;;
+            bench) run singlenode-bench.yml "$BRANCH" ;;
+          esac
