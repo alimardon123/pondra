@@ -217,7 +217,9 @@ pub(crate) fn by_merging(
 /// The memory of a sort that spills, out of what it had of the statement's before it was refused more. Beside the statement's other
 /// steps, which take what is free, it might not get its first batch's: so much stays reserved (the second number) whatever it
 /// uses, half at first (a quarter for its merges, `with_its_own`, and as much for a batch). The rest is reserved as the sort
-/// takes it and given back as it spills: the steps above it (a file being written) and its neighbours need it meanwhile.
+/// takes it and given back as it spills: the steps above it (a file being written) and its neighbours need it meanwhile. Rows
+/// taken in are spilled where another has it by then; a merge of them has nothing left to spill, so it takes what it had lent
+/// back whatever is left (as `Ledger::lend` does for one that holds little).
 #[derive(Debug)]
 struct Lent {
     used: GreedyMemoryPool,
@@ -256,8 +258,11 @@ impl MemoryPool for Lent {
         let of = self.of.lock().unwrap();
         self.used.try_grow(reservation, more)?;
         let used = self.used.reserved();
-        let got = if used > of.0.size() { of.0.try_resize(used) } else { Ok(()) };
-        got.inspect_err(|_| self.used.shrink(reservation, more))
+        if used <= of.0.size() || !reservation.consumer().can_spill() {
+            of.0.resize(used.max(of.0.size()));
+            return Ok(());
+        }
+        of.0.try_resize(used).inspect_err(|_| self.used.shrink(reservation, more))
     }
 
     fn reserved(&self) -> usize { self.used.reserved() }
@@ -844,7 +849,8 @@ mod tests {
         let of = MemoryConsumer::new("sort").register(&pool);
         of.resize(40 << 20);
         let lent = Arc::new(Lent { used: GreedyMemoryPool::new(40 << 20), of: Mutex::new((of, 20 << 20)) });
-        let sort = MemoryConsumer::new("rows").register(&(Arc::clone(&lent) as Arc<dyn MemoryPool>));
+        let own = Arc::clone(&lent) as Arc<dyn MemoryPool>;
+        let (sort, merge) = (MemoryConsumer::new("rows").with_can_spill(true).register(&own), MemoryConsumer::new("merge").register(&own));
         let is = |used: usize, reserved: usize| assert_eq!((lent.reserved() >> 20, pool.reserved() >> 20), (used, reserved));
         sort.try_grow(30 << 20).unwrap();
         is(30, 40);
@@ -856,10 +862,14 @@ mod tests {
         sort.try_grow(20 << 20).unwrap();
         is(25, 100);
         assert!(sort.try_grow(1 << 20).is_err(), "what another has");
+        merge.try_grow(3 << 20).unwrap();
+        is(28, 103);
+        assert!(merge.try_grow(13 << 20).is_err(), "more than it had");
+        merge.shrink(3 << 20);
         sort.shrink(23 << 20);
         lent.sorted();
         is(2, 78);
-        drop((sort, lent));
+        drop((sort, merge, own, lent));
         assert_eq!(pool.reserved(), 75 << 20);
     }
 
