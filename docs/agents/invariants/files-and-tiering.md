@@ -188,9 +188,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    engines are not told of it (560). A table's `rows_at` never goes back, though a bulk write's newer rows landed meanwhile: a
    REPEATABLE READ snapshot tells by it that the files hold rows it must not see. Nor does it pass the lake's last commit: the number
    of a commit to come made that one's rows look only rewritten to other engines (161). Such a fold says that its rows came in
-   `TableMeta::folded_late`. And past `--backlog` the folds take the lock as they did
+   `TableMeta::folded_late`. And well past `--backlog` (576) the folds take the lock as they did
    (`Sequencer::behind`): what holds back the writes that take it, whom the sequencer's pause lets by (283). One tier step at a
    time (`App::folding`). `cargo test --lib a_fold_runs_outside a_fold_lands_beside`, `harness.py backpressure`
+576. **A small write goes past the line a load waits at** (`log::line`, ADR-119). `--backlog` rows may wait in the log, a quarter more
+   for a write of a hundredth of them or fewer. A load leaves the log filled up to the line, and the small write that crossed it
+   waited for all the load's folds: 3 s for a thousand rows. A big append waits in the sequencer, and one that takes the lake's
+   lock waits before it does (`Sequencer::paced`), as under it the pause lets it by. So tiering takes the lock for its folds only
+   past the small writes' line (`Sequencer::behind`). `cargo test --lib a_small_write_goes_past`, `harness.py backpressure`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
    what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
    that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they

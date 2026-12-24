@@ -40795,7 +40795,10 @@ def backpressure():
     again holds that lock while its rows commit, so a commit held back behind tiering stopped every
     write for good (Nexmark's twenty views, now and then). 8,000 rows written fast, 500 a write,
     wait for tiering (never half of them in the log at once; all of them without the wait); then
-    150 writes under two such views each answer in time, and the views == their queries."""
+    150 writes under two such views each answer in time, and the views == their queries. A small write
+    goes on past the line that a load filled the log to, a big one waits for the round (invariant 576),
+    into a table alone and into one a view joins, whose appends take that lock."""
+    import concurrent.futures as cf
     lake = new_lake()
     node = Node(lake, A.port, tier_secs=2, backlog=1000).start()
     q = lambda s: sql(A.port, s)
@@ -40822,6 +40825,27 @@ def backpressure():
             slowest = max(slowest, time.time() - t)
         checks[f"…while views run their queries again: 150 writes, each in time (slowest {slowest:.1f} s{'; ' + stuck if stuck else ''})"] = stuck is None
         checks["…and the views == their queries"] = stuck is None and all(_bykey_same(q, name, query, by) for name, (query, by) in views.items())
+        node.stop()
+        node = Node(lake, A.port, tier_secs=60, backlog=1000).start()
+        q("CREATE TABLE ab (k BIGINT, v BIGINT)")
+        q("CREATE TABLE names (k BIGINT, n VARCHAR)")
+        q("CREATE MATERIALIZED VIEW named AS SELECT e.k, e.v, n.n FROM ab e JOIN names n ON e.k = n.k")
+        for t in ("ev", "ab"):
+            call(A.port, "POST", "/tier", timeout=60)
+            put = lambda i, n, t=t: call(A.port, "POST", f"/append/{t}?producer=line&seq={i + 1}", rows(i, n), timeout=60)
+            put(0, 1000)
+            took = []
+            for i in range(1, 21):
+                s = time.time()
+                put(i, 5)
+                took.append(time.time() - s)
+            with cf.ThreadPoolExecutor(1) as pool:
+                big = pool.submit(put, 21, 500)
+                waits = not cf.wait([big], timeout=1).done
+                call(A.port, "POST", "/tier", timeout=60)
+                big.result()
+            what = "a table a view joins" if t == "ab" else "a table"
+            checks[f"into {what}, past the line: 20 small writes go on (slowest {max(took):.1f} s), a big one waits for the round"] = max(took) < 5 and waits
     finally:
         node.kill()
     for name, good in checks.items():

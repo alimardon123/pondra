@@ -775,8 +775,8 @@ impl App {
     /// The tier step (`tier_all`'s first; the job kinds `tiering` and `tiering backlog`): the tables with at least `min_rows`
     /// rows in the log (0: all of them) tiered, the changed rows of those whose purge is due out of their files, and what
     /// changed published for other engines (which see a row about 30 ms after its ack: freshness.py). The folds run outside
-    /// the lake's lock, taken only to land each (`tier::tier_table`), so no write waits for one, but past `--backlog`, when
-    /// every write is to (`log::Pace`); then the purges and the publish under one hold of it (a table between its fold and its
+    /// the lake's lock, taken only to land each (`tier::tier_table`), so no write waits for one, but well past `--backlog`, when
+    /// every write is to (`Sequencer::behind`); then the purges and the publish under one hold of it (a table between its fold and its
     /// purge is torn, and no other engine is told of it: `TableMeta::torn`). One step at a time (`folding`). `leave`: a table
     /// being merged (`tier::being_merged`) is left to the next step where this one would let its merge go: not purged, and not
     /// folded where its folds shadow its older files or its purge is due (the paced `tiering` kind's). Without it (`tier_all`,
