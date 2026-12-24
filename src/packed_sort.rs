@@ -229,7 +229,8 @@ struct Lent {
 impl Lent {
     /// Its rows go out: the merge of what it spilled takes little. (A batch read back may be larger than the one before it.)
     fn sorted(&self) {
-        let (used, mut of) = (self.used.reserved(), self.of.lock().unwrap());
+        let mut of = self.of.lock().unwrap();
+        let used = self.used.reserved();
         of.1 = of.1.min(used + used / 2 + LEAST / 8);
         of.0.resize(used.max(of.1));
     }
