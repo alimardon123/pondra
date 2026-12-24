@@ -2366,9 +2366,9 @@ async fn one_off_writers_fold_the_log_now_and_then() {
         }
         let began = crate::clock::now();
         let mut rows = 0i64;
-        for g in 1..=3 {
-            let text: String = (0..80).map(|_| { rows += 1; format!("INSERT INTO t VALUES ({rows}); ") }).collect();
-            c.guest(g, &text, &format!("eighty rows, guest {g}")).await.unwrap_or_else(|e| panic!("seed {seed}: guest {g}: {e:#}"));
+        while newest_under(&c, "lake/catalog/wal/").await < 200 {
+            let text: String = (0..20).map(|_| { rows += 1; format!("INSERT INTO t VALUES ({rows}); ") }).collect();
+            c.guest(1, &text, &format!("twenty rows, up to {rows}")).await.unwrap_or_else(|e| panic!("seed {seed}: row {rows}: {e:#}"));
         }
         while newest_under(&c, "lake/catalog/wal/").await < 255 {
             rows += 1;
