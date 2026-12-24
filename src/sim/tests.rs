@@ -2216,6 +2216,27 @@ async fn an_attached_lake_asks_little_while_idle() {
     }
 }
 
+/// A table another program has just made in an attached lake is there for an INSERT at once, with a column list and without: the node's
+/// view of that lake is up to a look behind it, so a table it doesn't have is looked for in the lake's log before it is refused.
+#[tokio::test(start_paused = true)]
+async fn an_insert_finds_a_table_just_made_in_an_attached_lake() {
+    for seed in seeds() {
+        let (c, other) = (Cluster::new(seed, 1), Cluster::new(seed + 1_000, 1));
+        other.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.start(0).await.unwrap();
+        c.sql(0, &format!("ATTACH '{}' AS other", other.dir(0))).await.unwrap();
+        assert_eq!(count(&c, 0, "other.t").await, Some(0), "seed {seed}\n{}", c.met());
+        for (i, list) in ["", " (id)"].into_iter().enumerate() {
+            other.guest(0, &format!("CREATE TABLE n{i} (id BIGINT)"), &format!("made {i}")).await.unwrap();
+            // (it goes on to the lake's leader. Nobody leads it, and the program that would for a moment is no part of the sim)
+            let e = c.sql(0, &format!("INSERT INTO other.n{i}{list} VALUES (1)")).await.expect_err("no leader there");
+            assert!(format!("{e:#}").contains("couldn't lead the lake"), "seed {seed}: INSERT INTO n{i}{list}: {e:#}\n{}", c.met());
+        }
+        let e = c.sql(0, "INSERT INTO other.nowhere VALUES (1)").await.expect_err("no such table");
+        assert!(format!("{e:#}").contains("no table other.nowhere"), "seed {seed}: {e:#}");
+    }
+}
+
 /// The ids of the rows of `answer`, in its order (a `SELECT id FROM t ORDER BY id`).
 fn ids_of(answer: &serde_json::Value) -> Vec<i64> { rows(answer).iter().filter_map(|r| r["id"].as_i64()).collect() }
 
