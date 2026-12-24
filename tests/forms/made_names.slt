@@ -1,0 +1,97 @@
+# The columns of a table or a view made of a query: an expression with no AS is named as it was written (DuckDB's names
+# but for its parentheses, `(1 + 1)`), not by the plan (`Int64(1) + Int64(1)`, `sum(made_from.v)`).
+
+statement ok
+CREATE TABLE made_from AS SELECT * FROM (VALUES (1, 'a', 2.5), (2, 'b', 3.5), (2, 'c', 4.0)) t(k, s, v)
+
+statement ok
+CREATE TABLE made AS SELECT k, sum(v), 1 + 1, 1+1, count(*), k::text || 'x', max(s) AS top, nvl(k, 0) FROM made_from GROUP BY k
+
+query T
+SELECT column_name FROM information_schema.columns WHERE table_name = 'made' ORDER BY ordinal_position
+----
+k
+sum(v)
+1 + 1
+1 + 1_1
+count(*)
+k::TEXT || 'x'
+top
+nvl(k, 0)
+
+query RIT
+SELECT "sum(v)", "1 + 1_1", "k::TEXT || 'x'" FROM made ORDER BY k
+----
+2.5 2 1x
+7.5 2 2x
+
+# A UNION's columns are its first query's; a name with a quote in it is one all the same.
+statement ok
+CREATE TABLE made_union AS (SELECT upper('a"b'), -1 UNION ALL SELECT 'c', 2)
+
+query TI
+SELECT "upper('a""b')", "-1" FROM made_union ORDER BY 2
+----
+A"B -1
+c 2
+
+statement ok
+CREATE VIEW made_view AS SELECT s, v * 2 FROM made_from
+
+query TR
+SELECT s, "v * 2" FROM made_view ORDER BY s
+----
+a 5
+b 7
+c 8
+
+statement ok
+CREATE MATERIALIZED VIEW made_kept AS SELECT k, sum(v) FROM made_from GROUP BY k
+
+statement ok
+INSERT INTO made_from VALUES (1, 'd', 1.5)
+
+query IR
+SELECT k, "sum(v)" FROM made_kept ORDER BY k
+----
+1 4
+2 7.5
+
+# With names of its own, it has those.
+statement ok
+CREATE VIEW made_named (a, b) AS SELECT s, v * 2 FROM made_from
+
+query TR
+SELECT a, b FROM made_named ORDER BY a LIMIT 1
+----
+a 5
+
+# A struct's unnest is its fields.
+statement ok
+CREATE TABLE made_fields AS SELECT unnest({'x': 1, 'y': 2})
+
+query II
+SELECT x, y FROM made_fields
+----
+1 2
+
+statement ok
+DROP VIEW made_named
+
+statement ok
+DROP MATERIALIZED VIEW made_kept
+
+statement ok
+DROP VIEW made_view
+
+statement ok
+DROP TABLE made_fields
+
+statement ok
+DROP TABLE made_union
+
+statement ok
+DROP TABLE made
+
+statement ok
+DROP TABLE made_from

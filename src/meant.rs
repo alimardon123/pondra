@@ -245,7 +245,7 @@ fn item(items: &[SelectItem], at: usize) -> Option<&SelectItem> {
 }
 
 /// The item a position names, counted from 0.
-fn place(e: &Expr) -> Option<usize> {
+pub(crate) fn place(e: &Expr) -> Option<usize> {
     let Expr::Value(v) = e else { return None };
     let Value::Number(n, _) = &v.value else { return None };
     n.parse::<usize>().ok()?.checked_sub(1)

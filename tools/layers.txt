@@ -162,6 +162,7 @@ duck_misc engine
 duck_types engine
 dialect_stmts engine
 quantiles engine
+modes engine
 diff engine
 duck_names engine
 redirect engine
@@ -355,6 +356,7 @@ ranks engine
 tasks engine
 temp engine
 tier engine
+by_key engine
 time_steps engine
 top engine
 txn engine
@@ -396,6 +398,8 @@ pg_json engine
 pg_json_edit engine
 pg_json_make engine
 pg_json_sets engine
+headings engine
+beside_rows engine
 pg_names engine
 pg_text engine
 pg_trace engine

@@ -3439,9 +3439,13 @@ fn args(f: &Function) -> Vec<&Expr> {
 fn within_group(f: &mut Function) -> Result<()> {
     let n = function_name(f);
     if n == "mode" && f.within_group.len() == 1 && args(f).is_empty() {
-        let by = f.within_group.remove(0);
-        ensure!(by.options.asc != Some(false), crate::codes::coded("0A000", "mode() WITHIN GROUP (ORDER BY x DESC): the greatest of the values that tie isn't taken yet: ORDER BY x gives the least"));
-        f.args = FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(by.expr))], clauses: vec![] });
+        // (the first of the values that tie, by the order it says: with DESC the greatest, which `spark_mode` reads so; or the least)
+        if f.within_group[0].options.asc == Some(false) {
+            f.name = ObjectName::from(vec![Ident::new("spark_mode")]);
+            return Ok(());
+        }
+        let x = f.within_group.remove(0).expr;
+        f.args = FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(x))], clauses: vec![] });
         return Ok(());
     }
     if f.within_group.is_empty() || !matches!(n.as_str(), "string_agg" | "listagg") {
@@ -5452,7 +5456,7 @@ fn described(sql: &str) -> Option<String> {
     let m = DESCRIBE.captures(crate::text::first_word(sql))?;
     let what = m[1].trim();
     match (QUERY.is_match(what), NAME.is_match(what)) {
-        (true, _) => Some(format!("({what}) AS __described")),
+        (true, _) => Some(format!("({}) AS __described", crate::headings::spelled(what))),
         (false, true) if !["share", "table", "extended", "formatted", "history", "detail"].contains(&what.to_lowercase().as_str()) => Some(what.to_string()),
         (false, false) if FILE.is_match(what) => Some(what.to_string()),
         _ => None,
@@ -5482,7 +5486,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
     let Some(m) = SUMMARIZE.captures(sql) else { return Ok(None) };
     let what = m[1].trim();
     let from = match Regex::new(r"(?i)^(select|from|with|values)\b").expect("a regex").is_match(what) {
-        true => format!("({what}) AS __summarized"),
+        true => format!("({}) AS __summarized", crate::headings::spelled(what)),
         false => what.to_string(),
     };
     let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0")))).await?;
@@ -6680,7 +6684,7 @@ mod tests {
         assert_eq!(call("LISTAGG(status, ',') WITHIN GROUP (ORDER BY id DESC)").unwrap(), "string_agg(status, ',' ORDER BY id DESC)");
         assert_eq!(call("percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)").unwrap(), "percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)");
         assert_eq!(call("mode() WITHIN GROUP (ORDER BY status)").unwrap(), "spark_mode(status)");
-        assert!(call("mode() WITHIN GROUP (ORDER BY status DESC)").is_err());
+        assert_eq!(call("mode() WITHIN GROUP (ORDER BY status DESC)").unwrap(), "spark_mode() WITHIN GROUP (ORDER BY status DESC)");
         assert_eq!(call("(a, b) OVERLAPS (c, INTERVAL '1 day')").unwrap(), "pondra_overlaps(a, b, c, INTERVAL '1 day')");
         assert!(call("(a, b, c) OVERLAPS (d)").is_err() && wanted("SELECT (a, b) OVERLAPS (c, d) FROM t"));
         assert!(wanted("SELECT STRING_AGG(status, ', ') WITHIN GROUP (ORDER BY id) FROM orders"));

@@ -2621,17 +2621,45 @@ pub enum Logged {
 }
 
 impl Logged {
-    /// The rows a slice at a time, each decoded as it is asked for (`log::part_slices`), of `only`'s columns when given.
-    pub fn slices<'a>(self, only: Option<&'a Schema>) -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send + 'a> {
+    /// The rows a slice at a time, each decoded as it is asked for (`log::part_slices`).
+    pub fn slices(self) -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send> {
         match self {
             Logged::Held(rows) => Box::new((0..rows.len()).map(move |i| Ok(rows[i].clone()))),
-            Logged::Parts(parts) => Box::new(parts.into_iter().flat_map(move |part| -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send> {
-                match crate::log::part_slices(part, only) {
+            Logged::Parts(parts) => Box::new(parts.into_iter().flat_map(|part| -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send> {
+                match crate::log::part_slices(part, None) {
                     Ok(slices) => Box::new(slices),
                     Err(e) => Box::new(std::iter::once(Err(e))),
                 }
             })),
         }
+    }
+
+    /// What each core takes of it (`Lake::segments_rows`).
+    fn pieces(self) -> Result<Vec<Unread>> {
+        Ok(match self {
+            Logged::Held(rows) => vec![Unread::Held(rows)],
+            Logged::Parts(parts) => parts.into_iter().map(crate::log::cut).collect::<Result<Vec<_>>>()?.into_iter().flatten().map(Unread::Slice).collect(),
+        })
+    }
+}
+
+/// A piece of a segment's rows (`Logged::pieces`): all of them, held decoded, or a slice to unpack.
+enum Unread {
+    Held(Rows),
+    Slice(crate::log::Slice),
+}
+
+impl Unread {
+    /// Its rows, and whether they were unpacked for this: on a core of its own from `ASIDE` bytes.
+    async fn rows(self, only: Option<&Arc<Schema>>) -> Result<(Rows, bool)> {
+        const ASIDE: usize = 64 << 10; // (some tenths of a millisecond to unpack; a task costs a few hundredths)
+        let slice = match self {
+            Unread::Held(rows) => return Ok((rows, false)),
+            Unread::Slice(slice) => slice,
+        };
+        let (big, only) = (slice.len() >= ASIDE, only.cloned());
+        let read = move || anyhow::Ok(Arc::new(slice.batches(only.as_deref())?.collect::<Result<Vec<_>>>()?));
+        Ok((if big { crate::spawns::on_a_core(read).await?? } else { read()? }, true))
     }
 }
 
@@ -3696,13 +3724,12 @@ impl Lake {
         let bytes: object_store::PutPayload = bytes.into();
         let at = self.user_file(path).await;
         let put = self.store.put_opts(&at, bytes.clone(), opts).await;
-        // (a user's file whose create landed, its answer lost: the same bytes there are this save, not another's)
-        if let Err(object_store::Error::AlreadyExists { .. }) = put {
-            if replaceable(path) && self.landed(&at, &bytes.clone().into()).await.is_some() {
-                return Ok(());
-            }
+        // (a create that landed and whose answer was lost meets its own object as it is sent again: the same bytes there are this
+        // one's. Not under a published version's name, which is a claim: another node's same bytes hold it as well)
+        let ours = matches!(put, Err(object_store::Error::AlreadyExists { .. })) && !published(path) && self.landed(&at, &bytes.clone().into()).await.is_some();
+        if !ours {
+            put?;
         }
-        put?;
         // (what a node writes, it keeps)
         if let Some(mut file) = self.disk.as_ref().filter(|_| !published(path) && !replaceable(path)).and_then(|d| d.writer(path)) {
             bytes.iter().for_each(|b| file.write(b));
@@ -3860,7 +3887,8 @@ impl Lake {
         segs.into_iter().map(|(k, s)| Ok((k[2..].parse::<u64>()?, s))).collect()
     }
 
-    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
+    /// A segment's rows of `table`, as they were appended (`segments_rows`).
+    pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { Ok(self.segments_rows(&[(n, seg)], table, None).await?.swap_remove(0)) }
 
     /// Does this node keep segment `n`'s rows of `table` decoded?
     pub fn at_hand(&self, n: u64, table: &str) -> bool { self.tail.lock().unwrap().rows.get(table).is_some_and(|t| t.contains_key(&n)) }
@@ -3878,23 +3906,41 @@ impl Lake {
         Ok(Logged::Parts(parts.iter().map(|&(off, len, _)| bytes.slice(off as usize..(off + len) as usize)).collect())) // (fresh row ids: one number in the log)
     }
 
-    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
-    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
-    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
-        let rows: Rows = match self.logged(n, seg, table).await? {
-            Logged::Held(rows) => return Ok(rows),
-            parts => Arc::new(parts.slices(only).collect::<Result<_>>()?),
-        };
-        if only.is_some() {
-            return Ok(rows);
+    /// Each of these segments' rows of `table`, of `only`'s columns when given: the others' bytes are passed over. This node keeps
+    /// a segment's rows whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept
+    /// here.
+    ///
+    /// Many are fetched at once, as each may be a round trip to the bucket, and big ones are unpacked a row slice at a time
+    /// (`log::cut`) on as many cores as a query of this lake has: the first statement after a big load reads what it left in the log.
+    /// (Boxed where it is made: one copy of its body in the program, not one in each that awaits it.)
+    pub fn segments_rows<'a>(&'a self, segs: &'a [(u64, &'a Segment)], table: &'a str, only: Option<&'a Arc<Schema>>) -> futures::future::BoxFuture<'a, Result<Vec<Rows>>> {
+        Box::pin(self.segments_rows_body(segs, table, only))
+    }
+
+    /// `segments_rows`' body, as its box polls it.
+    async fn segments_rows_body(&self, segs: &[(u64, &Segment)], table: &str, only: Option<&Arc<Schema>>) -> Result<Vec<Rows>> {
+        use futures::{stream::iter, StreamExt, TryStreamExt};
+        let fetched = iter(segs.iter().enumerate()).map(|(i, (n, seg))| async move { anyhow::Ok((i, self.logged(*n, seg, table).await?)) }).buffered(32);
+        let pieces = fetched.map(|f| f.and_then(|(i, logged)| Ok(iter(logged.pieces()?.into_iter().map(move |p| anyhow::Ok((i, p))))))).try_flatten();
+        let mut read = pieces.map_ok(|(i, piece)| async move { anyhow::Ok((i, piece.rows(only).await?)) }).try_buffered(self.partitions()).boxed();
+        let (mut out, mut new) = (vec![Rows::default(); segs.len()], vec![false; segs.len()]);
+        while let Some((i, (rows, unpacked))) = read.try_next().await? {
+            new[i] |= unpacked;
+            match out[i].is_empty() {
+                true => out[i] = rows,
+                false => Arc::make_mut(&mut out[i]).extend(rows.iter().cloned()),
+            }
+        }
+        if only.is_some() || !new.contains(&true) {
+            return Ok(out);
         }
         let tiered = self.cat.meta(&table_key(table)).await?.map_or(0, |t| t.tiered);
         let mut c = self.tail.lock().unwrap();
         c.forget(table, tiered);
-        if n > tiered {
-            c.keep(table, n, rows.clone());
+        for (i, (n, _)) in segs.iter().enumerate().filter(|(i, (n, _))| new[*i] && *n > tiered) {
+            c.keep(table, *n, out[i].clone());
         }
-        Ok(rows)
+        Ok(out)
     }
 
     pub async fn delete(&self, path: &str) {
@@ -7280,7 +7326,7 @@ pub(crate) mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for LostAnswer {
         async fn put_opts(&self, at: &Path, body: object_store::PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
-            let armed = if at.to_string().starts_with("files/") { self.arm.lock().unwrap().take() } else { None };
+            let armed = if ["files/", "log/x", "data/t/"].iter().any(|p| at.as_ref().starts_with(p)) { self.arm.lock().unwrap().take() } else { None };
             let Some((answer, land)) = armed else { return self.inner.put_opts(at, body, opts).await };
             if land {
                 self.inner.put_opts(at, body, opts).await?;
@@ -7301,8 +7347,8 @@ pub(crate) mod tests {
     }
 
     /// A save whose answer was lost (a 5xx after the bucket took it) is answered as the save it was: `replace` gives its own
-    /// version when its bytes are there and `Changed` when another's are (`landed`); `put` of a user's file is Ok on its own
-    /// bytes and refused on another's; a `data/` object's create over the same bytes is still refused.
+    /// version when its bytes are there and `Changed` when another's are (`landed`); a `put` (a user's file, a log segment, a
+    /// table's file) is Ok on its own bytes and refused on another's.
     #[tokio::test]
     async fn a_lost_answer_to_a_save_is_answered_as_that_save() -> Result<()> {
         let url = format!("memory://lost-{}", uuid::Uuid::new_v4().simple());
@@ -7332,10 +7378,14 @@ pub(crate) mod tests {
         assert!(lake.put("files/a.txt", "mine").await.is_err(), "a create answered as lost over another writer's bytes: refused");
         assert_eq!(lake.file("files/a.txt").await?.0, Bytes::from_static(b"other"));
 
-        lake.put("data/x", "same").await?;
-        arm(Some((Lost::Exists, true)));
-        assert!(lake.put("data/x", "same").await.is_err(), "a data object is written once, its own bytes or not");
-        arm(None);
+        for path in ["log/x.seg", "data/t/x.parquet"] {
+            arm(Some((Lost::Exists, true)));
+            lake.put(path, "mine").await?;
+            assert_eq!(lake.object(path).await?, Bytes::from_static(b"mine"), "{path}: landed, answer lost: Ok");
+            arm(None);
+            lake.put(path, "mine").await?; // (sent again: its own bytes)
+            assert!(lake.put(path, "other").await.is_err(), "{path}: never written over");
+        }
         crate::memory_lake::forget_memory(&url);
         Ok(())
     }
