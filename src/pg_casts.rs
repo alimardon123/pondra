@@ -472,6 +472,10 @@ fn read_as_jsonb(v: &str) -> bool { v.trim_start().starts_with(['{', '[']) || cr
 /// not one: one written there isn't read either, so `'nope'` compared with a uuid finds no row both ways.
 fn uuid_reads(v: &str) -> bool { uuid_spelled(v).is_some_and(|u| u != v) }
 
+/// Does every column read `v`, a string in a statement, as it is written there: no uuid spelled otherwise, no document, no JSON jsonb
+/// writes otherwise? Then what the front makes of a statement doesn't depend on it (`forms::write`).
+pub(crate) fn read_as_written(v: &str) -> bool { !uuid_reads(v) && !read_as_jsonb(v) }
+
 /// The values sent apart from the statement whose front runs here that a uuid or a jsonb column would read otherwise than as
 /// written (`uuid_reads`, `read_as_jsonb`), by the placeholder's name without its `$` ("1", "doc").
 #[derive(Clone, Default)]

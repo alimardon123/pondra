@@ -522,6 +522,7 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
         // facts; each is charged to the lake's line as it is made, `Lake::state`)
         lake.state::<crate::serve::PointPlans>()?;
         lake.state::<crate::serve::PointForms>()?;
+        lake.state::<crate::forms::Forms>()?;
         lake.state::<crate::serve::TailKeys>()?;
         lake.state::<crate::pages::Pages>()?;
         lake.state::<crate::pyfn::Answered>()?;
@@ -15445,7 +15446,7 @@ mod tests {
             let (blind, sees) = (user(&[("update", None), ("delete", None)]), user(&[("select", None), ("update", None), ("delete", None)]));
             let some = user(&[("select", None), ("update", None), ("delete", Some("c > 1"))]);
             let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
-            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change("t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).map(|c| (c.keys.concat(), c.set.is_some()));
+            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change(&app.lake, "t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).map(|c| (c.keys.concat(), c.set.is_some()));
             let (update, delete) = ("UPDATE t SET c = 9 WHERE id = 1", "DELETE FROM t WHERE id = 1");
             for who in [&node, &sees] {
                 assert_eq!((unplanned(update, who), unplanned(delete, who)), (Some((vec!["1".to_string()], true)), Some((vec!["1".to_string()], false))));
@@ -15550,7 +15551,7 @@ mod tests {
                                       ("kv", 13, "UPDATE kv SET c = CASE WHEN now() > TIMESTAMPTZ '2020-01-01 00:00:00+00' THEN 13 END WHERE id = 1")] {
                 let meta = app.lake.cat.meta(&crate::store::table_key(table)).await.unwrap().unwrap();
                 let stmt = crate::write::parse(sql).unwrap();
-                let change = crate::txn::point_change(table, &meta, &stmt, &node.scope).unwrap_or_else(|| panic!("{sql}: one key's"));
+                let change = crate::txn::point_change(&app.lake, table, &meta, &stmt, &node.scope).unwrap_or_else(|| panic!("{sql}: one key's"));
                 let (_, new) = crate::txn::change_keys(&app.lake, table, &meta, &change, None, None).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out from its row"));
                 assert_eq!(datafusion::arrow::util::display::array_value_to_string(new[0].column_by_name("c").unwrap(), 0).unwrap(), now.to_string(), "{sql}");
             }

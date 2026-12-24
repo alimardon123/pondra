@@ -4,6 +4,7 @@
 //! statistics), and a block is decoded once and then kept in memory. A lookup costs a scan of one
 //! cached block — tens of microseconds — instead of planning and running a query.
 use crate::store::*;
+use crate::forms::form;
 use crate::ledger::{ByteLru, Charged};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{make_comparator, Array, ArrayRef, BooleanArray, DynComparator, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt32Array};
@@ -141,7 +142,7 @@ pub(crate) fn exact(type_name: &str, v: &str) -> bool {
 /// A key part typed by its column's type name, with no type parse and no cast: a whole number as digits, or a text, which
 /// is most keys. None for anything else, and for any step that fails (a sign alone, a number out of its type's range): the
 /// parse and the cast then decide, and say what they always said. Every value it types, they type the same.
-fn fast_typed(type_name: &str, v: &str) -> Option<ScalarValue> {
+pub(crate) fn fast_typed(type_name: &str, v: &str) -> Option<ScalarValue> {
     let digits = |s: &str, most: usize| (1..=most).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
     match type_name {
         "Int8" | "Int16" | "Int32" | "Int64" if digits(v.strip_prefix('-').unwrap_or(v), 19) => {
@@ -276,6 +277,46 @@ impl Asked {
         let key = meta.key.iter().zip(&self.key).map(|(c, said)| each(c, said)).collect::<Option<_>>()?;
         let rest = self.rest.iter().map(|(c, a)| Some((c.clone(), match a { Asks::Any(said) => Asks::Any(each(c, said)?), a => a.clone() }))).collect::<Option<_>>()?;
         Some(Asked { key, rest, cast: self.cast })
+    }
+
+    /// Which literal of `lits` holds each of its values (`said`; a boolean is a word of the text, no literal), when each is
+    /// exactly one literal's and no literal serves two. None otherwise, so the text is parsed each time: `id = 2*3` folds to 6, which is
+    /// none of its literals; `k1 = 5 AND k2 = 5` could be either; a cast may refuse the next text's value. The count must match too: then
+    /// the literals are its values and nothing else.
+    pub(crate) fn slots(&self, meta: &TableMeta, lits: &[&str]) -> Option<Vec<usize>> {
+        let said: Vec<(&str, &Said)> = self.said(meta).filter(|(c, _)| !boolean(meta, c)).collect();
+        if self.cast || lits.len() != said.len() {
+            return None;
+        }
+        let (mut slots, mut used) = (Vec::with_capacity(lits.len()), vec![false; lits.len()]);
+        let mut at: HashMap<&str, HashMap<String, Option<usize>>> = HashMap::new(); // (each column's: None, two literals of one value)
+        for (c, v) in said {
+            let at = at.entry(c).or_insert_with(|| {
+                let mut at: HashMap<String, Option<usize>> = HashMap::new();
+                for (j, l) in lits.iter().enumerate() {
+                    if let Some(l) = spelled(meta, c, l.to_string()) {
+                        at.entry(l).and_modify(|j| *j = None).or_insert(Some(j));
+                    }
+                }
+                at
+            });
+            let Said::Is(v) = v else { return None };
+            let j = at.get(v).copied()??;
+            if std::mem::replace(&mut used[j], true) {
+                return None;
+            }
+            slots.push(j);
+        }
+        Some(slots)
+    }
+
+    /// It for another text of its form: each of its values the literal of `lits` that its place in `slots` says.
+    pub(crate) fn refilled(&self, meta: &TableMeta, slots: &[usize], lits: &[&str]) -> Option<Asked> {
+        let mut slots = slots.iter();
+        self.with(meta, |c, v| match boolean(meta, c) {
+            true => Some(v.clone()), // (a word of the text's, `true`, and so of its form)
+            false => Some(Said::Is(spelled(meta, c, lits.get(*slots.next()?)?.to_string())?)),
+        })
     }
 
     /// May it name more than one key?
@@ -513,7 +554,7 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
         }
     }
     // (a text that differs from one worked out only in its literals: the same plan, with its key's values from these)
-    let shape = form(sql);
+    let shape = form(sql).filter(|(_, lits)| !lits.is_empty()); // (none: the exact text's plan covers it)
     let forms = lake.state::<PointForms>()?;
     if let Some((f, lits)) = &shape {
         if let Some(p) = by_form(lake, &forms, f, lits, now) {
@@ -530,7 +571,7 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
     let left = plans.0.lock().unwrap().put(sql.to_string(), (kept.clone(), p.clone()), bytes);
     drop(left); // (after the lock)
     if let (Some((f, lits)), Some(p)) = (&shape, &p) {
-        if let Some(slots) = slots(p, lits) {
+        if let Some(slots) = p.asked.slots(&p.meta, lits) {
             let bytes = 64 + f.len() + p.bytes() + 8 * slots.len();
             let left = forms.0.lock().unwrap().put(f.clone(), (kept, p.clone(), slots), bytes);
             drop(left); // (after the lock)
@@ -547,107 +588,8 @@ fn by_form(lake: &Lake, forms: &PointForms, form: &str, lits: &[&str], now: u64)
     if !kept.holds(&lake.cat, now) {
         return None;
     }
-    let mut slots = slots.iter();
-    let asked = p.asked.with(&p.meta, |c, v| match boolean(&p.meta, c) {
-        true => Some(v.clone()), // (a word of the text's, `true`, and so of its form)
-        false => Some(Said::Is(spelled(&p.meta, c, lits.get(*slots.next()?)?.to_string())?)),
-    })?;
+    let asked = p.asked.refilled(&p.meta, slots, lits)?;
     Some(Arc::new(Point { asked, ..p.as_ref().clone() }))
-}
-
-/// Which literal of `lits` holds each of `p`'s values (`Asked::said`; a boolean is a word of the text, no literal), when each is
-/// exactly one literal's and no literal serves two. None otherwise, so the text is parsed each time: `id = 2*3` folds to 6, which is
-/// none of its literals; `k1 = 5 AND k2 = 5` could be either; a cast may refuse the next text's value. The count must match too: then
-/// the literals are its values and nothing else.
-fn slots(p: &Point, lits: &[&str]) -> Option<Vec<usize>> {
-    let said: Vec<(&str, &Said)> = p.asked.said(&p.meta).filter(|(c, _)| !boolean(&p.meta, c)).collect();
-    if p.asked.cast || lits.len() != said.len() {
-        return None;
-    }
-    let (mut slots, mut used) = (Vec::with_capacity(lits.len()), vec![false; lits.len()]);
-    let mut at: HashMap<&str, HashMap<String, Option<usize>>> = HashMap::new(); // (each column's: None, two literals of one value)
-    for (c, v) in said {
-        let at = at.entry(c).or_insert_with(|| {
-            let mut at: HashMap<String, Option<usize>> = HashMap::new();
-            for (j, l) in lits.iter().enumerate() {
-                if let Some(l) = spelled(&p.meta, c, l.to_string()) {
-                    at.entry(l).and_modify(|j| *j = None).or_insert(Some(j));
-                }
-            }
-            at
-        });
-        let Said::Is(v) = v else { return None };
-        let j = at.get(v).copied()??;
-        if std::mem::replace(&mut used[j], true) {
-            return None;
-        }
-        slots.push(j);
-    }
-    Some(slots)
-}
-
-/// A text's form: the text with each number and plain string literal taken out (`\u{1}n` for a number, `\u{1}s` for a
-/// string), and each literal's text in order. Two texts of one form parse to the same tree but for their literals' values,
-/// so a plan worked out for one serves the other (`by_form`). The kind of each literal is in the form; a LIMIT's and an OFFSET's
-/// number stays as written, since whether the row is answered is its to say (`page`), and so does a `SELECT 1`'s, the answer. This is an allow
-/// list, and conservative: None for anything it doesn't read as plain SQL (a `$`, a sign, a comment, a backtick, a
-/// backslash, a non-ASCII byte outside quotes), so such a text is parsed as before. It is its own pass over the bytes,
-/// not `text::tokens`: a pass over a short text's bytes costs far less than the tokenizer, which the profile names
-/// inside the parse's 9.5 µs. The tests tie it to the tokenizer.
-fn form(sql: &str) -> Option<(String, Vec<&str>)> {
-    if sql.len() > 4096 || sql.bytes().any(|b| b == 1 || b == b'\\') {
-        return None;
-    }
-    let b = sql.as_bytes();
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let pages = |before: &[u8]| {
-        let word = before.trim_ascii_end();
-        [&b"limit"[..], b"offset", b"select"].iter().any(|w| word.len() >= w.len() && word[word.len() - w.len()..].eq_ignore_ascii_case(w))
-    };
-    let (mut out, mut lits, mut copied, mut i) = (String::with_capacity(sql.len()), vec![], 0, 0);
-    while i < b.len() {
-        match b[i] {
-            b'\'' => {
-                if i > 0 && ident(b[i - 1]) {
-                    return None; // (E'…', N'…', B'…', X'…': not a plain string)
-                }
-                let end = i + 1 + b.get(i + 1..)?.iter().position(|&c| c == b'\'')?;
-                if b.get(end + 1) == Some(&b'\'') {
-                    return None; // (an escaped quote, `'a''b'`)
-                }
-                out.push_str(sql.get(copied..i)?);
-                out.push_str("\u{1}s");
-                lits.push(sql.get(i + 1..end)?);
-                i = end + 1;
-                copied = i;
-            }
-            b'"' => i = i + 1 + b.get(i + 1..)?.iter().position(|&c| c == b'"')? + 1, // (a quoted name: its digits are no literal)
-            b'0'..=b'9' if i > 0 && ident(b[i - 1]) => i += 1, // (a digit in a name: `t1`, `a_3`)
-            b'0'..=b'9' if i > 0 && b[i - 1] == b'.' => return None, // (`.5`)
-            b'0'..=b'9' => {
-                let end = i + b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
-                if b.get(end).is_some_and(|&c| c == b'.' || ident(c)) {
-                    return None; // (`1.5`, `1e3`, `0x1F`, `5abc`)
-                }
-                if pages(&b[..i]) {
-                    i = end;
-                    continue;
-                }
-                out.push_str(sql.get(copied..i)?);
-                out.push_str("\u{1}n");
-                lits.push(sql.get(i..end)?);
-                i = end;
-                copied = i;
-            }
-            c if ident(c) || matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'=' | b',' | b'.' | b'(' | b')' | b'*') => i += 1,
-            _ => return None,
-        }
-    }
-    if lits.is_empty() {
-        return None; // (no literal: the exact text's plan covers it)
-    }
-    out.push_str(sql.get(copied..)?);
-    Some((out, lits))
 }
 
 /// The statements `point` worked out on a lake, by statement, with what each was worked out from (`KeptBy`: the versions
@@ -1022,19 +964,24 @@ pub(crate) fn spelled(meta: &TableMeta, column: &str, v: String) -> Option<Strin
 }
 
 /// What a write's `WHERE` asks for on `meta`'s table, `name` in the lake, as a key lookup's (`point`) would: from the condition alone, with
-/// no statement around it to parse (an UPDATE's or a DELETE's, `txn::point_change`). None: SQL's to find, or a parameter in it.
-pub(crate) fn sought_where(meta: &TableMeta, name: &str, cond: &str) -> Option<Sought> {
+/// no statement around it to parse (an UPDATE's or a DELETE's, `txn::point_change`), and parsed once for its form (`forms::asks`). None:
+/// SQL's to find, or a parameter in it.
+pub(crate) fn sought_where(lake: &Lake, meta: &Arc<TableMeta>, name: &str, cond: &str) -> Option<Sought> {
+    sought_by(meta, || crate::forms::asks(lake, meta, name, cond, || asked_where(meta, name, cond)).ok()?)
+}
+
+/// `sought_where` of what `asked` says a condition asks.
+fn sought_by(meta: &TableMeta, asked: impl FnOnce() -> Option<Asked>) -> Option<Sought> {
+    let asked = pointable(meta).then(asked)??;
+    (!asked.several() || batched(meta, 1)).then(|| asked.sought(meta, &HashMap::new())).flatten()
+}
+
+/// What the condition `cond` asks of `meta`'s table, parsed.
+fn asked_where(meta: &TableMeta, name: &str, cond: &str) -> Option<Asked> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
-    if !pointable(meta) {
-        return None;
-    }
     let mut p = Parser::new(&GenericDialect {}).try_with_sql(cond).ok()?;
     let filter = crate::parsed::next_expression(&mut p).ok()?;
-    if p.peek_token().token != Token::EOF {
-        return None;
-    }
-    let asked = asked_of(meta, &known_as(name, None)?, &filter)?;
-    (!asked.several() || batched(meta, 1)).then(|| asked.sought(meta, &HashMap::new())).flatten()
+    (p.peek_token().token == Token::EOF).then(|| asked_of(meta, &known_as(name, None)?, &filter)).flatten()
 }
 
 /// The log tail's rows of one table by the hash of their key, each hash to its newest row
@@ -1809,43 +1756,6 @@ mod tests {
         }
     }
 
-    /// `form` takes each number and plain string literal out, in order, and says None for any text it doesn't read as plain
-    /// SQL: each None case is one a sign, a comment, a dollar, an escape or a number's shape would change.
-    #[test]
-    fn a_text_is_its_form_with_its_literals_taken_out() {
-        assert_eq!(form("SELECT v FROM k WHERE id = 48213"), Some(("SELECT v FROM k WHERE id = \u{1}n".into(), vec!["48213"])));
-        assert_eq!(form("SELECT v FROM k WHERE name = 'ab c'"), Some(("SELECT v FROM k WHERE name = \u{1}s".into(), vec!["ab c"])));
-        assert_eq!(form("SELECT t1, \"col 2\", a_3 FROM k WHERE id = 7"), Some(("SELECT t1, \"col 2\", a_3 FROM k WHERE id = \u{1}n".into(), vec!["7"])));
-        assert_eq!(form("SELECT v FROM k WHERE a = 1 AND b = 'x'").map(|(_, l)| l), Some(vec!["1", "x"]));
-        let long = format!("SELECT v FROM k WHERE id = 1 {}", "x".repeat(4096));
-        let none = ["SELECT v FROM k WHERE id = $1", "SELECT v FROM k WHERE n = 'a''b'", "SELECT v FROM k WHERE n = E'x'", "SELECT v FROM k WHERE id = 1.5",
-                    "SELECT v FROM k WHERE id = 1e3", "SELECT v FROM k WHERE id = 0x1F", "SELECT v FROM k WHERE id = .5", "SELECT v FROM k WHERE id = -5",
-                    "SELECT v FROM k WHERE id = +5", "SELECT v FROM k WHERE id = 5 -- c", "SELECT v FROM k WHERE id = 5 /* c */", "SELECT v FROM k WHERE `id` = 5",
-                    "SELECT v FROM k WHERE id = 5::int", "SELECT v FROM k WHERE n = 'x", "SELECT v FROM k WHERE \"n = 'x'", "SELECT v FROM k WHERE id = 1 AND \"x",
-                    "SELECT v FROM k WHERE id = 5\\", long.as_str(), "SELECT v FROM k WHERE id IS NULL", "SELECT v FROM k WHERE id = 1 é"];
-        for sql in none {
-            assert_eq!(form(sql), None, "{sql:.60}");
-        }
-    }
-
-    /// `form`'s literals are the tokenizer's: for each text it reads, the number and string tokens are its literals, in order.
-    #[test]
-    fn a_forms_literals_are_the_tokenizers() {
-        use datafusion::sql::sqlparser::tokenizer::Token;
-        let texts = ["SELECT v FROM k WHERE id = 48213", "SELECT v FROM k WHERE name = 'ab c'", "SELECT t1, \"col 2\", a_3 FROM k WHERE id = 7",
-                     "SELECT v FROM k WHERE a = 1 AND b = 'x' AND c = 22", "SELECT v FROM k WHERE id = (5)", "SELECT v FROM k WHERE id = 5*1 AND w = 'a b'"];
-        for sql in texts {
-            let (_, lits) = form(sql).unwrap_or_else(|| panic!("{sql}: a form"));
-            let toks = crate::text::tokens(sql).unwrap();
-            let got: Vec<&str> = toks.toks.iter().filter_map(|t| match t {
-                Token::Number(n, _) => Some(n.as_str()),
-                Token::SingleQuotedString(s) => Some(s.as_str()),
-                _ => None,
-            }).collect();
-            assert_eq!(got, lits, "{sql}");
-        }
-    }
-
     /// A lookup's columns may be named as ORMs write them: with an alias, or by the table (`kv.name`). What SQL would answer
     /// differently is SQL's (L6's step 8 numbers, 11-07: `SELECT name AS n FROM kv WHERE id = k` took 3.4 ms, not 0.17).
     #[test]
@@ -2282,7 +2192,7 @@ mod tests {
     #[test]
     fn a_writes_where_names_its_key_as_a_lookup_does() {
         let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into()), ("v".into(), "Int64".into()), ("u".into(), "Utf8".into())]); entry.key = vec!["a".into(), "b".into()]; entry.ids = true; entry };
-        let key_where = |meta: &TableMeta, name: &str, cond: &str| sought_where(meta, name, cond).filter(|s| s.keys.len() == 1 && s.checks.is_empty()).map(|s| s.keys[0].text.clone());
+        let key_where = |meta: &TableMeta, name: &str, cond: &str| sought_by(meta, || asked_where(meta, name, cond)).filter(|s| s.keys.len() == 1 && s.checks.is_empty()).map(|s| s.keys[0].text.clone());
         let key = |cond: &str| key_where(&meta, "s.t", cond);
         let k = |a: &str, b: &str| Some(vec![a.to_string(), b.to_string()]);
         assert_eq!(key("a = 1 AND b = 'x'"), k("1", "x"));
@@ -2316,10 +2226,10 @@ mod tests {
             assert_eq!(key(other), None, "{other}");
         }
         // (several keys, each once and in their order; and what else a row is to meet, by column)
-        let keys = |cond: &str| sought_where(&meta, "s.t", cond).map(|s| s.keys.iter().map(|k| k.text.join("/")).collect::<Vec<_>>().join(" "));
+        let keys = |cond: &str| sought_by(&meta, || asked_where(&meta, "s.t", cond)).map(|s| s.keys.iter().map(|k| k.text.join("/")).collect::<Vec<_>>().join(" "));
         assert_eq!(keys("b IN ('y', 'x') AND a IN (2, 1, 2)").as_deref(), Some("1/x 1/y 2/x 2/y"));
         let checks = |cond: &str| {
-            let checks = sought_where(&meta, "s.t", &format!("a = 1 AND {cond} AND b = 'x'"))?.checks;
+            let checks = sought_by(&meta, || asked_where(&meta, "s.t", &format!("a = 1 AND {cond} AND b = 'x'")))?.checks;
             Some(checks.iter().map(|c| match c {
                 Check::Null(c, none) => format!("{c} {none}"),
                 Check::Any(c, values) => format!("{c} {}", (0..values.len()).map(|i| datafusion::arrow::util::display::array_value_to_string(values, i).unwrap()).collect::<Vec<_>>().join("|")),

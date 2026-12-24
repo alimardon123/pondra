@@ -153,6 +153,12 @@ pub fn evaluate(base: &SessionContext, rows: &RecordBatch, expr: &str) -> Result
 /// a cast of a fraction to an integer rounds (invariant 293). `at` is its statement's start, which `now()` is. None if it doesn't
 /// plan over them (an unqualified name the schema holds twice is ambiguous, and SQL works it out instead).
 pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusion::common::DFSchema, expr: &str, at: chrono::DateTime<chrono::Utc>) -> Result<Option<ArrayRef>> {
+    let Some(phys) = planned(base, schema, expr, at)? else { return Ok(None) };
+    Ok(Some(phys.evaluate(rows)?.into_array(rows.num_rows())?))
+}
+
+/// `evaluate_in`'s plan of `expr` over rows `schema` names, `now()` in it `at`. None where it doesn't plan over them.
+pub(crate) fn planned(base: &SessionContext, schema: &datafusion::common::DFSchema, expr: &str, at: chrono::DateTime<chrono::Utc>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
     let Ok(e) = base.parse_sql_expr(expr, schema) else { return Ok(None) };
     let Ok(e) = (match crate::optimize::analyzed_alone(&e, schema) {
         true => Ok(e),
@@ -165,8 +171,7 @@ pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusio
     let Ok(e) = (if calls { simplified(base, e, &Arc::new(schema.clone()), at) } else { Ok(e) }) else { return Ok(None) };
     // (a float IN list's zero, a CASE's and NULLIF's, as a query's plan has them: `ZerosIn`, 11-06 audit M5)
     let Ok(e) = crate::zeros_in::alone(e, schema) else { return Ok(None) };
-    let Ok(phys) = crate::checked::physical(&*base.state_ref().read(), e, schema) else { return Ok(None) };
-    Ok(Some(phys.evaluate(rows)?.into_array(rows.num_rows())?))
+    Ok(crate::checked::physical(&*base.state_ref().read(), e, schema).ok())
 }
 
 /// `e` over `schema` as a query's optimizer simplifies it, for a statement that started `at`: `now()` a literal, every function

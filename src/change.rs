@@ -875,7 +875,7 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
     // (one key's row, or a few keys': no planning, ADR-036 §6)
-    let point = match crate::txn::point_change(&table, &stored, &stmt, scope) {
+    let point = match crate::txn::point_change(lake, &table, &stored, &stmt, scope) {
         Some(c) => crate::txn::change_keys(lake, &table, &stored, &c, None, None).await?,
         None => None,
     };
