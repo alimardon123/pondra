@@ -216,7 +216,7 @@ const FEW: usize = 16;
 #[derive(Debug)]
 struct One {
     few: Counts,
-    many: Option<Many>,
+    many: Option<Box<Many>>, // (a pointer: a window over many small partitions makes as many of these)
 }
 
 impl One {
@@ -226,7 +226,7 @@ impl One {
             if self.few.counts.len() + rows <= FEW || key_type(&self.few.field)?.is_nested() {
                 return few(&mut self.few); // (few, or of a type no table of values takes)
             }
-            let mut many = Many { met: Met::new(&self.few.field, self.few.largest, false)?, best: None };
+            let mut many = Box::new(Many { met: Met::new(&self.few.field, self.few.largest, false)?, best: None });
             let state = self.few.state()?.iter().map(|s| s.to_array()).collect::<Result<Vec<_>>>()?;
             many.add(&Rows::of_state(&state, None, None)?)?;
             self.few.counts = HashMap::new();
