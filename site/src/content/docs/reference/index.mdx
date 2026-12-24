@@ -15,7 +15,7 @@ tokens, users and grants guard them all. A door that can't do something refuses 
 | **Postgres** | `--pg` (`:5432`) | psql, every Postgres driver, dbt, BI tools | [Postgres port](/pondra/reference/postgres/) |
 | **Arrow Flight** | `--flight` (`:8815`) | Columnar reads and writes: pyarrow, ADBC | [Arrow Flight](/pondra/reference/flight/) |
 | **Kafka** | `--kafka` (`:9092`) | Kafka producers and consumers, Debezium | [Kafka protocol](/pondra/reference/kafka-protocol/) |
-| **Iceberg REST** | `/v1/` on `--addr` | Spark, PyIceberg and DuckDB finding the lake's tables by URL, reading them and appending to them | [Iceberg REST catalog](/pondra/reference/iceberg-rest/) |
+| **Iceberg REST** | `/v1/` on `--addr` | Spark, PyIceberg and DuckDB finding the lake's tables by URL, reading them, changing their rows and making new ones | [Iceberg REST catalog](/pondra/reference/iceberg-rest/) |
 | **Delta Sharing** | `/delta-sharing/` on `--addr` | Another company reading the tables you share with it | [Share a table](/pondra/guides/sharing/) |
 | **MCP** | `/mcp` on `--addr` | AI agents: Claude, Cursor and any MCP client | [MCP](/pondra/reference/mcp/) |
 | **The console** | `/` on `--addr` | Notebooks, SQL files and the lake's tables in a browser | [The console](/pondra/start/console/) |

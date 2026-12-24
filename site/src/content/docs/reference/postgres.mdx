@@ -166,24 +166,17 @@ psql "postgresql://admin@localhost:5432/lake" -c "SHOW TABLES" -c "DESCRIBE orde
 ```
 
 ```text
- table_catalog |    table_schema    | table_name  | table_type 
----------------+--------------------+-------------+------------
- lake          | public             | orders      | BASE TABLE
- lake          | information_schema | tables      | VIEW
- lake          | information_schema | views       | VIEW
- lake          | information_schema | columns     | VIEW
- lake          | information_schema | df_settings | VIEW
- lake          | information_schema | schemata    | VIEW
- lake          | information_schema | routines    | VIEW
- lake          | information_schema | parameters  | VIEW
-(8 rows)
+  name  
+--------
+ orders
+(1 row)
 
- column_name |          data_type          | is_nullable 
--------------+-----------------------------+-------------
- id          | bigint                      | YES
- item        | text                        | YES
- amount      | double precision            | YES
- ts          | timestamp without time zone | YES
+ column_name |         column_type         | null | key | default | extra 
+-------------+-----------------------------+------+-----+---------+-------
+ id          | bigint                      | YES  |     |         | 
+ item        | text                        | YES  |     |         | 
+ amount      | double precision            | YES  |     |         | 
+ ts          | timestamp without time zone | YES  |     |         | 
 (4 rows)
 ```
 
@@ -204,7 +197,7 @@ EOF
 ```
 
 ```text
-NOTICE:  orders: 4
+NOTICE:  orders: 2
 DO
 ```
 
@@ -237,12 +230,13 @@ A column comes to the client as the Postgres type closest to its type in the lak
 | In the lake | Postgres type |
 |---|---|
 | `BOOLEAN` | `bool` |
-| `TINYINT`, `SMALLINT` | `int2` |
-| `INT` | `int4` |
+| `TINYINT`, `SMALLINT`, `UTINYINT` | `int2` |
+| `INT`, `USMALLINT` | `int4` |
 | `BIGINT` | `int8` |
+| `UINTEGER` | `oid` |
 | `REAL` | `float4` |
 | `DOUBLE` | `float8` |
-| `DECIMAL(p, s)` | `numeric` |
+| `DECIMAL(p, s)`, `UBIGINT` | `numeric` |
 | `DATE` | `date` |
 | `TIME` | `time` |
 | `TIMESTAMP` | `timestamp`, in microseconds, without a time zone |
@@ -253,7 +247,7 @@ A column comes to the client as the Postgres type closest to its type in the lak
 | a list of `VECTOR(n)`s or other lists of one length (`array_agg` of a `VECTOR(3)` column) | an array of two dimensions: `real[]`. One with a NULL vector in it is refused (2202E): leave it out with `FILTER (WHERE v IS NOT NULL)` |
 | `VARCHAR`, `TEXT`, `VARIANT` | `text` |
 | `VARCHAR(n)` | `varchar`, with its length (typmod `n + 4`), so a driver reads `n` |
-| `UUID`, `JSON`, `JSONB` | `uuid`, `json`, `jsonb` |
+| `UUID`, `JSON`, `JSONB`, `INET` | `uuid`, `json`, `jsonb`, `inet` |
 | a column of an enum type (`CREATE TYPE … AS ENUM`) | that type, by the oid `pg_type` lists for it; its values are its labels' text |
 | a struct, a map, a list of either, a list of lists of any length (`INT[][]`) | `varchar`: the text `::text` gives, such as `{'a': 1}` or `[[1, NULL], [2]]` |
 | any other type with no Postgres equal | `varchar`, as text |
@@ -400,7 +394,7 @@ Drivers and tools look at Postgres's catalog when they connect and when you brow
 lake's tables, views, schemas, functions and keys. It also has the enum types (`pg_enum`), the sequences
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
 `pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
-`\dfS` and a tool's function list show every function a query can call.
+`\dfS` and a tool's function list show them.
 A foreign key said `NOT ENFORCED` is said as Postgres 16 can read it, `FOREIGN KEY (customer_id) REFERENCES customers(id) NOT VALID`: rows
 that break it may be there, as only the child's writes are checked. An enforced one is said as Postgres says it, without `NOT VALID`,
 as Pondra holds it on both sides.
@@ -479,6 +473,9 @@ error's detail (`Key (id)=(1) already exists.`).
 |---|---|
 | `23514` | a row breaks a `CHECK`, or a view's expectation that fails writes |
 | `23502` | a `NOT NULL` column left empty |
+| `23503` | a `FOREIGN KEY` broken: no such row in the other table, or one that rows still point at |
+| `23505` | a duplicate value in a `PRIMARY KEY` or a `UNIQUE` |
+| `22001` | a text longer than its `VARCHAR(n)` |
 | `40001` | a row the transaction changed was changed by another commit since it read it (`REPEATABLE READ`, or a table with a `UNIQUE`): run the transaction again |
 | `40P01` | a wait that would close a loop of row waits: refused at once, and the other transaction goes on |
 | `40003` | the answer to a write, or to a `COMMIT`, was lost with the node that leads: it may be in, so look before you send it again. Sent with a job of its own (`?job=`, the clients' `job=`) it fails with `08006` instead, and sent again it lands once |

@@ -2279,7 +2279,7 @@ async fn run_here(app: &crate::app::App, a: &Away) -> Result<Ran> {
     let Some(v) = lake.cat.get::<View>(&view_key(&a.view)).await?.filter(|v| identity(v) == a.of) else { return Ok(Ran::default()) };
     match (&a.run, &v.emit, &v.sessions) {
         (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, job_id(&a.view, &v), e, upto, done).await?, ..Default::default() }),
-        (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done, SESSION_ROWS).await.map(|(rows, reach)| Ran { rows, open: Some(reach), ..Default::default() }),
+        (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done, SESSION_ROWS).await.map(|(rows, open)| Ran { rows, open, ..Default::default() }),
         (&Run::Rerun { done, now, due }, _, _) => {
             let changed = crate::rerun::worked(app, &a.view, &v, done, now, due, a.at).await?;
             Ok(Ran { rows: changed.as_ref().map_or(0, |c| c.rows), changed, ..Default::default() })
@@ -2458,9 +2458,9 @@ const SESSION_ROWS: u64 = 4_000_000;
 /// closed ones run through the view's SQL and are appended to its table, with the time they were decided up to as
 /// the producer's seq (`prev`: `done`), as windows are. It goes in steps of about `most` new rows, each decided
 /// up to a time as a run is up to its watermark, back to back for as long as a match view's (`time_steps`). The rows appended,
-/// and where its next run reads from (`open_key`).
+/// and where its next run reads from (`open_key`): None where that stands as it is.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &Sessions, wm: i64, mut done: u64, most: u64) -> Result<(usize, i64)> {
+pub(crate) async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &Sessions, wm: i64, mut done: u64, most: u64) -> Result<(usize, Option<i64>)> {
     let job = job_id(view, v);
     let mut from: Option<i64> = lake.cat.get(&open_key(job)).await?;
     let (t, by, at) = (crate::text::quoted(&s.time), s.keys.iter().map(|k| crate::text::quoted(k)).collect::<Vec<_>>().join(", "), |us: i64| format!("to_timestamp_micros({us})"));
@@ -2496,16 +2496,22 @@ pub(crate) async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: 
             closed.push(datafusion::arrow::compute::filter_record_batch(&b, &keep)?);
         }
         let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, read.clone(), closed, &with, &node).await?, &with).await?.collect().await?;
-        n += out.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let rows = out.iter().map(RecordBatch::num_rows).sum::<usize>();
         let ack = append(lake, log, view, crate::log::Src { producer: format!("emit:{job}"), seq: upto as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, out).await?;
+        // (another run emitted from here first, up to a time of its own: this step's sessions aren't in, and a bound of its would leave
+        // them behind for good. The one that stands is safe)
+        if ack.conflict {
+            return Ok((n, None));
+        }
+        n += rows;
         // Read from a gap before the earliest open session: a row that comes later, behind the
         // watermark, still belongs to a session that ends after it (its own, or an open one it reaches
         // back to), as Flink's rule has it. From the open session's start, a new key's such row was
         // never read, or read only when it beat the round that moved the bound. The leader writes it
         // (`hand_out_away`): a member's catalog takes no writes.
         let reach = open - s.gap_secs as i64 * 1_000_000;
-        if upto >= wm || ack.conflict || began.elapsed() >= crate::time_steps::STEPS_FOR {
-            return Ok((n, reach));
+        if upto >= wm || began.elapsed() >= crate::time_steps::STEPS_FOR {
+            return Ok((n, Some(reach)));
         }
         // (the next step reads the sessions this one emitted: a member sees them once its leader's commit is here)
         tokio::time::timeout(std::time::Duration::from_secs(5), seen.wait_for(|h| *h >= ack.seg)).await.context("this node is behind the leader")??;

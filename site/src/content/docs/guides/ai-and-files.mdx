@@ -103,8 +103,8 @@ curl -s localhost:8080/files/docs/hello.txt
 ```
 
 ```text
-{"path":"files/docs/hello.txt","bytes":5}
-{"path":"files/docs/notes.txt","bytes":21}
+{"path":"files/docs/hello.txt","bytes":5,"version":"…"}
+{"path":"files/docs/notes.txt","bytes":21,"version":"…"}
 hello
 ```
 
@@ -259,7 +259,7 @@ be reachable from every node. For code that doesn't need its own process,
 
 ## JSON in a column
 
-Keep a JSON document in a `JSON` column (`VARIANT` is the same, and a `VARCHAR` column works too) and
+Keep a JSON document in a `JSON` column (a `VARIANT` or `VARCHAR` column works too) and
 read it where it lies. Each function takes the document and a path: keys for objects, positions for
 arrays.
 
@@ -292,6 +292,6 @@ when you don't know the type. The [functions reference](/pondra/sql/functions/#j
 full list. A [Kafka](/pondra/guides/kafka/) topic's values, and a Debezium feed, are read the same way.
 
 <Aside type="caution">
-A `JSON` or `VARIANT` column holds JSON text, as a `VARCHAR` column does. Documents are parsed when
+A `JSON` column holds JSON text and refuses text that isn't JSON. A `VARIANT` or `VARCHAR` column takes any text. Documents are parsed when
 read, so a filter on a field reads and parses each document.
 </Aside>

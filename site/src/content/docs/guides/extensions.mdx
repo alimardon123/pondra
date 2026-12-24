@@ -17,8 +17,8 @@ SELECT greet(name), add(2, 3) FROM people;
 SELECT * FROM count_to(3);
 ```
 
-Each call runs in a sandbox of its own. It reaches no files, no network and no secrets, and it has a
-memory cap and a time limit. A call that misbehaves fails its query, and the node goes on.
+Each call runs in a sandbox of its own. It reaches no files, no network and no secrets but those its
+`INSTALL` grants, and it has a memory cap and a time limit. A call that misbehaves fails its query, and the node goes on.
 
 ## The functions
 
@@ -102,7 +102,7 @@ it once per Pondra release and keeps the compiled code in its cache folder (`PON
 ## Install it
 
 ```sql norun
-INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';
+INSTALL hello FROM '/path/on/the/node/hello-0.1.wasm';  -- in `pondra sql` or the shell on that machine
 INSTALL hello FROM 'https://example.com/hello-0.1.wasm' VERSION '0.1';
 SHOW EXTENSIONS;
 UNINSTALL hello;
@@ -110,13 +110,14 @@ UNINSTALL hello;
 
 Only an admin installs an extension, and only on a node started with
 `PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`, since Pondra checks no signatures yet; a node runs one only when it
-was started with it too. The lake keeps the file, so a cluster, a branch and a backup all carry it, and
+was started with it too. A path is read only by a node the shell, `pondra sql` or `connect()` started, set with
+the variable; through a server, install from a URL or a bucket. The lake keeps the file, so a cluster, a branch and a backup all carry it, and
 each node checks the file's hash as it loads it. A function name that another function already has is
 refused (`42723`). The full rules are in the [SQL reference](/pondra/sql/statements/).
 
 ## Logs and the clock
 
-An extension reaches only what Pondra offers it, and Pondra 0.90 offers two things:
+An extension reaches only what Pondra offers it. The log and the clock need no grant:
 
 ```rust
 pondra_extension::log("took the slow path");   // a line in the node's log, with the extension's name
@@ -333,7 +334,7 @@ A node runs at most one extension call per core at once. Further calls wait thei
 thread of its own, so the node's other queries go on while slow calls run.
 
 <Aside>
-Not in 0.90: aggregates, network and secrets, an index of published extensions with signatures, and
+Not in 0.90: an index of published extensions with signatures, and
 extensions in the browser page (which refuses `INSTALL` by name). See the
 [roadmap](https://github.com/alimardon123/pondra/blob/main/docs/roadmap.md).
 </Aside>

@@ -12,52 +12,42 @@ to the tools you may be choosing between, says what each one is, and says where 
 
 ## The short answer
 
-Per machine, in the main areas, Pondra measured ahead of Spark and Flink:
+Where Pondra measured ahead of Spark and Flink ([Performance](/pondra/concepts/performance/) has each
+number's machine and date):
 
-- **Batch SQL:** TPC-H SF1 ran about 12 times faster than Spark 4.2 (4.5 s against 56.1 s for all 22
-  queries, same answers; 2026-10-01).
-- **Streaming:** Nexmark's q1, q2, q5, q7 and q11 over 10 million bids in 7.1 s against Flink 2.3's
-  16.2 s on 4 cores (14.3 s against 30.4 s on 2), ingest over HTTP included; about 3 times Flink's
-  throughput on a keyed aggregation.
+- **Batch SQL:** TPC-H at scale factor 1 ran about 12 times faster than Spark 4.2 on one machine (4.5 s
+  against 56.1 s for all 22 queries, the same answers).
+- **Streaming:** Nexmark's 20 queries kept at once over 10 million events finished in 80 s, against 685 s
+  for Flink 2.3 on the same machine.
+- **Light:** one 135 MB program that answers its first query 0.03 s after it starts and rests at 44 MB of memory. Spark
+  and Flink take 6 to 7 s and rest at more than 500 MB.
 - **Into the lake:** a row is in the Delta and Iceberg tables other engines read about a second after its
   acknowledgement on local disk (3 to 10 s on R2), where Fluss's lake tables trail by 3 minutes by
   default.
-- **Light:** one 118 MB binary that answers its first query 0.12 to 0.14 s after it starts and idles at
-  105 to 109 MB. Spark and Flink take 6.4 to 6.9 s and idle at 549 to 585 MB (`tools/bench/footprint.py`,
-  2026-10-02).
 - **Latency:** a change shows up on another node 10 to 15 ms after it is acknowledged. Writes are acknowledged in 2 to 4 ms on
   R2 with `--ack replicated`.
 - **Flows:** materialized views that follow each other (bronze, silver, gold) move in the commit
-  that wrote the rows, with expectations that keep, drop or refuse rows: no stage lags another, where
-  Databricks' pipelines, Snowflake's dynamic tables and chained Flink jobs each lag the stage before
+  that wrote the rows, with expectations that keep, drop or refuse rows: no stage lags another
   ([Flows](/pondra/guides/flows/)).
 - **A database's behaviour:** `BEGIN` … `COMMIT` as one commit, at Postgres's `READ COMMITTED` with row
-  locks (or `REPEATABLE READ`), savepoints, Postgres's error codes on every door, and key lookups through the
-  Postgres port in about 0.2 ms. pgbench's own
-  TPC-B script runs with its balances right.
+  locks (or `REPEATABLE READ`), savepoints, foreign keys, and Postgres's error codes on every door.
 
-At cluster scale, and in breadth, it is not there yet:
+Where it is not there yet:
 
-- **Scale:** Spark and Flink are proven on thousands of machines. Pondra has run on several processes
-  on one machine and on three machines over the internet, and nothing has run on a cluster in one data
-  centre.
-- **Streaming features:** Flink has timers, CEP and a watermark per partition. Pondra doesn't.
+- **Scale:** Spark and Flink are proven on thousands of machines. Pondra's biggest measured cluster is three
+  machines in one data centre, where TPC-H ran 2.3 times and TPC-DS 2.8 times faster than on one.
+- **Streaming features:** Flink has timers, Top-N by event time and a watermark per partition. Pondra doesn't.
 - **Ecosystem:** Spark and Databricks have hundreds of connectors and mature governance.
 - **Maturity:** Pondra is new: its first release was in 2026. It has a large test suite (crash,
-  failover and chaos tests on one machine and on object storage) and benchmarks, but it hasn't yet run
+  failover and chaos tests on one machine, on several and on object storage), but it hasn't yet run
   for years in production as Spark, Flink or Postgres have.
-
-Pondra's own notes put the realistic claim like this: it can beat them for the common case (small to
-mid-size clusters, up to terabytes a day, SQL-shaped work) and take far less to run. The gaps are
-engineering work with a known shape. The biggest open risk is scale-out, and only a multi-machine
-benchmark can retire it.
 
 ## At a glance
 
 | | What it is | Pick it over Pondra when | Pick Pondra when |
 |---|---|---|---|
 | **Spark** | A distributed batch and streaming engine, with DataFrame APIs in Python, Scala, Java and R | You need thousands of machines, Scala or Java jobs, hundreds of connectors, or a managed platform | The work is SQL-shaped, one small cluster does it, and you don't want a JVM cluster |
-| **Flink** | A stateful stream processor | You need timers, CEP, Top-N by event time, a watermark per partition or very large keyed state | SQL views, windows, joins and deduplication cover it, and you want no checkpoints and no Kafka underneath |
+| **Flink** | A stateful stream processor | You need timers, Top-N by event time, a watermark per partition or very large keyed state | SQL views, windows, joins, deduplication and patterns in rows cover it, and you want no checkpoints and no Kafka underneath |
 | **Fluss** | Streaming storage: a columnar log and primary-key tables, tiered to a lake | You want its proven scale and its Flink integration | You want the same ideas without ZooKeeper, TabletServers and a Flink tiering job |
 | **DuckDB** (and Polars, Daft) | An analytical engine in your process | You want an embedded engine with a mature ecosystem, or its own format's speed | You also need ingest, streaming and serving, or more than one machine |
 | **Databricks** | A managed lakehouse platform | You want a managed platform, Unity Catalog governance, notebooks, ML and AI tools | You want to run it yourself, cheaply, from one binary |
@@ -72,17 +62,16 @@ and R.
 
 - It is proven on thousands of machines, with shuffles, spilling and skew handling.
 - It has hundreds of connectors, notebooks, and Spark Connect clients in several languages.
-- Real-Time Mode gives millisecond streaming latency. It became generally available in 4.1, for
-  stateless Scala queries first.
+- Real-Time Mode gives millisecond streaming latency.
 - Scala and Java jobs run as they are. Pondra has no Scala or Java API, and no Spark Connect server.
 
 **Where Pondra fits:**
 
-- On the same machine, TPC-H SF1 took 4.5 s against Spark 4.2's 56.1 s (2026-10-01), and a 20-million-row batch
-  ran 2 to 14 times faster, with 293 MB of peak memory against 1.5 GB.
-- One binary of 118 MB, against 464 MB of PySpark and a JVM. It answers its first query 0.12 to 0.14 s
-  after it starts, where Spark takes 6.8 to 6.9 s.
-- `pondra.spark` takes a PySpark job by changing its imports. 55 of 55 test pipelines give PySpark 4's
+- On the same machine, TPC-H at scale factor 1 took 4.5 s against Spark 4.2's 56.1 s (2026-10-01). On three machines
+  each, at scale factor 10 with the tables cached, 42.6 s against Spark 4.0's 366.5 s (2026-12-01).
+- One program of 135 MB, against 464 MB of PySpark and a JVM. It answers its first query 0.03 s
+  after it starts, where Spark takes 6.8 s.
+- `pondra.spark` takes a PySpark job by changing its imports. 80 test pipelines give PySpark 4's
   own answers and column names. [PySpark](/pondra/guides/pyspark/) says what differs.
 - Views and tasks are declared in SQL and run incrementally, as Spark's declarative pipelines do.
 
@@ -97,8 +86,8 @@ Flink is a stateful stream processor.
 
 **Where Flink is stronger:**
 
-- Timers, pattern matching (CEP, `MATCH_RECOGNIZE`), Top-N by event time, a watermark per partition,
-  and very large keyed state. Pondra has none of the first three, and one watermark per source.
+- Timers, Top-N by event time, a watermark per partition, and very large keyed state. Pondra has one
+  watermark per source and none of the first two.
 - The DataStream API, and years in production at scale.
 - Newer SQL: materialized tables with a declared freshness, `ML_PREDICT`, `VECTOR_SEARCH`, Flink Agents.
 
@@ -108,10 +97,11 @@ Flink is a stateful stream processor.
   filled from the rows already there. Event-time tumbling, sliding and session windows are emitted once.
   Two streams join with each pair once, `ASOF JOIN` looks a table up as it was, and `order_by`
   deduplicates by event time.
-- About 3 times Flink's throughput on a keyed aggregation of 10 million events (4.2 s end to end,
-  durable, over HTTP, against 13.3 s), and on the Nexmark queries q1, q2, q5, q7 and q11, 10 million
-  bids in 7.1 s against Flink 2.3's 16.2 s on 4 cores (14.3 s against 30.4 s on 2). Flink generated its input in process,
-  and Pondra took its over HTTP.
+- Nexmark's 20 queries, kept at once over 10 million events, finished in 80 s against Flink 2.3's 685 s on the
+  same 4-core machine (2026-10-11). Flink made its events in its own process, and Pondra took them over HTTP. With each query
+  alone, each engine was faster on 10 of the 20.
+- `MATCH_RECOGNIZE` finds the same matches as Flink's CEP library in 10 million rows, in 19.8 s against 49.2 s
+  ([Patterns in rows](/pondra/sql/row-patterns/)).
 - A change is visible on another node 10 to 15 ms after it is acknowledged. Flink's exactly-once results become visible at a
   checkpoint.
 - A flow of views (a filter, then an aggregate of it, then a rollup) is one commit: each stage's
@@ -132,6 +122,8 @@ top-level project in August 2026 and released 1.0 on 2026-09-21. You pair it wit
 - It runs at scale: Alibaba reports 3 PB and more, 40 GB/s of ingest and 500,000 queries a second on
   one table. RedNote, JD.com and Ant Group run it too.
 - It is a top-level Apache project at 1.0, with clients in Java, Rust, Python and C++.
+- It takes appends faster on a cluster: 3.11 million rows a second on three machines, against Pondra's 459,000
+  (2026-12-01).
 - Its integration with Flink is deep: delta joins cut one Alibaba team's Flink state from about 100 TB
   to almost nothing.
 
@@ -139,8 +131,9 @@ top-level project in August 2026 and released 1.0 on 2026-09-21. You pair it wit
 
 - **One process to run.** Fluss is a CoordinatorServer, TabletServers, ZooKeeper and a Flink tiering
   job, all on the JVM. Pondra is one binary, and object storage is its only state.
-- **Like for like, the fast paths match.** Pondra's nodes see a write 10 to 15 ms after the
-  acknowledgement, as Fluss's TabletServers serve theirs in milliseconds.
+- **On one machine, appends are level and keys are faster.** Both took about 4.6 million appended rows a second. Pondra
+  upserted 11 million rows a second against 0.30 million, and looked a key up in 0.28 ms against 102 ms
+  (October 2026, each through its own Python client).
 - **The lake tables trail a little.** Pondra's Delta and Iceberg versions trail the acknowledgement
   by under a tenth of a second at the median on local disk (a write during a tiering round waits for
   the next one) and by 3 to 10 seconds on R2. Fluss's lake tables trail by 3 minutes by
@@ -158,18 +151,18 @@ as a service.
 **Where DuckDB is stronger:**
 
 - It is the reference for single-machine SQL, with a mature ecosystem and extensions.
-- It is faster on one machine. On 4 cores (10-31, DuckDB 2.0.0), its own tables answer TPC-H SF1
-  in 0.81 s against Pondra's 0.99 s from memory, and the 10 million rows of ClickBench in 6.50 s
-  against 7.79 s. Over Parquet files it takes 1.55 s against 2.04 s and 9.96 s against 11.03 s
-  ([Performance](/pondra/concepts/performance/)).
-- It is small, about 20 MB for its command line, against 118 MB for Pondra's one binary (its
+- It reads Parquet files faster: TPC-H at scale factor 1 in 1.72 s against Pondra's 2.48 s (DuckDB 2.0.1, 4 cores,
+  2026-12-24), and ClickBench's 10 million rows in 9.96 s against 11.03 s (DuckDB 2.0.0, 2026-10-31). On ClickBench it is ahead from its own
+  tables too, 6.50 s against 7.79 s. It loads tables faster as well.
+- It is small, about 20 MB for its command line, against 135 MB for Pondra's one program (its
   server, every door, TLS and Python's bridge included).
 
 **Where Pondra fits:**
 
+- From memory it is ahead on TPC-H: 0.75 s against 0.89 s for DuckDB 2.0.1's own tables (2026-12-24).
 - It is ahead where the work is in the expressions (ClickBench's regular expression, q29: 1.56 s
   against DuckDB 2.0.0's 3.05 s), and on a bucket with nothing cached: TPC-H SF1's 22 queries over
-  Parquet files on R2 take 14.1 s, against DuckDB 2.0.0's 15.4 s (11-02).
+  Parquet files on R2 take 14.1 s, against DuckDB 2.0.0's 15.4 s (2026-11-02), and 4.3 s from Pondra's own tables.
 - It also ingests, streams, serves and spreads a query over machines.
 - It speaks their words. `read_parquet`, `delta_scan`, `CREATE MACRO` and `ASOF JOIN` work as in
   DuckDB, and `pondra.frame` uses Polars' method names.
@@ -186,17 +179,15 @@ AI tools.
 
 - It is a managed platform, with notebooks, jobs, Agent Bricks and Genie, and governance through Unity
   Catalog (attribute-based access control).
-- **Lakehouse//RT** (beta) is ahead on new, heavy analytical queries at high concurrency. Databricks
-  claims sub-100 ms at 12,000 queries a second on a cluster. Pondra runs a new TPC-H query in 60 to 600
-  ms on two cores.
+- **Lakehouse//RT** (beta) is made for new, heavy analytical queries at high concurrency. Databricks
+  claims under 100 ms at 12,000 queries a second on a cluster.
 - Lakebase gives it a serverless Postgres next to the lakehouse. It has Zerobus for direct ingestion.
 
 **Where Pondra fits:**
 
-- Point reads and repeated dashboards: a key lookup takes 0.14 to 0.22 ms and 20,000 to 36,000 a second
-  run on two cores (38,900 on four, and 27,600 while writes land), where Lakehouse//RT publishes 10 ms
-  and 12,000 queries a second on a cluster.
-- Rows a few milliseconds old, and it takes the writes itself.
+- Point reads and repeated dashboards: a key lookup takes 0.10 ms over HTTP and 38,900 a second run on four
+  cores (27,600 while writes land).
+- It serves rows a few milliseconds old, and it takes the writes itself.
 - It runs anywhere you can run a binary, with no cloud account: on your disk or in any bucket.
 - Spark 4 reads the Delta and Iceberg tables Pondra publishes, and gets Pondra's answers. Databricks'
   own runtime hasn't been tried.
@@ -236,14 +227,13 @@ Pondra hasn't been measured against Snowflake.
 | Python functions | In process | Python UDFs, vectorized UDFs, UDTFs | Python UDFs, pandas UDFs, UDTFs | `LANGUAGE python`: per row, vectorized, or a table |
 | Stored procedures | None | SQL, Python, Java, Scala | SQL procedures, jobs | SQL and Python, called from SQL, Postgres, Python, JavaScript, the shell and MCP |
 | Schedules | None | Tasks | Jobs | `CREATE TASK … SCHEDULE` |
-| Who may make one | Anyone | Owner roles | Owner or admin | The admin token |
+| Who may make one | Anyone | Owner roles | Owner or admin | A superuser, or the admin token |
 
 ## What Pondra doesn't have yet
 
 <Aside type="caution">
-- **Evidence at scale.** The multi-machine runs so far are GitHub's runners over the internet, on TPC-H
-  SF10. With 3 or 6 nodes the cluster was 6 to 8% faster than one node, with the same answers. Spreading
-  every query over the nodes was slower (33 to 35 s). Runs on machines in one data centre are still to come.
+- **Evidence at scale.** Three machines in one data centre, at TPC-H scale factor 10, is the biggest cluster measured.
+  Over the internet, three or six nodes were only slightly faster than one.
 - **Governance.** Users, roles, single sign-on, grants down to a column and to some of a table's rows, TLS on
   every door and between nodes, an audit log and quotas are built ([Security](/pondra/guides/security/)).
   Masking policies aren't, and Unity Catalog's and Snowflake's governance go further.
@@ -257,9 +247,10 @@ Pondra hasn't been measured against Snowflake.
 - **BI tools and JDBC.** dbt, psql, SQLAlchemy, pgjdbc, psqlODBC and ADBC are tested against the Postgres
   port, and so is Npgsql, the driver in Power BI Desktop's PostgreSQL connector
   ([dbt and BI tools](/pondra/guides/dbt-and-bi/)).
-- **Streaming.** No timers, CEP, or Top-N by event time, and one watermark per source.
-- **Maturity.** Pondra is new and hasn't run in production for years. Its fuzzing at every door and its
-  soak runs on a real bucket are a start; chaos tests across several machines and a 24-hour soak are still to run.
+- **Streaming.** No timers or Top-N by event time, and one watermark per source.
+- **Maturity.** Pondra is new and hasn't run in production for years. Its tests are a start:
+  every door fuzzed, a 24-hour run on a real bucket with nodes stopped and killed (nothing lost or written twice), and queries that
+  keep their answers when machines of a cluster are killed.
 </Aside>
 
 ## Where to read more
