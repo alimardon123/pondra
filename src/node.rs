@@ -15149,6 +15149,48 @@ mod tests {
         .await
     }
 
+    /// In a REPEATABLE READ transaction, one row asked for by its key is as every other read of the transaction finds it, whatever
+    /// another session did to it meanwhile: a row deleted since is still read, and a change of it is 40001; a row added since is
+    /// neither read nor changed. A lookup finds the newest row alone (`txn::current`), and once took "none now" for "none then".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshots_row_by_key_is_the_row_it_held() {
+        async {
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE TABLE t (id INT PRIMARY KEY, v INT)", "CREATE TABLE other (id INT PRIMARY KEY)"] {
+                in_session(&app, "a", sql).await.unwrap();
+            }
+            let begin = async || {
+                for sql in ["DELETE FROM t", "INSERT INTO t VALUES (1, 10), (2, 20)", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+                    in_session(&app, "a", sql).await.unwrap();
+                }
+                assert_eq!(in_session_rows(&app, "a", "SELECT count(*) AS n FROM t").await.unwrap(), "2");
+            };
+            let conflict = |r: anyhow::Result<()>| r.map_err(|e| crate::codes::of(&e));
+            for (id, meanwhile, was) in [(1, "DELETE FROM t WHERE id = 1", "10"), (1, "UPDATE t SET v = 11 WHERE id = 1", "10"), (4, "INSERT INTO t VALUES (4, 40)", ""), (5, "INSERT INTO other VALUES (5)", "")] {
+                begin().await;
+                in_session(&app, "b", meanwhile).await.unwrap();
+                for read in [format!("SELECT v FROM t WHERE id = {id}"), format!("SELECT t.v FROM t WHERE t.id = {id} LIMIT 1")] {
+                    assert_eq!(in_session_rows(&app, "a", &read).await.unwrap(), was, "{read}, after {meanwhile}");
+                }
+                in_session(&app, "a", "ROLLBACK").await.unwrap();
+                for change in [format!("UPDATE t SET v = v + 1 WHERE id = {id}"), format!("DELETE FROM t WHERE t.id = {id}")] {
+                    in_session(&app, "b", "DELETE FROM other").await.unwrap();
+                    begin().await;
+                    in_session(&app, "b", meanwhile).await.unwrap();
+                    let done = match in_session(&app, "a", &change).await {
+                        Ok(()) => in_session(&app, "a", "COMMIT").await,
+                        Err(e) => in_session(&app, "a", "ROLLBACK").await.and(Err(e)),
+                    };
+                    assert_eq!(conflict(done), if was.is_empty() { Ok(()) } else { Err("40001".into()) }, "{change}, after {meanwhile}");
+                }
+                in_session(&app, "b", "DELETE FROM other").await.unwrap();
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// One row read and changed by its key takes the short way however an application's library names the table and its columns, in a
     /// schema or not (`serve::point`, `txn::point_change`), and its SET is worked out from the row alone (`txn::change_one`): Django's,
     /// Rails's, Hibernate's, SQLAlchemy's and Prisma's spellings went through a plan, at a twentieth of the speed.
