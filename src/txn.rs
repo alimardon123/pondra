@@ -4629,7 +4629,7 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
     .await?;
     let Some((old, mut new)) = done else { return Ok(None) };
     let found = match old.is_empty() {
-        false => shape_new(writer, &mut new).await?, // (a held row's new version, by the SET: a row no one holds takes `inserted`, shaped)
+        false => shape_new(writer, &old, &mut new).await?, // (a held row's new version, by the SET: a row no one holds takes `inserted`, shaped)
         true => {
             // (`inserted` was shaped as a proposal: its checks that keep or leave out a row are decided on it as it goes in)
             let mut found = crate::rules::Expected::default();
@@ -4695,7 +4695,7 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
         Some(c) => c,
         None => changing(l, rules, stmt, snapshot).await?,
     };
-    let mut found = shape_new(writer, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
+    let mut found = shape_new(writer, &changed.0, &mut changed.1).await?; // (every batch of the new rows: as the table holds them)
     changed.0 = crate::change::kept_back(stored, rules, std::mem::take(&mut changed.0), &mut found)?;
     Ok((changed, found))
 }
@@ -4733,7 +4733,7 @@ pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &
     let mut now = (*rules).clone(); // (the rules asked now)
     now.links.retain(|l| !l.enforced);
     let writer = crate::writer::Writer::with(app, by.clone(), child, stored.clone(), Arc::new(now), crate::rules::How::Change, crate::writer::Ask::Sql(vec![]))?;
-    let mut found = shape_new(&writer, &mut new).await?;
+    let mut found = shape_new(&writer, &old, &mut new).await?;
     let old = crate::change::kept_back(&stored, writer.rules(), old, &mut found)?;
     if stored.key_checked() && sets_key(&meta, stmt) {
         moved_keys(lake, child, &stored, &old, &new, true).await?;
@@ -4753,19 +4753,20 @@ pub(crate) async fn acted(app: &crate::app::App, child: &str, stmt: &Stmt, on: &
 /// A change's new rows as the table holds them: each batch with rows through its writer (`Writer::shape`, `Change`), once; and
 /// what their checks that keep or leave out a row found. A self-referencing table's rows go through as one batch (`new` is then
 /// that one batch), so a parent in another batch of them is held.
-async fn shape_new(writer: &crate::writer::Writer, new: &mut Vec<RecordBatch>) -> Result<crate::rules::Expected> {
+async fn shape_new(writer: &crate::writer::Writer, old: &[RecordBatch], new: &mut Vec<RecordBatch>) -> Result<crate::rules::Expected> {
     let mut found = crate::rules::Expected::default();
+    let had = crate::links::Had::of(writer.rules(), old)?;
     if writer.self_linked() {
         let live: Vec<RecordBatch> = new.iter().filter(|b| b.num_rows() > 0).cloned().collect();
         if let Some(one) = crate::rules::concat_conformed(&live)? {
-            let (rows, f) = writer.shape(crate::rules::Rows::Whole(one)).await?.into_parts();
+            let (rows, f) = writer.shape_over(crate::rules::Rows::Whole(one), had.as_ref()).await?.into_parts();
             found.add(f)?;
             *new = vec![rows];
         }
         return Ok(found);
     }
     for b in new.iter_mut().filter(|b| b.num_rows() > 0) {
-        let (rows, f) = writer.shape(crate::rules::Rows::Whole(b.clone())).await?.into_parts();
+        let (rows, f) = writer.shape_over(crate::rules::Rows::Whole(b.clone()), had.as_ref()).await?.into_parts();
         found.add(f)?;
         *b = rows;
     }

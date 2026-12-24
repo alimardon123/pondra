@@ -501,7 +501,7 @@ pub(crate) async fn follow(app: &crate::app::App, name: &str, stored: &Arc<Table
     let now = || crate::txn::repeatable().unwrap_or_else(|| lake.visible());
     let mut room = crate::store::memory_limit() / 4;
     let mut owed: Vec<(String, Kept, RecordBatch)> = vec![]; // (what no row may name once all have run)
-    let mut made: BTreeMap<String, (Arc<TableMeta>, Vec<RecordBatch>)> = BTreeMap::new(); // (each child's new versions, those that stand)
+    let mut made: BTreeMap<String, (Arc<TableMeta>, Vec<RecordBatch>, Vec<RecordBatch>)> = BTreeMap::new(); // (each child's old rows, and its new versions, those that stand)
     let mut level = vec![(name.to_string(), stored.clone(), old, new)];
     while !level.is_empty() {
         let mut todo = vec![];
@@ -538,9 +538,10 @@ pub(crate) async fn follow(app: &crate::app::App, name: &str, stored: &Arc<Table
             if let (true, Some(lost)) = (action == Action::SetDefault || !all, lost) {
                 owed.push((parent, k.clone(), lost));
             }
-            let stand = made.entry(k.child.clone()).or_insert_with(|| (meta.clone(), vec![]));
-            stand.1 = parted(&stand.1, &old)?.1; // (less the rows this action changed again or deleted: those whose ids `old` hasn't)
-            stand.1.extend(new.iter().cloned());
+            let (_, was, stand) = made.entry(k.child.clone()).or_insert_with(|| (meta.clone(), vec![], vec![]));
+            *stand = parted(stand, &old)?.1; // (less the rows this action changed again or deleted: those whose ids `old` hasn't)
+            stand.extend(new.iter().cloned());
+            was.extend(old.iter().cloned());
             level.push((k.child.clone(), meta, old, new));
         }
     }
@@ -548,11 +549,12 @@ pub(crate) async fn follow(app: &crate::app::App, name: &str, stored: &Arc<Table
         k.unnamed(lake, &parent, &lost, now()).await?;
     }
     // (the changed rows' own enforced keys, which `txn::acted` left for here; after `owed`, as Postgres says a DEFAULT that went in the parent's words)
-    for (child, (meta, rows)) in made {
+    for (child, (meta, was, rows)) in made {
         let Some(rows) = crate::rules::concat_conformed(&rows)? else { continue };
         let (mut t, mut found) = ((*meta.rules()?).clone(), Expected::default());
         t.links.retain(|l| l.enforced);
-        Box::pin(crate::rules::links::check(&t, &child, rows, &mut found, &crate::defaults::Node::new(lake, &by.scope))).await?;
+        let had = Had::of(&t, &was)?;
+        Box::pin(crate::rules::links::check(&t, &child, rows, &mut found, &crate::defaults::Node::new(lake, &by.scope).over(had.as_ref()))).await?;
         crate::txn::kept_found(&child, id, found)?; // (the commits their parents were read as of: `Part::parents`)
     }
     Ok(())
@@ -625,21 +627,66 @@ pub(crate) fn rails_asks(body: &str) -> bool {
     })
 }
 
-/// Of a change's new rows, those whose key `on` it gave them: the inserted ones, and those whose old version (its `_row_id`'s, in `old`)
-/// had another. A row left with the key it had is asked of no parent, as in Postgres: a NOT VALID key's old orphan may change its
-/// other columns, and no parent of a proven key's row went without looking for it.
-fn given(t: &Table, on: &[String], old: &[RecordBatch], new: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
-    if old.iter().all(|b| b.num_rows() == 0) {
-        return Ok(new.to_vec());
-    }
-    let named = [on, &[crate::text::ROW_ID.to_string()]].concat();
-    let had = columns_of(t, &named, &with_ids(old))?;
-    new.iter().map(|b| {
-        if b.column_by_name(crate::text::ROW_ID).is_none() {
-            return Ok(b.clone()); // (a MERGE's inserted rows)
+/// A change's old rows, each by its `_row_id`, which its new version keeps: what the enforced FOREIGN KEYs' checks ask of them is
+/// which new rows the change left with the key they had (`left`). Such a row is asked of no parent, as in Postgres: a NOT VALID key's
+/// old orphan may change its other columns, and no parent of a proven key's row went without looking for it.
+pub(crate) struct Had {
+    rows: RecordBatch, // (the keys' columns)
+    at: HashMap<i64, u32>, // (each id's place in `rows`)
+}
+
+impl Had {
+    /// Of `old`, rows of table `t` a change replaces. None: no enforced key, or no old row. A row its transaction wrote before (it has no
+    /// `_version`: `txn::keep`) isn't in it, so its key is asked again, as Postgres does.
+    pub(crate) fn of(t: &Table, old: &[RecordBatch]) -> Result<Option<Had>> {
+        let on: BTreeSet<String> = t.links.iter().filter(|l| l.enforced).flat_map(|l| l.columns.iter().cloned()).collect();
+        let old = with_ids(old).iter().map(live).collect::<Result<Vec<_>>>()?;
+        if on.is_empty() || old.iter().all(|b| b.num_rows() == 0) {
+            return Ok(None);
         }
+        let rows = columns_of(t, &on.into_iter().chain([crate::text::ROW_ID.to_string()]).collect::<Vec<_>>(), &old)?;
+        let own = old.iter().flat_map(|b| {
+            let v = b.column_by_name(crate::text::VERSION);
+            (0..b.num_rows()).map(move |i| v.is_some_and(|v| v.is_null(i)))
+        });
+        let (mut at, mut again) = (HashMap::with_capacity(rows.num_rows()), vec![]);
+        for ((i, id), own) in rows.column(rows.num_columns() - 1).as_primitive::<Int64Type>().iter().enumerate().zip(own) {
+            match (id, own) {
+                (Some(id), false) => _ = at.insert(id, i as u32),
+                (Some(id), true) => again.push(id), // (an action's second change of a row, whose first is among these)
+                (None, _) => {}
+            }
+        }
+        again.iter().for_each(|id| _ = at.remove(id));
+        Ok(Some(Had { rows, at }))
+    }
+
+    /// Which of `b`, new rows of the change, have the key `on` their old version had. None: none of them has an old version.
+    pub(crate) fn left(&self, on: &[String], b: &RecordBatch) -> Result<Option<BooleanArray>> {
+        let Some(ids) = b.column_by_name(crate::text::ROW_ID) else { return Ok(None) }; // (a MERGE's inserted rows)
+        let ids = datafusion::arrow::compute::cast(ids, &DataType::Int64)?;
+        let was: UInt32Array = ids.as_primitive::<Int64Type>().iter().map(|id| self.at.get(&id?).copied()).collect();
+        if was.null_count() == was.len() {
+            return Ok(None);
+        }
+        let places = on.iter().map(|c| self.rows.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?;
+        let had = take_record_batch(&self.rows.project(&places)?, &was)?;
+        let has = crate::rules::fit::conform(b, &had.schema())?;
+        let (had, has) = (keys::spelled(&had, on)?, keys::spelled(&has, on)?);
+        let row = RowConverter::new(had.iter().map(|c| SortField::new(c.data_type().clone())).collect())?;
+        let (had, has) = (row.convert_columns(&had)?, row.convert_columns(&has)?);
+        Ok(Some((0..was.len()).map(|i| Some(was.is_valid(i) && had.row(i) == has.row(i))).collect()))
+    }
+}
+
+/// Of a change's new rows, those whose key `on` it gave them: the inserted ones, and those whose old version (in `had`) had another.
+fn given(had: Option<&Had>, on: &[String], new: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
+    new.iter().map(|b| {
         let b = live(b)?;
-        Ok(filter_record_batch(&b, &keys::absent(&columns_of(t, &named, std::slice::from_ref(&b))?, &had, &named)?)?)
+        Ok(match had.map(|h| h.left(on, &b)).transpose()?.flatten() {
+            Some(left) => filter_record_batch(&b, &datafusion::arrow::compute::not(&left)?)?,
+            None => b,
+        })
     }).collect()
 }
 
@@ -654,11 +701,16 @@ pub(crate) async fn again(lake: &Lake, own: &Own, which: &(dyn Fn(&str, &Link) -
     for (name, (old, new)) in own {
         let Some(m) = entry(lake, name).await?.filter(|m| holds(m)) else { continue };
         let (t, mut found) = (m.rules()?, Expected::default());
+        let had = Had::of(&t, old)?;
         for l in t.links.iter().filter(|l| l.enforced && which(name.as_str(), l)) {
-            let keys = columns_of(&t, &l.columns, &given(&t, &l.columns, old, new)?)?;
-            if l.full && (0..keys.num_rows()).any(|i| crate::rules::links::half(keys.columns(), i)) {
-                return Err(crate::rules::links::half_null(name, l));
+            // (a MATCH FULL's half NULL is refused in a row that had it already, as in Postgres)
+            if l.full {
+                let keys = columns_of(&t, &l.columns, new)?;
+                if (0..keys.num_rows()).any(|i| crate::rules::links::half(keys.columns(), i)) {
+                    return Err(crate::rules::links::half_null(name, l));
+                }
             }
+            let keys = columns_of(&t, &l.columns, &given(had.as_ref(), &l.columns, new)?)?;
             let mut asked = crate::rules::links::named(&l.keys, tuples(keys)?.columns().to_vec())?;
             // (a parent row the same write puts in holds its key)
             if let (Some((_, theirs)), Some(p)) = (own.get(&l.parent), entry(lake, &l.parent).await?) {

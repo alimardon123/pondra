@@ -1,0 +1,139 @@
+# A date and a timestamp as text, in every place that writes one: a year past 9999 whole, and one before 1 with BC (Postgres 16's answers).
+statement ok
+CREATE TABLE dtx (id INT, d DATE, ts TIMESTAMP)
+
+statement ok
+INSERT INTO dtx VALUES (1, DATE '2024-01-05', TIMESTAMP '2024-01-05 03:04:05.5'), (2, DATE '9999-12-31', TIMESTAMP '9999-12-31 23:00:00'), (3, DATE '12000-01-02', NULL), (4, DATE '0044-03-15 BC', NULL), (5, NULL, TIMESTAMP '0001-01-01 00:00:00'), (6, DATE '0001-01-01', TIMESTAMP '1999-12-31 23:59:59.000001')
+
+query ITTT
+SELECT id, d::text, 'on ' || d, concat(d, '!') FROM dtx ORDER BY id
+----
+1 2024-01-05 on 2024-01-05 2024-01-05!
+2 9999-12-31 on 9999-12-31 9999-12-31!
+3 12000-01-02 on 12000-01-02 12000-01-02!
+4 0044-03-15 BC on 0044-03-15 BC 0044-03-15 BC!
+5 NULL NULL !
+6 0001-01-01 on 0001-01-01 0001-01-01!
+
+query ITT
+SELECT id, (d + 1)::text, (d - 1)::text FROM dtx ORDER BY id
+----
+1 2024-01-06 2024-01-04
+2 10000-01-01 9999-12-30
+3 12000-01-03 12000-01-01
+4 0044-03-16 BC 0044-03-14 BC
+5 NULL NULL
+6 0001-01-02 0001-12-31 BC
+
+query ITTT
+SELECT id, (ts + INTERVAL '2 hours')::text, (ts - INTERVAL '2 hours')::text, (ts::timestamptz + INTERVAL '2 hours')::text FROM dtx WHERE ts IS NOT NULL ORDER BY id
+----
+1 2024-01-05 05:04:05.5 2024-01-05 01:04:05.5 2024-01-05 05:04:05.5+00
+2 10000-01-01 01:00:00 9999-12-31 21:00:00 10000-01-01 01:00:00+00
+5 0001-01-01 02:00:00 0001-12-31 22:00:00 BC 0001-01-01 02:00:00+00
+6 2000-01-01 01:59:59.000001 1999-12-31 21:59:59.000001 2000-01-01 01:59:59.000001+00
+
+query TTTI
+SELECT string_agg(d::text, ',' ORDER BY id), min(d::text), max(d::text), count(DISTINCT d::text) FROM dtx
+----
+2024-01-05,9999-12-31,12000-01-02,0044-03-15 BC,0001-01-01 0001-01-01 9999-12-31 5
+
+query I
+SELECT id FROM dtx WHERE d::text LIKE '%BC' OR d::text = '12000-01-02' ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM dtx WHERE d::text::date = d ORDER BY id
+----
+1
+2
+3
+4
+6
+
+query TT
+SELECT to_json(d)::text, to_json(ts + INTERVAL '2 hours')::text FROM dtx WHERE id IN (2, 3, 4) ORDER BY id
+----
+"9999-12-31" "10000-01-01T01:00:00"
+"12000-01-02" NULL
+"0044-03-15 BC" NULL
+
+query T
+SELECT json_build_object('d', d, 't', ts)::text FROM dtx WHERE id IN (1, 4, 6) ORDER BY id
+----
+{"d" : "2024-01-05", "t" : "2024-01-05T03:04:05.5"}
+{"d" : "0044-03-15 BC", "t" : null}
+{"d" : "0001-01-01", "t" : "1999-12-31T23:59:59.000001"}
+
+query TT
+SELECT to_char(d, 'YYYY-MM-DD'), to_char(d, 'Dy DD Mon YYYY') FROM dtx WHERE id IN (1, 2, 3) ORDER BY id
+----
+2024-01-05 Fri 05 Jan 2024
+9999-12-31 Fri 31 Dec 9999
+12000-01-02 Sun 02 Jan 12000
+
+query T
+SELECT array_to_string(array_agg(d ORDER BY id), ';') FROM dtx
+----
+2024-01-05;9999-12-31;12000-01-02;0044-03-15 BC;0001-01-01
+
+query ITT
+SELECT length(d::text), upper(left(d::text, 4)), substr(d::text, 1, 7) FROM dtx WHERE id IN (1, 3) ORDER BY id
+----
+10 2024 2024-01
+11 1200 12000-0
+
+query TI
+SELECT substr(d::text, 1, 4) AS y, count(*) FROM dtx GROUP BY 1 ORDER BY 1
+----
+0001 1
+0044 1
+1200 1
+2024 1
+9999 1
+NULL 1
+
+query TTT
+SELECT coalesce(d::text, 'none'), d::varchar(4), CASE WHEN id = 1 THEN d::text ELSE 'x' END FROM dtx ORDER BY id
+----
+2024-01-05 2024 2024-01-05
+9999-12-31 9999 x
+12000-01-02 1200 x
+0044-03-15 BC 0044 x
+none NULL x
+0001-01-01 0001 x
+
+# (DuckDB 2.0's answers)
+query TT
+SELECT [DATE '12000-01-02', DATE '2024-01-05', NULL]::text, {'d': DATE '2024-01-05', 't': TIMESTAMP '9999-12-31 23:00:00' + INTERVAL 2 HOUR}::text
+----
+[12000-01-02, 2024-01-05, NULL] {'d': 2024-01-05, 't': '10000-01-01 01:00:00'}
+
+query TT
+SELECT strftime(DATE '12000-01-02', '%Y-%m-%d'), strftime(DATE '12000-01-02', '%d.%m.%y')
+----
+12000-01-02 02.01.00
+
+query T
+SELECT printf('%s|%s|%5s', d, ts, id) FROM dtx WHERE id IN (1, 5, 6) ORDER BY id
+----
+2024-01-05|2024-01-05 03:04:05.5|    1
+NULL
+0001-01-01|1999-12-31 23:59:59.000001|    6
+
+query TTT
+SELECT printf('%s', [1, 2]), printf('%s at %s', INTERVAL 1 DAY, TIME '03:04:05'), printf('a%s', NULL)
+----
+[1, 2] 1 day at 03:04:05 NULL
+
+# (DuckDB refuses %s of a DECIMAL)
+query T
+SELECT printf('%s %.1f', n, n) FROM (VALUES (1.50::decimal(5,2)), (2.25)) t(n) ORDER BY n
+----
+1.50 1.5
+2.25 2.2
+
+statement ok
+DROP TABLE dtx

@@ -19455,6 +19455,76 @@ mod tests {
         .await
     }
 
+    /// An UPDATE asks a parent only for the keys it changes, as Postgres does: a NOT VALID key's old orphan takes any other change, by
+    /// its key or planned, of an append table's row too, of its own primary key, by a MERGE, an upsert and another key's action; a new
+    /// missing parent is refused each time. A row its transaction changed before is asked again, a MATCH FULL's half NULL always.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_update_asks_a_parent_only_for_the_keys_it_changes() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: &'static str| node_write(&app, &node, sql, None);
+            let rows = |t: &'static str| run_sql(&app, &node, t);
+            run("CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run("INSERT INTO p VALUES (1), (2)").await.unwrap();
+            run("CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT, v BIGINT, k BIGINT)").await.unwrap();
+            run("INSERT INTO c VALUES (1, 9, 0, 2), (2, 8, 0, 2), (3, 1, 0, 1)").await.unwrap();
+            run("ALTER TABLE c ADD CONSTRAINT nv FOREIGN KEY (pid) REFERENCES p (id) NOT VALID").await.unwrap();
+            run("ALTER TABLE c ADD CONSTRAINT good FOREIGN KEY (k) REFERENCES p (id) ON UPDATE CASCADE").await.unwrap();
+            run("CREATE TABLE a (pid BIGINT, v BIGINT)").await.unwrap(); // (an append table: its leader changes it)
+            run("INSERT INTO a VALUES (9, 0), (1, 0)").await.unwrap();
+            run("ALTER TABLE a ADD CONSTRAINT nv FOREIGN KEY (pid) REFERENCES p (id) NOT VALID").await.unwrap();
+
+            for sql in [
+                "UPDATE c SET v = 1 WHERE id = 1",
+                "UPDATE c SET v = v + 1, pid = pid WHERE v >= 0",
+                "UPDATE c SET id = 11 WHERE id = 1",
+                "MERGE INTO c USING (VALUES (11, 5), (3, 6)) s(i, x) ON c.id = s.i WHEN MATCHED THEN UPDATE SET v = s.x",
+                "INSERT INTO c VALUES (11, 9, 7, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "UPDATE p SET id = 20 WHERE id = 2", // (its action changes `k` of two orphans of `nv`)
+                "UPDATE a SET v = v + 1",
+                "UPDATE a SET v = v + 1 WHERE pid = 9",
+            ] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for sql in [
+                "UPDATE c SET pid = 7 WHERE id = 11",
+                "UPDATE c SET pid = 7, v = 9 WHERE v >= 0",
+                "MERGE INTO c USING (VALUES (11, 7)) s(i, x) ON c.id = s.i WHEN MATCHED THEN UPDATE SET pid = s.x",
+                "MERGE INTO c USING (VALUES (11, 9), (4, 9)) s(i, x) ON c.id = s.i WHEN MATCHED THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.i, s.x, 0, NULL)",
+                "INSERT INTO c VALUES (11, 7, 7, 2) ON CONFLICT (id) DO UPDATE SET pid = excluded.pid",
+                "UPDATE a SET pid = 7 WHERE pid = 9",
+                "INSERT INTO a VALUES (9, 0)",
+            ] {
+                let said = run(sql).await;
+                assert!(said.is_err(), "{sql} went in");
+                refused(said, "23503");
+            }
+            assert_eq!(rows("SELECT id || ' ' || pid || ' ' || v || ' ' || k FROM c ORDER BY id").await.unwrap(), "2 8 1 20\n3 1 6 1\n11 9 7 20");
+            assert_eq!(rows("SELECT pid || ' ' || v FROM a ORDER BY pid").await.unwrap(), "1 1\n9 2");
+
+            // (in a transaction: two rows once each go in; one row twice is refused the second time, as Postgres refuses it)
+            for sql in ["BEGIN", "UPDATE c SET v = 8 WHERE id = 11", "UPDATE c SET v = 8 WHERE id = 2", "COMMIT", "BEGIN", "UPDATE c SET v = 9 WHERE id = 11"] {
+                in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(in_session(&app, "t", "UPDATE c SET v = 10 WHERE id = 11").await, "23503");
+            in_session(&app, "t", "ROLLBACK").await.unwrap();
+
+            run("CREATE TABLE q (a BIGINT, b BIGINT, PRIMARY KEY (a, b))").await.unwrap();
+            run("CREATE TABLE f (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, v BIGINT)").await.unwrap();
+            run("INSERT INTO f VALUES (1, 1, NULL, 0), (2, 7, 7, 0)").await.unwrap();
+            run("ALTER TABLE f ADD CONSTRAINT mf FOREIGN KEY (a, b) REFERENCES q (a, b) MATCH FULL DEFERRABLE NOT VALID").await.unwrap();
+            run("UPDATE f SET v = 1 WHERE id = 2").await.unwrap();
+            refused(run("UPDATE f SET v = 1 WHERE id = 1").await, "23503");
+            for sql in ["BEGIN", "SET CONSTRAINTS ALL DEFERRED", "UPDATE f SET v = 1 WHERE id = 1"] {
+                in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            refused(in_session(&app, "t", "COMMIT").await, "23503");
+            marks.abort();
+        }
+        .await
+    }
+
     /// ADD CONSTRAINT over an orphan is refused (23503) and keeps no key: the child has none, its parent keeps none, and a DELETE of
     /// the parent's row goes in. With the orphan mended the ADD goes in, and its key is proved (`held.unproven` false).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
