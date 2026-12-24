@@ -1,7 +1,7 @@
 //! The catalog's key-value store on a node: SlateDB. The leader's writer and a follower's reader of the bucket, their
 //! block caches, and the upkeep (the compactor and the garbage collector) that runs beside the writer once the node
 //! serves. The only file that names SlateDB; `kv.rs` says what the catalog needs of any store.
-use super::snapshot::Changes;
+use super::snapshot::{self, Changes, Snapshot};
 pub(super) use super::{wal_path, WAL};
 use super::{Error, Kv, Written};
 use crate::store::Store;
@@ -63,18 +63,24 @@ pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {
 }
 
 /// The WAL files a writer put, by number: its catalog's snapshot's mark (`last`), and where its log ends (`end`).
+/// `refused` is the greatest whose put answered an error: that put may have landed all the same (a lost answer), so
+/// `last` can be one short of the log's real end (`sure`).
 #[derive(Debug, Default)]
 pub(super) struct Put {
     tried: AtomicU64,
     last: AtomicU64,
+    refused: AtomicU64,
 }
 
 impl Put {
     /// Of a writer that goes on from a log whose last file is `last`.
-    pub(super) fn after(last: u64) -> Put { Put { tried: AtomicU64::new(last), last: AtomicU64::new(last) } }
+    pub(super) fn after(last: u64) -> Put { Put { tried: AtomicU64::new(last), last: AtomicU64::new(last), refused: AtomicU64::new(0) } }
 
     /// `id` is on its way: it may land though its answer is lost.
     pub(super) fn trying(&self, id: u64) { self.tried.fetch_max(id, Relaxed); }
+
+    /// The put of `id` answered an error: it may be in the bucket all the same.
+    pub(super) fn refused(&self, id: u64) { self.refused.fetch_max(id, Relaxed); }
 
     /// Has this writer tried to write `id`? One that it hasn't isn't there, as far as it knows.
     pub(super) fn tried(&self, id: u64) -> bool { id <= self.tried.load(Relaxed) }
@@ -84,6 +90,10 @@ impl Put {
 
     /// The last that is in the bucket for certain (0: none yet).
     pub(super) fn last(&self) -> u64 { self.last.load(Relaxed) }
+
+    /// The last, when no answer was lost: a file refused after `last` may be in the bucket, so the log may go on past it. None
+    /// then, and while one is refused that isn't yet followed by a file that landed.
+    pub(super) fn sure(&self) -> Option<u64> { Some(self.last()).filter(|&last| self.refused.load(Relaxed) <= last) }
 
     /// The last, when every one that was tried is known to be in: no file of this writer is after it, seen or not. None:
     /// an answer was lost or a put refused, so it can't say.
@@ -108,7 +118,7 @@ pub struct Log {
 pub(super) const LOG_KEPT: Duration = Duration::from_secs(60);
 
 /// Most WAL files `log_after` reads: past this many after a snapshot, a reader opens the store instead.
-pub const LOG_FILES: usize = 64;
+pub const LOG_FILES: usize = 256;
 
 /// How many WAL files `log_after` reads at once.
 const LOG_IN_FLIGHT: usize = 32;
@@ -125,6 +135,12 @@ pub struct Files {
 impl Files {
     /// Is a commit after `mark` among them?
     pub(super) fn go_on(&self, mark: u64) -> bool { self.found.iter().any(|m| m.size > 0 && wal_id(&m.location).is_some_and(|id| id > mark)) }
+
+    /// Are they the whole log, from its first file on, and at most `LOG_FILES` of them (`snapshot::read`'s no-snapshot start)?
+    pub(super) fn whole_from_first(&self) -> bool {
+        let ids: Vec<u64> = self.found.iter().filter_map(|m| wal_id(&m.location)).collect();
+        ids.contains(&1) && ids.len() <= LOG_FILES
+    }
 }
 
 /// Lists the catalog's log beside its snapshots, so that a reader waits for both at once. `told` is sent to by `log_after`, so once both are
@@ -145,7 +161,6 @@ pub async fn log_files(store: &Store, told: Option<super::Listed>) -> Result<Fil
 pub fn log_after(store: Store, files: Files, mark: u64, capped: bool) -> BoxFuture<'static, Result<Option<Log>, Error>> {
     Box::pin(async move {
         use futures::{StreamExt, TryStreamExt};
-        use object_store::ObjectStoreExt;
         let Files { found, told } = files;
         // (the mark's own file, if the listing holds it: the tag of the last file is its own when none came after the mark)
         let mark_tag = found.iter().find(|m| wal_id(&m.location) == Some(mark)).and_then(|m| m.e_tag.clone());
@@ -176,26 +191,32 @@ pub fn log_after(store: Store, files: Files, mark: u64, capped: bool) -> BoxFutu
         if files.iter().enumerate().any(|(i, (id, _))| *id != mark + 1 + i as u64) {
             return Ok(None);
         }
-        // (each file read whole, `LOG_IN_FLIGHT` at once, in order; a zero-byte one is a writer's fence, and is not read)
-        let fetched: Vec<(u64, Bytes)> = futures::stream::iter(files)
-            .map(|(id, size)| {
-                let store = store.clone();
-                async move {
-                    if size == 0 {
-                        return Ok::<_, Error>((id, Bytes::new()));
-                    }
-                    let bytes = store.get(&wal_path(id)).await.map_err(|e| Error::new(false, e))?.bytes().await.map_err(|e| Error::new(false, e))?;
-                    Ok((id, bytes))
-                }
-            })
-            .buffered(LOG_IN_FLIGHT)
-            .try_collect()
-            .await?;
+        // (a zero-byte file is a writer's fence: it is not read)
+        let mut read = read_files(&store, files.iter().filter(|(_, size)| *size > 0).map(|(id, _)| *id).collect()).await?.into_iter();
+        let fetched: Vec<(u64, Bytes)> = files.iter().filter_map(|&(id, size)| if size > 0 { read.next() } else { Some((id, Bytes::new())) }).collect();
         let Some(changes) = changes_in(&fetched).await? else { return Ok(None) };
         let last = fetched.last().map_or(mark, |(id, _)| *id);
         let seed = fetched.iter().rev().find(|(_, bytes)| !bytes.is_empty()).map(|(_, bytes)| bytes.clone());
         Ok(Some(Log { changes, last, seed, tag }))
     })
+}
+
+/// The log files `ids` (in order), each read whole, `LOG_IN_FLIGHT` at once: each file's number and its bytes, in the same order.
+/// A file that is gone is an error (the collector took it meanwhile).
+pub(super) async fn read_files(store: &Store, ids: Vec<u64>) -> Result<Vec<(u64, Bytes)>, Error> {
+    use futures::{StreamExt, TryStreamExt};
+    use object_store::ObjectStoreExt;
+    futures::stream::iter(ids)
+        .map(|id| {
+            let store = store.clone();
+            async move {
+                let bytes = store.get(&wal_path(id)).await.map_err(|e| Error::new(false, e))?.bytes().await.map_err(|e| Error::new(false, e))?;
+                Ok::<_, Error>((id, bytes))
+            }
+        })
+        .buffered(LOG_IN_FLIGHT)
+        .try_collect()
+        .await
 }
 
 /// What the log files `files` (each's number and bytes, in order) change, as `log_after` lays them: None when one entry is a
@@ -274,6 +295,8 @@ pub(crate) struct Writer {
     upkeep: Upkeep,
     blocks: [Blocks; 2],
     wal: Arc<WholeWal>,
+    snapshotted: Arc<AtomicU64>, // the log's last file the last snapshot written holds (0 at the open: `unsnapshotted`)
+    local: bool, // a folder on this machine: its log is as cheap to read as a snapshot, so no snapshot is due for it
     node: Arc<crate::node_state::NodeState>, // whose: its flushes and upkeep are on its list, and end with it (its `serving` says the upkeep may start)
     tasks: tokio::runtime::Handle, // the runtime SlateDB's tasks run on: the one it was opened on (`ended`)
 }
@@ -328,7 +351,7 @@ impl Writer {
         wal.own.on.store(true, std::sync::atomic::Ordering::Release); // (its writes, and its upkeep's, all go through `wal`: `Own`)
         // (the compactor's manifests go through `wal` too, so the leader publishes them as its own: `WholeWal::publish`)
         let upkeep = upkeep(wal.clone() as Store, lake, compactor_options.unwrap_or_default(), collector(local), local, &node);
-        Ok(Writer { db, upkeep, blocks, wal, node, tasks: tokio::runtime::Handle::current() })
+        Ok(Writer { db, upkeep, blocks, wal, snapshotted: Default::default(), local, node, tasks: tokio::runtime::Handle::current() })
     }
 }
 
@@ -400,6 +423,13 @@ impl Kv for Writer {
         self.wal.put.last().saturating_sub(self.db.manifest().replay_after_wal_id())
     }
 
+    fn unsnapshotted(&self) -> u64 {
+        match self.local {
+            true => 0,
+            false => self.wal.put.last().saturating_sub(self.snapshotted.load(Relaxed)),
+        }
+    }
+
     fn crowded(&self) -> bool {
         self.db.manifest().l0().len() >= CROWDED
     }
@@ -421,18 +451,30 @@ impl Kv for Writer {
         (self.upkeep.1)().await;
     }
 
-    async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<(), Error>>>, Error> {
-        // (the last WAL file this writer wrote, its fence at least: every write made is in it or before it, and nothing
-        // after the turn is let go is)
+    async fn snapshot(&self, c: u64, term: u64) -> Result<Option<BoxFuture<'static, Result<u64, Error>>>, Error> {
+        // (the last WAL file this writer put: the store's snapshot holds the commits made before the turn is let go, and the
+        // log's files after this mark are laid over it, so a commit it holds is neither missed nor taken twice)
         let mark = self.wal.put.last();
         if mark == 0 {
             return Ok(None);
         }
         let still = guarded(self.db.snapshot()).await?;
-        let store = self.wal.store.clone();
+        let (db, store, wal, snapshotted) = (self.db.clone(), self.wal.store.clone(), self.wal.clone(), self.snapshotted.clone());
         Ok(Some(Box::pin(async move {
-            let all = collect(still.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await?;
-            super::snapshot::write(&store, super::snapshot::Name { c, term, mark }, &all, None).await
+            // (the WAL flushed: every commit the store's snapshot holds is in the log now, and a write of a fenced writer fails here)
+            guarded(db.flush_with_options(FlushOptions { flush_type: FlushType::Wal })).await?;
+            let end = wal.put.sure().ok_or_else(|| Error::new(false, "a log file's answer was lost"))?;
+            let scan = async { collect(still.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await };
+            let (all, files) = tokio::try_join!(scan, read_files(&store, (mark + 1..=end).collect()))?;
+            let changes = changes_in(&files).await?.ok_or_else(|| Error::new(false, "a log file holds a merge"))?;
+            // (a log file holds whole values and deletes only, so laying the files in order gives the state at `end`)
+            let mut state = Snapshot::new(all.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect());
+            state.lay(changes).ok_or_else(|| Error::new(false, "a log's key is not text"))?;
+            let all = state.into_all();
+            let held = c.max(commit_of(all.get(b"c".as_slice()).cloned())?);
+            snapshot::write(&store, snapshot::Name { mark: end, c: held, term }, all, None).await?;
+            snapshotted.store(end, Relaxed);
+            Ok(held)
         })))
     }
 
@@ -560,7 +602,7 @@ fn collector_of(local: bool, gc: Option<Duration>) -> GarbageCollectorOptions {
 }
 
 /// The commit a catalog is at, by its key `c`: 0 with none.
-fn commit_of(c: Option<Bytes>) -> Result<u64, Error> { c.map_or(Ok(0), |c| serde_json::from_slice(&c).map_err(|e| Error::new(false, e))) }
+pub(super) fn commit_of(c: Option<Bytes>) -> Result<u64, Error> { c.map_or(Ok(0), |c| serde_json::from_slice(&c).map_err(|e| Error::new(false, e))) }
 
 /// One batch for SlateDB: the puts, then the deletes (a key both put and deleted ends deleted, as `Kv::write` says).
 fn batch(puts: &[(String, Bytes)], deletes: &[String]) -> WriteBatch {
@@ -1030,6 +1072,9 @@ impl object_store::ObjectStore for WholeWal {
         let log = wal_id(at);
         log.inspect(|&id| self.put.trying(id));
         let put = self.store.put_opts(at, body, opts).await;
+        if put.is_err() {
+            log.inspect(|&id| self.put.refused(id)); // (an answer lost: it may have landed)
+        }
         if numbered(at).is_some() || gc_boundary(at) {
             // (written or not, the boundaries held may be older than the bucket's now: `Own`)
             self.own.writes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1498,5 +1543,190 @@ mod tests {
         assert_eq!(wal(false, Some(Duration::from_secs(300))), (Some(Duration::from_secs(300)), Duration::from_secs(300)), "a long one is kept as set");
         assert_eq!(wal(true, None), (Some(Duration::from_secs(5)), Duration::from_secs(5)), "a local folder's default");
         assert_eq!(wal(true, Some(Duration::from_secs(2))), (Some(Duration::from_secs(2)), Duration::from_secs(2)), "a local folder: as set");
+    }
+
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions, PutOptions, PutPayload, PutResult};
+
+    /// A store whose log PUTs take `pause` each, and whose answer to the `lose`th one is an error once its file has landed (0: none
+    /// is lost): SlateDB's retry would find its own file there.
+    #[derive(Debug)]
+    struct Wal {
+        inner: InMemory,
+        pause: Duration,
+        puts: AtomicU64,
+        lose: u64,
+    }
+
+    impl std::fmt::Display for Wal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "a store whose log files come slowly, or lose an answer") }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Wal {
+        async fn put_opts(&self, at: &Path, body: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+            if wal_id(at).is_none() {
+                return self.inner.put_opts(at, body, opts).await;
+            }
+            tokio::time::sleep(self.pause).await;
+            let put = self.inner.put_opts(at, body, opts).await;
+            let n = self.puts.fetch_add(1, Relaxed) + 1;
+            match put {
+                Ok(_) if n == self.lose => Err(object_store::Error::Generic { store: "a test", source: "the answer was lost".into() }),
+                put => put,
+            }
+        }
+        async fn put_multipart_opts(&self, at: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> { self.inner.put_multipart_opts(at, opts).await }
+        async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> { self.inner.get_opts(at, opts).await }
+        fn delete_stream(&self, at: BoxStream<'static, object_store::Result<Path>>) -> BoxStream<'static, object_store::Result<Path>> { self.inner.delete_stream(at) }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> { self.inner.list(prefix) }
+        fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<ObjectMeta>> { self.inner.list_with_offset(prefix, offset) }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> { self.inner.list_with_delimiter(prefix).await }
+        async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> object_store::Result<()> { self.inner.copy_opts(from, to, opts).await }
+    }
+
+    fn slow_log(pause: Duration, lose: u64) -> Store { Arc::new(Wal { inner: InMemory::new(), pause, puts: AtomicU64::new(0), lose }) }
+
+    /// The snapshots there, by mark, newest last, each with its object's bytes.
+    async fn snapshots_by_mark(store: &Store) -> anyhow::Result<Vec<(u64, Bytes)>> {
+        use futures::TryStreamExt;
+        use object_store::ObjectStoreExt;
+        let mut found: Vec<(u64, Path)> = Vec::new();
+        let listed: Vec<ObjectMeta> = store.list(Some(&Path::from(snapshot::DIR))).try_collect().await?;
+        for m in listed {
+            if let Some(mark) = m.location.filename().and_then(|f| f.split('-').nth(2)?.parse().ok()) {
+                found.push((mark, m.location));
+            }
+        }
+        found.sort_unstable();
+        let mut out = Vec::new();
+        for (mark, at) in found {
+            out.push((mark, store.get(&at).await?.bytes().await?));
+        }
+        Ok(out)
+    }
+
+    /// The catalog at log file `mark` as a snapshot must hold it: the log's files 1..=mark laid over nothing.
+    async fn log_at(store: &Store, mark: u64) -> anyhow::Result<BTreeMap<Vec<u8>, Bytes>> {
+        let files = read_files(store, (1..=mark).collect()).await?;
+        let changes = changes_in(&files).await?.expect("no merge in the log");
+        let mut state = Snapshot::new(BTreeMap::new());
+        state.lay(changes).expect("text keys");
+        Ok(state.into_all())
+    }
+
+    /// Snapshots taken while commits go on without a pause, some of them after the turn in files the snapshot's flush writes, each hold
+    /// the catalog at their own mark (the log's files 1..=mark laid over nothing) and say its commit, and what the store holds at the
+    /// end is the whole catalog. Two more after the load leave the newest two.
+    #[tokio::test]
+    async fn a_snapshot_taken_under_load_is_the_catalog_at_its_mark() -> anyhow::Result<()> {
+        let store = slow_log(Duration::from_millis(30), 0);
+        let w = Arc::new(Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?);
+        let turn = Arc::new(tokio::sync::Mutex::new(0u64)); // (the commit turn: a commit, and a snapshot's start, hold it)
+        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writers: Vec<_> = (0..3u64)
+            .map(|t| {
+                let (w, turn, over) = (w.clone(), turn.clone(), over.clone());
+                tokio::spawn(async move {
+                    let mut i = 0;
+                    while !over.load(Relaxed) {
+                        let mut n = turn.lock().await;
+                        *n += 1;
+                        let key = format!("k{}", (i + t) % 4);
+                        let mut puts = vec![("c".to_string(), Bytes::from(n.to_string()))];
+                        let mut deletes = vec![];
+                        match i % 5 {
+                            4 => deletes.push(key),
+                            _ => puts.push((key, Bytes::from(format!("{t}-{i}")))),
+                        }
+                        w.write(&puts, &deletes).await?;
+                        drop(n);
+                        i += 1;
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    anyhow::Ok(())
+                })
+            })
+            .collect();
+        let mut between = 0;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let (done, at_turn) = {
+                let n = turn.lock().await;
+                (w.snapshot(*n, 1).await?, w.wal.put.last())
+            };
+            let held = done.expect("a snapshot: the log has files").await?;
+            let (mark, bytes) = snapshots_by_mark(&store).await?.pop().expect("the one just written");
+            let log = log_at(&store, mark).await?;
+            assert_eq!(held, commit_of(log.get(&b"c"[..]).cloned())?, "the commit it says is the one it holds");
+            assert_eq!(snapshot::decode(&bytes).expect("reads back"), log, "the snapshot at mark {mark} (commit {held})");
+            between += usize::from(mark > at_turn);
+        }
+        over.store(true, Relaxed);
+        for h in writers {
+            h.await??;
+        }
+        assert!(between >= 8, "{between} of 10 with a log file between the turn and the mark");
+        for _ in 0..2 {
+            w.write(&[("end".to_string(), Bytes::from_static(b"1"))], &[]).await?.durable().await?;
+            let c = *turn.lock().await;
+            w.snapshot(c, 1).await?.expect("a snapshot").await?;
+        }
+        assert_eq!(snapshots_by_mark(&store).await?.len(), 2, "the newest two are kept");
+        let (all, read) = (b"".to_vec()..vec![0xff], snapshot::opened(&store).await.expect("the newest, and the log after it"));
+        assert_eq!(read.scan_whole(all.clone()).await?, w.scan_whole(all).await?, "the whole catalog at the end");
+        Ok(())
+    }
+
+    /// A leader that was replaced while its snapshot was on its way: the next leader's snapshot stays the newest, the late one
+    /// never takes its place (its mark is before the next one's fence), and goes with the next leader's second. One with a commit
+    /// of its own not yet in the log writes none at all.
+    #[tokio::test]
+    async fn a_replaced_leaders_late_snapshot_is_never_the_newest() -> anyhow::Result<()> {
+        let one = |k: &str, v: u64| vec![(k.to_string(), Bytes::from(v.to_string()))];
+        for unwritten in [false, true] {
+            let store = slow_log(Duration::ZERO, 0);
+            let first = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+            first.write(&one("c", 1), &[]).await?.durable().await?;
+            if unwritten {
+                first.write(&one("c", 9), &[]).await?;
+            }
+            let late = first.snapshot(1, 1).await?.expect("a snapshot");
+            let second = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+            second.write(&one("c", 2), &[]).await?.durable().await?;
+            second.snapshot(2, 2).await?.expect("a snapshot").await?;
+            let newest = snapshots_by_mark(&store).await?.pop().expect("the second's").0;
+            assert_eq!(late.await.is_err(), unwritten, "a commit that isn't in the log is in no snapshot");
+            assert_eq!(snapshots_by_mark(&store).await?.pop().map(|(mark, _)| mark), Some(newest), "the second leader's is the newest still");
+            let read = snapshot::opened(&store).await.expect("the second's");
+            assert_eq!(read.get("c", false).await?, Some(Bytes::from_static(b"2")));
+            second.write(&one("c", 3), &[]).await?.durable().await?;
+            second.snapshot(3, 2).await?.expect("a snapshot").await?;
+            assert_eq!(snapshots_by_mark(&store).await?.first().map(|(mark, _)| *mark), Some(newest), "the late one is let go of first");
+        }
+        Ok(())
+    }
+
+    /// A log file whose put lands but answers with an error is no reason for a snapshot to name a mark before it: every snapshot
+    /// written holds the log at its own mark, exactly, or none is written (the writer may be shut out by the lost answer: that's
+    /// its own error).
+    #[tokio::test]
+    async fn a_log_put_that_lands_but_answers_with_an_error_is_no_snapshot_before_it() -> anyhow::Result<()> {
+        let store = slow_log(Duration::ZERO, 3);
+        let w = Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+        for i in 0..6u64 {
+            let key = format!("k{}", i % 3);
+            let wrote = async { w.write(&[(key, Bytes::from(format!("{i}")))], &[]).await?.durable().await }.await;
+            let _ = wrote; // (a write refused by the lost answer may be refused; the snapshots below are what is checked)
+            if let Ok(Some(done)) = w.snapshot(i + 1, 1).await {
+                let _ = done.await;
+            }
+            for (mark, bytes) in snapshots_by_mark(&store).await? {
+                assert_eq!(snapshot::decode(&bytes).expect("reads back"), log_at(&store, mark).await?, "a snapshot at mark {mark} is the log at its mark");
+            }
+        }
+        Ok(())
     }
 }

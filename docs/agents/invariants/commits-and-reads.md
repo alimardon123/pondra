@@ -277,17 +277,24 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    segments and 64 MB charged raw and parsed (`segment_charge`); a pass over more entries than it keeps doesn't
    push the tail's out. A search for where the log starts reads keys only. `cargo test --lib store::tests::a_segment`
 485. **A `pondra sql` read opens the catalog from its snapshot and the log after it, never from a stale one** (`kv::snapshot`,
-   l1-wip/catalog-plan.md piece 2). A leader writes `catalog/snapshot/{commit}-{term}-{mark}` (every record a read of the
-   whole store finds at that commit, zstd) only with nothing in flight, the commit turn held for a moment: at its clean
-   stop once its tasks end (`Held::stop`), and a minute after the last try at most while its catalog changes (once after
-   it starts, then never while idle). `mark` is the last WAL file its writer wrote (`kv::slate::WholeWal`): every write
-   it made is in it or before it. A reader of one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the
-   log at once (`kv::slate::log_files`), then reads the newest and the WAL files after its mark (`log_after`) side by side, and lays their changes over it.
-   The WAL alone decides, whatever the term: every commit, and every writer's open (its fence), is a WAL file, numbered
-   one after another, so a one-off writer, an older release or a crashed leader's last commits are in the log whoever
-   wrote them. A gap after the mark, more than 64 files, or a merge in the log opens SlateDB as before, as does any
-   failure. The newest is the one with the greatest mark. The newest two are kept. Three requests, and one more a WAL
-   file, where SlateDB's open waited on eight (the sim, 50 ms away: 8 calls where it made 38). `cargo test --lib snapshot`
+   l1-wip/catalog-plan.md piece 2, ADR-111). A leader writes `catalog/snapshot/{commit}-{term}-{mark}`: every record of the catalog as
+   the log's files up to and including `mark` leave it, zstd. It writes one 3 s after its last try at the soonest, at once once 32 of
+   the log's files came since, and a minute after the last at most; it never holds a node's loop up (its own loop in `node.rs`). The
+   store's snapshot is taken under the commit turn; the flush after it puts every commit the snapshot holds into the log, and the log's
+   files after the turn's mark are laid over that snapshot, in order, to the last file that landed (`Put::sure`). A log file holds
+   whole values and deletes only, so laying the files in order gives the state at that file: a merge would break this, and a merge in
+   the log is refused. A put that answered an error may have landed, so the mark stops before it until a later file lands. A reader of
+   one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the log at once (`kv::slate::log_files`), then reads the newest and
+   the WAL files after its mark (`log_after`) side by side, and lays their changes over it. With no snapshot listed, a reader starts from
+   an empty state at mark 0, when the log holds file 1 (the first writer's fence, which the collector never takes) and at most 256 files,
+   and lays the whole log over it: a hole in the log is none, and the store is opened as before. The WAL alone decides, whatever the term:
+   every commit, and every writer's open (its fence), is a WAL file, numbered one after another, so a one-off writer, an older release or
+   a crashed leader's last commits are in the log whoever wrote them. A gap after the mark, more than 256 files, or a merge in the log
+   opens SlateDB as before, as does any failure. The newest is the one with the greatest mark. The newest two are kept. Three requests, and
+   one more a WAL file, where SlateDB's open waited on eight (the sim, 50 ms away: 8 calls where it made 38). Tests:
+   `a_snapshot_taken_under_load_is_the_catalog_at_its_mark`, `a_log_put_that_lands_but_answers_with_an_error_is_no_snapshot_before_it`,
+   `a_snapshot_is_due_by_its_files_after_its_wait_or_a_minute_after_its_try`, `a_lake_with_no_snapshot_is_read_from_its_whole_log`,
+   `a_lake_with_no_snapshot_begins_from_the_stores_files`, `a_snapshot_and_the_log_after_it_are_the_whole_catalog`. `cargo test --lib snapshot`
 506. **What stops a statement never says "canceled" of what was written** (`landing`). From a commit handed over (queued in the
    log or for the sequencer, in the catalog's order, posted to the leader, put as another engine's next file) until its answer
    is in, a cancel request, a timeout and the memory watch wait, and the statement answers what the commit does, as in Postgres. Whatever hands a
@@ -325,9 +332,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Test: `a_batchs_flushes_of_a_table_are_numbered_as_they_came`, `paused_flushes_go_in_as_they_came`.
 562. **A one-off writer adds its commit to the log, and opens no store, only where the leader before said the log ends** (`kv::slate::log_writer`, `kv::proven`,
    `Cluster::guest`, `terms::step_down`, ADR-094). It reads the newest snapshot and the log after it beside its claim (`kv::claimed`), as a read
-   does (485), claims its term, and goes on from what it read only when `cluster/left/{n}` of the term before holds the number of the last file it saw.
+   does (485; with no snapshot, the whole log from its file 1), claims its term, and goes on from what it read only when `cluster/left/{n}` of the term before holds the number of the last file it saw.
    A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything
-   else (killed, an older release's empty `left`, no snapshot, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which
+   else (killed, an older release's empty `left`, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which
    was cut off would write next, so the collector must never take fences (`slate::collector`). A log file is the lake's last number + 1, written if absent, whatever
    the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 32 files (looked at after its last commit, `Catalog::checkpoint_last`), or for a CHECKPOINT, it changes to the whole store for good.
    Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_one_off_writer_after_a_killed_node_opens_the_store_whole`,
