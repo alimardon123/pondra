@@ -2464,6 +2464,8 @@ mod tests {
 
         fn unled(&mut self, _: Arc<crate::unled::Unled>) {}
 
+        fn alone(&self) -> bool { true }
+
         fn open(self: Box<Self>, store: crate::store::Store, lake: String, cache_dir: Option<std::path::PathBuf>, local: bool, node: Arc<crate::node_state::NodeState>) -> futures::future::BoxFuture<'static, Result<Arc<dyn kv::Kv>, kv::Error>> {
             Box::pin(async move { Ok(Arc::new(Once(kv::writer(store, &lake, cache_dir, local, node).await?, self.0)) as Arc<dyn kv::Kv>) })
         }

@@ -44,6 +44,7 @@ pub fn is(sql: &str) -> bool {
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
         || matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "COMMENT") && crate::built_in_already::is(sql) // (Postgres's built-in extensions, and OWNER TO: `built_in_already.rs`)
+        || word == "ALTER" && triggers(sql).is_some()
 }
 
 /// What Postgres's tools send that has nothing to do here (dbt and BI tools send it, and `pgbench -i` its `v` step): `ANALYZE
@@ -168,6 +169,55 @@ fn constraints(sql: &str) -> Result<Option<(Vec<ast::ObjectName>, bool)>> {
     Ok(Some((names, mode == Keyword::DEFERRED)))
 }
 
+/// `ALTER TABLE [IF EXISTS] t DISABLE | ENABLE TRIGGER ALL | USER | name`: the ALTER, whether it switches off, and the word after
+/// TRIGGER. Rails sends ALL for each table around its fixtures, and `pg_restore --disable-triggers` around its rows. None: another
+/// statement (one with more actions beside it too).
+fn triggers(sql: &str) -> Option<(ast::AlterTable, bool, ast::Ident)> {
+    use ast::AlterTableOperation as Op;
+    if !crate::text::begins(&crate::text::first_words(sql, 2), &["ALTER", "TABLE"]) || !sql.to_ascii_lowercase().contains("trigger") {
+        return None;
+    }
+    let Ok([Statement::AlterTable(mut a)]) = <[Statement; 1]>::try_from(crate::parsed::read(sql).ok()?) else { return None };
+    let (off, which) = match a.operations.pop()? {
+        Op::DisableTrigger { name } => (true, name),
+        Op::EnableTrigger { name } | Op::EnableAlwaysTrigger { name } | Op::EnableReplicaTrigger { name } => (false, name),
+        _ => return None,
+    };
+    a.operations.is_empty().then_some((a, off, which))
+}
+
+/// What a `triggers` statement asks for, checked as Postgres checks it: its table (42P01, or skipped under IF EXISTS), a table and no
+/// view (42809), and its trigger (42704: there is none here, but those Postgres has for a FOREIGN KEY, which ALL names and USER
+/// doesn't). ALL is the transaction's to do (`txn::triggers_set`).
+async fn switched(lake: &Lake, (a, off, which): (ast::AlterTable, bool, ast::Ident), scope: &crate::rights::Scope) -> Result<Done> {
+    use crate::codes::coded;
+    let done = || Ok(Done::Said(Kind::new("ALTER TABLE")));
+    let name = crate::path::table(lake, &a.name.to_string(), scope).await?;
+    let name = Parser::new(&GenericDialect {}).try_with_sql(&name)?.parse_object_name(false)?;
+    match there(lake, std::slice::from_ref(&name), scope).await {
+        Err(e) if a.if_exists && crate::codes::of(&e) == "42P01" => {
+            crate::routines::heard(crate::answer::Notice::notice(format!("relation \"{}\" does not exist, skipping", a.name)));
+            return done();
+        }
+        Err(e) if crate::codes::of(&e) == "42P01" => return Err(coded("42P01", format!("relation \"{}\" does not exist", a.name))),
+        out => out?,
+    }
+    let (other, table) = crate::ddl::resolve(lake, &crate::text::object(&name)).await?;
+    let short = crate::text::split(&table).1.to_string();
+    if let (None, Some(kind @ ("view" | "materialized view"))) = (&other, crate::ddl::relation_kind(lake, &table).await?) {
+        return Err(coded("42809", format!("ALTER TABLE … {} TRIGGER cannot be performed on relation \"{short}\": it is a {kind}", if off { "DISABLE" } else { "ENABLE" })));
+    }
+    match which.quote_style.is_none().then(|| which.value.to_lowercase()).as_deref() {
+        Some("user") => done(), // (nothing but keys: there are no other triggers here)
+        Some("all") if other.is_some() => Err(coded("0A000", format!("the foreign keys of {name} are another database's: switch them off there"))),
+        Some("all") => Ok(Done::Triggers { table, off }),
+        _ => Err(coded("42704", format!("trigger \"{}\" for table \"{short}\" does not exist", crate::text::ident(&which)))),
+    }
+}
+
+/// The setting that says a session is a replica's, for which Postgres runs no trigger, and so no FOREIGN KEY's: `txn::switched_off`.
+pub(crate) const REPLICATION_ROLE: &str = "session_replication_role";
+
 /// What a VACUUM says it did (`statement`).
 const VACUUMED: &str = "VACUUM: nothing to do here, as each table's upkeep (compaction, tiering) runs on its own; CHECKPOINT writes every table's log into Parquet now";
 
@@ -234,6 +284,7 @@ pub enum Done {
     Said(Kind), // (its command tag)
     Lock { tables: Vec<String>, nowait: bool }, // a `LOCK TABLE` whose tables' names the transaction is to lock (`txn::lock_tables`)
     Constraints { names: Vec<ast::ObjectName>, deferred: bool }, // a `SET CONSTRAINTS`, whose names are looked for (`txn::constraints_set`)
+    Triggers { table: String, off: bool }, // an `ALTER TABLE … DISABLE | ENABLE TRIGGER ALL`: its FOREIGN KEYs' (`txn::triggers_set`)
     Run(String),        // an `EXECUTE`: this statement, run as if sent (the front reads it: a diff call its PREPARE left is answered there)
 }
 
@@ -244,6 +295,9 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         let said = said?; // (Postgres's built-in extensions and OWNER TO: a notice, and nothing changes)
         crate::routines::heard(crate::answer::Notice::notice(said.notice));
         return Ok(Done::Said(Kind::new(said.tag)));
+    }
+    if let Some(asked) = triggers(sql) {
+        return switched(lake, asked, scope).await;
     }
     if let Some(said) = crate::extension::statement(lake, sql).await {
         let said = said?; // (DuckDB's INSTALL and LOAD: no session needed; the notice goes to the client as the others do)
@@ -666,6 +720,8 @@ const SESSION: &[Setting] = &[
         .on(Topic::Session, r#"Postgres's option for backslashes in string literals, checked as it is set"#),
     own("autocommit", Bool, Is("on")).only(ON, "22023", "each statement commits on its own here: BEGIN … COMMIT makes several one")
         .on(Topic::Session, r#"whether a statement outside a transaction commits by itself, checked as it is set"#),
+    own(REPLICATION_ROLE, Text, Is("origin")).only(&["origin", "replica", "local"], "22023", "it is 'origin', 'replica' or 'local'")
+        .on(Topic::Session, r#"`replica` leaves foreign keys to a transaction's `COMMIT`: its statements ask them nothing and run none of their `ON DELETE` or `ON UPDATE` actions"#), // (`txn::switched_off`)
     // (by its name too, `SET role = …` or `set_config('role', …)`, which would only say so: 11-28 audit L1)
     own("role", Text, Is("none")).only(&["none"], "0A000", ROLE_IS_SIGN_INS)
         .on(Topic::Session, r#"the role the session's statements run as, checked as it is set"#),
@@ -1674,9 +1730,10 @@ mod tests {
             assert_eq!(refused(n, "1").map(|c| c.0), Some(c), "{n}");
             assert_eq!(refused(n, "default").map(|c| c.0), Some(c), "RESET {n}");
         }
-        for n in ["extra_float_digits", "GEQO", "work_mem", "synchronous_commit", "session_replication_role", "my.tenant", "App.Current_User$1", "a.b.c"] {
+        for n in ["extra_float_digits", "GEQO", "work_mem", "synchronous_commit", "my.tenant", "App.Current_User$1", "a.b.c"] {
             assert!(refused(n, "1").is_none(), "{n}");
         }
+        assert!(refused("session_replication_role", "Replica").is_none() && refused("session_replication_role", "1").is_some_and(|c| c.0 == "22023"), "the one of Postgres's that does something here");
         assert!(known("Work_Mem") && known("server_version") && known("search_path") && known("cores") && !known("nosuch") && !known("my.tenant"));
     }
 
@@ -1980,7 +2037,7 @@ mod tests {
             let runs = async |sql: &str| match statement(&lake, sql, &scope).await {
                 Ok(Done::Run(run)) => run,
                 Ok(Done::Said(kind)) => kind.words().to_string(),
-                Ok(Done::Lock { .. } | Done::Constraints { .. }) => unreachable!("a prepared statement's words alone"),
+                Ok(Done::Lock { .. } | Done::Constraints { .. } | Done::Triggers { .. }) => unreachable!("a prepared statement's words alone"),
                 Err(e) => crate::codes::of(&e).to_string(),
             };
             for (sql, does) in [

@@ -439,7 +439,7 @@ async fn keyable(lake: &Lake, name: &str, from: &str, key: &[String], called: &s
 fn rewrite_spec(m: &TableMeta, key: &[String], named: &str) -> String {
     // (its checks that keep or leave out a row, counted from 0 in the table made again: its rows are written into it again;
     // its links likewise, each given a new id (`constraints::link_to`), and the copy (`copy_rows`, How::Load) runs the table's
-    // rules again, links included, as it does a DROP ROW check's: the same rows, the same answer)
+    // rules again, as it does a DROP ROW check's: the same rows, the same answer; but a DROP ROW link's, whose parents may have gone)
     let fresh = |e: &[crate::rules::Expect]| e.iter().map(|e| crate::rules::Expect { id: String::new(), ..e.clone() }).collect::<Vec<_>>();
     let cols: Vec<&crate::store::Col> = m.star_cols().collect();
     let mut columns: Vec<(&str, &str)> = cols.iter().map(|c| (c.name.as_str(), c.dtype.as_str())).collect();
@@ -478,7 +478,7 @@ async fn copy_rows(app: &crate::app::App, from: &str, to: &str, copied: &Copied,
     use futures::StreamExt;
     let lake = &app.lake;
     let now = chrono::DateTime::from_timestamp_micros(crate::clock::wall_us() as i64);
-    let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?.at(now);
+    let writer = crate::writer::Writer::open(app, by.clone(), to, crate::rules::How::Load, crate::writer::Ask::Sql(vec![])).await?.copying(now);
     let given: Vec<String> = writer.rules().order.iter().filter(|c| !writer.rules().marker(c) && copied.without.as_ref() != Some(*c)).cloned().collect();
     let order = if copied.in_order { " ORDER BY \"_created_at\", \"_row_id\"" } else { "" }; // (each node gives ids from blocks of its own: the time first)
     let list = given.iter().map(|c| match &copied.worked {

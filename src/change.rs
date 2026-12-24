@@ -1154,7 +1154,7 @@ async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &
     while let Some(b) = found.next().await {
         batches.push(b?);
         rows += batches.last().map_or(0, RecordBatch::num_rows);
-        held += batches.last().map_or(0, RecordBatch::get_array_memory_size);
+        held += batches.last().map_or(0, crate::answer::size);
         if most.is_some_and(|most| rows > most) {
             return Err(crate::locks::Wide.into()); // (its query stops here, however many more rows it would find)
         }

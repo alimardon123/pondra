@@ -1478,6 +1478,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
         return Ok(called(start(app, &name, &args, &column, who, job).await?));
     }
     if let Some((language, body)) = do_of(sql) {
+        if language == "plpgsql" && crate::links::rails_asks(&body) {
+            Box::pin(crate::links::now(&app.lake, &|_, _| true, false)).await?;
+            return Ok(Answer::done(j!({"command": "DO"})).kinded(crate::answer::Kind::new("DO"), None));
+        }
         // A procedure made, called once and forgotten, as its caller: an admin's, as making one is.
         crate::rights::may(&who.asker(), crate::rights::Action::RunCode, crate::rights::Object::Lake)?; // (as making a procedure is)
         let r = match language.as_str() {
@@ -1501,6 +1505,10 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
             crate::set::Done::Lock { tables, nowait } => {
                 Box::pin(crate::txn::lock_tables(app, &tables, nowait)).await?;
                 Ok(Answer::done(j!({"command": "LOCK TABLE"})).kinded(crate::answer::Kind::new("LOCK TABLE"), None))
+            }
+            crate::set::Done::Triggers { table, off } => {
+                Box::pin(crate::txn::triggers_set(app, &table, off)).await?;
+                Ok(Answer::done(j!({"command": "ALTER TABLE"})).kinded(crate::answer::Kind::new("ALTER TABLE"), None))
             }
             crate::set::Done::Constraints { names, deferred } => {
                 Box::pin(crate::txn::constraints_set(app, &names, deferred, &who.scope)).await?;
@@ -1887,8 +1895,8 @@ async fn views_reading(lake: &Lake, name: &str, readers: Vec<String>, how: &str,
     Ok(())
 }
 
-/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (SET NOT NULL,
-/// a constraint, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
+/// Runs the steps as one, all of them or none (`txn::kept_whole`). Where one of them can't be kept until a COMMIT (ADD PRIMARY
+/// KEY, a view's DROP), one after another, each with its own job part (`part_of`), and the job's own mark once all have
 /// run. Each has its notice. A key refused so takes the column added for it along (`added_for`).
 async fn run_steps(app: &App, steps: Vec<(String, Option<String>)>, who: Who, job: Option<String>) -> Result<Answer> {
     let mut last = None;

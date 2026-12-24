@@ -1432,9 +1432,9 @@ impl Backend {
         }
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
         // In a transaction its rows are the transaction's, kept as an INSERT's (step 10, T4: `txn::copy_kept`), and into a keyed
-        // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table or one with an enforced UNIQUE, they go to the
-        // log as they come, as before (as DDL does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed
-        // transaction refuse the COPY (25006, 25P02).
+        // table each replaces its key's at COMMIT (T7: `txn::copied`). Into a merge table they go to the log as they come (as DDL that
+        // can't be kept does, ADR-067 §7), and a notice says it ran at once. READ ONLY and a failed transaction refuse the COPY
+        // (25006, 25P02).
         crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
         let (other, table) = crate::ddl::resolve(&self.app.lake, &placed).await.map_err(self.err())?;
         // (sent with others and no BEGIN: its rows go to the log as they come, as they do sent alone, once what those wrote has landed)
