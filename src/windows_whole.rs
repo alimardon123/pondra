@@ -9,7 +9,7 @@
 
 use crate::answer::values_size;
 use crate::checked::window_flags;
-use crate::held::refusal;
+use crate::held::Room;
 use crate::shown::Runs;
 use crate::windows_by_batch::{breaks, columns};
 use datafusion::arrow::array::{ArrayRef, RecordBatch};
@@ -17,7 +17,6 @@ use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::common::utils::get_row_at_idx;
 use datafusion::common::{internal_err, Result, ScalarValue};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowFunctionSimplification, WindowUDFFieldArgs};
 use datafusion::logical_expr::{ColumnarValue, Documentation, PartitionEvaluator, Signature, WindowUDF, WindowUDFImpl};
@@ -143,7 +142,6 @@ impl Runs for ByGroups {
             let (reversed, ignore_nulls) = window_flags(call).unwrap_or_default();
             calls.push(Call { args: call.args().to_vec(), of: of.groups(PartitionEvaluatorArgs::new(call.args(), &fields, reversed, ignore_nulls))? });
         }
-        let pool = Arc::clone(ctx.memory_pool());
         let run = Run {
             schema: w.schema(),
             keys: w.window_expr().first().map(|e| e.partition_by().to_vec()).unwrap_or_default(),
@@ -152,8 +150,7 @@ impl Runs for ByGroups {
             starts: vec![],
             last: None,
             size: 0,
-            reservation: MemoryConsumer::new(format!("WindowsWhole[{partition}]")).with_can_spill(true).register(&pool),
-            pool,
+            room: Room::new(format!("WindowsWhole[{partition}]"), ctx.memory_pool(), true),
             baseline: BaselineMetrics::new(&self.0, partition),
         };
         // (the sort below merges fewer spilled runs at once, so the pool keeps room for the rows held here)
@@ -210,8 +207,7 @@ struct Run {
     last: Option<Vec<ScalarValue>>,
     /// What the held batches take of memory.
     size: usize,
-    reservation: MemoryReservation,
-    pool: Arc<dyn MemoryPool>,
+    room: Room,
     baseline: BaselineMetrics,
 }
 
@@ -245,6 +241,7 @@ impl Run {
         self.starts.extend(starts.iter().map(|s| before + s));
         self.held.push_back(Held { batch, args, answers: self.calls.iter().map(|_| vec![]).collect(), at: 0, size });
         self.size += size;
+        self.room.came(size);
         self.reserve(0)?;
         let Some(last) = starts.last() else { return Ok(()) };
         self.starts.pop();
@@ -280,7 +277,8 @@ impl Run {
             let part = |j: usize| parts.iter().map(move |(i, to)| (&held[*i].args[c][j], held[*i].at, *to));
             let args = 0..self.calls[c].args.len();
             if parts.len() > 1 {
-                self.reserve(args.clone().flat_map(part).map(copied).sum())?; // (what `joined` copies)
+                let copies: usize = args.clone().flat_map(part).map(copied).sum(); // (`joined`'s)
+                self.room.hold(self.size + copies)?;
             }
             let args = args.map(|j| joined(part(j))).collect::<Result<Vec<_>>>()?;
             let answers = self.calls[c].of.answer(&args, &self.starts, &cuts)?;
@@ -313,8 +311,8 @@ impl Run {
         Ok(Some(RecordBatch::try_new(Arc::clone(&self.schema), columns)?.record_output(&self.baseline)))
     }
 
-    /// Sets the reservation to what the held batches take, and `more`.
-    fn reserve(&self, more: usize) -> Result<()> { self.reservation.try_resize(self.size + more).map_err(|_| refusal(self.pool.as_ref(), true)) }
+    /// Counts what the held batches take, and `more`.
+    fn reserve(&mut self, more: usize) -> Result<()> { self.room.hold(self.size + more) }
 }
 
 /// The bytes that joining a part of an argument to others copies: of a view, the view alone.
