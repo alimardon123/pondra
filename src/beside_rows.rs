@@ -13,7 +13,6 @@ use crate::headings::called;
 use crate::text::ident;
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::*;
-use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 /// What the items are called in the inner query, numbered, and that query.
@@ -97,7 +96,7 @@ fn split(q: &mut Query) -> bool {
     if !q.locks.is_empty() || s.into.is_some() || !(on || beside(s)) {
         return false;
     }
-    let Some((inner, outer)) = parted(&s.projection) else { return false };
+    let Some((inner, outer)) = parted(&s.projection, on) else { return false };
     let mut above = (None, None, None, None);
     if let (true, Some(Distinct::On(keys))) = (on, &s.distinct) {
         let (mut keys, mut by) = (keys.clone(), q.order_by.clone());
@@ -150,12 +149,19 @@ fn beside(s: &Select) -> bool {
     if !read.iter().any(|r| r.rows) {
         return false;
     }
-    let columns: HashSet<&String> = read.iter().flat_map(|r| &r.columns).collect();
     s.projection.iter().zip(&read).any(|(item, r)| !r.rows && match item {
-        SelectItem::ExprWithAlias { alias, .. } => columns.contains(&ident(alias)),
+        SelectItem::ExprWithAlias { expr, alias } => named_as_a_column(expr, alias, &read),
         SelectItem::UnnamedExpr(e) => casts(e).is_some_and(|of| !matches!(of, Expr::Value(_) | Expr::UnaryOp { .. })),
         _ => false,
     })
+}
+
+/// Does `expr AS alias` have the name of a column the list `read`s? `a AS a` (what `COLUMNS('a|b')` writes too) is that column, and
+/// so is `t.a AS a`, where no other item reads an `a`: it may be a struct's field then.
+fn named_as_a_column(expr: &Expr, alias: &Ident, read: &[Read]) -> bool {
+    let name = ident(alias);
+    let of = read.iter().filter(|r| r.columns.contains(&name)).count();
+    of > 0 && !(crate::text::column_of(expr).is_some_and(|c| ident(c) == name) && (of == 1 || matches!(expr, Expr::Identifier(_))))
 }
 
 /// What an item reads outside the arguments of an `unnest`, not a subquery's own: does it make rows, and the columns' names.
@@ -208,39 +214,55 @@ fn casts(e: &Expr) -> Option<&Expr> {
     }
 }
 
-/// The inner query's items and the outer's. An item with a name no column has, and a column, are the inner's as they are; `unnest`
-/// alone and a `*` are what a `*` over the inner gives past the others, where they stand together: a second such place is a list's.
-/// None: that place has a `*`.
-fn parted(items: &[SelectItem]) -> Option<(Vec<SelectItem>, Vec<SelectItem>)> {
-    let columns: HashSet<String> = items.iter().flat_map(|i| read(i).columns).collect();
+/// The items a `*` over the inner query stands for: the first `*` with what stands together with it, or an `unnest` with no name,
+/// or (not under a DISTINCT ON, whose keys go by names) one with a name, which a struct's fields don't take. The other `unnest`s
+/// have a name, so they are a list's. None: there is a `*` past them.
+fn starred(items: &[SelectItem], on: bool) -> Option<std::ops::Range<usize>> {
+    let needs: Vec<u8> = items.iter().map(|item| match item {
+        SelectItem::ExprWithAlias { expr, .. } => u8::from(!on && crate::headings::unnests(expr)),
+        SelectItem::UnnamedExpr(e) => 2 * u8::from(crate::headings::unnests(e)),
+        _ => 3,
+    }).collect();
+    let most = needs.iter().max().copied().filter(|n| *n > 0);
+    let Some(at) = most.and_then(|most| needs.iter().position(|n| *n == most)) else { return Some(0..0) };
+    let start = at - needs[..at].iter().rev().take_while(|n| **n > 0).count();
+    let end = at + needs[at..].iter().take_while(|n| **n > 0).count();
+    (!needs[end..].contains(&3)).then_some(start..end)
+}
+
+/// The inner query's items and the outer's. An item with a name no column has, and a column, are the inner's as they are; what is
+/// `starred` is one `*` of the outer's, past the others.
+fn parted(items: &[SelectItem], on: bool) -> Option<(Vec<SelectItem>, Vec<SelectItem>)> {
+    let read: Vec<Read> = items.iter().map(read).collect();
+    let star = starred(items, on)?;
     let (mut inner, mut outer, mut rest) = (vec![], vec![], vec![]);
-    let mut star = None;
+    let new = |name: &Ident, rest: &[Ident]| !rest.iter().any(|r| ident(r) == ident(name)); // (an item given twice has a name of its own)
     for (i, item) in items.iter().enumerate() {
         let hidden = Ident::new(format!("{BESIDE}_{i}"));
         let (e, name) = match item {
-            SelectItem::ExprWithAlias { alias, .. } if read(item).rows || !columns.contains(&ident(alias)) => {
+            _ if star.contains(&i) => {
+                inner.push(item.clone());
+                if i == star.start {
+                    outer.push(SelectItem::Wildcard(WildcardAdditionalOptions::default()));
+                }
+                continue;
+            }
+            SelectItem::ExprWithAlias { expr, alias } if (read[i].rows || !named_as_a_column(expr, alias, &read)) && new(alias, &rest) => {
                 inner.push(item.clone());
                 outer.push(SelectItem::UnnamedExpr(Expr::Identifier(alias.clone())));
                 rest.push(alias.clone());
                 continue;
             }
             SelectItem::ExprWithAlias { expr, alias } => (expr, alias.clone()),
-            SelectItem::UnnamedExpr(Expr::Identifier(name)) => {
+            SelectItem::UnnamedExpr(Expr::Identifier(name)) if new(name, &rest) => {
                 inner.push(item.clone());
                 outer.push(SelectItem::UnnamedExpr(Expr::Identifier(name.clone())));
                 rest.push(name.clone());
                 continue;
             }
+            SelectItem::UnnamedExpr(e) if crate::headings::unnests(e) => (e, Ident::with_quote('"', format!("UNNEST({})", crate::text::print(e)))),
             // (`t.c` too: it may be a struct's field, which the inner query names by its whole path)
-            SelectItem::UnnamedExpr(e) if !crate::headings::unnests(e) => (e, called_as(e)),
-            SelectItem::UnnamedExpr(e) if star.is_some_and(|at| at + 1 != i) => (e, Ident::with_quote('"', format!("UNNEST({})", crate::text::print(e)))),
-            _ if star.is_none_or(|at| at + 1 == i) => {
-                inner.push(item.clone());
-                if star.replace(i).is_none() {
-                    outer.push(SelectItem::Wildcard(WildcardAdditionalOptions::default()));
-                }
-                continue;
-            }
+            SelectItem::UnnamedExpr(e) => (e, called_as(e)),
             _ => return None,
         };
         inner.push(SelectItem::ExprWithAlias { expr: e.clone(), alias: hidden.clone() });
@@ -260,7 +282,11 @@ fn parted(items: &[SelectItem]) -> Option<(Vec<SelectItem>, Vec<SelectItem>)> {
 /// The name of an item with none: the column's it casts, or its text.
 fn called_as(e: &Expr) -> Ident {
     let of = casts(e).unwrap_or(e);
-    crate::text::column_of(of).cloned().unwrap_or_else(|| Ident::with_quote('"', crate::text::print(of)))
+    let mut bare = of;
+    while let Expr::Nested(e) = bare {
+        bare = e;
+    }
+    crate::text::column_of(bare).cloned().unwrap_or_else(|| Ident::with_quote('"', crate::text::print(of)))
 }
 
 #[cfg(test)]
@@ -283,7 +309,7 @@ mod tests {
             ("SELECT unnest(l), upper(t) AS t FROM h", "SELECT * EXCLUDE (__pondra_beside_1), __pondra_beside_1 AS t FROM (SELECT unnest(l), upper(t) AS __pondra_beside_1 FROM h) AS __pondra_beside"),
             (
                 "SELECT x::INT, unnest(l) AS n, x + 1 AS y FROM h WHERE x > 1 ORDER BY x::INT, 2 LIMIT 3",
-                "SELECT __pondra_beside_0 AS x, n, y FROM (SELECT x::INT AS __pondra_beside_0, unnest(l) AS n, x + 1 AS y FROM h WHERE x > 1 ORDER BY __pondra_beside_0, 2 LIMIT 3) AS __pondra_beside",
+                "SELECT __pondra_beside_0 AS x, * EXCLUDE (__pondra_beside_0, y), y FROM (SELECT x::INT AS __pondra_beside_0, unnest(l) AS n, x + 1 AS y FROM h WHERE x > 1 ORDER BY __pondra_beside_0, 2 LIMIT 3) AS __pondra_beside",
             ),
             (
                 "WITH h AS (SELECT 1) SELECT unnest(l), sum(x)::INT, unnest(m), g FROM h GROUP BY l, m, g",
@@ -291,8 +317,14 @@ mod tests {
                  (SELECT unnest(l), sum(x)::INT AS __pondra_beside_1, unnest(m) AS __pondra_beside_2, g FROM h GROUP BY l, m, g) AS __pondra_beside",
             ),
             (
-                "SELECT unnest(l) AS a, t AS t FROM h UNION ALL SELECT 1, 'x' ORDER BY 1",
-                "SELECT a, __pondra_beside_1 AS t FROM (SELECT unnest(l) AS a, t AS __pondra_beside_1 FROM h) AS __pondra_beside UNION ALL SELECT 1, 'x' ORDER BY 1",
+                "SELECT unnest(l) AS a, upper(t) AS t FROM h UNION ALL SELECT 1, 'x' ORDER BY 1",
+                "SELECT * EXCLUDE (__pondra_beside_1), __pondra_beside_1 AS t FROM (SELECT unnest(l) AS a, upper(t) AS __pondra_beside_1 FROM h) AS __pondra_beside UNION ALL SELECT 1, 'x' ORDER BY 1",
+            ),
+            // (a column under its own name is that column; an `unnest` with no name has the `*`, so the other goes by its name)
+            (
+                "SELECT unnest(l) AS n, t AS t, h.x AS x, (s.f)::TEXT, unnest(s) FROM h",
+                "SELECT n, t, x, __pondra_beside_3 AS f, * EXCLUDE (n, t, x, __pondra_beside_3) FROM \
+                 (SELECT unnest(l) AS n, t AS t, h.x AS x, (s.f)::TEXT AS __pondra_beside_3, unnest(s) FROM h) AS __pondra_beside",
             ),
             (
                 "SELECT DISTINCT ON (x) x, unnest(l) FROM h ORDER BY x, unnest(l) DESC",
@@ -310,6 +342,7 @@ mod tests {
             "SELECT unnest(l) AS t, upper(t) FROM h",
             "SELECT unnest(string_to_array(t, ',')) AS x, 1::INT, 'a'::TEXT FROM h",
             "SELECT upper(t) AS t, x::INT FROM h",
+            "SELECT DISTINCT unnest(l), x AS x, h.t AS t FROM h ORDER BY x + 1",
             "SELECT (SELECT unnest(l) LIMIT 1), x::INT FROM h",
             // (a key that is no item, or behind an `unnest` with no name: refused as before)
             "SELECT DISTINCT ON (g) unnest(l) FROM h ORDER BY g",
@@ -335,6 +368,8 @@ mod tests {
             (format!("SELECT DISTINCT ON (t) t, unnest(l) AS n FROM {h} ORDER BY t DESC, n DESC"), "b|2, a|3"),
             (format!("SELECT t || '!', n FROM (SELECT unnest(l) AS n, upper(t) AS t FROM {h}) q ORDER BY n"), "B!|1, B!|2, A!|3"),
             (format!("SELECT unnest(l) AS n, upper(t) AS t FROM {h} UNION ALL SELECT 9, 'z' ORDER BY t DESC, n"), "9|z, 1|B, 2|B, 3|A"),
+            ("SELECT unnest({'a': 1, 'b': 2}) AS q, upper(t) AS t, h.x AS x, x + 1 AS y FROM (VALUES (1.6, 'b')) h(x, t)".to_string(), "1|2|B|1.6|2.6"),
+            ("SELECT unnest([5]) AS n, upper(t) AS t, x, x, x AS x FROM (VALUES (1.6, 'b')) h(x, t)".to_string(), "5|B|1.6|1.6|1.6"),
             ("SELECT unnest({'a': 1, 'b': 2}), x::int, x + 1 AS y FROM (VALUES (1.6)) h(x)".to_string(), "1|2|2|2.6"),
         ] {
             let batches = crate::engine::sql(&ctx, &said(&sql)).await.unwrap().collect().await.unwrap();

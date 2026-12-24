@@ -187,3 +187,31 @@ SELECT DISTINCT ON (a) a, unnest(l), x::int FROM don ORDER BY a DESC, 2
 
 statement ok
 DROP TABLE don
+
+# A column under its own name is that column: a DISTINCT sorts by what is worked out of it.
+statement ok
+CREATE TABLE don (a INT, x DOUBLE PRECISION, l INT[])
+
+statement ok
+INSERT INTO don VALUES (1, 1.6, '{1,2}'), (1, 0.4, '{5}'), (2, 2.5, '{7,3}'), (3, NULL, '{}')
+
+query II
+SELECT DISTINCT a AS a, unnest(l) AS n FROM don ORDER BY a DESC, n
+----
+2 3
+2 7
+1 1
+1 2
+1 5
+
+query III
+SELECT a AS a, unnest(l) AS n, (x + 1)::int AS x FROM don ORDER BY n
+----
+1 1 3
+1 2 3
+2 3 4
+1 5 1
+2 7 4
+
+statement ok
+DROP TABLE don
