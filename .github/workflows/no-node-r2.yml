@@ -1,0 +1,66 @@
+name: no-node-r2
+
+# A lake with no node running, on real R2 (tools/bench/no_node.py): how long until the first answer from `pondra sql`, the
+# library, a server and a read-only server, each a new process with empty caches, beside DuckDB on a Parquet file there. Two
+# programs in turn: the one before the six changes for such lakes (12-23's morning, #2012) and the one with all of them
+# (#2041), each as its car of the merge train built it. About 3,000 requests, most of them the older program's.
+#
+# It runs when a pull request changes it or the tool. The bucket and its keys are the cluster bench's secrets (R2_*). The
+# lakes go under nonode/ in the bucket and are deleted after the run, whatever happened.
+on:
+  pull_request:
+    paths: [".github/workflows/no-node-r2.yml", "tools/bench/no_node.py"]
+
+concurrency:
+  group: no-node-r2 # (one at a time: they share the bucket's nonode/ folder)
+  cancel-in-progress: false
+
+permissions:
+  actions: read # (the build runs' packages)
+  contents: read
+
+jobs:
+  measure:
+    name: the first answer with no node running, on R2
+    if: github.event.pull_request.head.repo.full_name == github.repository # (a fork's has no secrets)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+      AWS_REGION: auto
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required # (R2 and newer AWS CLIs and boto3)
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      PONDRA_BUCKET: ${{ secrets.R2_BUCKET }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: boto3 and DuckDB
+        run: pip install -r <(grep -E '^(boto3$|duckdb==)' tools/requirements.txt)
+      - name: The two programs and their libraries
+        run: |
+          for of in before=51295852010 now=51477197690; do
+            name=${of%%=*} run=${of#*=}
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[] | select(.name == "pr-linux-x64") | .id')
+            mkdir -p "$name" && gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$name.zip" && unzip -qo "$name.zip" -d "$name" && rm "$name.zip"
+            tar xzf "$name/pondra-linux-x64.tar.gz" -C "$name" pondra
+            python -m venv "$name/venv" && "$name/venv/bin/pip" install -q "$name"/*.whl
+          done
+      - name: The measurements
+        run: python tools/bench/no_node.py --program "before=$PWD/before/pondra,$PWD/before/venv/bin/python" --program "now=$PWD/now/pondra,$PWD/now/venv/bin/python" --runs 9 --out no-node-r2.json
+      - name: The numbers, as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: no-node-r2
+          path: no-node-r2.json
+          if-no-files-found: ignore
+      - name: The lakes deleted, whatever happened
+        if: always()
+        run: aws s3 rm "s3://$PONDRA_BUCKET/nonode/" --recursive --only-show-errors
