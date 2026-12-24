@@ -271,7 +271,9 @@ mod tests {
             for (agg, filter) in aggs {
                 let filter = if filter.is_empty() { String::new() } else { format!(" FILTER ({filter})") };
                 let by = if frame.starts_with("RANGE") { "k" } else { "id" };
-                let (over, each) = (agg.replace(" {}", ""), agg.replace("{}", "ORDER BY b.id"));
+                // (DataFusion's any_value passes an ORDER BY by: the front writes the first that is not NULL, `friendly`)
+                let each = if agg.starts_with("any_value") { "first_value(b.x ORDER BY b.id) FILTER (WHERE b.x IS NOT NULL)".into() } else { agg.replace("{}", "ORDER BY b.id") };
+                let over = agg.replace(" {}", "");
                 let got = rows(format!("SELECT id, {over}{filter} OVER (PARTITION BY g ORDER BY {by} {frame}) FROM t b ORDER BY id")).await;
                 let want = rows(format!("SELECT a.id, {each}{filter} FROM t a LEFT JOIN t b ON a.g = b.g AND {joined} GROUP BY a.id ORDER BY a.id")).await;
                 assert_eq!(got.len(), 700);
