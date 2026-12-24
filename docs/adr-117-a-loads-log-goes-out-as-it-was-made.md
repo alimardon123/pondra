@@ -37,4 +37,4 @@ turns, each first in one of two runs. The others: one at a time, in turns.
 | Their CPU | 68.6 and 66.7 s | 61.0 and 58.4 s |
 | Their page faults | 1.1 and 1.1 million | 0.8 and 0.8 million |
 | All 87 million rows, the peak | 1,022 MB | 869 and 897 MB |
-| TPC-H's queries at SF1 by eight clients at once, six runs each | 11.1 s, 43.4 s of CPU | 11.3 s, 44.2 s |
+| TPC-H's queries at SF1 by eight clients at once, twelve runs each | 11.0 s, 43.1 s of CPU | 10.9 s, 42.9 s |
