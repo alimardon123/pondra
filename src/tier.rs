@@ -2325,9 +2325,6 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T>
 /// out at 63.8, and were merged.
 pub(crate) const FILE_BYTES: usize = 128 << 20;
 
-/// Rows that are encoded where they came, not on a blocking thread (`write_until`).
-const FEW: usize = 1024;
-
 /// A streamed file's bytes go to its object as they are encoded from this much on (`Encoding::send`); a smaller file is
 /// one put.
 const SEND_FROM: usize = 16 << 20;
@@ -2539,13 +2536,7 @@ async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut str
                 Encoding::new(meta, &b, keys, hot)?
             }
         };
-        // (a few rows, as each commit of a stream has, are encoded here: handing them to a thread costs as much)
-        writing = Some(async move {
-            match b.num_rows() < FEW {
-                true => file.write(&b).map(|_| file),
-                false => blocking(move || file.write(&b).map(|_| file)).await,
-            }
-        });
+        writing = Some(blocking(move || file.write(&b).map(|_| file)));
     }
     if let Some(file) = open {
         files.add([file.put(lake, table, meta).await?]);

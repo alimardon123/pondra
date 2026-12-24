@@ -17920,9 +17920,10 @@ mod tests {
                 w.put_sent(batch, crate::rules::LeftOut::None, "door-big".into(), seq as u64, None).await.map_err(anyhow::Error::from).unwrap().ack.await.unwrap();
                 node_write(&app, &node, "INSERT INTO big VALUES (-1, 'one'), (-2, NULL)", None).await.unwrap();
             }
-            let upto = app.lake.cat.committed();
+            let upto = *app.lake.hwm.borrow();
             let slices: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", 0, upto).await.unwrap().try_collect().await.unwrap();
-            assert!(slices.len() > 4, "four commits, the big ones in slices: {}", slices.len());
+            let sizes: Vec<usize> = slices.iter().map(|b| b.num_rows()).collect();
+            assert!(sizes.len() > 4 && sizes.iter().max() < Some(&400_000), "four commits, the big ones in slices: {sizes:?}");
             let segs = app.lake.cat.segments_naming("big", 0, "s0").await.unwrap();
             let (key, seg) = segs.iter().max_by_key(|(_, s)| s.parts["big"][0].2).unwrap();
             let held = app.lake.logged(key[2..].parse().unwrap(), seg, "big").await.unwrap();
@@ -17931,11 +17932,20 @@ mod tests {
             let one = |b: &[RecordBatch]| datafusion::arrow::compute::concat_batches(&whole[0].schema(), b).unwrap();
             assert!(one(&slices) == one(&whole), "the same rows, system columns too");
 
+            // (small commits' rows, one after another, come as one batch, each with its own commit's numbers)
+            for i in 0..5 {
+                node_write(&app, &node, &format!("INSERT INTO big VALUES ({i}, 'few')"), None).await.unwrap();
+            }
+            let few: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", upto, *app.lake.hwm.borrow()).await.unwrap().try_collect().await.unwrap();
+            let whole = crate::query::tail_of(&app.lake, "big", upto, None, false, true, false).await.unwrap();
+            assert_eq!((few.len(), few[0].num_rows()), (1, 5));
+            assert!(few[0] == datafusion::arrow::compute::concat_batches(&whole[0].schema(), &whole).unwrap(), "in the log's order");
+
             let q = "SELECT count(*), sum(id), count(name), sum(_row_id % 1000003), sum(_version) FROM big";
             let before = run_sql(&app, &node, q).await.unwrap();
             run_sql(&app, &node, "CHECKPOINT").await.unwrap();
             let meta = app.lake.cat.get::<crate::store::TableMeta>("t/big").await.unwrap().unwrap();
-            assert_eq!(meta.files.iter().map(|f| f.rows).collect::<Vec<_>>(), [800_004], "one file");
+            assert_eq!(meta.files.iter().map(|f| f.rows).collect::<Vec<_>>(), [800_009], "one file");
             assert_eq!(run_sql(&app, &node, q).await.unwrap(), before);
             marks.abort();
         }
