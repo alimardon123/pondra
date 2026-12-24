@@ -39,5 +39,11 @@ CREATE TABLE coll_ci (a TEXT COLLATE "ci" PRIMARY KEY)
 statement error 0A000
 SELECT a FROM coll ORDER BY a COLLATE "en_US"
 
+statement error 42704
+CREATE INDEX coll_i ON coll (b COLLATE nosuch)
+
+statement error 42704
+CREATE VIEW coll_v AS SELECT a COLLATE nosuch AS a FROM coll
+
 statement ok
 DROP TABLE coll
