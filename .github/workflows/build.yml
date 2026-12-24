@@ -455,7 +455,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/web_wasm_line.py | tee main-wasm.json
-      - run: node tools/web_check.mjs --sizes --main-wasm main-wasm.json
+      # Its checks, side by side (tools/together.py): its requests and sizes, then as a form the SQL cases and a new user's
+      # first hour (`forms` below says both, and has the other forms). Here, where the page is, so that nothing else waits
+      # for it: the page and then the forms were a run's longest path (12-24, 24 minutes).
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: The page's checks
+        run: |
+          pip install -q pyarrow==25.0.1 numpy # (tools/requirements.txt's pyarrow)
+          { echo "module: node tools/web_check.mjs --sizes --main-wasm main-wasm.json"
+            if [ "${{ needs.plan.outputs.forms }}" = true ]; then echo "cases: python tools/forms_check.py --form page --port {port}"; fi
+            if [ "${{ needs.plan.outputs.first_hour }}" = true ]; then echo "first-hour: python tools/first_hour.py --form page --pkg web/pkg --json first-hour-page.json"; fi
+          } | python tools/together.py
       - name: this commit's module size, for the runs after it once main is here (not a pull request's merge, never main's)
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         run: stat -c %s web/pkg/pondra_web_bg.wasm > wasm-bytes.txt
@@ -472,20 +484,12 @@ jobs:
           path: |
             web/pkg/pondra_web.js
             web/pkg/pondra_web_bg.wasm
-      # The page as a form, and a new user's first hour in it (`forms` below says both, and has the other forms). Here,
-      # where the page is, so that nothing else waits for it: together they were a run's longest path (12-24, 24 minutes).
-      - uses: actions/setup-python@v6
-        if: needs.plan.outputs.forms == 'true' || needs.plan.outputs.first_hour == 'true'
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
         with:
-          python-version: "3.11"
-      - name: The SQL cases on the page
-        if: needs.plan.outputs.forms == 'true'
-        run: pip install -q pyarrow==25.0.1 numpy && python tools/forms_check.py --form page # (tools/requirements.txt's pyarrow)
-      - name: The page's first hour
-        if: ${{ !cancelled() && needs.plan.outputs.first_hour == 'true' }}
-        run: |
-          python tools/first_hour.py --form page --pkg web/pkg --json first-hour-page.json
-          jq -r '"The first hour in a page: first answer \(.first_answer_ms / 1000) s, peak memory \(.peak_rss_mb) MB."' first-hour-page.json >> "$GITHUB_STEP_SUMMARY"
+          name: first-hour-page # (the other forms': `first-hour`)
+          path: first-hour-page.json
+          if-no-files-found: ignore
 
   # linux-x64 first, on its own: the suite and the tests after the build need its packages alone,
   # so they start once it is built, never waiting for the slowest platform.
@@ -965,7 +969,7 @@ jobs:
 
   # One set of SQL cases on every form (tools/forms_check.py, reviews/form-parity.md): each answers as a node does, or
   # refuses by the name docs/forms.json lists. A node in this process on a folder and in memory, and a node; the train's
-  # and main's runs add three nodes. (The page in Node: at the end of `web`.) Then a new user's first hour, scripted and timed
+  # and main's runs add three nodes. (The page in Node: `web`.) Then a new user's first hour, scripted and timed
   # (tools/first_hour.py, redesign step 12): each form, the wheel installed as a user installs it, the cluster on the
   # same runs. A step that fails fails the job; each form's times go to the summary and the artifact `first-hour`.
   # From what linux-x64 built: no build of its own.
@@ -991,12 +995,10 @@ jobs:
       - run: pip install pyarrow==25.0.1 numpy # (tools/requirements.txt's pyarrow: slt_check.py reads the answers with it)
       - if: needs.plan.outputs.forms == 'true'
         run: | # (the cluster, three nodes and as long as the others together, beside them)
-          check() { python3 tools/forms_check.py --bin bin/pondra --lib bin/libpondra_lib.so "$@"; }
-          code=0
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then check --form cluster --port 9450 --out forms-cluster.json > cluster.txt 2>&1 & cluster=$!; fi
-          check --form inprocess,memory,server --out forms.json || code=1
-          if [ -n "${cluster:-}" ]; then wait "$cluster" || code=1; cat cluster.txt; fi
-          exit $code
+          check="python3 tools/forms_check.py --bin bin/pondra --lib bin/libpondra_lib.so --port {port}"
+          { echo "one: $check --form inprocess,memory,server --out forms.json"
+            [ "$GITHUB_EVENT_NAME" = pull_request ] || echo "cluster: $check --form cluster --out forms-cluster.json"
+          } | python3 tools/together.py
       - uses: actions/upload-artifact@v6
         if: failure()
         with:

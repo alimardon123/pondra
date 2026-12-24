@@ -14,9 +14,10 @@ for a in "$@"; do
   if [ "$a" = --crate-name ]; then take=1; fi
 done
 # The program's own crate (`pondra`: 91% of a release build, half of it the front end on one core, 12-19) with the flags
-# in PONDRA_RUSTC_FLAGS, which build.yml sets for what is built to be tested, never for what ships (dist, never through
-# this wrapper): `-Zthreads=4`, rustc's parallel front end, whose program is the same byte for byte; and where no size or
-# speed is read off the build, `-Ccodegen-units=256 -Clto=off` too, half the time of its code's making (12-24).
+# in PONDRA_RUSTC_FLAGS, which build.yml sets. `-Zthreads=4`, rustc's parallel front end, makes the same program byte for
+# byte: the pull requests' program and the page's module (the one thing of these that ships; the packages' programs, dist,
+# never come through this wrapper). `-Ccodegen-units=256 -Clto=off` too, half the time of its code's making (12-24), only
+# where the build is run there and then: no size or speed is read off it, and nobody is given it.
 # `-Zthreads` is unstable, so RUSTC_BOOTSTRAP is for that one compile alone: every other crate compiles as stable Rust
 # does. The parallel front end has had deadlocks: a build that stalls or dies in the root crate drops `-Zthreads` first.
 if [ "$name" = pondra ] && [ -n "$PONDRA_RUSTC_FLAGS" ]; then
