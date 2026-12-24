@@ -135,3 +135,43 @@ SELECT * FROM spark_sql('SELECT CAST(b AS STRING) AS s FROM byt WHERE id = 1')
 
 statement ok
 DROP TABLE byt
+
+# An upsert of one row, an UPDATE by key and a CHECK, which work their expressions out a row at a time, write the same text
+statement ok
+CREATE TABLE byk (id INT PRIMARY KEY, b BYTEA, s TEXT, t TIME, CHECK (b || s <> '\x63q'))
+
+statement ok
+INSERT INTO byk VALUES (1, '\x63', 'a', '01:02:03')
+
+statement ok
+INSERT INTO byk VALUES (1, '\xff', 'q', '04:05:06') ON CONFLICT (id) DO UPDATE SET s = excluded.b || excluded.s
+
+query T
+SELECT s FROM byk
+----
+\xffq
+
+statement ok
+UPDATE byk SET s = b || 'z' || s WHERE id = 1
+
+statement error 23514
+UPDATE byk SET s = 'q' WHERE id = 1
+
+statement error 23514
+INSERT INTO byk VALUES (2, '\x63', 'q', '04:05:06')
+
+query T
+SELECT s FROM byk
+----
+\x637a\xffq
+
+statement ok
+UPDATE byk SET s = 'at ' || t WHERE id = 1
+
+query T
+SELECT s FROM byk
+----
+at 01:02:03
+
+statement ok
+DROP TABLE byk

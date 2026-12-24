@@ -1066,7 +1066,7 @@ pub(crate) fn leaf_written(t: &DataType) -> bool {
 /// Whether a query's own cast of a `t` to text, or a text joined to one, takes `leaf_texts`' text: a type `leaf_written` says, or a
 /// bytea (`sha256(x)::text` is `\x` and its hex, Postgres's text, which reads back as the same bytes; DuckDB writes the printable ones as
 /// characters). Bytes an INSERT gives a TEXT column stay the text they hold, in UTF-8, as a file's column of them does.
-fn said(t: &DataType) -> bool { leaf_written(t) || crate::engine::bytes(t) }
+pub(crate) fn said(t: &DataType) -> bool { leaf_written(t) || crate::engine::bytes(t) }
 
 /// Whether `t` is an interval, or the time between two instants (`ts - ts`), which Postgres calls one.
 fn interval(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_)) }
