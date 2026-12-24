@@ -30,7 +30,7 @@ Where another engine is ahead, the page says so.
 Measured on 2026-10-31 (round 35) on the same 4-core machine with 15 GB of memory as round 32 below,
 against DuckDB 2.0.0's final release and Polars 2.0.0. Each query's best of three runs, summed, with
 `tools/bench/singlenode.py`; every answer was checked against DuckDB's
-([`logs/round35/`](https://github.com/alimardon123/pondra/tree/main/logs/round35)). The 0.80.0
+([`logs/round35/`](https://github.com/alimardon123/pondra/tree/main/logs/round35)). The 0.90.0
 release measures them again.
 
 **TPC-H, scale factor 1** (all 22 queries):
@@ -275,7 +275,7 @@ generated rows.
 | Idle memory | 104 to 109 MB: about 56 MB its own, 51 MB its binary's code mapped from disk | 50 MB, Python's included | 43 MB | 538 to 549 MB | 585 to 594 MB |
 | After the query | 106 to 109 MB | 51 MB | 61 MB | 567 to 573 MB | 744 to 746 MB |
 
-The table was measured with mimalloc as the allocator. Since 0.80 a node on Linux uses jemalloc (the
+The table was measured with mimalloc as the allocator. Since 0.90 a node on Linux uses jemalloc (the
 packages' `pondra` and `connect()` in your process too),
 which gives back memory that has been free for ten seconds; side by side it idles about 25 MB lower,
 and under a steady stream of writes its memory levels off where mimalloc's kept growing. macOS and

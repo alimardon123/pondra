@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""The unit tests, built as fast as this machine can: for the loop of a change and its test. CI and the gates build with
-the release profile, as before; this only answers sooner.
+"""The unit tests and the program, built as fast as this machine can: for the loop of a change and its check. CI and the
+gates build with the release profile, as before; this only answers sooner.
 
     python3 tools/quick.py                    # builds this worktree's unit tests as its files are now (nothing committed)
     python3 tools/quick.py name [name…]       # and runs the tests whose names hold one of these (`--exact`, … after `--`)
     python3 tools/quick.py --all              # and runs them all
     python3 tools/quick.py --crate catalog …  # a floor crate's own tests (base, catalog, platform)
+    python3 tools/quick.py --program FILE     # the program itself: PONDRA_BIN=FILE for the harness, or an arm of an A/B
 
-What makes it fast (12-23, four cores, 16 GB): the root crate's tests built in 9 min 17 s from nothing and again after each
-change. The compiler now keeps its work between builds (a change to `write.rs`: 117 s) and reads the crate on every core
-(6 min 26 s from nothing, 55 s after a one-line change). No debug information: a 0.9 GB program where it was 2.1, with
-smaller frames.
+The compiler keeps its work between builds, reads the crate on every core, writes no debug information for the tests, and
+makes the program's root crate in small units, each optimised alone. The root crate on four cores and 16 GB, 12-24:
 
-Every worktree is built in one place, a tree beside its target (`PONDRA_QUICK_DIR`, ~/.cache/pondra-quick; ~10 GB): only
-files that differ are written there, so what one worktree built the next one starts from, no file has to be touched, and the
-worktree may be edited while it builds. One call at a time, its tests included (some read the sources): the compiler takes up
-to 11.5 GB.
+                             the tests    --program    cargo build --release
+    from nothing               6 min         8 min          10 to 16 min
+    a line changed             55 s          87 s           the same
+    a line more in write.rs                 3 min           the same
+    a change of write.rs       2 min        3.5 min         the same
+
+(The program's libraries once before, 11 minutes. A change to a floor, base/, catalog/ or platform/, starts from nothing.)
+The program runs a tenth slower than a release's (TPC-H, each unit alone): an A/B takes two built this way, never one of each.
+
+Every worktree is built in one place, a tree beside its target (`PONDRA_QUICK_DIR`, ~/.cache/pondra-quick; ~10 GB, 15 with
+the program): only files that differ are written there, so what one worktree built the next one starts from, no file has to
+be touched, and the worktree may be edited while it builds. One call at a time, its tests included (some read the sources):
+the compiler takes up to 11.5 GB.
 """
 import argparse, fcntl, glob, json, os, shutil, subprocess, sys, tempfile, time
 
@@ -23,6 +31,9 @@ AT = os.path.abspath(os.environ.get("PONDRA_QUICK_DIR") or os.path.expanduser("~
 TREE, TARGET, WRAPPER = (os.path.join(AT, x) for x in ("tree", "target", "rustc.py"))
 MOST_GB = 12  # (what the root crate's tests take to build, and a little)
 FLOORS = ("base/", "catalog/", "platform/", "Cargo.")  # (what the root crate is built on)
+# The program's root crate: optimised as a release's, in 256 units, so that a change makes few of them again, and each unit
+# alone. (A release's pass over all of them, thin-local LTO, is half its build, and reads most again for a change in one.)
+UNITS = "profile.release.package.pondra.codegen-units=256"
 
 
 def rustc(args):
@@ -31,6 +42,8 @@ def rustc(args):
     if any(a == "pondra" and b == "--crate-name" for b, a in zip(args, args[1:])) and "src/lib.rs" in args:
         os.environ["RUSTC_BOOTSTRAP"] = "1"
         args = args + [f"-Zthreads={os.cpu_count()}"]
+        if "opt-level=3" in args:
+            args.append("-Clto=off")  # (the program's, `UNITS`: cargo sets it for every crate or none)
     os.execvp(args[0], args)
 
 
@@ -53,7 +66,7 @@ def sync(worktree):
     git(TREE, "read-tree", "-u", "--reset", now)
     if any(p.startswith(FLOORS) for p in moved):
         # (the root crate reads all of a floor again: its kept work saves nothing then, and both in memory are 13 GB)
-        for kept in glob.glob(os.path.join(TARGET, "debug", "incremental", "pondra-*")):
+        for kept in glob.glob(os.path.join(TARGET, "*", "incremental", "pondra-*")):
             shutil.rmtree(kept, ignore_errors=True)
 
 
@@ -65,18 +78,19 @@ def free_gb():
         return MOST_GB
 
 
-def built(crate):
-    """`crate`'s test program, built."""
-    env = {**os.environ, "CARGO_TARGET_DIR": TARGET, "CARGO_INCREMENTAL": "1", "CARGO_PROFILE_DEV_DEBUG": "0", "RUSTC_WRAPPER": WRAPPER}
+def built(command, **env):
+    """The program that cargo's `command` makes in the tree."""
     shutil.copyfile(__file__, WRAPPER)  # (not the tree's: an older worktree has none)
     os.chmod(WRAPPER, 0o755)
-    p = subprocess.Popen(["cargo", "test", "--lib", "--no-run", "--message-format=json-render-diagnostics", "-p", crate], cwd=TREE, env=env, stdout=subprocess.PIPE, text=True)
-    program = None
+    env = {**os.environ, "CARGO_TARGET_DIR": TARGET, "CARGO_INCREMENTAL": "1", "RUSTC_WRAPPER": WRAPPER, **env}
+    began, program = time.monotonic(), None
+    p = subprocess.Popen(["cargo", *command, "--message-format=json-render-diagnostics"], cwd=TREE, env=env, stdout=subprocess.PIPE, text=True)
     for line in p.stdout:
         m = json.loads(line) if line.startswith("{") else {}
         program = m.get("executable") or program
     if p.wait() != 0 or not program:
-        sys.exit(p.returncode or "cargo named no test program")
+        sys.exit(p.returncode or "cargo named no program")
+    print(f"built in {time.monotonic() - began:.0f} s: {program}", file=sys.stderr)
     return program
 
 
@@ -95,6 +109,7 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("names", nargs="*")
     a.add_argument("--all", action="store_true", help="run every test")
+    a.add_argument("--program", metavar="FILE", help="the program itself, written to FILE")
     a.add_argument("--crate", choices=["base", "catalog", "platform"], help="a floor crate's tests, not the root crate's")
     ours, theirs = (sys.argv[1:], []) if "--" not in sys.argv else (sys.argv[1:sys.argv.index("--")], sys.argv[sys.argv.index("--") + 1:])
     a = a.parse_args(ours)
@@ -108,11 +123,12 @@ def main():
         sync(git(os.getcwd(), "rev-parse", "--show-toplevel"))
         if free_gb() < MOST_GB:
             print(f"only {free_gb():.1f} GB of memory is free: the build may take {MOST_GB}, and the kernel stops what is too much", file=sys.stderr)
-        began = time.monotonic()
-        program = built(f"pondra-{a.crate}" if a.crate else "pondra")
-        print(f"built in {time.monotonic() - began:.0f} s: {program}", file=sys.stderr)
+        if a.program:
+            return shutil.copy(built(["build", "--release", "-p", "pondra", "--bin", "pondra", "--config", UNITS]), a.program)
+        crate = f"pondra-{a.crate}" if a.crate else "pondra"
+        tests = built(["test", "--lib", "--no-run", "-p", crate], CARGO_PROFILE_DEV_DEBUG="0")
         if a.names or a.all or theirs:
-            run(program, os.path.join(TREE, a.crate or ""), a.names, theirs)
+            run(tests, os.path.join(TREE, a.crate or ""), a.names, theirs)
 
 
 if __name__ == "__main__":

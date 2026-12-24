@@ -304,11 +304,12 @@ impl<'a> Rows<'a> {
         Ok((!nested).then_some(out))
     }
 
-    /// `p`'s keys that its rows are told apart by, and the others, which are one value for each of those: a GROUP BY of a
-    /// DOUBLE's own value writes -0.0 as 0.0.
+    /// `p`'s keys that its rows are told apart by (as `matches` has them: a key that came of an `=` is the subquery's own column,
+    /// and many of its values may stand beside one outer row still), and the others, which are one value for each of those: a
+    /// GROUP BY of a DOUBLE's own value writes -0.0 as 0.0.
     fn apart(&self, p: &Pushed) -> (Vec<Expr>, Vec<Column>) {
-        let told = !self.tells.is_empty() && self.tells.iter().all(|i| p.keys.contains_key(i));
-        let (by, rest): (Vec<_>, Vec<_>) = p.keys.iter().partition(|(i, _)| !told || self.tells.contains(*i));
+        let by = self.matches(&p.keys);
+        let (by, rest): (Vec<_>, Vec<_>) = p.keys.iter().partition(|(i, _)| by.contains_key(*i));
         (by.into_iter().map(|(_, k)| Expr::Column(k.column.clone())).collect(), rest.into_iter().map(|(_, k)| k.column.clone()).collect())
     }
 

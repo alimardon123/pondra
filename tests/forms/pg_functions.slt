@@ -228,3 +228,128 @@ SELECT date_subtract(TIMESTAMPTZ '2024-01-02 00:00+00', INTERVAL '1 day') = TIME
 ----
 true true
 
+# Postgres 16's scale and min_scale: a DECIMAL's scale, 0 for a whole number, and the least scale that loses no digit
+query IIIIIIIII
+SELECT scale(1.50), scale(100), scale(-1.250), scale(NULL::numeric), min_scale(1.50), min_scale(100.00), min_scale(-1.250), min_scale(0), min_scale(NULL::numeric)
+----
+2 0 3 NULL 1 0 2 0 NULL
+
+query II
+SELECT sum(min_scale(x)), max(scale(x)) FROM (VALUES (1.50), (100.00), (-1.25), (NULL)) v(x)
+----
+3 2
+
+statement error 42883
+SELECT scale(1.5::float8)
+
+statement error 42883
+SELECT min_scale('1.5'::text)
+
+# width_bucket over an array of thresholds, searched as Postgres searches it (an unsorted array too)
+query IIII
+SELECT width_bucket(5, ARRAY[6,3,1]), width_bucket(5.5, ARRAY[1,6]), width_bucket(5, '{}'::int[]), width_bucket(NULL::int, ARRAY[1])
+----
+3 1 0 NULL
+
+query II
+SELECT x, width_bucket(x, ARRAY[1,3,5]) FROM (VALUES (0), (3), (9)) v(x) ORDER BY x
+----
+0 0
+3 2
+9 3
+
+query II
+SELECT width_bucket('b', ARRAY['a','c']), width_bucket(true, ARRAY[false,true])
+----
+1 2
+
+statement error 22004 thresholds array must not contain NULLs
+SELECT width_bucket(1, ARRAY[1,NULL])
+
+statement error 2202E thresholds must be one-dimensional array
+SELECT width_bucket(1, ARRAY[[1,2],[3,4]])
+
+statement error 42883
+SELECT width_bucket(1, ARRAY['a','c'])
+
+# jsonb_object over arrays: jsonb's text (sorted keys, the last of a repeated key), a NULL value null, a NULL array NULL
+query T
+SELECT jsonb_object('{a,1,b,null}')
+----
+{"a": "1", "b": null}
+
+query T
+SELECT jsonb_object(ARRAY['b','x','a','y','b','z'])
+----
+{"a": "y", "b": "z"}
+
+query T
+SELECT jsonb_object('{a,1,a,2}')
+----
+{"a": "2"}
+
+query T
+SELECT jsonb_object('{}')
+----
+{}
+
+query T
+SELECT jsonb_object(NULL::text[])
+----
+NULL
+
+query T
+SELECT jsonb_object(ARRAY['a','b'], ARRAY['1',NULL])
+----
+{"a": "1", "b": null}
+
+query T
+SELECT jsonb_object(ARRAY['x'], NULL)
+----
+NULL
+
+query T
+SELECT jsonb_object('{"é",1,"ab",2,"ééé",3,"zz",4}')
+----
+{"ab": "2", "zz": "4", "é": "1", "ééé": "3"}
+
+statement error 42883
+SELECT jsonb_object('a', 1)
+
+statement error 2202E
+SELECT jsonb_object('{a,1,b}')
+
+statement error 22004
+SELECT jsonb_object(ARRAY[NULL,'a'])
+
+statement error 2202E
+SELECT jsonb_object(ARRAY['a','b'], ARRAY['1'])
+
+
+# width_bucket of a range wider than a DOUBLE holds (halved first), and of three intervals (DataFusion's, one of a year in ten)
+query II
+SELECT width_bucket(CAST(1e308 AS DOUBLE), CAST(-1e308 AS DOUBLE), CAST(1.5e308 AS DOUBLE), 4), width_bucket(CAST(0 AS DOUBLE), CAST(-1.7e308 AS DOUBLE), CAST(1.7e308 AS DOUBLE), 10)
+----
+4 6
+
+# a quoted second argument of substring is a pattern: its match, or NULL; substr's stays a position
+query TTT
+SELECT substring('foo2bar' FROM '2'), substr('abcd', '2'), CAST(substring('abcd', '2') AS VARCHAR)
+----
+2 bcd NULL
+
+# (its three arguments too, and a text that is no whole number is refused; one read from a column is no quoted number)
+query TTT
+SELECT substr('abcd', '2', '2'), substr('abcd', 2, ' 2 '), substr(s, '-1', '4') FROM (VALUES ('abcd')) t(s)
+----
+bc bc ab
+
+statement error 22P02 invalid input syntax for type integer: "a"
+SELECT substr('abcd', 'a')
+
+# two columns of one name after a quoted number is written as a number: both answered, each named abs
+query II
+SELECT abs('2'), abs(2)
+----
+2 2
+

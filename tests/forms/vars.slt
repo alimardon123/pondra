@@ -20,3 +20,20 @@ query RT
 SELECT x, m FROM v
 ----
 1000000000000000 full
+
+# One declared with no type and no value is NULL until it is set.
+statement ok
+DECLARE $later
+
+query B
+SELECT $later IS NULL
+----
+true
+
+statement ok
+SET VARIABLE $later = 5
+
+query I
+SELECT $later + 1
+----
+6

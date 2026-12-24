@@ -1,0 +1,230 @@
+# What a CSV or JSON file shows of how it is written is found when the statement doesn't say it, as DuckDB finds it: a CSV's
+# delimiter, its comment lines, whether its first line is a header, and columns of numbers with leading zeros; a JSON file of one
+# list, or of objects over several lines. The same on every form.
+put nohead.csv
+1,x
+2,y
+3,z
+
+query IT
+SELECT * FROM 'nohead.csv' ORDER BY 1
+----
+1 x
+2 y
+3 z
+
+query I
+SELECT sum(column0) FROM 'nohead.csv' WHERE column1 <> 'y'
+----
+4
+
+query IT
+SELECT * FROM read_csv('nohead.csv', header => true) ORDER BY 1
+----
+2 y
+3 z
+
+query IT
+SELECT * FROM read_csv('nohead.csv', columns => {'id': 'BIGINT', 'v': 'VARCHAR'}) ORDER BY id
+----
+1 x
+2 y
+3 z
+
+query TT
+SELECT * FROM read_csv('nohead.csv', types => {'column0': 'VARCHAR'}) ORDER BY 1
+----
+1 x
+2 y
+3 z
+
+put pipes.csv
+id|name
+1|a,b
+2|c
+
+query IT
+SELECT id, name FROM 'pipes.csv' ORDER BY id
+----
+1 a,b
+2 c
+
+put semi.csv
+price;name
+2,5;x
+3,5;y
+
+query TT
+SELECT * FROM 'semi.csv' ORDER BY 1
+----
+2,5 x
+3,5 y
+
+put semi_bare.csv
+2,5;x
+3,5;y
+
+query IT
+SELECT * FROM 'semi_bare.csv' ORDER BY 1
+----
+2 5;x
+3 5;y
+
+put zips.csv
+zip,n
+01234,1
+00012,2
+
+query TI
+SELECT zip, n FROM 'zips.csv' ORDER BY n
+----
+01234 1
+00012 2
+
+put twice.csv
+a, a ,,A
+1,2,3,4
+
+query IIII
+SELECT a, a_1, column2, "A_2" FROM 'twice.csv'
+----
+1 2 3 4
+
+put noted.csv
+# made by hand
+a,b
+1,2
+# the end
+3,4
+
+query II
+SELECT a, b FROM 'noted.csv' ORDER BY a
+----
+1 2
+3 4
+
+put pandas.csv
+,name,city
+0,Bob,Paris
+1,Ann,Rome
+
+query ITT
+SELECT column0, name, city FROM 'pandas.csv' ORDER BY 1
+----
+0 Bob Paris
+1 Ann Rome
+
+put zoned.csv
+1,2024-03-01 00:00:00+02
+2,2024-03-01 00:00:00Z
+
+query II
+SELECT column0, extract(epoch FROM column1)::BIGINT FROM 'zoned.csv' ORDER BY 1
+----
+1 1709244000
+2 1709251200
+
+# (a refused load names the line, by the file's own delimiter and header)
+statement ok
+CREATE TABLE pairs (id INT, name VARCHAR)
+
+statement error pipes.csv
+COPY INTO pairs FROM 'pipes.csv'
+
+statement ok
+INSERT INTO pairs SELECT * FROM 'nohead.csv'
+
+query IT
+SELECT id, name FROM pairs ORDER BY id
+----
+1 x
+2 y
+3 z
+
+put list.json
+[{"id": 1, "s": "a, [b]"},
+ {"id": 2, "s": "c\n}"}]
+
+query IT
+SELECT id, replace(s, E'\n', '/') FROM 'list.json' ORDER BY id
+----
+1 a, [b]
+2 c/}
+
+put pretty.json
+{
+  "id": 1,
+  "of": {"n": [1, 2]}
+}
+{
+  "id": 2,
+  "of": {"n": []}
+}
+
+query II
+SELECT id, len(of.n) FROM 'pretty.json' ORDER BY id
+----
+1 2
+2 0
+
+statement ok
+CREATE TABLE listed (id INT, s VARCHAR)
+
+statement ok
+COPY INTO listed FROM 'list.json'
+
+query I
+SELECT count(*) FROM listed
+----
+2
+
+put broken.json
+[{"id": 1} {"id": 2}]
+
+statement error 22P02 comma between them
+SELECT * FROM 'broken.json'
+
+statement error format is auto, newline_delimited, array or unstructured
+SELECT * FROM read_json('list.json', format => 'xml')
+
+put lines.csv
+id,text
+1,"a
+b
+c"
+2,plain
+
+query IT
+SELECT id, replace(text, E'\n', '/') FROM 'lines.csv' ORDER BY id
+----
+1 a/b/c
+2 plain
+
+query IT
+SELECT id, replace(text, E'\n', '/') FROM read_csv('lines.csv', newlines_in_values => true) ORDER BY id
+----
+1 a/b/c
+2 plain
+
+put bars.csv
+id|note
+1|"two
+lines"
+2|one
+
+query IT
+SELECT id, replace(note, E'\n', '/') FROM read_csv('bars.csv', delim => '|', header => true) ORDER BY id
+----
+1 two/lines
+2 one
+
+put inch.csv
+id,size
+1,5" pipe
+2,3
+
+query IT
+SELECT id, size FROM 'inch.csv' ORDER BY id
+----
+1 5" pipe
+2 3

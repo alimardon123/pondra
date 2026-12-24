@@ -162,10 +162,10 @@ fn modifiers(p: &mut Parser) -> Result<Vec<Expr>, ParserError> {
 /// Whether `sql` may hold `AT (…)` after a measure or `CURRENT d`, so the measure rewrite runs and refuses either by name where
 /// it means nothing (rather than the engine's "invalid function").
 pub(crate) fn wanted(sql: &str) -> bool {
-    static AT_LOOK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static AT_LOOK: crate::text::Look = crate::text::Look::new(&["at", "current"], || {
         regex::Regex::new(r"(?i)\bAT\s*\(\s*(ALL|VISIBLE|SET|WHERE)\b|\bpondra_(at|current)\s*\(").expect("a regex")
     });
-    static CURRENT_LOOK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bCURRENT\s+([a-z_][a-z0-9_]*)").expect("a regex"));
+    static CURRENT_LOOK: crate::text::Look = crate::text::Look::new(&["current"], || regex::Regex::new(r"(?i)\bCURRENT\s+([a-z_][a-z0-9_]*)").expect("a regex"));
     AT_LOOK.is_match(sql) || CURRENT_LOOK.captures_iter(sql).any(|c| !NOT_A_DIMENSION.iter().any(|n| c[1].eq_ignore_ascii_case(n)))
 }
 

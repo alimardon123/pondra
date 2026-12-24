@@ -81,7 +81,7 @@ impl AnalyzerRule for OneRow {
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         // (most plans have no such subquery: they are handed back as they came, never rebuilt)
         let mut any = false;
-        plan.apply_with_subqueries(|p| {
+        crate::optimize::steps_seen(&plan, &mut |p| {
             any = wants(self, p, config);
             Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;

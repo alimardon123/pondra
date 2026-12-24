@@ -94,7 +94,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
 
 /// Whether `sql` may hold a `MATCH_RECOGNIZE`: a look before anything is parsed.
 pub fn wanted(sql: &str) -> bool {
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bmatch_recognize\b").expect("a regex"));
+    static WORD: crate::text::Look = crate::text::Look::new(&["match_recognize"], || Regex::new(r"(?i)\bmatch_recognize\b").expect("a regex"));
     WORD.is_match(sql)
 }
 
