@@ -3809,8 +3809,8 @@ pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
     Some(sel.projection.iter().map(|p| match p {
         ast::SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
         ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(i)) => i.value.clone(),
-        ast::SelectItem::UnnamedExpr(ast::Expr::CompoundIdentifier(p)) => p.last().map_or("?column?".into(), |i| i.value.clone()),
-        _ => "?column?".into(),
+        ast::SelectItem::UnnamedExpr(ast::Expr::CompoundIdentifier(p)) => p.last().map_or(crate::pg_names::NAMELESS.into(), |i| i.value.clone()),
+        _ => crate::pg_names::NAMELESS.into(),
     }).collect())
 }
 

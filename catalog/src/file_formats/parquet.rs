@@ -119,6 +119,15 @@ impl Footer {
             .await
             .map_err(anyhow::Error::from)
     }
+
+    /// Row group `b`'s rows at `places`, its columns `columns` (None: every one), read together by the pages that hold them.
+    async fn at(&self, file: &Stored, b: usize, places: &[(usize, usize)], columns: Option<&[&str]>) -> Result<RecordBatch> {
+        let paged = self.paged(file).await?;
+        let rows = self.rows(b).context("no such row group")?;
+        let only = RowSelection::from_consecutive_ranges(places.iter().map(|&(from, n)| from.min(rows)..(from + n).min(rows)), rows);
+        let mask = columns.map_or(Ok(ProjectionMask::all()), |c| projection(paged, file, c))?;
+        rows_of(paged, file, b, mask, Some(only)).await
+    }
 }
 
 impl BlockIndex for Footer {
@@ -138,15 +147,7 @@ impl BlockIndex for Footer {
 
     fn rows(&self, b: usize) -> Option<usize> { usize::try_from(self.0.metadata().row_group(b).num_rows()).ok() }
 
-    fn read_rows<'a>(&'a self, file: &'a Stored, b: usize, from: usize, n: usize) -> BoxFuture<'a, Result<RecordBatch>> {
-        async move {
-            let paged = self.paged(file).await?;
-            let n = n.min(self.rows(b).unwrap_or(usize::MAX).saturating_sub(from));
-            let only = RowSelection::from(vec![RowSelector::skip(from), RowSelector::select(n)]);
-            rows_of(paged, file, b, ProjectionMask::all(), Some(only)).await
-        }
-        .boxed()
-    }
+    fn read_rows<'a>(&'a self, file: &'a Stored, b: usize, places: &'a [(usize, usize)]) -> BoxFuture<'a, Result<RecordBatch>> { self.at(file, b, places, None).boxed() }
 
     fn pages_holding(&self, b: usize, column: &str, key: &ScalarValue) -> Option<Vec<(usize, usize)>> {
         let meta = self.1.get()?.metadata();
@@ -162,15 +163,7 @@ impl BlockIndex for Footer {
         }
     }
 
-    fn read_column_rows<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str], pages: &'a [(usize, usize)]) -> BoxFuture<'a, Result<RecordBatch>> {
-        async move {
-            let paged = self.paged(file).await?;
-            let rows = self.rows(b).context("no such row group")?;
-            let only = RowSelection::from_consecutive_ranges(pages.iter().map(|&(from, n)| from..from + n), rows);
-            rows_of(paged, file, b, projection(paged, file, columns)?, Some(only)).await
-        }
-        .boxed()
-    }
+    fn read_column_rows<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str], pages: &'a [(usize, usize)]) -> BoxFuture<'a, Result<RecordBatch>> { self.at(file, b, pages, Some(columns)).boxed() }
 
     fn load_pages<'a>(&'a self, file: &'a Stored) -> BoxFuture<'a, Result<()>> { async move { self.paged(file).await.map(|_| ()) }.boxed() }
 
@@ -734,7 +727,7 @@ mod tests {
         let file = Stored { store, path, bytes: bytes.len() as u64 };
         let footer = Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?);
         assert!(footer.0.metadata().offset_index().is_none(), "a lookup's index is the footer alone");
-        let row = footer.read_rows(&file, 0, 637, 1).await?;
+        let row = footer.read_rows(&file, 0, &[(637, 1)]).await?;
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));
         assert_eq!(row.column(1).as_string::<i32>().value(0), format!("{:0500}", 637));
         let paged = footer.1.get().expect("read again for its pages");
@@ -829,10 +822,10 @@ mod tests {
         let asked = Arc::new(Asked(inner, 0.into(), std::time::Duration::from_millis(20)));
         let file = Stored { store: asked.clone(), path, bytes: bytes.len() as u64 };
         let footer = Footer::of(ArrowReaderMetadata::load_async(&mut Reader::of(&file), ArrowReaderOptions::new()).await?);
-        footer.read_rows(&file, 0, 637, 1).await?; // (its footer's pages, read once)
+        footer.read_rows(&file, 0, &[(637, 1)]).await?; // (its footer's pages, read once)
         let before = asked.1.load(Relaxed);
         let t = std::time::Instant::now();
-        let row = footer.read_rows(&file, 0, 637, 1).await?;
+        let row = footer.read_rows(&file, 0, &[(637, 1)]).await?;
         let asked_now = asked.1.load(Relaxed) - before;
         eprintln!("a row's read: {asked_now} requests, {:?}", t.elapsed());
         assert_eq!((row.num_rows(), row.column(0).as_primitive::<Int64Type>().value(0)), (1, 637));

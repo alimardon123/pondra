@@ -123,13 +123,13 @@ files/docs/notes.txt  21
 ```
 
 Keep a table of your files, and work with the bytes in SQL. `byte_length`, `substr`, `sha256`, `md5`,
-`encode` and `decode` take bytes, and `CAST(bytes AS VARCHAR)` reads them as text:
+`encode` and `decode` take bytes, and `decode(bytes)` reads them as text:
 
 ```sql
 CREATE TABLE documents AS
 SELECT path, size, encode(sha256(file_read(path)), 'hex') AS sha FROM files('files/docs/');
 
-SELECT path, byte_length(file_read(path)) AS bytes, CAST(file_read(path) AS VARCHAR) AS text
+SELECT path, byte_length(file_read(path)) AS bytes, decode(file_read(path)) AS text
 FROM documents ORDER BY path;
 ```
 
@@ -163,7 +163,8 @@ as a table you can edit (CSV and JSON) and save back in place.
   it, send the version a `GET` gave (its `etag`) as `If-Match`. If the file changed since, the `PUT`
   returns `412` (see [Files](/pondra/reference/http/#files)).
 - `file_read` of a path that isn't there is `NULL`. It returns files up to 256 MB, eight at a time.
-- String functions other than `substr` and `byte_length` need a `CAST(… AS VARCHAR)` first.
+- String functions other than `substr` and `byte_length` need `decode(…)` first. A cast to text is Postgres's:
+  `\x` and the bytes in hex.
 </Aside>
 
 ## Models in SQL

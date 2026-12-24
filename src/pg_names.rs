@@ -63,11 +63,14 @@ fn item(name: String) -> Option<Item> { (!name.is_empty()).then_some(Item::Named
 /// Is `e` DuckDB's `COLUMNS(…)`: any number of columns.
 fn is_columns(e: &Expr) -> bool { matches!(e, Expr::Function(f) if last(&f.name) == "columns") }
 
-/// The name of a SELECT item without an alias: Postgres's, `?column?` when it has none.
+/// What Postgres calls a column that nothing names.
+pub const NAMELESS: &str = "?column?";
+
+/// The name of a SELECT item without an alias: Postgres's, `NAMELESS` when it has none.
 fn colname(e: &Expr) -> String {
     match figure(e) {
         (name, strength) if strength > 0 => name,
-        _ => "?column?".into(),
+        _ => NAMELESS.into(),
     }
 }
 

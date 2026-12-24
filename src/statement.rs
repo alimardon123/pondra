@@ -694,7 +694,7 @@ async fn point_first(app: &App, req: &Request, who: &Who, takes: Takes<'_>, plac
     let sent = req.sql.trim().trim_end_matches(';');
     let Some(l) = lookup(&app.lake, sent, &req.params, &who.scope).await? else { return Ok(None) };
     crate::query::mark("a key lookup");
-    let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.row(&app.lake)).await? else { return Ok(None) };
+    let Some(row) = audit::statement(app, who.by.as_ref(), sent, l.rows(&app.lake)).await? else { return Ok(None) };
     Ok(Some(pointed(app, takes, row, "a key lookup")?))
 }
 
@@ -733,7 +733,7 @@ async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Ta
     // (the row and its fallback in one guard: HTTP has no audit around this, so two would log twice. Boxed where made, as
     // each of the guard's layers holds the future it takes: inline, it made `one_statement`'s future 14 KB, not 7)
     let read = routines::guarded(app, who.by.as_ref(), who.scope.shows_code(), sent, Box::pin(async {
-        match l.row(&app.lake).await? {
+        match l.rows(&app.lake).await? {
             Some(row) => Ok(Some(pointed(app, takes, row, "a key lookup")?)),
             // (its row changed since the snapshot: planned as the plain path plans it; boxed, as rare and large)
             None => Box::pin(async {
@@ -746,9 +746,9 @@ async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Ta
 }
 
 /// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
-/// (`point_first`, `point_in_txn`, `query`, `routines::one`): recognized here, read by `Lookup::row`. In a transaction,
-/// the row as it has it (`txn::lookup_row`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
-/// newest, its key's parameters from `params` (`Point::key_by`). Of what `scope` may read (`serve::point`). None: SQL
+/// (`point_first`, `point_in_txn`, `query`, `routines::one`): recognized here, read by `Lookup::rows`. In a transaction,
+/// the row as it has it (`txn::lookup_rows`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
+/// newest, its key's parameters from `params` (`Point::keys`). Of what `scope` may read (`serve::point`). None: SQL
 /// answers it. `sql`'s names are as the session's search path places them: a caller that hasn't placed them asks only
 /// with no path set (`point_first`).
 pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMap<String, serde_json::Value>, scope: &crate::rights::Scope) -> Result<Option<Lookup>> {
@@ -760,12 +760,11 @@ pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMa
         if crate::txn::gate(lake, sql).is_err() {
             return Ok(None);
         }
-        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, key)| Lookup { point, by: By::Txn(key) }));
+        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys)| Lookup { point, by: By::Txn(keys) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
     }
     let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
-    let Some(key) = point.key_by(params) else { return Ok(None) };
-    let key = key.into_iter().map(|(c, v)| (c.to_string(), v)).collect();
-    Ok(Some(Lookup { point, by: By::Lake(key) }))
+    let Some(keys) = point.keys(params) else { return Ok(None) };
+    Ok(Some(Lookup { point, by: By::Lake(keys.into_iter().map(|k| k.value).collect()) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)))
 }
 
 /// A key lookup phase 0 recognized (`lookup`).
@@ -774,21 +773,34 @@ pub(crate) struct Lookup {
     by: By,
 }
 
-/// Where its row is read from.
+/// Where its rows are read from.
 enum By {
-    /// Outside a transaction: the lake's newest row of this key (`Point::row`).
-    Lake(Vec<(String, datafusion::scalar::ScalarValue)>),
-    /// In one: the key as text, read as the transaction has it (`txn::lookup_row`).
-    Txn(Vec<String>),
+    /// Outside a transaction: the lake's newest rows of these keys (`Point::rows`).
+    Lake(Vec<Vec<datafusion::scalar::ScalarValue>>),
+    /// In one: the keys as text, read as the transaction has them (`txn::lookup_rows`).
+    Txn(Vec<Vec<String>>),
 }
 
 impl Lookup {
-    /// Its row, or no rows, as its point's columns. None: SQL answers it after all (in a transaction, the row changed since
-    /// its snapshot).
-    pub(crate) async fn row(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
+    /// Its rows there are, as its point's columns. None: SQL answers it after all (in a transaction, a row changed since its
+    /// snapshot).
+    pub(crate) async fn rows(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
         match &self.by {
-            By::Lake(key) => self.point.row(lake, &key.iter().map(|(c, v)| (c.as_str(), v.clone())).collect::<Vec<_>>()).await.map(Some),
-            By::Txn(key) => crate::txn::lookup_row(lake, &self.point, key).await,
+            By::Lake(keys) => self.point.rows(lake, keys).await.map(Some),
+            By::Txn(keys) => crate::txn::lookup_rows(lake, &self.point, keys).await,
+        }
+    }
+
+    /// Does `MAX_ROWS` leave its answer whole? One row always; several where `scope` has none (SQL's answer is cut).
+    fn uncut(&self, scope: &crate::rights::Scope) -> bool { self.keys() <= 1 || scope.max_rows().is_none() }
+
+    /// Is it a list that a plan answers sooner (`serve::planned_sooner`)?
+    fn planned_sooner(&self, lake: &crate::store::Lake) -> bool { crate::serve::planned_sooner(lake, &self.point.meta, self.keys()) }
+
+    fn keys(&self) -> usize {
+        match &self.by {
+            By::Lake(keys) => keys.len(),
+            By::Txn(keys) => keys.len(),
         }
     }
 }
@@ -812,7 +824,8 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         return Err(crate::codes::coded("22023", format!("the key of {name} has {} parts, comma-separated in its columns' order ({}): {key:?} has {}", meta.key.len(), meta.key.join(", "), parts.len())));
     }
     // (each part as its key column holds it: a uuid or a jsonb key spelled as the table stores it, `serve::spelled`)
-    let parts: Vec<String> = parts.into_iter().zip(&meta.key).map(|(v, c)| crate::serve::spelled(&meta, c, v)).collect();
+    let spelled = |(v, c): (String, &String)| crate::serve::spelled(&meta, c, v).ok_or_else(|| crate::codes::coded("22P02", format!("key column {c}: invalid input syntax for type json")));
+    let parts = parts.into_iter().zip(&meta.key).map(spelled).collect::<Result<Vec<String>>>()?;
     // (SQL's order, for a table that moved a column: as `SELECT *` lists them; each column marked as its type)
     let in_order = |b: RecordBatch| -> Result<RecordBatch> { meta.marked(meta.in_sql_order(&b)?) };
     if meta.merge.is_empty() && meta.ttl.is_none() && meta.order.is_none() {
@@ -821,7 +834,7 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
         return Ok(row.into_iter().collect());
     }
-    let on = crate::serve::typed(&meta, &parts)?.into_iter().map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
+    let on = meta.key.iter().zip(crate::serve::typed(&meta, &parts)?).map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);
     ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.filter(on)?.into_view())?;
     let named = |c: &str| datafusion::sql::sqlparser::ast::Ident::with_quote('"', c).to_string();
@@ -1035,7 +1048,7 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
     let one = front.text.as_str();
     if takes.takes_point() && !crate::temp::mentioned(one) {
         if let Some(l) = lookup(&app.lake, one, &HashMap::new(), scope).await? {
-            if let Some(row) = l.row(&app.lake).await? {
+            if let Some(row) = l.rows(&app.lake).await? {
                 return Ok(Some(pointed(app, takes, row, "a key lookup, as the front wrote it")?)); // a key lookup: no planning (phase 0)
             }
         }
@@ -2072,7 +2085,7 @@ mod tests {
         assert!(reads(&g));
         // (a quoted body: its quotes doubled, read, and doubled again)
         let h = read("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(x DIV 2 AS STRING) AS s'").expect("read");
-        assert!(h.starts_with("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT ''a'' || CAST(") && h.ends_with(" AS STRING) AS s'") && h.contains("pondra_truncate"), "{h}");
+        assert!(h.starts_with("CREATE FUNCTION h(x INT) RETURNS STRING AS 'SELECT spark_concat(''a'', CAST(") && h.ends_with(" AS STRING)) AS s'") && h.contains("pondra_truncate"), "{h}");
         assert!(reads(&h));
         // (Python's body is its own: as written)
         assert_eq!(read("CREATE FUNCTION p(x INT) RETURNS INT LANGUAGE python AS $$ return x // 2 $$"), None);
