@@ -17,7 +17,7 @@ tokio::task_local! {
 }
 
 /// Plans the query a table's or a view's columns are made of: a name its list gives twice is refused 42701, not named apart.
-pub(crate) async fn made<F: Future>(planning: F) -> F::Output { MADE.scope((), planning).await }
+pub(crate) async fn made<F: std::future::Future>(planning: F) -> F::Output { MADE.scope((), planning).await }
 
 /// What the planner refused: the column's relation and name; or a column given under its own name (`a AS a`), which it doesn't name.
 enum Said {
