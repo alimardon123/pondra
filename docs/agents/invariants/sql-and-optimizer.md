@@ -312,6 +312,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    in `IN_TURN`. A DISTINCT one that says no order gives its values from the least to the greatest, as Postgres's (`ordered_aggs::DistinctSorted`
    sorts the list once it is made: an ORDER BY in the call would sort every row). `cargo test --lib kept_order::`,
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
+573. **A sort of numbers gives DataFusion's order to the bit** (`packed_sort.rs`). A row's keys (integers, floats, booleans, moments,
+   DECIMALs of 64 bits) are one number of 128 bits, compared as arrow compares them: NaN's sign and -0.0 too, for a sorted merge
+   above compares the same rows its way. Keys that don't fit, or memory refused, hand the rows held and the rest to DataFusion's
+   sort, which spills. The step names and shows itself as that sort. `cargo test --lib packed_sort::`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
