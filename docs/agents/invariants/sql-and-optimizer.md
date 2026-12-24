@@ -318,8 +318,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    sort, which spills. The step names and shows itself as that sort. `cargo test --lib packed_sort::`
 574. **A window answered a batch at a time answers what DataFusion's does, for every type** (`windows_by_batch.rs`). It takes a
    `BoundedWindowAggExec` whose rows come sorted by group and whose functions are all `row_number`, `rank`, `dense_rank`, `lag`,
-   `lead` or `first_value` from the group's start, and leaves any other whole (IGNORE NULLS, an argument that isn't a constant,
-   an aggregate beside them). A group's end is known by a row of the next one: a `lead`'s last rows wait for it. It names and shows
+   `lead`, `first_value` or an aggregate from the group's start to the row or its last peer, and leaves any other whole (IGNORE
+   NULLS, a FILTER, a frame that slides, an offset that isn't a constant). An aggregate's accumulator is the one DataFusion's
+   window makes, given the same rows. A group's end is known by a row of the next one, and a row's last peer by a row that is
+   none: a `lead`'s last rows and a peers' aggregate's wait for it. It names and shows
    itself as DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
    (`held::key_columns`). `cargo test --lib windows_by_batch::`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`

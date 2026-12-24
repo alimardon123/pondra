@@ -213,6 +213,10 @@ impl FirstRowsExec {
         Ok(FirstRowsExec { input, of, whole, props: Arc::new(props), metrics: ExecutionPlanMetricsSet::new() })
     }
 
+    /// One of the two steps, for a test of the plans it stands in.
+    #[cfg(test)]
+    pub(crate) fn by(input: Arc<dyn ExecutionPlan>, by: Vec<Arc<dyn PhysicalExpr>>, whole: bool) -> Self { Self::new(input, First { by, order: vec![] }, whole).unwrap() }
+
     /// The columns that say a row's group.
     pub(crate) fn keys(&self) -> &[Arc<dyn PhysicalExpr>] { &self.of.by }
 

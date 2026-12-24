@@ -1,17 +1,20 @@
-//! `row_number()`, `rank()`, `dense_rank()`, `lag()`, `lead()` and `first_value()` over rows that come sorted by their group,
-//! answered a batch at a time. DataFusion's window cuts each batch's columns at every group, looks the group up in a hash map,
-//! makes an evaluator for it and joins the pieces again: about 2 microseconds a group, most of the time where the groups are
-//! small. Here one pass over a batch's key columns finds its groups and ties, and each function answers its column in loops.
-//! Anything else stays DataFusion's: `Kind::of` answers None for it, and the rule leaves that window as it is.
+//! Window functions over rows that come sorted by their group, answered a batch at a time: `row_number()`, `rank()`,
+//! `dense_rank()`, `lag()`, `lead()`, `first_value()`, and any aggregate from its group's start to the row at hand (a running sum).
+//! DataFusion's window cuts each batch's columns at every group, looks the group up in a hash map, makes an evaluator for it and
+//! joins the pieces again: about 2 microseconds a group, most of the time where the groups are small. Here one pass over a
+//! batch's key columns finds its groups and ties, and each function answers its column in loops; an aggregate's accumulator is
+//! DataFusion's own, given its rows as DataFusion gives them. Anything else stays DataFusion's: `Kind::of` answers None for it,
+//! and the rule leaves that window as it is.
 //!
-//! The answers are DataFusion's. A lag or a lead waits for the rows it reads ahead of a batch (`Run::pop_ready`), and keeps the
-//! `x` arrays of the batches it may still read (`Slot::entries`), which is what the memory reservation counts.
+//! The answers are DataFusion's. A lead waits for the rows it reads ahead of a batch, and an aggregate over a row's peers for the
+//! last of them (`Run::pop_ready`); a lag keeps the `x` arrays of the batches it may still read (`Slot::entries`). The memory
+//! reservation counts both.
 
-use crate::checked::window_flags;
+use crate::checked::{unfiltered, window_flags};
 use crate::held::refusal;
 use crate::optimize::{any_exec, execs_up};
-use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
-use datafusion::arrow::compute::{interleave, partition};
+use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
+use datafusion::arrow::compute::{interleave, partition, take};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
@@ -19,9 +22,10 @@ use datafusion::common::utils::get_row_at_idx;
 use datafusion::common::{internal_err, DataFusionError, Result, ScalarValue, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
-use datafusion::logical_expr::WindowFrameBound;
+use datafusion::logical_expr::{Accumulator, WindowFrameBound, WindowFrameUnits};
 use datafusion::physical_expr::expressions::Literal;
-use datafusion::physical_expr::window::{StandardWindowExpr, WindowExpr};
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr, WindowExpr};
 use datafusion::physical_expr::{Distribution, OrderingRequirements, PhysicalExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coop::make_cooperative;
@@ -63,7 +67,8 @@ pub(crate) fn functions(plan: &Arc<dyn ExecutionPlan>) -> Option<&[Arc<dyn Windo
 fn streams(w: &BoundedWindowAggExec) -> bool { matches!(w.input_order_mode, InputOrderMode::Sorted) && w.window_expr().iter().all(|e| Kind::of(e).is_some()) }
 
 /// A window function this step answers, with what it reads. A lag or a lead has row `i` take row `i - shift`'s `x` where that is
-/// in its own group, else `default`; `shift` 0 is `x` itself. A `first_value` takes its group's first row's `x`.
+/// in its own group, else `default`; `shift` 0 is `x` itself. A `first_value` takes its group's first row's `x`. A `Running`
+/// aggregate is worked out over its group's rows up to this one, and with `peers` over those that tie with it too.
 #[derive(Debug, Clone)]
 enum Kind {
     Number,
@@ -71,12 +76,20 @@ enum Kind {
     Dense,
     Shift { x: Arc<dyn PhysicalExpr>, shift: i64, default: ScalarValue },
     First(Arc<dyn PhysicalExpr>),
+    Running { of: Arc<AggregateFunctionExpr>, peers: bool },
 }
 
 impl Kind {
     /// The kind of `w`'s function, or None where DataFusion keeps it: IGNORE NULLS, a NULL-typed `x`, a rank not of BIGINT (a session
-    /// without `ranks.rs`), an argument that isn't a literal, a frame `first_value` doesn't read its first row from.
+    /// without `ranks.rs`), an argument that isn't a literal, a frame `first_value` doesn't read its first row from, an aggregate
+    /// with a FILTER or of another frame.
     fn of(w: &Arc<dyn WindowExpr>) -> Option<Kind> {
+        let frame = w.get_window_frame();
+        let starts = matches!(&frame.start_bound, WindowFrameBound::Preceding(v) if v.is_null());
+        if let Some(a) = w.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
+            let running = starts && matches!(frame.end_bound, WindowFrameBound::CurrentRow) && unfiltered(a);
+            return running.then(|| Kind::Running { of: Arc::new(a.get_aggregate_expr().clone()), peers: frame.units != WindowFrameUnits::Rows });
+        }
         let f = w.as_any().downcast_ref::<StandardWindowExpr>()?.get_standard_func_expr().as_any().downcast_ref::<WindowUDFExpr>()?;
         let (reversed, ignore_nulls) = window_flags(f)?;
         let t = w.field().ok()?.data_type().clone();
@@ -89,8 +102,6 @@ impl Kind {
             "dense_rank" if t == DataType::Int64 => Some(Kind::Dense),
             name @ ("lag" | "lead") => shifting(f.args(), name == "lead", reversed, &t),
             "first_value" => {
-                let frame = w.get_window_frame();
-                let starts = matches!(&frame.start_bound, WindowFrameBound::Preceding(v) if v.is_null());
                 let ends = matches!(frame.end_bound, WindowFrameBound::CurrentRow | WindowFrameBound::Following(_));
                 match f.args() {
                     [x] if starts && ends => Some(Kind::First(Arc::clone(x))),
@@ -101,13 +112,20 @@ impl Kind {
         }
     }
 
-    /// The argument `x` this kind reads, if it reads one.
-    fn x(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+    /// The arguments this kind reads, over `batch`.
+    fn args(&self, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
         match self {
-            Kind::Shift { x, .. } | Kind::First(x) => Some(x),
-            _ => None,
+            Kind::Shift { x, .. } | Kind::First(x) => columns(std::slice::from_ref(x), batch),
+            Kind::Running { of, .. } => columns(&of.expressions(), batch),
+            _ => Ok(vec![]),
         }
     }
+
+    /// Whether this kind reads where the ties are.
+    fn ties(&self) -> bool { matches!(self, Kind::Rank | Kind::Dense) || self.peers() }
+
+    /// Whether this kind answers a row once its last peer is there.
+    fn peers(&self) -> bool { matches!(self, Kind::Running { peers: true, .. }) }
 }
 
 /// A lag (or a lead, `lead`) over `args`: `[x]`, `[x, n]` or `[x, n, default]`, n and the default literals. As DataFusion
@@ -201,11 +219,11 @@ impl ExecutionPlan for ByBatchExec {
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let input = self.win.input().execute(p, Arc::clone(&ctx))?;
         let pool = Arc::clone(ctx.memory_pool());
-        let lags = self.kinds.iter().any(|k| matches!(k, Kind::Shift { .. }));
-        let reservation = lags.then(|| MemoryConsumer::new(format!("WindowsByBatch[{p}]")).with_can_spill(true).register(&pool));
+        let holds = self.kinds.iter().any(|k| matches!(k, Kind::Shift { .. }) || k.peers());
+        let reservation = holds.then(|| MemoryConsumer::new(format!("WindowsByBatch[{p}]")).with_can_spill(true).register(&pool));
         let window = self.win.window_expr();
-        let ranks = self.kinds.iter().any(|k| matches!(k, Kind::Rank | Kind::Dense));
-        let order: Vec<Arc<dyn PhysicalExpr>> = if ranks { window[0].order_by().iter().map(|s| Arc::clone(&s.expr)).collect() } else { vec![] };
+        let ties = self.kinds.iter().any(Kind::ties);
+        let order: Vec<Arc<dyn PhysicalExpr>> = if ties { window[0].order_by().iter().map(|s| Arc::clone(&s.expr)).collect() } else { vec![] };
         // (a lead reads that many rows past a batch before the batch is answered)
         let look = self.kinds.iter().filter_map(|k| match k { Kind::Shift { shift, .. } if *shift < 0 => Some(shift.unsigned_abs()), _ => None }).max().unwrap_or(0);
         let baseline = BaselineMetrics::new(&self.metrics, p);
@@ -213,9 +231,10 @@ impl ExecutionPlan for ByBatchExec {
             schema: self.win.schema(),
             groups: window[0].partition_by().to_vec(),
             order,
-            ranks,
-            slots: self.kinds.iter().map(|k| Slot { kind: k.clone(), entries: VecDeque::new(), kept: None }).collect(),
+            ties_read: ties,
+            slots: self.kinds.iter().map(|k| Slot { kind: k.clone(), entries: VecDeque::new(), kept: None, running: None }).collect(),
             look,
+            peers: self.kinds.iter().any(Kind::peers),
             queue: VecDeque::new(),
             last: None,
             received: 0,
@@ -251,24 +270,27 @@ async fn pull(mut input: SendableRecordBatchStream, mut run: Run) -> Result<Opti
 }
 
 /// One function of the window: its kind, and for a lag or a lead the `x` arrays of the batches it may still read, each with the
-/// row it starts at, oldest first; for a `first_value`, the first `x` of the group the last batch was in.
+/// row it starts at, oldest first; for a `first_value`, the first `x` of the group the last batch was in; for an aggregate, its
+/// accumulator over the group so far and what it said last.
 struct Slot {
     kind: Kind,
     entries: VecDeque<(u64, ArrayRef)>,
     kept: Option<ArrayRef>,
+    running: Option<(Box<dyn Accumulator>, ScalarValue)>,
 }
 
-/// A batch taken in and not answered yet: the row it starts at, its functions' `x` arrays, where its groups start, and where its
+/// A batch taken in and not answered yet: the row it starts at, its functions' arguments, where its groups start, and where its
 /// ties start (rows local to the batch; the first row starts one only where it differs from the row before).
 struct Pending {
     at: u64,
     batch: RecordBatch,
-    xs: Vec<Option<ArrayRef>>,
+    xs: Vec<Vec<ArrayRef>>,
     starts: Vec<usize>,
     ties: Vec<usize>,
 }
 
-/// What one function answers for the rows of a batch: row numbers, or the picks of an `interleave`.
+/// What one function answers for the rows of a batch: row numbers, the picks of an `interleave`, or an aggregate's values and
+/// how many rows have each.
 #[derive(Default)]
 struct Out {
     ints: Vec<i64>,
@@ -276,6 +298,8 @@ struct Out {
     /// A `first_value`'s pick for the rows of its group: (1, the group's first row) where the group starts in this batch.
     pick: (usize, usize),
     last: Option<usize>,
+    values: Vec<ScalarValue>,
+    lens: Vec<usize>,
 }
 
 /// One partition's run of the window: the batches not answered yet, and what the answers carry from one batch to the next.
@@ -283,10 +307,13 @@ struct Run {
     schema: SchemaRef,
     groups: Vec<Arc<dyn PhysicalExpr>>,
     order: Vec<Arc<dyn PhysicalExpr>>,
-    ranks: bool,
+    /// Whether a function reads where the ties are.
+    ties_read: bool,
     slots: Vec<Slot>,
     /// The rows a lead reads past a batch: its answer waits until that many have come.
     look: u64,
+    /// Whether an aggregate reads the peers of a batch's last row: its answer waits until the last of them has come.
+    peers: bool,
     queue: VecDeque<Pending>,
     /// The group and order keys of the last row taken in.
     last: Option<Vec<ScalarValue>>,
@@ -318,14 +345,11 @@ impl Run {
         let new_group = self.last.as_ref().map_or(true, |l| l[..g] != first[..g]);
         let new_tie = self.last.as_ref().map_or(true, |l| *l != first);
         let starts = breaks(&groups, new_group)?;
-        let ties_at = if self.ranks { breaks(&ties, new_tie)? } else { starts.clone() };
+        let ties_at = if self.ties_read { breaks(&ties, new_tie)? } else { starts.clone() };
         let mut xs = vec![];
         for slot in &mut self.slots {
-            let x = match slot.kind.x() {
-                Some(x) => Some(x.evaluate(&batch)?.into_array(n)?),
-                None => None,
-            };
-            if let (Kind::Shift { shift, .. }, Some(x)) = (&slot.kind, &x) {
+            let x = slot.kind.args(&batch)?;
+            if let (Kind::Shift { shift, .. }, [x]) = (&slot.kind, &x[..]) {
                 if *shift != 0 {
                     slot.entries.push_back((self.received, Arc::clone(x)));
                 }
@@ -339,12 +363,13 @@ impl Run {
     }
 
     /// The oldest batch, if it can be answered now: its lead's rows are in (`look` rows came past it), or the group its last row is
-    /// in has ended, or the input has.
+    /// in has ended, or the input has; and so have its last row's peers, where they are read.
     fn pop_ready(&mut self) -> Option<Pending> {
         let front = self.queue.front()?;
         let end = front.at + front.batch.num_rows() as u64;
-        let ready = self.done || self.received - end >= self.look || self.queue.iter().skip(1).any(|p| !p.starts.is_empty());
-        if ready {
+        let led = self.received - end >= self.look || self.queue.iter().skip(1).any(|p| !p.starts.is_empty());
+        let met = !self.peers || self.queue.iter().skip(1).any(|p| !p.ties.is_empty());
+        if self.done || led && met {
             self.queue.pop_front()
         } else {
             None
@@ -373,7 +398,7 @@ impl Run {
             }
             let (r0, r1, len) = (base + from as u64, base + to as u64, to - from);
             let next = starts.peek().map_or(beyond, |&s| base + s as u64);
-            for (slot, out) in self.slots.iter().zip(outs.iter_mut()) {
+            for (j, (slot, out)) in self.slots.iter_mut().zip(outs.iter_mut()).enumerate() {
                 match &slot.kind {
                     Kind::Number => out.ints.extend((r0 - self.group_at + 1) as i64..(r1 - self.group_at + 1) as i64),
                     Kind::Rank => out.ints.extend(repeat_n((self.tie_at - self.group_at + 1) as i64, len)),
@@ -387,12 +412,43 @@ impl Run {
                         }
                         out.picks.extend(repeat_n(out.pick, len));
                     }
+                    Kind::Running { of, peers } => {
+                        if group {
+                            slot.running = Some((of.create_accumulator()?, ScalarValue::Null));
+                        }
+                        let Some((all, said)) = &mut slot.running else { return internal_err!("an aggregate's group has not begun") };
+                        if !peers {
+                            for i in from..to {
+                                all.update_batch(&slices(&p.xs[j], i, 1))?;
+                                out.values.push(all.evaluate()?);
+                                out.lens.push(1);
+                            }
+                            continue;
+                        }
+                        if tie {
+                            all.update_batch(&slices(&p.xs[j], from, len))?;
+                            // (the peers of a batch's last row that later batches hold: `pop_ready` waited for the last)
+                            for q in self.queue.iter().take_while(|_| to == n) {
+                                let more = q.ties.first().copied().unwrap_or(q.batch.num_rows());
+                                if more > 0 {
+                                    all.update_batch(&slices(&q.xs[j], 0, more))?;
+                                }
+                                if !q.ties.is_empty() {
+                                    break;
+                                }
+                            }
+                            *said = all.evaluate()?;
+                        }
+                        out.values.push(said.clone());
+                        out.lens.push(len);
+                    }
                 }
             }
         }
         let mut cols = p.batch.columns().to_vec();
         for (j, (slot, out)) in self.slots.iter_mut().zip(outs).enumerate() {
-            let col: ArrayRef = match (&slot.kind, &p.xs[j]) {
+            let x = p.xs[j].first();
+            let col: ArrayRef = match (&slot.kind, x) {
                 (Kind::Number | Kind::Rank | Kind::Dense, _) => Arc::new(Int64Array::from(out.ints)),
                 (Kind::Shift { shift: 0, .. }, Some(x)) => Arc::clone(x),
                 (Kind::Shift { default, .. }, _) => {
@@ -404,10 +460,18 @@ impl Run {
                     let kept = slot.kept.clone().unwrap_or_else(|| x.slice(0, 1));
                     interleave(&[kept.as_ref(), x.as_ref()], &out.picks)?
                 }
+                (Kind::Running { .. }, _) => {
+                    let values = ScalarValue::iter_to_array(out.values)?;
+                    if values.len() == n {
+                        values
+                    } else {
+                        take(&values, &UInt32Array::from_iter_values(out.lens.iter().enumerate().flat_map(|(i, len)| repeat_n(i as u32, *len))), None)?
+                    }
+                }
                 _ => return internal_err!("a window function's input is missing"),
             };
             cols.push(col);
-            if let (Kind::First(_), Some(x), Some(at)) = (&slot.kind, &p.xs[j], out.last) {
+            if let (Kind::First(_), Some(x), Some(at)) = (&slot.kind, x, out.last) {
                 slot.kept = Some(ScalarValue::try_from_array(x.as_ref(), at)?.to_array()?);
             }
             if let Kind::Shift { shift, .. } = &slot.kind {
@@ -470,6 +534,9 @@ fn breaks(cols: &[ArrayRef], first: bool) -> Result<Vec<usize>> {
     }
     Ok(at)
 }
+
+/// `len` rows of each array, from row `from`.
+fn slices(arrays: &[ArrayRef], from: usize, len: usize) -> Vec<ArrayRef> { arrays.iter().map(|a| a.slice(from, len)).collect() }
 
 /// The values of `exprs` over `batch`, one array each.
 fn columns(exprs: &[Arc<dyn PhysicalExpr>], batch: &RecordBatch) -> Result<Vec<ArrayRef>> { exprs.iter().map(|e| e.evaluate(batch)?.into_array(batch.num_rows())).collect() }
@@ -635,14 +702,45 @@ mod tests {
         }
     }
 
-    /// Windows that stay DataFusion's: IGNORE NULLS, a `sum` with an order, and a `row_number` beside that `sum` in its window.
+    /// Aggregates from their group's start: over a row's peers and row by row, over ties that run through many batches, beside a
+    /// `row_number`, with a DISTINCT, and over no order at all.
+    #[tokio::test]
+    async fn running_aggregates() {
+        let aggregates = [
+            "sum(i)", "sum(f)", "sum(dec)", "avg(i)", "avg(f)", "avg(dec)", "count(*)", "count(s5)", "min(f)", "max(s40)", "max(i)", "bool_or(i > 3)", "stddev(i)", "count(DISTINCT i)",
+            "string_agg(left(s5, 1), ',')",
+        ];
+        for (batch, rows) in [(8192, 30_000), (7, 700)] {
+            for a in aggregates {
+                if batch == 8192 && a.starts_with("string_agg") {
+                    continue; // (a text as long as its group for each of 20,000 rows)
+                }
+                let sql = format!(
+                    "SELECT g, t, {a} OVER (PARTITION BY g ORDER BY t) p, {a} OVER (PARTITION BY g ORDER BY t ROWS UNBOUNDED PRECEDING) r, row_number() OVER (PARTITION BY g ORDER BY t) n FROM t"
+                );
+                let (_, by_batch) = same(&sql, rows, batch, 1, None).await;
+                assert!(by_batch, "{sql}");
+            }
+            for sql in [
+                "SELECT sum(i) OVER (ORDER BY t), lead(i, 20) OVER (ORDER BY t), rank() OVER (ORDER BY t) FROM t",
+                "SELECT count(*) OVER (ORDER BY i % 2), sum(i) OVER (ORDER BY i % 2 GROUPS UNBOUNDED PRECEDING) FROM t",
+                "SELECT max(f) OVER (PARTITION BY g ORDER BY t DESC, id), sum(i + 1) OVER (PARTITION BY g ORDER BY t DESC, id) FROM t",
+            ] {
+                let (_, by_batch) = same(sql, rows, batch, 1, None).await;
+                assert!(by_batch, "{sql}");
+            }
+        }
+    }
+
+    /// Windows that stay DataFusion's: IGNORE NULLS, an aggregate with a FILTER or a frame that slides, and a `row_number` beside one.
     #[tokio::test]
     async fn stands_aside_where_it_must() {
         let (rows, batch) = (30_000, 8192);
         for sql in [
             "SELECT lag(i) IGNORE NULLS OVER (PARTITION BY g ORDER BY t) FROM t",
-            "SELECT sum(i) OVER (PARTITION BY g ORDER BY t) FROM t",
-            "SELECT row_number() OVER w, sum(i) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY t)",
+            "SELECT sum(i) FILTER (WHERE i > 0) OVER (PARTITION BY g ORDER BY t) FROM t",
+            "SELECT sum(i) OVER (PARTITION BY g ORDER BY t ROWS 3 PRECEDING) FROM t",
+            "SELECT row_number() OVER w, sum(i) OVER (PARTITION BY g ORDER BY t ROWS 3 PRECEDING) FROM t WINDOW w AS (PARTITION BY g ORDER BY t)",
         ] {
             let (_, by_batch) = same(sql, rows, batch, 1, None).await;
             assert!(!by_batch, "{sql}");

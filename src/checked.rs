@@ -465,9 +465,12 @@ pub(crate) fn window_flags(u: &datafusion::physical_plan::windows::WindowUDFExpr
     [(false, false), (false, true), (true, false), (true, true)].into_iter().find(|(r, i)| shown.ends_with(&format!("is_reversed: {r}, ignore_nulls: {i} }}")))
 }
 
+/// Whether a window's aggregate has no FILTER, which DataFusion doesn't show either: its `{:?}` text ends with it.
+pub(crate) fn unfiltered(a: &PlainAggregateWindowExpr) -> bool { format!("{a:?}").ends_with("filter: None }") }
+
 /// A window's functions with their arguments, partitions and orders checked, over `input`'s rows. DataFusion rebuilds a
 /// sliding aggregate's (`with_new_expressions`, its FILTER kept); a plain aggregate's is made again from its parts where it has
-/// no FILTER (which DataFusion doesn't show: its Debug text says), and a function's of its own (`lag(x + 1)`) from its
+/// no FILTER (`unfiltered`), and a function's of its own (`lag(x + 1)`) from its
 /// arguments, with IGNORE NULLS as it was (which DataFusion shows only in its Debug text). A function reversed by a rule
 /// before this one (none is: this is the first) is left as it is. An aggregate's FILTER isn't reachable from here (its
 /// trait is DataFusion's own), so `x * 2` in one still wraps round.
@@ -483,8 +486,7 @@ fn windows(ws: &[Arc<dyn WindowExpr>], input: &Schema, any: &mut bool) -> Result
             let new: Option<Arc<dyn WindowExpr>> = if let Some(p) = w.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
                 let a = p.get_aggregate_expr();
                 let a_sorts = all(a.order_bys().iter().map(|s| &s.expr), input, &mut here)?;
-                let unfiltered = format!("{p:?}").ends_with("filter: None }");
-                remade(a, args, a_sorts).filter(|_| unfiltered).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
+                remade(a, args, a_sorts).filter(|_| unfiltered(p)).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
             } else if let Some(s) = w.as_any().downcast_ref::<StandardWindowExpr>() {
                 let func = s.get_standard_func_expr();
                 let made = match func.as_any().downcast_ref::<WindowUDFExpr>() {
