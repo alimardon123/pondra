@@ -580,13 +580,17 @@ jobs:
           # they don't go through the wrapper. Not the unit job: its test library peaks near the runner's 16 GB already)
           PONDRA_RUSTC_THREADS: ${{ needs.plan.outputs.profile == 'release' && '4' || '' }}
         run: |
-          # (a runner that fat LTO doesn't fit, by memory or time, builds thin from then on and says so: a release ships
-          # rather than fails on it)
+          # (a runner that fat LTO doesn't fit, by memory or time, builds thin from then on and says so, and one whose build
+          # from the profile fails builds without it: a release ships rather than fails on either)
           dist() {
-            "$@" && return
+            $profiled "$@" && return
             [ "$CARGO_PROFILE_DIST_LTO" = fat ] || return 1
             echo "::warning::fat LTO failed on ${{ matrix.platform }}: its packages are built with thin LTO"
             export CARGO_PROFILE_DIST_LTO=thin
+            $profiled "$@" && return
+            [ -n "$profiled" ] && [ "${{ needs.plan.outputs.event }}" != pull_request ] || return 1
+            echo "::warning::the build from the profile failed on ${{ matrix.platform }}: its packages are built without one"
+            profiled=
             "$@"
           }
           profiled=
@@ -603,8 +607,8 @@ jobs:
           elif [ -n "${{ matrix.zig }}" ]; then
             pip install -r tools/zig-requirements.txt
             # (zig's linker says, on every build, that it ignores the -Wl,-O1 rustc passes it: not a warning of ours)
-            RUSTFLAGS="-A linker_messages" dist $profiled cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace --lib
-            RUSTFLAGS="-A linker_messages" dist $profiled cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace
+            RUSTFLAGS="-A linker_messages" dist cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace --lib
+            RUSTFLAGS="-A linker_messages" dist cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace
           else
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace --lib
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace
