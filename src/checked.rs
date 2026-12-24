@@ -458,9 +458,19 @@ fn remade(a: &AggregateFunctionExpr, args: Exprs, order: Exprs) -> Option<Aggreg
     }
 }
 
+/// A window function's `is_reversed` and `ignore_nulls`, which DataFusion doesn't show but its `{:?}` text ends with. Read from the
+/// end only: the arguments come first in the text, and a string argument may spell the flags (`lag(s, 1, 'is_reversed: true')`).
+pub(crate) fn window_flags(u: &datafusion::physical_plan::windows::WindowUDFExpr) -> Option<(bool, bool)> {
+    let shown = format!("{u:?}");
+    [(false, false), (false, true), (true, false), (true, true)].into_iter().find(|(r, i)| shown.ends_with(&format!("is_reversed: {r}, ignore_nulls: {i} }}")))
+}
+
+/// Whether a window's aggregate has no FILTER, which DataFusion doesn't show either: its `{:?}` text ends with it.
+pub(crate) fn unfiltered(a: &dyn WindowExpr) -> bool { format!("{a:?}").ends_with("filter: None }") }
+
 /// A window's functions with their arguments, partitions and orders checked, over `input`'s rows. DataFusion rebuilds a
 /// sliding aggregate's (`with_new_expressions`, its FILTER kept); a plain aggregate's is made again from its parts where it has
-/// no FILTER (which DataFusion doesn't show: its Debug text says), and a function's of its own (`lag(x + 1)`) from its
+/// no FILTER (`unfiltered`), and a function's of its own (`lag(x + 1)`) from its
 /// arguments, with IGNORE NULLS as it was (which DataFusion shows only in its Debug text). A function reversed by a rule
 /// before this one (none is: this is the first) is left as it is. An aggregate's FILTER isn't reachable from here (its
 /// trait is DataFusion's own), so `x * 2` in one still wraps round.
@@ -476,16 +486,16 @@ fn windows(ws: &[Arc<dyn WindowExpr>], input: &Schema, any: &mut bool) -> Result
             let new: Option<Arc<dyn WindowExpr>> = if let Some(p) = w.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
                 let a = p.get_aggregate_expr();
                 let a_sorts = all(a.order_bys().iter().map(|s| &s.expr), input, &mut here)?;
-                let unfiltered = format!("{p:?}").ends_with("filter: None }");
-                remade(a, args, a_sorts).filter(|_| unfiltered).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
+                remade(a, args, a_sorts).filter(|_| unfiltered(p)).map(|a| Arc::new(PlainAggregateWindowExpr::new(Arc::new(a), &by, &order, frame, None)) as _)
             } else if let Some(s) = w.as_any().downcast_ref::<StandardWindowExpr>() {
                 let func = s.get_standard_func_expr();
                 let made = match func.as_any().downcast_ref::<WindowUDFExpr>() {
                     Some(u) => {
-                        let shown = format!("{u:?}");
-                        let ignore_nulls = shown.ends_with("is_reversed: false, ignore_nulls: true }");
                         let args = all(u.args(), input, &mut here)?;
-                        (ignore_nulls || shown.ends_with("is_reversed: false, ignore_nulls: false }")).then(|| create_udwf_window_expr(u.fun(), &args, input, func.name().to_string(), ignore_nulls)).transpose()?
+                        match window_flags(u) {
+                            Some((false, ignore_nulls)) => Some(create_udwf_window_expr(u.fun(), &args, input, func.name().to_string(), ignore_nulls)?),
+                            _ => None,
+                        }
                     }
                     None => None,
                 };

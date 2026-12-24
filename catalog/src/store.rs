@@ -2336,7 +2336,7 @@ fn merge_files(partitions: usize) -> usize { (512 / partitions.max(1)).clamp(4, 
 fn merge_fan_in(memory: usize, partitions: usize) -> usize { (memory / partitions.max(1) / (8 << 20)).clamp(4, 64) }
 
 /// `ctx` with the spill disk of the sorts that feed a window (their merges read `merge_fan_in` runs at once) in place of
-/// the lake's; the pool, the caches and the stores as they are. `held::HeldInExec` runs its input on it. The disk is made
+/// the lake's; the pool, the caches and the stores as they are. `held::HeldInExec` and `windows_by_batch` run their input on it. The disk is made
 /// once for the process for each fan-in, as its spill folder is, which the node's memory for queries gives
 /// (`env::NodeMemory`); spills off, a disk that can't be made, or a platform with no disk (a page's, whose spills are its
 /// lake's own file: `Scratch::disk`) leave `ctx` as it is.
