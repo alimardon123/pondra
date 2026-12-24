@@ -470,7 +470,6 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod workspace;
 mod slides; // (an aggregate over a frame whose first row moves, for those that can't take a row back)
 mod pairs; // (corr, covar_samp, regr_slope and kin, right for values far from 0 and over such a frame)
-mod powers; // (what a skewness and a kurtosis are worked out of)
 mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
 mod ranks; // (row_number, rank and dense_rank as bigints, ntile as an integer)
 

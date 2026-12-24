@@ -2,7 +2,7 @@
 //! over a window's frame whose first row moves. DataFusion's `corr` in a GROUP BY subtracts plain sums of squares, which cancels every
 //! digit of values far from 0 (0.0002 for a correlation of 0.11 with a time in seconds since 1970), and over a moving frame a row is
 //! taken back out of rounded sums, where what a large value left behind stayed in every later answer, a correlation of 2 or NaN. Here
-//! the sums are of distances from the averages (`Pairs`), and nothing is taken back (`slides::Frame`). The answers are Postgres's at
+//! the sums are taken past the first pair (`Pairs`), and nothing is taken back (`slides::Frame`). The answers are Postgres's at
 //! every edge: 1 for the `regr_r2` of a `y` that is one value, NaN for the `corr` of values with a NaN.
 use crate::slides::{Frame, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array};
@@ -68,9 +68,9 @@ impl AggregateUDFImpl for Paired {
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
 }
 
-/// Over some pairs: how many they are, the first of them (`x0`, `y0`), the averages of `x` and `y` past it, and the sums of the squares
-/// and of the product of their distances from the averages. (Welford's updates: a column of one value has 0 for its squares, exactly.
-/// An average of times in seconds since 1970 is rounded in its 7th decimal; past the first of them it is not.)
+/// Over some pairs: how many they are, the first of them (`x0`, `y0`), and the sums of `x`, `y`, their squares and their product, all
+/// of them past the first: a time in seconds since 1970, squared, has no digit left for what tells two of them apart. (As the first is
+/// one of them, taking `x * x / n` off `xx` leaves at least one part in `n + 1` of it, and nothing where all are one value.)
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Pairs {
     n: f64,
@@ -120,53 +120,57 @@ impl Tally for Pairs {
     }
 
     fn put(&mut self, (y, x): (f64, f64)) {
-        // (an infinity has no distance from an average: NaN in every sum it is part of)
-        let [y, x] = [y, x].map(|v| if v.is_finite() { v } else { f64::NAN });
         if self.n == 0.0 {
             (self.x0, self.y0) = (x, y);
         }
         let (x, y) = (x - self.x0, y - self.y0);
         self.n += 1.0;
-        let (dx, dy) = (x - self.x, y - self.y);
-        self.x += dx / self.n;
-        self.y += dy / self.n;
-        self.xx += dx * (x - self.x);
-        self.yy += dy * (y - self.y);
-        self.xy += dx * (y - self.y);
+        self.x += x;
+        self.y += y;
+        self.xx += x * x;
+        self.yy += y * y;
+        self.xy += x * y;
     }
 
     fn merge(&mut self, o: &Pairs) {
-        if self.n == 0.0 || o.n == 0.0 {
-            if self.n == 0.0 {
-                *self = *o;
-            }
-            return;
+        if self.n == 0.0 {
+            *self = *o;
+        } else if o.n > 0.0 {
+            // (`o`'s sums as they are past this one's first pair)
+            let (dx, dy) = (o.x0 - self.x0, o.y0 - self.y0);
+            self.n += o.n;
+            self.x += o.x + o.n * dx;
+            self.y += o.y + o.n * dy;
+            self.xx += o.xx + dx * (2.0 * o.x + o.n * dx);
+            self.yy += o.yy + dy * (2.0 * o.y + o.n * dy);
+            self.xy += o.xy + dx * o.y + dy * (o.x + o.n * dx);
         }
-        let n = self.n + o.n;
-        let (dx, dy, w) = (o.x0 - self.x0 + (o.x - self.x), o.y0 - self.y0 + (o.y - self.y), self.n * o.n / n);
-        self.xx += o.xx + dx * dx * w;
-        self.yy += o.yy + dy * dy * w;
-        self.xy += o.xy + dx * dy * w;
-        self.x += dx * o.n / n;
-        self.y += dy * o.n / n;
-        self.n = n;
     }
 
     fn answer(&self, of: Of) -> Option<f64> {
-        let slope = || (self.xx != 0.0).then(|| self.xy / self.xx);
+        let n = self.n;
+        // (an infinity has no distance from an average, nor have squares past a DOUBLE a sum: NaN in all they are part of)
+        let finite = |v: f64| if v.is_finite() { v } else { f64::NAN };
+        let (x, y) = (finite(self.x), finite(self.y));
+        let spread = |squares: f64, sum: f64| match finite(squares - sum * sum / n) {
+            rounded if rounded < 0.0 => 0.0,
+            spread => spread,
+        };
+        let (xx, yy, xy) = (spread(self.xx, x), spread(self.yy, y), self.xy - x * y / n);
+        let slope = || (xx != 0.0).then(|| xy / xx);
         match of {
-            _ if self.n == 0.0 => None,
-            Of::Corr => (self.xx != 0.0 && self.yy != 0.0).then(|| (self.xy / self.xx.sqrt() / self.yy.sqrt()).clamp(-1.0, 1.0)),
-            Of::CovarSamp => (self.n > 1.0).then(|| self.xy / (self.n - 1.0)),
-            Of::CovarPop => Some(self.xy / self.n),
+            _ if n == 0.0 => None,
+            Of::Corr => (xx != 0.0 && yy != 0.0).then(|| (xy / xx.sqrt() / yy.sqrt()).clamp(-1.0, 1.0)),
+            Of::CovarSamp => (n > 1.0).then(|| xy / (n - 1.0)),
+            Of::CovarPop => Some(xy / n),
             Of::Slope => slope(),
-            Of::Intercept => slope().map(|slope| self.y0 + self.y - slope * (self.x0 + self.x)),
-            Of::R2 if self.xx == 0.0 => None,
-            Of::R2 if self.yy == 0.0 => Some(1.0),
-            Of::R2 => Some((self.xy / self.xx) * (self.xy / self.yy)),
-            Of::Sxx => Some(self.xx),
-            Of::Syy => Some(self.yy),
-            Of::Sxy => Some(self.xy),
+            Of::Intercept => slope().map(|slope| self.y0 + y / n - slope * (self.x0 + x / n)),
+            Of::R2 if xx == 0.0 => None,
+            Of::R2 if yy == 0.0 => Some(1.0),
+            Of::R2 => Some((xy / xx) * (xy / yy)),
+            Of::Sxx => Some(xx),
+            Of::Syy => Some(yy),
+            Of::Sxy => Some(xy),
         }
     }
 }
@@ -278,11 +282,11 @@ mod tests {
                     let mean = |of: fn(&(f64, f64)) -> f64| if pairs.iter().all(|p| of(p) == of(&pairs[0])) { of(&pairs[0]) } else { pairs.iter().map(of).sum::<f64>() / n };
                     let mut p = Pairs { n, ..Pairs::default() };
                     if n > 0.0 {
-                        (p.y, p.x) = (mean(|p| p.0), mean(|p| p.1));
+                        (p.y0, p.x0) = (mean(|p| p.0), mean(|p| p.1)); // (past the averages: the sums of their distances)
                         for (y, x) in &pairs {
-                            p.xx += (x - p.x) * (x - p.x);
-                            p.yy += (y - p.y) * (y - p.y);
-                            p.xy += (x - p.x) * (y - p.y);
+                            p.xx += (x - p.x0) * (x - p.x0);
+                            p.yy += (y - p.y0) * (y - p.y0);
+                            p.xy += (x - p.x0) * (y - p.y0);
                         }
                     }
                     let ScalarValue::Float64(got) = frame.evaluate().unwrap() else { panic!("a DOUBLE") };

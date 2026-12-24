@@ -118,7 +118,6 @@ apart engine
 app engine
 asof engine
 correlated engine
-powers engine
 pushed engine
 sifted engine
 outer_rows engine
