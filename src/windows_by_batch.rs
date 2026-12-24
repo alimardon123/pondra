@@ -226,10 +226,11 @@ impl ExecutionPlan for ByBatchExec {
     fn metrics(&self) -> Option<MetricsSet> { Some(self.metrics.clone_inner()) }
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let input = self.win.input().execute(p, Arc::clone(&ctx))?;
         let pool = Arc::clone(ctx.memory_pool());
         let holds = self.kinds.iter().any(|k| matches!(k, Kind::Shift { .. } | Kind::Framed(_)));
         let reservation = holds.then(|| MemoryConsumer::new(format!("WindowsByBatch[{p}]")).with_can_spill(true).register(&pool));
+        // (one that holds rows needs room beside the sort below it: `store::window_sorts`)
+        let input = self.win.input().execute(p, if holds { crate::store::window_sorts(ctx) } else { ctx })?;
         let window = self.win.window_expr();
         let ties = self.kinds.iter().any(Kind::ties);
         let order: Vec<Arc<dyn PhysicalExpr>> = if ties { window[0].order_by().iter().map(|s| Arc::clone(&s.expr)).collect() } else { vec![] };
