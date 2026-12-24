@@ -632,6 +632,10 @@ impl Col {
 
     /// Its Arrow type as SQL reads it: `sql_type`, else its files' (`dtype`).
     pub fn sql_type(&self) -> &str { self.sql_type.as_deref().unwrap_or(&self.dtype) }
+
+    /// Its DEFAULT as a listing shows it: an identity column's is its sequence, and Postgres's catalog keeps none for it, but
+    /// a serial's.
+    pub fn shown_default(&self) -> Option<&String> { self.default.as_ref().filter(|_| self.identity.as_ref().is_none_or(|i| i.serial)) }
 }
 
 /// A table's columns as its entry keeps them in memory (redesign 1b, piece 6b): the list (`Stored`), the one shape the

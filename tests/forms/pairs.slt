@@ -1,0 +1,111 @@
+# corr, covar and regr in groups, over a table and over windows: Postgres 16's answers, for values far from 0, one value alone, a NaN and an infinity.
+statement ok
+CREATE TABLE prs AS SELECT v AS id, v % 3 AS g, (1700000000 + v * 60)::float8 AS x, CASE WHEN v % 13 = 0 THEN NULL ELSE v * v % 17 END::float8 AS y FROM generate_series(1, 60) t(v)
+
+query IRRRRR
+SELECT g, corr(y, x), round(covar_samp(y, x), 9), round(covar_pop(y, x), 9), regr_r2(y, x), regr_slope(y, x) FROM prs GROUP BY g ORDER BY g
+----
+0 -0.101319212952 -640 -606.315789474 0.010265582913 -0.000540012434
+1 0.074074458272 458.235294118 432.777777778 0.005487025368 0.000415772675
+2 0.265016908066 1613.157894737 1528.254847645 0.070233961561 0.001352484335
+
+query RRTTTI
+SELECT corr(y, x), corr(x, y), round(regr_sxx(y, x)::numeric, 3), round(regr_syy(y, x)::numeric, 3), round(regr_sxy(y, x)::numeric, 3), regr_count(y, x) FROM prs
+----
+0.075040192616 0.075040192616 61678285.714 1758.839 24715.714 56
+
+query IRRR
+SELECT g, corr(y, x) FILTER (WHERE id > 20), corr(y, id), regr_slope(y, id) FROM prs GROUP BY ROLLUP (g) ORDER BY g NULLS LAST
+----
+0 -0.474215582675 -0.101319212952 -0.03240074607
+1 0.381242350461 0.074074458272 0.024946360521
+2 0.265237152043 0.265016908066 0.081149060101
+NULL 0.001612669372 0.075040192616 0.024043191862
+
+query IRR
+SELECT DISTINCT g, corr(y, x) OVER (PARTITION BY g), regr_r2(y, x) OVER (PARTITION BY g) FROM prs ORDER BY g
+----
+0 -0.101319212952 0.010265582913
+1 0.074074458272 0.005487025368
+2 0.265016908066 0.070233961561
+
+query IRR
+SELECT id, corr(y, x) OVER (ORDER BY id), regr_r2(y, x) OVER (ORDER BY id) FROM prs WHERE id < 9 ORDER BY id
+----
+1 NULL NULL
+2 1 1
+3 0.989743318611 0.979591836735
+4 0.984374038698 0.968992248062
+5 0.723339349297 0.523219814241
+6 0.230160022172 0.052973635806
+7 0.477032326395 0.227559840426
+8 0.550110033011 0.302621048419
+
+query RRRTR
+SELECT regr_r2(y, x), regr_slope(y, x), regr_intercept(y, x), corr(y, x), regr_sxy(y, x) FROM (VALUES (2.0::float8, 1.0::float8), (2, 2), (2, 3)) t(y, x)
+----
+1 0 2 NULL 0
+
+query TTTTR
+SELECT regr_r2(y, x), regr_slope(y, x), regr_intercept(y, x), corr(y, x), regr_sxy(y, x) FROM (VALUES (2.0::float8, 1.0::float8), (3, 1), (4, 1)) t(y, x)
+----
+NULL NULL NULL NULL 0
+
+query TTTRRT
+SELECT regr_r2(y, x), regr_slope(y, x), corr(y, x), regr_sxx(y, x), covar_pop(y, x), covar_samp(y, x) FROM (VALUES (2.0::float8, 1.0::float8)) t(y, x)
+----
+NULL NULL NULL 0 0 NULL
+
+query RRRRRR
+SELECT regr_r2(y, x), regr_slope(y, x), corr(y, x), regr_sxx(y, x), covar_pop(y, x), covar_samp(y, x) FROM (VALUES (2.0::float8, 'nan'::float8), (3, 1), (4, 1)) t(y, x)
+----
+NaN NaN NaN NaN NaN NaN
+
+query RRRRRR
+SELECT regr_r2(y, x), regr_slope(y, x), corr(y, x), regr_sxx(y, x), covar_pop(y, x), covar_samp(y, x) FROM (VALUES (2.0::float8, 'inf'::float8), (3, 1), (4, 1)) t(y, x)
+----
+NaN NaN NaN NaN NaN NaN
+
+query RRR
+SELECT corr(y, x), covar_pop(y, x), regr_sxy(y, x) FROM (VALUES (0::float8, 0::float8), (1e155, 1e155), (-1e155, -1e155)) t(y, x)
+----
+NaN NaN NaN
+
+query TTT
+SELECT corr(y, x), covar_pop(y, x), regr_sxx(y, x) FROM prs WHERE id < 0
+----
+NULL NULL NULL
+
+statement ok
+DROP TABLE prs
+
+# DuckDB's skewness and kurtosis: values far from 0 have the answers of the same values near it, one value alone has none
+statement ok
+CREATE TABLE skw AS SELECT v AS id, v % 3 AS g, (1700000000 + v * v % 97)::DOUBLE AS x, 0.1::DOUBLE AS same FROM generate_series(1, 60) t(v)
+
+query IRRR
+SELECT g, round(skewness(x), 6), round(kurtosis(x), 6), round(kurtosis_pop(x), 6) FROM skw GROUP BY g ORDER BY g
+----
+0 0.269538 -1.107825 -1.135325
+1 -0.228156 -1.561934 -1.483589
+2 -0.325109 -1.275979 -1.264285
+
+query RRRRRR
+SELECT round(skewness(x), 6), round(kurtosis(x), 6), round(kurtosis_pop(x), 6), skewness(same), kurtosis(same), kurtosis_pop(same) FROM skw
+----
+-0.094583 -1.358754 -1.346496 NULL NULL NULL
+
+query IRRR
+SELECT id, round(skewness(x) OVER w, 6), round(kurtosis(x) OVER w, 6), round(kurtosis_pop(x) OVER w, 6) FROM skw WHERE id < 12 WINDOW w AS (ORDER BY id ROWS 4 PRECEDING) ORDER BY id
+----
+1 NULL NULL NULL
+2 NULL NULL -2
+3 0.722109 NULL -1.5
+4 0.709296 -0.591671 -1.278889
+5 0.699589 -0.64234 -1.160585
+6 0.53692 -0.875179 -1.218795
+7 0.434201 -0.988691 -1.247173
+8 0.363978 -1.051942 -1.262986
+9 0.313098 -1.090634 -1.272659
+10 -0.61171 0.331651 -0.917087
+11 -0.282865 -1.29164 -1.32291

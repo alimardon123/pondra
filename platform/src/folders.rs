@@ -3,6 +3,7 @@
 //! a folder refuses and its turns among the processes that share it), and the folder a lake in memory spills to past its
 //! budget (`spill`, read a piece at a time). A page has no folder: it installs neither, and the floors refuse a folder by name.
 use crate::buckets::{Store, PIECE};
+use anyhow::Context;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use object_store::local::LocalFileSystem;
@@ -11,16 +12,31 @@ use object_store::{GetResultPayload, ObjectStore, ObjectStoreExt, PutMode, PutOp
 use std::ops::Range;
 use std::sync::Arc;
 
-/// A folder's store, made if it isn't there.
-pub fn folder(url: &str) -> anyhow::Result<(String, Store)> {
-    // (a folder made here is its user's alone: other users would read its catalog and keys; one already there keeps its permissions)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(url)?;
+/// Makes a lake's folder where there is none, its user's alone: other users would read its catalog and keys. One already there
+/// keeps its permissions. The one maker of a lake's folder, whatever opens it (a client that made its own left it open to
+/// every user of the machine). A server's address (`localhost:8080`) is refused: it was made a new lake, empty, which then
+/// knew none of the server's tables.
+pub fn make(dir: &str) -> anyhow::Result<()> {
+    let at = std::path::Path::new(dir);
+    if let Some(name) = at.file_name().and_then(|n| n.to_str()).filter(|n| address(n) && !at.exists()) {
+        return Err(pondra_base::codes::coded("22023", format!("{name} is a server's address, and no folder here has that name: connect to http://{name} (for a new lake in a folder named so, make the folder first)")));
     }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(url)?;
+    let mut made = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+    made.recursive(true).create(dir).with_context(|| format!("no folder {dir}"))
+}
+
+/// Is `name` a server's address: `localhost` or a host with a dot in it, then a port (`localhost:8080`, `10.0.0.5:8080`)? Not a
+/// time (`12:30`), nor a name of one's own (`run:1`).
+fn address(name: &str) -> bool {
+    let host = |h: &str| h == "localhost" || (h.contains('.') && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'));
+    name.split_once(':').is_some_and(|(h, port)| host(h) && port.parse::<u16>().is_ok())
+}
+
+/// A folder's store, made if it isn't there (`make`).
+pub fn folder(url: &str) -> anyhow::Result<(String, Store)> {
+    make(url)?;
     let dir = std::fs::canonicalize(url)?.to_string_lossy().trim_start_matches(r"\\?\").to_string(); // (Windows verbatim prefix)
     // (`Local`: SlateDB's collector advances its manifest and compactions boundary files with conditional
     // overwrites, and a folder that refuses them never deletes those files. The soak of one local lake
@@ -171,3 +187,38 @@ fn pieces(file: std::fs::File, range: Range<u64>) -> BoxStream<'static, object_s
 
 /// A spilled file's read that failed.
 fn read_failed(e: std::io::Error) -> object_store::Error { object_store::Error::Generic { store: "memory", source: format!("reading a lake's file spilled to disk: {e}").into() } }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_new_lake_s_folder_is_its_user_s_alone() {
+        let at = std::env::temp_dir().join(format!("pondra-made-{}", std::process::id()));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let named = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        folder(&named(&at.join("a/lake"))).unwrap();
+        assert_eq!((mode(&at.join("a")), mode(&at.join("a/lake"))), (0o700, 0o700));
+        // (one already there keeps its permissions)
+        std::fs::set_permissions(at.join("a"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        make(&named(&at.join("a"))).unwrap();
+        assert_eq!(mode(&at.join("a")), 0o755);
+        // (a server's address is no new lake's name, but a folder there already has the name it has)
+        let e = make(&named(&at.join("localhost:8080"))).unwrap_err().to_string();
+        assert!(e.contains("http://localhost:8080") && !at.join("localhost:8080").exists(), "{e}");
+        std::fs::create_dir(at.join("localhost:8080")).unwrap();
+        make(&named(&at.join("localhost:8080"))).unwrap();
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn a_host_and_its_port_is_an_address() {
+        for name in ["localhost:8080", "10.0.0.5:8080", "db-1.example.org:80"] {
+            assert!(address(name), "{name}");
+        }
+        for name in ["lake", "12:30", "backup-2026-12-24T12:30", "run:1", "a b.c:80", "localhost:", "localhost:99999", ":8080"] {
+            assert!(!address(name), "{name}");
+        }
+    }
+}

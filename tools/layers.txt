@@ -286,7 +286,9 @@ checked engine
 first_rows engine
 packed_sort engine
 window_frames engine
+first_values engine
 windows_by_batch engine
+windows_whole engine
 moment_format engine
 moment_text engine
 decimal_sums engine

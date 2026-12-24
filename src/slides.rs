@@ -8,7 +8,6 @@
 //! that row and all after it. So a row leaves by moving one number, and an answer folds the few rows before the next state kept, that
 //! state, and the later rows' own, however long the frame is. The states are merged in the rows' order, which string_agg and any_value
 //! go by.
-use crate::pairs;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
@@ -47,10 +46,6 @@ struct Slides(AggregateUDF);
 
 impl AggregateUDFImpl for Slides {
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let doubles = !args.is_distinct && args.expr_fields.iter().all(|f| f.data_type() == &DataType::Float64);
-        if let Some(of) = pairs::Of::named(self.name()).filter(|_| doubles) {
-            return Ok(Box::new(pairs::Frame::new(of)));
-        }
         let fold = Fold::of(&self.0, &args);
         let own = self.0.create_sliding_accumulator(args)?;
         if own.supports_retract_batch() {
@@ -235,35 +230,45 @@ impl Accumulator for Folded {
     fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
 }
 
-/// Sums over some rows that can be joined to those over others.
-pub(crate) trait Tally: Copy + Default {
-    type Row: Copy;
+/// Sums over some rows that can be joined to those over others, and what a DOUBLE is worked out of them (`Of`).
+pub(crate) trait Tally: Copy + Default + std::fmt::Debug + Send + Sync + 'static {
+    type Row: Copy + std::fmt::Debug + Send + Sync;
+    type Of: Copy + std::fmt::Debug + Send + Sync;
+    /// The arguments' rows: None for one that counts for nothing (a NULL).
+    fn rows(values: &[ArrayRef]) -> impl Iterator<Item = Option<Self::Row>> + '_;
     fn put(&mut self, row: Self::Row);
     fn merge(&mut self, others: &Self);
+    fn answer(&self, of: Self::Of) -> Option<f64>;
 }
 
 /// The sums over a frame whose first row moves, in two halves, as `Folded` keeps its states: the later rows are added up as they
 /// arrive. When the first half runs out, the later rows become it, each one's sums taken with all that come after it: so a row leaves
 /// by dropping its own, and nothing is taken back out of a rounded sum.
-#[derive(Debug, Default)]
-pub(crate) struct Halves<S: Tally> {
+#[derive(Debug)]
+pub(crate) struct Frame<S: Tally> {
+    of: S::Of,
     first: Vec<S>, // the least row last
     later: Vec<Option<S::Row>>,
     sums: S, // over `later`
 }
 
-impl<S: Tally> Halves<S> {
-    /// The next row of the frame: None adds nothing, and leaves in its turn.
-    pub(crate) fn put(&mut self, row: Option<S::Row>) {
-        self.later.push(row);
-        if let Some(row) = row {
-            self.sums.put(row);
+impl<S: Tally> Frame<S> {
+    pub(crate) fn new(of: S::Of) -> Self { Frame { of, first: vec![], later: vec![], sums: S::default() } }
+}
+
+impl<S: Tally> Accumulator for Frame<S> {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for row in S::rows(values) {
+            self.later.push(row);
+            if let Some(row) = row {
+                self.sums.put(row);
+            }
         }
+        Ok(())
     }
 
-    /// The frame's first `rows` leave.
-    pub(crate) fn leave(&mut self, rows: usize) -> Result<()> {
-        for _ in 0..rows {
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for _ in 0..rows_of(values) {
             if self.first.is_empty() {
                 self.sums = S::default();
                 let mut after = S::default();
@@ -281,15 +286,20 @@ impl<S: Tally> Halves<S> {
         Ok(())
     }
 
-    /// The sums over the whole frame.
-    pub(crate) fn all(&self) -> S {
+    fn evaluate(&mut self) -> Result<ScalarValue> {
         let mut all = self.first.last().copied().unwrap_or_default();
         all.merge(&self.sums);
-        all
+        Ok(ScalarValue::Float64(all.answer(self.of)))
     }
 
-    /// The bytes held.
-    pub(crate) fn size(&self) -> usize { self.first.capacity() * size_of::<S>() + self.later.capacity() * size_of::<Option<S::Row>>() }
+    fn supports_retract_batch(&self) -> bool { true }
+
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.first.capacity() * size_of::<S>() + self.later.capacity() * size_of::<Option<S::Row>>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
+    fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
 }
 
 fn rows_of(columns: &[ArrayRef]) -> usize { columns.first().map_or(0, |c| c.len()) }
