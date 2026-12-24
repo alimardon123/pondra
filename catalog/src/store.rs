@@ -3655,23 +3655,26 @@ impl Lake {
     }
 
     /// Write an object only if it does not exist yet: data is never overwritten.
-    pub async fn put(&self, path: &str, bytes: impl Into<Bytes>) -> Result<()> {
+    pub async fn put(&self, path: &str, bytes: impl Into<object_store::PutPayload>) -> Result<()> {
         if self.cat.frozen.load(Relaxed) {
             return Err(crate::frozen::refused(Some(&self.url))); // (a backup's objects are its runs': ADR-070)
         }
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
-        let bytes: Bytes = bytes.into(); // (a `Vec` or `Bytes` as it is: a page's 232 MB file was held twice while it was put)
+        // (a `Vec` or `Bytes` as it is, or in the pieces it was made in: a page's 232 MB file was held twice while it was put)
+        let bytes: object_store::PutPayload = bytes.into();
         let at = self.user_file(path).await;
-        let put = self.store.put_opts(&at, bytes.clone().into(), opts).await;
+        let put = self.store.put_opts(&at, bytes.clone(), opts).await;
         // (a user's file whose create landed, its answer lost: the same bytes there are this save, not another's)
         if let Err(object_store::Error::AlreadyExists { .. }) = put {
-            if replaceable(path) && self.landed(&at, &bytes).await.is_some() {
+            if replaceable(path) && self.landed(&at, &bytes.clone().into()).await.is_some() {
                 return Ok(());
             }
         }
         put?;
-        if let (Some(disk), false) = (&self.disk, published(path) || replaceable(path)) {
-            disk.put(path, &bytes); // what a node writes, it keeps
+        // (what a node writes, it keeps)
+        if let Some(mut file) = self.disk.as_ref().filter(|_| !published(path) && !replaceable(path)).and_then(|d| d.writer(path)) {
+            bytes.iter().for_each(|b| file.write(b));
+            file.done();
         }
         Ok(())
     }

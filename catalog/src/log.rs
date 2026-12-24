@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures::future::Either;
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
+use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use datafusion::arrow::ipc::{reader::{StreamDecoder, StreamReader}, CompressionType};
 use datafusion::arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
@@ -1043,11 +1043,11 @@ fn logged(b: &RecordBatch, small: bool) -> Result<RecordBatch> {
 
 /// Each part's rows as the log holds them (`logged`, then `encode_ipc`; no bytes for no rows), and their count in the part. Past a
 /// slice of values on a thread that may block, so what is worked out beside it goes on (`pack_seeded`).
-async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Part, Vec<u8>)>> {
+async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Part, Pieces)>> {
     let values: usize = parts.iter().map(|(_, b)| crate::answer::size(b)).fold(0, usize::saturating_add);
     let encode = move || {
         let one = |(part, b): (Part, RecordBatch)| {
-            let bytes = if b.num_rows() > 0 { encode_ipc(&[logged(&b, small)?])? } else { vec![] };
+            let bytes = if b.num_rows() > 0 { encode_pieces(&[logged(&b, small)?], slices_of, CompressionType::ZSTD)? } else { Pieces::default() };
             Ok((Part { rows: b.num_rows() as u64, ..part }, bytes))
         };
         crate::machine::own_work(values, || parts.into_iter().map(one).collect())
@@ -1090,21 +1090,18 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
     let small = crate::format::at_packed(&lake.cat).await; // (once: the lake's format is read before both encodes below)
     let (appended, made) = tokio::try_join!(encoded(appended, small), derived(lake, &by_table, &by))?;
     let made = encoded(made.into_iter().map(|(table, batch)| (part(&table, None, None, None), batch)).collect(), small).await?;
-    let (mut data, mut parts) = (vec![], vec![]);
+    let (mut data, mut parts) = (Pieces::default(), vec![]);
     for (part, bytes) in appended.into_iter().chain(made) {
         parts.push(Part { off: data.len() as u64, len: bytes.len() as u64, ..part });
-        match data.is_empty() {
-            true => data = bytes,
-            false => data.extend(bytes),
-        }
+        data.append(bytes);
     }
     let mut f = Flush { parts, packed, ..Default::default() };
     if data.len() > inline_bytes(lake) {
         f.path = format!("log/{}-{:015}.seg", uuid::Uuid::new_v4().simple(), now_ms()); // (a random first part: every node's flushes spread over the key range, C5; the catalog holds each path)
-        lake.put(&f.path, data).await?;
+        lake.put(&f.path, data.into_iter().collect::<object_store::PutPayload>()).await?;
         maybe_crash("after_seg_put", &lake.node);
     } else {
-        f.data = data.into();
+        f.data = data.whole().into();
     }
     Ok(f)
 }
@@ -2241,9 +2238,7 @@ fn stamp_file(d: &mut DataFile, seg: u64, ms: u64) {
 /// 7.8–9.0 s in slices, with the same log bytes). The slices' messages go in order, so the stream reads
 /// as if the batch were written whole, in as many batches as slices: a reader takes them all (`constraints::decode`),
 /// and a logged batch's row ids, one first id for the stream (`sys::compact`), run on across them (`decode_part`).
-pub fn encode_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    encode_sliced(batches, |values| (values / SLICE).clamp(1, slices_here()))
-}
+pub fn encode_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> { encode_sliced(batches, slices_of) }
 
 /// ZSTD's level, a data file's too: TPC-H's rows are written a quarter faster than at Arrow's own, 3, in 1 to 4% more bytes, and
 /// a logged batch lives until its rows are in files.
@@ -2262,6 +2257,59 @@ fn slices_here() -> usize {
     crate::store::partitions_of(crate::store::memory_limit())
 }
 
+/// How many slices a batch of this many bytes of values is cut into on this machine.
+fn slices_of(values: usize) -> usize { (values / SLICE).clamp(1, slices_here()) }
+
+/// Bytes in the pieces they were made in, in order: a big one is kept as it is and small ones are put together, so what is written
+/// from them (a log object, `pack_as`) is never held a second time as one run of bytes (ADR-117).
+#[derive(Default)]
+struct Pieces {
+    done: Vec<Bytes>,
+    last: Vec<u8>, // (still added to: after `done`)
+}
+
+impl Pieces {
+    /// The least a piece of its own holds.
+    const OWN: usize = 1 << 20;
+
+    fn len(&self) -> usize { self.done.iter().map(Bytes::len).sum::<usize>() + self.last.len() }
+
+    fn push(&mut self, bytes: Bytes) {
+        if bytes.len() < Self::OWN {
+            return self.last.extend_from_slice(&bytes);
+        }
+        self.end_last();
+        self.done.push(bytes);
+    }
+
+    fn append(&mut self, more: Pieces) { more.into_iter().for_each(|b| self.push(b)); }
+
+    fn end_last(&mut self) {
+        if !self.last.is_empty() {
+            self.done.push(std::mem::take(&mut self.last).into());
+        }
+    }
+
+    /// One run of bytes: copied only where there are several pieces, each let go as it is.
+    fn whole(self) -> Vec<u8> {
+        if self.done.is_empty() {
+            return self.last;
+        }
+        let mut all = Vec::with_capacity(self.len());
+        self.into_iter().for_each(|b| all.extend_from_slice(&b));
+        all
+    }
+}
+
+impl IntoIterator for Pieces {
+    type Item = Bytes;
+    type IntoIter = std::vec::IntoIter<Bytes>;
+    fn into_iter(mut self) -> Self::IntoIter {
+        self.end_last();
+        self.done.into_iter()
+    }
+}
+
 /// The batches as one Arrow IPC stream, each cut into `slices(values)` row slices, where `values` is the batch's bytes
 /// of values. One path for every batch, as StreamWriter does inside (the schema message, then each batch's dictionary
 /// messages and batch message, then the end-of-stream marker), so one slice writes StreamWriter's bytes. A batch's
@@ -2269,17 +2317,17 @@ fn slices_here() -> usize {
 /// messages are appended in row order. A schema with a dictionary column is never cut: each slice would carry its own
 /// dictionaries, which a reader takes as replacements of the first.
 pub fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
-    encode_as(batches, slices, CompressionType::ZSTD)
+    Ok(encode_pieces(batches, slices, CompressionType::ZSTD)?.whole())
 }
 
 /// `encode_ipc`, compressed by LZ4: what a shuffle's pieces are sent and kept as (`spill.rs`). They live for one query,
 /// and LZ4 writes them about 2 times as fast as ZSTD and reads them 3 times as fast, at about 1.6 times the bytes
 /// (TPC-DS web_sales' keys and sums, 12-06). On 3 nodes of 2 cores, TPC-DS SF10's shuffles went 5 to 27% faster.
 pub fn encode_piece(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    encode_as(batches, |values| (values / SLICE).clamp(1, slices_here()), CompressionType::LZ4_FRAME)
+    Ok(encode_pieces(batches, slices_of, CompressionType::LZ4_FRAME)?.whole())
 }
 
-fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: CompressionType) -> Result<Vec<u8>> {
+fn encode_pieces(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: CompressionType) -> Result<Pieces> {
     let values: usize = batches.iter().map(crate::answer::size).fold(0, usize::saturating_add);
     // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
     // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
@@ -2292,15 +2340,15 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     let generator = IpcDataGenerator {};
     let mut tracker = DictionaryTracker::new(false);
     let mut ctx = IpcWriteContext::default();
-    let mut buf = vec![];
-    write_message(&mut buf, generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &opts), &opts)?;
+    let mut buf = Pieces::default();
+    add_message(&mut buf, generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &opts), &opts)?;
     for b in batches {
         let b = crate::answer::compact(b.clone());
         let n = if dictionaries { 1 } else { slices(crate::answer::size(&b)).min(b.num_rows()) };
         if n <= 1 {
             let (dicts, batch) = generator.encode(&b, &mut tracker, &opts, &mut ctx)?;
             for m in dicts.into_iter().chain(std::iter::once(batch)) {
-                write_message(&mut buf, m, &opts)?;
+                add_message(&mut buf, m, &opts)?;
             }
             continue;
         }
@@ -2317,25 +2365,32 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
                 .collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("a log slice's encoder panicked")))).collect::<Result<Vec<_>>>()
         })?;
-        for p in parts {
-            buf.extend_from_slice(&p);
-        }
+        parts.into_iter().for_each(|p| buf.append(p));
     }
     // The end-of-stream marker: the continuation marker, then a zero length (metadata V5, as the writer writes it).
-    buf.extend_from_slice(&[0xff; 4]);
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.last.extend_from_slice(&[0xff; 4]);
+    buf.last.extend_from_slice(&0u32.to_le_bytes());
     Ok(buf)
+}
+
+/// A message's header (which says its body's length), then its body, padded as the encoder left it: `write_message`'s bytes, the
+/// body not copied where it is a piece of its own.
+fn add_message(to: &mut Pieces, mut message: EncodedData, opts: &IpcWriteOptions) -> Result<()> {
+    let body = std::mem::take(&mut message.arrow_data);
+    write_message(&mut to.last, message, opts)?;
+    to.push(body.into());
+    Ok(())
 }
 
 /// One slice's messages: its dictionaries (none for a schema without them), then its batch, with a dictionary tracker
 /// and a codec context of its own.
-fn encode_slice(part: &RecordBatch, opts: &IpcWriteOptions) -> Result<Vec<u8>> {
+fn encode_slice(part: &RecordBatch, opts: &IpcWriteOptions) -> Result<Pieces> {
     let mut tracker = DictionaryTracker::new(false);
     let mut ctx = IpcWriteContext::default();
     let (dicts, batch) = IpcDataGenerator {}.encode(part, &mut tracker, opts, &mut ctx)?;
-    let mut out = vec![];
+    let mut out = Pieces::default();
     for m in dicts.into_iter().chain(std::iter::once(batch)) {
-        write_message(&mut out, m, opts)?;
+        add_message(&mut out, m, opts)?;
     }
     Ok(out)
 }
@@ -2677,7 +2732,7 @@ mod tests {
         for big in [SLICE as i64 / 8 + 1, 10] {
             let part = |t: &str| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default() };
             let given = [("a", of(big)), ("b", of(0)), ("a", of(1))];
-            let made = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect(), false).await.unwrap();
+            let made: Vec<(Part, Vec<u8>)> = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect(), false).await.unwrap().into_iter().map(|(p, b)| (p, b.whole())).collect();
             assert_eq!(made.len(), given.len());
             for ((part, bytes), (table, rows)) in made.iter().zip(&given) {
                 assert_eq!((part.table.as_str(), part.rows as usize, bytes.is_empty()), (*table, rows.num_rows(), rows.num_rows() == 0));
@@ -2702,15 +2757,15 @@ mod tests {
             Ok(datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?)
         };
         assert!(!crate::format::at_packed(&lake.cat).await, "a lake nobody stamped isn't at PACKED");
-        let plain = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?;
-        assert!(!has(plain[0].1.as_slice()), "as they were, before the format moves");
+        let plain = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?.remove(0).1.whole();
+        assert!(!has(&plain), "as they were, before the format moves");
         crate::format::set(&lake, crate::format::PACKED).await?;
-        let packed = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?;
-        assert!(has(packed[0].1.as_slice()), "the marks, once the lake is at PACKED");
+        let packed = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?.remove(0).1.whole();
+        assert!(has(&packed), "the marks, once the lake is at PACKED");
         let only = Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("price", DataType::Decimal128(15, 2), true)]);
-        for bytes in [&plain[0].1, &packed[0].1] {
-            assert_eq!(read(bytes.as_slice(), None)?, rows, "whole");
-            let some = read(bytes.as_slice(), Some(&only))?;
+        for bytes in [&plain, &packed] {
+            assert_eq!(read(bytes, None)?, rows, "whole");
+            let some = read(bytes, Some(&only))?;
             assert_eq!((some.num_columns(), some.column_by_name("k"), some.column_by_name("price")), (2, rows.column_by_name("k"), rows.column_by_name("price")), "two columns");
         }
         // (a stamped batch, packed, cut in four: each slice's row ids run on from the slices before)
@@ -2918,6 +2973,29 @@ mod tests {
             assert_eq!(decode(&ipc).unwrap().len(), batches.iter().map(|b| k.min(b.num_rows())).sum::<usize>(), "{k} slices: a batch a slice");
             assert_eq!(rows_in(&ipc), rows_in(&one), "{k} slices");
         }
+    }
+
+    /// A big batch's stream stays in the pieces it was compressed in, whole or cut in slices, and they are the stream's bytes in
+    /// order; small messages go together, however many they are (ADR-117).
+    #[test]
+    fn a_big_stream_stays_in_the_pieces_it_was_made_in() {
+        let mut x = 7i64;
+        let hard = Int64Array::from_iter_values((0..600_000).map(|_| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            x
+        })); // (numbers that don't compress: 4.8 MB)
+        let big = RecordBatch::try_from_iter([("k", Arc::new(hard) as ArrayRef)]).unwrap();
+        for k in [1, 4] {
+            let pieces = encode_pieces(std::slice::from_ref(&big), |_| k, CompressionType::ZSTD).unwrap();
+            assert_eq!(pieces.done.iter().filter(|b| b.len() >= Pieces::OWN).count(), k, "a body a slice, as it was compressed");
+            let len = pieces.len();
+            let bytes = pieces.whole();
+            assert!((len, rows_in(&bytes)) == (bytes.len(), big.clone()), "{k} slices");
+            assert!(k > 1 || bytes == stream_writer_ipc(std::slice::from_ref(&big)), "whole: StreamWriter's bytes");
+        }
+        let mut small = Pieces::default();
+        (0..100).for_each(|i| small.append(encode_pieces(&[big.slice(i, 1)], |_| 1, CompressionType::ZSTD).unwrap()));
+        assert_eq!(small.into_iter().count(), 1, "a flush of small appends is one run of bytes");
     }
 
     /// Nested columns cut into slices read back as the whole and take about its bytes: arrow-ipc writes a sliced list's,
