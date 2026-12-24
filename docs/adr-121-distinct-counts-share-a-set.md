@@ -35,6 +35,9 @@ groups of four filters, five of thirty) the tag takes 8. The set is a hashbrown 
 value and its group alone: that is what lets two counts share even where one's filter keeps a row in a hundred, and its own set
 would have been small.
 
+`hashbrown` is named in `Cargo.toml` for it, in the version DataFusion's own crates build already: the standard library's set
+can't add a filter's bit to an entry it holds, and its map would keep the bits apart from the group, 16 bytes a slot.
+
 ## Measured
 
 MEASURED
