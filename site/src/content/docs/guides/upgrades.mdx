@@ -82,6 +82,10 @@ time while it takes writes. What follows is what you may have to change.
   `2026-01-02 01:00:00`, where 0.33 dropped the time. A date plus days or months is still a `DATE`.
 - **Text written into a `BYTEA` column is read as Postgres reads it:** `'\x00ff'` is two bytes, where 0.33
   kept the text's six.
+- **A `BYTEA` cast to text, or joined to one, is Postgres's text of it**, `\x` and its hex, where 0.33 read
+  the bytes as UTF-8: `decode(file_read(path))` gives a file's text now. Make a kept view that casts bytes to
+  text again, since its old rows hold the old text.
+- **`map_extract` and `element_at` of a key the map lacks are `[]`**, as in DuckDB, where they were `[NULL]`.
 - **A string compared with a `jsonb` column is compared as JSON**, so `j = '{"b": 1, "a": 2}'` finds the
   row holding `{"a": 2, "b": 1}`.
 - **A `DOUBLE` that meets a `DECIMAL` is a `DOUBLE`**, and `avg` over a `DECIMAL` rounds its last place
