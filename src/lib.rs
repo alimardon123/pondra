@@ -205,6 +205,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
 mod window_frames; // (an aggregate over a frame of the rows around each, for `windows_by_batch`)
 mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)
@@ -472,6 +473,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod write_delta; // (the Delta part's writer of its tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod write_iceberg; // (the Iceberg part's writer of its tables and of own tables, on write_outside's rows and files)
 #[cfg(feature = "lake")] mod workspace;
+mod slides; // (an aggregate over a frame whose first row moves, for those that can't take a row back)
+mod pairs; // (corr, covar_samp, regr_slope and kin over such a frame)
 mod window_exclude; // (a window frame's EXCLUDE: the marker and the call it makes)
 mod ranks; // (row_number, rank and dense_rank as bigints, ntile as an integer)
 

@@ -1,0 +1,361 @@
+# Aggregates that can't take a row back (bool_or, bit_and, string_agg, any_value) over a frame whose first row moves: Postgres 16's answers.
+statement ok
+CREATE TABLE mf AS SELECT v AS id, v % 2 AS g, v / 3 AS k, CASE WHEN v % 7 = 0 THEN NULL ELSE v * 5 % 11 END AS x, CASE WHEN v % 5 = 0 THEN NULL ELSE v % 4 = 1 END AS y, 's' || v AS s FROM generate_series(1, 12) q(v)
+
+query ITTT
+SELECT id, bool_or(y) OVER w, bool_and(y) OVER w, every(y) OVER w FROM mf WINDOW w AS (ORDER BY id ROWS 2 PRECEDING) ORDER BY id
+----
+1 true true true
+2 true false false
+3 true false false
+4 false false false
+5 false false false
+6 false false false
+7 false false false
+8 false false false
+9 true false false
+10 true false false
+11 true false false
+12 false false false
+
+query IIII
+SELECT id, bit_or(x) OVER w, bit_and(x) OVER w, bit_xor(x) OVER w FROM mf WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+----
+1 5 4 1
+2 11 8 3
+3 7 0 2
+4 11 8 11
+5 7 0 7
+6 15 0 6
+7 3 1 2
+8 15 0 9
+9 1 0 1
+10 7 4 4
+11 1 0 1
+12 7 4 3
+
+query ITIT
+SELECT id, string_agg(s, ',') OVER w, any_value(x) OVER w, array_agg(x) OVER w FROM mf WINDOW w AS (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) ORDER BY id
+----
+1 s2,s3,s4 10 [10, 4, 9]
+2 s3,s4,s5 4 [4, 9, 3]
+3 s4,s5,s6 9 [9, 3, 8]
+4 s5,s6,s7 3 [3, 8, NULL]
+5 s6,s7,s8 8 [8, NULL, 7]
+6 s7,s8,s9 7 [NULL, 7, 1]
+7 s8,s9,s10 7 [7, 1, 6]
+8 s9,s10,s11 1 [1, 6, 0]
+9 s10,s11,s12 6 [6, 0, 5]
+10 s11,s12 0 [0, 5]
+11 s12 5 [5]
+12 NULL NULL NULL
+
+query ITT
+SELECT id, string_agg(s, '') FILTER (WHERE x > 4) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), bool_or(y) FILTER (WHERE x > 4) OVER (PARTITION BY g ORDER BY id DESC ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) FROM mf ORDER BY id
+----
+1 s1 true
+2 s2s4s6s8s10s12 false
+3 NULL NULL
+4 s4s6s8s10s12 false
+5 NULL NULL
+6 s6s8s10s12 false
+7 NULL NULL
+8 s8s10s12 false
+9 NULL NULL
+10 s10s12 false
+11 NULL NULL
+12 s12 false
+
+query IITTI
+SELECT id, k, bool_and(y) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW), string_agg(s, ',') OVER (ORDER BY k, id GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING), bit_or(x) OVER (ORDER BY k DESC RANGE BETWEEN 5 PRECEDING AND 3 PRECEDING) FROM mf ORDER BY id
+----
+1 0 false NULL 7
+2 0 false s1 7
+3 1 false s1,s2 5
+4 1 false s2,s3 5
+5 1 false s3,s4 5
+6 2 false s4,s5 NULL
+7 2 false s5,s6 NULL
+8 2 false s6,s7 NULL
+9 3 false s7,s8 NULL
+10 3 false s8,s9 NULL
+11 3 false s9,s10 NULL
+12 4 false s10,s11 NULL
+
+# (DuckDB 2.0's answers: Postgres has none of these)
+query IRTTT
+SELECT id, product(x) OVER w, histogram(x) OVER w, first(s) OVER w, last(s) OVER w FROM mf WINDOW w AS (ORDER BY id ROWS 2 PRECEDING) ORDER BY id
+----
+1 5 {5: 1} s1 s1
+2 50 {5: 1, 10: 1} s1 s2
+3 200 {4: 1, 5: 1, 10: 1} s1 s3
+4 360 {4: 1, 9: 1, 10: 1} s2 s4
+5 108 {3: 1, 4: 1, 9: 1} s3 s5
+6 216 {3: 1, 8: 1, 9: 1} s4 s6
+7 24 {3: 1, 8: 1} s5 s7
+8 56 {7: 1, 8: 1} s6 s8
+9 7 {1: 1, 7: 1} s7 s9
+10 42 {1: 1, 6: 1, 7: 1} s8 s10
+11 0 {0: 1, 1: 1, 6: 1} s9 s11
+12 0 {0: 1, 5: 1, 6: 1} s10 s12
+
+query IRRRI
+SELECT id, round(kurtosis(x) OVER w, 9), round(entropy(x) OVER w, 9), mad(x) OVER w, approx_count_distinct(x) OVER w FROM mf WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) ORDER BY id
+----
+1 NULL 1 0.5 2
+2 NULL 1 0.5 2
+3 NULL 1.584962501 1 3
+4 NULL 1.584962501 1 3
+5 NULL 1.584962501 1 3
+6 -1.2 2 1 4
+7 0.342857143 2 1 4
+8 -1.2 2.321928095 1 5
+9 -3.3 2 1.5 4
+10 -1.2 2.321928095 1 5
+11 NULL 1.584962501 1 3
+12 -1.2 2 1 4
+
+# (arg_max and its kin over a whole partition; over an ordered window they are refused by name)
+query ITIIITI
+SELECT id, arg_max(s, x) OVER (PARTITION BY g), min_by(id, x) OVER (), arg_max_null(x, id) OVER (PARTITION BY g), arg_max_null(x, CASE WHEN id < 8 THEN id END) OVER (), arg_max(s, x) FILTER (WHERE y) OVER (PARTITION BY g), arg_max(x, y) FILTER (WHERE id > 100) OVER () FROM mf ORDER BY id
+----
+1 s1 11 0 NULL s1 NULL
+2 s2 11 5 NULL NULL NULL
+3 s1 11 0 NULL s1 NULL
+4 s2 11 5 NULL NULL NULL
+5 s1 11 0 NULL s1 NULL
+6 s2 11 5 NULL NULL NULL
+7 s1 11 0 NULL s1 NULL
+8 s2 11 5 NULL NULL NULL
+9 s1 11 0 NULL s1 NULL
+10 s2 11 5 NULL NULL NULL
+11 s1 11 0 NULL s1 NULL
+12 s2 11 5 NULL NULL NULL
+
+# a list and a joined text go by their own window's order beside one that goes the other way
+query ITTTTI
+SELECT id, array_agg(x) OVER (PARTITION BY g ORDER BY id), string_agg(s, '') OVER (PARTITION BY g ORDER BY id), string_agg(s, '') OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), string_agg(s, '') OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), sum(id) OVER (PARTITION BY g ORDER BY id DESC) FROM mf WHERE id < 7 ORDER BY id
+----
+1 [5] s1 s1s3s5 s1s3s5 9
+2 [10] s2 s2s4s6 s2s4s6 12
+3 [5, 4] s1s3 s3s5 s1s3s5 8
+4 [10, 9] s2s4 s4s6 s2s4s6 10
+5 [5, 4, 3] s1s3s5 s5 s1s3s5 5
+6 [10, 9, 8] s2s4s6 s6 s2s4s6 6
+
+statement error 0A000 use the window's form
+SELECT arg_max(s, x) OVER (ORDER BY id) FROM mf
+
+statement ok
+DROP TABLE mf
+
+# A large value that left a frame leaves nothing behind in a variance, a correlation or a regression; an aggregate that can't take a row back runs beside a window ordered the other way; string_agg under EXCLUDE: Postgres 16's answers.
+statement ok
+CREATE TABLE mfs AS SELECT v AS id, v % 2 AS g, CASE WHEN v = 2 THEN 1e9 WHEN v = 9 THEN NULL WHEN v < 8 THEN 0.1 ELSE v * 0.25 END::float8 AS x, CASE WHEN v = 2 THEN 3 WHEN v < 6 THEN 0.3 ELSE v * v * 0.5 END::float8 AS y, v % 3 = 0 AS b FROM generate_series(1, 14) t(v)
+
+query IRRR
+SELECT * FROM (SELECT id, var_samp(x) OVER w, stddev_pop(x) OVER w, (stddev(id) OVER w)::float8 FROM mfs WINDOW w AS (ORDER BY id ROWS 2 PRECEDING)) q WHERE id > 4 ORDER BY id
+----
+5 0 0 1
+6 0 0 1
+7 0 0 1
+8 1.203333333333 0.895668589503 1
+9 1.805 0.95 1
+10 0.125 0.25 1
+11 0.03125 0.125 1
+12 0.0625 0.204124145232 1
+13 0.0625 0.204124145232 1
+14 0.0625 0.204124145232 1
+
+query IRRR
+SELECT * FROM (SELECT id, covar_samp(y, x) OVER w, covar_pop(y, x) OVER w, corr(y, x) OVER w FROM mfs WINDOW w AS (ORDER BY id ROWS 2 PRECEDING)) q WHERE id > 4 ORDER BY id
+----
+5 0 0 NULL
+6 0 0 NULL
+7 0 0 NULL
+8 6.808333333333 4.538888888889 0.885892066688
+9 7.125 3.5625 1
+10 4.5 2.25 1
+11 1.3125 0.65625 1
+12 2.75 1.833333333333 0.999655825149
+13 3 2 0.999710773674
+14 3.25 2.166666666667 0.999753542818
+
+query IRRRI
+SELECT * FROM (SELECT id, regr_slope(y, x) OVER w, regr_intercept(y, x) OVER w, regr_r2(y, x) OVER w, regr_count(y, x) OVER w FROM mfs WINDOW w AS (ORDER BY id ROWS 2 PRECEDING)) q WHERE id > 4 ORDER BY id
+----
+5 NULL NULL NULL 3
+6 NULL NULL NULL 3
+7 NULL NULL NULL 3
+8 5.657894736842 20.684210526316 0.78480475382 3
+9 3.947368421053 24.105263157895 1 2
+10 36 -40 1 2
+11 42 -55 1 2
+12 44 -60.166666666667 0.999311768754 3
+13 48 -71.666666666667 0.999421631001 3
+14 52 -84.166666666667 0.999507146378 3
+
+query IRRR
+SELECT * FROM (SELECT id, regr_sxx(y, x) OVER w, regr_syy(y, x) OVER w, regr_sxy(y, x) OVER w FROM mfs WINDOW w AS (ORDER BY id ROWS 2 PRECEDING)) q WHERE id > 4 ORDER BY id
+----
+5 0 0 0
+6 0 208.86 0
+7 0 313.726666666667 0
+8 2.406666666667 98.166666666667 13.616666666667
+9 1.805 28.125 7.125
+10 0.125 162 4.5
+11 0.03125 55.125 1.3125
+12 0.125 242.166666666667 5.5
+13 0.125 288.166666666667 6
+14 0.125 338.166666666667 6.5
+
+query IRR
+SELECT * FROM (SELECT id, stddev_samp(x) OVER (PARTITION BY g ORDER BY id DESC), var_pop(x) OVER (PARTITION BY g ORDER BY id ROWS 1 PRECEDING) FROM mfs) q WHERE id > 4 ORDER BY id
+----
+5 1.686712779343 0
+6 1.310343466424 0
+7 1.692877235163 0
+8 0.645497224368 0.9025
+9 0.353553390593 0
+10 0.5 0.0625
+11 0.353553390593 0
+12 0.353553390593 0.0625
+13 NULL 0.0625
+14 NULL 0.0625
+
+query ITTII
+SELECT id, every(b) OVER (ORDER BY id), bool_or(b) OVER (ORDER BY id), bit_or(g) OVER (ORDER BY id), row_number() OVER (ORDER BY id DESC) FROM mfs ORDER BY id
+----
+1 false false 1 14
+2 false false 1 13
+3 false true 1 12
+4 false true 1 11
+5 false true 1 10
+6 false true 1 9
+7 false true 1 8
+8 false true 1 7
+9 false true 1 6
+10 false true 1 5
+11 false true 1 4
+12 false true 1 3
+13 false true 1 2
+14 false true 1 1
+
+query III
+SELECT id, bit_and(g) OVER (PARTITION BY b ORDER BY id DESC), sum(g) OVER (PARTITION BY b ORDER BY id) FROM mfs ORDER BY id
+----
+1 0 1
+2 0 1
+3 0 1
+4 0 1
+5 0 2
+6 0 1
+7 0 3
+8 0 3
+9 0 2
+10 0 3
+11 0 4
+12 0 2
+13 0 5
+14 0 5
+
+query ITT
+SELECT id, string_agg(id::text, '-') OVER (ORDER BY id ROWS 2 PRECEDING EXCLUDE CURRENT ROW) AS a, string_agg(id::text, '-') FILTER (WHERE b) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES) AS b FROM mfs ORDER BY id
+----
+1 NULL 3-9
+2 1 6-12
+3 1-2 3-9
+4 2-3 6-12
+5 3-4 3-9
+6 4-5 6-12
+7 5-6 3-9
+8 6-7 6-12
+9 7-8 3-9
+10 8-9 6-12
+11 9-10 3-9
+12 10-11 6-12
+13 11-12 3-9
+14 12-13 6-12
+
+statement ok
+DROP TABLE mfs
+
+# An infinity, a NaN or a large value that left a frame is in no later sum, average, covariance or regression: Postgres 16's answers.
+statement ok
+CREATE TABLE mfn AS SELECT * FROM (VALUES (1, 'inf'::float8, 3.0::float8), (2, 1, 1), (3, 2, 5), (4, 3, 6), (5, 'nan', 1), (6, 3, 2), (7, 8, 9), (8, 9, 4), (9, 3, 'inf'), (10, 5, 4), (11, 5, 6), (12, 1e17, 6), (13, 1, 6), (14, 2, 7), (15, 3, 7)) t(id, x, y)
+
+query IRRRR
+SELECT id, avg(x) OVER w, sum(x) OVER w, max(x) OVER w, avg(x::real) OVER w FROM mfn WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id
+----
+1 Infinity Infinity Infinity Infinity
+2 Infinity Infinity Infinity Infinity
+3 1.5 3 2 1.5
+4 2.5 5 3 2.5
+5 NaN NaN NaN NaN
+6 NaN NaN NaN NaN
+7 5.5 11 8 5.5
+8 8.5 17 9 8.5
+9 6 12 9 6
+10 4 8 5 4
+11 5 10 5 5
+12 50000000000000000 100000000000000000 100000000000000000 49999999215337470
+13 50000000000000000 100000000000000000 100000000000000000 49999999215337470
+14 1.5 3 2 1.5
+15 2.5 5 3 2.5
+
+query IRRRR
+SELECT id, var_pop(x) OVER w, covar_pop(x, y) OVER w, covar_samp(y, x) OVER w, corr(x, y) OVER w FROM mfn WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id
+----
+1 NaN NaN NULL NULL
+2 NaN NaN NaN NaN
+3 0.25 1 2 1
+4 0.25 0.25 0.5 1
+5 NaN NaN NaN NaN
+6 NaN NaN NaN NaN
+7 6.25 8.75 17.5 1
+8 0.25 -1.25 -2.5 -1
+9 9 NaN NaN NaN
+10 1 NaN NaN NaN
+11 0 0 0 NULL
+12 2500000000000000000000000000000000 0 0 NULL
+13 2500000000000000000000000000000000 0 0 NULL
+14 0.25 0.25 0.5 1
+15 0.25 0 0 NULL
+
+query IRRRRR
+SELECT id, regr_r2(y, x) OVER w, regr_slope(y, x) OVER w, regr_intercept(y, x) OVER w, regr_sxy(y, x) OVER w, regr_avgx(y, x) OVER w FROM mfn WINDOW w AS (ORDER BY id ROWS 1 PRECEDING) ORDER BY id
+----
+1 1 NaN NaN NaN Infinity
+2 NaN NaN NaN NaN Infinity
+3 1 4 -3 2 1.5
+4 1 1 3 0.5 2.5
+5 NaN NaN NaN NaN NaN
+6 NaN NaN NaN NaN NaN
+7 1 1.4 -2.2 17.5 5.5
+8 1 -5 49 -2.5 8.5
+9 NaN NaN NaN NaN 6
+10 NaN NaN NaN NaN 4
+11 NULL NULL NULL 0 5
+12 1 0 6 0 50000000000000000
+13 1 0 6 0 50000000000000000
+14 1 1 5 0.5 1.5
+15 1 0 7 0 2.5
+
+query IRRR
+SELECT id, sum(x) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING), avg(id) OVER (ORDER BY id ROWS 2 PRECEDING)::float8, corr(id, x::numeric(4,1)) OVER (ORDER BY id ROWS 2 PRECEDING) FROM mfn WHERE x < 1e6 ORDER BY id
+----
+2 5 2 NULL
+3 6 2.5 1
+4 11 3 1
+6 17 4.333333333333 0.755928946018
+7 12 5.666666666667 0.755928946018
+8 8 7 0.933256525257
+9 10 8 -0.777713771048
+10 6 9 -0.654653670708
+11 3 10 0.866025403784
+13 5 11.333333333333 -0.944911182523
+14 3 12.666666666667 -0.838627869378
+15 NULL 14 1
+
+statement ok
+DROP TABLE mfn
