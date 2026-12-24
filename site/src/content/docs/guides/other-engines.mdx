@@ -9,7 +9,7 @@ A Pondra table can also be a **Delta Lake** table and an **Iceberg** table, in t
 its Parquet files. They are open formats, so engines that read Delta Lake or Iceberg read them without
 knowing Pondra. The readers this project tests against are Spark 4, DuckDB, Polars, delta-rs and
 PyIceberg. Engines can also attach the node's **Iceberg REST catalog** by URL,
-make tables there and append to them with their own compute. Use this page to hand a table to a
+make tables there, append to them and change their rows with their own compute. Use this page to hand a table to a
 team that uses other tools.
 
 ## Publish a table
@@ -191,7 +191,8 @@ topics take an append's rows from its files, in the same commit that records the
 
 **Copied instead, as a bulk `INSERT` would:** an append to a table with a renamed or dropped
 column (Delta readers match columns by name, and the table's files keep the names they were
-written under).
+written under), a bucket in its `partition_by`, or a rule or type a file's footer can't show, such as a
+`CHECK` or a `varchar(n)` ([the whole list](/pondra/reference/iceberg-rest/#appending)).
 
 **Refused:** another engine's compaction (Pondra merges its tables' files itself).
 
@@ -241,10 +242,13 @@ ann   2
   it with `409`, as it should.
 - **Followed as written:** views take the rows a change deletes back, and the change feed shows
   them as `delete` rows.
-- **Refused by name:** a change to a table followed by a view that can't take rows back (one that
-  keeps a `min` or `max`, or has no `count(*)`) or by a streaming task; one to a table with a
-  renamed column (change those with Pondra's SQL); and equality-delete files on an append table
+- **Refused by name:** a change to a table followed by a view that keeps each window, session or match once (`EMIT FINAL`), pairs two
+  streams or runs a subquery row by row, or by a streaming task; one to a table with a renamed or
+  dropped column or a `bucket` in its `partition_by` (change those with Pondra's SQL); and equality-delete files on an append table
   (Spark writes position deletes).
+
+A rollback from an engine (Spark's `rollback_to_snapshot`, PyIceberg's `set_current_snapshot`) runs as
+[`RESTORE TABLE`](/pondra/guides/past/).
 
 ### Several tables at once
 
@@ -304,6 +308,10 @@ page   ms
 /docs  80
 ```
 
+An Iceberg table whose files are already in the lake's folder is added with the catalog's `register`, or with
+`CREATE TABLE … USING iceberg FROM '…'`: its versions stay in Iceberg's own metadata
+([Iceberg REST catalog](/pondra/reference/iceberg-rest/#which-tables)).
+
 **A table's layout is published for writers to follow:** its `partition_by` as the Iceberg partition
 spec (so PyIceberg and Spark write a file per day, here), a `cluster_by` on one column as its sort
 order, and a keyed table's key as its identifier fields. After `ALTER TABLE … SET (partition_by = …)`,
@@ -321,8 +329,9 @@ A Delta writer commits by writing the log itself, and Pondra offers no Delta cat
 - **The latest version, plus a little history:** 100 Delta versions and 100 Iceberg snapshots.
   Files replaced by compaction are deleted after `--retain-secs` (60 by default), so time travel
   further back than that fails.
-- **Column types:** integers, floats, strings, booleans, dates, timestamps, binary, decimals and
-  float arrays (vector columns) publish. A format a table can't be published in is refused by name
+- **Column types:** integers, floats, strings, booleans, dates, timestamps, binary, decimals, `UUID`, JSON,
+  `VARIANT`, `INET`, enums, lists, structs and vectors publish. `TIME`, `INTERVAL` and `MAP` columns don't, and
+  `SMALLINT` and lists of lists publish as Delta only. A format a table can't be published in is refused by name
   where you ask for it (`WITH (publish = …)`, `ALTER TABLE … SET`, adding it to a share), and a
   table that `--publish` would publish is left out of that format with a notice. That goes for a
   column of another type, and for two kinds of materialized view whose files don't hold the rows

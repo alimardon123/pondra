@@ -110,9 +110,11 @@ The same idea covers the rest:
 
 ## When a write is acknowledged
 
-`--ack` says when the node tells you a write is safe. Give every node the same value.
+`--ack` says when the node tells you a write is safe. Give every node the same value. The default, `auto`, is
+`replicated` once the lake has 3 or more nodes and `durable` until then; `SHOW ack` says which holds. A session
+that sets `SET ack = 'durable'` waits for the bucket whatever the nodes' `--ack`.
 
-| | `--ack durable` (default) | `--ack replicated` |
+| | `--ack durable` | `--ack replicated` |
 |---|---|---|
 | Acknowledged when | The commit is in the bucket: one object-store write (on a local disk, flushed to it) | `--replicas` nodes hold it (default 2: the leader in memory, a follower on its local disk). The bucket gets it within about a second |
 | Local disk | 5 ms, and about 1 ms more to flush it to the disk | Not measured separately |
@@ -216,7 +218,7 @@ and `--ack replicated`. The local disk column was measured on 2026-10-11 on a 4-
 - **Nodes** get every commit streamed from the leader, so they see a write 10 to 15 ms after
   the acknowledgement (9 ms at the median on local disk).
 - **`pondra sql`** sees every write already in the bucket, so it is fresh, but it is not fast on
-  far-away storage: it spends about 20 sequential requests opening the catalog. For reads that are
+  far-away storage: each run reads the catalog's snapshot and the log after it from the bucket. For reads that are
   fast and fresh, join with `pondra serve --reader`. With `--ack replicated`, `pondra sql`, and
   another cluster that attached the lake, can be up to a second and one bucket write behind the acknowledgements.
 - **Delta and Iceberg readers** see the table as of the last tiering round: a few sequential round
@@ -243,7 +245,8 @@ watermark is the newest event time in the stream, less the lateness you allow.
 
 <Aside type="caution">
 There is one watermark per source, not per partition or per node. A source that goes quiet holds it,
-and its last windows and sessions wait for more rows.
+and its last windows and sessions wait for more rows, unless the view has an `idle` time
+([Windows](/pondra/guides/windows/)).
 </Aside>
 
 ## What a query sees
@@ -259,7 +262,7 @@ and 16 readers, there were no torn reads and no lost or duplicated batches.
   every few milliseconds, one dashboard query ran 230 times a second exact and 10,900 times a second
   with `stale_ms=1000` (on the leader, local disk).
 - **Spread queries** give the same answers as one node, every run. All 22 TPC-H queries did.
-- **`sum` over `DOUBLE`** gives the same answer in any order, on any number of nodes.
+- **`sum`, `avg`, `stddev` and `variance` over `DOUBLE`** give the same answer in any order, on any number of nodes.
 
 ## Crashes, failover and full shutdown
 
@@ -277,15 +280,13 @@ and 16 readers, there were no torn reads and no lost or duplicated batches.
 What Pondra does not promise yet:
 
 - A write to two lakes is two commits, not one transaction.
-- Only `sum` over `DOUBLE` is order-independent. `avg`, `stddev` and the like can differ in their last
-  bits from run to run.
 - Kafka topics have one partition, and there are no Kafka transactions. Consumer groups live in the
   leader's memory, and members rejoin after a failover.
 - Kafka offsets are sparse, so a consumer can't count on them being consecutive. Row ids don't repeat.
 - Pondra is new: its first release was in 2026. It has a large test suite (crash, failover and chaos
-  tests on one machine and on object storage) and benchmarks, but it hasn't yet run for years in
-  production as Spark, Flink or Postgres have. Fuzzing at every door (`tools/fuzz_doors.py`) and a soak
-  on a real bucket have run. The full 24-hour soak and chaos tests across several machines are still to come.
+  tests on one machine, on three machines of a cluster, and on object storage) and benchmarks, but it hasn't yet run for
+  years in production as Spark, Flink or Postgres have. A 24-hour run in five parts on a real bucket, with nodes stopped and killed as
+  it went, lost no batch and wrote none twice (October 2026).
 </Aside>
 
 ## Design notes

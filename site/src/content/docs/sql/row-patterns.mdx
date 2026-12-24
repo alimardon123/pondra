@@ -447,11 +447,11 @@ These are refused by the standard or by how the answer is shaped. Each refusal s
 | `FINAL` in a `DEFINE`, such as `b AS FINAL LAST(b.price) < 10` | refused, `42601`: `FINAL is for MEASURES: a DEFINE reads the rows so far, so drop FINAL` | drop `FINAL`: write `b AS LAST(b.price) < 10`, or `b AS b.price < 10`, which reads the row itself |
 | an aggregate's `FILTER`, `DISTINCT` or `ORDER BY` in a `DEFINE`, such as `sum(DISTINCT a.price) > 0` | refused, `0A000` | drop it: aggregate the rows the match has given, as `sum(a.price)` does |
 | an aggregate other than `count`, `sum`, `avg`, `min` and `max` in a `DEFINE`, such as `stddev(a.price)` | refused, `0A000` | use one of the five, or compare the rows with `PREV` or `NEXT` |
-| `avg` of a `DECIMAL` column in a `DEFINE` | refused, `0A000` | store the column as `DOUBLE`, or compare `sum(a.amt)` with `count(a.*)` times the bound |
+| `avg` of a `DECIMAL` column in a `DEFINE` | refused, `0A000` | cast it, `avg(CAST(a.amt AS DOUBLE))` |
 | `CLASSIFIER()` inside a navigation or an aggregate, such as `PREV(CLASSIFIER())` | refused, `0A000` | compare `CLASSIFIER()` itself, which is the symbol being defined |
 | a navigation of a navigation, such as `FIRST(LAST(a.price))` | refused, `0A000` | write `FIRST(a.price)`, or `PREV(LAST(a.price))`, the forms that navigate |
-| a match with more than 100,000 partial matches at once | refused, `54000` | make the conditions narrower, give a repetition a bound, such as `{1,5}`, or add a `WITHIN` interval |
-| a pattern whose parts repeat more than 100,000 times, such as counts nested in counts: `(((a){100}){100}){100}` | refused, `54000` | use smaller counts in `{n,m}` |
+| a search with more than 1,000,000 partial matches at once, or 100,000 where a `DEFINE` reads the match so far | refused, `54000` | make the conditions narrower, give a repetition a bound, such as `{1,5}`, or add a `WITHIN` interval |
+| a pattern of more than 10,000 steps with its counts written out, such as `a{10001}` or counts nested in counts: `((a){100}){101}` | refused, `54000` | use smaller counts in `{n,m}` |
 | a search that keeps more than the partition's rows plus 8,000,000 rows of matches and partial matches, as overlapping matches do. A pattern whose matches hold at most L rows may keep n × (L − 1) more, up to a quarter of the queries' memory (`--memory-gb`) | refused, `54000` | use `AFTER MATCH SKIP PAST LAST ROW`, or narrow `WITHIN` or the conditions |
 | searches that read more than 16 times the partition's rows plus 8,000,000 rows, as overlapping matches do, or a preferred partial match runs on past them | refused, `54000` | use `AFTER MATCH SKIP PAST LAST ROW`, or bound the pattern with `WITHIN` or a count `{n,m}` |
 | a function the engine doesn't have, in a `DEFINE` | refused, `42883`, the message starts with the symbol: `MATCH_RECOGNIZE: DEFINE b: ...` | use a function the engine has, as in a `SELECT` |
