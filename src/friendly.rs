@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval", "regr_avgx", "regr_avgy",
+    "make_interval", "regr_avgx", "regr_avgy", "any_value",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -3973,6 +3973,12 @@ fn expression(e: &mut Expr) -> Result<()> {
                 ("split", 2) => f.name = ObjectName::from(vec![Ident::new("string_split")]), // (DuckDB's: `dialect_fns`' string_split)
                 // (DuckDB's names for what Pondra's functions do, the call as written otherwise: its ORDER BY, FILTER, OVER)
                 ("first" | "arbitrary", 1) => f.name = ObjectName::from(vec![Ident::new("first_value")]),
+                // (`any_value(x ORDER BY y)`, the first x that is not NULL by y, where DataFusion's any_value passes its ORDER BY by)
+                ("any_value", 1) if f.over.is_none() && matches!(&f.args, FunctionArguments::List(l) if l.clauses.iter().any(|c| matches!(c, FunctionArgumentClause::OrderBy(_)))) => {
+                    let some = format!("({}) IS NOT NULL", crate::text::print(a[0]));
+                    let only = expr(&f.filter.iter().map(|w| format!("({}) AND ", Printed(w))).chain([some]).collect::<String>())?;
+                    (f.name, f.filter) = (ObjectName::from(vec![Ident::new("first_value")]), Some(Box::new(only)));
+                }
                 ("sum_no_overflow", 1) => f.name = ObjectName::from(vec![Ident::new("sum")]),
                 // (`count_if(x)` is `count` of a CASE that is 1 where x is true, so DISTINCT, FILTER and OVER stay as written)
                 ("count_if" | "countif", 1) if f.name.0.len() == 1 => {
@@ -6286,6 +6292,8 @@ mod tests {
         assert_eq!(call("arg_max_nulls_last(y, x, 2)").unwrap(), "array_slice(array_agg(y ORDER BY x DESC NULLS LAST), 1, 2)");
         assert_eq!(call("count_star() FILTER (WHERE k > 1)").unwrap(), "count(*) FILTER (WHERE k > 1)");
         assert_eq!(call("arbitrary(k)").unwrap(), "first_value(k)");
+        assert_eq!(call("any_value(k)").unwrap(), "any_value(k)");
+        assert_eq!(call("any_value(k ORDER BY v DESC) FILTER (WHERE a OR b)").unwrap(), "first_value(k ORDER BY v DESC) FILTER (WHERE (a OR b) AND (k) IS NOT NULL)");
         assert_eq!(call("sum_no_overflow(k)").unwrap(), "sum(k)");
         assert_eq!(call("group_concat(DISTINCT s, ';')").unwrap(), "string_agg(DISTINCT s, ';')");
         assert_eq!(call("listagg(s)").unwrap(), "string_agg(s, ',')");
