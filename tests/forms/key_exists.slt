@@ -1,0 +1,96 @@
+# Is there a row with this key: SELECT 1 … WHERE id = …, as Django's exists() and Rails's exists? ask it
+
+statement ok
+CREATE TABLE ke (id INT PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO ke VALUES (1, 'one'), (2, 'two')
+
+query I
+SELECT 1 AS "a" FROM "ke" WHERE "ke"."id" = 1 LIMIT 1
+----
+1
+
+query I
+SELECT 1 AS one FROM "ke" WHERE "ke"."id" = 9 LIMIT 1
+----
+
+query I
+SELECT 1 FROM ke WHERE id = 2
+----
+1
+
+# the number is the answer's, and the key's is the key's
+query I
+SELECT 2 AS two FROM ke WHERE id = 1
+----
+2
+
+query I
+SELECT 1 AS two FROM ke WHERE id = 2
+----
+1
+
+query I
+SELECT 7 FROM ke WHERE id = 7
+----
+
+query I
+SELECT 5000000000 AS big FROM ke WHERE id = 1
+----
+5000000000
+
+# asked in larger queries, and beside other columns
+query I
+SELECT n + 1 FROM (SELECT 1 AS n FROM ke WHERE id = 1) q
+----
+2
+
+query IT
+SELECT 1 AS one, v FROM ke WHERE id = 1
+----
+1 one
+
+query T
+SELECT EXISTS (SELECT 1 FROM ke WHERE id = 2)
+----
+true
+
+query I
+SELECT 1 AS one FROM ke WHERE id = 1 AND v = 'two' LIMIT 1
+----
+
+# in a transaction, its own rows
+statement ok
+BEGIN
+
+statement count 1
+DELETE FROM ke WHERE id = 1
+
+query I
+SELECT 1 AS one FROM ke WHERE id = 1 LIMIT 1
+----
+
+statement ok
+INSERT INTO ke VALUES (3, 'three')
+
+query I
+SELECT 1 AS one FROM ke WHERE id = 3 LIMIT 1
+----
+1
+
+query I
+SELECT 1 AS one FROM ke WHERE id = 2 FOR UPDATE
+----
+1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT 1 AS one FROM ke WHERE id = 1 LIMIT 1
+----
+1
+
+statement ok
+DROP TABLE ke

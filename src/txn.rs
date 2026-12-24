@@ -5811,7 +5811,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     let append = meta.key.is_empty();
     let cols = if append { vec![crate::text::ROW_ID.to_string()] } else { meta.key.clone() };
     let (n, table_name) = (cols.len(), name.as_str());
-    let text = crate::text::sql(&Statement::Query(Box::new(with_keys(q, &cols))));
+    let point = locked_key(lake, q, &name, scope).await?;
     let id = with_own(|t| t.id.clone())?.context(NO_SESSION)?;
     let nowait = matches!(lock.nonblock, Some(NonBlock::Nowait));
     let wait = if nowait { Some(Duration::ZERO) } else { lock_wait() };
@@ -5820,9 +5820,17 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     // (no pass cap: a pass that repeats locks a key it hadn't held, and one that adds none ends the passes (`passes`); a job
     // queue's workers wait their turn as Postgres's FOR UPDATE makes them, rather than failing with 40001 after a few tries)
     let (rows, at, keys) = passes(&l, snapshot, |at| {
-        let text = &text;
+        let (point, cols) = (&point, &cols);
         async move {
-            let (schema, batches) = run_at(lake, text, at, scope).await?;
+            if let Some((p, key)) = point {
+                match current(lake, table_name, &p.meta, key, Some(at)).await? {
+                    Current::Row(r) => return Ok((vec![p.shaped(&r)?], vec![key.clone()])),
+                    Current::Gone => return Ok((vec![RecordBatch::new_empty(p.schema()?)], vec![])),
+                    Current::Changed => {} // (since `at`: SQL reads the row it was then, or none)
+                }
+            }
+            let text = crate::text::sql(&Statement::Query(Box::new(with_keys(q, cols))));
+            let (schema, batches) = run_at(lake, &text, at, scope).await?;
             let (rows, keys) = split_keys(&schema, &batches, n, append)?;
             if keys.len() > LOCK_MAX {
                 return Err(too_many(table_name));
@@ -5833,6 +5841,16 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     .await?;
     read_keys(table_name, keys.unwrap_or_default(), at);
     Ok(rows)
+}
+
+/// The one row a locking read of table `name` names by its key (`SELECT … WHERE id = 5 FOR UPDATE`, an ORM's `with_for_update`), as
+/// a key lookup in a transaction takes it (`lookup_key`): read with no plan. None: SQL reads it.
+pub(crate) async fn locked_key(lake: &Lake, q: &Query, name: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<String>)>> {
+    let read = crate::text::sql(&Statement::Query(Box::new(with_keys(q, &[]))));
+    if crate::temp::mentioned(&read) || crate::query::sent() {
+        return Ok(None); // (as `statement::lookup` leaves them)
+    }
+    Ok(lookup_key(lake, &read, scope).await?.filter(|(p, _)| p.table == name))
 }
 
 /// `q` with its table's key columns (or `_row_id`s) appended to its projection, aliased apart: its own columns, and what
@@ -7572,7 +7590,7 @@ fn joined(alias: &str, row: &RecordBatch, proposed: &RecordBatch) -> Result<(Rec
 }
 
 /// A key lookup in this session's transaction (phase 0, `statement::lookup`, which trims `sql` and leaves temporary tables
-/// to SQL): its point and its key as text (`key_text`). None: SQL reads it: no transaction (no snapshot), a locking read
+/// to SQL; and a locking read's row, `locked_key`): its point and its key as text (`key_text`). None: SQL reads it: no transaction (no snapshot), a locking read
 /// (`LOCKING`), a table the transaction made, dropped or altered (`own_in`), a parameter in the key, or a key the text
 /// can't say.
 pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<String>)>> {

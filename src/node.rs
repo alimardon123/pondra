@@ -15150,7 +15150,7 @@ mod tests {
     }
 
     /// One row read and changed by its key takes the short way however an application's library names the table and its columns, in a
-    /// schema or not (`serve::point`, `txn::point_change`), and its SET is worked out from the row alone (`txn::change_one`): Django's,
+    /// schema or not (`serve::point`, `txn::point_change`, `txn::locked_key`), and its SET is worked out from the row alone (`txn::change_one`): Django's,
     /// Rails's, Hibernate's, SQLAlchemy's and Prisma's spellings went through a plan, at a twentieth of the speed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_keys_row_is_found_unplanned_however_its_table_is_named() {
@@ -15165,6 +15165,20 @@ mod tests {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
                 assert_eq!((p.table.as_str(), p.written()), (table, Some(vec!["1".to_string()])), "{sql}");
             }
+            // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, under the name SQL gives it)
+            for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("Int64(1)", "SELECT 1 FROM kv WHERE id = 1")] {
+                let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
+                assert_eq!((p.schema().unwrap().field(0).name().as_str(), p.names.len(), p.types().len()), (called, 0, 1), "{sql}");
+            }
+            // (and locked: `with_for_update`, `select_for_update`, `lock!`)
+            in_session(&app, "s", "BEGIN").await.unwrap();
+            for sql in ["SELECT * FROM kv WHERE id = 1 FOR UPDATE", "SELECT kv.id, kv.c FROM kv WHERE kv.id = 1 FOR UPDATE NOWAIT", "SELECT \"kv\".* FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1 FOR UPDATE"] {
+                let stmts = crate::parsed::once(sql).unwrap();
+                let datafusion::sql::sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!("{sql}: a query") };
+                let (p, key) = in_named(&app, "s", crate::txn::locked_key(&app.lake, q, "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
+                assert_eq!((p.table.as_str(), key), ("kv", vec!["1".to_string()]), "{sql}");
+            }
+            in_session(&app, "s", "ROLLBACK").await.unwrap();
             for (table, now, sql) in [("kv", 11, "UPDATE \"kv\" SET \"c\" = (\"kv\".\"c\" + 1) WHERE \"kv\".\"id\" = 1"), ("kv", 11, "UPDATE \"public\".\"kv\" SET \"c\" = (\"public\".\"kv\".\"c\" + 1) WHERE (\"public\".\"kv\".\"id\" = 1 AND 1=1)"),
                                       ("kv", 12, "UPDATE kv SET c = COALESCE(kv.c, 0) + 2 WHERE kv.id = 1::INTEGER"), ("shop.kv", 21, "UPDATE shop.kv SET c = kv.c + 1 WHERE kv.id IN (1)"),
                                       ("kv", 13, "UPDATE kv SET c = CASE WHEN now() > TIMESTAMPTZ '2020-01-01 00:00:00+00' THEN 13 END WHERE id = 1")] {

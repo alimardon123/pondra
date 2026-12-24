@@ -190,13 +190,15 @@ type Stands = HashMap<String, (String, Option<Cast>)>;
 
 /// A SQL point query: exactly `SELECT <columns or *> FROM <upsert table> [alias] WHERE <key> = <value>
 /// [AND …] [LIMIT n]` naming every key column, and nothing else, a column by its name alone or after its table's. The value may be
-/// a literal or a parameter (`$1`: a prepared statement's, whose columns and parameter types are known without planning).
+/// a literal or a parameter (`$1`: a prepared statement's, whose columns and parameter types are known without planning). In place
+/// of columns it may ask for a number, `SELECT 1`: is there such a row.
 #[derive(Clone)]
 pub struct Point {
     pub table: String,
     pub meta: Arc<TableMeta>,
     pub names: Vec<String>,      // the columns it returns
     pub shown: Vec<String>,      // what its answer calls them (`SELECT name AS n`: n)
+    one: Option<(i64, bool)>,    // the number it asks for in place of columns (`names` is empty), and does it name it (`AS one`)
     pub key: Vec<Option<String>>, // each key column's value, in key order (None: a parameter)
     params: Stands,
     limit: Option<String>,       // the parameter its LIMIT is, by name (a number written there is looked at once: `page`)
@@ -223,7 +225,15 @@ impl Point {
         let (oid, listed) = (crate::pg_catalog::table_oid(&table), meta.sql_order());
         let listed: Vec<&String> = listed.iter().filter(|c| !meta.marker(c)).collect();
         let places = names.iter().map(|n| Some((oid, listed.iter().position(|c| *c == n)? as i16 + 1))).collect();
-        Ok(Point { table, meta, names, shown, key, params, limit: None, offset: None, cast: false, schema, read, places })
+        Ok(Point { table, meta, names, shown, one: None, key, params, limit: None, offset: None, cast: false, schema, read, places })
+    }
+
+    /// It, asking for the number `n`, called `name` (None: as SQL names one), in place of columns.
+    fn asking(self, n: i64, name: Option<String>) -> Point {
+        let named = name.is_some();
+        let name = name.unwrap_or_else(|| datafusion::prelude::lit(n).schema_name().to_string());
+        let schema = Arc::new(datafusion::arrow::datatypes::Schema::new(vec![datafusion::arrow::datatypes::Field::new(&name, DataType::Int64, false)]));
+        Point { one: Some((n, named)), schema, shown: vec![name], places: Arc::new([None]), ..self }
     }
 
     /// Its answer's columns.
@@ -240,13 +250,21 @@ impl Point {
     }
 
     /// Which types its columns are (`pg_types`: a uuid, json, jsonb, varchar(n) or named enum): its table's own, by name.
-    pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> { self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect() }
+    pub fn types(&self) -> Vec<Option<crate::pg_types::Ty>> {
+        match self.one {
+            Some(_) => vec![None],
+            None => self.names.iter().map(|n| self.meta.col(n).and_then(crate::host::held)).collect(),
+        }
+    }
 
     /// What its columns are to the Postgres door, as `scope` reads its table: one granted some of its columns alone is told no
     /// places, since its catalog numbers those (`pg_catalog::relation_oid`).
     pub fn shape(&self, scope: &crate::rights::Scope) -> crate::pg_types::Shape {
         let places = if scope.columns(&self.table) == Some(None) { self.places.clone() } else { Default::default() };
-        crate::pg_types::Shape::unnamed(self.types(), places)
+        match self.one {
+            Some((_, false)) => crate::pg_types::Shape::nameless(),
+            _ => crate::pg_types::Shape::unnamed(self.types(), places),
+        }
     }
 
     /// Its parameters' types (`$1`…, in order), as the key columns they stand for, a LIMIT's and an OFFSET's as a whole number's.
@@ -309,6 +327,9 @@ impl Point {
     /// A row of its table (its columns by the table's names, as `lookup_versioned` or a transaction gives it) as its answer: its
     /// columns, by name (a row from before an ADD COLUMN lacks one), under the names its answer gives them.
     pub fn shaped(&self, r: &RecordBatch) -> Result<RecordBatch> {
+        if let Some((n, _)) = self.one {
+            return Ok(RecordBatch::try_new(self.schema.clone(), vec![Arc::new(datafusion::arrow::array::Int64Array::from(vec![n; r.num_rows()]))])?);
+        }
         let read = crate::query::conform(r, &self.read)?;
         Ok(RecordBatch::try_new(self.schema.clone(), read.columns().to_vec())?)
     }
@@ -402,7 +423,7 @@ fn key_slots(p: &Point, lits: &[&str]) -> Option<Vec<usize>> {
 /// A text's form: the text with each number and plain string literal taken out (`\u{1}n` for a number, `\u{1}s` for a
 /// string), and each literal's text in order. Two texts of one form parse to the same tree but for their literals' values,
 /// so a plan worked out for one serves the other (`by_form`). The kind of each literal is in the form; a LIMIT's and an OFFSET's
-/// number stays as written, since whether the row is answered is its to say (`page`). This is an allow
+/// number stays as written, since whether the row is answered is its to say (`page`), and so does a `SELECT 1`'s, the answer. This is an allow
 /// list, and conservative: None for anything it doesn't read as plain SQL (a `$`, a sign, a comment, a backtick, a
 /// backslash, a non-ASCII byte outside quotes), so such a text is parsed as before. It is its own pass over the bytes,
 /// not `text::tokens`: a pass over a short text's bytes costs far less than the tokenizer, which the profile names
@@ -415,7 +436,7 @@ fn form(sql: &str) -> Option<(String, Vec<&str>)> {
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let pages = |before: &[u8]| {
         let word = before.trim_ascii_end();
-        [&b"limit"[..], b"offset"].iter().any(|w| word.len() >= w.len() && word[word.len() - w.len()..].eq_ignore_ascii_case(w))
+        [&b"limit"[..], b"offset", b"select"].iter().any(|w| word.len() >= w.len() && word[word.len() - w.len()..].eq_ignore_ascii_case(w))
     };
     let (mut out, mut lits, mut copied, mut i) = (String::with_capacity(sql.len()), vec![], 0, 0);
     while i < b.len() {
@@ -540,8 +561,13 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
         return Ok(None);
     }
     let Some(Keyed { key, params, cast }) = key_of(&meta, &from, filter) else { return Ok(None) };
-    let Some((names, shown)) = answered(&meta, &from, &s.projection) else { return Ok(None) };
-    Ok(Point::new(table, meta, names, shown, key, params).ok().map(|p| Point { limit, offset, cast, ..p }))
+    let one = number(&s.projection);
+    let Some((names, shown)) = one.as_ref().map(|_| Default::default()).or_else(|| answered(&meta, &from, &s.projection)) else { return Ok(None) };
+    let point = Point::new(table, meta, names, shown, key, params).ok().map(|p| Point { limit, offset, cast, ..p });
+    Ok(point.map(|p| match one {
+        Some((n, name)) => p.asking(n, name),
+        None => p,
+    }))
 }
 
 /// The parameters a lookup's LIMIT and OFFSET are, by name (`LIMIT $2 OFFSET $3`: "2" and "3"; None for one not there, or written
@@ -620,6 +646,23 @@ fn answered(meta: &TableMeta, from: &[String], items: &[datafusion::sql::sqlpars
     }
     let unique = shown.iter().collect::<std::collections::HashSet<_>>().len() == shown.len();
     (!names.is_empty() && unique).then_some((names, shown))
+}
+
+/// The one number a SELECT list is, and the name it gives it: `SELECT 1 AS one`, which an ORM's `exists` sends.
+fn number(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64, Option<String>)> {
+    use datafusion::sql::sqlparser::ast::{Expr, SelectItem, Value};
+    let (e, name) = match items {
+        [SelectItem::UnnamedExpr(e)] => (e, None),
+        [SelectItem::ExprWithAlias { expr, alias }] => (expr, Some(crate::text::ident(alias))),
+        _ => return None,
+    };
+    match e {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, false) => Some((n.parse().ok()?, name)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// A table a key lookup answers without SQL: keyed, with no merge, no renamed or moved columns, no event-time order and no

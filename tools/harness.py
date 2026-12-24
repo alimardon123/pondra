@@ -13979,7 +13979,10 @@ def server():
               "CREATE MATERIALIZED VIEW by_name AS SELECT d.name, sum(f.v) AS v FROM facts f JOIN dim d ON f.k = d.k GROUP BY d.name"]:
         at("lake", q)
     until(lambda: at("hr", "SELECT count(*) AS n FROM lake.dim", boss), [{"n": 1}], 15)  # (hr's view of lake follows its catalog)
-    seen["dim_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.dim", b'{"k": 2, "name": "two"}\n', headers={"Authorization": "Basic " + base64.b64encode(boss.encode()).decode()}))
+    def dim_append():
+        seen["dim_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.dim", b'{"k": 2, "name": "two"}\n', headers={"Authorization": "Basic " + base64.b64encode(boss.encode()).decode()}))
+        return "run it again" in seen["dim_append"]  # (hr has dim and not its view yet: nothing lands, and it says so)
+    until(dim_append, False, 15)
     seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
     checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
         "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
