@@ -31,7 +31,21 @@ the program is built without a profile and the run says so.
 
 ## Measured
 
-NUMBERS
+The program of one commit, linked with thin LTO both times, with a profile and without, in turns on 4 cores, all answers the same:
+
+| | without | with a profile | |
+|---|---:|---:|---:|
+| The program | 160.9 MB | 138.8 MB | -14% |
+| The download (gzip) | 59.6 MB | 56.2 MB | -6% |
+| TPC-H at scale 1 from memory, 22 queries | 1 | 0.95 of the time | none slower |
+| TPC-DS at scale 1, 99 queries (geometric mean) | 1 | 0.92 of the time | q07, q26 and q27 slower by 0 to 3 ms |
+| 5,594 statements of `every.py` over 2 ms (geometric mean) | 1 | 0.82 of the time | `lpad`, `rpad`, `levenshtein` 1.2 |
+| An idle node's memory | 104.9 MB | 79.7 MB | -24% |
+| `pondra sql`, start to answer | 44.5 ms | 41.5 ms | -7% |
+| 16 clients: key lookups, small GROUP BYs, INSERTs a second | 52,960, 1,251, 3,647 | 56,665, 1,615, 3,995 | +7%, +29%, +10% |
+
+That profile had seen no TPC-DS query and, as a bench kills its nodes and a killed process writes no counts, next to nothing of TPC-H
+either: they judge it as work it didn't know. The training now stops nodes instead, and has TPC-DS and those functions in it.
 
 ## Not taken
 
