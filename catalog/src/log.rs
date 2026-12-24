@@ -2459,14 +2459,14 @@ mod tests {
         write(lake.clone(), 1).await?;
         lake.cat.checkpoint_last().await?;
         assert_eq!(manifests(lake.clone()).await, before, "a short log stays");
-        for n in 2..34 {
+        for n in 2..kv::slate::FOLD + 2 {
             write(lake.clone(), n).await?;
         }
         lake.cat.checkpoint_last().await?;
         assert!(manifests(lake.clone()).await > before, "a long one is folded");
         lake.cat.close().await?;
         let next = open(None).await?;
-        assert_eq!(next.cat.scan_raw("x/", "x0").await?.len(), 34, "every write is there");
+        assert_eq!(next.cat.scan_raw("x/", "x0").await?.len(), kv::slate::FOLD as usize + 2, "every write is there");
         next.cat.close().await?;
         crate::memory_lake::forget_memory(&url);
         Ok(())
