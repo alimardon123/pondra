@@ -66,15 +66,15 @@ SELECT md5(string_agg(l, ';' ORDER BY l)) FROM (SELECT string_agg(id::text, ',' 
 query RI
 SELECT f, n FROM (SELECT f, n, row_number() OVER (PARTITION BY f ORDER BY n) AS r FROM (VALUES (0.0::float8, 1), ('-0.0'::float8, 2), ('NaN'::float8, 3), ('NaN'::float8, 4), (NULL, 5), (NULL, 6)) t(f, n)) q WHERE r = 1 ORDER BY n
 ----
-0.0 1
-nan 3
+0 1
+NaN 3
 NULL 5
 
 query IR
 SELECT k, f FROM (SELECT k, f, row_number() OVER (PARTITION BY k ORDER BY f DESC) AS r FROM (VALUES (1, 1.5::float8), (1, 'NaN'::float8), (2, '-Infinity'::float8), (2, -3), (3, NULL), (3, 4)) t(k, f)) q WHERE r = 1 ORDER BY k
 ----
-1 nan
-2 -3.0
+1 NaN
+2 -3
 3 NULL
 
 # groups told apart by where their NULLs are, a float's -0.0 in 0.0's group, and a group drawn once for each row
