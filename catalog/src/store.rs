@@ -6458,7 +6458,12 @@ pub(crate) mod tests {
         let (store, node): (Store, _) = (Arc::new(object_store::memory::InMemory::new()), crate::node_state::NodeState::unhosted());
         // (a bucket's catalog: a folder's log is as cheap to read as a snapshot, so none is due for it)
         let open = |view| crate::kv::leader(view, store.clone(), "memory://t", None, false, node.clone());
-        let one = |k: &str| vec![(k.to_string(), b"1".to_vec())];
+        // (commit `n`, put by the store itself: a catalog's own commits wait for a lake's loops)
+        async fn commit(cat: &Catalog, n: u64) -> Result<()> {
+            let wrote = cat.kv.write(&[("c".to_string(), Bytes::from(n.to_string())), (format!("x/{n}"), Bytes::from_static(b"1"))], &[]).await?;
+            cat.kv.hurry();
+            Ok(wrote.durable().await?)
+        }
         // (as a stop takes it: `Lake::leave`)
         async fn taken(cat: &Catalog, term: u64) -> Result<bool> {
             match cat.snapshot_taken(term, true).await? {
@@ -6467,7 +6472,7 @@ pub(crate) mod tests {
             }
         }
         let first = Catalog::writer(open(None).await?, Instant::now(), &node).await?;
-        first.commit(one("x/0"), &[]).await?;
+        commit(&first, 1).await?;
         assert!(taken(&first, 1).await?, "a snapshot, which a view needs");
         first.close().await?;
         let view = crate::kv::view(&store).await;
@@ -6477,7 +6482,7 @@ pub(crate) mod tests {
             let log: Vec<_> = store.list(Some(&"catalog/wal".into())).try_collect().await.unwrap();
             log.into_iter().max_by(|a, b| a.location.cmp(&b.location)).unwrap().size
         };
-        cat.commit(one("x/1"), &[]).await?;
+        commit(&cat, 2).await?;
         assert!(taken(&cat, 2).await?, "its own");
         cat.followed();
         cat.tend().await?;
