@@ -6220,6 +6220,10 @@ def described():
         "sum beside distinct": "SELECT count(DISTINCT l_orderkey) AS n, sum(l_extendedprice) AS s, sum(l_quantity) AS qty FROM lineitem",
         "grouped": "SELECT l_returnflag, count(DISTINCT l_suppkey) AS n, sum(l_tax) AS t, round(avg(l_quantity), 1) AS q FROM lineitem GROUP BY l_returnflag",
         "no rows": "SELECT round(sum(l_extendedprice) / sum(l_quantity), 2) AS r FROM lineitem WHERE l_orderkey < 0 GROUP BY l_suppkey",
+        # (headed as written, `src/headings.rs`: as sent, rewritten by the front, and with no rows)
+        "no names": "SELECT count(*), sum(l_quantity) / 2, 1 + 1, l_returnflag FROM lineitem GROUP BY l_returnflag",
+        "no names, rewritten": "SELECT nvl(l_tax, 0), l_quantity::double * 2 FROM lineitem",
+        "no names, no rows": "SELECT sum(l_quantity) * 2 FROM lineitem WHERE l_orderkey < 0 GROUP BY l_suppkey",
     })
     bad = {}
     try:
@@ -6277,7 +6281,7 @@ def described():
         node.kill()
     if bad:
         print("described otherwise than sent:", json.dumps(bad, indent=1, default=str), file=sys.stderr)
-    checks = {f"a query is described as it's sent: TPC-H's {len(queries) - 4} and four decimal shapes, over Flight, ADBC and Postgres, "
+    checks = {f"a query is described as it's sent: TPC-H's {len(queries) - 7}, four decimal shapes and three with no names, over Flight, ADBC and Postgres, "
               "and a plain EXPLAIN over Postgres in Postgres's text shape (Flight's in ours)": not bad}
     print(json.dumps({"described": checks}))
     return all(checks.values())
