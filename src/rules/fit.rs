@@ -26,6 +26,32 @@ pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -
     Ok(RecordBatch::try_new_with_options(s.clone(), columns.collect::<Result<Vec<_>>>()?, &options)?)
 }
 
+/// `batches` of `given`'s columns as one of `s`'s, as `conform` makes each. A column at a time: its pieces go once they are joined,
+/// so what a load sent is held once, and one column of it twice.
+pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef) -> Result<RecordBatch> {
+    use datafusion::arrow::array::{new_empty_array, new_null_array, Array};
+    let rows = batches.iter().map(|b| b.num_rows()).sum();
+    let mut pieces: Vec<Vec<ArrayRef>> = given.fields().iter().map(|_| Vec::with_capacity(batches.len())).collect();
+    for b in batches {
+        pieces.iter_mut().zip(b.columns()).for_each(|(of, c)| of.push(c.clone()));
+    }
+    let columns = s.fields().iter().map(|f| {
+        let Ok(i) = given.index_of(f.name()) else { return Ok(new_null_array(f.data_type(), rows)) };
+        let mut of = std::mem::take(&mut pieces[i]);
+        if given.field(i) != &**f {
+            for c in &mut of {
+                *c = strict_from(c, given.field(i), f)?;
+            }
+        }
+        Ok(match of.is_empty() {
+            true => new_empty_array(f.data_type()),
+            false => datafusion::arrow::compute::concat(&of.iter().map(|c| &**c as &dyn Array).collect::<Vec<_>>())?,
+        })
+    });
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    Ok(RecordBatch::try_new_with_options(s.clone(), columns.collect::<Result<Vec<_>>>()?, &options)?)
+}
+
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a
 /// list, a struct or a map read as a query's cast reads it (`leaves::cast_as`, 12-08 audit H1).
 pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(crate::leaves::cast_as(c, t, false)?) }
@@ -417,6 +443,30 @@ mod tests {
         let rows = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, true)])), vec![n]).expect("rows");
         let broke = breaking(&SessionContext::new(), &rows, "n > 0").expect("plans");
         assert_eq!(broke.iter().collect::<Vec<_>>(), [Some(false), Some(true), Some(false), Some(true)]);
+    }
+
+    /// The batches of one stream joined a column at a time are the rows `conform` makes of each, one after another: a column cast,
+    /// moved, left out or not the table's, and no batch at all; a value that won't go is refused in the same words.
+    #[test]
+    fn batches_joined_a_column_at_a_time_are_each_conformed() {
+        use datafusion::arrow::array::{DictionaryArray, Int64Array, LargeStringArray};
+        use datafusion::arrow::datatypes::Int32Type;
+        let s: SchemaRef = Arc::new(Schema::new([("a", DataType::Int32), ("t", DataType::Utf8), ("d", DataType::Utf8), ("none", DataType::Boolean), ("same", DataType::Int64)].map(|(n, t)| Field::new(n, t, true)).to_vec()));
+        let batch = |from: i64, n: i64| {
+            let ids = || Int64Array::from_iter((from..from + n).map(|i| (i % 5 > 0).then_some(i)));
+            let words = || (from..from + n).map(|i| (i % 3 > 0).then(|| format!("w{}", i % 7))).collect::<Vec<_>>();
+            let d: DictionaryArray<Int32Type> = words().iter().map(|w| w.as_deref()).collect();
+            let columns: [(&str, ArrayRef); 5] = [("same", Arc::new(ids())), ("d", Arc::new(d)), ("other", Arc::new(ids())), ("t", Arc::new(LargeStringArray::from(words()))), ("a", Arc::new(ids()))];
+            RecordBatch::try_from_iter_with_nullable(columns.map(|(n, c)| (n, c, true))).expect("a batch")
+        };
+        let given = batch(0, 1).schema();
+        for sent in [vec![], vec![batch(0, 9)], vec![batch(0, 40), batch(40, 0), batch(40, 3)]] {
+            let each = sent.iter().map(|b| conform(b, &s).expect("conforms")).collect::<Vec<_>>();
+            assert_eq!(joined(&given, sent, &s).expect("joins"), datafusion::arrow::compute::concat_batches(&s, &each).expect("concat"));
+        }
+        let wide = [batch(1, 3), batch(1 << 40, 3)];
+        let one = conform(&wide[1], &s).expect_err("past an INTEGER").to_string();
+        assert_eq!(joined(&given, wide.to_vec(), &s).expect_err("past an INTEGER").to_string(), one);
     }
 
     /// A float's zero is one value in a CHECK, an expectation, an upsert's condition and a DEFAULT, as in a query's WHERE:
