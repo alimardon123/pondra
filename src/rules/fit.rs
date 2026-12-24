@@ -175,7 +175,8 @@ fn simplified(base: &SessionContext, e: datafusion::logical_expr::Expr, schema: 
     use datafusion::logical_expr::simplify::SimplifyContext;
     use datafusion::optimizer::simplify_expressions::ExprSimplifier;
     let options = Arc::clone(base.state_ref().read().config_options());
-    ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::clone(schema)).with_config_options(options).with_query_execution_start_time(Some(at)).build()).simplify(e)
+    let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::clone(schema)).with_config_options(options).with_query_execution_start_time(Some(at)).build());
+    crate::optimize::simplified(e, schema, &simplifier)
 }
 
 /// `expr`, an expression of no column (a DEFAULT), parsed and analyzed as a query's projection is (`analyzed`): what
@@ -259,7 +260,7 @@ pub fn plan(base: &SessionContext, schema: &SchemaRef, check: &str) -> Result<(A
     };
     let options = Arc::new(datafusion::config::ConfigOptions::clone(base.state_ref().read().config_options()));
     let now = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).with_config_options(options).with_current_time().build());
-    let expr = now.simplify(now.coerce(expr, &schema)?)?;
+    let expr = crate::optimize::simplified(now.coerce(expr, &schema)?, &schema, &now)?;
     // (as a query's WHERE has it after the simplifier: a float IN list's zero is an `=`, which takes -0.0 too, 11-06 audit M5)
     let expr = crate::zeros_in::alone(expr, &schema)?;
     Ok((crate::checked::physical(&*base.state_ref().read(), expr, &schema)?, !changing))

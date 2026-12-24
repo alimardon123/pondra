@@ -4558,12 +4558,22 @@ async fn changing(l: &Locks<'_>, rules: &Arc<crate::rules::Table>, stmt: &Stmt, 
 async fn point(l: &Locks<'_>, key: &[String], set_to: Option<&[(String, String)]>, snapshot: u64) -> Result<Option<Changed>> {
     let (lake, name, meta) = (&l.app.lake, l.name, l.meta);
     let (row, at, keys) = passes(l, snapshot, |at| async move {
-        let row = change_one(lake, name, meta, key, Some(at), set_to, None).await?;
+        let row = or_sql(l, change_one(lake, name, meta, key, Some(at), set_to, None).await)?;
         let locked = row.as_ref().is_some_and(|(old, _)| set_to.is_some() || !old.is_empty());
         Ok((row, if locked { vec![key.to_vec()] } else { vec![] }))
     })
     .await?;
     Ok(row.map(|(old, new)| (old, new, at, keys)))
+}
+
+/// One pass's answer for one key, whose row may have changed since its snapshot (40001). READ COMMITTED reads it again as it is now
+/// (`locks::passes`). A REPEATABLE READ's is SQL's to work out (None): it says whether the snapshot held the row, and so whether it
+/// is a conflict or no row at all.
+fn or_sql<T>(l: &Locks<'_>, found: Result<Option<T>>) -> Result<Option<T>> {
+    match found {
+        Err(e) if !l.committed && crate::codes::of(&e) == "40001" => Ok(None),
+        found => found,
+    }
 }
 
 /// A one-row upsert of one key (`change::Merge::point_upsert`), worked out from the key's row as `point` works out an UPDATE
@@ -4584,7 +4594,7 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
     let Some(key) = keys.pop() else { return Ok(None) };
     let (key, proposed, inserted) = (&key, &proposed, &inserted);
     let (done, at, keys) = passes(l, snapshot, |at| async move {
-        let found = upsert_row(l, key, proposed, inserted, at, m.alias(), p).await?;
+        let found = or_sql(l, upsert_row(l, key, proposed, inserted, at, m.alias(), p).await)?;
         let keys = if found.is_some() { vec![key.clone()] } else { vec![] };
         Ok((found, keys))
     })
@@ -5816,7 +5826,8 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     let nowait = matches!(lock.nonblock, Some(NonBlock::Nowait));
     let wait = if nowait { Some(Duration::ZERO) } else { lock_wait() };
     let taken = AtomicBool::new(false);
-    let l = Locks { app, name: table_name, meta: &meta, owner: id, txn: true, locking: true, committed: level == Level::Committed, most: None, wait, taken: &taken, scope };
+    let committed = level == Level::Committed;
+    let l = Locks { app, name: table_name, meta: &meta, owner: id, txn: true, locking: true, committed, most: None, wait, taken: &taken, scope };
     // (no pass cap: a pass that repeats locks a key it hadn't held, and one that adds none ends the passes (`passes`); a job
     // queue's workers wait their turn as Postgres's FOR UPDATE makes them, rather than failing with 40001 after a few tries)
     let (rows, at, keys) = passes(&l, snapshot, |at| {
@@ -5826,7 +5837,8 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
                 match current(lake, table_name, &p.meta, key, Some(at)).await? {
                     Current::Row(r) => return Ok((vec![p.shaped(&r)?], vec![key.clone()])),
                     Current::Gone => return Ok((vec![RecordBatch::new_empty(p.schema()?)], vec![])),
-                    Current::Changed => {} // (since `at`: SQL reads the row it was then, or none)
+                    Current::Changed if committed => return Err(conflict(table_name)), // (read again as it is now: `passes`)
+                    Current::Changed => {} // (since the snapshot: SQL reads the row it held, or none)
                 }
             }
             let text = crate::text::sql(&Statement::Query(Box::new(with_keys(q, cols))));
@@ -7444,7 +7456,8 @@ fn ids_of(b: &RecordBatch, version: bool) -> Result<Vec<(Vec<String>, u64)>> {
 
 // ---------------------------------------------------------------- one key, without planning
 
-/// One key's row now (ADR-036 §6): the transaction's own version, the lake's as of the read point, none, or changed since it.
+/// One key's row now (ADR-036 §6): the transaction's own version, the lake's as of the read point, none, or changed since it (or
+/// none now, in a table that changed since: a row deleted meanwhile, or one that never was).
 enum Current {
     Row(RecordBatch),
     Gone,
@@ -7478,7 +7491,13 @@ async fn current(lake: &Lake, table: &str, meta: &TableMeta, key: &[String], sna
     }
     // (a table its CREATE TABLE made under a hidden name: its rows in the log are there, T9)
     let stored = stored_as(lake, table);
-    let Some((r, version, created)) = crate::serve::lookup_versioned(lake, stored.as_deref().unwrap_or(table), meta, key).await? else { return Ok(Current::Gone) };
+    let Some((r, version, created)) = crate::serve::lookup_versioned(lake, stored.as_deref().unwrap_or(table), meta, key).await? else {
+        let changed = match snapshot {
+            Some(s) => committed_since(lake, stored.as_deref().unwrap_or(table), s).await?,
+            None => false,
+        };
+        return Ok(if changed { Current::Changed } else { Current::Gone });
+    };
     if snapshot.is_some_and(|s| version > s) {
         return Ok(Current::Changed);
     }
@@ -7486,6 +7505,15 @@ async fn current(lake: &Lake, table: &str, meta: &TableMeta, key: &[String], sna
     let at: ArrayRef = Arc::new(datafusion::arrow::array::TimestampMicrosecondArray::from(vec![created]).with_timezone("UTC"));
     let r = set(&r, crate::text::CREATED, at)?;
     Ok(Current::Row(crate::query::conform(&r, &target)?))
+}
+
+/// Did `table` take a commit after `since`, as this node has it: rows in the log, or moved or purged from its files since?
+async fn committed_since(lake: &Lake, table: &str, since: u64) -> Result<bool> {
+    if lake.visible() <= since {
+        return Ok(false);
+    }
+    let logged = lake.segments_after(since).await?.iter().any(|(_, s)| s.parts.contains_key(table));
+    Ok(logged || lake.cat.meta(&table_key(table)).await?.is_some_and(|m| m.rows_at > since || m.purged() > since))
 }
 
 /// A table a point change works one key's row out for (`point_change`, `change::Merge::point_upsert`): keyed, with no merge, no
@@ -7534,13 +7562,14 @@ fn key_text(meta: &TableMeta, key: &[String]) -> Result<Vec<String>> {
 }
 
 /// The row of `key` as the read point gives it, with its new version by `set_to` (None: a DELETE, which has none): its old and new
-/// versions (none: the row is gone). In a transaction (`snapshot`) the row is its own version or the snapshot's; one changed since
-/// refuses it at once (40001: its COMMIT would be). `excluded`: an upsert's proposed row and the name the target goes by, so that `set_to` reads the old row as
+/// versions (none: no row has the key; its SET is read all the same, so that one that names no column is refused as any is). In a
+/// transaction (`snapshot`) the row is its own version or the snapshot's; one changed since is 40001 (`or_sql`). `excluded`: an upsert's proposed row and the name the target goes by, so that `set_to` reads the old row as
 /// `alias.c` and the proposed one as `excluded.c` (`evaluate_in`). None: SQL works the UPDATE out (a value only SQL can
 /// evaluate, or an unqualified column both rows have).
 pub(crate) async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &[String], snapshot: Option<u64>, set_to: Option<&[(String, String)]>, excluded: Option<(&str, &RecordBatch)>) -> Result<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>> {
-    let row = match current(lake, name, meta, key, snapshot).await? {
-        Current::Row(r) => r,
+    let (row, held) = match current(lake, name, meta, key, snapshot).await? {
+        Current::Row(r) => (r, true),
+        Current::Gone if set_to.is_some() => (RecordBatch::new_empty(row_schema(meta)?), false),
         Current::Gone => return Ok(Some((vec![], vec![]))),
         Current::Changed => return Err(conflict(name)),
     };
@@ -7549,7 +7578,7 @@ pub(crate) async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &
     let (rows, schema) = match excluded {
         Some((alias, proposed)) => {
             let proposed = proposed.clone().with_schema(crate::column_types::typed(proposed.schema(), |n| meta.held_of(n)))?; // (marked as the table's columns are)
-            joined(alias, &row, &proposed)?
+            joined(alias, &row, &proposed.slice(0, row.num_rows()))?
         }
         None => {
             let (of, table) = crate::text::split(name);
@@ -7573,6 +7602,9 @@ pub(crate) async fn change_one(lake: &Lake, name: &str, meta: &TableMeta, key: &
             None => crate::rules::fit::strict_to(&v, &f)?,
         };
         new = set(&new, c, v)?;
+    }
+    if !held {
+        return Ok(Some((vec![], vec![])));
     }
     let keep: Vec<usize> = (0..new.num_columns()).filter(|&i| new.schema().field(i).name() != crate::text::VERSION).collect();
     Ok(Some((vec![row], vec![new.project(&keep)?])))

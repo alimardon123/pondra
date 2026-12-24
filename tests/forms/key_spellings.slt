@@ -306,3 +306,105 @@ DROP TABLE kt
 
 statement ok
 DROP TABLE ku
+
+# A SET that calls a function is worked out as a query works it out: a DECIMAL's fraction, and a number past its type
+statement ok
+CREATE TABLE ksn (id INT PRIMARY KEY, n NUMERIC(10, 2), b BIGINT, v TEXT)
+
+statement ok
+INSERT INTO ksn VALUES (1, 3.50, 7, 'x')
+
+statement count 1
+UPDATE ksn SET n = COALESCE(n, 0) % 1 WHERE id = 1
+
+query R
+SELECT n FROM ksn WHERE id = 1
+----
+0.5
+
+statement error 22003
+UPDATE ksn SET b = abs(b) + (9223372036854775807 + 1) WHERE id = 1
+
+statement error 22003
+UPDATE ksn SET b = COALESCE(9223372036854775807, 0) + 1 WHERE id = 1
+
+statement error 22003
+UPDATE ksn SET b = length('abc') * 9223372036854775807 WHERE ksn.id = 1
+
+statement count 1
+UPDATE ksn SET v = (COALESCE(n, 1) * 0)::text WHERE id = 1
+
+query IT
+SELECT b, v FROM ksn WHERE id = 1
+----
+7 0.00
+
+statement ok
+INSERT INTO ksn VALUES (1, 9.75, 0, 'y') ON CONFLICT (id) DO UPDATE SET n = COALESCE(excluded.n, 0) % 1, b = COALESCE(ksn.b, 0) + 1
+
+query RI
+SELECT n, b FROM ksn WHERE id = 1
+----
+0.75 8
+
+statement error 22003
+INSERT INTO ksn VALUES (1, 1, 1, 'y') ON CONFLICT (id) DO UPDATE SET b = COALESCE(ksn.b, 0) + 9223372036854775807
+
+# a DEFAULT and a CHECK too
+statement ok
+CREATE TABLE ksd (id INT PRIMARY KEY, n NUMERIC(10, 2) CHECK (COALESCE(n, 0) % 1 = 0), b NUMERIC(10, 2) DEFAULT abs(3.50) % 1)
+
+statement error 23514
+INSERT INTO ksd (id, n) VALUES (1, 2.50)
+
+statement ok
+INSERT INTO ksd (id, n) VALUES (1, 2)
+
+query R
+SELECT b FROM ksd WHERE id = 1
+----
+0.5
+
+statement ok
+DROP TABLE ksd
+
+# A SET is read where no row has the key too
+statement error 42703
+UPDATE ksn SET v = nosuch WHERE ksn.id = 77
+
+statement error 42883
+UPDATE ksn SET v = nosuchfn(v) WHERE id = 77
+
+statement count 0
+UPDATE ksn SET v = upper(ksn.v), b = b + 1 WHERE ksn.id = 77
+
+statement error
+INSERT INTO ksn VALUES (77, 1, 1, 'y') ON CONFLICT (id) DO UPDATE SET v = zz.v
+
+# A page, a boolean and a name that SQL refuses
+statement error
+SELECT ksn.b FROM ksn WHERE ksn.id = 1 LIMIT 9223372036854775808
+
+statement error
+SELECT b FROM ksn WHERE id = 1 LIMIT -1
+
+statement ok
+CREATE TABLE ksb (k TEXT PRIMARY KEY, b INT)
+
+statement ok
+INSERT INTO ksb VALUES ('true', 1), ('1', 2)
+
+statement error
+SELECT b FROM ksb WHERE k IN (true)
+
+statement error
+SELECT b FROM ksb WHERE k = 1
+
+statement error 42P01
+SELECT b FROM "public.ksb" WHERE k = 'true'
+
+statement ok
+DROP TABLE ksb
+
+statement ok
+DROP TABLE ksn

@@ -289,9 +289,8 @@ impl Point {
     /// cast changes or refuses; or a LIMIT or an OFFSET that leaves the row out.
     pub fn key_by(&self, params: &HashMap<String, serde_json::Value>) -> Option<Vec<(&str, ScalarValue)>> {
         use serde_json::Value;
-        let text = |c: &str| self.meta.columns().any(|(n, t)| n == c && t.contains("Utf8"));
         let count = |p: &String| match params.get(p)? {
-            Value::Number(n) => n.as_u64(),
+            Value::Number(n) => n.as_i64(),
             Value::String(s) => s.parse().ok(),
             _ => None,
         };
@@ -304,8 +303,8 @@ impl Point {
                 let (name, cast) = self.params.get(k)?;
                 let value = match params.get(name)? {
                     Value::String(s) => s.clone(),
-                    Value::Number(n) if !text(k) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) if number(&self.meta, k) => n.to_string(),
+                    Value::Bool(b) if boolean(&self.meta, k) => b.to_string(),
                     _ => return None,
                 };
                 cast.map_or(true, |c| c.keeps(&value)).then(|| spelled(&self.meta, k, value))
@@ -551,6 +550,7 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
     }
     // (a table's name, its schema's before it or not, `public.t` being t as everywhere: `ddl::resolve`)
     let table = match parts(name).as_deref() {
+        Some(by) if by.iter().any(|p| p.contains('.')) => return Ok(None), // (`"s.t"` is one name, and no table's)
         Some([t]) => t.clone(),
         Some([s, t]) => crate::text::join(s, t),
         _ => return Ok(None),
@@ -561,7 +561,11 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
         return Ok(None);
     }
     let Some(Keyed { key, params, cast }) = key_of(&meta, &from, filter) else { return Ok(None) };
-    let one = number(&s.projection);
+    // (one parameter for a key and a page has the type of one of them: SQL says which)
+    if params.values().any(|(p, _)| [&limit, &offset].into_iter().flatten().any(|page| page == p)) {
+        return Ok(None);
+    }
+    let one = numeral(&s.projection);
     let Some((names, shown)) = one.as_ref().map(|_| Default::default()).or_else(|| answered(&meta, &from, &s.projection)) else { return Ok(None) };
     let point = Point::new(table, meta, names, shown, key, params).ok().map(|p| Point { limit, offset, cast, ..p });
     Ok(point.map(|p| match one {
@@ -574,7 +578,7 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
 /// as a number that leaves its one row in: `LIMIT 21`, `OFFSET 0`). None: a page that may leave it out, which SQL answers.
 fn page(clause: Option<&datafusion::sql::sqlparser::ast::LimitClause>) -> Option<(Option<String>, Option<String>)> {
     use datafusion::sql::sqlparser::ast::{Expr, LimitClause, Value};
-    let part = |e: Option<&Expr>, leaves: fn(u64) -> bool| match e {
+    let part = |e: Option<&Expr>, leaves: fn(i64) -> bool| match e {
         None => Some(None),
         Some(Expr::Value(v)) => match &v.value {
             Value::Placeholder(p) => Some(Some(p.trim_start_matches('$').to_string())),
@@ -649,7 +653,7 @@ fn answered(meta: &TableMeta, from: &[String], items: &[datafusion::sql::sqlpars
 }
 
 /// The one number a SELECT list is, and the name it gives it: `SELECT 1 AS one`, which an ORM's `exists` sends.
-fn number(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64, Option<String>)> {
+fn numeral(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64, Option<String>)> {
     use datafusion::sql::sqlparser::ast::{Expr, SelectItem, Value};
     let (e, name) = match items {
         [SelectItem::UnnamedExpr(e)] => (e, None),
@@ -701,8 +705,12 @@ impl Cast {
     }
 }
 
-/// Is column `c` one of text, as it is stored? And of whole numbers?
+/// Is column `c` one of text, as it is stored? And of booleans, of whole numbers, of any numbers?
 fn text(meta: &TableMeta, c: &str) -> bool { meta.columns().any(|(n, t)| n == c && t.contains("Utf8")) }
+
+fn boolean(meta: &TableMeta, c: &str) -> bool { meta.columns().any(|(n, t)| n == c && t == "Boolean") }
+
+fn number(meta: &TableMeta, c: &str) -> bool { whole(meta, c) || meta.columns().any(|(n, t)| n == c && (t.starts_with("Float") || t.starts_with("Decimal"))) }
 
 fn whole(meta: &TableMeta, c: &str) -> bool {
     meta.columns().any(|(n, t)| n == c && matches!(t, "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"))
@@ -751,8 +759,8 @@ fn key_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser
                 // `N'O''Brien'` are all `O'Brien`)
                 Value::SingleQuotedString(s) | Value::EscapedStringLiteral(s) | Value::NationalStringLiteral(s) | Value::DollarQuotedString(DollarQuotedString { value: s, .. }) => Some(s.clone()),
                 // (a number for a text key is compared as SQL converts the two: SQL answers it)
-                Value::Number(n, false) if !text(meta, &c) => Some(n.clone()),
-                Value::Boolean(b) => Some(b.to_string()),
+                Value::Number(n, false) if number(meta, &c) => Some(n.clone()),
+                Value::Boolean(b) if boolean(meta, &c) => Some(b.to_string()),
                 _ => return None, // (NULL, X'…', b'…', U&'…' and the like: SQL answers them)
             },
             // (a whole-number constant for an integer key, `id = 7 * 12345` or `id = -5`: its value; a value its column's
@@ -2064,10 +2072,11 @@ mod tests {
             assert_eq!(key(spelled), k("2", "O'Brien"), "{spelled}");
         }
         assert_eq!(key("b = E'a\\tb' AND a = 2"), k("2", "a\tb"), "an escape as the character it stands for");
-        for other in ["a = 1 AND b = X'61'", "a = 1 AND b = 5", "a = 1.5L AND b = 'x'", "a = 1 AND b = U&'x'"] {
+        for other in ["a = 1 AND b = X'61'", "a = 1 AND b = 5", "a = 1.5L AND b = 'x'", "a = 1 AND b = U&'x'", "a = true AND b = 'x'", "a = 1 AND b = true"] {
             assert_eq!(key(other), None, "{other}");
         }
-        assert_eq!(key("a = true AND b = 'x'"), k("true", "x"), "a boolean as before (its key's type converts it or SQL answers)");
+        let flag = { let mut entry = TableMeta::with_columns(vec![("f".into(), "Boolean".into())]); entry.key = vec!["f".into()]; entry };
+        assert_eq!([key_where(&flag, "t", "f = true"), key_where(&flag, "t", "f = 1")], [Some(vec!["true".to_string()]), None], "a boolean for a boolean's key alone, and no number for it");
         let uuid = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("u".into(), "Utf8".into())], sql_types: [("u".to_string(), "uuid".to_string())].into(), ..Default::default() }); entry.key = vec!["u".into()]; entry };
         assert_eq!(key_where(&uuid, "t", "u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'"), Some(vec!["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_string()]), "a uuid as the column holds it");
         assert_eq!(key_where(&uuid, "t", "t.u = 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid"), Some(vec!["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11".to_string()]), "and one cast to it");
