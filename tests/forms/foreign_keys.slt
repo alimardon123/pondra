@@ -682,3 +682,72 @@ INSERT INTO fd_d VALUES (2, 9)
 
 statement ok
 DROP TABLE fd_d
+
+# An UPDATE asks a parent only for a key it changes, as Postgres does: a NOT VALID key's old orphan takes any other change (by its key,
+# planned, of its own primary key, by a MERGE, an upsert and another key's action), and a new missing parent is refused each time
+statement ok
+CREATE TABLE fk_up (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO fk_up VALUES (1), (2)
+
+statement ok
+CREATE TABLE fk_uc (id INT PRIMARY KEY, p INT, v INT, k INT)
+
+statement ok
+INSERT INTO fk_uc VALUES (1, 9, 0, 2), (2, 8, 0, 2), (3, 1, 0, 1)
+
+statement ok
+ALTER TABLE fk_uc ADD CONSTRAINT fk_uc_old FOREIGN KEY (p) REFERENCES fk_up (id) NOT VALID
+
+statement ok
+ALTER TABLE fk_uc ADD CONSTRAINT fk_uc_good FOREIGN KEY (k) REFERENCES fk_up (id) ON UPDATE CASCADE
+
+statement ok
+UPDATE fk_uc SET v = 1 WHERE id = 1
+
+statement ok
+UPDATE fk_uc SET v = v + 1, p = p WHERE v >= 0
+
+statement ok
+UPDATE fk_uc SET id = 11 WHERE id = 1
+
+statement ok
+MERGE INTO fk_uc USING (VALUES (11, 5), (3, 6)) s(i, x) ON fk_uc.id = s.i WHEN MATCHED THEN UPDATE SET v = s.x
+
+statement ok
+INSERT INTO fk_uc VALUES (11, 9, 7, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v
+
+statement ok
+UPDATE fk_up SET id = 20 WHERE id = 2
+
+statement error 23503
+UPDATE fk_uc SET p = 7 WHERE id = 11
+
+statement error 23503
+UPDATE fk_uc SET p = 7, v = 9 WHERE v >= 0
+
+statement error 23503
+MERGE INTO fk_uc USING (VALUES (11, 7)) s(i, x) ON fk_uc.id = s.i WHEN MATCHED THEN UPDATE SET p = s.x
+
+statement error 23503
+INSERT INTO fk_uc VALUES (11, 7, 7, 2) ON CONFLICT (id) DO UPDATE SET p = excluded.p
+
+statement error 23503
+INSERT INTO fk_uc VALUES (4, 9, 0, NULL)
+
+statement ok
+UPDATE fk_uc SET p = NULL WHERE id = 2
+
+query IIII
+SELECT id, p, v, k FROM fk_uc ORDER BY id
+----
+2 NULL 1 20
+3 1 6 1
+11 9 7 20
+
+statement ok
+DROP TABLE fk_uc
+
+statement ok
+DROP TABLE fk_up

@@ -1076,7 +1076,7 @@ impl Backend {
         };
         let scope = self.scope();
         if !crate::temp::mentioned(&written) {
-            if let Ok(Some(p)) = crate::serve::point(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
+            if let Ok(Some(p)) = crate::serve::plan(&self.app.lake, written.trim().trim_end_matches(';'), &scope).await {
                 return Arc::new(p.shape(&scope));
             }
         }
@@ -2025,10 +2025,10 @@ fn encode<E: Encoder>(row: &mut E, c: &ArrayRef, at: std::ops::Range<usize>, t: 
         DataType::UInt32 => each!(c.as_primitive::<datafusion::arrow::datatypes::UInt32Type>(), |a, i| a.value(i)),
         DataType::Float32 => each!(c.as_primitive::<Float32Type>(), |a, i| PgFloat(a.value(i))),
         DataType::Float64 => each!(c.as_primitive::<Float64Type>(), |a, i| PgFloat(a.value(i))),
-        DataType::Date32 => each!(c.as_primitive::<Date32Type>(), |a, i| a.value_as_date(i)),
+        DataType::Date32 => each!(c.as_primitive::<Date32Type>(), |a, i| PgDay(a.value(i))),
         DataType::Time64(_) => each!(c.as_primitive::<Time64MicrosecondType>(), |a, i| PgTime(a.value(i))),
         DataType::Interval(_) => each!(c.as_primitive::<IntervalMonthDayNanoType>(), |a, i| PgInterval::of(a.value(i))),
-        DataType::Timestamp(_, zone) => each!(c.as_primitive::<TimestampMicrosecondType>(), |a, i| a.value_as_datetime(i).map(|at| PgStamp { at, zoned: zone.is_some() })),
+        DataType::Timestamp(_, zone) => each!(c.as_primitive::<TimestampMicrosecondType>(), |a, i| PgStamp { micros: a.value(i), zoned: zone.is_some() }),
         DataType::Binary => each!(c.as_binary::<i32>(), |a, i| a.value(i)),
         DataType::FixedSizeBinary(_) => each!(c.as_fixed_size_binary(), |a, i| PgInet(a.value(i).to_vec())), // (an INET's: any other goes as Binary)
         DataType::Decimal128(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>(), |a, i| Numeric(a.value_as_string(i))),
@@ -2301,18 +2301,43 @@ impl pgwire::types::ToSqlText for PgTime {
     }
 }
 
-/// A TIMESTAMP or TIMESTAMPTZ as Postgres sends it: in ISO text with as few fraction digits as the value
-/// needs (`2026-01-01 00:00:00`, where pgwire writes `…00.000000`), an instant with `+00`; in binary as
-/// chrono's. Another DateStyle, or a year before 1, is pgwire's.
+/// A DATE (days since 1970) as Postgres sends it: its text, or its days since 2000. A DateStyle other than ISO is pgwire's.
+#[derive(Debug)]
+struct PgDay(i32);
+
+impl postgres_types::ToSql for PgDay {
+    fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        use bytes::BufMut;
+        out.put_i32(self.0.checked_sub(10_957).ok_or("a date out of range")?);
+        Ok(postgres_types::IsNull::No)
+    }
+    fn accepts(ty: &Type) -> bool { *ty == Type::DATE }
+    postgres_types::to_sql_checked!();
+}
+
+impl pgwire::types::ToSqlText for PgDay {
+    fn to_sql_text(&self, ty: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match datafusion::arrow::temporal_conversions::date32_to_datetime(self.0).filter(|_| !iso(o)) {
+            Some(at) => at.date().to_sql_text(ty, out, o),
+            None => written(out, |text| crate::moment_text::day(text, self.0.into(), |_| ())),
+        }
+    }
+}
+
+/// A TIMESTAMP or TIMESTAMPTZ (microseconds since 1970) as Postgres sends it: in ISO text with as few fraction digits as the value
+/// needs (`2026-01-01 00:00:00`, where pgwire writes `…00.000000`), an instant with `+00`; in binary as its microseconds since
+/// 2000. Another DateStyle is pgwire's.
 #[derive(Debug)]
 struct PgStamp {
-    at: chrono::NaiveDateTime,
+    micros: i64,
     zoned: bool,
 }
 
 impl postgres_types::ToSql for PgStamp {
-    fn to_sql(&self, ty: &Type, out: &mut bytes::BytesMut) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        if self.zoned { self.at.and_utc().to_sql(ty, out) } else { self.at.to_sql(ty, out) }
+    fn to_sql(&self, _: &Type, out: &mut bytes::BytesMut) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        use bytes::BufMut;
+        out.put_i64(self.micros.checked_sub(946_684_800_000_000).ok_or("a timestamp out of range")?);
+        Ok(postgres_types::IsNull::No)
     }
     fn accepts(ty: &Type) -> bool { matches!(*ty, Type::TIMESTAMP | Type::TIMESTAMPTZ) }
     postgres_types::to_sql_checked!();
@@ -2320,13 +2345,22 @@ impl postgres_types::ToSql for PgStamp {
 
 impl pgwire::types::ToSqlText for PgStamp {
     fn to_sql_text(&self, ty: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        use chrono::Datelike;
-        if !o.date_style.trim_start().to_ascii_uppercase().starts_with("ISO") || self.at.year() < 1 {
-            return if self.zoned { self.at.and_utc().to_sql_text(ty, out, o) } else { self.at.to_sql_text(ty, out, o) };
+        let fraction = (self.micros.rem_euclid(1_000_000), 6);
+        match chrono::DateTime::from_timestamp_micros(self.micros).filter(|_| !iso(o)) {
+            Some(at) if self.zoned => at.to_sql_text(ty, out, o),
+            Some(at) => at.naive_utc().to_sql_text(ty, out, o),
+            None => written(out, |text| crate::moment_text::stamp(text, self.micros.div_euclid(1_000_000), fraction, ' ', if self.zoned { "+00" } else { "" })),
         }
-        out.extend_from_slice(crate::pg_values::stamp_text(self.at, self.zoned).as_bytes());
-        Ok(postgres_types::IsNull::No)
     }
+}
+
+/// Whether the DateStyle is ISO's.
+fn iso(o: &pgwire::types::format::FormatOptions) -> bool { o.date_style.trim_start().as_bytes().get(..3).is_some_and(|s| s.eq_ignore_ascii_case(b"ISO")) }
+
+/// What `write` writes, after what `out` holds.
+fn written(out: &mut bytes::BytesMut, write: impl FnOnce(&mut Vec<u8>)) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+    out.extend_from_slice(crate::moment_text::text(write).as_bytes());
+    Ok(postgres_types::IsNull::No)
 }
 
 /// A uuid as Postgres sends it: its text, or its 16 bytes (a column holds the text: `types.rs`).
@@ -3647,7 +3681,7 @@ impl Backend {
 
     /// `param_types`, but for uuids and jsons (`pg_types`), which are text to the planner.
     async fn inferred(&self, sql: &str, stmt: &StoredStatement<Prepared>, planned: bool) -> Params {
-        if let Ok(Some(p)) = crate::serve::point(&self.app.lake, sql, &self.scope()).await {
+        if let Ok(Some(p)) = crate::serve::plan(&self.app.lake, sql, &self.scope()).await {
             // (a key lookup's: its key's types, or their casts', unplanned)
             let mut types: Vec<Type> = p.parameters(sql).iter().map(|t| pg_type(t, FieldFormat::Text).0).collect();
             cast_types(sql, &mut types, |_| false);
@@ -3743,7 +3777,7 @@ impl Backend {
         // with (`serve::point`); not where a temporary table may stand for the lake's, as its run asks)
         if !crate::temp::mentioned(sql) {
             let scope = self.scope();
-            let point = crate::serve::point(&self.app.lake, sql, &scope).await.ok().flatten();
+            let point = crate::serve::plan(&self.app.lake, sql, &scope).await.ok().flatten();
             if let Some((schema, shape)) = point.and_then(|p| Some((p.schema().ok()?, p.shape(&scope)))) {
                 let schema = crate::pg_types::typed(&schema, &shape);
                 return Ok((described(&schema, &shape.places, format), Columns::Kept(schema, shape.places)));

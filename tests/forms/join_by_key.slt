@@ -1,0 +1,426 @@
+# A row with its parents' columns: a SELECT that joins other tables to a keyed table by their keys, found by its key, a list
+# of keys or a parent, with LEFT joins, keys of two columns, joins one after another, stars, orders and pages, and the same
+# after the rows change, in and out of a transaction. Each answer is Postgres 16's.
+
+# 1. Orders, their customers, the customers' regions, and a price by item and day. Order 3 has no customer, order 4 one that isn't there.
+statement ok
+CREATE TABLE jk_region (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE TABLE jk_customer (id BIGINT PRIMARY KEY, name TEXT, email VARCHAR(50), region INT, tag UUID, since DATE)
+
+statement ok
+CREATE TABLE jk_price (item INT, day INT, price NUMERIC(10,2), PRIMARY KEY (item, day))
+
+statement ok
+CREATE TABLE jk_code (code TEXT PRIMARY KEY, label TEXT)
+
+statement ok
+CREATE TABLE jk_order (id INT PRIMARY KEY, customer INT, item INT, day INT, total NUMERIC(10,2), name TEXT, code TEXT, made TIMESTAMP)
+
+statement ok
+INSERT INTO jk_region VALUES (1, 'north'), (2, 'south')
+
+statement ok
+INSERT INTO jk_customer VALUES (1, 'ann', 'ann@x', 1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '2020-01-02'), (2, 'bo', NULL, 2, NULL, NULL), (3, 'cy', 'cy@x', NULL, NULL, '2021-03-04'), (4, NULL, NULL, 9, NULL, NULL)
+
+statement ok
+INSERT INTO jk_price VALUES (1, 1, 1.50), (1, 2, 2.50), (2, 1, 3.00)
+
+statement ok
+INSERT INTO jk_code VALUES ('a', 'first'), ('B', 'second'), ('b', 'small')
+
+statement ok
+INSERT INTO jk_order VALUES (1, 1, 1, 1, 10.00, 'o1', 'a', '2026-01-02 03:04:05'), (2, 1, 1, 2, 5.00, 'o2', 'b', NULL), (3, NULL, 2, 1, 7.00, 'o3', NULL, NULL), (4, 99, 2, 2, 8.50, 'o4', 'z', NULL), (5, 2, 1, 1, NULL, 'o5', 'B', '2026-02-03 00:00:00'), (6, 3, NULL, 1, 9.00, 'o6', 'a', NULL), (7, 4, 2, 1, 1.25, 'o7', 'b', NULL), (8, 1, 2, 1, 2.00, NULL, 'a', NULL)
+
+# 2. One row by its key, with its customer's columns
+query IRT
+SELECT o.id, o.total, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 1
+----
+1 10 ann
+
+query IT
+SELECT o.id, c.name FROM jk_order o INNER JOIN jk_customer c ON o.customer = c.id WHERE o.id = 5
+----
+5 bo
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 3
+----
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 4
+----
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 12345
+----
+
+query IIT
+SELECT o.id, c.id, c.name FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.id = 3
+----
+3 NULL NULL
+
+query IIT
+SELECT o.id, c.id, c.name FROM jk_order o LEFT OUTER JOIN jk_customer c ON (c.id = o.customer) WHERE o.id = 4
+----
+4 NULL NULL
+
+query ITTTTT
+SELECT o.id, c.name AS who, c.email, c.tag, c.since, o.made FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.id = 1
+----
+1 ann ann@x a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 2020-01-02 2026-01-02T03:04:05
+
+query IT
+SELECT jk_order.id, jk_customer.name FROM jk_order JOIN jk_customer ON jk_customer.id = jk_order.customer WHERE jk_order.id = 7
+----
+7 NULL
+
+query RT
+SELECT total, email FROM jk_order o JOIN jk_customer c ON c.id = customer WHERE o.id = 1
+----
+10 ann@x
+
+query T
+SELECT c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 1
+----
+ann
+
+query I
+SELECT o.id FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 4
+----
+
+query I
+SELECT o.id FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.id = 4
+----
+4
+
+# 3. Stars, and columns of one name
+query IIIIRTTTITTITT
+SELECT * FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 1
+----
+1 1 1 1 10 o1 a 2026-01-02T03:04:05 1 ann ann@x 1 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 2020-01-02
+
+query IIIIRTTTT
+SELECT o.*, c.name FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.id = 4
+----
+4 99 2 2 8.5 o4 z NULL NULL
+
+query ITTITT
+SELECT c.* FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.id = 4
+----
+NULL NULL NULL NULL NULL NULL
+
+query IITT
+SELECT o.id, c.id, o.name, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+----
+2 1 o2 ann
+
+statement error 42702
+SELECT id FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+
+statement error 42702
+SELECT o.id FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE id = 2
+
+statement error 42703
+SELECT o.id, c.nothing FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+
+# 4. A key of two columns, a key that is a text, and joins one after another
+query IR
+SELECT o.id, p.price FROM jk_order o JOIN jk_price p ON p.item = o.item AND p.day = o.day WHERE o.id = 2
+----
+2 2.5
+
+query IR rowsort
+SELECT o.id, p.price FROM jk_order o LEFT JOIN jk_price p ON (p.day = o.day AND o.item = p.item) WHERE o.id IN (1, 2, 3, 4, 6)
+----
+1 1.5
+2 2.5
+3 3
+4 NULL
+6 NULL
+
+query IT rowsort
+SELECT o.id, k.label FROM jk_order o LEFT JOIN jk_code k ON k.code = o.code WHERE o.id IN (1, 2, 3, 4, 5)
+----
+1 first
+2 small
+3 NULL
+4 NULL
+5 second
+
+query ITT
+SELECT o.id, c.name, r.name AS region FROM jk_order o JOIN jk_customer c ON c.id = o.customer JOIN jk_region r ON r.id = c.region WHERE o.id = 5
+----
+5 bo south
+
+query ITT rowsort
+SELECT o.id, c.name, r.name AS region FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer LEFT JOIN jk_region r ON r.id = c.region WHERE o.id IN (1, 3, 4, 6, 7)
+----
+1 ann north
+3 NULL NULL
+4 NULL NULL
+6 cy NULL
+7 NULL NULL
+
+query ITT
+SELECT o.id, c.name, r.name AS region FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer JOIN jk_region r ON r.id = c.region WHERE o.id IN (1, 3, 4, 6, 7)
+----
+1 ann north
+
+query ITRT
+SELECT o.id, c.name, p.price, k.label FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer LEFT JOIN jk_price p ON p.item = o.item AND p.day = o.day LEFT JOIN jk_code k ON k.code = o.code WHERE o.id = 8
+----
+8 ann 3 first
+
+query ITT rowsort
+SELECT o.id, a.name AS a, b.name AS b FROM jk_order o LEFT JOIN jk_customer a ON a.id = o.customer LEFT JOIN jk_customer b ON b.id = o.item WHERE o.id IN (1, 4, 8)
+----
+1 ann ann
+4 NULL bo
+8 ann bo
+
+# 5. A parent's rows, with an order and a page: before the join where each row stays, after it where some go
+query IRT rowsort
+SELECT o.id, o.total, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.customer = 1
+----
+1 10 ann
+2 5 ann
+8 2 ann
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2 ORDER BY o.id
+----
+7 NULL
+8 ann
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2 ORDER BY o.id LIMIT 1
+----
+7 NULL
+
+query IT
+SELECT o.id, c.name FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2 ORDER BY o.id LIMIT 1
+----
+3 NULL
+
+query IT
+SELECT o.id, c.name FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2 ORDER BY o.id DESC LIMIT 2 OFFSET 1
+----
+7 NULL
+4 NULL
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2 ORDER BY o.id DESC LIMIT 2 OFFSET 1
+----
+7 NULL
+
+query IR
+SELECT o.id, o.total FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.item = 1 ORDER BY o.total DESC, o.id
+----
+5 NULL
+1 10
+2 5
+
+query IR
+SELECT o.id AS total, o.total AS id FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.item = 1 ORDER BY total DESC
+----
+5 NULL
+2 5
+1 10
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.item IS NULL
+----
+6 cy
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id IN (1, 2, 4, 5) AND o.item = 1 ORDER BY o.id
+----
+1 ann
+2 ann
+5 bo
+
+# 6. What a plan answers still answers: a condition or an order of the other table, a sum, a join by another column, USING, a right join
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2 AND c.name = 'ann'
+----
+8 ann
+
+query IT
+SELECT o.id, c.name FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer AND c.name = 'bo' WHERE o.item = 1 ORDER BY o.id
+----
+1 NULL
+2 NULL
+5 bo
+
+query IT
+SELECT o.id, c.name FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2 ORDER BY c.name, o.id
+----
+8 ann
+3 NULL
+4 NULL
+7 NULL
+
+query I
+SELECT count(*) FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.item = 2
+----
+2
+
+query TR
+SELECT c.name, sum(o.total) AS total FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name
+----
+ann 17
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.region = o.item WHERE o.id = 1
+----
+1 ann
+
+query IR
+SELECT o.id, p.price FROM jk_order o JOIN jk_price p ON p.item = o.item WHERE o.id = 1 ORDER BY p.price
+----
+1 1.5
+1 2.5
+
+query IR
+SELECT o.id, p.price FROM jk_order o JOIN jk_price p USING (item, day) WHERE o.id = 1
+----
+1 1.5
+
+query IT
+SELECT o.id, c.name FROM jk_order o RIGHT JOIN jk_customer c ON c.id = o.customer WHERE o.id = 1
+----
+1 ann
+
+query IT
+SELECT o.id, c.name FROM jk_order o, jk_customer c WHERE c.id = o.customer AND o.id = 1
+----
+1 ann
+
+query T
+SELECT upper(c.name) AS who FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 1
+----
+ANN
+
+# 7. The rows change: a customer renamed, one gone, one made, an order moved to another customer
+statement ok
+UPDATE jk_customer SET name = 'ann2' WHERE id = 1
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.customer = 1 ORDER BY o.id
+----
+1 ann2
+2 ann2
+8 ann2
+
+statement ok
+DELETE FROM jk_customer WHERE id = 2
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 5
+----
+
+query IT
+SELECT o.id, c.name FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer WHERE o.id = 5
+----
+5 NULL
+
+statement ok
+INSERT INTO jk_customer (id, name, region) VALUES (99, 'late', 2)
+
+query ITT
+SELECT o.id, c.name, r.name AS region FROM jk_order o LEFT JOIN jk_customer c ON c.id = o.customer LEFT JOIN jk_region r ON r.id = c.region WHERE o.id = 4
+----
+4 late south
+
+statement ok
+UPDATE jk_order SET customer = 3 WHERE id = 1
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 1
+----
+1 cy
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.customer = 1 ORDER BY o.id
+----
+2 ann2
+8 ann2
+
+# 8. In a transaction, its own writes are seen, and gone after a ROLLBACK
+statement ok
+BEGIN
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+----
+2 ann2
+
+statement ok
+UPDATE jk_customer SET name = 'mine' WHERE id = 1
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+----
+2 mine
+
+statement ok
+INSERT INTO jk_order (id, customer) VALUES (20, 1)
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 20
+----
+20 mine
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+----
+2 ann2
+
+query IT
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 20
+----
+
+# 9. A column added, renamed or gone is what the next one reads
+statement ok
+ALTER TABLE jk_customer ADD COLUMN vip BOOLEAN DEFAULT true
+
+query IT
+SELECT o.id, c.vip FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+----
+2 true
+
+statement ok
+ALTER TABLE jk_customer RENAME COLUMN name TO called
+
+query IT
+SELECT o.id, c.called FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+----
+2 ann2
+
+statement error 42703
+SELECT o.id, c.name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+
+query IT
+SELECT o.id, name FROM jk_order o JOIN jk_customer c ON c.id = o.customer WHERE o.id = 2
+----
+2 o2
+
+statement ok
+DROP TABLE jk_order
+
+statement ok
+DROP TABLE jk_customer
+
+statement ok
+DROP TABLE jk_region
+
+statement ok
+DROP TABLE jk_price
+
+statement ok
+DROP TABLE jk_code

@@ -1242,6 +1242,7 @@ impl App {
         }
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);
         let at = self.lake.cat.version(); // (read before what the run makes its answer from: `Catalog::seen` checks nothing newer)
+        crate::txn::caught_up(&self.lake); // (a transaction's statement reads as of then too, not as of when it began: others are given its answer)
         let version = self.version_for(query, scope).await; // (read after `covers`: this run reads at least this)
         crate::query::mark("answer kept?");
         let said = crate::routines::said();
