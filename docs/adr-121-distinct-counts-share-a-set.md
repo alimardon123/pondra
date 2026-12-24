@@ -11,12 +11,15 @@ aggregate to the final one. In Nexmark at 100 million events on four cores, Q16'
 
 ## Decision
 
-`one_set.rs` has an optimizer rule and the aggregate it writes. Two or more `count(DISTINCT x)` of one column in one GROUP BY, each under a FILTER or none, become
+`one_set.rs` has an optimizer rule and the aggregate it writes. Four or more `count(DISTINCT x)` of one column in one GROUP BY, each under a FILTER or none, become
 `count_distinct_by(x, f1, …, fn)`: one set of (group, value) with a bit a filter, 12 bytes a slot, answering a struct of the counts, which
 a projection above gives back under their old names. A count is the number of the group's values that have its bit.
 
 What stays as it was, and why:
 
+- **Two or three counts of a column.** What sharing saves is the sets of the counts under a FILTER, and a FILTER that keeps a row in a hundred makes a set
+  that costs next to nothing. How many rows one keeps isn't known when the query is planned, and the shared set costs more than a plain one (a bit a FILTER to
+  find, keep and send): two counts, one under such a FILTER, took up to a fifth longer than apart. Four gain with FILTERs as narrow as that too.
 - **No GROUP BY:** a set for each count takes 5 to 9 bytes a slot there, so two counts, one of them selective, are smaller apart.
 - **An `x` that isn't a plain column:** without the rule it is worked out only where the FILTER keeps the row, so `count(DISTINCT 100 / x) FILTER (WHERE x > 0)`
   must not become an argument of every row. (Where several counts have one such `x`, an earlier rule has made it a column, worked out where one of their
@@ -29,7 +32,7 @@ Three things that are easy to get wrong:
   their hashes. With one seed for both that is the order of its own slots too, so it fills them front to back, a quarter faster than in a scattered order. But
   then room for all of a run that is new must be there before it: else the front of the set is full while its back is empty, and each value that finds no
   place there looks for one through all of it. A run's first 1,024 values say how much of it is new, and the set grows once by that. (DataFusion's own set
-  has the order and not the room: two plain counts of 10 million different values in one group take it 44 CPU seconds, this one 1.5.)
+  has the order and not the room: a count of 10 million different values in one group, beside one of them under a FILTER, takes it 44 CPU seconds, this one 1.5.)
 - **A state is bytes.** With many groups a state is moved between the steps a group at a time, and Arrow moves a run of bytes with the least work: a group's
   state is one LargeBinary, 12 bytes a value. Two lists, or one of structs, took a tenth to a fifth more of the whole query.
 - **The aggregate tells its whole text.** `reuse.rs` runs two subplans of one text once, and DataFusion's short text of an expression leaves out casts' types and
@@ -50,8 +53,13 @@ MEASURED
 ## Considered
 
 - **A table of our own**, open addressing with a slot looked at at a time: a new value took over twice as long as in hashbrown's, since each look waits for
-  the memory the one before it asked for. Looking ahead at the slots of the next 16 to 256 rows made up half of that, and nothing on top of hashbrown's.
-- **Sharing from three counts on only**, as two with a selective filter gain least: not needed, they are level.
+  the memory the one before it asked for.
+- **Sharing two or three counts too, and going back to a set each where a FILTER turns out narrow.** Two ways to hold the same thing, for the queries that gain least.
+- **A lone `count(DISTINCT x)` through the set too.** DataFusion makes two GROUP BYs of it, one of (group, value) and one that counts, and the set takes 13 to 94%
+  more CPU than those.
+- **Asking for the memory of a value's slot 16 values before its turn.** In a set larger than the processor's cache each value is a wait for memory, and this takes
+  another 5 to 17% off a query of few groups. It is `unsafe` code for each kind of processor, which only the modules of the floors' list hold; the standard
+  library's own, `std::hint::prefetch_read`, needs none and isn't stable yet (Rust 1.101). It goes in with that.
 - **Counting at the end**, by a walk over the set, and not as each value comes: with 5 million groups that walk was an eighth of the query, each value's
   group being one more wait for memory.
 - **A set of rows of a Roaring bitmap a group and filter.** Smaller for dense ids, larger for sparse ones, and a new dependency.

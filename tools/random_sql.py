@@ -185,8 +185,9 @@ class Gen:
                 fn = r.choice(["count", "min", "max"] + (["sum"] if k in ("i", "b", "d") else []))
                 aggs.append(f"{fn}({c}) AS a{i}")
             if self.x.random() < 0.2:  # (one column's distinct values under several conditions: they share a set, `one_set.rs`)
-                (c, _), (d, _) = self.x.choice(cols), self.x.choice(cols)
-                aggs += [f"count(DISTINCT {c}) AS u0", f"count(DISTINCT {c}) FILTER (WHERE {d} IS NULL) AS u1", f"count(DISTINCT {c}) FILTER (WHERE {d} IS NOT NULL) AS u2"][self.x.randint(0, 1):]
+                (c, _), (d, _), (e, _) = (self.x.choice(cols) for _ in range(3))
+                kept = ["", *(f" FILTER (WHERE {f})" for f in (f"{d} IS NULL", f"{d} IS NOT NULL", f"{e} IS NOT NULL", f"{d} IS NULL OR {e} IS NULL"))]
+                aggs += [f"count(DISTINCT {c}){f} AS u{i}" for i, f in enumerate(kept)][self.x.randint(0, 1):]
             aggs.append("count(*) AS n")
             sel = ", ".join([f"{c} AS k{i}" for i, (c, _) in enumerate(keys)] + aggs)
             group = " GROUP BY " + self.sets([c for c, _ in keys])

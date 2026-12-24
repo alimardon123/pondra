@@ -5,7 +5,7 @@
 //! filter i's rows have had that value in that group. `CountsBy` is the aggregate, and `OneSet` the rule that writes it.
 
 use crate::hashes::fold;
-use crate::hll::{filter_to_nulls, for_counted};
+use crate::hll::filter_to_nulls;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, LargeBinaryArray, StructArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
@@ -32,6 +32,9 @@ pub(crate) const NAME: &str = "count_distinct_by";
 const RULE: &str = "pondra_one_set";
 /// The names of the sets' aggregates in the plan: `__one_set_0`, `__one_set_1`, … (with more underscores where a column has such a name)
 const SET: &str = "__one_set_";
+/// The fewest counts that share a set. Four always gain; of three or two whose FILTERs keep a row in a hundred all but one keep
+/// next to nothing, and one set for them took up to a fifth longer than one for each.
+const LEAST: usize = 4;
 /// The most FILTERs a set holds: a row's bits are one u32.
 const MAX_FILTERS: usize = 32;
 /// The golden ratio's odd constant: it spreads each group's bits over the hash.
@@ -99,7 +102,7 @@ fn as_i64(a: &ArrayRef) -> Result<Int64Array> {
 }
 
 /// Each row's word, into `out`: 0 for a row whose x is NULL or that `opt_filter` drops, else bit i for each filter i that is
-/// true (not NULL) on the row. A filter is read a column at a time with `hll.rs`'s helpers, and the rows the others keep stay.
+/// true (not NULL) on the row. Only the rows a filter keeps are looked at: a narrow one costs next to nothing.
 fn row_words(values: &[ArrayRef], opt_filter: Option<&BooleanArray>, out: &mut Vec<u32>) {
     let rows = values[0].len();
     out.clear();
@@ -107,9 +110,10 @@ fn row_words(values: &[ArrayRef], opt_filter: Option<&BooleanArray>, out: &mut V
     let outer = opt_filter.map(filter_to_nulls);
     let live = NullBuffer::union(outer.as_ref(), values[0].logical_nulls().as_ref());
     for (i, f) in values[1..].iter().enumerate() {
-        // (no branch on the filter: a filter that keeps every other row would be guessed wrong every other row)
-        let on = filter_to_nulls(f.as_boolean());
-        for_counted!(rows, live.as_ref(), row => { out[row] |= (on.is_valid(row) as u32) << i });
+        match NullBuffer::union(Some(&filter_to_nulls(f.as_boolean())), live.as_ref()).filter(|kept| kept.null_count() > 0) {
+            None => out.iter_mut().for_each(|word| *word |= 1 << i),
+            Some(kept) => kept.valid_indices().for_each(|row| out[row] |= 1 << i),
+        }
     }
 }
 
@@ -171,7 +175,7 @@ impl<T: Tag> Set<T> {
         }
         let (filters, to, bits) = (self.filters, u64::from(group), u64::from(word));
         let group_of = |s: &Slot<T>| s.tag() >> filters;
-        let same = |s: &Slot<T>| group_of(s) == to && { s.value } == value;
+        let same = |s: &Slot<T>| { s.value } == value && group_of(s) == to;
         match self.slots.entry(hash(value, to), same, |s| hash(s.value, group_of(s))) {
             Entry::Vacant(free) => {
                 free.insert(Slot { value, tag: T::of(to << filters | bits) });
@@ -571,12 +575,12 @@ fn candidate(e: &Expr, schema: &DFSchema) -> Option<Count> {
     Some(Count { x: x.clone(), keep })
 }
 
-/// The plan with its sets, or None when no two counts of one column share one. The aggregate's answers keep their names,
+/// The plan with its sets, or None when no counts of one column share one. The aggregate's answers keep their names,
 /// types and order: the new aggregate's untouched answers are as they were, and a projection above it reads each count
 /// from its set's struct.
 fn shared_plan(a: &Aggregate) -> Result<Option<LogicalPlan>> {
-    // (a count alone has no set to share, and no GROUP BY shares nothing: see the rule's doc)
-    if a.aggr_expr.len() < 2 || a.group_expr.is_empty() || a.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) {
+    // (no GROUP BY shares nothing: see the rule's doc)
+    if a.aggr_expr.len() < LEAST || a.group_expr.is_empty() || a.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_))) {
         return Ok(None);
     }
     let schema: &DFSchema = a.input.schema();
@@ -588,7 +592,7 @@ fn shared_plan(a: &Aggregate) -> Result<Option<LogicalPlan>> {
             None => sets.push(Shared { x: c.x, members: vec![(i, c.keep)] }),
         }
     }
-    sets.retain(|s| s.members.len() > 1);
+    sets.retain(|s| s.members.len() >= LEAST);
     if sets.is_empty() {
         return Ok(None);
     }
@@ -939,7 +943,8 @@ mod tests {
             Ok(least)
         };
         let (own, mixed) = (least(&own)?, least(&mixed)?);
-        assert!(own < mixed * 2, "{own:?} in the set's own order, {mixed:?} in another");
+        // (a third of the time, and without the room made first three times it)
+        assert!(own < mixed, "{own:?} in the set's own order, {mixed:?} in another");
         Ok(())
     }
 
@@ -1031,15 +1036,19 @@ mod tests {
         Ok(())
     }
 
-    /// The seven counts the shared tests ask: two of x, two of z, and three that share nothing.
-    const COUNTS: [&str; 7] = [
+    /// The answers the shared tests ask: five counts of x, four of z, and two that share nothing.
+    const COUNTS: [&str; 11] = [
         "count(DISTINCT x)",
         "count(DISTINCT x) FILTER (WHERE a)",
         "count(DISTINCT x) FILTER (WHERE b OR c IS NULL)",
+        "count(DISTINCT x) FILTER (WHERE y % 100 = 1)",
         "count(*)",
         "sum(y)",
         "count(DISTINCT z)",
         "count(DISTINCT z) FILTER (WHERE a)",
+        "count(DISTINCT z) FILTER (WHERE NOT b)",
+        "count(DISTINCT z) FILTER (WHERE y < 0)",
+        "count(DISTINCT x) FILTER (WHERE a AND b)",
     ];
 
     /// `SELECT keys, counts FROM t filter GROUP BY keys ORDER BY keys` (no keys: a plain aggregate over all rows).
@@ -1049,7 +1058,7 @@ mod tests {
         format!("SELECT {} FROM t{}{}", select.join(", "), filter, group)
     }
 
-    /// The seven counts asked together answer as each asked alone does, row for row; a plan with keys holds exactly two sets
+    /// The counts asked together answer as each asked alone does, row for row; a plan with keys holds exactly two sets
     /// (x's and z's), and no aggregate in it is DISTINCT any longer (the names still say DISTINCT, so the text can't tell).
     async fn check_shared(ctx: &SessionContext, keys: &[&str], filter: &str) -> anyhow::Result<()> {
         let together = query(keys, &COUNTS, filter);
@@ -1115,7 +1124,7 @@ mod tests {
         Ok(())
     }
 
-    /// Counts that the rule must leave alone: no GROUP BY, one count alone, two columns, a string, a volatile FILTER, a FILTER
+    /// Counts that the rule must leave alone: no GROUP BY, fewer than four of a column, a string, a volatile FILTER, a FILTER
     /// that may fail, and ROLLUP. The plan has no `count_distinct_by`, and the answers are those a session without the rule gives.
     #[tokio::test]
     async fn what_does_not_share() -> anyhow::Result<()> {
@@ -1123,16 +1132,20 @@ mod tests {
         for ctx in [&with, &without] {
             setup_w(ctx).await?;
         }
+        // (four counts of `x`, the last one under `keep`)
+        let four = |x: &str, keep: &str| format!("count(DISTINCT {x}), count(DISTINCT {x}) FILTER (WHERE f), count(DISTINCT {x}) FILTER (WHERE a > 0), count(DISTINCT {x}) FILTER (WHERE {keep})");
+        let shared = format!("SELECT g, {} FROM w GROUP BY g", four("x", "b > 0"));
+        assert!(crate::engine::sql(&with, &shared).await?.into_optimized_plan()?.display_indent().to_string().contains("count_distinct_by("), "{shared}");
         let cases = [
-            "SELECT count(DISTINCT x), count(DISTINCT x) FILTER (WHERE f) FROM w",
-            "SELECT g, count(DISTINCT x) FROM w GROUP BY g",
-            "SELECT g, count(DISTINCT x), count(DISTINCT s) FROM w GROUP BY g",
-            "SELECT g, count(DISTINCT s), count(DISTINCT s) FILTER (WHERE f) FROM w GROUP BY g",
-            "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE random() < 2.0) FROM w GROUP BY g",
-            "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE a > 0 AND 100 / b > 2) FROM w GROUP BY g",
-            "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE f) FROM w GROUP BY ROLLUP (g)",
+            format!("SELECT {} FROM w", four("x", "b > 0")),
+            "SELECT g, count(DISTINCT x) FROM w GROUP BY g".to_string(),
+            "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE f), count(DISTINCT x) FILTER (WHERE a > 0), count(DISTINCT b), count(DISTINCT b) FILTER (WHERE f) FROM w GROUP BY g".to_string(),
+            format!("SELECT g, {} FROM w GROUP BY g", four("s", "b > 0")),
+            format!("SELECT g, {} FROM w GROUP BY g", four("x", "random() < 2.0")),
+            format!("SELECT g, {} FROM w GROUP BY g", four("x", "a > 0 AND 100 / b > 2")),
+            format!("SELECT g, {} FROM w GROUP BY ROLLUP (g)", four("x", "b > 0")),
         ];
-        for sql in cases {
+        for sql in &cases {
             let plan = crate::engine::sql(&with, sql).await?.into_optimized_plan()?.display_indent().to_string();
             assert!(!plan.contains("count_distinct_by("), "{sql}\n{plan}");
             let (mut mine, mut theirs) = (rows(&with, sql).await?, rows(&without, sql).await?);
@@ -1151,7 +1164,8 @@ mod tests {
         for ctx in [&with, &without] {
             setup_w(ctx).await?;
         }
-        let sql = "SELECT g, count(DISTINCT 100 / x) FILTER (WHERE x > 0), count(DISTINCT 100 / x) FILTER (WHERE x > 1) FROM w GROUP BY g ORDER BY g";
+        let counts = (0..4).map(|over| format!("count(DISTINCT 100 / x) FILTER (WHERE x > {over})")).collect::<Vec<_>>().join(", ");
+        let sql = &format!("SELECT g, {counts} FROM w GROUP BY g ORDER BY g");
         let plan = crate::engine::sql(&with, sql).await?.into_optimized_plan()?.display_indent().to_string();
         assert!(plan.contains("count_distinct_by("), "{plan}");
         assert_eq!(rows(&with, sql).await?, rows(&without, sql).await?);
@@ -1165,8 +1179,9 @@ mod tests {
     async fn two_sets_of_other_filters_are_two() -> anyhow::Result<()> {
         let ctx = session(true);
         register(&ctx, &DataType::Int64, 7, 50).await?;
-        let one = "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE (a OR b) AND c) FROM t GROUP BY g";
-        let two = "SELECT g, count(DISTINCT x), count(DISTINCT x) FILTER (WHERE a OR (b AND c)) FROM t GROUP BY g";
+        let counts = "count(DISTINCT x), count(DISTINCT x) FILTER (WHERE a), count(DISTINCT x) FILTER (WHERE b)";
+        let one = &format!("SELECT g, {counts}, count(DISTINCT x) FILTER (WHERE (a OR b) AND c) FROM t GROUP BY g");
+        let two = &format!("SELECT g, {counts}, count(DISTINCT x) FILTER (WHERE a OR (b AND c)) FROM t GROUP BY g");
         let both = format!("{one} UNION ALL {two}");
         let mut want = rows(&ctx, one).await?;
         want.extend(rows(&ctx, two).await?);
@@ -1195,11 +1210,14 @@ mod tests {
             ctx.sql("CREATE TABLE k AS SELECT v AS g FROM generate_series(0, 8) AS s(v)").await?.collect().await?;
         }
         let cases = [
-            "SELECT g, count(DISTINCT x) FILTER (WHERE a) * 2 AS d, count(DISTINCT x) FILTER (WHERE b) AS e FROM t GROUP BY g ORDER BY d, g",
-            "SELECT g, count(DISTINCT x) FILTER (WHERE a) AS p FROM t GROUP BY g HAVING count(DISTINCT x) > count(DISTINCT x) FILTER (WHERE a) ORDER BY g",
-            "SELECT k.g, (SELECT count(DISTINCT x) FILTER (WHERE a) + count(DISTINCT x) FILTER (WHERE b) FROM t WHERE t.g = k.g) AS s FROM k ORDER BY k.g",
+            "SELECT g, count(DISTINCT x) FILTER (WHERE a) * 2 AS d, count(DISTINCT x) FILTER (WHERE b) AS e, count(DISTINCT x) - count(DISTINCT x) FILTER (WHERE c) AS f FROM t GROUP BY g ORDER BY d, g",
+            "SELECT g, count(DISTINCT x) FILTER (WHERE a) AS p FROM t GROUP BY g HAVING count(DISTINCT x) > count(DISTINCT x) FILTER (WHERE a) \
+             AND count(DISTINCT x) FILTER (WHERE b) + count(DISTINCT x) FILTER (WHERE c) > 0 ORDER BY g",
+            "SELECT k.g, (SELECT count(DISTINCT x) FILTER (WHERE a) + count(DISTINCT x) FILTER (WHERE b) + count(DISTINCT x) FILTER (WHERE c) + count(DISTINCT x) FROM t WHERE t.g = k.g) AS s FROM k ORDER BY k.g",
         ];
         for sql in cases {
+            let plan = crate::engine::sql(&with, sql).await?.into_optimized_plan()?.display_indent().to_string();
+            assert!(plan.contains("count_distinct_by("), "{sql}\n{plan}");
             let (mine, theirs) = (answer(&with, sql).await?, answer(&without, sql).await?);
             assert_eq!(mine, theirs, "{sql}");
         }
