@@ -46,7 +46,7 @@ pub fn twice(new: &RecordBatch, columns: &[String], key: &[String]) -> Result<Op
 
 /// The columns `names` of `b` (by SQL's names), each with the one spelling its values' `=` shares, by the column's own field
 /// (`sql_order::one_spelling`): a marked jsonb compares by value; an unmarked batch's columns as they are.
-fn spelled(b: &RecordBatch, names: &[String]) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+pub(crate) fn spelled(b: &RecordBatch, names: &[String]) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
     names.iter().map(|c| {
         let i = b.schema().index_of(c).map_err(|_| anyhow::anyhow!("no column {c}"))?;
         Ok(crate::sql_order::one_spelling(b.schema().field(i), b.column(i))?)

@@ -986,6 +986,8 @@ async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate
     let (mut kept, mut found) = (Vec::with_capacity(new.len()), Expected::default());
     // (a self-reference's parent may be in another batch of these rows: those are decided as one batch, after each is checked)
     let linked = rules.self_linked(table);
+    let had = crate::links::Had::of(rules, &old)?;
+    let host = crate::defaults::Node::new(lake, scope).over(had.as_ref());
     let mut checked = vec![];
     for b in new.into_iter().filter(|b| b.num_rows() > 0) {
         let rows = crate::rules::checked(rules, table, b, true, crate::defaults::base())?; // (an UPDATE may not empty a NOT NULL column; jsonb in its own form)
@@ -993,12 +995,12 @@ async fn decide_change(lake: &Lake, table: &str, meta: &TableMeta, rules: &crate
             checked.push(rows);
             continue;
         }
-        let (rows, f) = crate::rules::decided(rules, table, rows, &crate::defaults::Node::new(lake, scope)).await?;
+        let (rows, f) = crate::rules::decided(rules, table, rows, &host).await?;
         kept.push(rows);
         found.add(f)?;
     }
     if let Some(one) = crate::rules::concat_conformed(&checked)? {
-        let (rows, f) = crate::rules::decided(rules, table, one, &crate::defaults::Node::new(lake, scope)).await?;
+        let (rows, f) = crate::rules::decided(rules, table, one, &host).await?;
         kept.push(rows);
         found.add(f)?;
     }
