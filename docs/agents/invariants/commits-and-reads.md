@@ -373,9 +373,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    under `/cluster/`. A read is current only if the log's next file isn't there (`Unled::current`) and the look is young: otherwise the node starts again in place, and claims as it starts (`Options::late` is for a node's first start alone).
    The log writer lets one file of such a node out and claims before the next (`Unled::before_a_file`), so a new path that writes needs no thought; one that needs a leader and writes nothing (a new kind of request, a loop) waits for
    `Unled::leads` or begins in `late::lead`. A claim first waits for the node's own files to land.
+   The log's next file is another writer's only once its put's name says so (`Unled::next`, `kv::put_as`): one whose answer was lost is this node's own, there all the same. Taken for another's, it started the node again, and the write in it was
+   answered 57P03, which a client sends again. Every put of a log file asks the same as it is refused (`slate::put_log`), so what counts the files (`slate::Put`) knows of it too.
    Tests: `a_program_that_opens_a_lake_and_reads_takes_no_term`, `a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second`, `a_program_leads_after_five_seconds_and_what_needs_a_leader_leads_first`,
    `a_program_that_reads_after_others_wrote_reads_their_rows`, `a_program_that_slept_reads_what_others_wrote_and_folded`, `three_nodes_that_start_at_once_over_a_lake_left_whole_each_write_once`,
-   `a_program_that_ends_while_another_leads_leaves_that_ones_term`.
+   `a_program_that_ends_while_another_leads_leaves_that_ones_term`, `a_program_whose_first_writes_answer_is_lost_knows_its_own_file`.
 570. **A node that reads a lake by the bucket alone holds its catalog in memory and follows the log** (`slate::log_reader`, ADR-106): a `--reader` with nobody to stream from, any node with that lake attached. A look is one GET of
    the log's next file. "Not there" is proof of nothing new for 30 s after a listing was sent (`log_reader::FRESH`), as the collector leaves a bucket's log files a minute; both come from `slate::LOG_KEPT`, never made
    shorter while a lake has such readers. Past it the look lists from the last file it read, which must be there with the same ETag, and the numbers must run on from it; anything else and the state is read again from the
