@@ -2129,10 +2129,10 @@ pub const LIGHT_BYTES: usize = 8 << 20;
 /// Postgres's `format('%*s', 1048576, v)`, a width given as an argument;
 /// `duck_lists::fits` holds what one builds to 1 GB, still seconds of a poll), or work that grows with the product of
 /// two texts' lengths (`levenshtein`, Spark's too, `damerau_levenshtein` and the Jaro measures): a plan that calls one is
-/// never light. By the names its plan holds: a function's own, never an alias (`printf` is `format_string`), and
+/// never light. By the names its plan holds: a function's own, never an alias (DuckDB's `printf` is `pondra_printf`, Spark's `format_string`), and
 /// Spark's own where DataFusion has the name (`spark_lpad`).
 const UNBOUNDED: &[&str] = &[
-    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string", "format",
+    "repeat", "space", "lpad", "rpad", "spark_lpad", "spark_rpad", "array_repeat", "spark_array_repeat", "array_resize", "range", "generate_series", "spark_sequence", "format_string", "pondra_printf", "format",
     "levenshtein", "damerau_levenshtein", "jaro_similarity", "jaro_winkler_similarity",
 ];
 

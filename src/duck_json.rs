@@ -15,7 +15,7 @@ use crate::pg_json_edit::position;
 use crate::pg_json_make::{as_text, fail, is_json_field, is_null_at, jsonb_text, make, refuse, text_at, Arg};
 use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, GenericListArray, OffsetSizeTrait};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Date32Type, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType, UInt64Type};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, UInt64Type};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::scalar::ScalarStructBuilder;
 use datafusion::common::{Result, ScalarValue};
@@ -104,10 +104,9 @@ fn column(a: &ArrayRef, json: bool) -> Result<Vec<Value>> {
         DataType::Float32 => each(a, |i| Ok(float(a.as_primitive::<Float32Type>().value(i).to_string().parse().unwrap_or(f64::NAN)))),
         DataType::Float64 => each(a, |i| Ok(float(a.as_primitive::<Float64Type>().value(i)))),
         DataType::Decimal128(..) => each(a, |i| Ok(number_text(&a.as_primitive::<Decimal128Type>().value_as_string(i)))),
-        DataType::Date32 => each(a, |i| Ok(a.as_primitive::<Date32Type>().value_as_date(i).map_or(Value::Null, |d| Value::String(d.to_string())))),
-        DataType::Timestamp(..) => {
-            let c = cast(a, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-            each(a, |i| Ok(c.as_primitive::<TimestampMicrosecondType>().value_as_datetime(i).map_or(Value::Null, |t| Value::String(t.format("%Y-%m-%d %H:%M:%S%.f").to_string()))))
+        DataType::Date32 | DataType::Timestamp(..) => {
+            let plain = if a.data_type() == &DataType::Date32 { a.clone() } else { cast(a, &DataType::Timestamp(TimeUnit::Microsecond, None))? };
+            each(a, |i| Ok(crate::moment_text::one(&plain, i)?.map_or(Value::Null, Value::String)))
         }
         DataType::List(_) => lists(a.as_list::<i32>()),
         DataType::LargeList(_) => lists(a.as_list::<i64>()),

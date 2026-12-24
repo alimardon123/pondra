@@ -528,17 +528,19 @@ impl Templated {
     /// `to_char` by chrono's codes (`strftime`'s), which DataFusion's reads again for each value: a format of digits, names and
     /// plain text is written here.
     fn by_codes(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let format = match &args.args[..] {
-            [ColumnarValue::Array(_), ColumnarValue::Scalar(f)] => f.try_as_str().flatten().and_then(Format::chrono),
-            _ => None,
+        let (format, one) = match &args.args[..] {
+            [x, ColumnarValue::Scalar(f)] => (f.try_as_str().flatten().and_then(Format::chrono), matches!(x, ColumnarValue::Scalar(_))),
+            _ => (None, false),
         };
-        let (Some(format), Some(ColumnarValue::Array(values))) = (format, args.args.first()) else { return self.inner.invoke_with_args(args) };
+        let (Some(format), Some(x)) = (format, args.args.first()) else { return self.inner.invoke_with_args(args) };
+        let values = &x.to_array(if one { 1 } else { args.number_rows })?;
         let own = |i: usize| {
             let one = ScalarFunctionArgs { args: vec![ColumnarValue::Scalar(ScalarValue::try_from_array(values, i)?), args.args[1].clone()], number_rows: 1, ..args.clone() };
             let text = self.inner.invoke_with_args(one)?.to_array(1)?;
             Ok(text.as_string::<i32>().value(0).to_string())
         };
         match format.write(values, &own)? {
+            Some(texts) if one => Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&texts, 0)?)),
             Some(texts) => Ok(ColumnarValue::Array(texts)),
             None => self.inner.invoke_with_args(args),
         }
