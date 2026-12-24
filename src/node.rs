@@ -2592,6 +2592,11 @@ mod tests {
             assert!(!kept && e.as_ref().unwrap() == &want, "two values, a string and a number: answers as the literal does, not remembered");
             let (f, kept) = run(K, j!({"1": "y", "2": 0})).await;
             assert!(kept && f.as_ref().unwrap() == &want, "two values again: remembered");
+            for heading in ["nvl(v, 0)", "ifnull(v, 0)"] {
+                let (answer, kept) = run(&format!("SELECT {heading} FROM a WHERE v = 2"), j!({})).await;
+                let answer = String::from_utf8(answer.unwrap()).unwrap();
+                assert!(!kept && answer.contains(&format!("\"{heading}\":2")), "{heading}, which the front writes as COALESCE: {answer}");
+            }
             // (a string 1 and an integer 1 are two answers: the second is not the first's, whatever it answers or refuses)
             const T: &str = "SELECT count(*) AS n FROM a WHERE k = $1";
             run(T, j!({"1": "1"})).await.0.ok();

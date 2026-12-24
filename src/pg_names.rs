@@ -4,7 +4,7 @@
 //! way (`count(*)`, `Int64(1)`), and a SELECT may name two columns alike on Postgres (`SELECT c.oid, c.* …`),
 //! where DataFusion needs `oid_1`. So the Postgres port names each column as Postgres does, from the
 //! statement as written, and sends that name. Only the names change: nothing is planned or answered
-//! differently, and HTTP, Flight and MCP keep DataFusion's names. Where the names can't be read the same
+//! differently, and HTTP, Flight and MCP head a column with no name as it was written (`headings.rs`). Where the names can't be read the same
 //! way as the columns (a `*` inside a scalar subquery, a list that doesn't fit the schema), the answer
 //! keeps DataFusion's names.
 

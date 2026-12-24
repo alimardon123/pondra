@@ -1155,7 +1155,9 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
         return Ok(run_once(app, how, front, params, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
-    let key = format!("{kept}|{}|{}|{}|{values}{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
+    // (and under its headings where the front wrote its text: `Headings::key`)
+    let headed = front.tree.as_ref().and(front.headings.as_ref()).map(|h| h.key()).unwrap_or_default();
+    let key = format!("{kept}|{}|{}|{}|{values}{headed}{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
     Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, params, files, scope, takes)).await? {
         Kept::Bytes(kept) => Some(takes.kept(kept)?),

@@ -8854,9 +8854,9 @@ def names():
     apart = [cols("SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM t WHERE id > 1)"), cols("SELECT max(id), (SELECT max(id) FROM t) FROM t"),
              cols("SELECT id + 1, id + 1, id + 1 FROM t"), cols("SELECT (SELECT max(id) FROM t), (SELECT min(id) FROM t)"),
              cols("SELECT id * 2, id::DOUBLE * 2, CAST(id AS DOUBLE) * 2 FROM t"), cols("SELECT NULL, NULL, count(*), count(*) FROM t")]
-    checks["two subqueries of one column's name, max(id) beside (SELECT max(id) FROM t), id + 1 thrice and id * 2 beside id::DOUBLE * 2 run, named as written (DuckDB); subqueries apart keep theirs; NULL and count(*) twice, which DataFusion names as written, run too"] = \
-        apart == [["(SELECT count(*) FROM t)", "(SELECT count(*) FROM t WHERE id > 1)"], ["max(t.id)", "(SELECT max(id) FROM t)"],
-                  ["t.id + Int64(1)", "id + 1", "id + 1_1"], ["max(t.id)", "min(t.id)"], ["t.id * Int64(2)", "id::DOUBLE * 2", "CAST(id AS DOUBLE) * 2"],
+    checks["two subqueries of one column's name, max(id) beside (SELECT max(id) FROM t), id + 1 thrice and id * 2 beside id::DOUBLE * 2 run, each named as written (DuckDB); NULL and count(*) twice run too"] = \
+        apart == [["(SELECT count(*) FROM t)", "(SELECT count(*) FROM t WHERE id > 1)"], ["max(id)", "(SELECT max(id) FROM t)"],
+                  ["id + 1", "id + 1_1", "id + 1_2"], ["(SELECT max(id) FROM t)", "(SELECT min(id) FROM t)"], ["id * 2", "id::DOUBLE * 2", "CAST(id AS DOUBLE) * 2"],
                   ["NULL", "NULL_1", "count(*)", "count(*)_1"]]
     # aggregates that differ only by a cast: DataFusion names both sum(t.id), and refused the query
     alone = lambda q: [list(r.values()) for r in db.sql(q).rows()]
@@ -8868,7 +8868,7 @@ def names():
     grouped = alone("SELECT id % 3 AS g, sum(id), sum(id::DOUBLE) FROM t GROUP BY 1 HAVING sum(id::DOUBLE) > 0 ORDER BY sum(id::DOUBLE) DESC")
     window = alone("SELECT sum(id) OVER (), sum(id::DOUBLE) OVER () FROM t LIMIT 1")
     checks["aggregates that differ only by a cast (sum(id) and sum(id::DOUBLE); min(x), min(x::INT) and max(x::INT); three count(DISTINCT …); round(sum(…)) twice) each answer as alone, in HAVING, ORDER BY and a window too, named as written"] = \
-        together == each and cols(f"SELECT {', '.join(sets[0])} FROM t") == ["sum(t.id)", "sum(id::DOUBLE)"] and having == (["sum(id::DOUBLE)"], [[500500.0]]) \
+        together == each and cols(f"SELECT {', '.join(sets[0])} FROM t") == ["sum(id)", "sum(id::DOUBLE)"] and having == (["sum(id::DOUBLE)"], [[500500.0]]) \
         and grouped == [[1, 167167, 167167.0], [0, 166833, 166833.0], [2, 166500, 166500.0]] and window == [[500500, 500500.0]]
     # each fallback equals its standard name
     sql_pairs = {"read_parquet": ["parquet_scan"], "read_csv": ["read_csv_auto"], "read_json": ["read_json_auto", "read_ndjson"], "read_delta": ["delta_scan"], "read_iceberg": ["iceberg_scan"]}
@@ -12118,7 +12118,7 @@ def found():
                            q("SELECT a, c FROM unopt ORDER BY a"),
                            q("SET datafusion.optimizer.max_passes = 0; SELECT arrow_cast('2026-10-12', 'Date32') + 1 AS d, coalesce(NULL, 2) AS n")]
     checks["with datafusion.optimizer.max_passes = 0, an INSERT into a DOUBLE column, UPDATE … FROM, arrow_cast and coalesce answer"] = \
-        seen["unoptimized"] == ["", [{"a": 1, "c": 2.0}, {"a": 2, "c": 1e20}], [{"Int64(1)": 1}], [{"a": 1, "c": 3.5}, {"a": 2, "c": 1e20}],
+        seen["unoptimized"] == ["", [{"a": 1, "c": 2.0}, {"a": 2, "c": 1e20}], [{"1": 1}], [{"a": 1, "c": 3.5}, {"a": 2, "c": 1e20}],
                                 [{"d": "2026-10-13", "n": 2}]]
     # A producer's batches count from seq=1: seq 0 would be taken for one already written.
     q("CREATE TABLE ev (user VARCHAR, n BIGINT)")
@@ -25511,8 +25511,8 @@ def colnames():
     a CASE takes its ELSE's name, `c.oid, c.*` over pg_catalog.pg_collation names two columns `oid`, and an UPDATE's
     RETURNING names its items as a SELECT does. psycopg sees those names three ways: a plain execute (the extended
     protocol), the same statement prepared and run twice, and the simple protocol (`pgconn.exec_`, then each column's
-    `fname`). The rows are unchanged: the same values HTTP answers for the same statements. HTTP keeps DataFusion's
-    names (`count(*)`, `a` and `a_1`, `Int64(1)`), so the change is the Postgres port's alone."""
+    `fname`). The rows are unchanged: the same values HTTP answers for the same statements. HTTP names
+    them as they were written (`count(*)`, `a` and `a_1`, `1`: `src/headings.rs`), so these names are the Postgres port's alone."""
     import psycopg
     lake = new_lake()
     port, pg = A.port + 1, A.port + 10
@@ -25617,14 +25617,16 @@ def colnames():
         check(f"rows: the Postgres port's answers to {len(SAME_ROWS)} statements are HTTP's, value for value", rows_same)
 
         def http_names():
-            """HTTP keeps DataFusion's names for the same statements: count(*), a and a_1, Int64(1)."""
-            got = {s: list(q(s)[0].keys()) for s in ("SELECT count(*) FROM t", "SELECT a, a FROM t", "SELECT 1")}
-            want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["Int64(1)"]}
+            """HTTP heads the same columns as they were written, a second of one name apart (its rows are keyed by them)."""
+            want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["1"], "SELECT 1, 1": ["1", "1_1"],
+                    "SELECT a + b, sum(a) FROM t GROUP BY 1": ["a + b", "sum(a)"], "SELECT CASE WHEN a > 1 THEN b ELSE x END FROM t": ["CASE WHEN a > 1 THEN b ELSE x END"],
+                    "SELECT 'x' || c, arr[1], a::text FROM t": ["'x' || c", "arr[1]", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"]}
+            got = {s: list(q(s)[0].keys()) for s in want}
             if got != want:
                 info["HTTP names that differ"] = {"want": want, "got": got}
             return got == want
 
-        check("HTTP keeps DataFusion's names: count(*), a and a_1, Int64(1) (the change is the Postgres port's alone)", http_names)
+        check("HTTP heads a column with no name as it was written: count(*), 1, a + b, arr[1]; a and a_1 for a column twice", http_names)
     finally:
         if node is not None:
             node.kill()

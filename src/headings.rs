@@ -20,7 +20,7 @@ use crate::text::ident;
 enum Heading {
     /// As the plan names it: an item with an AS.
     Plan,
-    /// By this column's or field's name, which the plan has too (`a`, or `a_1` for the second `a`) but for a field (`t.s[f]`).
+    /// As the plan names this column (`a`, or `a_1` for the second `a`), and a field of one by its own name.
     Column(String),
     /// By its own text.
     Text(String),
@@ -41,14 +41,24 @@ impl Headings {
         items.iter().any(other).then(|| Arc::new(Headings(items)))
     }
 
+    /// What tells two queries of one text by their headings: a front may write two spellings alike (`nvl(a, b)`, `ifnull(a, b)`).
+    pub fn key(&self) -> String {
+        let texts = self.0.iter().filter_map(|h| match h {
+            Heading::Column(name) | Heading::Text(name) => Some(name.as_str()),
+            Heading::Plan | Heading::Spread => None,
+        });
+        format!("{:?}", texts.collect::<Vec<_>>())
+    }
+
     /// `schema` under these headings, no two alike (`1`, `1_1`: a JSON row is keyed by them). None: they are its own names, or
     /// the items don't fit its columns.
     fn schema(&self, schema: &Schema) -> Option<SchemaRef> {
         let spreads: Vec<bool> = self.0.iter().map(|h| *h == Heading::Spread).collect();
         let places = places(schema.fields().len(), &spreads)?;
         let wanted: Vec<Option<&String>> = schema.fields().iter().zip(places).map(|(f, place)| match &self.0[place?] {
-            Heading::Column(name) if says(f.name(), name) => None,
-            Heading::Column(name) | Heading::Text(name) => (f.name() != name).then_some(name),
+            // (a field, which the plan names by its whole path: `t.s[f]`, `(s).f`)
+            Heading::Column(name) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name),
+            Heading::Text(text) => (f.name() != text).then_some(text),
             Heading::Plan | Heading::Spread => None,
         }).collect();
         if wanted.iter().all(Option::is_none) {
@@ -111,12 +121,6 @@ pub fn written(sql: &str) -> Option<Arc<Headings>> {
         return None;
     }
     Headings::of(crate::parsed::shared(sql).as_ref().as_ref().ok()?)
-}
-
-/// Does the plan's name for a column say `name`: it in any case (`"Name"` is found by `name`), or with a number (`a_1`).
-fn says(planned: &str, name: &str) -> bool {
-    let rest = planned.get(..name.len()).filter(|p| p.eq_ignore_ascii_case(name)).map(|_| &planned[name.len()..]);
-    rest.is_some_and(|r| r.is_empty() || r.strip_prefix('_').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// The SELECT list that names a query's columns: a UNION's first; none BY NAME, which puts its sides together by theirs.
@@ -186,6 +190,7 @@ mod tests {
             ("SELECT a::text, t.a, (a) FROM t", &["a", "a_1", "a_2"], &["a", "a_1", "a_2"]), // (a column's cast has its name, and the plan tells three of one name apart)
             ("SELECT st.f, (st).g, st.h.i FROM t", &["t.st[f]", "(st).g", "t.st[h][i]"], &["f", "g", "i"]),
             ("SELECT l[1], j->'k' FROM t", &["t.l[Int64(1)]", "j -> 'k'"], &["l[1]", "j -> 'k'"]),
+            ("SELECT x::int, * FROM t", &["x::INT", "x"], &["x::INT", "x"]), // (named so beside a column of its name: `friendly`)
             ("SELECT 1, 1, 1", &["Int64(1)", "1", "1_1"], &["1", "1_1", "1_2"]),
             ("SELECT a + 1, * FROM t", &["t.a + Int64(1)", "a", "b"], &["a + 1", "a", "b"]),
             ("SELECT *, a + 1 FROM t", &["a", "a + 1", "t.a + Int64(1)"], &["a", "a + 1", "a + 1_1"]), // (a table's own column of that name keeps it)
