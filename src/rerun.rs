@@ -2909,6 +2909,12 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         Work::Keys(t, _) | Work::Span(t, _) => t.clone(),
         Work::Top(_, added) if added.iter().all(|b| b.num_rows() == 0) => return Ok((None, true)),
         Work::Top(t, _) if t.by.is_empty() => return Ok((None, false)),
+        // (no key is there twice: 2 million of them were made distinct at every step beside a load, 0.2 to 2 s)
+        Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| {
+            let b = b.project(&t.by.iter().map(|k| b.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
+            let named = |(i, f): (usize, &Arc<Field>)| Field::new(format!("__k{i}"), f.data_type().clone(), true);
+            Ok(RecordBatch::try_new(Arc::new(Schema::new(b.schema().fields().iter().enumerate().map(named).collect::<Vec<_>>())), b.columns().to_vec())?)
+        }).collect::<Result<Vec<_>>>()?,
         Work::Top(t, added) => {
             let ctx = SessionContext::new();
             let keys = t.by.iter().enumerate().map(|(i, k)| ident(k).alias(format!("__k{i}"))).collect::<Vec<_>>();
