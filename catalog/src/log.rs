@@ -922,7 +922,7 @@ pub fn answer(a: &Append, ack: Ack) -> Result<Ack, Refusal> {
     }
     match (ack.refused, ack.gone, ack.moved, ack.stale) {
         (_, true, _, _) if a.src.for_table.is_some() => Err(gone(&a.table).into()),
-        (true, _, _, _) => Err(format!("{} has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader", a.table).into()),
+        (true, _, _, _) => Err(unchecked(&a.table).into()),
         (_, true, _, _) => Err(format!("no table {}", a.table).into()),
         (_, _, true, _) => Err(moved(&a.table).into()),
         (_, _, _, true) => Err(stale(&a.table).into()),
@@ -969,6 +969,13 @@ pub fn stale(table: &str) -> String {
     format!("could not serialize the write into {table}: its columns, its checks or the views that join it changed while its rows were written. Run it again")
 }
 
+/// What the leader says of rows sent as a table's with no UNIQUE and no enforced FOREIGN KEY are, unchecked, where it has one by
+/// now (`Ack::refused`: an ALTER TABLE … ADD or a COMMIT put it in while they were written): 40001, so the statement is run
+/// again, where the leader checks its rows.
+pub fn unchecked(table: &str) -> String {
+    format!("could not serialize the write into {table}: a UNIQUE or a FOREIGN KEY constraint was added to it while its rows were written, so they weren't checked against it. Run it again")
+}
+
 /// What the leader says of rows made for one table (`Src::for_table`) whose name is no table's now, or another's (a DROP, a
 /// RENAME or a SWAP came between, `Ack::gone`): 40001, so the statement is run again, on the table that has the name.
 pub fn gone(table: &str) -> String {
@@ -987,13 +994,28 @@ pub async fn pack_as(lake: &Lake, pending: &[Append], entries: &[(String, Arc<Ta
 /// producer whose commit put each table's there (`job:{job}`), as an append's is its `src.producer`.
 pub async fn pack_with(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>) -> Result<Flush> { pack_seeded(lake, pending, followed, followed_by, &[]).await }
 
-/// Each part's rows as the log holds them (`encode_ipc`; no bytes for no rows), and their count in the part. Past a slice of values
-/// on a thread that may block, so what is worked out beside it goes on (`pack_seeded`).
-async fn encoded(parts: Vec<(Part, RecordBatch)>) -> Result<Vec<(Part, Vec<u8>)>> {
+/// The fewest rows a batch takes packed (`logged`): each packed column's mark is about 60 bytes in the stream's schema message,
+/// which isn't compressed, so a smaller batch would grow.
+const PACKED_ROWS: usize = 1024;
+
+/// A batch as the log holds it: its row ids compacted (`row_stamps::compact`), and its numbers packed (`packed_rows::pack`) when
+/// `small` (the lake is at `format::PACKED`) and it has `PACKED_ROWS` rows or more. Not on a page (`usize::BITS`): a page's program
+/// holds no `pack`, and reads the packed rows of a log a node wrote.
+fn logged(b: &RecordBatch, small: bool) -> Result<RecordBatch> {
+    let compact = crate::row_stamps::compact(b)?;
+    match small && usize::BITS == 64 && b.num_rows() >= PACKED_ROWS {
+        true => crate::packed_rows::pack(compact),
+        false => Ok(compact),
+    }
+}
+
+/// Each part's rows as the log holds them (`logged`, then `encode_ipc`; no bytes for no rows), and their count in the part. Past a
+/// slice of values on a thread that may block, so what is worked out beside it goes on (`pack_seeded`).
+async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Part, Vec<u8>)>> {
     let values: usize = parts.iter().map(|(_, b)| crate::answer::size(b)).fold(0, usize::saturating_add);
     let encode = move || {
         let one = |(part, b): (Part, RecordBatch)| {
-            let bytes = if b.num_rows() > 0 { encode_ipc(&[crate::row_stamps::compact(&b)?])? } else { vec![] };
+            let bytes = if b.num_rows() > 0 { encode_ipc(&[logged(&b, small)?])? } else { vec![] };
             Ok((Part { rows: b.num_rows() as u64, ..part }, bytes))
         };
         parts.into_iter().map(one).collect()
@@ -1033,8 +1055,9 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
     // (after every append's part, so part i is append i: `send` takes a retried one out by its part's index)
     appended.extend(pending.iter().flat_map(|a| &a.also).map(|(table, batch)| (part(table, None, None, None), batch.clone())));
     // (side by side: a million line items take as long to compress as a view of them takes to join, and neither needs the other)
-    let (appended, made) = tokio::try_join!(encoded(appended), derived(lake, &by_table, &by))?;
-    let made = encoded(made.into_iter().map(|(table, batch)| (part(&table, None, None, None), batch)).collect()).await?;
+    let small = crate::format::at_packed(&lake.cat).await; // (once: the lake's format is read before both encodes below)
+    let (appended, made) = tokio::try_join!(encoded(appended, small), derived(lake, &by_table, &by))?;
+    let made = encoded(made.into_iter().map(|(table, batch)| (part(&table, None, None, None), batch)).collect(), small).await?;
     let (mut data, mut parts) = (vec![], vec![]);
     for (part, bytes) in appended.into_iter().chain(made) {
         parts.push(Part { off: data.len() as u64, len: bytes.len() as u64, ..part });
@@ -2184,6 +2207,10 @@ pub fn encode_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     encode_sliced(batches, |values| (values / SLICE).clamp(1, slices_here()))
 }
 
+/// ZSTD's level, a data file's too: TPC-H's rows are written a quarter faster than at Arrow's own, 3, in 1 to 4% more bytes, and
+/// a logged batch lives until its rows are in files.
+const LEVEL: i32 = 1;
+
 /// The bytes of values per row slice of a batch: a batch takes one slice per this many, up to `slices_here`.
 const SLICE: usize = 8 << 20;
 
@@ -2219,7 +2246,8 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
     // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
     // as for a page's spill, `optimize.rs`)
-    let opts = IpcWriteOptions::default().try_with_compression((values >= 1024 && usize::BITS == 64).then_some(codec))?;
+    let codec = (values >= 1024 && usize::BITS == 64).then_some(codec);
+    let opts = IpcWriteOptions::default().try_with_compression(codec)?.try_with_compression_level(codec.filter(|c| *c == CompressionType::ZSTD).map(|_| LEVEL))?;
     let schema = batches[0].schema();
     let dictionaries = schema.fields().iter().any(|f| has_dictionary(f.data_type()));
     let generator = IpcDataGenerator {};
@@ -2293,8 +2321,9 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
 }
 
 /// The batches of one part of a segment (`pack_with`: one batch, `sys::compact`ed, maybe in row slices), as they were
-/// appended: each slice's `_row_id`s run on from the slices before it (`sys::expand`). With `only`, its columns alone: the
-/// others' bytes are passed over, not unpacked (one is read where the part has none of them, for its rows' count).
+/// appended: each batch's packed numbers made as they were (`packed_rows::unpack`), each slice's `_row_id`s run on from the
+/// slices before it (`sys::expand`). With `only`, its columns alone: the others' bytes are passed over, not unpacked (one is
+/// read where the part has none of them, for its rows' count).
 pub fn decode_part(ipc: &[u8], only: Option<&Schema>) -> Result<Vec<RecordBatch>> {
     let mut stream = StreamReader::try_new(ipc, None)?;
     if let Some(only) = only {
@@ -2305,7 +2334,7 @@ pub fn decode_part(ipc: &[u8], only: Option<&Schema>) -> Result<Vec<RecordBatch>
     }
     let mut at = 0i64;
     stream.map(|b| {
-        let b = b?;
+        let b = crate::packed_rows::unpack(b?)?;
         let n = b.num_rows() as i64;
         let b = crate::row_stamps::expand(b, at);
         at += n;
@@ -2514,7 +2543,7 @@ mod tests {
         for big in [SLICE as i64 / 8 + 1, 10] {
             let part = |t: &str| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default() };
             let given = [("a", of(big)), ("b", of(0)), ("a", of(1))];
-            let made = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect()).await.unwrap();
+            let made = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect(), false).await.unwrap();
             assert_eq!(made.len(), given.len());
             for ((part, bytes), (table, rows)) in made.iter().zip(&given) {
                 assert_eq!((part.table.as_str(), part.rows as usize, bytes.is_empty()), (*table, rows.num_rows(), rows.num_rows() == 0));
@@ -2522,6 +2551,46 @@ mod tests {
                 assert_eq!(read, rows.num_rows());
             }
         }
+    }
+
+    /// A logged batch's numbers are packed once the lake is at `format::PACKED` (`logged`): a part's bytes hold the marks only
+    /// then, and read back the same rows, whole, in some of their columns, and cut in slices with their row ids running on.
+    #[tokio::test]
+    async fn packed_rows_come_back_from_the_log() -> Result<()> {
+        use datafusion::arrow::datatypes::Field;
+        let url = format!("memory://packed-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open_as(&url, None, crate::node_state::NodeState::unhosted()).await?;
+        let rows = loaded(2_000);
+        let part = || Part { table: "t".into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default() };
+        let has = |bytes: &[u8]| bytes.windows(b"pondra.held".len()).any(|w| w == b"pondra.held");
+        let read = |bytes: &[u8], only: Option<&Schema>| -> Result<RecordBatch> {
+            let batches = decode_part(bytes, only)?;
+            Ok(datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?)
+        };
+        assert!(!crate::format::at_packed(&lake.cat).await, "a lake nobody stamped isn't at PACKED");
+        let plain = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?;
+        assert!(!has(plain[0].1.as_slice()), "as they were, before the format moves");
+        crate::format::set(&lake, crate::format::PACKED).await?;
+        let packed = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?;
+        assert!(has(packed[0].1.as_slice()), "the marks, once the lake is at PACKED");
+        let only = Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("price", DataType::Decimal128(15, 2), true)]);
+        for bytes in [&plain[0].1, &packed[0].1] {
+            assert_eq!(read(bytes.as_slice(), None)?, rows, "whole");
+            let some = read(bytes.as_slice(), Some(&only))?;
+            assert_eq!((some.num_columns(), some.column_by_name("k"), some.column_by_name("price")), (2, rows.column_by_name("k"), rows.column_by_name("price")), "two columns");
+        }
+        // (a stamped batch, packed, cut in four: each slice's row ids run on from the slices before)
+        let stamped = crate::row_stamps::stamp(&rows, 7 << 32)?;
+        let cut = encode_sliced(std::slice::from_ref(&logged(&stamped, true)?), |_| 4)?;
+        assert!(has(cut.as_slice()), "a packed batch cut in slices");
+        let back = decode_part(&cut, None)?;
+        assert_eq!(back.len(), 4, "four slices");
+        let ids: Vec<i64> = back.iter().flat_map(|b| b.column_by_name(crate::text::ROW_ID).unwrap().as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()).collect();
+        let first = 7i64 << 32;
+        assert_eq!(ids, (first..first + 2_000).collect::<Vec<_>>(), "each row its own id, in order");
+        lake.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
     }
 
     /// A leader knows what came since its first commit alone (`Written::since`): keys looked up before that meet it, under a
@@ -2612,7 +2681,8 @@ mod tests {
     /// The encoder as it was before `encode_sliced`: one StreamWriter, every batch written whole.
     fn stream_writer_ipc(batches: &[RecordBatch]) -> Vec<u8> {
         let values: usize = batches.iter().flat_map(|b| b.columns()).map(|c| c.to_data().get_slice_memory_size().unwrap_or(usize::MAX)).fold(0, usize::saturating_add);
-        let opts = IpcWriteOptions::default().try_with_compression((values >= 1024).then_some(CompressionType::ZSTD)).unwrap();
+        let zstd = values >= 1024;
+        let opts = IpcWriteOptions::default().try_with_compression(zstd.then_some(CompressionType::ZSTD)).unwrap().try_with_compression_level(zstd.then_some(LEVEL)).unwrap();
         let mut buf = vec![];
         let mut w = StreamWriter::try_new_with_options(&mut buf, &batches[0].schema(), opts).unwrap();
         for b in batches {
@@ -2628,6 +2698,18 @@ mod tests {
         RecordBatch::try_from_iter([
             ("k", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef),
             ("v", Arc::new(Int64Array::from_iter((0..n).map(|i| (i % 5 != 0).then_some(i)))) as ArrayRef),
+            ("s", Arc::new(StringArray::from_iter((0..n).map(|i| (i % 7 != 0).then(|| format!("row {i}"))))) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    /// Rows as a bulk load writes them: a BIGINT key, a DECIMAL(15,2), a DATE and a text, with NULLs.
+    fn loaded(n: i64) -> RecordBatch {
+        use datafusion::arrow::array::{Date32Array, Decimal128Array};
+        RecordBatch::try_from_iter([
+            ("k", Arc::new(Int64Array::from_iter_values(1..=n)) as ArrayRef),
+            ("price", Arc::new(Decimal128Array::from_iter((0..n).map(|i| (i % 9 != 4).then_some(90_000 + i as i128 * 37))).with_precision_and_scale(15, 2).unwrap()) as ArrayRef),
+            ("day", Arc::new(Date32Array::from_iter((0..n).map(|i| (i % 11 != 0).then_some(8_000 + i as i32 % 3_000)))) as ArrayRef),
             ("s", Arc::new(StringArray::from_iter((0..n).map(|i| (i % 7 != 0).then(|| format!("row {i}"))))) as ArrayRef),
         ])
         .unwrap()

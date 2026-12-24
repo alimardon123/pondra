@@ -12,8 +12,8 @@
 //! asks it of a scan of `LONG` rows or more, where a value for every quarter of a row is all the key may hold (`WIDE`: half
 //! a byte a row), and where the join is expected to keep one row in `FEW` or its build side to have one value in `RARE`.
 //! Setting a bit takes a tenth of what the join takes to put the row into its table. A lookup that keeps more than `KEPT`
-//! of the rows is let go after `TRIAL` of them, and one whose bits the query's memory has no room for isn't begun. The
-//! rows a filter right above a narrow scan has dropped already are never looked up (`unread::Sifts`).
+//! of the rows is let go after `TRIAL` of them, and one whose bits the query's memory has no room for isn't begun. A filter
+//! right above a narrow scan and the lookup take turns, whichever is less work first (`unread::First`).
 //!
 //! No row the join would keep is dropped: the bits are its own keys', a NULL has none (a join where NULLs meet isn't
 //! asked, nor a NOT IN's, which a NULL alone empties), and only a key that is the scan's column as it is counts. Only a
@@ -217,6 +217,9 @@ fn among<T: Copy + Ord + Into<i64>>(held: &[T], less: i64, bits: &[u64], nulls: 
 pub(crate) struct Lookups(pub Vec<(usize, Arc<KeptKeys>)>);
 
 impl Lookups {
+    /// Whether it has keys to look up now.
+    pub fn told(&self) -> bool { self.0.iter().any(|(_, keys)| keys.bits.get().is_some() && !keys.off.load(Relaxed)) }
+
     /// The rows of `kept` whose keys the joins above may have.
     pub fn cut(&self, b: &Unread, kept: Kept) -> Kept { self.0.iter().fold(kept, |kept, (c, keys)| keys.cut(&b.cells[*c], b.rows, kept)) }
 }
@@ -628,12 +631,15 @@ mod tests {
         }
     }
 
-    /// Under a filter, the scan's rows are counted as read, and only those the filter keeps are looked up. (Under one of many
-    /// terms the join's keys come first, looked up a row at a time: `keys_below`.)
+    /// Under a filter, the scan's rows are counted as read, and the join gets those both keep, whichever goes first. (Under one
+    /// of many terms the join's keys come first, looked up a row at a time: `keys_below`.)
     #[tokio::test]
-    async fn a_filter_over_the_scan_comes_first() {
+    async fn a_filter_over_the_scan_and_its_lookup_both_cut_it() {
         let (with, without) = (session(true), session(false));
         for (sql, less) in [
+            ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p <= 80 AND t.i >= 1500 AND 158000 > t.i AND t.s <> 4", 4),
+            ("SELECT t.i, t.k, dim.name FROM t JOIN dim USING (k) WHERE t.k > 100 AND t.k <= 9000", 4), // (the key's own column)
+            ("SELECT t.i, t.p FROM t JOIN dim USING (k) WHERE t.p > 5 AND t.s + 1 <> 4", 4),
             ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p > 5 AND t.s <> 4", 4),
             ("SELECT t.i, t.p, dim.name FROM t JOIN dim USING (k) WHERE t.p < 1", 4),
             ("SELECT dim.name, count(*) FROM t JOIN dim USING (k) WHERE (p < 1 OR p > 80) AND (s < 4 OR s > 9) AND i <> 5 AND i <> 7 AND i <> 9 GROUP BY 1", 1),
@@ -645,6 +651,15 @@ mod tests {
                 here + p.children().into_iter().map(kept).sum::<usize>()
             }
             assert!(kept(&plan) * less <= kept(&was) && kept(&plan) < 20_000, "{sql}: {} of {}\n{}", kept(&plan), kept(&was), displayable(plan.as_ref()).indent(true));
+        }
+    }
+
+    /// A row a filter fails on fails the query though the join has no such key: a filter that may is worked out first.
+    #[tokio::test]
+    async fn a_filter_that_may_fail_is_never_hidden_by_a_lookup() {
+        for asked in [true, false] {
+            let failed = session(asked).sql("SELECT t.i, dim.name FROM t JOIN dim USING (k) WHERE 100 / (t.i - 90003) > 0").await.unwrap().collect().await;
+            assert!(failed.unwrap_err().to_string().contains("ivide by zero"), "asked: {asked}");
         }
     }
 }

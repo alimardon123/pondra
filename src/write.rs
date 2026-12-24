@@ -5910,7 +5910,9 @@ fn summary(flush: bool, v: Value) -> Result<Value> {
         Outcome::Refused(why) => bail!(why),
     };
     ensure!(!acks.iter().any(|a| a.kept), "{}", crate::log::kept("its table"));
-    ensure!(!acks.iter().any(|a| a.refused), "the table has a UNIQUE constraint: it takes rows through SQL's INSERT, UPDATE and MERGE, which check them on the leader");
+    if acks.iter().any(|a| a.refused) {
+        return Err(crate::codes::coded("40001", crate::log::unchecked("its table"))); // (an ALTER's or a COMMIT's key came as this was sent)
+    }
     if acks.iter().any(|a| a.gone) {
         return Err(crate::codes::coded("40001", crate::log::gone("its table"))); // (renamed, dropped or replaced as this was sent)
     }
