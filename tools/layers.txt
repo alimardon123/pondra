@@ -197,7 +197,6 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
-sets_once engine
 nans engine
 fresh engine
 friendly engine

@@ -384,12 +384,6 @@ impl Rest {
         let properties = PlanProperties::new(same, datafusion::physical_plan::Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
         Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: Arc::new(properties) })
     }
-
-    /// `plan`, reading `rows` in the place of the input it has: for one run of one of its partitions.
-    pub(crate) fn under(plan: &Arc<dyn ExecutionPlan>, rows: SendableRecordBatchStream) -> Result<Arc<dyn ExecutionPlan>> {
-        let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: plan.children()[0].properties().clone() });
-        plan.clone().replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))
-    }
 }
 
 impl std::fmt::Debug for Rest {
@@ -523,7 +517,8 @@ impl Runs for Few {
                     drop(run);
                     let left = if took { None } else { Some(Ok(batch)) };
                     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(input.schema(), futures::stream::iter(left).chain(input)));
-                    let agg = Rest::under(&shown, rows)?;
+                    let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: shown.children()[0].properties().clone() });
+                    let agg = shown.replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?;
                     handed_to.lock().unwrap().push(agg.clone());
                     let rest = agg.execute(partition, ctx)?;
                     return Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(head.into_iter().map(Ok)).chain(rest).boxed());
@@ -560,31 +555,16 @@ impl Default for FewGroups {
     }
 }
 
-impl FewGroups {
-    fn of(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> {
-        Ok(match Few::of(plan, self.most)? {
-            None => crate::sets_once::of(plan)?,
-            few => few,
-        })
-    }
-}
-
-/// `rows`, a partial aggregate, with its groups found here while they are few, where it may be.
-pub(crate) fn few(rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    let runs = Few::of(&rows, MOST)?;
-    Ok(ShownExec::over(rows, runs))
-}
-
-/// It changes a partial aggregate `Few::of` or `sets_once::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
+/// It changes a partial aggregate `Few::of` takes and nothing else (a look that fails says yes: the rule fails as it did).
 impl crate::optimize::PhysicalLooks for FewGroups {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| ShownExec::as_is(p) && self.of(p).map_or(true, |f| f.is_some()))
+        crate::optimize::any_exec(plan, &mut |p| ShownExec::as_is(p) && Few::of(p, self.most).map_or(true, |f| f.is_some()))
     }
 }
 
 impl PhysicalOptimizerRule for FewGroups {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        crate::shown::each(plan, &|p| self.of(p))
+        crate::shown::each(plan, &|p| Few::of(p, self.most))
     }
 
     fn name(&self) -> &str {
