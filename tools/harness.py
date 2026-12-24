@@ -25982,10 +25982,10 @@ def filecols():
             d = open_check.duck(lake)
             renamed = lambda scan: [tuple(r) for r in d.execute(f"SELECT id, picture FROM {scan} ORDER BY id").fetchall()]
             info["renamed delta"], info["renamed iceberg"] = renamed(f"delta_scan('{lake}/data/pub')"), renamed(f"iceberg_scan('{open_check.iceberg_metadata(lake, 'pub')}')")
-            texts = [(r["id"], r["p"]) for r in q("SELECT id, picture::text AS p FROM pub ORDER BY id")]
+            texts = [(r["id"], r.get("p")) for r in q("SELECT id, picture::text AS p FROM pub ORDER BY id")]
             q("ALTER TABLE pub ALTER COLUMN picture TYPE TEXT")  # (each FILE as its text, the rows written again and published so)
             d = open_check.duck(lake)
-            info["retyped"] = [texts, [(r["id"], r["picture"]) for r in q("SELECT id, picture FROM pub ORDER BY id")], renamed(f"iceberg_scan('{open_check.iceberg_metadata(lake, 'pub')}')")]
+            info["retyped"] = [texts, [(r["id"], r.get("picture")) for r in q("SELECT id, picture FROM pub ORDER BY id")], renamed(f"iceberg_scan('{open_check.iceberg_metadata(lake, 'pub')}')")]
             return info["duckdb delta"] == want and info["duckdb iceberg"] == want and info["renamed delta"] == [w[:2] for w in want] == info["renamed iceberg"] \
                 and info["retyped"] == [texts] * 3
         check("published as Delta and Iceberg, DuckDB reads each FILE as its struct, through a column added and one renamed, and as its text once an ALTER makes it TEXT", published)

@@ -139,8 +139,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 187. **A key lookup isn't planned, on any door** (ADR-036 §6): `serve::point` recognises one (a
    literal or a parameter); Postgres answers it before anything else in `pg::run`, its `Describe`
    and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE or DELETE of a
-   keyed table is `txn::point_change`, in a transaction or not, for a writer who may read the whole table. A lookup finds
-   what `=` finds: each takes only a value one stored value equals as it is written (`serve::exact`), and SQL compares any other
+   keyed table is `txn::point_change`, in a transaction or not, for a writer who may read the whole table. One reader names the
+   key for all of them, `serve::key_of`, so a spelling it takes (`"t"."id" = 5`, `id IN (5)`, `$1::INTEGER`, `1=1`) is taken by a
+   read and a write alike: a statement a Python, Ruby, Java or TypeScript library sends must stay among them
+   (`one_keys_row_is_found_unplanned_however_its_table_is_named`). A lookup
+   finds what `=` finds: each takes only a value one stored value equals as it is written (`serve::exact`), and SQL compares any other
    ('24 hours' for a stored '1 day', 1.005 for a `NUMERIC(10, 2)`: `tests/forms/key_equals.slt`).
 199. **A query's session is a copy, and only its functions are shared** (`Lake::session_with`):
    the functions, planners and rules every session has are made once a partition count and

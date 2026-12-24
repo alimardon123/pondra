@@ -1,13 +1,14 @@
 //! A view's versions of each key (M10b, step 11; "Keys and history, by SCD type", approved 12-02 02:11): SCD type 2 from
 //! the commits that changed each key, `(PRIMARY KEY (id)) WITH (scd = 2[, track = (a, b)]) AS <any query>`, and type 0,
 //! each key's first row, `WITH (scd = 0)`. A version is the key's row of type 1's answer (`rerun::Newest`: its newest
-//! row, by commit or `sequence_by`) as of a commit. The view's `sql` is that answer, and its runs step through the commits
+//! row, by commit or `sequence_by`; for type 0 its first) as of a commit. The view's `sql` is that answer, and its runs step through the commits
 //! that moved its tables one by one (`run`), each one's answer for the keys it touched against their open versions
 //! (`Fold`):
 //! - type 2: a new key opens a version (`__start_at`, the commit's time); a key gone from the answer closes its open one
 //!   (`__end_at`); a change to a tracked column (`track`, else any) closes it and opens another; a change to another
 //!   column updates the open one in place; no change, nothing (a version only when a value changed).
-//! - type 0: a new key's row goes in, a gone key's comes out, and a changed one stays as it first was.
+//! - type 0: a new key's row goes in, a gone key's comes out, and a changed one stays as it first was, but for a row that
+//!   arrives later and is earlier by `sequence_by`: that one takes its place.
 //!
 //! What the view holds is its own past, not a function of its query's answer now: a run never works it out again, it goes
 //! on from it. A run's change is one commit, as any run's (`rerun::commit`): the open versions it closed or updated out,
@@ -18,7 +19,7 @@ use crate::text::{CREATED, ROW_ID};
 use crate::views::View;
 use anyhow::{ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, TimestampMicrosecondArray, UInt32Array};
-use datafusion::arrow::compute::{filter_record_batch, interleave, take};
+use datafusion::arrow::compute::{filter_record_batch, interleave, take, SortOptions};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::row::{OwnedRow, RowConverter, Rows, SortField};
 use serde::{Deserialize, Serialize};
@@ -88,7 +89,8 @@ pub(crate) struct Fold {
     /// The answer's columns: the view's table's, without `START` and `END`.
     schema: SchemaRef,
     key: Vec<usize>,
-    /// Each batch's rows by its key, its tracked columns and all of its columns (one converter each, so they compare).
+    /// Each batch's rows by its key, its tracked columns (type 0: `sequence_by`) and all of its columns (one converter each,
+    /// so they compare).
     converters: [RowConverter; 3],
     picks: [Vec<usize>; 3],
     batches: Vec<RecordBatch>,
@@ -99,16 +101,19 @@ pub(crate) struct Fold {
 
 impl Fold {
     /// From `stored`, the view's open versions (its table's columns, then `_row_id`, `_created_at`, `_version`), for
-    /// `answer`, the view's answer's columns, keyed by `key` and tracking `track` (none: all).
-    pub(crate) fn new(v: &Versions, answer: SchemaRef, key: &[String], stored: &RecordBatch) -> Result<Fold> {
+    /// `answer`, the view's answer's columns, keyed as `n` says and tracking `track` (none: all).
+    pub(crate) fn new(v: &Versions, answer: SchemaRef, n: &rerun::Newest, stored: &RecordBatch) -> Result<Fold> {
         let at = |c: &String| answer.index_of(c).with_context(|| format!("{c}: not a column of the view's answer"));
-        let key: Vec<usize> = key.iter().map(at).collect::<Result<_>>()?;
+        let key: Vec<usize> = n.key.iter().map(at).collect::<Result<_>>()?;
         let all: Vec<usize> = (0..answer.fields().len()).collect();
-        let tracked = match v.track.is_empty() {
-            true => all.clone(),
-            false => v.track.iter().map(at).collect::<Result<_>>()?,
+        let tracked = match (v.scd, v.track.is_empty()) {
+            (0, _) => n.sequence_by.iter().map(at).collect::<Result<_>>()?,
+            (_, true) => all.clone(),
+            (_, false) => v.track.iter().map(at).collect::<Result<_>>()?,
         };
-        let converter = |cols: &[usize]| RowConverter::new(cols.iter().map(|&i| SortField::new(answer.field(i).data_type().clone())).collect());
+        // (a NULL after every value, as the answer ranks it: an earlier `sequence_by` is a lesser row)
+        let last = SortOptions { descending: false, nulls_first: false };
+        let converter = |cols: &[usize]| RowConverter::new(cols.iter().map(|&i| SortField::new_with_options(answer.field(i).data_type().clone(), last)).collect());
         let converters = [converter(&key)?, converter(&tracked)?, converter(&all)?];
         let mut fold = Fold { scd: v.scd, schema: answer.clone(), key: key.clone(), converters, picks: [key, tracked, all], batches: vec![], rows: vec![], versions: vec![], open: HashMap::new() };
         let values = RecordBatch::try_new(answer.clone(), stored.columns()[..answer.fields().len()].to_vec())?;
@@ -173,7 +178,12 @@ impl Fold {
                         (self.versions[j].at, self.versions[j].moved) = ((b, i), true); // (an untracked column: in place)
                     }
                 }
-                Some(_) => {} // (type 0: its first row stays)
+                Some(j) => {
+                    let (vb, vi) = self.versions[j].at; // (type 0: its first row stays, but for one earlier by `sequence_by`)
+                    if !self.picks[1].is_empty() && self.rows[b][1].row(i) < self.rows[vb][1].row(vi) {
+                        (self.versions[j].at, self.versions[j].moved) = ((b, i), true);
+                    }
+                }
             }
         }
         let gone: Vec<OwnedRow> = match touched {
@@ -309,7 +319,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
         }
         _ => stored,
     };
-    let mut fold = Fold::new(vs, answer, &n.key, &stored)?;
+    let mut fold = Fold::new(vs, answer, n, &stored)?;
     for (c, at, keys) in steps {
         let (keys, cut) = match keys {
             None => (None, None),
@@ -343,6 +353,8 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field};
+
+    fn by_id(sequence_by: Option<&str>) -> rerun::Newest { rerun::Newest { key: vec!["id".into()], sequence_by: sequence_by.map(String::from), delete_when: None } }
 
     fn answer() -> SchemaRef { Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true), Field::new("city", DataType::Utf8, true), Field::new("phone", DataType::Utf8, true)])) }
 
@@ -394,7 +406,7 @@ mod tests {
     /// moved come out, with their ids on the rows in their place.
     #[test]
     fn a_version_opens_only_when_a_value_changed() {
-        let keys = vec!["id".to_string()];
+        let keys = by_id(None);
         let v = Versions { scd: 2, track: vec![] };
         let s = stored(2, &[(1, "Oslo", "a", 10), (2, "Rome", "b", 10), (3, "Kyiv", "c", 10)]);
         let mut f = Fold::new(&v, answer(), &keys, &s).unwrap();
@@ -436,7 +448,7 @@ mod tests {
     /// is never written.
     #[test]
     fn a_first_row_stays_until_its_key_leaves() {
-        let keys = vec!["id".to_string()];
+        let keys = by_id(None);
         let v = Versions { scd: 0, track: vec![] };
         let s = stored(0, &[(1, "Oslo", "a", 0), (2, "Rome", "b", 0)]);
         let mut f = Fold::new(&v, answer(), &keys, &s).unwrap();
@@ -445,5 +457,10 @@ mod tests {
         let (old, new) = f.finish(&table(0), &s).unwrap();
         assert_eq!(said(&old, &["id"]), ["2"], "2 left");
         assert_eq!(said(&new, &["id", "city", ROW_ID]), ["3 Lima -"], "3's first row; 1 kept as it first was; 4 came and went");
+        // (sequence_by = phone: a row that arrives later and is earlier takes its place, with its id; a later one doesn't)
+        let mut f = Fold::new(&v, answer(), &by_id(Some("phone")), &s).unwrap();
+        f.step(rows(&[(1, "Bern", "0"), (2, "Pisa", "c")]), None, 20).unwrap();
+        let (old, new) = f.finish(&table(0), &s).unwrap();
+        assert_eq!((said(&old, &["id"]), said(&new, &["id", "city", ROW_ID])), (vec!["1".to_string()], vec!["1 Bern 100".to_string()]));
     }
 }

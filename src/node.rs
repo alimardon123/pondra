@@ -2177,6 +2177,12 @@ mod tests {
                 ("SELECT v FROM q WHERE id = 5*1", "SELECT v FROM q WHERE id = 5*2", false),
                 ("SELECT v FROM r WHERE a = 5 AND b = 5", "SELECT v FROM r WHERE a = 6 AND b = 5", false),
                 ("SELECT v FROM q WHERE id = '5'", "SELECT v FROM q WHERE id = 'abc'", true),
+                // (as applications' libraries spell one: Django's, Hibernate's, Rails's, and one with a cast, whose value each text's cast must keep)
+                ("SELECT \"q\".\"v\" FROM \"q\" WHERE \"q\".\"id\" = 5 LIMIT 21", "SELECT \"q\".\"v\" FROM \"q\" WHERE \"q\".\"id\" = 6 LIMIT 21", true),
+                ("select q1_0.v from q q1_0 where q1_0.id = 5", "select q1_0.v from q q1_0 where q1_0.id = 6", true),
+                ("SELECT q.* FROM q WHERE q.id IN (5) LIMIT 1 OFFSET 0", "SELECT q.* FROM q WHERE q.id IN (6) LIMIT 1 OFFSET 0", true),
+                ("SELECT v FROM q WHERE id = 6 LIMIT 1", "SELECT v FROM q WHERE id = 6 LIMIT 2", false),
+                ("SELECT v FROM q WHERE id = CAST('5' AS SMALLINT)", "SELECT v FROM q WHERE id = CAST('6' AS SMALLINT)", false),
             ] {
                 let one = crate::serve::point(&app.lake, first, &scope).await.unwrap();
                 assert!(one.is_some(), "{first}: a point query");
@@ -2185,6 +2191,20 @@ mod tests {
                 assert!(same(got.as_deref(), fresh.as_ref()), "{second}: as a fresh parse says");
                 let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
                 assert_eq!(plans.holds(second), !by_form, "{second}: by its form only where its form is kept");
+            }
+            for planned in ["SELECT v FROM q WHERE id = 5 LIMIT 0", "SELECT v FROM q WHERE id = 5 LIMIT 1 OFFSET 1", "SELECT v FROM q WHERE id = 5 LIMIT 1 + 1", "SELECT v FROM q WHERE id = CAST('70000' AS SMALLINT)",
+                            "SELECT * EXCLUDE (v) FROM q WHERE id = 5", "SELECT q.* EXCLUDE (v) FROM q WHERE id = 5", "SELECT x.id FROM q AS x (id, w) WHERE x.id = 5", "SELECT q.v FROM q x WHERE x.id = 5",
+                            "SELECT v FROM q x WHERE q.id = 5", "SELECT v FROM q WHERE id = 5 FOR UPDATE", "SELECT v FROM q WHERE id = 5 ORDER BY v"] {
+                assert!(crate::serve::point(&app.lake, planned, &scope).await.unwrap().is_none(), "{planned}: SQL's to answer");
+            }
+            // A prepared one's values are looked at each time it is sent: a page that leaves the row out, a value its cast changes.
+            let prepared = "SELECT q.v FROM q WHERE q.id = $1::INTEGER LIMIT $2 OFFSET $3";
+            let p = crate::serve::point(&app.lake, prepared, &scope).await.unwrap().expect("a point query");
+            assert_eq!(p.parameters(prepared), vec![datafusion::arrow::datatypes::DataType::Int64; 3]);
+            let key = |id: serde_json::Value, limit: serde_json::Value, offset: serde_json::Value| p.key_by(&[("1".to_string(), id), ("2".to_string(), limit), ("3".to_string(), offset)].into()).is_some();
+            assert!(key(5.into(), 1.into(), 0.into()) && key("5".into(), "21".into(), "0".into()));
+            for (id, limit, offset) in [(5.into(), 0.into(), 0.into()), (5.into(), 1.into(), 1.into()), (5.into(), serde_json::Value::Null, 0.into()), (5.into(), (-1).into(), 0.into()), (3_000_000_000i64.into(), 1.into(), 0.into()), (serde_json::Value::Null, 1.into(), 0.into())] {
+                assert!(!key(serde_json::Value::clone(&id), serde_json::Value::clone(&limit), serde_json::Value::clone(&offset)), "SQL's to answer: {id} {limit} {offset}");
             }
         }
         .await;
@@ -5888,13 +5908,17 @@ mod tests {
                     lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(crate::views::job_id(name, &v)))).await.unwrap().unwrap_or(0)
                 }
             };
-            let views = ["hist", "moves", "first", "lived"];
+            let views = ["hist", "moves", "first", "lived", "logged", "early", "since"];
             // (each view's runs up to the last commit that moved its tables: customers', or for lived either's)
             let settle = |customers: u64, either: u64| {
                 let (app, progress) = (app.clone(), &progress);
                 async move {
                     for name in views {
-                        let upto = if name == "lived" { either } else { customers };
+                        let upto = match name {
+                            "lived" => either,
+                            "logged" | "early" | "since" => 1, // (its first run; its own table is written later, below)
+                            _ => customers,
+                        };
                         for i in 0.. {
                             app.run_tasks().await.unwrap(); // (the leader's turn at its views: a guest runs no loop)
                             if progress(name).await >= upto {
@@ -5915,11 +5939,20 @@ mod tests {
             run("CREATE TABLE addresses (customer_id BIGINT, street VARCHAR)".into()).await;
             run("INSERT INTO customers VALUES (1, 'ann', 'oslo'), (2, 'bo', 'rome')".into()).await;
             run("INSERT INTO addresses VALUES (1, 'main st')".into()).await;
+            // (rows of a key there before its view: 1's first was changed since, and 2 was deleted between two)
+            run("CREATE TABLE signs (id BIGINT, at BIGINT, op VARCHAR)".into()).await;
+            for rows in ["(1, 20, 'a'), (1, 10, 'b')", "(1, 30, 'c'), (2, 1, 'a')", "(2, 2, 'D')", "(2, 3, 'x')", "(2, 4, 'y'), (3, 5, 'a')"] {
+                run(format!("INSERT INTO signs VALUES {rows}")).await;
+            }
+            run("UPDATE signs SET op = 'A' WHERE id = 1 AND at = 20".into()).await;
             let made = [
                 ("hist", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT id, name, city FROM customers"),
                 ("moves", "(PRIMARY KEY (id)) WITH (scd = 2, track = (city))", "SELECT id, name, city FROM customers"),
                 ("first", "(PRIMARY KEY (id)) WITH (scd = 0)", "SELECT id, name, city FROM customers"),
                 ("lived", "(PRIMARY KEY (id)) WITH (scd = 2)", "SELECT c.id, a.street FROM customers c JOIN addresses a ON a.customer_id = c.id"),
+                ("logged", "(PRIMARY KEY (id)) WITH (scd = 0)", "SELECT id, at, op FROM signs"),
+                ("early", "(PRIMARY KEY (id)) WITH (scd = 0, sequence_by = at)", "SELECT id, at, op FROM signs"),
+                ("since", "(PRIMARY KEY (id)) WITH (scd = 0, delete_when = gone)", "SELECT id, at, op, op = 'D' AS gone FROM signs"),
             ];
             let v0 = lake.visible();
             for (name, list, query) in &made {
@@ -5964,6 +5997,27 @@ mod tests {
                 format!("2 bob rome {m} -"),
             ], "moves: a name changed in place, only a city opens a version");
             assert_eq!(lines("SELECT id, name, city FROM first ORDER BY id".into()).await, ["1 ann oslo", "2 bo rome"], "first: each key's first row, 1's again after it left");
+            // (over rows that were there before the view, as over ones that come: the first of each key, not the last)
+            assert_eq!(lines("SELECT id, at, op FROM logged ORDER BY id".into()).await, ["1 20 A", "2 1 a", "3 5 a"], "logged: by when each came");
+            assert_eq!(lines("SELECT id, at, op FROM early ORDER BY id".into()).await, ["1 10 b", "2 1 a", "3 5 a"], "early: by sequence_by");
+            assert_eq!(lines("SELECT id, at, op FROM since ORDER BY id".into()).await, ["1 20 A", "2 3 x", "3 5 a"], "since: 2's first row since it was deleted");
+            for rows in ["(1, 5, 'n'), (3, 9, 'n'), (4, 8, 'n'), (4, 7, 'm')", "(2, 6, 'D')", "(2, 7, 'z'), (2, 8, 'w')"] {
+                run(format!("INSERT INTO signs VALUES {rows}")).await;
+            }
+            let last = lake.visible();
+            for name in ["logged", "early", "since"] {
+                for i in 0.. {
+                    app.run_tasks().await.unwrap();
+                    if progress(name).await >= last {
+                        break;
+                    }
+                    assert!(i < 400, "{name}: its runs never reached commit {last}");
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+            assert_eq!(lines("SELECT id, at, op FROM logged ORDER BY id".into()).await, ["1 20 A", "2 1 a", "3 5 a", "4 8 n"], "logged: later rows change none");
+            assert_eq!(lines("SELECT id, at, op FROM early ORDER BY id".into()).await, ["1 5 n", "2 1 a", "3 5 a", "4 7 m"], "early: a late row that is earlier by sequence_by takes the place");
+            assert_eq!(lines("SELECT id, at, op FROM since ORDER BY id".into()).await, ["1 20 A", "2 7 z", "3 5 a", "4 8 n"], "since: 2 left and came back");
             let l = &s0["lived"];
             assert_eq!(lines(q("lived", "id, street")).await, [format!("1 main st {l} {d}"), format!("1 main st {e} -"), format!("2 side st {g} -")], "lived: over a join, run whole");
             for (name, list, query) in &made {
@@ -5973,7 +6027,7 @@ mod tests {
                 let with = list.split(" WITH ").nth(1).unwrap();
                 assert!(said.contains("(\n  PRIMARY KEY (id)\n)") && said.contains(&format!(" WITH {with} AS\n{query}")), "{name}: {said}");
                 let shown: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| !c.starts_with("_") || c.starts_with("__")).collect();
-                assert_eq!(shown.iter().any(|c| c == "__end_at"), *name != "first", "{name}: {shown:?}");
+                assert_eq!(shown.iter().any(|c| c == "__end_at"), list.contains("scd = 2"), "{name}: {shown:?}");
                 run(format!("CREATE MATERIALIZED VIEW IF NOT EXISTS {name} {list} AS {query}")).await; // (asked again, the same: nothing)
             }
             for name in views {
@@ -15247,6 +15301,79 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT id || ':' || c FROM t ORDER BY id").await.unwrap(), "1:1\n2:9");
             run_sql(&app, &sees, delete).await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT id FROM t").await.unwrap(), "2");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// In a REPEATABLE READ transaction, one row asked for by its key is as every other read of the transaction finds it, whatever
+    /// another session did to it meanwhile: a row deleted since is still read, and a change of it is 40001; a row added since is
+    /// neither read nor changed. A lookup finds the newest row alone (`txn::current`), and once took "none now" for "none then".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshots_row_by_key_is_the_row_it_held() {
+        async {
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE TABLE t (id INT PRIMARY KEY, v INT)", "CREATE TABLE other (id INT PRIMARY KEY)"] {
+                in_session(&app, "a", sql).await.unwrap();
+            }
+            let begin = async || {
+                for sql in ["DELETE FROM t", "INSERT INTO t VALUES (1, 10), (2, 20)", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+                    in_session(&app, "a", sql).await.unwrap();
+                }
+                assert_eq!(in_session_rows(&app, "a", "SELECT count(*) AS n FROM t").await.unwrap(), "2");
+            };
+            let conflict = |r: anyhow::Result<()>| r.map_err(|e| crate::codes::of(&e));
+            for (id, meanwhile, was) in [(1, "DELETE FROM t WHERE id = 1", "10"), (1, "UPDATE t SET v = 11 WHERE id = 1", "10"), (4, "INSERT INTO t VALUES (4, 40)", ""), (5, "INSERT INTO other VALUES (5)", "")] {
+                begin().await;
+                in_session(&app, "b", meanwhile).await.unwrap();
+                for read in [format!("SELECT v FROM t WHERE id = {id}"), format!("SELECT t.v FROM t WHERE t.id = {id} LIMIT 1")] {
+                    assert_eq!(in_session_rows(&app, "a", &read).await.unwrap(), was, "{read}, after {meanwhile}");
+                }
+                in_session(&app, "a", "ROLLBACK").await.unwrap();
+                for change in [format!("UPDATE t SET v = v + 1 WHERE id = {id}"), format!("DELETE FROM t WHERE t.id = {id}")] {
+                    in_session(&app, "b", "DELETE FROM other").await.unwrap();
+                    begin().await;
+                    in_session(&app, "b", meanwhile).await.unwrap();
+                    let done = match in_session(&app, "a", &change).await {
+                        Ok(()) => in_session(&app, "a", "COMMIT").await,
+                        Err(e) => in_session(&app, "a", "ROLLBACK").await.and(Err(e)),
+                    };
+                    assert_eq!(conflict(done), if was.is_empty() { Ok(()) } else { Err("40001".into()) }, "{change}, after {meanwhile}");
+                }
+                in_session(&app, "b", "DELETE FROM other").await.unwrap();
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// One row read and changed by its key takes the short way however an application's library names the table and its columns, in a
+    /// schema or not (`serve::point`, `txn::point_change`), and its SET is worked out from the row alone (`txn::change_one`): Django's,
+    /// Rails's, Hibernate's, SQLAlchemy's and Prisma's spellings went through a plan, at a twentieth of the speed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_keys_row_is_found_unplanned_however_its_table_is_named() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE SCHEMA shop", "CREATE TABLE kv (id BIGINT PRIMARY KEY, c INT)", "CREATE TABLE shop.kv (id BIGINT PRIMARY KEY, c INT)", "INSERT INTO kv VALUES (1, 10)", "INSERT INTO shop.kv VALUES (1, 20)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (table, sql) in [("kv", "SELECT \"public\".\"kv\".\"id\" FROM \"public\".\"kv\" WHERE (\"public\".\"kv\".\"id\" = 1 AND 1=1) LIMIT 1 OFFSET 0"), ("kv", "SELECT kv.* FROM public.kv WHERE kv.id = 1"), ("kv", "SELECT c FROM kv WHERE public.kv.id = 1"),
+                                 ("shop.kv", "SELECT kv.id, shop.kv.c FROM shop.kv WHERE shop.kv.id = 1"), ("shop.kv", "select k1_0.c from shop.kv k1_0 where k1_0.id=1")] {
+                let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
+                assert_eq!((p.table.as_str(), p.written()), (table, Some(vec!["1".to_string()])), "{sql}");
+            }
+            for (table, now, sql) in [("kv", 11, "UPDATE \"kv\" SET \"c\" = (\"kv\".\"c\" + 1) WHERE \"kv\".\"id\" = 1"), ("kv", 11, "UPDATE \"public\".\"kv\" SET \"c\" = (\"public\".\"kv\".\"c\" + 1) WHERE (\"public\".\"kv\".\"id\" = 1 AND 1=1)"),
+                                      ("kv", 12, "UPDATE kv SET c = COALESCE(kv.c, 0) + 2 WHERE kv.id = 1::INTEGER"), ("shop.kv", 21, "UPDATE shop.kv SET c = kv.c + 1 WHERE kv.id IN (1)"),
+                                      ("kv", 13, "UPDATE kv SET c = CASE WHEN now() > TIMESTAMPTZ '2020-01-01 00:00:00+00' THEN 13 END WHERE id = 1")] {
+                let meta = app.lake.cat.meta(&crate::store::table_key(table)).await.unwrap().unwrap();
+                let stmt = crate::write::parse(sql).unwrap();
+                let (key, set) = crate::txn::point_change(table, &meta, &stmt, &node.scope).unwrap_or_else(|| panic!("{sql}: one key's"));
+                let (_, new) = crate::txn::change_one(&app.lake, table, &meta, &key, None, set, None).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out from its row"));
+                assert_eq!(datafusion::arrow::util::display::array_value_to_string(new[0].column_by_name("c").unwrap(), 0).unwrap(), now.to_string(), "{sql}");
+            }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }

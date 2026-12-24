@@ -542,10 +542,10 @@ pub fn retired(kv: &std::collections::BTreeMap<String, String>) -> Result<()> {
     }
     if let Some(l) = kv.get("lag") {
         let l = crate::text::literal(l);
-        return refused(format!("lag is retired: when a view moves goes before AS, CREATE MATERIALIZED VIEW v SCHEDULE {l} AS … (M17)"));
+        return refused(format!("lag is retired: when a view moves goes before AS, CREATE MATERIALIZED VIEW v SCHEDULE {l} AS …"));
     }
     if kv.contains_key("refresh") {
-        return refused("refresh is retired: how a view is kept comes from its query, and EXPLAIN CREATE MATERIALIZED VIEW v AS … shows how and why; to have it move at ticks, worked out by key or whole, write SCHEDULE '1 hour' or AFTER task before AS (M17)".into());
+        return refused("refresh is retired: how a view is kept comes from its query, and EXPLAIN CREATE MATERIALIZED VIEW v AS … shows how and why; to have it move at ticks, worked out by key or whole, write SCHEDULE '1 hour' or AFTER task before AS".into());
     }
     if kv.contains_key("expect") {
         return refused("expect is retired: name each check before AS: CREATE MATERIALIZED VIEW v (CONSTRAINT positive CHECK (amount > 0) ON VIOLATION DROP ROW) AS …".into());
@@ -659,7 +659,7 @@ fn scd_key(kv: &std::collections::BTreeMap<String, String>) -> Result<Option<(St
 
 /// A view of each key's newest row (M10a): its query `sql` wrapped to rank each key's rows newest first and keep the first
 /// (`rerun::Newest::query`), by `sequence_by`, else by the commit that changed each (`rerun::with_changed`; a query that
-/// can't say it, or its tables can't, ranks none: each of its keys has one row). What it then keeps is chosen as for any
+/// can't say it, or its tables can't, ranks none: each of its keys has one row); each key's first row for `scd = 0`. What it then keeps is chosen as for any
 /// query: by key, its newest rows kept from the change while rows are only added (`top.rs`), or whole.
 pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newest, versions: Option<&crate::versions::Versions>, scope: &crate::rights::Scope) -> Result<String> {
     let planned = crate::sys::planned(sql)?;
@@ -670,7 +670,7 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
     if let Some(c) = n.key.iter().chain(n.sequence_by.iter()).find(|c| !has(c)) {
         bail!("{c}: {} name columns the view's query gives", said());
     }
-    if let Some(c) = columns.iter().find(|c| [crate::rerun::CHANGED, "__newest", DELETE].contains(&c.as_str()) || c.starts_with(crate::rerun::PLACED)) {
+    if let Some(c) = columns.iter().find(|c| [crate::rerun::CHANGED, "__newest", "__ended", DELETE].contains(&c.as_str()) || c.starts_with(crate::rerun::PLACED)) {
         bail!("{c} is a name a view of each key's newest row keeps for itself: name your column something else");
     }
     if let Some(v) = versions {
@@ -689,14 +689,15 @@ pub(crate) async fn newest_query(lake: &Lake, sql: &str, n: &crate::rerun::Newes
         let ctx = session_for(lake, &planned, "", None, scope).await.ok()?;
         crate::engine::sql(&ctx, &planned).await.ok().map(|_| q)
     };
+    let first = versions.is_some_and(|v| v.scd == 0);
     if n.sequence_by.is_none() {
-        if let Some((changed, tables)) = crate::rerun::with_changed(sql) {
-            if let Some(q) = plans(n.query(sql, &columns, Some((&changed, tables)))).await {
+        if let Some((changed, tables)) = crate::rerun::with_changed(sql, first) {
+            if let Some(q) = plans(n.query(sql, &columns, Some((&changed, tables)), first)).await {
                 return Ok(q);
             }
         }
     }
-    plans(n.query(sql, &columns, None)).await.with_context(|| format!("{}: the query that keeps each key's newest row doesn't plan", said()))
+    plans(n.query(sql, &columns, None, first)).await.with_context(|| format!("{}: the query that keeps each key's newest row doesn't plan", said()))
 }
 
 /// A session view's bound (by its id, `job_id`): no session still open starts before this (µs).

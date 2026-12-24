@@ -75,6 +75,9 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     // them, `category` and not `s.category`, where no other has that name)
     if let DataFusionError::SchemaError(s, _) = e.find_root() {
         let SchemaError::FieldNotFound { field, valid_fields } = s.as_ref() else { return e };
+        if matches!(field.name.as_str(), "window_start" | "window_end") {
+            return placed(windows_place("42703", s.to_string()));
+        }
         // (a file's columns keep its name, which says what was read: `rights::said_to` writes it as SQL does)
         let file = |c: &Column| c.relation.as_ref().is_some_and(|r| r.table().starts_with("ext:") || r.table().contains(['/', '.']));
         let alone = |c: &Column| !file(c) && valid_fields.iter().filter(|o| o.name == c.name).count() == 1;
@@ -93,6 +96,9 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     }
     let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
     let name = name.to_string();
+    if matches!(name.as_str(), "hop" | "session") {
+        return placed(windows_place("0A000", format!("{}(…) isn't taken here.", name.to_uppercase())));
+    }
     // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
     if let Some(why) = crate::kept::spark_function(&name, cfg!(feature = "spark")) {
         return crate::codes::for_datafusion(crate::codes::coded("0A000", why));
@@ -107,6 +113,14 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
         None => format!("Invalid function '{name}'."),
     };
     DataFusionError::Plan(text).with_diagnostic(diagnostic)
+}
+
+/// `said`, and where a sliding window and a session are taken, for a query that names one elsewhere (`once` reads them there).
+fn windows_place(code: &'static str, said: String) -> datafusion::error::DataFusionError {
+    let why = "HOP(ts, slide, size) and SESSION(ts, gap), with their window_start and window_end, are the GROUP BY of a materialized view that ends EMIT FINAL: \
+               CREATE MATERIALIZED VIEW v AS SELECT window_start, count(*) AS n FROM t GROUP BY HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes') EMIT FINAL; \
+               any query groups by a bucket of time, date_bin(INTERVAL '1 minute', ts)";
+    crate::codes::for_datafusion(crate::codes::coded(code, format!("{said} {why}")))
 }
 
 /// One of `OURS`: a name a call spells, refused with 42883 as Postgres refuses a function it hasn't.
