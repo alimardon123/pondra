@@ -66,5 +66,17 @@ SELECT *, upper(t) AS t FROM sn UNION ALL SELECT 9, 'z', NULL, 'Z' ORDER BY 1
 3 NULL [] NULL
 9 z NULL Z
 
+statement error 42701
+CREATE TABLE sn2 AS SELECT *, upper(t) AS t FROM sn
+
+statement error 42701
+CREATE VIEW snv AS SELECT * FROM (SELECT *, upper(t) AS t FROM sn) s
+
+statement error 42702
+SELECT *, upper(t) AS t FROM sn ORDER BY t
+
+statement error 42702
+SELECT t FROM (SELECT *, upper(t) AS t FROM sn) s
+
 statement ok
 DROP TABLE sn

@@ -11,6 +11,14 @@ use datafusion::sql::sqlparser::ast::*;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
+tokio::task_local! {
+    /// Set while the query planned is one a table or a view is made of.
+    static MADE: ();
+}
+
+/// Plans the query a table's or a view's columns are made of: a name its list gives twice is refused 42701, not named apart.
+pub(crate) async fn made<F: Future>(planning: F) -> F::Output { MADE.scope((), planning).await }
+
 /// What the planner refused: the column's relation and name; or a column given under its own name (`a AS a`), which it doesn't name.
 enum Said {
     Column { of: String, name: String },
@@ -35,6 +43,9 @@ pub(crate) fn apart(stmt: &mut Statement, refused: &DataFusionError) -> Result<b
     let mut told = stmt.clone();
     if !each(&mut told, &said, |s, at, _| s.projection.push(SelectItem::UnnamedExpr(Expr::Identifier(named(&s.projection[at]).expect("a name").clone())))) {
         return Ok(false);
+    }
+    if let (Ok(()), Statement::Query(q)) = (MADE.try_with(|_| ()), &told) {
+        crate::friendly::made_twice(q)?;
     }
     crate::friendly::names_twice(&told)?;
     Ok(each(stmt, &said, |s, at, taken| {
@@ -119,6 +130,15 @@ mod tests {
         ] {
             let refused = crate::engine::sql(&ctx, &sql).await.err().unwrap_or_else(|| panic!("{sql}: answered"));
             assert!(refused.to_string().contains("is ambiguous"), "{sql}: {refused}");
+        }
+        // (a table's or a view's columns are one of each name, though a subquery's needn't be)
+        for (sql, answered) in [
+            (format!("SELECT *, upper(t) AS t FROM {h}"), false),
+            (format!("SELECT * FROM (SELECT *, upper(t) AS t FROM {h}) q"), false),
+            (format!("SELECT n FROM (SELECT *, upper(t) AS t FROM {h}) q"), true),
+        ] {
+            let made = super::made(crate::engine::sql(&ctx, &sql)).await;
+            assert_eq!(made.map_err(|e| crate::codes::of(&e.into()).to_string()).map(|_| ()), if answered { Ok(()) } else { Err("42701".to_string()) }, "{sql}");
         }
     }
 }

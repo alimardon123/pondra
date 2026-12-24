@@ -1511,7 +1511,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
             let sql = crate::text::print(&**q);
             let ctx = crate::pg_catalog::session_for_write(from, &sql, None, scope).await?;
             let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-            let df = crate::engine::sql_from(&ctx, &sql, None, &[]).await?; // (its source query: its columns noted)
+            let df = crate::star_names::made(crate::engine::sql_from(&ctx, &sql, None, &[])).await?; // (its source query: its columns noted)
             planned = Some(ctx.clone());
             // (the types the query gives: the analyzer's rules make 1e15 a whole decimal and a float meeting a decimal a float, and the table must hold what the query gives)
             let fields = crate::query::run_schema(&ctx, df.logical_plan())?.fields().iter().cloned().collect::<Vec<_>>();
