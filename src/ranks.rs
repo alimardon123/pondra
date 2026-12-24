@@ -5,7 +5,7 @@
 //! Each is DataFusion's own function under its own name, its answers read as signed (a partition's column of them is the same
 //! bytes under the other type, copied nowhere), `ntile`'s written here (`Tiles`). A cast around the call would say the same type, but the rules that look
 //! for a ranking (a view's first rows, `top.rs`; a filter on a rank, `optimize.rs`) read the window's own column.
-use crate::windows_whole::{pieces, spans, window, Groups, InGroups};
+use crate::windows_whole::{pieces, rows_of, spans, window, Groups, InGroups};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array};
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::SortOptions;
@@ -71,25 +71,28 @@ impl InGroups for Tiles {
     fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> { Ok(Arc::new(Field::new(args.name(), DataType::Int32, false))) }
     fn documentation(&self) -> Option<&Documentation> { self.0.documentation() }
     fn groups(&self, args: PartitionEvaluatorArgs) -> Result<Box<dyn Groups>> {
-        let n = args.input_exprs().first().and_then(|e| e.downcast_ref::<Literal>()).map(|l| l.value().cast_to(&DataType::Int64));
-        self.0.partition_evaluator_factory(args)?;
-        match n.transpose()? {
-            Some(ScalarValue::Int64(Some(n))) if n > 0 => Ok(Box::new(Tiled(n as usize))),
+        let n = args.input_exprs().first().and_then(|e| e.downcast_ref::<Literal>()).map(|l| l.value().cast_to(&DataType::UInt64));
+        let tiles = self.0.partition_evaluator_factory(args).and_then(|_| match n.transpose()? {
+            Some(ScalarValue::UInt64(Some(n))) if n > 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
             _ => exec_err!("NTILE requires a positive integer"),
-        }
+        });
+        Ok(Box::new(Tiled(tiles)))
     }
 }
 
-/// So many tiles: each of a group's gets as many rows as the others, the first ones a row more where they don't divide.
-struct Tiled(usize);
+/// So many tiles, or why not, said at the first row: each of a group's gets as many rows as the others, the first ones a row more
+/// where they don't divide.
+struct Tiled(Result<usize>);
 
 impl Groups for Tiled {
     fn answer(&mut self, _: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> Result<Vec<ArrayRef>> {
-        let rows = cuts.last().copied().unwrap_or(0);
+        let n = std::mem::replace(&mut self.0, Ok(1))?;
+        self.0 = Ok(n);
+        let rows = rows_of(cuts);
         let mut tiles: Vec<i32> = Vec::with_capacity(rows);
         for (from, to) in spans(starts, rows) {
-            let (each, more) = ((to - from) / self.0, (to - from) % self.0);
-            (0..self.0.min(to - from)).for_each(|t| tiles.extend(repeat_n(t as i32 + 1, each + usize::from(t < more))));
+            let (each, more) = ((to - from) / n, (to - from) % n);
+            (0..n.min(to - from)).for_each(|t| tiles.extend(repeat_n(t as i32 + 1, each + usize::from(t < more))));
         }
         Ok(pieces(cuts).map(|(from, to)| Arc::new(Int32Array::from(tiles[from..to].to_vec())) as ArrayRef).collect())
     }

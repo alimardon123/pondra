@@ -10,7 +10,7 @@
 use crate::checked::MOST;
 use crate::codes::coded;
 use crate::fsum;
-use crate::windows_whole::{pieces, spans, window, Groups, InGroups};
+use crate::windows_whole::{pieces, rows_of, spans, window, Groups, InGroups};
 use anyhow::{anyhow, bail, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, ListArray, StringArray, StructArray, UInt32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
@@ -1125,9 +1125,6 @@ fn answer_open(found: &[(usize, Mem)], markers: &[(usize, Marker)], cuts: &[usiz
     pieces(cuts).map(|(from, to)| placed.lists(&item, from, to, |at| structs_open(&at.iter().map(one).collect::<Vec<_>>(), syms))).collect()
 }
 
-/// The rows of an answer cut at `cuts`.
-fn rows_of(cuts: &[usize]) -> usize { cuts.last().copied().unwrap_or(0) }
-
 /// Items put in their rows' order, those of a row as they came: row `r`'s are `at[from[r]..from[r + 1]]`, each its place among the
 /// items, or `NONE`.
 struct Placed {
@@ -1920,6 +1917,7 @@ impl Groups for Navigated {
 
 /// `pondra_nav` over rows whose matches begin at `starts`; `args` are its five arguments. A match's kept rows are listed once, and
 /// each row then takes its answer's place from the list, so a match costs its rows (`take` moves the values, with no frame scans).
+/// An answer names the texts' buffers it reads, and not all those of a long match's batches.
 fn nav(args: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> Result<Vec<ArrayRef>> {
     let n = rows_of(cuts);
     let args = args.iter().map(|v| Ok(v.to_array(n)?)).collect::<Result<Vec<_>>>()?;
@@ -1947,7 +1945,11 @@ fn nav(args: &[ColumnarValue], starts: &[usize], cuts: &[usize]) -> Result<Vec<A
             at.push(pick.map(|j| j as u32));
         }
     }
-    pieces(cuts).map(|(from, to)| Ok(datafusion::arrow::compute::take(x.as_ref(), &UInt32Array::from(at[from..to].to_vec()), None)?)).collect()
+    let few = |(from, to): (usize, usize)| -> Result<ArrayRef> {
+        let answer = datafusion::arrow::compute::take(x.as_ref(), &UInt32Array::from(at[from..to].to_vec()), None)?;
+        Ok(crate::answer::few_names(RecordBatch::try_from_iter_with_nullable([("x", answer, true)])?).column(0).clone())
+    };
+    pieces(cuts).map(few).collect()
 }
 
 /// A PATTERN's text as a pattern, and the symbols it names in the order they first appear (a symbol's number is its place
