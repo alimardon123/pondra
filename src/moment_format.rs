@@ -309,7 +309,8 @@ mod tests {
                     }
                     assert_eq!(text, wanted, "{f} over {t}");
                     if format.reads() && f.contains("%6f") {
-                        assert_eq!(format.read(text), Some(back.value(i)), "{text}");
+                        let read = (back.value(i) < 253_402_300_800_000_000).then(|| back.value(i)); // (a year has four digits; the caller reads the rest)
+                        assert_eq!(format.read(text), read, "{text}");
                     }
                 }
             }

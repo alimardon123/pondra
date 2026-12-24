@@ -320,7 +320,7 @@ mod tests {
     /// A zone's offset at each moment, to the second before there were time zones, as Postgres 16 writes it; and Spark's years.
     #[test]
     fn a_zones_offset_and_sparks_years() {
-        let seconds: ArrayRef = std::sync::Arc::new(Int64Array::from(vec![253_402_297_200, -5_364_662_400, 1_704_067_200, 1_720_000_000, -63_523_872_000, 316_516_377_600]));
+        let seconds: ArrayRef = std::sync::Arc::new(Int64Array::from(vec![253_402_297_200, -5_364_662_400, 1_704_067_200, 1_720_000_000, -63_523_872_000, 316_516_334_400]));
         let written = |t: &DataType, spark: bool| {
             let a = cast(&seconds, t).unwrap();
             let all = if spark { sparks(&a) } else { of(&a, |_| panic!("a moment without a text")) }.unwrap().unwrap();
