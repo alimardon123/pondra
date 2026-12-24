@@ -366,6 +366,10 @@ pub struct Flush {
     /// holds as it holds the others, but which that hold does not (it is its own). Never sent.
     #[serde(skip)]
     pub alone: bool,
+    /// Sent by a node that is leaving, for its own lines (`later_ok`): nobody waits for its rows, so the leader answers once they
+    /// are queued, not once committed (`answer_flush`). An older leader ignores it, and answers as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
 }
 
 impl Flush {
@@ -828,7 +832,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
         let mut unanswered = false;
         let outcome = async {
             stamp(lake, to, &mut pending).await?;
-            let f = pack(lake, &pending).await?;
+            let mut f = pack(lake, &pending).await?;
             if let Some(turn) = turn.take() {
                 let _ = turn.await; // (an error: the previous one gave up; its turn is over either way)
             }
@@ -842,6 +846,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                     anyhow::Ok(outcome)
                 }
                 To::Leader(addr, untaken, node) => {
+                    f.later = later_ok(lake, &f);
                     let request = calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
                     drop(done.take()); // (sent in order; over HTTP they may still arrive out of order, rarely)
                     unanswered = true;
@@ -910,6 +915,36 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
             }
         }
     }
+}
+
+/// Whether a flush a leaving node sends its leader is one nobody waits for (`Flush::later`): only its own lines, which are all for
+/// `pondra$` tables. A user's rows are never let go: their statement waits for their commit.
+fn later_ok(lake: &Lake, f: &Flush) -> bool {
+    lake.log.leaving.load(Ordering::Relaxed) && f.parts.iter().filter(|p| p.src.is_some()).all(|p| p.table.starts_with("pondra$"))
+}
+
+/// The leader's answer to a flush sent to it (`peers::commit`). One with `later` is queued and let go, and answered with no
+/// acks: nobody waits for its rows. Any other waits for its commit, as `submit` does.
+pub async fn answer_flush(seq: &Sequencer, f: Flush) -> Result<Outcome> {
+    if !f.later {
+        return seq.submit(f).await;
+    }
+    let parts = f.parts.len();
+    seq.enqueue(f).await?.unawaited();
+    Ok(Outcome::Acks(vec![Ack::default(); parts]))
+}
+
+/// Asks for a block of row ids when the lake holds none (`Node::start`, for a guest that follows its leader in a bucket): its
+/// commit then goes in beside the guest's statement, not at its end (`ids`). A block already held is left as it is.
+pub async fn ready_ids(lake: &Lake, to: &To) -> Result<()> {
+    if lake.ids.take(0).is_some() {
+        return Ok(()); // (taking no rows only looks)
+    }
+    lake.ids.refill(match to {
+        To::Local(seq) => seq.block().await?,
+        To::Leader(..) => to.block().await?,
+    });
+    Ok(())
 }
 
 /// What rows for a table another format keeps are answered (I9d: its rows never go through Pondra's log).
@@ -1380,6 +1415,9 @@ pub struct Queued {
 }
 
 impl Queued {
+    /// Nobody waits for its answer: it is let go, and its flush goes on as any other (`answer_flush`).
+    pub fn unawaited(self) { self.reply.unawaited() }
+
     /// What its commit made of it. None came when the sequencer failed as it committed, and the flush may be in the lake: the
     /// error is what its producer hears of an answer lost, as a write sent to another node is told (`ask_leader`).
     pub async fn outcome(self) -> Result<Outcome> {
@@ -1408,12 +1446,15 @@ pub struct Kept {
     copies: Arc<std::sync::atomic::AtomicUsize>,
     /// Its node's acks, as the node was given them (`Ack::given`).
     ack: crate::replica::Ack,
+    /// Set as its node stops, when it follows a leader in a bucket (`Node::stop`): from then its own lines go to the leader as
+    /// `later` (`later_ok`), since their commit is the bucket's and nothing waits for them.
+    pub leaving: std::sync::atomic::AtomicBool,
 }
 
 impl Kept {
     /// What a lake whose node acks as `ack` keeps: nothing yet.
     pub fn of(ack: crate::replica::Ack) -> Kept {
-        Kept { forgotten: Default::default(), renamed: Default::default(), untaken: Default::default(), copies: Default::default(), ack }
+        Kept { forgotten: Default::default(), renamed: Default::default(), untaken: Default::default(), copies: Default::default(), ack, leaving: Default::default() }
     }
 
     /// Its node's acks (`--ack`, `PONDRA_REPLICAS`).
@@ -2413,6 +2454,50 @@ mod tests {
 
     /// A program folds its lake's log into the store as it stops, once the log is long (`Catalog::checkpoint_last`): a lake that
     /// only short programs use has no node to do it. A short log stays as it is.
+    /// A node that is leaving sends its own lines to its leader as `later`: nobody waits for them, so the leader answers once they are
+    /// queued. A user's rows it sends are still answered once committed, and a flush sent twice lands once. Nothing is left unseen.
+    #[tokio::test]
+    async fn a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit() -> Result<()> {
+        let url = format!("memory://later-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let seq = Sequencer::start(lake.clone(), None).await?;
+        let made = |name: &str| (name.to_string(), Arc::new(TableMeta::with_columns(vec![("k".into(), "BIGINT".into())])));
+        seq.submit(Flush { defined: vec![made("t"), made("pondra$history")], ..Default::default() }).await?;
+        let line = |table: &str, n: u64| {
+            let batch = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(1..=2)) as ArrayRef)]).unwrap();
+            let src = Src { producer: "guest".into(), seq: n, prev: None, door: false, for_table: None, by: None, keys: None };
+            Append { table: table.into(), src, batch, ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
+        };
+        let outcome = |o: Outcome| match o {
+            Outcome::Acks(acks) => acks,
+            _ => panic!("acks expected"),
+        };
+        lake.log.leaving.store(true, Ordering::Relaxed);
+        // (a user's rows: not let go, though the node is leaving, so the leader answers once they are committed)
+        let rows = pack(&lake, &[line("t", 1)]).await?;
+        assert!(!later_ok(&lake, &rows), "a user's rows are never let go");
+        let acks = outcome(answer_flush(&seq, rows).await?);
+        assert!(acks[0].seg > 0 && !acks[0].duplicate, "answered by its commit");
+        let again = outcome(answer_flush(&seq, pack(&lake, &[line("t", 1)]).await?).await?);
+        assert!(again[0].duplicate, "the same producer and seq again: a duplicate, so it lands once");
+        // (a line of the node's own: let go once queued, and the same line sent again lands once more)
+        let committed = lake.cat.committed();
+        let mut mine = pack(&lake, &[line("pondra$history", 1)]).await?;
+        mine.later = later_ok(&lake, &mine);
+        assert!(mine.later, "a leaving node's own line is let go");
+        let quick = outcome(answer_flush(&seq, mine).await?);
+        assert!(quick.iter().all(|a| a.seg == 0 && !a.duplicate), "answered with no commit of its own");
+        let mut sent_again = pack(&lake, &[line("pondra$history", 1)]).await?;
+        sent_again.later = true;
+        answer_flush(&seq, sent_again).await?;
+        seq.submit(Flush::default()).await?; // (a barrier: every flush sent before it is committed)
+        assert_eq!(lake.cat.committed(), committed + 1, "the line lands once");
+        assert_eq!(seq.left_unseen() + lake.cat.left.unseen(), 0, "nobody is left waiting for a write");
+        lake.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_short_program_folds_a_long_log_as_it_stops() -> Result<()> {
         use futures::StreamExt;

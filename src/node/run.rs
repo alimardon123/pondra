@@ -295,6 +295,8 @@ pub struct Node {
     /// The snapshot a one-off writer with no term writes beside its statement, when many files of the log follow the last one
     /// (`Lake::snapshot_beside`): its end waits for it.
     snapshot: Option<tokio::task::JoinHandle<()>>,
+    /// A guest that follows its leader in a bucket: its lake's own lines go to the leader as `later` once it stops (`stop`).
+    leaving: bool,
 }
 
 /// A one-off writer with no term that finds this many files of the log after its newest snapshot writes one, beside its own file, so a read never lays many over it.
@@ -497,6 +499,8 @@ impl Node {
         // beside to follow a term does too: its leader may answer a moment later, and what this node's reads show never goes
         // back from what the one before it showed)
         let streamed = !leader && !cluster.leader().addr.is_empty() && (!reader || found || (lives && cluster.leader_alive().await));
+        // (a guest that follows its leader in a bucket sends its own lines to it as they go, when it stops: `Node::stop`, `Kept::leaving`)
+        let leaving = streamed && !lives && store::place(&dir).is_ok_and(|p| p == store::Place::Bucket);
         // (a guest that reads one snapshot for one statement, or is streamed, reads the catalog's snapshot and its log, and follows the log
         // from there: `READER_ONE_SNAPSHOT`; an inbox guest polls as a follower does: its `seen_there` waits for the leader's mark, which a
         // snapshot never shows)
@@ -666,6 +670,11 @@ impl Node {
                     // found no such table until the leader's next checkpoint. Once it holds what its leader had: again.)
                     let _ = lake.caught_up().await;
                     ddl::sync(&lake, false).await?;
+                    if leaving {
+                        // (its lines each need a block of row ids, which the leader gives by a commit: asked for now, beside its statement)
+                        let (ids, to) = (lake.clone(), crate::log::To::leader(&lake, cluster.leader().addr.clone()));
+                        here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { let _ = crate::log::ready_ids(&ids, &to).await; });
+                    }
                 }
             }
         }
@@ -725,7 +734,7 @@ impl Node {
                 door.drain.door_closed();
             });
         }
-        Ok(Node { held, served, router, pg: pg_door, flight: flight_door, kafka: kafka_door, owner, guest: guest_app, work, snapshot })
+        Ok(Node { held, served, router, pg: pg_door, flight: flight_door, kafka: kafka_door, owner, guest: guest_app, work, snapshot, leaving })
     }
 
     /// The node's state (`node_state.rs`): its lifecycle, its drain and its uses.
@@ -883,6 +892,9 @@ impl Node {
             unled.end(); // (a claim not begun now is not begun: the writer's last lines go out without one)
         }
         if let Some(lake) = self.held.lake.get() {
+            if self.leaving {
+                lake.log.leaving.store(true, std::sync::atomic::Ordering::Relaxed); // (its last lines go to the leader as `later`)
+            }
             history::end_writers(lake).await;
         }
         self.held.stop().await;

@@ -28,7 +28,7 @@ node log.rs 4
 node matches.rs 4
 node monitors.rs 2  # (monitors::marks reads the versions its sweep kept from its own rows, and the sweep makes its table: the node's own work, as history.rs does)
 node node.rs 11
-node node/run.rs 5  # (one more is the claim of a node that started late, and what a leader starts with it: `late::lead`, ADR-105)
+node node/run.rs 6  # (one is the claim of a node that started late, and what a leader starts with it: `late::lead`, ADR-105; one a guest's row ids, asked for beside its statement: `log::ready_ids`)
 node once.rs 2
 node read_by.rs 1  # (read_by::readers: who read a column, from every row of the history whoever drops it, as learned.rs reads its facts)
 node replica.rs 1
