@@ -1,25 +1,25 @@
 //! A ROLLUP's, a CUBE's and GROUPING SETS' partial aggregate that looks each row up once while the groups are few: by all the keys, in
-//! `few_groups`' table, and then those groups by each of the sets. DataFusion's looks each row up by every set, so a CUBE of three
-//! keys does eight times. Once there are too many groups, the rows left go to DataFusion's.
+//! `few_groups`' table. Those groups then go up once for each set, as DataFusion's puts each row in once for each: with the set's
+//! keys, NULLs in the others' places, and the same states. DataFusion's looks each row up by every set, so a CUBE of three keys does
+//! eight times. Once there are too many groups, the rows left go to DataFusion's.
 //!
 //! The answer is the same: what goes up are a partial aggregate's rows (its keys, the set, the states), and the final aggregate
 //! merges them as it merges those of the partitions. One of the sets must be of all the keys, so that its groups are no more than
-//! the rows go up as anyway. To all that looks at a plan it stays the partial aggregate it was (`shown`).
+//! the rows go up as anyway. An aggregate that goes by its rows' order is DataFusion's: these groups come one after another. To
+//! all that looks at a plan it stays the partial aggregate it was (`shown`).
 use crate::few_groups::Few;
+use crate::kept_order::exec_in_turn;
 use crate::shown::Runs;
-use datafusion::arrow::array::{new_null_array, RecordBatch};
-use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{Result, ScalarValue};
+use datafusion::arrow::array::RecordBatch;
+use datafusion::common::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::Aggregate;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::aggregates::{evaluate_group_by, AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{EmptyRecordBatchStream, ExecutionPlan};
-use futures::{stream, StreamExt, TryStreamExt};
+use futures::{stream, TryStreamExt};
 use std::sync::Arc;
 
 /// Such an aggregate, its groups found by all the keys while there are `most` or fewer.
@@ -27,17 +27,16 @@ use std::sync::Arc;
 struct Once {
     most: usize,
     few: Few,
-    /// The aggregate by all the keys, and one of its groups by each set.
+    /// The aggregate by all the keys, and the sets, over its groups.
     rows: Arc<dyn ExecutionPlan>,
-    sets: Arc<dyn ExecutionPlan>,
-    keys: usize,
+    sets: PhysicalGroupBy,
 }
 
 /// How `plan` runs where it is a partial aggregate of such sets; None for any other plan.
 pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Arc<dyn Runs>>> {
     let Some(a) = plan.downcast_ref::<AggregateExec>() else { return Ok(None) };
     let by = a.group_expr();
-    if *a.mode() != AggregateMode::Partial || by.groups().len() < 2 || !by.groups().iter().any(|set| !set.contains(&true)) || a.limit_options().is_some() || !a.dynamic_expressions_produced().is_empty() {
+    if *a.mode() != AggregateMode::Partial || by.groups().len() < 2 || !by.groups().iter().any(|set| !set.contains(&true)) || a.limit_options().is_some() || !a.dynamic_expressions_produced().is_empty() || exec_in_turn(plan) {
         return Ok(None);
     }
     // (a state that is a list, `median`'s, holds each row anyway)
@@ -46,43 +45,34 @@ pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Ar
             return Ok(None);
         }
     }
-    let (keys, all) = (by.expr().len(), PhysicalGroupBy::new_single(by.expr().to_vec()));
+    let all = PhysicalGroupBy::new_single(by.expr().to_vec());
     let rows: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(AggregateMode::Partial, all, a.aggr_expr().to_vec(), a.filter_expr().to_vec(), Arc::clone(a.input()), a.input_schema())?);
     let Some(few) = Few::over(&rows, most)? else { return Ok(None) };
-    // (an aggregate of sets finds the states past its keys and the set's column, which these groups have none of)
     let schema = rows.schema();
     let column = |i: usize| (Arc::new(Column::new(schema.field(i).name(), i)) as Arc<dyn PhysicalExpr>, schema.field(i).name().clone());
-    let none = (Arc::new(Literal::new(ScalarValue::Null)) as Arc<dyn PhysicalExpr>, Aggregate::INTERNAL_GROUPING_ID.to_string());
-    let columns = (0..keys).map(column).chain([none]).chain((keys..schema.fields().len()).map(column)).collect::<Vec<_>>();
-    let groups = Arc::new(ProjectionExec::try_new(columns, Arc::clone(&rows))?);
-    let by = PhysicalGroupBy::new((0..keys).map(column).collect(), by.null_expr().to_vec(), by.groups().to_vec(), true);
-    let sets = Arc::new(AggregateExec::try_new(AggregateMode::PartialReduce, by, a.aggr_expr().to_vec(), vec![None; a.aggr_expr().len()], groups, a.input_schema())?);
-    Ok(Some(Arc::new(Once { most, few, rows, sets, keys })))
+    let sets = PhysicalGroupBy::new((0..by.expr().len()).map(column).collect(), by.null_expr().to_vec(), by.groups().to_vec(), true);
+    Ok(Some(Arc::new(Once { most, few, rows, sets })))
 }
 
 impl Runs for Once {
     fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { of(plan, self.most) }
 
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let (begun, by_sets, on) = (self.few.begin(&self.rows, partition, &ctx)?, self.few.hand(&self.sets), self.few.hand(shown));
-        let (keys, schema, input) = (self.keys, self.sets.children()[0].schema(), shown.children()[0].schema());
+        let (begun, on) = (self.few.begin(&self.rows, partition, &ctx)?, self.few.hand(shown));
+        let (sets, schema, input) = (self.sets.clone(), shown.schema(), shown.children()[0].schema());
+        let by_set = move |groups: RecordBatch| -> Result<Vec<RecordBatch>> {
+            let states = &groups.columns()[sets.expr().len()..];
+            evaluate_group_by(&sets, &groups)?.into_iter().map(|keys| Ok(RecordBatch::try_new(Arc::clone(&schema), [&keys, states].concat())?)).collect()
+        };
         let out = stream::once(async move {
-            let (groups, rest) = begun.await?;
-            let with_none = |b: RecordBatch| {
-                let mut columns = b.columns().to_vec();
-                columns.insert(keys, new_null_array(&DataType::Null, b.num_rows()));
-                Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
-            };
-            let groups = groups.into_iter().filter(|b| b.num_rows() > 0).map(with_none).collect::<Vec<Result<_>>>();
-            // (a partition of no rows is DataFusion's: the set of no keys has a row there too, `count(*)` 0, which it makes only in an
-            // aggregate that reads rows)
-            let rest = match rest {
-                None if groups.is_empty() => Some(Box::pin(EmptyRecordBatchStream::new(input)) as SendableRecordBatchStream),
+            let mut begun = begun.await?;
+            // (a partition of no rows is DataFusion's: the set of no keys has a row there too, `count(*)` 0)
+            let rest = match begun.rest.take() {
+                None if begun.groups.is_empty() => Some(Box::pin(EmptyRecordBatchStream::new(input)) as SendableRecordBatchStream),
                 rest => rest,
             };
-            let first = if groups.is_empty() { None } else { Some(by_sets(Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), stream::iter(groups))), partition, Arc::clone(&ctx))?) };
             let rest = rest.map(|rows| on(rows, partition, ctx)).transpose()?;
-            Ok::<_, datafusion::error::DataFusionError>(stream::iter(first.into_iter().chain(rest)).flatten())
+            Ok::<_, datafusion::error::DataFusionError>(begun.out(by_set, rest))
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(shown.schema(), out.try_flatten())))
     }
@@ -93,7 +83,8 @@ impl Runs for Once {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::util::display::array_value_to_string;
-    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::execution::memory_pool::FairSpillPool;
+    use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion::prelude::SessionConfig;
     use std::sync::Arc;
 
@@ -144,5 +135,25 @@ mod tests {
                 assert!(got == want, "{by} where {filter}: {:?} against {:?}", got.iter().filter(|r| !want.contains(r)).take(3).collect::<Vec<_>>(), want.iter().filter(|r| !got.contains(r)).take(3).collect::<Vec<_>>());
             }
         }
+    }
+
+    /// Where the memory is refused, the groups found so far and the rows left still come to each set's; and an aggregate that goes
+    /// by its rows' order has them in turn in every set.
+    #[tokio::test]
+    async fn little_memory_and_rows_in_turn() {
+        let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(FairSpillPool::new(3 << 20))).build_arc().unwrap();
+        let config = SessionConfig::new().with_target_partitions(2).with_batch_size(512).with_sort_spill_reservation_bytes(64 << 10);
+        let ctx = crate::engine::session(config, runtime);
+        let one = |sql: &'static str| {
+            let ctx = ctx.clone();
+            async move { ctx.sql(sql).await.unwrap().collect().await.unwrap_or_else(|e| panic!("{sql}: {e}")).iter().map(|b| array_value_to_string(b.column(0), 0).unwrap()).collect::<Vec<_>>().join("") }
+        };
+        for (by, groups) in [("ROLLUP (a, b)", "4021"), ("ROLLUP (a)", "21"), ("CUBE (a, b)", "8021")] {
+            let sql = format!("SELECT count(*)::text || ' ' || sum(n)::text FROM (SELECT count(*) AS n, approx_distinct(x) AS d, max(repeat('y', 100) || x) AS m FROM \
+                (SELECT v % 20 AS a, v % 4000 AS b, v * 7919 % 30011 AS x FROM generate_series(1, 60000) s(v)) t GROUP BY {by}) u");
+            let sets = by.matches(',').count() + if by.starts_with("CUBE") { 3 } else { 2 };
+            assert_eq!(one(sql.leak()).await, format!("{groups} {}", 60000 * sets), "{by}");
+        }
+        assert_eq!(one("SELECT string_agg(v::text, ',') AS s, v % 2 AS g FROM generate_series(1, 6) s(v) GROUP BY ROLLUP (v % 2) ORDER BY g NULLS FIRST").await, "1,2,3,4,5,6");
     }
 }

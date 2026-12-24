@@ -32,14 +32,14 @@ use datafusion::physical_expr::GroupsAccumulatorAdapter;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::aggregates::{aggregate_expressions, evaluate_group_by, AggregateExec, AggregateMode};
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputOrderMode, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream,
 };
 use crate::shown::{Runs, ShownExec};
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
@@ -344,9 +344,13 @@ impl Run {
             columns.extend(acc.groups.state(EmitTo::All)?);
         }
         let batch = RecordBatch::try_new(schema.clone(), columns)?;
-        self.baseline.record_output(n);
         let size = size.max(1);
         Ok((0..n).step_by(size).map(|o| batch.slice(o, size.min(n - o))).collect())
+    }
+
+    fn begun(mut self, schema: &SchemaRef, size: usize, rest: Option<SendableRecordBatchStream>) -> Result<Begun> {
+        let groups = self.emit(schema, size)?;
+        Ok(Begun { groups, rest, memory: self.memory, baseline: self.baseline })
     }
 }
 
@@ -485,10 +489,33 @@ impl Few {
     }
 }
 
+/// What a partition comes to: the groups found here, as the aggregate puts them out, with the memory they take, and the rows left
+/// once there were too many.
+pub(crate) struct Begun {
+    pub(crate) groups: Vec<RecordBatch>,
+    pub(crate) rest: Option<SendableRecordBatchStream>,
+    memory: MemoryReservation,
+    baseline: BaselineMetrics,
+}
+
+impl Begun {
+    /// What goes up: what `each` makes of the groups, a batch of them at a time, and then `rest`, what the aggregate made of the
+    /// rows left.
+    pub(crate) fn out(self, each: impl Fn(RecordBatch) -> Result<Vec<RecordBatch>> + Send + 'static, rest: Option<SendableRecordBatchStream>) -> impl Stream<Item = Result<RecordBatch>> {
+        let Begun { groups, memory, baseline, .. } = self;
+        let up = move |batch| {
+            let _held = &memory; // (till the last of them is read)
+            match each(batch) {
+                Ok(all) => all.into_iter().map(|b| Ok(b.record_output(&baseline))).collect(),
+                Err(e) => vec![Err(e)],
+            }
+        };
+        futures::stream::iter(groups).flat_map(move |batch| futures::stream::iter(up(batch))).chain(futures::stream::iter(rest).flatten())
+    }
+}
+
 impl Few {
-    /// What `partition` of `shown` comes to: the groups found here, as `shown` puts them out, and the rows left once there were too
-    /// many.
-    pub(crate) fn begin(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<impl Future<Output = Result<(Vec<RecordBatch>, Option<SendableRecordBatchStream>)>> + Send + 'static> {
+    pub(crate) fn begin(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<impl Future<Output = Result<Begun>> + Send + 'static> {
         let mut input = shown.children()[0].execute(partition, ctx.clone())?;
         let mut run = self.run(shown, partition, ctx)?;
         let (schema, most, size) = (shown.schema(), self.most, ctx.session_config().batch_size());
@@ -512,11 +539,11 @@ impl Few {
                     handed.add(1);
                     let left = if took { None } else { Some(Ok(batch)) };
                     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(input.schema(), futures::stream::iter(left).chain(input)));
-                    return Ok((run.emit(&schema, size)?, Some(rows)));
+                    return run.begun(&schema, size, Some(rows));
                 }
             }
             groups.add(run.table.len());
-            Ok((run.emit(&schema, size)?, None))
+            run.begun(&schema, size, None)
         })
     }
 
@@ -538,9 +565,9 @@ impl Runs for Few {
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let (begun, on) = (self.begin(shown, partition, &ctx)?, self.hand(shown));
         let out = futures::stream::once(async move {
-            let (groups, rest) = begun.await?;
-            let rest = rest.map(|rows| on(rows, partition, ctx)).transpose()?;
-            Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(groups.into_iter().map(Ok)).chain(futures::stream::iter(rest).flatten()))
+            let mut begun = begun.await?;
+            let rest = begun.rest.take().map(|rows| on(rows, partition, ctx)).transpose()?;
+            Ok::<_, datafusion::error::DataFusionError>(begun.out(|groups| Ok(vec![groups]), rest))
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(shown.schema(), out)))
