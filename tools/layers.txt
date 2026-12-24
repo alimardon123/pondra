@@ -162,6 +162,7 @@ duck_misc engine
 duck_types engine
 dialect_stmts engine
 quantiles engine
+modes engine
 diff engine
 duck_names engine
 redirect engine
