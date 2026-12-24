@@ -170,3 +170,169 @@ query TT
 SELECT json_group_structure(j), (SELECT json_group_structure(x) FROM (VALUES (1), (2)) w(x)) FROM (VALUES ('{"a":1}'), ('x')) v(j)
 ----
 "VARCHAR" "UBIGINT"
+
+# json_extract's paths (friendly::json_steps, DuckDB's grammar): a whole number and a negative index, `$.1` (a key), a pointer's
+# digit part, `~0` and `~1`, the document for `''`, a path from a column, an integer column, and a list of paths. DuckDB 2.0's answers.
+query T
+SELECT json_extract('[1,2,3]', 1)
+----
+2
+
+query T
+SELECT json_extract('[1,2,3]', -1)
+----
+3
+
+query T
+SELECT json_extract('{"a":1}', 1)
+----
+NULL
+
+query T
+SELECT json_extract('[1,2,3]', -4)
+----
+NULL
+
+query T
+SELECT json_extract('[1,2,3]', '$[-1]')
+----
+3
+
+query T
+SELECT json_extract('[1,2,3]', '$[#-1]')
+----
+3
+
+query T
+SELECT json_extract('{"1":5}', '$.1')
+----
+5
+
+query T
+SELECT json_extract('[1,2,3]', '$.1')
+----
+NULL
+
+query T
+SELECT json_extract('{"1":5}', '/1')
+----
+5
+
+query T
+SELECT json_extract('[1,2,3]', '/1')
+----
+2
+
+query T
+SELECT json_extract('{"a":[7,8]}', '/a/01')
+----
+NULL
+
+query T
+SELECT json_extract('{"a":[7,8]}', '/a/1')
+----
+8
+
+query T
+SELECT json_extract('{"a":[7,8]}', '/a/-1')
+----
+NULL
+
+query T
+SELECT json_extract('{"a":[7,8]}', '')
+----
+{"a":[7,8]}
+
+query T
+SELECT json_extract_string('"x"', '')
+----
+x
+
+query T
+SELECT json_extract('{"a/b":1,"a~f":2,"01":3}', '/a~1b')
+----
+1
+
+query T
+SELECT json_extract('{"a/b":1,"a~f":2,"01":3}', '/a~0f')
+----
+2
+
+query T
+SELECT json_extract('{"a/b":1,"a~f":2,"01":3}', '/01')
+----
+3
+
+query T
+SELECT json_extract('{"a":1}', '$.x')
+----
+NULL
+
+query T
+SELECT json_extract(NULL, '$.a')
+----
+NULL
+
+statement error 0A000
+SELECT json_extract('{"a":[7,8]}', '*')
+
+statement ok
+CREATE TABLE jp (id INT, j VARCHAR, p VARCHAR)
+
+statement ok
+INSERT INTO jp VALUES (1, '{"a":[7,8]}', '$.a[1]'), (2, '{"a":[7,8]}', '/a/0'), (3, '{"a":1}', NULL), (4, NULL, '$.a'), (5, '[1,2,3]', '$[-1]'), (6, '{"1":5}', '/1'), (7, '[1,2,3]', '/1')
+
+query IT
+SELECT id, json_extract(j, p) FROM jp ORDER BY id
+----
+1 8
+2 7
+3 NULL
+4 NULL
+5 3
+6 5
+7 2
+
+statement ok
+CREATE TABLE jn (id INT, j VARCHAR, n INT)
+
+statement ok
+INSERT INTO jn VALUES (1, '[1,2,3]', 2), (2, '[1,2,3]', -1), (3, '[1,2,3]', NULL), (4, '{"1":5}', 1)
+
+query IT
+SELECT id, json_extract(j, n) FROM jn ORDER BY id
+----
+1 3
+2 3
+3 NULL
+4 NULL
+
+query I
+SELECT len(json_extract('{"a":[7,8]}', ['$.a', '$.b']))
+----
+2
+
+query T
+SELECT json_extract('{"a":[7,8]}', ['$.a', '$.b'])[1]
+----
+[7,8]
+
+query B
+SELECT json_extract('{"a":[7,8]}', ['$.a', '$.b'])[2] IS NULL
+----
+true
+
+query T
+SELECT json_extract('{"a":1}', [])::text
+----
+[]
+
+query T
+SELECT json_extract_string('{"a":"x"}', ['$.a', '$.b'])[1]
+----
+x
+
+query T
+SELECT json_extract_string('{"a":"x"}', ['$.a', '$.b'])[2]
+----
+NULL

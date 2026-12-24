@@ -33,3 +33,12 @@ WITH a AS (SELECT id, make_interval(days => id * 20, hours => id * 12) AS i FROM
 SELECT a.id, CAST(b.i AS VARCHAR) FROM a JOIN b ON a.i = b.i AND a.i >= make_interval(0, months => 2)
 ----
 3 60 days 36:00:00
+
+# An interval past the range is refused (22008), where Spark's try_make_interval answers NULL
+statement error 22008
+SELECT make_interval(0, 0, 0, 0, 0, 0, 7e12)
+
+query T
+SELECT CAST(pondra_try_make_interval(0, 0, 0, 0, 0, 0, 7e12) AS VARCHAR)
+----
+NULL

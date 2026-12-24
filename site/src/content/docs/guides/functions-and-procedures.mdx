@@ -241,7 +241,7 @@ CREATE PROCEDURE load_day($day DATE, $min_price DOUBLE = 0) AS BEGIN
 END;
 ```
 
-Its parameters are written as a file's are (`$day DATE = …`), and its body is a script: a
+Its parameters are written as a file's are (`$day DATE = …`), and the body uses them as `$day`. Its body is a script: a
 `BEGIN … END` block, or any one statement after `AS`. Postgres's `LANGUAGE sql AS $$ … $$` works too.
 
 Make the table it fills, then call it:
@@ -501,7 +501,7 @@ with their code.
   expression.
 - A `plpy` module is there, so PL/Python code from Postgres runs as it is, except
   `plpy.subtransaction`: each statement commits on its own.
-- A cast to an integer truncates (7.9 becomes 7), where Postgres rounds.
+- A cast to an integer rounds (7.9 becomes 8), as Postgres does.
 - `SECURITY DEFINER` and `OUT` parameters are refused: a routine always runs with its caller's
   rights, and returns a table instead.
 - Mail and HTTP calls are outside the lake. A retried call sends again unless the procedure checks

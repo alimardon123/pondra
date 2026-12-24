@@ -256,9 +256,9 @@ ann.sql("SELECT id, name FROM salaries ORDER BY id").rows()
 [{'id': 1, 'name': 'ann'}, {'id': 2, 'name': 'bob'}]
 ```
 
-A column, a table or a write she isn't granted is refused, saying which, as Postgres says it (a column only
-where her statement names it: `*` tells her none of the others); a filter on a column she may not read is
-refused too, since its answer would tell:
+A column or a write she isn't granted is refused, saying which, as Postgres says it (a column only
+where her statement names it: `*` tells her none of the others). A table she isn't granted reads as not found, as
+one that isn't there does. A filter on a column she may not read is refused too, since its answer would tell:
 
 ```python
 def attempt_as(db, sql):
@@ -707,7 +707,7 @@ people's data: see [files and other lakes](/pondra/guides/files-and-other-lakes/
   keep the keys as secret as the data.
 - **A token is the whole login, for everything.** A read token reads every table: give people users
   instead, with grants. Rotate a token by restarting every node with the new values.
-- **Row filters and masks** come later. A view doesn't yet lend its owner's rights: a user reading
+- **Masks** come later. A view doesn't yet lend its owner's rights: a user reading
   one needs SELECT on what it reads.
 - **Quotas are each node's.** A user held to 4 statements at once may run 4 on each node.
 

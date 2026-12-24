@@ -105,9 +105,6 @@ async fn run_in(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Take
         Some(changed) => changed,
         None => in_its_language(spoken(&who.scope), &mut req)?,
     };
-    if !read {
-        crate::set::written_as_read(&req.sql)?; // (a write the session's own dialect reads otherwise, refused by name: 12-21 audit M1)
-    }
     let scope = who.scope.clone(); // (whose a script's answer kept for its later pages is: `pages::keep`)
     Ok(match ran(app, req, how, who, takes, !read).await? {
         Ran::Plain(answer) => answer,
@@ -200,14 +197,9 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     if !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
         // (a write's written in where each `$n` stands, with no parse or print, `routines::bind_numbered`; else by the tree)
         let by_place = || writes_rows(&req.sql).then(|| routines::bind_numbered(&req.sql, &req.params)).flatten();
-        // (a refusal, 0A000, is the caller's answer: not read as a bind that failed, which runs the text as sent: 12-20 audit H1)
         let by_text = match by_place() {
             Some(bound) => Some(bound),
-            None => match routines::bind_given(&req.sql, &req.params) {
-                Ok(bound) => Some(bound),
-                Err(e) if routines::refused(&e) => return Err(e),
-                Err(_) => None,
-            },
+            None => routines::bind_given(&req.sql, &req.params).ok(),
         };
         if let Some(bound) = by_text.filter(|b| *b != req.sql) {
             let none = HashMap::new();
@@ -224,7 +216,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // and temporary tables last to its end.
     let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Owned::script(&app.lake, who.name())).flatten();
     let tables = Arc::new(req.tables);
-    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string), as_sent));
+    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
     let out = match &own {
         Some(s) => temp::SESSION.scope(Some(s.named()), script).await,
         None => script.await,
@@ -390,10 +382,9 @@ fn spanned(sql: &str, text: &str, places: crate::codes::Places, e: anyhow::Error
 }
 
 /// A request as Pondra's SQL: its text and each of its frames read in `language` (`spoken`: the session's as it arrives),
-/// so a frame answers as the same query sent alone does. Each door that runs a request reads it here. None: as written.
+/// so a frame answers as the same query sent alone does. Each door that runs a request reads it here.
 /// Whether its text changed: a place in the text read is then no place in the caller's (E1).
-pub(crate) fn in_its_language(language: Option<&str>, req: &mut crate::routines::Request) -> Result<bool> {
-    let Some(language) = language else { return Ok(false) };
+pub(crate) fn in_its_language(language: &str, req: &mut crate::routines::Request) -> Result<bool> {
     let read = in_language(language, &req.sql)?;
     let changed = read.as_ref().is_some_and(|sql| *sql != req.sql);
     if let Some(sql) = read {
@@ -407,10 +398,11 @@ pub(crate) fn in_its_language(language: Option<&str>, req: &mut crate::routines:
     Ok(changed)
 }
 
-/// The language a request from `scope` is read in: the session's (`set::language`), or none (as written) for whoever runs
-/// the nodes (`Scope::operator`): the cluster's own call is Pondra's SQL, as the node that sent it read it.
-fn spoken(scope: &crate::rights::Scope) -> Option<&'static str> {
-    (!scope.operator()).then(crate::set::language)
+/// The language a request from `scope` is read in: its session's (`set::language`). For whoever runs the nodes
+/// (`Scope::operator`), what the session itself set, not what the node was started with: the cluster's own call names no
+/// session, and is Pondra's SQL already, as the node that sent it read it.
+fn spoken(scope: &crate::rights::Scope) -> &'static str {
+    if scope.operator() { crate::set::own_language().unwrap_or(crate::parsed::LANGUAGE.name) } else { crate::set::language() }
 }
 
 /// A request's text in a language (`languages.rs`, the session's as it arrives: `set::language`) as Pondra's SQL: each
@@ -629,7 +621,7 @@ fn read_carried(l: &crate::languages::Language, text: &str, settings: &[Option<&
 /// `sql` from `scope` in its language (`spoken`) as Pondra's SQL (`in_language`): what `run` takes, and what a door's
 /// look before the run reads (Flight plans a query's schema from it).
 pub(crate) fn as_pondra<'a>(sql: &'a str, scope: &crate::rights::Scope) -> Result<Cow<'a, str>> {
-    let read = spoken(scope).map_or(Ok(None), |language| in_language(language, sql))?;
+    let read = in_language(spoken(scope), sql)?;
     Ok(read.map_or(Cow::Borrowed(sql), Cow::Owned))
 }
 
@@ -1999,6 +1991,21 @@ mod tests {
         assert_eq!(crate::codes::at(&spanned(text, text, Tree, within)), Some(8), "read under the door's spot");
     }
 
+    /// Whoever runs the nodes reads as anyone does in a session that set its language (a server's first user signs in with its
+    /// admin token: `SET language = 'spark'` was answered, and `7 / 2` stayed 3); without one, it is the cluster's own call.
+    #[tokio::test]
+    async fn whoever_runs_the_nodes_is_read_in_the_language_their_session_set() {
+        use crate::auth::{Principal, Role};
+        let lake = crate::store::Lake::open(&format!("memory://spoken-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let (node, ann) = (Principal::token(Role::Admin), Principal::of(Role::Read));
+        assert_eq!((spoken(&node.scope), spoken(&ann.scope)), ("pondra", crate::set::node_language()));
+        let session = crate::temp::Named::new("s-language".to_string(), std::sync::Arc::new(crate::temp::Sessions::default()));
+        crate::temp::SESSION.scope(Some(session), async {
+            crate::set::statement(&lake, "SET language = 'spark'", &node.scope).await.unwrap();
+            assert_eq!((spoken(&node.scope), spoken(&ann.scope)), ("spark", "spark"));
+        }).await;
+    }
+
     #[test]
     fn a_request_is_read_in_its_language() {
         let read = |sql: &str| in_language("spark", sql).unwrap();
@@ -2007,7 +2014,7 @@ mod tests {
         assert_eq!(read(r#"SELECT "x"; SET language = 'pondra'; SELECT "x"; CHECKPOINT"#).as_deref(), Some("SELECT 'x' AS \"x\";\nSET language = 'pondra';\nSELECT \"x\";\nCHECKPOINT"));
         assert_eq!(in_language("pondra", r#"SET language = 'spark'; SELECT "x""#).unwrap().as_deref(), Some("SET language = 'spark';\nSELECT 'x' AS \"x\""));
         assert_eq!(in_language("pondra", r#"SET datafusion.sql_parser.dialect = 'databricks'; SELECT "x"; RESET ALL; SELECT "x""#).unwrap().as_deref(), Some("SET datafusion.sql_parser.dialect = 'databricks';\nSELECT 'x' AS \"x\";\nRESET ALL;\nSELECT \"x\""));
-        assert_eq!(read(r#"SET datafusion.sql_parser.dialect = 'mysql'; SELECT "x""#), None, "a dialect that names no language: the node's, Pondra's SQL");
+        assert_eq!(read(r#"SET datafusion.sql_parser.dialect = 'mysql'; SELECT "x""#).as_deref(), Some("SET datafusion.sql_parser.dialect = 'mysql';\nSELECT 'x' AS \"x\""), "a name no language has changes nothing: its SET is refused as it runs");
         assert_eq!(read(r#"DISCARD ALL; SELECT "x""#), None);
         assert_eq!(in_language("pondra", r#"SET search_path = s; SELECT "x""#).unwrap(), None, "another setting: as written");
         // (a SET LOCAL's holds to its transaction's end, or the request's; what a ROLLBACK undoes is undone; each `?` is
@@ -2024,11 +2031,8 @@ mod tests {
         }
         // (a client's frames too: a frame answers as the same query sent alone, 11-14 audit H1)
         let mut req = crate::routines::Request { sql: "SELECT h FROM f".into(), views: [("f".to_string(), r#"SELECT 7 / 2 AS h, "x" AS s"#.to_string())].into(), ..Default::default() };
-        in_its_language(Some("spark"), &mut req).unwrap();
+        in_its_language("spark", &mut req).unwrap();
         assert_eq!((req.sql.as_str(), req.views["f"].as_str()), ("SELECT h FROM f", "SELECT spark_divide(7, 2) AS h, 'x' AS s"));
-        // (the cluster's own call is read as written, by who sent it: `spoken`)
-        use crate::auth::{Principal, Role};
-        assert!(spoken(&Principal::token(Role::Admin).scope).is_none() && spoken(&Principal::of(Role::Read).scope).is_some());
         for own in ["SHOW language", "RESET language", "BEGIN", "COMMIT", "CHECKPOINT", "$n = 1", "CREATE SEQUENCE s", "COPY t TO 'x.csv'", "DISCARD ALL", "DECLARE c CURSOR WITH HOLD FOR SELECT x FROM t", "FETCH 1 FROM c", "CLOSE ALL"] {
             assert_eq!(read(own), None, "{own}: Pondra's own, as written");
         }

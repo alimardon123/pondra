@@ -8,7 +8,7 @@ use crate::optimize::{any_exec, PhysicalLooks};
 use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
@@ -67,7 +67,7 @@ fn bared(p: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
             continue; // (a filter that changes as it runs: what it is now says nothing of what it will be)
         }
         let mut named: Vec<Arc<dyn PhysicalExpr>> = vec![];
-        let at_nan = Arc::clone(c).transform_down(|e| Ok(match e.downcast_ref::<Unsure>() {
+        let at_nan = crate::optimize::values_down(Arc::clone(c), &mut |e| Ok(match e.downcast_ref::<Unsure>() {
             Some(Unsure { of, nan: Some(nan) }) => {
                 if !named.contains(of) {
                     named.push(of.clone());
@@ -85,7 +85,7 @@ fn bared(p: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
     if capped.is_empty() {
         return Ok(p);
     }
-    p.transform_down(|e| Ok(match e.downcast_ref::<Unsure>() {
+    crate::optimize::values_down(p, &mut |e| Ok(match e.downcast_ref::<Unsure>() {
         Some(Unsure { of, nan: Some(_) }) if capped.contains(of) => Transformed::yes(of.clone()),
         _ => Transformed::no(e),
     })).data()
@@ -106,12 +106,12 @@ fn holds(e: &Arc<dyn PhysicalExpr>) -> Result<bool> {
 fn marked(predicate: &Arc<dyn PhysicalExpr>, columns: &HashMap<String, ScalarValue>, limited: bool) -> Result<Arc<dyn PhysicalExpr>> {
     // (from the top, stopping at a mark: a filter that came down since the scan was first marked is marked beside the marks there are)
     let each = split_conjunction(predicate).into_iter().map(|c| {
-        let c = c.clone().transform_down(|e| Ok(match e.downcast_ref::<Column>().and_then(|c| columns.get(c.name())) {
+        let c = crate::optimize::values_down(c.clone(), &mut |e| Ok(match e.downcast_ref::<Column>().and_then(|c| columns.get(c.name())) {
             Some(nan) => Transformed::new(Arc::new(Unsure { nan: Some(nan.clone()), of: e }) as Arc<dyn PhysicalExpr>, true, TreeNodeRecursion::Jump),
             None if e.is::<Unsure>() => Transformed::new(e, false, TreeNodeRecursion::Jump),
             None => Transformed::no(e),
         })).data()?;
-        Ok(match !limited && !c.is::<Unsure>() && c.exists(|e| Ok(e.is::<DynamicFilterPhysicalExpr>()))? {
+        Ok(match !limited && !c.is::<Unsure>() && crate::optimize::any_value(&c, &mut |e| e.is::<DynamicFilterPhysicalExpr>()) {
             true => Arc::new(Unsure { of: c, nan: None }) as Arc<dyn PhysicalExpr>,
             false => c,
         })
@@ -170,7 +170,7 @@ impl PhysicalLooks for NanBounds {
 
 impl PhysicalOptimizerRule for NanBounds {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| match rewritten(&p)? {
+        crate::optimize::execs_up(plan, &mut |p| match rewritten(&p)? {
             Some(new) => Ok(Transformed::yes(new)),
             None => Ok(Transformed::no(p)),
         })

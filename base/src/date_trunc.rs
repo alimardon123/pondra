@@ -8,12 +8,12 @@
 use crate::codes::refused;
 use crate::columnar;
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray};
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
-use datafusion::common::{exec_err, Result, ScalarValue};
+use datafusion::common::{exec_err, plan_err, Result};
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{ColumnarValue, Documentation, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
@@ -21,6 +21,9 @@ use std::sync::Arc;
 
 const DAY: i64 = 86_400;
 const NANOS: i64 = 1_000_000_000;
+/// DataFusion's refusal of a unit it doesn't know, and the units it takes.
+const UNSUPPORTED: &str = "Unsupported date_trunc granularity";
+const PARTS: &str = "microsecond, millisecond, second, minute, hour, day, week, month, quarter, year";
 
 /// `date_trunc` over `inner`, DataFusion's, under its names.
 pub fn over(inner: Arc<ScalarUDF>) -> ScalarUDF {
@@ -139,6 +142,22 @@ fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i64> {
 /// Whether a time zone's name says UTC, whose days are as long every time.
 fn is_utc(zone: &str) -> bool { matches!(zone, "UTC" | "utc" | "Z" | "+00:00" | "+00" | "Etc/UTC") }
 
+/// `x`, a moment's column or an interval's, cut to `part`: a moment by the local time of `zone`, else of its own zone.
+fn cut(part: Part, x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {
+    match x.data_type().clone() {
+        DataType::Timestamp(unit, own) => {
+            let zone = zone.or(own.as_deref());
+            match unit {
+                TimeUnit::Second => moments::<TimestampSecondType>(x, part, 1, zone),
+                TimeUnit::Millisecond => moments::<TimestampMillisecondType>(x, part, 1_000, zone),
+                TimeUnit::Microsecond => moments::<TimestampMicrosecondType>(x, part, 1_000_000, zone),
+                TimeUnit::Nanosecond => moments::<TimestampNanosecondType>(x, part, NANOS, zone),
+            }
+        }
+        _ => Ok(Arc::new(x.as_primitive::<IntervalMonthDayNanoType>().unary::<_, IntervalMonthDayNanoType>(|i| part.cut_interval(i)))),
+    }
+}
+
 fn moments<T: ArrowPrimitiveType<Native = i64>>(x: &ArrayRef, part: Part, each: i64, zone: Option<&str>) -> Result<ArrayRef> {
     let a = x.as_primitive::<T>();
     let cut: PrimitiveArray<T> = match zone.filter(|z| !is_utc(z)) {
@@ -150,13 +169,6 @@ fn moments<T: ArrowPrimitiveType<Native = i64>>(x: &ArrayRef, part: Part, each: 
         _ => a.unary(|at| part.cut(at, each)),
     };
     Ok(Arc::new(cut.with_data_type(x.data_type().clone())))
-}
-
-fn text(v: &ColumnarValue) -> Option<&str> {
-    match v {
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s))) => Some(s),
-        _ => None,
-    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -173,49 +185,90 @@ impl ScalarUDFImpl for Trunc {
     fn signature(&self) -> &Signature { &self.signature }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
 
+    /// The unit, the moment and, with a third argument, the zone (text, which is not coerced further).
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        if let [_, DataType::Interval(_), _] = types {
+            return plan_err!("date_trunc takes a zone for a timestamp, not for an interval");
+        }
         if let [_, DataType::Interval(_)] = types {
             return Ok(vec![DataType::Utf8, INTERVAL]);
         }
-        let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("", t.clone(), true))).collect();
+        // (only the unit and the moment go on to DataFusion's coercion)
+        let two = &types[..types.len().min(2)];
+        let fields: Vec<FieldRef> = two.iter().map(|t| Arc::new(Field::new("", t.clone(), true))).collect();
         let mut to: Vec<DataType> = fields_with_udf(&fields, self.inner.as_ref())?.iter().map(|f| f.data_type().clone()).collect();
         // (a DATE, and a text, as DataFusion's nanoseconds would not hold them)
-        if let ([_, from], [_, DataType::Timestamp(unit, _)]) = (types, &mut to[..]) {
+        if let ([_, from], [_, DataType::Timestamp(unit, _)]) = (two, &mut to[..]) {
             if !matches!(from, DataType::Timestamp(..) | DataType::Null) {
                 *unit = TimeUnit::Microsecond;
             }
+        }
+        if types.len() == 3 {
+            to.push(DataType::Utf8);
         }
         Ok(to)
     }
 
     fn return_type(&self, _: &[DataType]) -> Result<DataType> { exec_err!("date_trunc's type is its moment's") }
 
+    /// Nullable where the unit, the moment or the zone may be NULL.
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        match args.arg_fields.get(1) {
-            Some(f) if f.data_type() == &INTERVAL => Ok(Arc::new(Field::new(self.name(), INTERVAL, f.is_nullable()))),
-            _ => self.inner.return_field_from_args(args),
+        let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
+        let two = ReturnFieldArgs {
+            arg_fields: &args.arg_fields[..args.arg_fields.len().min(2)],
+            scalar_arguments: &args.scalar_arguments[..args.scalar_arguments.len().min(2)],
+        };
+        let interval = two.arg_fields.get(1).is_some_and(|f| f.data_type() == &INTERVAL);
+        if interval {
+            return Ok(Arc::new(Field::new(self.name(), INTERVAL, nullable)));
         }
+        let field = self.inner.return_field_from_args(two)?;
+        Ok(Arc::new(field.as_ref().clone().with_nullable(field.is_nullable() || nullable)))
     }
 
+    /// The unit as a literal is cut by it. A unit that is a column is worked out by each text of it (`columnar::by_text`),
+    /// a NULL unit is a NULL answer, and a unit it doesn't know is refused as DataFusion refuses a literal's.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let part = args.args.first().and_then(text).and_then(Part::of);
-        let (Some(part), Some(DataType::Timestamp(..) | INTERVAL)) = (part, args.args.get(1).map(|x| x.data_type())) else {
+        if !matches!(args.args.get(1).map(|x| x.data_type()), Some(DataType::Timestamp(..) | INTERVAL)) {
+            return self.inner.invoke_with_args(args);
+        }
+        // (the zone: None for two arguments, a NULL one answers NULL, else one zone's name, which must be one)
+        let zone = match args.args.get(2) {
+            None => None,
+            Some(ColumnarValue::Scalar(z)) => Some(z.try_as_str().flatten().map(str::to_string)),
+            Some(ColumnarValue::Array(_)) => return Err(refused("0A000", "date_trunc's zone is one text here, not a column: write it as a literal")),
+        };
+        let zone = match zone {
+            Some(None) => return columnar::answered(args, |a| Ok(new_null_array(a.return_field.data_type(), a.number_rows))),
+            Some(Some(z)) => {
+                if !is_utc(&z) {
+                    z.parse::<Tz>().map_err(|_| refused("22023", format!("time zone \"{z}\" not recognized")))?;
+                }
+                Some(z)
+            }
+            None => None,
+        };
+        let unit = match &args.args[0] {
+            ColumnarValue::Array(units) => {
+                let moments = args.args[1].to_array(args.number_rows)?;
+                let to = args.return_field.data_type().clone();
+                return columnar::by_text(units, &moments, &to, &mut |unit: &str, m: &ArrayRef| {
+                    let Some(part) = Part::of(unit) else { return exec_err!("{UNSUPPORTED}: '{unit}'. Supported values are: {PARTS}") };
+                    cut(part, m, zone.as_deref())
+                })
+                .map(ColumnarValue::Array);
+            }
+            ColumnarValue::Scalar(unit) => unit,
+        };
+        if unit.is_null() {
+            return columnar::answered(args, |a| Ok(new_null_array(a.return_field.data_type(), a.number_rows)));
+        }
+        let Some(part) = unit.try_as_str().flatten().and_then(Part::of) else {
             return self.inner.invoke_with_args(args);
         };
-        columnar::answered(args, |args| {
-            let x = args.args[1].to_array(args.number_rows)?;
-            match x.data_type().clone() {
-                DataType::Timestamp(unit, zone) => {
-                    let zone = zone.as_deref();
-                    match unit {
-                        TimeUnit::Second => moments::<TimestampSecondType>(&x, part, 1, zone),
-                        TimeUnit::Millisecond => moments::<TimestampMillisecondType>(&x, part, 1_000, zone),
-                        TimeUnit::Microsecond => moments::<TimestampMicrosecondType>(&x, part, 1_000_000, zone),
-                        TimeUnit::Nanosecond => moments::<TimestampNanosecondType>(&x, part, NANOS, zone),
-                    }
-                }
-                _ => Ok(Arc::new(x.as_primitive::<IntervalMonthDayNanoType>().unary::<_, IntervalMonthDayNanoType>(|i| part.cut_interval(i)))),
-            }
+        columnar::answered(args, |a| {
+            let x = a.args[1].to_array(a.number_rows)?;
+            cut(part, &x, zone.as_deref())
         })
     }
 
@@ -231,8 +284,9 @@ impl ScalarUDFImpl for Trunc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int64Array, TimestampMicrosecondArray};
+    use datafusion::arrow::array::{Int64Array, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::compute::cast;
+    use datafusion::common::ScalarValue;
 
     const PARTS: &[&str] = &["microsecond", "millisecond", "second", "minute", "hour", "day", "week", "month", "quarter", "year"];
 
@@ -311,5 +365,68 @@ mod tests {
             let of = |v: IntervalMonthDayNano| Arc::new(PrimitiveArray::<IntervalMonthDayNanoType>::from(vec![v])) as ArrayRef;
             assert_eq!(&call(&ours(), part, of(from)).unwrap(), &of(want), "{part} of {from:?}");
         }
+    }
+
+    /// `f` called on `args` over `rows` rows, its answer as a column.
+    fn invoke(f: &ScalarUDF, args: Vec<ColumnarValue>, rows: usize) -> Result<ArrayRef> {
+        let fields: Vec<FieldRef> = args.iter().map(|a| Arc::new(Field::new("a", a.data_type(), true))).collect();
+        let scalars: Vec<Option<&ScalarValue>> = args.iter().map(|a| match a { ColumnarValue::Scalar(s) => Some(s), _ => None }).collect();
+        let return_field = f.return_field_from_args(ReturnFieldArgs { arg_fields: &fields, scalar_arguments: &scalars })?;
+        let args = ScalarFunctionArgs { args, arg_fields: fields, number_rows: rows, return_field, config_options: Default::default() };
+        f.invoke_with_args(args)?.into_array(rows)
+    }
+
+    /// Microseconds since 1970 of a UTC wall clock.
+    fn utc_us(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 { ((first_of(y, m) + d - 1) * DAY + h * 3_600 + mi * 60 + s) * 1_000_000 }
+
+    #[test]
+    fn a_zone_cuts_by_its_local_time_on_both_sides_of_the_change() {
+        // (Postgres 16, date_trunc with the zone; New York's autumn change is at 06:00 UTC and its spring one at 07:00)
+        let cases = [
+            ("hour", utc_us(2020, 11, 1, 5, 30, 0), "America/New_York", utc_us(2020, 11, 1, 5, 0, 0)),
+            ("hour", utc_us(2020, 11, 1, 6, 30, 0), "America/New_York", utc_us(2020, 11, 1, 6, 0, 0)),
+            ("hour", utc_us(2021, 3, 14, 7, 30, 0), "America/New_York", utc_us(2021, 3, 14, 7, 0, 0)),
+            ("hour", utc_us(2021, 3, 14, 6, 30, 0), "America/New_York", utc_us(2021, 3, 14, 6, 0, 0)),
+            ("day", utc_us(2021, 3, 14, 12, 0, 0), "America/New_York", utc_us(2021, 3, 14, 5, 0, 0)),
+            ("day", utc_us(2021, 8, 15, 0, 30, 0), "Asia/Kolkata", utc_us(2021, 8, 14, 18, 30, 0)),
+        ];
+        for (part, at, zone, want) in cases {
+            let moment: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![at]).with_timezone("+00:00"));
+            let args = vec![ColumnarValue::Scalar(ScalarValue::from(part)), ColumnarValue::Array(moment), ColumnarValue::Scalar(ScalarValue::from(zone))];
+            let got = invoke(&ours(), args, 1).unwrap();
+            let want: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![want]).with_timezone("+00:00"));
+            assert_eq!(&got, &want, "{part} of {at} in {zone}");
+        }
+        let moment: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![utc_us(2021, 8, 15, 0, 30, 0)]).with_timezone("+00:00"));
+        let null_zone = vec![ColumnarValue::Scalar(ScalarValue::from("day")), ColumnarValue::Array(moment.clone()), ColumnarValue::Scalar(ScalarValue::Utf8(None))];
+        assert_eq!(invoke(&ours(), null_zone, 1).unwrap().null_count(), 1, "a NULL zone is a NULL answer");
+        let zone_column = vec![ColumnarValue::Scalar(ScalarValue::from("day")), ColumnarValue::Array(moment.clone()), ColumnarValue::Array(Arc::new(StringArray::from(vec!["UTC"])))];
+        assert!(invoke(&ours(), zone_column, 1).is_err(), "a zone that is a column is refused");
+        let nowhere = vec![ColumnarValue::Scalar(ScalarValue::from("day")), ColumnarValue::Array(moment), ColumnarValue::Scalar(ScalarValue::from("nowhere"))];
+        assert!(invoke(&ours(), nowhere, 1).is_err(), "a zone that is no zone is refused");
+    }
+
+    #[test]
+    fn a_column_of_units_cuts_each_row_by_its_own_unit() {
+        // (Postgres 16, 2021-08-15 13:45:30.5 cut by each unit: the day, the hour, the month, a NULL unit, the hour again)
+        let units: ArrayRef = Arc::new(StringArray::from(vec![Some("day"), Some("hour"), Some("MONTH"), None, Some("hour")]));
+        let moment = ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(Some(utc_us(2021, 8, 15, 13, 45, 30) + 500_000), None));
+        let got = invoke(&ours(), vec![ColumnarValue::Array(units), moment], 5).unwrap();
+        let want: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
+            Some(utc_us(2021, 8, 15, 0, 0, 0)),
+            Some(utc_us(2021, 8, 15, 13, 0, 0)),
+            Some(utc_us(2021, 8, 1, 0, 0, 0)),
+            None,
+            Some(utc_us(2021, 8, 15, 13, 0, 0)),
+        ]));
+        assert_eq!(&got, &want);
+        // (a column of units cuts a TIMESTAMPTZ by its own zone, as one unit does)
+        let units: ArrayRef = Arc::new(StringArray::from(vec!["day"]));
+        let moment: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![utc_us(2021, 8, 15, 0, 30, 0)]).with_timezone("America/New_York"));
+        let want: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![utc_us(2021, 8, 14, 4, 0, 0)]).with_timezone("America/New_York"));
+        assert_eq!(&invoke(&ours(), vec![ColumnarValue::Array(units), ColumnarValue::Array(moment)], 1).unwrap(), &want);
+        let unknown: ArrayRef = Arc::new(StringArray::from(vec!["fortnight"]));
+        let moment = ColumnarValue::Scalar(ScalarValue::TimestampMicrosecond(Some(0), None));
+        assert!(invoke(&ours(), vec![ColumnarValue::Array(unknown), moment], 1).is_err(), "a unit it doesn't know is refused");
     }
 }

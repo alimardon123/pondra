@@ -2216,7 +2216,7 @@ def try_make_interval(years=None, months=None, weeks=None, days=None, hours=None
         raise NotImplementedError("try_make_interval(…): the parts left out come last (years, months, weeks, days, hours, mins, secs)")
     cs = [_col(p) for p in given]
     zeros = ["0"] * (7 - len(cs))
-    return Column(f"make_interval({', '.join([c.sql for c in cs] + zeros)})",
+    return Column(f"spark_try_make_interval({', '.join([c.sql for c in cs] + zeros)})",
                   f"try_make_interval({', '.join([c._name for c in cs] + zeros)})")
 
 

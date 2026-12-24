@@ -27,7 +27,7 @@ pub(crate) const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", 
 
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
 pub(crate) fn makes_json(sql: &str) -> bool {
-    static CALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
+    static CALL: crate::text::Look = crate::text::Look::new(JSON_MAKERS, || regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
     CALL.is_match(sql)
 }
 
@@ -614,7 +614,7 @@ impl<'a> Trace<'a> {
             SetExpr::Query(q) => self.query(q),
             SetExpr::Values(v) => {
                 self.values(v);
-                None
+                Some(self.values_cols(v))
             }
             // (a column keeps its type only where both sides have the same one, as Postgres takes a UNION; it is no table's)
             SetExpr::SetOperation { left, right, .. } => {
@@ -651,6 +651,18 @@ impl<'a> Trace<'a> {
         for e in v.rows.iter().flat_map(|row| row.iter()) {
             self.walk(e, &[]);
         }
+    }
+
+    /// The columns of a VALUES list, named as Postgres names them (`column1`, `column2`, …), as many as its first row has. Each
+    /// has the one type its values have (`same_taking_literals`: a NULL or a plain string doesn't lose it).
+    fn values_cols(&self, v: &ast::Values) -> Cols {
+        let width = v.rows.first().map_or(0, |row| row.len());
+        (0..width)
+            .map(|c| {
+                let items = v.rows.iter().filter_map(|row| row.get(c)).filter(|e| !null(e)).map(|e| (string(e).is_some(), self.expr(e, &[])));
+                (format!("column{}", c + 1), same_taking_literals(items), None)
+            })
+            .collect()
     }
 
     /// The relations of a FROM, each with whether an outer join pads it (`padding`): the joined relation of a LEFT join, the
@@ -1256,10 +1268,10 @@ fn on_constraint(c: &ast::JoinConstraint) -> Option<&Expr> {
 /// such function adds its name here. (`->` and its functions answer their document's type: `Trace::expr`.)
 pub(crate) fn json_type(name: &str) -> Option<Ty> {
     match name {
-        "pondra_json" | "json_get_json" | "pondra_as_json" | "to_json" | "row_to_json" | "pondra_row" | "json_build_object" | "json_build_array"
+        "pondra_json" | "json_get_json" | "pondra_json_at" | "pondra_as_json" | "to_json" | "row_to_json" | "pondra_row" | "json_build_object" | "json_build_array"
         | "json_agg" | "json_object_agg" | "pondra_json_agg" | "pondra_json_object_agg" | "json_extract_path" | "json_array_elements" | "json_strip_nulls" => Some(Ty::Json),
         "pondra_jsonb" | "pondra_as_jsonb" | "to_jsonb" | "jsonb_build_object" | "jsonb_build_array" | "jsonb_agg" | "jsonb_object_agg" | "pondra_jsonb_agg"
-        | "pondra_jsonb_object_agg" | "jsonb_extract_path" | "jsonb_array_elements" | "jsonb_strip_nulls" | "jsonb_set" | "jsonb_set_lax" | "jsonb_insert" | "jsonb_delete"
+        | "pondra_jsonb_object_agg" | "jsonb_object" | "jsonb_extract_path" | "jsonb_array_elements" | "jsonb_strip_nulls" | "jsonb_set" | "jsonb_set_lax" | "jsonb_insert" | "jsonb_delete"
         | "jsonb_delete_path" | "jsonb_concat" => Some(Ty::Jsonb),
         _ => None,
     }
@@ -1755,6 +1767,20 @@ mod tests {
         assert_eq!(refusal("SELECT json_agg(f) FROM f"), ("0A000", "json_agg(f) of a whole row needs f's columns: name them, as json_build_object('a', f.a, …)".to_string()));
         assert_eq!(refusal("SELECT json_agg(DISTINCT doc) FROM t"), ("42883", "could not identify an equality operator for type json".to_string()));
         assert_eq!(refusal("SELECT json_object_agg(doc, name) FROM t"), ("22023", "key value must be scalar, not array, composite, or json".to_string()));
+    }
+
+    /// A VALUES list in a FROM names its columns column1, column2, … (or its alias's names), so a whole row of it is made. Its
+    /// columns' JSON type is kept past a NULL, and a plain select of it or a count of its rows is as it was.
+    #[test]
+    fn a_values_list_is_a_whole_row_with_its_columns_named() {
+        let row = r#"pondra_row('x', "t"."x", 'y', "t"."y")"#;
+        assert!(rewrite_text("SELECT row_to_json(t) FROM (VALUES (1, 'a')) t(x, y)").contains(row));
+        assert!(rewrite_text("WITH t(x, y) AS (VALUES (1, 'a')) SELECT json_agg(t) FROM t").contains(&format!("array_agg({row})")));
+        assert!(rewrite_text("SELECT to_json(t) FROM (VALUES (1, 'a')) t(x)").contains(r#"pondra_row('x', "t"."x", 'column2', "t"."column2")"#));
+        assert!(rewrite_text("SELECT row_to_json(t) FROM (VALUES (1, 'a')) t").contains(r#"pondra_row('column1', "t"."column1", 'column2', "t"."column2")"#));
+        assert!(rewrite_text("SELECT row_to_json(t) FROM (VALUES (NULL), ('{\"a\":1}'::json)) t(j)").contains(r#"pondra_as_json("t"."j")"#));
+        assert!(!rewrite_text("SELECT t FROM (VALUES (1, 'a')) t(x, y)").contains("pondra_row"));
+        assert!(!rewrite_text("SELECT count(t.*) FROM (VALUES (1, 'a')) t(x, y)").contains("pondra_row"));
     }
 
     #[test]

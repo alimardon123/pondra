@@ -455,9 +455,9 @@ pub const CORE: &[Setting] = &[
         `SET default_file_format` comes first.").shows("parquet").session()
         .on(Topic::Housekeeping, r#"the file format a new table's files are written in when its `CREATE TABLE` names none. A session's `SET default_file_format` comes first. The same as `--default-file-format`"#),
     node("PONDRA_DEFAULT_TABLE_FORMAT", Text, Is("pondra")).flag("publish", "The table format a new table is made in when its \
-        CREATE TABLE names none (`USING`): `pondra` (also PONDRA_DEFAULT_TABLE_FORMAT; default: pondra; `iceberg` comes with this \
-        lake's own Iceberg tables). A session's `SET default_table_format` comes first. A table keeps the format it was made in.").shows("pondra").session()
-        .on(Topic::Housekeeping, r#"the table format a new table is made in when its `CREATE TABLE` names none: `pondra` (`iceberg` comes with the lake's own Iceberg tables). A session's `SET default_table_format` comes first, and a table keeps the format it was made in. The same as `--default-table-format`"#),
+        CREATE TABLE names none (`USING`): `pondra`, or `iceberg` for tables whose versions Iceberg keeps (also \
+        PONDRA_DEFAULT_TABLE_FORMAT; default: pondra). A session's `SET default_table_format` comes first. A table keeps the format it was made in.").shows("pondra").session()
+        .on(Topic::Housekeeping, r#"the table format a new table is made in when its `CREATE TABLE` names none: `pondra`, or `iceberg` for tables whose versions Iceberg keeps. A session's `SET default_table_format` comes first, and a table keeps the format it was made in. The same as `--default-table-format`"#),
     node("PONDRA_DRAIN_GRACE_SECS", Secs, Is("0"))
         .on(Topic::Stopping, r#"a node told to stop answers `GET /ready` with 503 for this long before it turns requests away, so a load balancer notices first ([upgrades](/pondra/guides/upgrades/#stop-a-node-without-dropping-work))"#),
     node("PONDRA_DRAIN_SECS", Secs, Is("30"))
@@ -515,7 +515,7 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Access, r#"a key service in place of the master key: a command run with `wrap` or `unwrap` and a data key on its input, answering on its output (a script over `aws kms`, `gcloud kms`, `az keyvault key` or Vault's transit)"#),
     test("PONDRA_LATE_ROWS", Text, No),
     node("PONDRA_LANGUAGE", Text, No).session()
-        .on(Topic::Spread, r#"the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect=spark` in `PONDRA_SQL_OPTIONS` names Spark SQL too"#)
+        .on(Topic::Spread, r#"the language a session's statements are written in until it sets its own (`SET language = …`): `pondra`, Pondra's SQL, or `spark`, Spark SQL. `datafusion.sql_parser.dialect` in `PONDRA_SQL_OPTIONS` is the same setting; a name that is no language's stops the node at its start"#)
         .says_default(r#"`pondra`"#),
     node("PONDRA_LAUNCHER", Path, No)
         .on(Topic::SetByPondra, r#"set by `pondra.connect()`, for the node it opens in the process: the `pondra` executable the node starts its helpers with (a `pondra lead` of a lake nobody leads). A library has no executable of its own to start again"#),

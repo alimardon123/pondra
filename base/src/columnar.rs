@@ -1,11 +1,12 @@
 //! How a function of Pondra's over whole columns meets DataFusion: a body that gets every argument as an array of the rows'
 //! values and answers one (`function`: every Postgres function is made with it), and the one place that answers one value
 //! where every argument is one (`answered`).
-use datafusion::arrow::array::{new_empty_array, ArrayRef, AsArray, StringArray};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::{new_empty_array, new_null_array, Array, ArrayRef, AsArray, StringArray, UInt32Array};
+use datafusion::arrow::compute::{cast, interleave, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// A function's answer: `column` works it out as a column of the call's rows (`number_rows`). Where every argument is one
@@ -93,6 +94,42 @@ pub fn int_arg(a: &ArrayRef) -> Result<Vec<Option<i64>>> {
 
 pub fn texts_out(v: impl IntoIterator<Item = Option<String>>) -> ArrayRef { Arc::new(StringArray::from_iter(v)) }
 
+/// A function of a text column (`units`) and a column of values (`moments`), answered row by row where the texts are few:
+/// for each different text `each` gets that text and the moments of the rows that have it, and answers them, one answer
+/// for each, of type `to` (any other type is cast to it). The answers go back in their rows' places. A row whose unit or
+/// whose moment is NULL is NULL, and is never given to `each`; with no text at all the answer is a column of NULLs.
+pub fn by_text(units: &ArrayRef, moments: &ArrayRef, to: &DataType, each: &mut dyn FnMut(&str, &ArrayRef) -> Result<ArrayRef>) -> Result<ArrayRef> {
+    let texts = text_arg(units)?;
+    let moment_nulls = moments.logical_nulls();
+    let mut groups: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    for (row, text) in texts.iter().enumerate() {
+        let moment_is_null = moment_nulls.as_ref().is_some_and(|n| n.is_null(row));
+        if let (Some(text), false) = (text, moment_is_null) {
+            groups.entry(text.as_str()).or_default().push(row as u32);
+        }
+    }
+    if groups.is_empty() {
+        return Ok(new_null_array(to, texts.len()));
+    }
+    // (where each row's answer is: array 0 is the one NULL, and each answer after it is one text's)
+    let mut place: Vec<(usize, usize)> = vec![(0, 0); texts.len()];
+    let mut answers: Vec<ArrayRef> = vec![new_null_array(to, 1)];
+    for (&text, rows) in &groups {
+        let of_text = take(moments.as_ref(), &UInt32Array::from(rows.clone()), None)?;
+        let answer = each(text, &of_text)?;
+        if answer.len() != rows.len() {
+            return exec_err!("{} answers for the {} rows of unit '{text}'", answer.len(), rows.len());
+        }
+        let answer = if answer.data_type() == to { answer } else { cast(&answer, to)? };
+        for (at, row) in rows.iter().enumerate() {
+            place[*row as usize] = (answers.len(), at);
+        }
+        answers.push(answer);
+    }
+    let arrays: Vec<&dyn Array> = answers.iter().map(|a| a.as_ref()).collect();
+    Ok(interleave(&arrays, &place)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +167,40 @@ mod tests {
         let column = ColumnarValue::Array(Arc::new(Int64Array::from(vec![1, 2, 3])));
         let ColumnarValue::Array(sums) = answered(call(vec![column, one(1)], 3), |a| add(a, &mut 0)).unwrap() else { panic!("a column") };
         assert_eq!(sums.as_primitive::<Int64Type>().values(), &[2, 3, 4]);
+    }
+
+    #[test]
+    fn by_text_answers_each_text_for_its_rows() {
+        let units: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b"), None, Some("a"), Some("b"), Some("c")]));
+        let moments: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(3), Some(4), None, Some(6)]));
+        let want = Int64Array::from(vec![Some(10), Some(200), None, Some(40), None, Some(6000)]);
+        for text_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let units = cast(&units, &text_type).unwrap();
+            let mut seen = Vec::new();
+            let out = by_text(&units, &moments, &DataType::Int64, &mut |text: &str, m: &ArrayRef| {
+                seen.push(text.to_string());
+                let k = match text { "a" => 10, "b" => 100, _ => 1000 };
+                Ok(Arc::new(m.as_primitive::<Int64Type>().unary::<_, Int64Type>(|v| v * k)) as ArrayRef)
+            })
+            .unwrap();
+            assert_eq!(out.as_primitive::<Int64Type>(), &want, "{text_type}");
+            assert_eq!(seen, ["a", "b", "c"], "each text once, in order, for {text_type}");
+        }
+    }
+
+    #[test]
+    fn by_text_casts_an_answer_to_its_type_and_fills_nulls_without_text() {
+        let units: ArrayRef = Arc::new(StringArray::from(vec![Some("x"), None]));
+        let moments: ArrayRef = Arc::new(Int64Array::from(vec![Some(7), Some(8)]));
+        let out = by_text(&units, &moments, &DataType::Float64, &mut |_: &str, m: &ArrayRef| Ok(cast(m, &DataType::Int32)?)).unwrap();
+        assert_eq!(out.as_primitive::<datafusion::arrow::datatypes::Float64Type>().values()[0], 7.0);
+        assert!(out.is_null(1));
+        let none: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>, None]));
+        let out = by_text(&none, &moments, &DataType::Int64, &mut |_: &str, _: &ArrayRef| panic!("no unit is given")).unwrap();
+        assert!(matches!(out.data_type(), DataType::Int64) && out.len() == 2 && out.null_count() == 2);
+        let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+        let empty_moments: ArrayRef = Arc::new(Int64Array::from(Vec::<Option<i64>>::new()));
+        let out = by_text(&empty, &empty_moments, &DataType::Int64, &mut |_: &str, _: &ArrayRef| panic!("no row is given")).unwrap();
+        assert!(out.is_empty() && out.data_type() == &DataType::Int64);
     }
 }

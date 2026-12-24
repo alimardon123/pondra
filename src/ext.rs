@@ -137,7 +137,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
         "arrow" => ("arrow", "read_arrow".to_string()),
         // (a format an installed extension adds, read by its `read_<format>(…)`, which names it when none does: step 15-6)
         f if crate::ext_names::word_ok(f) && !["delta", "iceberg", "kafka", "share"].contains(&f) => (f, format!("read_{f}")),
-        f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (a value a line), Arrow, and the formats installed extensions add"),
+        f => bail!("files stored as {f}: Pondra reads Parquet, CSV, JSON (objects a line, a list of them, or objects over lines), Arrow, and the formats installed extensions add"),
     };
     let added = !["parquet", "csv", "json", "arrow"].contains(&format);
     let text = |s: &str| format!("'{}'", s.replace('\'', "''"));
@@ -159,6 +159,7 @@ pub fn external(c: &datafusion::sql::parser::CreateExternalTable) -> Result<crat
             ("csv", "terminator") => args.push(format!("new_line => {}", text(&v))),
             ("csv", "double_quote") => {} // (how quotes inside quotes are written: read either way)
             ("json", "newline_delimited") if yes => {} // (as Pondra reads them)
+            ("json", "newline_delimited") => args.push("format => 'array'".to_string()), // (not one a line: a list, or objects over lines, read whole)
             ("csv" | "json", "compression" | "file_compression_type") => args.push(format!("compression => {}", text(&v))), // (read as its reader reads: `ext_names::compression`)
             (_, k) if added && crate::ext_names::word_ok(k) => args.push(format!("{k} => {}", text(&v))), // (the extension's format's own: checked as `read_<format>(…)` is read)
             (_, k) if WRITING.contains(&k) || (format == "parquet" && (PARQUET_WRITING.contains(&k) || k.starts_with("content_defined_chunking") || PARQUET_TUNING.contains(&k))) => {} // (how files are written, or read faster: not what is read)
@@ -239,8 +240,10 @@ pub async fn view_write(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::r
         options.insert("compression".into(), c.clone()); // (a folder of compressed files gets compressed ones: named as they are read)
     }
     if spec.format == "csv" {
-        options.insert("header".into(), spec.options.get("header").cloned().unwrap_or_else(|| "true".into()));
-        if let Some(d) = spec.options.get("delim").or(spec.options.get("sep")).or(spec.options.get("delimiter")) {
+        // (the header and delimiter the folder's files are read with, as they show, `file_shape::settled`: the spec's own when it has none)
+        let read_as = meta(lake, &crate::ext_names::name(&spec), scope).await?.and_then(|m| m.ext).unwrap_or(spec.clone());
+        options.insert("header".into(), read_as.options.get("header").cloned().unwrap_or_else(|| "true".into()));
+        if let Some(d) = read_as.options.get("delim").or(read_as.options.get("sep")).or(read_as.options.get("delimiter")) {
             options.insert("delimiter".into(), d.clone());
         }
     }
@@ -540,7 +543,9 @@ async fn retyped_meta(spec: &Spec) -> Result<Option<TableMeta>> {
     }
     let Ok(schema) = listed.schema() else { return Ok(None) };
     let schema = crate::ext_names::retyped(&schema, &types, spec.format == "json")?;
-    Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(spec.clone()); entry }))
+    // (with the options the plain listing found in the files, `file_shape::settled`, and the types)
+    let options = listed.ext.iter().flat_map(|e| &e.options).chain(&spec.options).map(|(k, v)| (k.clone(), v.clone())).collect();
+    Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(Spec { options, ..spec.clone() }); entry }))
 }
 
 /// What an `ext:` table reads that is neither files nor another engine's table, under its connection type's name: a Kafka
@@ -628,8 +633,8 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
         register(lake, u, scope).await?;
     }
     let undeclared = declared.is_none();
-    let (columns, files) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
-    Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(spec.clone()); entry })
+    let (columns, files, settled) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
+    Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(settled); entry }) // (what the files show: the rows are read with it)
 }
 
 /// The files a spec's path names, as `resolve` lists them (a glob, or a folder's files of the
@@ -1778,6 +1783,7 @@ fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
     ensure!(t != "git" || scope.is_some(), "a git secret says where its token may go: SCOPE 'https://github.com/acme'");
     if let Some(s) = &scope {
         ensure!(!is_blob(s), crate::codes::coded("0A000", format!("{s}: a blob: URL is a browser tab's own file: only that tab's page reads it, so no secret's SCOPE may be one: give the secret a URL the node reaches")));
+        ensure!(!schemes.is_empty(), "a {t} secret has no SCOPE: it is sent to no URL by itself, what names it (a procedure's pondra.secret, a connection's or a channel's SECRET) reads its values");
         ensure!(scheme(s).is_some_and(|x| schemes.contains(&x)), "a {t} secret's SCOPE is a URL of {}", schemes.iter().map(|s| format!("{s}://")).collect::<Vec<_>>().join(" or "));
     }
     let (sealed, key) = seal_new(&serde_json::to_vec(&params)?)?;

@@ -29,7 +29,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Schema, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -1009,7 +1009,7 @@ impl<'a> Constants<'a> {
 /// The texts `e` holds as constants, put in `out` (`Constants::read`).
 #[cfg(feature = "lake")]
 pub(crate) fn constants_in(e: &Expr, out: &mut std::collections::HashSet<String>) -> Result<datafusion::common::tree_node::TreeNodeRecursion> {
-    e.apply(|e| {
+    crate::optimize::expr_seen(e, &mut |e| {
         if let Expr::Literal(v, _) = e {
             out.extend(v.try_as_str().flatten().map(str::to_string));
         }
@@ -1021,7 +1021,7 @@ pub(crate) fn constants_in(e: &Expr, out: &mut std::collections::HashSet<String>
 #[cfg(feature = "lake")]
 pub(crate) fn constants_of(plan: &LogicalPlan) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    let _ = plan.apply_with_subqueries(|p| p.apply_expressions(|e| constants_in(e, &mut out)));
+    let _ = crate::optimize::steps_seen(plan, &mut |p| crate::optimize::exprs_seen(p, &mut |e| constants_in(e, &mut out)));
     out
 }
 
@@ -1033,7 +1033,7 @@ pub fn reads_no_clock(e: &Expr, schema: &DFSchema) -> bool {
         Expr::ScalarFunction(f) if f.func.name().starts_with("to_timestamp") || f.func.name() == "from_unixtime" => true,
         e => e.get_type(schema).map_or(true, |t| zoned(leaf(&t))),
     };
-    matches!(e, Expr::Column(_)) || !e.exists(|e| Ok(clocked(e))).unwrap_or(true)
+    matches!(e, Expr::Column(_)) || !crate::optimize::any_in(e, &mut |e| clocked(e))
 }
 
 /// `fields`, a query's or a CREATE TABLE's as they are planned in a session whose zone is `zone` (`elsewhere`; None: one in

@@ -565,7 +565,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
     let code = shape.as_str();
     // (an array type: a string cast to one reads as a Postgres array literal, `pg_text::array_literals`; one of a size,
     // `REAL[3]`, and `VECTOR(3)`, which is one, where a string may be cast to it)
-    static SIZED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\[\s*\d+\s*\]|\bvector\s*\(").expect("a regex"));
+    static SIZED: crate::text::Look = crate::text::Look::new(&["[", "vector"], || regex::Regex::new(r"(?i)\[\s*\d+\s*\]|\bvector\s*\(").expect("a regex"));
     if code.contains("[]") || (code.contains('\'') && SIZED.is_match(code)) {
         return true;
     }
@@ -625,7 +625,7 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
         "datetime", "interval", "json", "jsonb", "uuid", "bytea", "blob", "binary", "varbinary", "bytes", "regclass", "regtype", "regproc", "regnamespace", "oid", "name", "variant", "bit"];
     // (a name after AS is a type only in a cast's parentheses: `SELECT x AS mood` names a column, `CAST(x AS mood)` a type)
     // (and only a text with a cast's call is tokenized to tell, once for all its AS: most have none)
-    static CAST_CALL: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r"(?i)\b(?:try_|safe_)?cast\s*\("));
+    static CAST_CALL: crate::text::Look = crate::text::Look::new(&["cast"], || crate::text::look(r"(?i)\b(?:try_|safe_)?cast\s*\("));
     let calls = std::cell::OnceCell::new();
     let mut casts: Option<CastAses> = None;
     let mut a_type = |c: &regex::Captures| c.get(0).is_some_and(|m| m.as_str().starts_with("::") || (*calls.get_or_init(|| CAST_CALL.is_match(sql)) && casts.get_or_insert_with(|| CastAses::of(sql)).as_at(m.start())));
