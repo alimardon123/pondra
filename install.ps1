@@ -51,7 +51,7 @@
                 $line = Get-Content -LiteralPath $sums | Where-Object { ($_ -split '\s+')[1] -eq 'pondra-windows-x64.zip' } | Select-Object -First 1
                 if (-not $line) { throw 'pondra: SHA256SUMS lists no pondra-windows-x64.zip' }
                 $want = ($line -split '\s+')[0]
-            } elseif ($env:PONDRA_VERSION) {
+            } elseif ($env:PONDRA_VERSION -match '^0\.(\d|[12]\d|3[0-3])\.') {  # (of any later release, a list that doesn't come is a failed download)
                 Write-Warning "pondra: v$env:PONDRA_VERSION has no SHA256SUMS (releases before 0.34.0 carry none): not checked"
             } else {
                 throw "pondra: couldn't download the release's SHA256SUMS: not installed"
