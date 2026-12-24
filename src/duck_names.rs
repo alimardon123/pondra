@@ -70,10 +70,10 @@ impl ScalarUDFImpl for Printf {
             };
         }
         match datafusion_spark::function::string::format_string().invoke_with_args(args)? {
-            ColumnarValue::Array(a) if nulls.is_some() => {
-                let without = nulls.map(|n| BooleanArray::new(!n.inner(), None)).unwrap_or_default();
-                Ok(ColumnarValue::Array(datafusion::arrow::compute::nullif(&a, &without)?))
-            }
+            ColumnarValue::Array(a) => Ok(ColumnarValue::Array(match nulls {
+                Some(n) => datafusion::arrow::compute::nullif(&a, &BooleanArray::new(!n.inner(), None))?,
+                None => a,
+            })),
             answer => Ok(answer),
         }
     }
