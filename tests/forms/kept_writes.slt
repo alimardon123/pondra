@@ -774,3 +774,136 @@ RESET search_path
 
 statement ok
 DROP SCHEMA kwx CASCADE
+
+# 13. A sign: `-0` is its literal's 0, and `-5` isn't its 5, whichever statement comes first.
+statement ok
+CREATE TABLE kw13 (id INT PRIMARY KEY, n INT, w TEXT)
+
+statement ok
+INSERT INTO kw13 VALUES (0, 0, 'zero'), (5, 5, 'five'), (-5, -5, 'minus five'), (7, -5, 'x'), (8, 5, 'y')
+
+query T
+SELECT w FROM kw13 WHERE id = -0
+----
+zero
+
+query T
+SELECT w FROM kw13 WHERE id = -5
+----
+minus five
+
+query T rowsort
+SELECT w FROM kw13 WHERE id IN (-0, 7)
+----
+x
+zero
+
+query T rowsort
+SELECT w FROM kw13 WHERE id IN (-5, 8)
+----
+minus five
+y
+
+statement count 1
+UPDATE kw13 SET w = 'a' WHERE id = -0
+
+statement count 1
+UPDATE kw13 SET w = 'b' WHERE id = -5
+
+statement count 0
+UPDATE kw13 SET w = 'c' WHERE id = 7 AND n = -0
+
+statement count 1
+UPDATE kw13 SET w = 'd' WHERE id = 7 AND n = -5
+
+statement count 0
+UPDATE kw13 SET w = 'e' WHERE id = 8 AND n = -5
+
+statement count 1
+DELETE FROM kw13 WHERE id = -0
+
+statement count 1
+DELETE FROM kw13 WHERE id = -5
+
+query IIT
+SELECT id, n, w FROM kw13 ORDER BY id
+----
+5 5 five
+7 -5 d
+8 5 y
+
+# 14. A key of a time with its zone: one text is another moment in another time zone.
+statement ok
+CREATE TABLE kw14 (at TIMESTAMPTZ PRIMARY KEY, n INT)
+
+statement ok
+SET TIME ZONE 'UTC'
+
+statement ok
+INSERT INTO kw14 VALUES ('2026-01-02 09:00:00', 1), ('2026-01-02 00:00:00', 2)
+
+statement count 1
+UPDATE kw14 SET n = 10 WHERE at = '2026-01-02 09:00:00'
+
+statement ok
+SET TIME ZONE 'Asia/Tokyo'
+
+statement count 1
+UPDATE kw14 SET n = 20 WHERE at = '2026-01-02 09:00:00'
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query TI
+SELECT at::text, n FROM kw14 ORDER BY at
+----
+2026-01-02 00:00:00+00 20
+2026-01-02 09:00:00+00 10
+
+# 15. A table made and written in a transaction that is rolled back, one made again under its name with other columns, and a view in its place.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE kw15 (id INT PRIMARY KEY, n INT)
+
+statement count 1
+INSERT INTO kw15 VALUES (1, 5)
+
+statement count 1
+UPDATE kw15 SET n = 6 WHERE id = 1
+
+statement ok
+ROLLBACK
+
+statement error 42P01
+INSERT INTO kw15 VALUES (2, 6)
+
+statement error 42P01
+UPDATE kw15 SET n = 7 WHERE id = 2
+
+statement ok
+CREATE TABLE kw15 (n INT, id INT PRIMARY KEY)
+
+statement count 1
+INSERT INTO kw15 VALUES (3, 7)
+
+statement count 1
+UPDATE kw15 SET n = 8 WHERE id = 7
+
+query II
+SELECT id, n FROM kw15
+----
+7 8
+
+statement ok
+DROP TABLE kw15
+
+statement ok
+CREATE VIEW kw15 AS SELECT 7 AS id, 8 AS n
+
+statement error 55000
+UPDATE kw15 SET n = 9 WHERE id = 7
+
+statement ok
+DROP VIEW kw15

@@ -1,10 +1,10 @@
 //! A statement's form: its text with the literals taken out. An application sends one statement again and again with other values, so
 //! what is worked out from a text and not from its values is worked out once for all the texts of its form, and kept in one place
 //! (`Forms`): a write that says only names, literals and operators, as the statement it is (`write`: no front and no parse for the
-//! next one), the key its WHERE names (`serve::sought_kept`), and the sum its SET makes of a row (`sum`).
+//! next one), the key its WHERE names (`asks`), and the sum its SET makes of a row (`sum`).
 
 use crate::rules::fit;
-use crate::serve::Asked;
+use crate::serve::{schema_bytes, Asked};
 use crate::store::{Lake, TableMeta};
 use crate::write::Stmt;
 use anyhow::Result;
@@ -121,8 +121,9 @@ impl crate::lake_state::LakeState for Forms {
 impl Forms {
     fn get(&self, key: &str) -> Option<Kept> { self.0.lock().unwrap().get(key).cloned() }
 
-    fn put(&self, key: String, kept: Kept) {
-        let bytes = 256 + 3 * key.len(); // (its key, and what was read of it, which its text bounds)
+    /// `more`: what `kept` holds besides what its text bounds.
+    fn put(&self, key: String, kept: Kept, more: usize) {
+        let bytes = 256 + 3 * key.len() + more;
         let left = self.0.lock().unwrap().put(key, kept, bytes);
         drop(left); // (after the lock)
     }
@@ -156,7 +157,7 @@ pub(crate) fn write(lake: &Lake, sql: &str) -> Result<Known> {
 pub(crate) fn keep(lake: &Lake, sql: &str, as_it_came: bool) -> Result<()> {
     let Some((form, lits)) = form(sql) else { return Ok(()) };
     let stmt = (as_it_came && plain_write(sql)).then(|| crate::write::parse(sql)).flatten().and_then(|stmt| emptied(&stmt, &lits));
-    lake.state::<Forms>()?.put(form, Kept::Write(stmt.map(Arc::new)));
+    lake.state::<Forms>()?.put(form, Kept::Write(stmt.map(Arc::new)), 0);
     Ok(())
 }
 
@@ -240,7 +241,8 @@ pub(crate) fn asks(lake: &Lake, meta: &Arc<TableMeta>, name: &str, cond: &str, r
     }
     let asked = read();
     if let Some((asked, slots)) = asked.as_ref().and_then(|a| Some((a, a.slots(meta, &lits)?))) {
-        forms.put(key, Kept::Asks(Arc::downgrade(meta), Arc::new((asked.clone(), slots))));
+        let more = asked.bytes(meta) + std::mem::size_of_val(&slots[..]);
+        forms.put(key, Kept::Asks(Arc::downgrade(meta), Arc::new((asked.clone(), slots))), more);
     }
     Ok(asked)
 }
@@ -273,7 +275,8 @@ pub(crate) fn sum(lake: &Lake, name: &str, rows: &RecordBatch, expr: &str) -> Re
         Some(Kept::Sum(of, kept)) if of == rows.schema() => kept,
         _ => {
             let kept = summed(name, &rows.schema(), &form, lits.len()).ok().flatten();
-            forms.put(key, Kept::Sum(rows.schema(), kept.clone()));
+            let more = schema_bytes(&rows.schema()) + kept.as_ref().map_or(0, |(s, _)| schema_bytes(s));
+            forms.put(key, Kept::Sum(rows.schema(), kept.clone()), more);
             kept
         }
     };
@@ -288,7 +291,10 @@ pub(crate) fn sum(lake: &Lake, name: &str, rows: &RecordBatch, expr: &str) -> Re
 /// of its `n` literals. None: it is more than sums of numbers.
 fn summed(name: &str, schema: &SchemaRef, form: &str, n: usize) -> Result<Option<(SchemaRef, Arc<dyn PhysicalExpr>)>> {
     use datafusion::common::{DFSchema, TableReference};
-    // (each literal's column, by a name no table's has)
+    // (each literal's column, by a name of a mark: SQL works out an expression or a table that has the mark in a name too)
+    if form.contains('\u{2}') || schema.fields().iter().any(|f| f.name().starts_with('\u{2}')) {
+        return Ok(None);
+    }
     let named = (0..n).fold(form.to_string(), |text, i| text.replacen("\u{1}n", &format!("\"\u{2}{i}\""), 1));
     let sums = |e: &Expr| -> bool {
         fn sums(e: &Expr) -> bool {
@@ -451,6 +457,10 @@ mod tests {
         for e in ["9999999999999999999", "1.5", "'a''b'", "'a\\b'", "E'x'", "- 5", "DEFAULT", "i", "'a' || 'b'", "-"] {
             assert_eq!(literal(e, 1), None, "{e}: SQL's");
         }
+        // (a name with the mark the literals' columns are named by is another's: SQL's)
+        assert_eq!(sum(&lake, "k", &rows[0], "\"\u{2}0\" + 3")?, None);
+        let marked = RecordBatch::try_from_iter([("\u{2}0", Arc::new(Int64Array::from(vec![1])) as ArrayRef), ("n", Arc::new(Int64Array::from(vec![2])) as ArrayRef)])?;
+        assert_eq!(sum(&lake, "m", &marked, "n + 3")?, None);
         Ok(())
     }
 }

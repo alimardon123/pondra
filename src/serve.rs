@@ -245,7 +245,7 @@ pub struct Key {
 pub struct Asked {
     pub key: Vec<Vec<Said>>,
     rest: Vec<(String, Asks)>,
-    cast: bool, // (it casts a value, `CAST('5' AS INT)`: each text's own to look at, `slots`)
+    made: bool, // (it casts a value or works one out, `CAST('5' AS INT)`, `-5`: each text's own to look at, `slots`)
 }
 
 /// What a condition asks of a column: to hold no value (`false`: to hold one), or any of these.
@@ -271,21 +271,26 @@ impl Asked {
         key.chain(self.rest.iter().flat_map(move |(c, a)| of(a).iter().map(move |v| (c.as_str(), v))))
     }
 
+    /// What its values hold, as the node's line counts it.
+    pub(crate) fn bytes(&self, meta: &TableMeta) -> usize {
+        self.said(meta).map(|(c, v)| c.len() + std::mem::size_of::<Said>() + match v { Said::Is(s) | Said::Sent { name: s, .. } => s.len() }).sum()
+    }
+
     /// It, with each of its values (`said`, in that order) as `f` gives it.
     fn with(&self, meta: &TableMeta, mut f: impl FnMut(&str, &Said) -> Option<Said>) -> Option<Asked> {
         let mut each = |c: &str, said: &[Said]| said.iter().map(|v| f(c, v)).collect::<Option<Vec<_>>>();
         let key = meta.key.iter().zip(&self.key).map(|(c, said)| each(c, said)).collect::<Option<_>>()?;
         let rest = self.rest.iter().map(|(c, a)| Some((c.clone(), match a { Asks::Any(said) => Asks::Any(each(c, said)?), a => a.clone() }))).collect::<Option<_>>()?;
-        Some(Asked { key, rest, cast: self.cast })
+        Some(Asked { key, rest, made: self.made })
     }
 
     /// Which literal of `lits` holds each of its values (`said`; a boolean is a word of the text, no literal), when each is
-    /// exactly one literal's and no literal serves two. None otherwise, so the text is parsed each time: `id = 2*3` folds to 6, which is
-    /// none of its literals; `k1 = 5 AND k2 = 5` could be either; a cast may refuse the next text's value. The count must match too: then
+    /// exactly one literal's and no literal serves two. None otherwise, so the text is parsed each time: `id = -0` is its literal's 0, and
+    /// the next text's `-5` isn't its 5; `k1 = 5 AND k2 = 5` could be either; a cast may refuse the next text's value. The count must match too: then
     /// the literals are its values and nothing else.
     pub(crate) fn slots(&self, meta: &TableMeta, lits: &[&str]) -> Option<Vec<usize>> {
         let said: Vec<(&str, &Said)> = self.said(meta).filter(|(c, _)| !boolean(meta, c)).collect();
-        if self.cast || lits.len() != said.len() {
+        if self.made || lits.len() != said.len() {
             return None;
         }
         let (mut slots, mut used) = (Vec::with_capacity(lits.len()), vec![false; lits.len()]);
@@ -456,8 +461,7 @@ impl Point {
     fn bytes(&self) -> usize {
         let text = |s: &String| 24 + s.len();
         std::mem::size_of::<Point>() + self.table.len() + self.names.iter().chain(&self.shown).map(text).sum::<usize>()
-            + self.asked.said(&self.meta).map(|(c, v)| c.len() + std::mem::size_of::<Said>() + match v { Said::Is(s) | Said::Sent { name: s, .. } => s.len() }).sum::<usize>()
-            + self.schema.fields().iter().chain(self.read.fields().iter()).map(|f| 64 + f.name().len()).sum::<usize>()
+            + self.asked.bytes(&self.meta) + schema_bytes(&self.schema) + schema_bytes(&self.read)
             + std::mem::size_of_val(&*self.places)
     }
 
@@ -842,7 +846,7 @@ fn compared(meta: &TableMeta, c: &str) -> bool {
 /// `NOT archived`). None: any other condition.
 fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
     use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
-    let (mut key, mut rest, mut cast): (HashMap<String, Vec<Said>>, Vec<(String, Asks)>, bool) = Default::default();
+    let (mut key, mut rest, mut made): (HashMap<String, Vec<Said>>, Vec<(String, Asks)>, bool) = Default::default();
     let held = |e: &Expr| column(from, e).filter(|c| c != "_deleted" && meta.columns().any(|(n, _)| n == c));
     let mut stack = vec![filter];
     while let Some(e) = stack.pop() {
@@ -877,7 +881,7 @@ fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpars
             _ => return None,
         };
         let c = held(c)?;
-        cast |= values.iter().any(|v| matches!(v, Expr::Cast { .. }));
+        made |= values.iter().any(|v| !matches!(v, Expr::Value(_)));
         let values = values.iter().map(|v| value(meta, &c, v, each)).collect::<Option<Vec<Said>>>()?;
         if meta.key.contains(&c) {
             if key.insert(c, values).is_some() {
@@ -889,8 +893,11 @@ fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpars
             return None;
         }
     }
-    Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, cast })
+    Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, made })
 }
+
+/// What a schema kept with a plan holds, as the node's line counts it.
+pub(crate) fn schema_bytes(s: &datafusion::arrow::datatypes::Schema) -> usize { s.fields().iter().map(|f| 64 + f.name().len()).sum() }
 
 /// What `e` says of column `c` compared with it: a literal or a parameter, cast or not. `each`: with any of the list `e` is, a
 /// parameter's alone. None: SQL compares them.
@@ -1701,7 +1708,7 @@ mod tests {
         assert!(full - empty <= 100_000 * 24 * 3, "not wildly more: {full}");
 
         let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]); entry.key = vec!["b".into()]; Arc::new(entry) };
-        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], Asked { key: vec![vec![Said::Is(b.into())]], rest: vec![], cast: false }).unwrap();
+        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], Asked { key: vec![vec![Said::Is(b.into())]], rest: vec![], made: false }).unwrap();
         assert_eq!(p(&"x".repeat(1000)).bytes() - p("").bytes(), 1000, "its key's text");
         assert!(p("").bytes() < 1024, "its table's columns aren't its own");
     }
