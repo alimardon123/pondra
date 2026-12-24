@@ -312,6 +312,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    in `IN_TURN`. A DISTINCT one that says no order gives its values from the least to the greatest, as Postgres's (`ordered_aggs::DistinctSorted`
    sorts the list once it is made: an ORDER BY in the call would sort every row). `cargo test --lib kept_order::`,
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
+573. **A sort of numbers gives DataFusion's order to the bit** (`packed_sort.rs`). A row's keys (integers, floats, booleans, moments,
+   DECIMALs of 64 bits) are one number of 128 bits, compared as arrow compares them: NaN's sign and -0.0 too, for a sorted merge
+   above compares the same rows its way. Keys that don't fit, or memory refused, hand the rows held and the rest to DataFusion's
+   sort, which spills. The step names and shows itself as that sort. `cargo test --lib packed_sort::`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN
@@ -354,7 +358,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `string_agg`s all ask for one order is one step over its groups' rows sorted by group and then by that order; any other
    aggregate that heeds an order (`first_value`), a DISTINCT, or a second order keeps DataFusion's two steps.
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
-575. **A ROLLUP's rows are looked up once while its groups are few** (`sets_once.rs`). A partial aggregate of grouping sets, one of
+579. **A ROLLUP's rows are looked up once while its groups are few** (`sets_once.rs`). A partial aggregate of grouping sets, one of
    which is of all the keys, finds its groups by all of them in `few_groups`' table, and puts each group up once for each set, with
    its states: rows as the partial aggregate's own, which the final one merges. (No second table of each set's groups: a
    `PartialReduce` of grouping sets loses the set's column when it spills.) The rows left once there are too many groups go to
