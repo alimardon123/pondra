@@ -20460,7 +20460,8 @@ mod tests {
                 run_sql(&app, &node, sql).await.unwrap();
             }
             app.tier_all(0).await.unwrap();
-            assert_eq!(app.lake.backlog.rows(), 0);
+            let left = app.lake.backlog.rows();
+            assert!(left == 0, "{left} rows wait, of what the log has: {:?}", crate::tier::backlog(&app.lake, 0, None).await.unwrap());
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
