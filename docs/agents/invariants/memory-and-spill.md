@@ -26,7 +26,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    levels off…" fails on mimalloc, "jemalloc keeps its pages off huge pages" without `thp:never`, and "an arena a core" without
    `narenas_ratio:1`.
 414. **A window counts what it holds** (`held.rs`): every `WindowAggExec` and `BoundedWindowAggExec` is planned
-   between a `HeldInExec`, which counts each batch going in against the query memory (its rows' own slices, the
+   between a `HeldInExec` (but one `windows_by_batch` takes, which holds a few rows and counts them itself), which counts each batch going in against the query memory (its rows' own slices, the
    strings their views point to, and the window's own columns), and a `HeldOutExec`, which lets go of each batch as
    its rows come out (a window gives one row per row, in order), so a window holding more than memory refuses
    (53200) instead of growing the node until the OS kills it, and one that streams holds only what it holds.
@@ -108,7 +108,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.99). `harness.py scale`: `count(*) OVER ()` and `avg(id) OVER (PARTITION BY id % 3)` over 3M rows on a 0.05 GB
    node answer, at a peak of 285 MB (refused before, 53200).
 423. **A streaming window holds plain strings, and a merge of spilled runs leaves room beside it** (`held::Windows`,
-   `plain_below`, `views_back`; `store::spill_disk`). A `BoundedWindowAggExec` concatenates a partition's batches, and
+   `plain_below`, `views_back`; `store::spill_disk`; a `windows_by_batch` takes the pair's place and holds a few rows). A `BoundedWindowAggExec` concatenates a partition's batches, and
    concatenated views keep every batch's buffers, so below it each view column no partition key or window function
    reads is cast plain, and cast back above `HeldOutExec` (a key stays a view: the window finds its partitions by its
    ordering, which a cast hides). Its reservation is spillable, though it never spills, so `FairSpillPool` gives it a
