@@ -19,7 +19,7 @@ use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Sc
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Result, Statistics};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{Distribution, LexOrdering, PhysicalExpr, PhysicalSortExpr};
@@ -184,9 +184,7 @@ impl ExecutionPlan for PackedSortExec {
 
 /// `held` and then `input`, sorted by `keys` as DataFusion does it: runs that are merged, and spilled where the memory is
 /// refused. With its step, which tells what it spilled. `memory` is what the rows held take: where more was `refused` the sort
-/// has it as its own. Beside the statement's others, whose merges take what is free, it might not get its first batch's. What
-/// it no longer uses is given back as its rows go out: the merge of what it spilled takes little, and the steps above it (a file
-/// being written) need the rest.
+/// works in as much of it as it had (`Lent`).
 pub(crate) fn by_merging(
     keys: LexOrdering, shape: SchemaRef, held: Vec<RecordBatch>, input: SendableRecordBatchStream, memory: MemoryReservation, refused: bool, ctx: &Arc<TaskContext>,
 ) -> Result<(Arc<dyn ExecutionPlan>, futures::stream::BoxStream<'static, Result<RecordBatch>>)> {
@@ -199,13 +197,9 @@ pub(crate) fn by_merging(
         memory.resize(bytes);
         let rows = futures::stream::iter(held.into_iter().map(Ok)).chain(input).map_ok(crate::answer::compact); // (a batch's own rows alone: the sort counts what they hold on to)
         let sorted = over(Box::pin(RecordBatchStreamAdapter::new(shape, rows)));
-        let own: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
-        let rows = sorted.execute(0, with_its_own(ctx, &own, bytes)?)?;
-        let given_back = rows.inspect(move |_| {
-            let used = own.reserved();
-            memory.resize(memory.size().min(used + used / 4 + LEAST)); // (a batch read back may be larger than the one before it)
-        });
-        return Ok((sorted, given_back.boxed()));
+        let lent = Arc::new(Lent { used: GreedyMemoryPool::new(bytes), of: Mutex::new((memory, bytes / 2)) });
+        let rows = sorted.execute(0, with_its_own(ctx, Arc::clone(&lent) as _, bytes)?)?;
+        return Ok((sorted, rows.inspect(move |_| lent.sorted()).boxed()));
     }
     let mut left = total;
     let handed = held.into_iter().zip(sizes).map(move |(batch, size)| {
@@ -218,9 +212,60 @@ pub(crate) fn by_merging(
     Ok((sorted, rows.boxed()))
 }
 
-/// `ctx` with memory of its own: `own`, of `bytes` that its caller has reserved.
-fn with_its_own(ctx: &TaskContext, own: &Arc<dyn MemoryPool>, bytes: usize) -> Result<Arc<TaskContext>> {
-    let runtime = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env()).with_memory_pool(Arc::clone(own)).build_arc()?;
+/// The memory of a sort that spills, out of what it had of the statement's before it was refused more. Beside the statement's other
+/// steps, which take what is free, it might not get its first batch's: so much stays reserved (the second number) whatever it
+/// uses, half at first (a quarter for its merges, `with_its_own`, and as much for a batch). The rest is reserved as the sort
+/// takes it and given back as it spills: the steps above it (a file being written) and its neighbours need it meanwhile.
+#[derive(Debug)]
+struct Lent {
+    used: GreedyMemoryPool,
+    of: Mutex<(MemoryReservation, usize)>,
+}
+
+impl Lent {
+    /// Its rows go out: the merge of what it spilled takes little. (A batch read back may be larger than the one before it.)
+    fn sorted(&self) {
+        let (used, mut of) = (self.used.reserved(), self.of.lock().unwrap());
+        of.1 = of.1.min(used + used / 2 + LEAST / 8);
+        of.0.resize(used.max(of.1));
+    }
+}
+
+impl std::fmt::Display for Lent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "lent({})", self.used) }
+}
+
+impl MemoryPool for Lent {
+    fn name(&self) -> &str { "lent" }
+
+    fn grow(&self, reservation: &MemoryReservation, more: usize) {
+        let of = self.of.lock().unwrap();
+        self.used.grow(reservation, more);
+        of.0.resize(self.used.reserved().max(of.1));
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, less: usize) {
+        let of = self.of.lock().unwrap();
+        self.used.shrink(reservation, less);
+        of.0.resize(self.used.reserved().max(of.1));
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, more: usize) -> Result<()> {
+        let of = self.of.lock().unwrap();
+        self.used.try_grow(reservation, more)?;
+        let used = self.used.reserved();
+        let got = if used > of.0.size() { of.0.try_resize(used) } else { Ok(()) };
+        got.inspect_err(|_| self.used.shrink(reservation, more))
+    }
+
+    fn reserved(&self) -> usize { self.used.reserved() }
+
+    fn memory_limit(&self) -> MemoryLimit { self.used.memory_limit() }
+}
+
+/// `ctx` with memory of its own: `own`, of `bytes`.
+fn with_its_own(ctx: &TaskContext, own: Arc<dyn MemoryPool>, bytes: usize) -> Result<Arc<TaskContext>> {
+    let runtime = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env()).with_memory_pool(own).build_arc()?;
     let config = ctx.session_config().clone().with_sort_spill_reservation_bytes(bytes / 4);
     let (scalar, higher, aggregate, window) = (ctx.scalar_functions().clone(), ctx.higher_order_functions().clone(), ctx.aggregate_functions().clone(), ctx.window_functions().clone());
     Ok(Arc::new(TaskContext::new(ctx.task_id(), ctx.session_id(), config, scalar, higher, aggregate, window, runtime)))
@@ -760,6 +805,32 @@ mod tests {
         assert_eq!(packed.others.lock().unwrap().len(), 1, "one sort");
         let spills = packed.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
         assert!(spills > 0, "no spill was counted");
+    }
+
+    /// A spilling sort's memory: half stays reserved, the rest goes back as it is let go of and may be another's meanwhile.
+    #[test]
+    fn lent_memory_goes_back_as_it_is_let_go_of() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100 << 20));
+        let of = MemoryConsumer::new("sort").register(&pool);
+        of.resize(40 << 20);
+        let lent = Arc::new(Lent { used: GreedyMemoryPool::new(40 << 20), of: Mutex::new((of, 20 << 20)) });
+        let sort = MemoryConsumer::new("rows").register(&(Arc::clone(&lent) as Arc<dyn MemoryPool>));
+        let is = |used: usize, reserved: usize| assert_eq!((lent.reserved() >> 20, pool.reserved() >> 20), (used, reserved));
+        sort.try_grow(30 << 20).unwrap();
+        is(30, 40);
+        assert!(sort.try_grow(11 << 20).is_err(), "more than it had");
+        sort.shrink(25 << 20);
+        is(5, 20);
+        let other = MemoryConsumer::new("file").register(&pool);
+        other.try_grow(75 << 20).unwrap();
+        sort.try_grow(20 << 20).unwrap();
+        is(25, 100);
+        assert!(sort.try_grow(1 << 20).is_err(), "what another has");
+        sort.shrink(23 << 20);
+        lent.sorted();
+        is(2, 78);
+        drop((sort, lent));
+        assert_eq!(pool.reserved(), 75 << 20);
     }
 
     /// However many rows a sort holds or spills, once its rows go out about half of what it may have is free for the steps above it.
