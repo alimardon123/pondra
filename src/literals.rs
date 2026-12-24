@@ -144,6 +144,10 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
         Expr::Cast(c) if zoned && matches!(c.field.data_type(), DataType::Timestamp(_, Some(_))) => None,
         Expr::Cast(c) => {
             let v = fold(&c.expr, ctx, zoned)?;
+            // (`'\x61'::bytea::text` is the bytes' hex, where the cast here reads the text they hold: `casts::TextCasts`)
+            if crate::engine::bytes(&v.data_type()) && !crate::engine::bytes(c.field.data_type()) {
+                return None;
+            }
             // (as the planned path's `casts::Rounds` reads it; a cast that fails is the planned path's error to report)
             let cast = crate::leaves::cast_as(&v.to_array().ok()?, c.field.data_type(), false).ok()?;
             ScalarValue::try_from_array(&cast, 0).ok()

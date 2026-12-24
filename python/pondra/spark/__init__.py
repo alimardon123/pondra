@@ -297,6 +297,8 @@ class Column:
             return Column(F._timestamp(x), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
         if F._session_zone() is not None and sql_t.split("(")[0] in ("DATE", "VARCHAR", "STRING", "TEXT"):
             x = F._wall(x)
+        if sql_t.split("(")[0] in ("VARCHAR", "STRING", "TEXT"):
+            x = f"spark_cast_text({x})"  # (Spark's text of bytes, a struct, an array or a map; any other passes through it)
         return Column(_cast_sql(x, sql_t), self._name if self._named else f"CAST({self._name} AS {_header_type(t)})")
 
     astype = cast
