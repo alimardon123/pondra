@@ -64,10 +64,13 @@ pub(super) fn wal_id(at: &object_store::path::Path) -> Option<u64> {
     (*at == wal_path(id)).then_some(id)
 }
 
+/// The name of the put these options are for, if it has one.
+fn put_name(opts: &object_store::PutOptions) -> Option<String> { Some(opts.attributes.get(&super::PUT_NAME)?.to_string()) }
+
 /// Puts a file of the log, which only makes one that isn't there. One that is there and is this put's own, by an earlier try whose answer
 /// was lost, is the put done: whoever counts the files (`Put`, `Gate`) hears of it as the store does.
 async fn put_log(store: &Store, at: &object_store::path::Path, body: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
-    let name = super::put_name(&opts);
+    let name = put_name(&opts);
     let put = store.put_opts(at, body, opts).await;
     if let (Err(object_store::Error::AlreadyExists { .. }), Some(name)) = (&put, name) {
         // (one that can't be looked at stays refused, and the store looks at it again itself)

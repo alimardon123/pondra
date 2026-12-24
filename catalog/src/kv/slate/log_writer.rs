@@ -182,7 +182,7 @@ impl ObjectStore for Staged {
                     return Err(object_store::Error::AlreadyExists { path: lake_at.to_string(), source: "this writer looked at the lake too long ago".into() });
                 }
                 self.put.trying(id);
-                let (size, name) = (body.content_length() as u64, kv::put_name(&opts));
+                let (size, name) = (body.content_length() as u64, slate::put_name(&opts));
                 let put = slate::put_log(&self.lake, &lake_at, body, opts).await;
                 self.gate.after_a_file(id, name, &put).await;
                 if put.is_err() {

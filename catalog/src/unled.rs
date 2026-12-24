@@ -83,7 +83,7 @@ impl Gate {
         Ok(true)
     }
 
-    /// What the bucket said of file `id`, put as `name` (`kv::put_name`). It is there where it took it, or has one already, another's.
+    /// What the bucket said of file `id`, put as `name` (`slate::put_name`). It is there where it took it, or has one already, another's.
     pub(crate) async fn after_a_file<T>(&self, id: u64, name: Option<String>, put: &object_store::Result<T>) {
         let there = matches!(put, Ok(_) | Err(object_store::Error::AlreadyExists { .. }));
         match self {
