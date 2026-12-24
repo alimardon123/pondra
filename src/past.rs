@@ -262,9 +262,12 @@ async fn keyed(lake: &Lake, ctx: &SessionContext, name: &str, table: &TableMeta,
         // by its mark, and the newest of them is the key's)
         let order = || vec![col(VERSION).sort(false, false), col("_ord").sort(false, false)];
         let key: Vec<Expr> = meta.key.iter().map(|k| ident(k)).collect();
-        let rest = meta.columns().map(|(c, _)| c).filter(|c| !meta.key.iter().any(|k| k == c)).chain(["_ord"]);
-        let newest_each: Vec<Expr> = rest.map(|c| first_value(ident(c), order()).alias(c)).collect();
-        parts.push(history.filter(made.clone().and(newest))?.aggregate(key, newest_each)?.select(columns.clone())?);
+        let rest = meta.columns().filter(|(c, _)| !meta.key.iter().any(|k| k == c)).chain([("_ord", "Int64")]);
+        // (a BOOLEAN's as a TINYINT, as `query::newest` reads it)
+        let truth = |t: &str| t == "Boolean";
+        let newest_each: Vec<Expr> = rest.map(|(c, t)| first_value(if truth(t) { cast(ident(c), DataType::Int8) } else { ident(c) }, order()).alias(c)).collect();
+        let read = meta.columns().map(|(c, t)| if truth(t) { cast(ident(c), DataType::Boolean).alias(c) } else { ident(c) }).chain([col("_ord")]);
+        parts.push(history.filter(made.clone().and(newest))?.aggregate(key, newest_each)?.select(read.collect::<Vec<Expr>>())?);
     }
     for f in files {
         parts.push(f.filter(made.clone())?.select(columns.clone())?);

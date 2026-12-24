@@ -27,7 +27,7 @@ use std::sync::Arc;
 /// node below it, that is right.)
 fn doubts(plan: &LogicalPlan) -> bool {
     let mut any = false;
-    let _ = plan.apply_with_subqueries(|p| {
+    let _ = crate::optimize::steps_seen(plan, &mut |p| {
         any = told(p).is_some_and(|t| t != *p.schema().functional_dependencies());
         Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });

@@ -108,14 +108,27 @@ pub const ONE_OF: &str = "__one_of";
 /// one row, `(SELECT x, y …)`, read once a column.
 pub fn set_apart(s: &mut Statement) -> Result<()> {
     match s {
-        Statement::Update(u) => apart(&mut u.assignments),
-        Statement::Insert(ast::Insert { on: Some(ast::OnInsert::OnConflict(ast::OnConflict { action: ast::OnConflictAction::DoUpdate(u), .. })), .. }) => apart(&mut u.assignments),
+        Statement::Update(u) => each(&mut u.assignments),
+        Statement::Insert(ast::Insert { on: Some(ast::OnInsert::OnConflict(ast::OnConflict { action: ast::OnConflictAction::DoUpdate(u), .. })), .. }) => each(&mut u.assignments),
         Statement::Merge(m) => m.clauses.iter_mut().try_for_each(|c| match &mut c.action {
-            ast::MergeAction::Update(u) => apart(&mut u.assignments),
+            ast::MergeAction::Update(u) => each(&mut u.assignments),
             _ => Ok(()),
         }),
         _ => Ok(()),
     }
+}
+
+/// One SET's columns apart (`apart`), and each set once: a column set twice is refused (42601), as Postgres refuses it.
+fn each(set: &mut Vec<Assignment>) -> Result<()> {
+    apart(set)?;
+    let mut seen: Vec<String> = vec![];
+    for a in set {
+        let AssignmentTarget::ColumnName(ast::ObjectName(parts)) = &a.target else { continue };
+        let Some(column) = parts.last().and_then(|p| p.as_ident()).map(ident) else { continue };
+        ensure!(!seen.contains(&column), crate::codes::coded("42601", format!("multiple assignments to same column \"{column}\"")));
+        seen.push(column);
+    }
+    Ok(())
 }
 
 fn apart(set: &mut Vec<Assignment>) -> Result<()> {

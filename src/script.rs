@@ -450,8 +450,6 @@ pub struct Runner<'a> {
     blocks: Vec<Vec<(String, Option<crate::vars::Var>)>>,
     /// How deep in blocks and loops (a `DECLARE PARAMETER` only at the top).
     nested: usize,
-    /// Its text is a client's own (`run`).
-    sent: bool,
     /// The script is one statement, and a block that is all of it is in force: its top is the
     /// script's (`CREATE TASK … AS BEGIN DECLARE PARAMETER …; … END`).
     sole: bool,
@@ -511,13 +509,12 @@ impl Started<'_> {
 
 /// Run `sql`, a script: its statements in turn, blocks, branches and loops as they say. The answer
 /// is its last statement's, or what `RETURN` gives.
-/// `sent`: the text is a client's own, in Pondra's SQL (not a stored body's, nor one another language was read into).
-pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>, sent: bool) -> Result<Answer> {
+pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who, job: Option<String>) -> Result<Answer> {
     let steps = parse(sql)?;
     let one = steps.len() == 1;
     let (wrote, again) = (Arc::new(AtomicUsize::new(0)), job.as_deref().is_some_and(|j| !crate::log::made_here(j)));
     let go = async {
-        let mut r = Runner { app, who, job, views, sent, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), lost: None, started: Default::default(), wrote: wrote.clone() };
+        let mut r = Runner { app, who, job, views, blocks: vec![], nested: 0, sole: one, whole: false, rows: vec![], caught: vec![], at: 0, text: sql, last: crate::answer::Whole::done(serde_json::json!({})), lost: None, started: Default::default(), wrote: wrote.clone() };
         for (i, (at, s)) in steps.iter().enumerate() {
             r.at = *at;
             let path = if one { String::new() } else { i.to_string() };
@@ -679,7 +676,7 @@ impl<'a> Runner<'a> {
     /// and job, the loops' rows in force, nothing else.
     fn child(&self) -> Runner<'a> {
         let (blocks, caught, last) = (vec![], self.caught.clone(), crate::answer::Whole::done(serde_json::json!({})));
-        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, sent: self.sent, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, lost: None, started: Default::default(), wrote: self.wrote.clone() }
+        Runner { app: self.app, who: self.who.clone(), job: self.job.clone(), views: self.views, blocks, nested: self.nested + 1, sole: false, whole: false, rows: self.rows.clone(), caught, at: self.at, text: self.text, last, lost: None, started: Default::default(), wrote: self.wrote.clone() }
     }
 
     /// `FOR … PARALLEL n`: up to `n` passes at once, each with a copy of the variables (what it sets
@@ -823,9 +820,6 @@ impl<'a> Runner<'a> {
     }
 
     async fn plain_as_sent(&mut self, written: &str, at: usize, path: &str) -> Result<()> {
-        if self.sent {
-            crate::set::written_as_read(written)?; // (in the dialect the session has by now)
-        }
         let s = self.ready(written).await?;
         let job = self.job.as_ref().map(|j| if path.is_empty() { j.clone() } else { format!("{j}:{path}") });
         let ready = crate::codes::Places::of(&s, written);
@@ -1475,7 +1469,7 @@ impl Step for Execute {
                             given.insert((i + 1).to_string(), serde_json::json!({"sql": crate::vars::of_column(col.as_ref())?.sql}));
                         }
                     }
-                    Box::pin(crate::routines::script(r.app, &text, &given, r.views, r.who.clone(), job, r.sent)).await.with_context(|| format!("EXECUTE IMMEDIATE {}", short(&text)))?
+                    Box::pin(crate::routines::script(r.app, &text, &given, r.views, r.who.clone(), job)).await.with_context(|| format!("EXECUTE IMMEDIATE {}", short(&text)))?
                 }
                 (None, Some(call)) => {
                     let call = crate::routines::prepare(&r.app.lake, &r.ready(call).await?, &HashMap::new(), r.views, &r.who.scope).await?;

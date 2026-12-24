@@ -406,11 +406,11 @@ fn step<'a>(state: &'a datafusion::execution::SessionState, plan: &'a datafusion
 /// is its last) read tables with no name (`?table?`), by names of their own (`__tail`), and none of the query's.
 #[cfg(feature = "doors")]
 fn of_the_lake(a: &datafusion::logical_expr::SubqueryAlias) -> bool {
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::logical_expr::{LogicalPlan as P, UNNAMED_TABLE};
     let own = |name: &str| name == UNNAMED_TABLE || name.starts_with("__");
     let (mut reads, mut named) = (false, own(a.alias.table()));
-    let _ = a.input.apply(|p| {
+    let _ = crate::optimize::own_steps_seen(&a.input, &mut |p| {
         match p {
             P::TableScan(s) => (reads, named) = (true, named || s.table_name.table() != UNNAMED_TABLE),
             P::SubqueryAlias(under) => named |= !own(under.alias.table()),
@@ -424,18 +424,18 @@ fn of_the_lake(a: &datafusion::logical_expr::SubqueryAlias) -> bool {
 /// What the steps that read `table`, one of the lake's, keep of its rows by its own columns, each said once by its name.
 #[cfg(feature = "doors")]
 fn filters_of(table: &datafusion::logical_expr::SubqueryAlias) -> Vec<String> {
-    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
     use datafusion::common::Column;
     use datafusion::logical_expr::{Expr, LogicalPlan as P};
     let mut said = vec![];
-    let _ = table.input.apply(|p| {
+    let _ = crate::optimize::own_steps_seen(&table.input, &mut |p| {
         let all = match p {
             P::TableScan(s) => &s.filters[..],
             P::Filter(f) => std::slice::from_ref(&f.predicate),
             _ => &[],
         };
         for e in all.iter().filter(|e| e.column_refs().iter().all(|c| table.schema.has_column_with_unqualified_name(&c.name))) {
-            let named = e.clone().transform(|e| Ok(match e {
+            let named = crate::optimize::expr_up(e.clone(), &mut |e| Ok(match e {
                 Expr::Column(c) => Transformed::yes(Expr::Column(Column::new(Some(table.alias.clone()), c.name))),
                 e => Transformed::no(e),
             }));

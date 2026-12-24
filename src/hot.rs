@@ -40,7 +40,7 @@ use datafusion::arrow::array::{new_null_array, Array, ArrayData, ArrayRef, Boole
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{project_schema, stats::Precision, ColumnStatistics, ScalarValue, Statistics};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::{DataSource, DataSourceExec};
@@ -1199,7 +1199,7 @@ impl Gate {
 /// within that read its share from its files on every member but the coordinator (GCP 12-02, TPC-H q19 on 3 nodes: two
 /// members read 22 row groups of lineitem from files on the fourth run, the coordinator none).
 pub(crate) fn open_gates(plan: &Arc<dyn ExecutionPlan>) {
-    let _ = plan.apply(|node| {
+    let _ = crate::optimize::execs_seen(plan, &mut |node| {
         if let Some(config) = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>()) {
             config.file_groups.iter().flat_map(|g| g.iter()).filter_map(|f| f.extension::<Arc<Gate>>()).for_each(|g| g.open());
         }
@@ -1293,7 +1293,7 @@ fn told(plan: Arc<dyn ExecutionPlan>, known: &HashMap<String, Known>) -> datafus
 /// scan it saw). DataFusion copies a file with its extensions when it splits or repartitions the groups, so a copy in
 /// the optimized plan holds the gate too; a plan with no file reading Parquet holds none, and nothing waits for it.
 fn gated(plan: Arc<dyn ExecutionPlan>, gate: &Arc<Gate>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-    let plan = plan.transform_up(|node| {
+    let plan = crate::optimize::execs_up(plan, &mut |node| {
         let Some(scan) = node.downcast_ref::<DataSourceExec>() else { return Ok(Transformed::no(node)) };
         let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else { return Ok(Transformed::no(node)) };
         let groups: Vec<FileGroup> = config.file_groups.iter().map(|g| {

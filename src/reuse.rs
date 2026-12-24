@@ -25,7 +25,7 @@
 //! hold copies too, each node its own share, every node alike (`Reuse`).
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -38,6 +38,7 @@ use datafusion::physical_plan::async_func::AsyncFuncExec;
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
+use crate::named_once::OnceExec;
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, CardinalityEffect};
 use datafusion::physical_plan::filter::FilterExec;
@@ -129,7 +130,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     // How many times each subplan appears, alike (`Ids`).
     let ids = Ids::new(&plan);
     let mut seen: HashMap<usize, usize> = HashMap::new();
-    plan.apply(|p| {
+    crate::optimize::execs_seen(&plan, &mut |p| {
         *seen.entry(ids.of(p).unwrap_or(usize::MAX)).or_default() += 1;
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -156,7 +157,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
     };
     // A copy held where it is used just once (its other uses were inside a wider one, or kept their own) runs as it did.
     let mut uses: HashMap<*const Held, usize> = HashMap::new();
-    plan.apply(|p| {
+    crate::optimize::execs_seen(&plan, &mut |p| {
         if let Some(r) = p.downcast_ref::<ReuseExec>() {
             *uses.entry(Arc::as_ptr(&r.held)).or_default() += 1;
         }
@@ -182,12 +183,12 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
 /// only to each other, as q57's `v1` to its lag and lead, or to whole tables, as q65's `sa` to `store`, lose nothing.
 fn apart(plan: &Arc<dyn ExecutionPlan>, ids: &Ids) -> HashSet<usize> {
     let mut apart = HashSet::new();
-    let _ = plan.apply(|j| {
+    let _ = crate::optimize::execs_seen(plan, &mut |j| {
         if j.name().contains("Join") {
             let mut sides: Vec<HashSet<usize>> = vec![];
             for side in j.children() {
                 let mut all = HashSet::new();
-                let _ = side.apply(|p| {
+                let _ = crate::optimize::execs_seen(side, &mut |p| {
                     all.extend(ids.of(p));
                     Ok(TreeNodeRecursion::Continue)
                 });
@@ -214,7 +215,7 @@ fn apart(plan: &Arc<dyn ExecutionPlan>, ids: &Ids) -> HashSet<usize> {
 fn used_more(p: &Arc<dyn ExecutionPlan>, n: usize, seen: &HashMap<usize, usize>, ids: &Ids, may: &dyn Fn(&Arc<dyn ExecutionPlan>, &Ids) -> bool) -> Result<bool> {
     let mut more = false;
     for part in p.children() {
-        part.apply(|d| {
+        crate::optimize::execs_seen(part, &mut |d| {
             more = ids.of(d).and_then(|k| seen.get(&k)).is_some_and(|&m| m > n) && worth(d)? && may(d, ids) && small_beside(p, d);
             Ok(if more { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
@@ -266,6 +267,66 @@ impl Ids {
     fn of(&self, p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
         self.0.get(&(Arc::as_ptr(p) as *const () as usize)).copied()
     }
+}
+
+/// The name of the rule `Onces`.
+pub(crate) const ONCES: &str = "Onces";
+
+/// Makes the uses of each WITH query named more than once (`named_once::OnceExec`, one id) read one held copy: the last physical
+/// rule, so that nothing after it changes the rows a use holds for the others.
+#[derive(Debug)]
+pub struct Onces;
+
+impl crate::optimize::PhysicalLooks for Onces {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| p.is::<OnceExec>())
+    }
+}
+
+impl PhysicalOptimizerRule for Onces {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut uses = HashMap::new();
+        once_uses(&plan, &mut uses);
+        match uses.is_empty() {
+            true => Ok(plan),
+            false => once_held(plan, &uses, &mut HashMap::new()),
+        }
+    }
+
+    fn name(&self) -> &str {
+        ONCES
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// How many uses each id has in `plan`, those inside another `OnceExec` too.
+fn once_uses(plan: &Arc<dyn ExecutionPlan>, uses: &mut HashMap<u64, usize>) {
+    crate::optimize::any_exec(plan, &mut |p| {
+        if let Some(o) = p.downcast_ref::<OnceExec>() {
+            *uses.entry(o.id).or_default() += 1;
+            once_uses(&o.input, uses);
+        }
+        false
+    });
+}
+
+/// `plan` with each `OnceExec` made a use of its id's held copy (`ReuseExec`, `Held::once`), with an input of its own: all are
+/// planned alike, and a scalar subquery's answer is read where the use is. An id with one use left is its input alone.
+fn once_held(plan: Arc<dyn ExecutionPlan>, uses: &HashMap<u64, usize>, held: &mut HashMap<u64, Arc<Held>>) -> Result<Arc<dyn ExecutionPlan>> {
+    crate::optimize::execs_up(plan, &mut |p| {
+        let Some(o) = p.downcast_ref::<OnceExec>() else { return Ok(Transformed::no(p)) };
+        let input = once_held(o.input.clone(), uses, held)?;
+        let n = uses[&o.id];
+        if n < 2 {
+            return Ok(Transformed::yes(input));
+        }
+        let held = held.entry(o.id).or_insert_with(|| Arc::new(Held { once: true, uses: AtomicUsize::new(n), ..Held::default() })).clone();
+        Ok(Transformed::yes(Arc::new(ReuseExec { input, held }) as Arc<dyn ExecutionPlan>))
+    })
+    .data()
 }
 
 /// `plans` (a spread query's, then its subqueries') with every use of each copy held across exchanges one plan, the
@@ -369,20 +430,25 @@ fn tables(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
 /// doesn't show? Postgres runs a view named twice twice, so two uses draw two values; held once, they'd draw one.
 pub(crate) fn answers_otherwise(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     use datafusion::logical_expr::Volatility;
-    p.exists(|n| {
+    let mut answers = false;
+    crate::optimize::execs_seen(p, &mut |n| {
         if n.is::<AsyncFuncExec>() {
-            return Ok(true);
+            answers = true;
+            return Ok(TreeNodeRecursion::Stop);
         }
         if n.downcast_ref::<AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|e| e.fun().signature().volatility == Volatility::Volatile)) {
-            return Ok(true);
+            answers = true;
+            return Ok(TreeNodeRecursion::Stop);
         }
         let mut found = false;
         n.apply_expressions(&mut |e| {
             found = datafusion::physical_expr_common::physical_expr::is_volatile(e);
             Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
         })?;
-        Ok(found)
-    })
+        answers = found;
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(answers)
 }
 
 /// The rows `p` gives, as its statistics say.
@@ -478,6 +544,8 @@ struct Held {
     uses: AtomicUsize,
     /// For the reads past the uses counted: a fresh copy of the one that ran, held for every such read (`again`).
     again: Mutex<Option<Arc<Held>>>,
+    /// A `Once`'s copy (`named_once`): its rows are kept until the plan goes, and a read past the uses counted reads them too.
+    once: bool,
 }
 
 impl Held {
@@ -612,6 +680,13 @@ pub struct ReuseExec {
     held: Arc<Held>,
 }
 
+impl ReuseExec {
+    /// Whether this is one use of a `Once`'s copy (`named_once`).
+    pub(crate) fn once(&self) -> bool {
+        self.held.once
+    }
+}
+
 impl DisplayAs for ReuseExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "ReuseExec: uses={}", self.held.uses.load(Relaxed))
@@ -645,8 +720,13 @@ impl ExecutionPlan for ReuseExec {
 
     // A plan reset to run again runs each use's own copy (its input, reset), as it would without this: the rows held
     // for the run before are another run's, and the uses' copies reset one at a time share nothing to say they are one run.
+    // (a `Once`'s copy is held for the plan's life: the rows its uses read are the same in each run of the plan, as a
+    // WITH query's are in one run)
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(self.input.clone())
+        match self.held.once {
+            true => Ok(self),
+            false => Ok(self.input.clone()),
+        }
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -708,7 +788,7 @@ async fn take(own: Arc<dyn ExecutionPlan>, mut held: Arc<Held>, p: usize, ctx: A
             Part::Kept(rows, started) => {
                 *started += 1;
                 let rows = rows.clone();
-                if *started >= held.uses.load(Relaxed) {
+                if !held.once && *started >= held.uses.load(Relaxed) {
                     *slot = Part::Read;
                 }
                 break rows;

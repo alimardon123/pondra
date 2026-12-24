@@ -13,8 +13,6 @@ use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{ExprSchemable, Volatility};
-use datafusion::config::Dialect;
-use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Value, ValueWithSpan};
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
@@ -24,7 +22,6 @@ use datafusion::sql::sqlparser::tokenizer::Token;
 /// The filter `text` on `table`'s rows (`schema`: its columns), if a grant may hold it: as it is kept (written again from
 /// what was parsed), or why not. `ctx` names the functions it may call: the lake's own session's.
 pub fn check(ctx: &SessionContext, table: &str, schema: &Schema, text: &str) -> Result<String> {
-    let ctx = &filters_ctx(ctx);
     let e = parsed(text)?;
     let state = ctx.state();
     let mut refused = None;
@@ -90,7 +87,6 @@ pub async fn holds(ctx: &SessionContext, table: &str, new: &[RecordBatch], filte
 /// `holds`, of an UPDATE's new versions (`versions`) or of new rows, under the filter of the `grant` named: an UPDATE's
 /// versions meet SELECT's filter too (`change::rows_of`).
 pub async fn held(ctx: &SessionContext, table: &str, new: &[RecordBatch], filter: &str, versions: bool, grant: &str) -> Result<()> {
-    let ctx = &filters_ctx(ctx);
     let id = format!("\"{}\"", crate::text::ROW_ID);
     for b in new.iter().filter(|b| b.num_rows() > 0) {
         let which = match (versions, b.column_by_name(crate::text::ROW_ID).is_some()) {
@@ -108,38 +104,6 @@ pub async fn held(ctx: &SessionContext, table: &str, new: &[RecordBatch], filter
     Ok(())
 }
 
-/// `state` reading SQL as a filter is kept and read: in Postgres's dialect (`parsed`), or Pondra's own, which reads it the
-/// same. A session may read its own statements in another (`SET datafusion.sql_parser.dialect`, or a node's
-/// `PONDRA_SQL_OPTIONS`), where MySQL's would read a quoted `"Status"` as a string and a filter on it as always true: so a
-/// filter is planned here, never in its reader's dialect (11-20 audit H2). None: `state`'s already reads it so.
-pub(crate) fn in_filters_dialect(state: &SessionState) -> Option<SessionState> {
-    if matches!(state.config().options().sql_parser.dialect, Dialect::Generic | Dialect::PostgreSQL) {
-        return None;
-    }
-    let mut own = state.clone();
-    own.config_mut().options_mut().sql_parser.dialect = Dialect::PostgreSQL;
-    Some(own)
-}
-
-/// `text`, an expression Pondra printed and keeps (a filter, `live`'s condition, a MATCH_RECOGNIZE glue, an EMIT FINAL
-/// view's bucket), planned over `schema` as it was printed: in a filter's dialect, never `state`'s other one
-/// (`in_filters_dialect`; 12-18 audit M1).
-pub(crate) fn printed_expr(state: &SessionState, text: &str, schema: &DFSchema) -> datafusion::common::Result<datafusion::logical_expr::Expr> {
-    match in_filters_dialect(state) {
-        Some(own) => own.create_logical_expr(text, schema),
-        None => state.create_logical_expr(text, schema),
-    }
-}
-
-/// `ctx`, or a copy of it reading SQL in a filter's dialect (`in_filters_dialect`): also the session a table's CHECKs,
-/// DEFAULTs and expectations are planned in (`defaults::base`), each kept as `text::print` wrote it.
-pub(crate) fn filters_ctx(ctx: &SessionContext) -> SessionContext {
-    match in_filters_dialect(&ctx.state()) {
-        Some(own) => SessionContext::new_with_state(own),
-        None => ctx.clone(),
-    }
-}
-
 /// The filter `text` as a grant keeps it (`check` gives the same): its parse printed, so spacing, keyword case and the
 /// case of names unquoted never make two filters differ (`REVOKE … WHERE c` takes the grant whose filter is `c`'s).
 pub fn kept(text: &str) -> Result<String> { Ok(crate::text::print(&parsed(text)?)) }
@@ -149,7 +113,7 @@ pub fn kept(text: &str) -> Result<String> { Ok(crate::text::print(&parsed(text)?
 pub fn same(a: Option<&str>, b: Option<&str>) -> bool { a == b || a.zip(b).is_some_and(|(a, b)| kept(a).ok().zip(kept(b).ok()).is_some_and(|(a, b)| a == b)) }
 
 /// One condition, and nothing after it: names unquoted in lower case (as SQL reads them), and its operators in parentheses where
-/// Pondra's own dialect, which reads its print, would group them otherwise (`grouping::printable`).
+/// Pondra's own SQL, which reads its print, would group them otherwise (`grouping::printable`).
 fn parsed(text: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
     let said = |e: &dyn std::fmt::Display| coded("42601", format!("a filter on rows is one SQL condition: {e}"));
@@ -324,21 +288,6 @@ mod tests {
             let row = RecordBatch::try_from_iter(vec![("n", std::sync::Arc::new(Int64Array::from(vec![n])) as ArrayRef)]).unwrap();
             assert_eq!(holds(&ctx, "t", &[row], &filled("n >> 2 & 1 = 1", None), "INSERT").await.is_ok(), meets, "{n}");
         }
-    }
-
-    /// 11-20 audit H2: a filter is read in its own dialect, never its reader's. MySQL's reads `"Dept"` as a string, so
-    /// `"Dept" <> 'secret'` would be always true there, and every row would meet it.
-    #[tokio::test]
-    async fn a_filter_is_read_in_its_own_dialect_whatever_its_reader_reads() {
-        use datafusion::arrow::array::{ArrayRef, StringArray};
-        let ctx = SessionContext::new();
-        ctx.sql("SET datafusion.sql_parser.dialect = 'mysql'").await.unwrap().collect().await.unwrap();
-        let state = in_filters_dialect(&ctx.state()).expect("a MySQL session reads a filter in another");
-        assert!(matches!(state.config().options().sql_parser.dialect, Dialect::PostgreSQL));
-        assert!(in_filters_dialect(&SessionContext::new().state()).is_none(), "Pondra's own reads it as it is kept");
-        let secret = RecordBatch::try_from_iter(vec![("Dept", std::sync::Arc::new(StringArray::from(vec![Some("secret")])) as ArrayRef)]).unwrap();
-        let e = holds(&ctx, "t", &[secret], r#""Dept" <> 'secret'"#, "INSERT").await.expect_err("a row its filter doesn't hold, in a MySQL session");
-        assert_eq!(format!("{}", crate::codes::of(&e)), "42501");
     }
 
     fn t() -> Schema {

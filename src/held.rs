@@ -11,7 +11,7 @@ use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -138,7 +138,7 @@ fn plain(t: &DataType) -> Option<DataType> {
 /// columns of an ordering pass through a projection as they are, so an expression of them keeps its order.
 fn key_columns(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
-    plan.apply(|node| {
+    crate::optimize::execs_seen(plan, &mut |node| {
         let streams = node.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr());
         let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
         for key in windows.unwrap_or_default().iter().flat_map(|w| w.partition_by()) {
@@ -547,9 +547,11 @@ pub struct HeldOnce;
 /// Whether an aggregate keeps every value it was given to pick from them, so a partial step saves nothing: its DISTINCT form
 /// keeps each value once, and a partial step can save much there, so it is left as it is. (`array_agg` and `string_agg` keep
 /// every value too, as their answer: they are left as they are until measured. `percentile_cont` keeps every value as well,
-/// but measured it was slower in one step than in two: 1.3 s against 1.1 s, a p90 of 60 M values in 3 groups.)
-fn keeps_every_value(a: &datafusion::physical_expr::aggregate::AggregateFunctionExpr) -> bool {
-    !a.is_distinct() && a.fun().name() == "median"
+/// but measured it was slower in one step than in two: 1.3 s against 1.1 s, a p90 of 60 M values in 3 groups.) A median of
+/// anything but numbers (an interval, a date) is not one of these: its values are not the chunked median's, so it is left as it is.
+fn keeps_every_value(a: &datafusion::physical_expr::aggregate::AggregateFunctionExpr, schema: &datafusion::arrow::datatypes::Schema) -> bool {
+    let numeric = a.expressions().first().is_some_and(|x| x.data_type(schema).is_ok_and(|t| t.is_numeric()));
+    !a.is_distinct() && a.fun().name() == "median" && numeric
 }
 
 /// A median held in chunks (`median::ChunkedMedian`): the pool counts what it holds. Of a DECIMAL that fits in 64 bits
@@ -558,7 +560,7 @@ fn keeps_every_value(a: &datafusion::physical_expr::aggregate::AggregateFunction
 /// same way). The answer is cast back to the column's type (`recast`). Any other aggregate as it is.
 fn held_median(a: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>, schema: &datafusion::arrow::datatypes::SchemaRef) -> Result<Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>> {
     let [arg] = &a.expressions()[..] else { return Ok(Arc::clone(a)) };
-    if !keeps_every_value(a) || !a.order_bys().is_empty() {
+    if !keeps_every_value(a, schema) || !a.order_bys().is_empty() {
         return Ok(Arc::clone(a));
     }
     let arg = match arg.data_type(schema)? {
@@ -582,7 +584,7 @@ impl PhysicalOptimizerRule for HeldOnce {
             };
             let Some(first) = last.input().downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(node)) };
             // (a grouping set's partial step makes its groups: left as it is)
-            if *first.mode() != AggregateMode::Partial || !first.group_expr().is_single() || !first.aggr_expr().iter().any(|a| keeps_every_value(a)) {
+            if *first.mode() != AggregateMode::Partial || !first.group_expr().is_single() || !first.aggr_expr().iter().any(|a| keeps_every_value(a, &first.input_schema())) {
                 return Ok(Transformed::no(node));
             }
             let input_schema = first.input_schema();
@@ -631,7 +633,7 @@ impl PhysicalOptimizerRule for HeldValues {
         crate::optimize::execs_up(plan, &mut |node| {
             let Some(agg) = node.downcast_ref::<AggregateExec>() else { return Ok(Transformed::no(node)) };
             let one_step = matches!(agg.mode(), AggregateMode::Single | AggregateMode::SinglePartitioned) && !agg.group_expr().is_empty();
-            if !one_step || !agg.aggr_expr().iter().any(|a| keeps_every_value(a)) || agg.input().is::<HeldValuesInExec>() {
+            if !one_step || !agg.aggr_expr().iter().any(|a| keeps_every_value(a, &agg.input().schema())) || agg.input().is::<HeldValuesInExec>() {
                 return Ok(Transformed::no(node)); // (with no GROUP BY its memory can't spill already)
             }
             let input: Arc<dyn ExecutionPlan> = Arc::new(HeldValuesInExec { input: agg.input().clone() });
@@ -744,6 +746,7 @@ passing!(HeldValuesInExec, |ctx| ctx.session_config().get_extension::<QueryConte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
     use anyhow::Result as AnyResult;
     use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringViewArray};
     use datafusion::arrow::compute::cast;
@@ -841,12 +844,13 @@ mod tests {
     }
 
     /// Nothing after it moves a window: `few_groups::FewGroups` and `one_report::OneReport` each wrap a step where it is,
-    /// `nans::NanBounds` marks a scan's filter, and `kept_keys::KeysInScan` wraps a join's build side and gives a scan its keys.
+    /// `nans::NanBounds` marks a scan's filter, `kept_keys::KeysInScan` wraps a join's build side and gives a scan its keys, and
+    /// `reuse::Onces` puts a held WITH's copy where its leaf stands.
     #[test]
     fn the_window_rule_is_the_last_physical_rule() {
         let names: Vec<String> = crate::optimize::physical_rules().iter().map(|r| r.name().to_string()).collect();
         let at = names.iter().position(|n| n == "held_windows").expect("held_windows");
-        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "one_report", "keys_in_scan"], "{names:?}");
+        assert_eq!(names[at + 1..], ["few_groups", "nan_bounds", "one_report", "keys_in_scan", "Onces"], "{names:?}");
         assert!(["lean_sorts", "lean_builds"].iter().all(|r| names.iter().any(|n| n == r)), "{names:?}");
     }
 

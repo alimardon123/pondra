@@ -7,18 +7,20 @@
 //! back at the end: the answer is the true sum rounded once, in any order and on any number of
 //! nodes (short of a sum within about n·2⁻¹⁰⁶ of a rounding tie). An interval's sum is Postgres's
 //! (`interval_math::sum`), refused past its fields where DataFusion's wraps round. Integers, decimals and
-//! `sum(DISTINCT …)` stay DataFusion's own `sum`, a BIGINT's checked (`checked::sum`).
+//! `sum(DISTINCT …)` stay DataFusion's own `sum`, a BIGINT's checked (`checked::sum`). A BOOLEAN is taken as 1 or 0, so its
+//! sum is how many are true (`ExactSum::new`).
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalUnit};
+use datafusion::common::types::{logical_boolean, logical_int64, NativeType};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::functions_aggregate::sum::Sum;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::{format_state_name, AggregateOrderSensitivity};
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, Expr, GroupsAccumulator, Operator, ReversedUDAF,
-    SetMonotonicity, Signature, StatisticsArgs,
+    Accumulator, AggregateUDF, AggregateUDFImpl, Coercion, Documentation, EmitTo, Expr, GroupsAccumulator, Operator, ReversedUDAF,
+    SetMonotonicity, Signature, StatisticsArgs, TypeSignature, TypeSignatureClass,
 };
 use datafusion::physical_expr::NullState;
 use datafusion::prelude::SessionContext;
@@ -27,7 +29,7 @@ use std::sync::Arc;
 /// Replaces `sum` in a session, a BIGINT's checked (`checked::sum`: DataFusion's wraps round).
 pub fn register(ctx: &SessionContext) {
     let words = "bigint out of range: a sum past a bigint (cast its values to DECIMAL(38, 0) to sum past it)";
-    ctx.register_udaf(crate::checked::sum("sum", words, AggregateUDF::from(ExactSum::default())));
+    ctx.register_udaf(crate::checked::sum("sum", words, AggregateUDF::from(ExactSum::new())));
 }
 
 /// Adds `v` to the sum `hi`, and what rounding took off it to `lo`. There is no branch: once `hi` is
@@ -60,8 +62,31 @@ pub(crate) fn total(hi: f64, lo: f64) -> f64 {
     if hi.is_finite() { hi + lo } else { hi }
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Hash)]
-struct ExactSum(Sum);
+/// DataFusion's `sum`, and its signature with a BOOLEAN taken as an integer: 1 where it is true, 0 where it is false.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ExactSum(Sum, Signature);
+
+impl ExactSum {
+    /// `sum` as DataFusion has it, plus one more signature: a BOOLEAN is coerced to BIGINT, so `sum` of it is how many
+    /// are true, a BIGINT (checked as any BIGINT's is).
+    fn new() -> Self {
+        let sum = Sum::default();
+        let boolean = TypeSignature::Coercible(vec![Coercion::new_implicit(
+            TypeSignatureClass::Native(logical_int64()),
+            vec![TypeSignatureClass::Native(logical_boolean())],
+            NativeType::Int64,
+        )]);
+        let volatility = sum.signature().volatility;
+        let signature = match sum.signature().type_signature.clone() {
+            TypeSignature::OneOf(mut all) => {
+                all.push(boolean);
+                Signature::one_of(all, volatility)
+            }
+            it => Signature::one_of(vec![it, boolean], volatility),
+        };
+        ExactSum(sum, signature)
+    }
+}
 
 fn float(args: &AccumulatorArgs) -> bool {
     !args.is_distinct && args.return_field.data_type() == &DataType::Float64
@@ -75,7 +100,7 @@ fn of_intervals(distinct: bool, answer: &DataType) -> Option<&'static AggregateU
 
 impl AggregateUDFImpl for ExactSum {
     fn name(&self) -> &str { "sum" }
-    fn signature(&self) -> &Signature { self.0.signature() }
+    fn signature(&self) -> &Signature { &self.1 }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.0.return_type(types) }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
@@ -511,5 +536,33 @@ mod tests {
             let out = merged.evaluate(EmitTo::All).unwrap();
             assert_eq!(out.as_primitive::<Float64Type>().value(0), INF);
         }
+    }
+
+    /// `sum` of a BOOLEAN is how many are true, a BIGINT: grouped (NULLs left out), DISTINCT, FILTER, over a window, and NULL
+    /// with no rows.
+    #[tokio::test]
+    async fn sum_of_booleans_counts_the_true_ones() -> Result<()> {
+        use datafusion::arrow::util::display::array_value_to_string;
+        use datafusion::execution::runtime_env::RuntimeEnv;
+        use datafusion::prelude::SessionConfig;
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let one = |sql: &'static str| {
+            let ctx = ctx.clone();
+            async move {
+                let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+                (0..batches[0].num_columns()).map(|c| array_value_to_string(batches[0].column(c), 0).unwrap()).collect::<Vec<_>>()
+            }
+        };
+        let whole = "SELECT sum(x > 1), arrow_typeof(sum(x > 1)), sum(DISTINCT x > 1), sum(x > 1) FILTER (WHERE x < 3), sum(true) \
+                     FROM (VALUES (1), (2), (2), (3)) t(x)";
+        assert_eq!(one(whole).await, ["3", "Int64", "1", "2", "4"]);
+        let by = "SELECT string_agg(coalesce(CAST(s AS VARCHAR), 'NULL'), ' ' ORDER BY k) FROM \
+                  (SELECT k, sum(v > 5) AS s FROM (VALUES (1, 4), (1, 6), (2, NULL), (3, 9)) t(k, v) GROUP BY k) u";
+        assert_eq!(one(by).await, ["1 NULL 1"], "a group of NULLs is NULL");
+        let window = "SELECT string_agg(CAST(s AS VARCHAR), ' ' ORDER BY x) FROM \
+                      (SELECT x, sum(x > 1) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM (VALUES (1), (2), (3)) t(x)) u";
+        assert_eq!(one(window).await, ["0 1 2"]);
+        assert_eq!(one("SELECT sum(x > 1) IS NULL FROM (VALUES (1)) t(x) WHERE x > 5").await, ["true"], "no rows");
+        Ok(())
     }
 }

@@ -1,0 +1,184 @@
+# A DELETE of one key, DELETE FROM t WHERE <key> = <value>, is worked out from the key's row as an UPDATE of one key is: a hit and a
+# miss, RETURNING, a name for the table, a key's value as text, more in the WHERE than the key, NULL, a key of two columns whole and
+# in part, a key deleted and taken again, and BEGIN … COMMIT and ROLLBACK over the transaction's own rows. Each answer is
+# Postgres 16's (form-parity).
+statement ok
+CREATE TABLE dk (k BIGINT PRIMARY KEY, v TEXT, ok BOOLEAN, n NUMERIC(10, 2))
+
+statement ok
+INSERT INTO dk SELECT i, 'v' || i, CASE i % 3 WHEN 0 THEN true WHEN 1 THEN false END, i / 4.0 FROM generate_series(1, 20) g(i)
+
+statement count 1
+DELETE FROM dk WHERE k = 1
+
+statement count 0
+DELETE FROM dk WHERE k = 1
+
+statement count 0
+DELETE FROM dk WHERE k = 100
+
+query ITTT
+DELETE FROM dk WHERE k = 2 RETURNING k, v, ok, n::TEXT
+----
+2 v2 NULL 0.50
+
+query ITTT
+DELETE FROM dk AS d WHERE d.k = 3 RETURNING d.k, d.v, d.ok, d.n::TEXT
+----
+3 v3 true 0.75
+
+query I
+DELETE FROM dk WHERE k = 3 RETURNING k
+----
+
+statement count 1
+DELETE FROM dk WHERE k = '4'
+
+statement count 1
+DELETE FROM dk WHERE 5 = k
+
+statement count 0
+DELETE FROM dk WHERE k = 6 AND v = 'other'
+
+statement count 1
+DELETE FROM dk WHERE k = 6 AND v = 'v6'
+
+statement count 0
+DELETE FROM dk WHERE k = 7 AND k = 8
+
+statement count 0
+DELETE FROM dk WHERE k = NULL
+
+statement error
+DELETE FROM dk WHERE k = 'seven'
+
+statement count 1
+DELETE FROM dk WHERE k = 3 + 4
+
+statement count 1
+INSERT INTO dk VALUES (1, 'again', true, 9)
+
+query ITT
+SELECT k, v, ok FROM dk WHERE k <= 9 ORDER BY k
+----
+1 again true
+8 v8 NULL
+9 v9 true
+
+statement ok
+BEGIN
+
+statement count 1
+DELETE FROM dk WHERE k = 8
+
+statement count 0
+DELETE FROM dk WHERE k = 8
+
+statement count 1
+INSERT INTO dk VALUES (8, 'own', false, 1)
+
+statement count 1
+UPDATE dk SET v = 'own too' WHERE k = 8
+
+query IT
+DELETE FROM dk WHERE k = 8 RETURNING k, v
+----
+8 own too
+
+statement count 1
+INSERT INTO dk VALUES (30, 'new', NULL, NULL)
+
+statement count 1
+DELETE FROM dk WHERE k = 30
+
+query I
+SELECT count(*) FROM dk
+----
+13
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT k, v FROM dk WHERE k IN (8, 30)
+----
+8 v8
+
+statement ok
+BEGIN
+
+statement count 1
+DELETE FROM dk WHERE k = 8
+
+statement count 1
+UPDATE dk SET v = 'kept' WHERE k = 9
+
+statement ok
+COMMIT
+
+query IT
+SELECT k, v FROM dk WHERE k <= 10 ORDER BY k
+----
+1 again
+9 kept
+10 v10
+
+statement ok
+CREATE TABLE dk2 (a INT, b TEXT, c INT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO dk2 VALUES (1, 'x', 1), (1, 'y', 2), (2, 'x', 3), (2, 'y', 4)
+
+statement count 1
+DELETE FROM dk2 WHERE b = 'x' AND a = 1
+
+statement count 1
+DELETE FROM dk2 WHERE a = 1
+
+statement count 0
+DELETE FROM dk2 WHERE a = 2 AND b = 'z'
+
+query ITI
+DELETE FROM dk2 WHERE a = 2 AND b = 'y' RETURNING *
+----
+2 y 4
+
+query ITI
+SELECT * FROM dk2
+----
+2 x 3
+
+statement ok
+CREATE TABLE dkp (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE dkc (id INT PRIMARY KEY, p INT REFERENCES dkp (id) ON DELETE CASCADE, q INT REFERENCES dkp (id))
+
+statement ok
+INSERT INTO dkp VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO dkc VALUES (10, 1, NULL), (20, 2, 3)
+
+statement count 1
+DELETE FROM dkp WHERE id = 1
+
+statement error
+DELETE FROM dkp WHERE id = 3
+
+query I
+SELECT id FROM dkc
+----
+20
+
+statement ok
+DROP TABLE dkc
+
+statement ok
+DROP TABLE dkp
+
+statement ok
+DROP TABLE dk2
+
+statement ok
+DROP TABLE dk

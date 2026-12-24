@@ -688,3 +688,20 @@ query III
 SELECT count(*) FILTER (WHERE x <> 0) AS n, sum(10 / x) FILTER (WHERE x <> 0) AS s, max(10 % x) FILTER (WHERE x > 0) AS m FROM sa
 ----
 3 17 2
+
+# (many rows of the subquery beside one outer row, in a LATERAL that also draws a random value)
+statement ok
+CREATE TABLE ro AS SELECT i AS u, i % 10 AS ten, i % 100 AS h FROM generate_series(0, 99) g(i)
+
+statement ok
+CREATE TABLE rfs AS SELECT * FROM (VALUES (0), (5), (50)) v(f1)
+
+query II
+SELECT count(*) AS n, sum(ss.t::int) AS s FROM ro o CROSS JOIN LATERAL (SELECT i.ten IN (SELECT f1 FROM rfs WHERE f1 <= o.h) AS t, random() AS r FROM ro i WHERE i.u = o.u) ss
+----
+100 20
+
+query II
+SELECT count(*) AS n, sum(ss.t::int) AS s FROM ro o CROSS JOIN LATERAL (SELECT EXISTS (SELECT f1 FROM rfs WHERE f1 = i.ten AND f1 <= o.h) AS t, random() AS r FROM ro i WHERE i.u = o.u) ss
+----
+100 20
