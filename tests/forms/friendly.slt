@@ -919,6 +919,11 @@ SELECT damerau_levenshtein('CA', 'ABC'), hamming('karolin', 'kathrin')
 ----
 2 3
 
+query IIIII
+SELECT levenshtein('kitten', 'sitting'), levenshtein('', 'abc'), levenshtein('abc', ''), levenshtein('naïve', 'naive'), levenshtein('日本語', '日本')
+----
+3 3 3 1 1
+
 query IR
 SELECT mismatches('abc', 'abd'), jaccard('abc', 'abd')
 ----
