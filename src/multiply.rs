@@ -26,7 +26,8 @@ fn times(a: i128, b: i128) -> Result<i128, ArrowError> {
     if a as i32 as i128 == a && b as i32 as i128 == b {
         Ok((a as i64 * b as i64) as i128)
     } else {
-        a.mul_checked(b) // (arrow's own check and error, left operand first)
+        let v = a.mul_checked(b)?; // (arrow's own check and error, left operand first)
+        if v.unsigned_abs() < 10u128.pow(38) { Ok(v) } else { Err(ArrowError::ArithmeticOverflow(crate::checked::TOO_WIDE.into())) }
     }
 }
 

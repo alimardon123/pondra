@@ -281,6 +281,7 @@ numbers_in_turn engine
 numbers_in_order engine
 oom engine
 checked engine
+decimal_sums engine
 undecided engine
 optimize engine
 or_ranges engine

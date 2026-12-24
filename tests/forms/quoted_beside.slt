@@ -84,3 +84,60 @@ SELECT ok = 'perhaps' FROM qt
 statement ok
 DROP TABLE qt
 
+# A quoted number beside a DECIMAL is the number it writes, however few digits the column has after the point: 1.005 is no value of
+# a NUMERIC(8, 2) (the column's scale made it 1.01, a DELETE's too).
+statement ok
+CREATE TABLE qd (id INT, x NUMERIC(8, 2), k NUMERIC(8, 2) PRIMARY KEY)
+
+statement ok
+INSERT INTO qd VALUES (1, 1.00, 1.00), (2, 1.01, 1.01), (3, 2.50, 2.50), (4, NULL, 9)
+
+query IBBBBBBB
+SELECT id, x = '1.005', x <> '1.005', x > '1.005', '1.005' >= x, x = '1.0100', x IS DISTINCT FROM '1.005', x IS NOT DISTINCT FROM ' 1.010 ' FROM qd ORDER BY id
+----
+1 false true false true false true false
+2 false true true false true true true
+3 false true true false false true false
+4 NULL NULL NULL NULL NULL true false
+
+query I
+SELECT id FROM qd WHERE k = '1.005' OR k IN ('1.006', '2.5') OR k BETWEEN '1.004' AND '1.009'
+----
+3
+
+query I
+SELECT id FROM qd WHERE k = '1.005'
+----
+
+query I
+SELECT id FROM qd WHERE k = '1.010'
+----
+2
+
+query ITBBBT
+SELECT id, CASE x WHEN '1.005' THEN 'a' WHEN '1.01' THEN 'b' ELSE 'c' END, greatest(x, '1.005') = 1.005, least(x, 2, '1.005') = 1.005, coalesce(x, '1.005') = 1.005, nullif(x, '1.005')::text FROM qd ORDER BY id
+----
+1 c true false false 1.00
+2 b false true false 1.01
+3 c false true false 2.50
+4 c true true true NULL
+
+query I
+SELECT id FROM qd WHERE k = ANY('{1.005, 2.5}') OR '1.005' = ANY(ARRAY[k]) OR k <> ALL('{1, 1.01, 2.500, 9.001}') ORDER BY id
+----
+3
+4
+
+statement ok
+UPDATE qd SET id = 0 WHERE x = '1.005'
+
+statement ok
+DELETE FROM qd WHERE k = '1.005'
+
+query II
+SELECT count(*), sum(id) FROM qd
+----
+4 10
+
+statement ok
+DROP TABLE qd
