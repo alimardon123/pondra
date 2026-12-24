@@ -68,8 +68,7 @@ pub(crate) type Over<'a> = &'a (dyn Fn(RecordBatch) -> Result<RecordBatch> + Sen
 /// The rows of `table` that meet `checks` as of commit `upto`, for a write to look each up by its key and change it (`txn::change_keys`):
 /// their key's columns and those checked. None: a plan finds them, and more of them than are looked up at once (`batched`).
 pub(crate) async fn keys(lake: &Lake, table: &str, meta: &TableMeta, checks: &[Check], rest: &Rest, upto: u64) -> Result<Option<RecordBatch>> {
-    // (rows that came straight into files since `upto`, or left them, are a later commit's: a plan tells them apart)
-    if !batched(meta, 1) || meta.rows_at > upto || meta.purged() > upto {
+    if !batched(meta, 1) {
         return Ok(None);
     }
     let named = meta.key.iter().map(String::as_str).chain(checks.iter().map(Check::column)).collect();
@@ -92,8 +91,9 @@ impl Look<'_> {
     /// and `enough` of them where any will do. None: a plan finds them (the module's doc).
     async fn found(&self, lake: &Lake, counts: bool, enough: Option<usize>, upto: u64) -> Result<Option<(RecordBatch, usize)>> {
         let Look { table, meta, ref named, checks, most, rest } = *self;
-        // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names)
-        if !self.plain(lake) || meta.files.len() > FILES || upto < meta.tiered || rest.asleep() {
+        // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names, and rows that came
+        // straight into files after `upto`, or left them, are a later commit's: a plan tells them apart)
+        if !self.plain(lake) || meta.files.len() > FILES || upto < meta.tiered || upto < meta.rows_at || upto < meta.purged() || rest.asleep() {
             return Ok(None);
         }
         // (newest first; those older than the last that may hold a value asked for neither hold a row nor hide one)

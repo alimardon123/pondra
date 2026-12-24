@@ -31,7 +31,15 @@ What ADR-118 and ADR-122 leave to one; a SET of a key column; a writer who may n
 
 - One client on a 4-core machine, pgbench's prepared mode, ms a statement (two programs up at once, asked in turns):
 
-NUMBERS
+  | | Before | After |
+  |---|---|---|
+  | `UPDATE lines SET sent = 5 WHERE w = 1 AND d = 3 AND bill = 7`, ten rows by the first part of a key, 300,000 rows | 19.9 | 5.5 |
+  | the same by another column, thirty rows | 19.3 | 6.2 |
+  | `DELETE … WHERE item = 5000`, none found | 12.8 | 0.3 |
+  | an UPDATE of 300 rows, of 900, of 6,000 (the plan's still) | 23.9, 29.1, 45.8 | 23.1, 30.8, 44.6 |
+  | in a transaction: a DELETE by key, then `SELECT o FROM bills WHERE w = 1 AND d = 3 ORDER BY o LIMIT 1` | 2.4 | 1.1 |
+  | `FROM customers c, warehouses w WHERE w.id = 1 AND c.warehouse = w.id AND c.id = 5` | 4.0 | 0.43 |
+  | the same with JOIN, an UPDATE by key | 0.44, 2.0 | 0.45, 2.1 |
 
 - Tests: `a_change_by_another_column_changes_what_the_planned_one_does` (each change's old and new rows against the planned one's, through the log, one file, several and files alone), `a_join_by_key_answers_what_the_plan_answers`,
   `tests/forms/change_by_column.slt`, `tests/forms/comma_joins.slt` (Postgres 16's answers), and 170 seconds a seed of random changes and reads, a third of them in transactions, beside Postgres 16.
