@@ -78,6 +78,9 @@ SELECT count(*) FROM w a WHERE EXISTS (SELECT 1 FROM v WHERE v.i = a.i AND v.k >
 SELECT max((SELECT max(d) FROM v WHERE v.k = w.k)) FROM w WHERE i < 5000
 SELECT date_trunc('hour', t) AS a, count(*), approx_distinct(s), median(d), stddev(m), quantile_cont(d, 0.9) FROM w GROUP BY 1 ORDER BY 1 LIMIT 5
 CREATE OR REPLACE TABLE x1 AS SELECT * FROM w ORDER BY s
+CREATE OR REPLACE TABLE x2 WITH (cluster_by = 'dt, k') AS SELECT * FROM w
+CREATE OR REPLACE TABLE x3 WITH (partition_by = 'h') AS SELECT * FROM w
+SELECT count(*), sum(d) FROM x2 WHERE dt BETWEEN DATE '2021-01-01' AND DATE '2021-01-07'
 COPY v TO '{files}/v.csv'
 COPY w TO '{files}/w.json'
 COPY w TO '{files}/w.parquet'
