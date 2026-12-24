@@ -3645,7 +3645,7 @@ async fn stored_views_body(lake: &Lake, sql: &str, listing: bool, scope: &crate:
     let stored = stored(lake).await?; // (decoded and expanded only when named: every query paid for every view)
     loop {
         let more: Vec<(&String, &bytes::Bytes)> = stored.iter()
-            .filter(|(k, _)| !views.iter().any(|(m, _): &(String, String)| m == &k[2..]) && (listing || crate::text::mentions(&text, &k[2..]))).collect();
+            .filter(|(k, _)| !views.iter().any(|(m, _): &(String, String)| m == &k[2..]) && (listing || crate::text::reads(&text, &k[2..]))).collect();
         if more.is_empty() {
             return Ok(views);
         }

@@ -40,7 +40,8 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, topic: &str, options: &s
     ensure!(options.keys().all(|k| k == "start"), "a view over a topic takes one option: start = 'earliest' | 'latest'");
     let feed = Feed { topic: topic.into(), sql: sql.into(), latest: start == "latest" };
     if let Some(had) = lake.cat.get::<Feed>(&feed_key(name)).await? {
-        ensure!(had == feed, "view {name} already exists, with other SQL or options");
+        let same = crate::headings::same(&had.sql, &feed.sql) && (&had.topic, had.latest) == (&feed.topic, feed.latest);
+        ensure!(same, "view {name} already exists, with other SQL or options");
         return Ok(());
     }
     let offsets = crate::ddl::feed_offsets(lake, name).await?; // (left by another feed of this name: the new one starts over)

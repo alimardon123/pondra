@@ -106,6 +106,7 @@ mod diff_steps;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod expander;
 mod front;
+mod headings;
 use pondra_base::codes;
 use pondra_base::needs;
 mod dialect_fns;
