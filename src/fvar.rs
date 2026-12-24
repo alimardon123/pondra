@@ -10,9 +10,10 @@
 //! scaled by 2⁻⁶⁰⁰, exactly, so their squares don't overflow. An average is the sum over the count, divided in
 //! double-double. Integers of 32 bits or fewer are taken as they are (`with_wholes`), and their sums are integers,
 //! exact and as quick as a plain sum, in the same state columns (`Wholes`). DISTINCT stays DataFusion's own. A window whose
-//! frame's first row moves never takes a value back out of its sums (`Frame`): a large one would leave its rounding behind.
+//! frame's first row moves never takes a value back out of its sums (`Frame`; an average's is `fsum::Frame`): a large one would
+//! leave its rounding behind.
 use crate::fsum::{add, add_partial, error_of};
-use crate::slides::{Halves, Sums};
+use crate::slides::{Halves, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
@@ -296,7 +297,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 }
 
 /// (s + e) / n, in double-double: s / n, and the remainder's part.
-fn quotient(s: f64, e: f64, n: f64) -> f64 {
+pub(crate) fn quotient(s: f64, e: f64, n: f64) -> f64 {
     let q = s / n;
     if !q.is_finite() {
         return q;
@@ -399,7 +400,7 @@ impl Accumulator for One {
     fn size(&self) -> usize { size_of::<Self>() }
 }
 
-impl Sums for Moments {
+impl Tally for Moments {
     type Row = f64;
     fn put(&mut self, x: f64) { Moments::put(self, x, true) }
     fn merge(&mut self, o: &Moments) { Moments::merge(self, o) }

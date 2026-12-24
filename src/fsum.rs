@@ -8,12 +8,15 @@
 //! nodes (short of a sum within about n·2⁻¹⁰⁶ of a rounding tie). An interval's sum is Postgres's
 //! (`interval_math::sum`), refused past its fields where DataFusion's wraps round. Integers, decimals and
 //! `sum(DISTINCT …)` stay DataFusion's own `sum`, a BIGINT's checked (`checked::sum`). A BOOLEAN is taken as 1 or 0, so its
-//! sum is how many are true (`ExactSum::new`).
+//! sum is how many are true (`ExactSum::new`). Over a window's frame whose first row moves, no value is taken back out (`Frame`): an
+//! infinity or a NaN would stay in every later sum.
+use crate::fvar::quotient;
+use crate::slides::{Halves, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float64Type, IntervalUnit};
 use datafusion::common::types::{logical_boolean, logical_int64, NativeType};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::{internal_err, Result, ScalarValue};
 use datafusion::functions_aggregate::sum::Sum;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -135,7 +138,7 @@ impl AggregateUDFImpl for ExactSum {
 
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         match of_intervals(args.is_distinct, args.return_field.data_type()) {
-            _ if float(&args) => Ok(Box::<Exact>::default()),
+            _ if float(&args) => Ok(Box::new(Frame::new(false))),
             Some(intervals) => intervals.accumulator(args), // (it takes values back out)
             None => self.0.create_sliding_accumulator(args),
         }
@@ -156,8 +159,8 @@ impl AggregateUDFImpl for ExactSum {
 /// the adds don't wait on each other one row at a time.
 const LANES: usize = 8;
 
-/// One sum (no GROUP BY, and windows: it can take values back out).
-#[derive(Debug, Default)]
+/// One sum (no GROUP BY, and windows).
+#[derive(Debug, Clone, Copy, Default)]
 struct Exact {
     hi: f64,
     lo: f64,
@@ -165,32 +168,30 @@ struct Exact {
 }
 
 impl Exact {
-    /// Adds `sign` times each value (-1 takes them out, as a window's retract does).
-    fn each(&mut self, values: &ArrayRef, sign: f64) {
+    fn each(&mut self, values: &ArrayRef) {
         let values = values.as_primitive::<Float64Type>();
         if values.null_count() > 0 {
             for v in values.iter().flatten() {
-                add(&mut self.hi, &mut self.lo, sign * v);
-                self.n += sign as i64;
+                self.put(v);
             }
         } else {
-            self.lanes(values.values(), sign);
-            self.n += sign as i64 * values.len() as i64;
+            self.lanes(values.values());
+            self.n += values.len() as i64;
         }
     }
 
     /// The values of a column with no nulls, added in `LANES` lanes and then folded into the sum.
-    fn lanes(&mut self, values: &[f64], sign: f64) {
+    fn lanes(&mut self, values: &[f64]) {
         let (mut hi, mut lo) = ([0.0; LANES], [0.0; LANES]);
         let chunks = values.chunks_exact(LANES);
         let rest = chunks.remainder();
         for chunk in chunks {
             for ((h, l), &v) in hi.iter_mut().zip(lo.iter_mut()).zip(chunk) {
-                add(h, l, sign * v);
+                add(h, l, v);
             }
         }
         for &v in rest {
-            add(&mut hi[0], &mut lo[0], sign * v);
+            add(&mut hi[0], &mut lo[0], v);
         }
         let (hi0, lo0) = (self.hi, self.lo);
         if hi.iter().all(|h| h.is_finite()) {
@@ -205,23 +206,16 @@ impl Exact {
         // (a lane, or the lanes' fold, went past f64's range where adding in order may not: lanes of 1e308 and -1e308 each
         // twice, or lanes of 1e308, 1e308 and -1e308 whose values in order meet the -1e308 first. The values again, in order)
         for &v in values {
-            add(&mut self.hi, &mut self.lo, sign * v);
+            add(&mut self.hi, &mut self.lo, v);
         }
     }
 }
 
 impl Accumulator for Exact {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.each(&values[0], 1.0);
+        self.each(&values[0]);
         Ok(())
     }
-
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.each(&values[0], -1.0);
-        Ok(())
-    }
-
-    fn supports_retract_batch(&self) -> bool { true }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         let (hi, lo) = (states[0].as_primitive::<Float64Type>(), states[1].as_primitive::<Float64Type>());
@@ -241,6 +235,52 @@ impl Accumulator for Exact {
     }
 
     fn size(&self) -> usize { size_of::<Self>() }
+}
+
+impl Tally for Exact {
+    type Row = f64;
+
+    fn put(&mut self, v: f64) {
+        add(&mut self.hi, &mut self.lo, v);
+        self.n += 1;
+    }
+
+    fn merge(&mut self, o: &Exact) {
+        add_partial(&mut self.hi, &mut self.lo, o.hi, o.lo);
+        self.n += o.n;
+    }
+}
+
+/// The sum, or the average (`mean`), of DOUBLEs over a frame whose first row moves (`Halves`).
+#[derive(Debug)]
+pub(crate) struct Frame {
+    mean: bool,
+    rows: Halves<Exact>,
+}
+
+impl Frame {
+    pub(crate) fn new(mean: bool) -> Frame { Frame { mean, rows: Halves::default() } }
+}
+
+impl Accumulator for Frame {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for v in values[0].as_primitive::<Float64Type>() {
+            self.rows.put(v);
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.rows.leave(values[0].len()) }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let Exact { hi, lo, n } = self.rows.all();
+        Ok(ScalarValue::Float64((n > 0).then(|| if self.mean { quotient(hi, error_of(hi, lo), n as f64) } else { total(hi, lo) })))
+    }
+
+    fn supports_retract_batch(&self) -> bool { true }
+    fn size(&self) -> usize { size_of::<Self>() + self.rows.size() }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
+    fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
 }
 
 /// A sum per group (GROUP BY).
@@ -423,21 +463,33 @@ mod tests {
         assert_eq!(exact_sum(&[1e16, 1.0, -1e16].repeat(100)), Some(100.0));
     }
 
+    /// A frame's sum and average are its own values' alone: what left it, a large value, an infinity, a NaN, leaves nothing behind.
     #[test]
-    fn retract_takes_values_out() {
-        let a = [1.5, 2.25, -0.75];
-        let b = [0.1, 0.2, 0.3];
-
-        let mut acc = Exact::default();
-        acc.update_batch(&[array(&a)]).unwrap();
-        acc.retract_batch(&[array(&a)]).unwrap();
-        assert_eq!(acc.evaluate().unwrap(), ScalarValue::Float64(None), "a frame emptied by retract is NULL");
-
-        let mut acc = Exact::default();
-        acc.update_batch(&[array(&[a, b].concat())]).unwrap();
-        acc.retract_batch(&[array(&a)]).unwrap();
-        let ScalarValue::Float64(Some(sum)) = acc.evaluate().unwrap() else { panic!("expected a sum") };
-        assert!(same(sum, fsum(&b)), "{sum:?} is not the sum of b, {:?}", fsum(&b));
+    fn a_frame_keeps_nothing_of_what_left() {
+        let mut values = random_values(600, 11);
+        (values[50], values[51], values[120], values[200], values[201], values[300]) = (1e300, -1e300, INF, INF, -INF, f64::NAN);
+        let at = |i: usize| array(&values[i..i + 1]);
+        for width in [1, 2, 7, 100] {
+            let (mut sum, mut mean) = (Frame::new(false), Frame::new(true));
+            for to in 0..values.len() {
+                for frame in [&mut sum, &mut mean] {
+                    if to >= width {
+                        frame.retract_batch(&[at(to - width)]).unwrap();
+                    }
+                    frame.update_batch(&[at(to)]).unwrap();
+                }
+                let own = &values[(to + 1).saturating_sub(width)..=to];
+                let want = if own.iter().all(|v| v.is_finite()) { fsum(own) } else { own.iter().sum() };
+                let ScalarValue::Float64(Some(got)) = sum.evaluate().unwrap() else { panic!("a sum") };
+                assert!(same(got, want) || (got - want).abs() < 1e-8, "{width} rows at {to}: {got:?}, {want:?}");
+                let ScalarValue::Float64(Some(got)) = mean.evaluate().unwrap() else { panic!("an average") };
+                assert!((got - want / own.len() as f64).abs() <= want.abs() * 1e-15 || !want.is_finite() && !got.is_finite(), "{width} rows at {to}: {got:?}");
+            }
+        }
+        let mut emptied = Frame::new(false);
+        emptied.update_batch(&[at(0)]).unwrap();
+        emptied.retract_batch(&[at(0)]).unwrap();
+        assert_eq!(emptied.evaluate().unwrap(), ScalarValue::Float64(None));
     }
 
     #[test]

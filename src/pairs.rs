@@ -2,7 +2,7 @@
 //! DataFusion takes a row back out of rounded sums there: what a large value left behind stayed in every later answer, a correlation
 //! of 2 or NaN. Here nothing is taken back (`slides::Halves`), and the answers are Postgres's at every edge: 1 for the `regr_r2` of a
 //! `y` that is one value, NaN for the `corr` of values with a NaN.
-use crate::slides::{Halves, Sums};
+use crate::slides::{Halves, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::datatypes::Float64Type;
 use datafusion::common::{internal_err, Result, ScalarValue};
@@ -20,10 +20,12 @@ pub(crate) struct Pairs {
     xy: f64,
 }
 
-impl Sums for Pairs {
+impl Tally for Pairs {
     type Row = (f64, f64);
 
     fn put(&mut self, (y, x): (f64, f64)) {
+        // (an infinity has no distance from an average: NaN in every sum it is part of)
+        let [y, x] = [y, x].map(|v| if v.is_finite() { v } else { f64::NAN });
         self.n += 1.0;
         let (dx, dy) = (x - self.x, y - self.y);
         self.x += dx / self.n;
@@ -86,7 +88,7 @@ impl Of {
         let slope = || (p.xx != 0.0).then(|| p.xy / p.xx);
         match self {
             _ if p.n == 0.0 => None,
-            Of::Corr => (p.xx != 0.0 && p.yy != 0.0).then(|| p.xy / p.xx.sqrt() / p.yy.sqrt()),
+            Of::Corr => (p.xx != 0.0 && p.yy != 0.0).then(|| (p.xy / p.xx.sqrt() / p.yy.sqrt()).clamp(-1.0, 1.0)),
             Of::CovarSamp => (p.n > 1.0).then(|| p.xy / (p.n - 1.0)),
             Of::CovarPop => Some(p.xy / p.n),
             Of::Slope => slope(),

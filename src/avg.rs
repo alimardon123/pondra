@@ -410,9 +410,8 @@ impl AggregateUDFImpl for RoundedAvg {
         }
     }
 
-    // (a frame that slides takes values back out: over DOUBLE DataFusion's, in its ORDER BY's order)
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        if crate::fvar::steady(&args) { crate::fvar::as_double(args, |a| self.0.accumulator(a)) } else { self.accumulator(args) }
+        if crate::fvar::steady(&args) { crate::fvar::as_double(args, |_| Ok(Box::new(crate::fsum::Frame::new(true)))) } else { self.accumulator(args) }
     }
 
     // The rest as DataFusion's `avg`.

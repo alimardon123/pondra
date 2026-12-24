@@ -6,8 +6,8 @@
 //! `Folded` keeps the frame in two halves. The later rows are folded into one state as they arrive. When the first half runs out,
 //! the rows of the second become it: they are folded from the last to the first, and a state is kept at a row in every so many, over
 //! that row and all after it. So a row leaves by moving one number, and an answer folds the few rows before the next state kept, that
-//! state, and the later rows' own: each row is folded a few times, however long the frame is. The states are merged in the rows'
-//! order, which string_agg and any_value go by.
+//! state, and the later rows' own, however long the frame is. The states are merged in the rows' order, which string_agg and any_value
+//! go by.
 use crate::pairs;
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::concat;
@@ -162,8 +162,8 @@ struct Folded {
     state: Option<Vec<ArrayRef>>,
 }
 
-/// The first half has a state kept at one row in this many, or in as many as the state has bytes for each `ROOM`: what is kept is
-/// never more than `ROOM` bytes a row, however much an aggregate's state holds.
+/// The first half has a state kept at one row in this many, or in as many as the state after it has bytes for each `ROOM`: about `ROOM`
+/// bytes a row, however much an aggregate's state holds.
 const APART: usize = 64;
 const ROOM: usize = 64;
 
@@ -236,7 +236,7 @@ impl Accumulator for Folded {
 }
 
 /// Sums over some rows that can be joined to those over others.
-pub(crate) trait Sums: Copy + Default {
+pub(crate) trait Tally: Copy + Default {
     type Row: Copy;
     fn put(&mut self, row: Self::Row);
     fn merge(&mut self, others: &Self);
@@ -246,13 +246,13 @@ pub(crate) trait Sums: Copy + Default {
 /// arrive. When the first half runs out, the later rows become it, each one's sums taken with all that come after it: so a row leaves
 /// by dropping its own, and nothing is taken back out of a rounded sum.
 #[derive(Debug, Default)]
-pub(crate) struct Halves<S: Sums> {
+pub(crate) struct Halves<S: Tally> {
     first: Vec<S>, // the least row last
     later: Vec<Option<S::Row>>,
     sums: S, // over `later`
 }
 
-impl<S: Sums> Halves<S> {
+impl<S: Tally> Halves<S> {
     /// The next row of the frame: None adds nothing, and leaves in its turn.
     pub(crate) fn put(&mut self, row: Option<S::Row>) {
         self.later.push(row);
