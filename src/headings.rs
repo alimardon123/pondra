@@ -233,10 +233,14 @@ fn heading(item: &SelectItem) -> Heading {
     }
 }
 
-/// Is `e` DuckDB's `COLUMNS(…)`, or an expression over one: as many columns as it finds.
+/// The function that a front's text writes for another language's generator (Spark's `explode`, `sparksql/generate.rs`), which a
+/// later pass writes as its columns, each with its name (`col`; `pos`, `col`).
+pub(crate) const GENERATOR: &str = "spark_generator";
+
+/// Is `e` a generator, or DuckDB's `COLUMNS(…)`, or an expression over one: as many columns as it finds.
 fn of_columns(e: &Expr) -> bool {
     crate::walk::visit_expressions(e, |e| match e {
-        Expr::Function(f) if called(f, "columns") => ControlFlow::Break(()),
+        Expr::Function(f) if called(f, "columns") || called(f, GENERATOR) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     }).is_break()
 }
@@ -291,6 +295,7 @@ mod tests {
             // (as the plan names them: sides put together by name, columns found by COLUMNS, no list, lists that don't fit)
             ("SELECT 1 UNION ALL BY NAME SELECT 2", &["Int64(1)"], &["Int64(1)"]),
             ("SELECT max(COLUMNS(*)) FROM t", &["a", "b"], &["a", "b"]),
+            ("SELECT a + 1, spark_generator('explode', make_array(), l) FROM t", &["t.a + Int64(1)", "col"], &["a + 1", "col"]),
             ("VALUES (1)", &["column1"], &["column1"]),
             ("SELECT 1 + 1", &["one", "two"], &["one", "two"]),
             ("SELECT *, 1 + 1, * FROM t", &["a", "Int64(1) + Int64(1)", "a_1"], &["a", "Int64(1) + Int64(1)", "a_1"]),
@@ -315,6 +320,7 @@ mod tests {
             ("CREATE MATERIALIZED VIEW m AS SELECT upper('a\"b')", "CREATE MATERIALIZED VIEW m AS SELECT upper('a\"b') AS \"upper('a\"\"b')\""),
             // (as they are: names of its own, a column's, a struct's fields, no query)
             ("CREATE VIEW m (x) AS SELECT a + 1 FROM t", "CREATE VIEW m (x) AS SELECT a + 1 FROM t"),
+            ("CREATE TABLE m AS SELECT spark_generator('explode', make_array(), l) FROM t", "CREATE TABLE m AS SELECT spark_generator('explode', make_array(), l) FROM t"),
             ("CREATE VIEW m AS SELECT t.user FROM t", "CREATE VIEW m AS SELECT t.user FROM t"),
             ("CREATE TABLE m AS SELECT unnest(s), * FROM t", "CREATE TABLE m AS SELECT unnest(s), * FROM t"),
             ("CREATE TABLE m (a INT)", "CREATE TABLE m (a INT)"),
