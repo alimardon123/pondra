@@ -12074,6 +12074,40 @@ mod tests {
         .await
     }
 
+    /// A session view's run far behind goes in steps, each decided up to a time, and gives the sessions one whole run does: those that lie
+    /// across a cut, and those of a key seen first in a later step.
+    #[tokio::test]
+    async fn a_session_views_run_in_steps_gives_what_one_run_does() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let made = "SELECT k, sum(v) AS s, count(*) AS n FROM t GROUP BY k, SESSION(ts, INTERVAL '10 seconds') EMIT FINAL";
+            for sql in [
+                "CREATE TABLE t (k BIGINT, wide VARCHAR, v BIGINT, ts TIMESTAMP)".to_string(),
+                format!("CREATE MATERIALIZED VIEW whole AS {made}"),
+                format!("CREATE MATERIALIZED VIEW steps AS {made}"),
+                "INSERT INTO t SELECT i * 7919 % 23, 'w' || i, i, TIMESTAMP '2026-12-24 10:00:00' + (i + i * i % 5) * INTERVAL '1 second' FROM generate_series(1, 3000) g(i)".into(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let wm: i64 = run_sql(&app, &node, "SELECT epoch_us(max(ts)) FROM t").await.unwrap().parse().unwrap();
+            let mut took = vec![];
+            for (view, most) in [("whole", u64::MAX), ("steps", 100)] {
+                let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == view).unwrap().1;
+                let (before, s) = (app.lake.visible(), v.sessions.clone().unwrap());
+                let (n, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, 0, most).await.unwrap();
+                assert!(n > 300 && reach < wm, "{n} sessions of {view}");
+                took.push(app.lake.visible() - before);
+            }
+            assert!(took[0] == 1 && took[1] >= 20, "commits: {took:?}");
+            let all = async |view: &str| run_sql(&app, &node, &format!("SELECT string_agg(concat_ws(' ', k, s, n), ',' ORDER BY k, s) FROM {view}")).await.unwrap();
+            assert_eq!(all("steps").await, all("whole").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// J8 piece 2 (P0, kept by key from P7 on): a GROUP BY over joins that moves at ticks, kept by key, misses no step.
     /// Step i reads the tables before i as they are now, table i as its change, and those after i as they were at
     /// the last tick, exactly (`query::session_as_of`). Range 1 pins each: rows that meet only now ('g': c0 and its
