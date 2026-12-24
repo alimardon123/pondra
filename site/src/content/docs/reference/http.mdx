@@ -572,5 +572,6 @@ every node can read a newer format.
 
 <Aside type="caution">
 A request body is limited to 1 GiB. The body of an append or an insert must fit in memory on
-the node that takes it, so send big loads in batches.
+the node that takes it, so send big loads in batches. A compressed Arrow body that would unpack to more
+than the node's memory for queries is refused with 413.
 </Aside>
