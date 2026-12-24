@@ -2487,7 +2487,7 @@ def memory():
         said = subprocess.run([BIN, "--version"], env={**os.environ, "_RJEM_MALLOC_CONF": "stats_print:true"}, capture_output=True, text=True, timeout=60)
         checks['jemalloc keeps its pages off huge pages (opt.thp "never"), whatever the system does'] = 'opt.thp: "never"' in said.stdout + said.stderr
         arenas = re.search(r"opt\.narenas: (\d+)", said.stdout + said.stderr)
-        checks[f"jemalloc keeps an arena a core ({cores})"] = bool(arenas) and int(arenas[1]) == cores
+        checks[f"jemalloc keeps an arena for two cores ({cores} here)"] = bool(arenas) and int(arenas[1]) == (cores + 1) // 2
     for name, good in checks.items():
         print(f"memory: {name}: {'OK' if good else 'FAIL'}")
     print(f"memory: {commits} commits ({rate:.0f} a second), {most} threads at most ({allowed} allowed) and {most_queries} of the queries' runtime ({pool} allowed), own memory {early:.0f} MB early, {late:.0f} MB in the last minute; samples {[round(m) for _, (m, _) in samples]}")

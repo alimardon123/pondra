@@ -79,7 +79,7 @@ pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, or
 
 /// The log's bytes `tail_stream` reads ahead of the rows it gives, about; and the most it reads in one request: a million line
 /// items are 45 MB of a segment, and a fold of them held two such.
-const READ_AHEAD: u64 = 32 << 20;
+const READ_AHEAD: u64 = 16 << 20;
 const ONE_READ: u64 = if cfg!(test) { 256 << 10 } else { 8 << 20 };
 
 /// The rows of a batch `tail_stream` makes of small commits' ones.

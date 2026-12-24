@@ -2321,22 +2321,57 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
     Ok(StreamReader::try_new(ipc, None)?.collect::<Result<_, _>>()?)
 }
 
-/// The batches of an Arrow IPC stream a program sent, and their schema. What isn't compressed stays where it is, in `ipc`:
-/// a reader copies each message out first, 150 MB more for a million line items while the body is held beside them.
-pub fn decode_sent(ipc: &Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let in_place = || -> Result<_> {
-        let (mut rest, mut decoder, mut batches) = (Buffer::from(ipc.clone()), StreamDecoder::new(), vec![]);
-        while let Some(b) = decoder.decode(&mut rest)? {
-            batches.push(b);
+/// The batches of an Arrow IPC stream that a program sends, each read when its last byte is here. So a load's body is held once,
+/// as its rows: read whole first, it was held as it had arrived and joined, 330 MB for a million line items, before its rows were.
+#[derive(Default)]
+pub struct SentReader {
+    stream: StreamDecoder,
+    batches: Vec<RecordBatch>,
+}
+
+impl SentReader {
+    pub fn push(&mut self, piece: Bytes) -> Result<()> {
+        let mut piece = Buffer::from(piece);
+        while let Some(b) = self.stream.decode(&mut piece)? {
+            self.take(b)?;
         }
-        decoder.finish()?;
-        Ok((decoder.schema().context("a stream with no schema")?, batches))
-    };
-    // (a stream with no end mark, whose last batch has no bytes of its own, reads as cut short there: the reader has the say)
-    in_place().or_else(|_| {
-        let stream = StreamReader::try_new(&ipc[..], None)?;
-        Ok((stream.schema(), stream.collect::<Result<_, _>>()?))
-    })
+        Ok(())
+    }
+
+    /// (the one before it apart by now: a body of one batch is copied nowhere)
+    fn take(&mut self, b: RecordBatch) -> Result<()> {
+        if let Some(last) = self.batches.last_mut() {
+            *last = apart(last)?;
+        }
+        self.batches.push(b);
+        Ok(())
+    }
+
+    /// The stream's schema and its batches. Refuses one cut short.
+    pub fn end(mut self) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        if self.stream.finish().is_err() {
+            // (a stream with no end mark, whose last batch has no bytes of its own, waits for the next message's: the mark's, which
+            // it must leave as they are)
+            let mut mark = Buffer::from([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+            match self.stream.decode(&mut mark)? {
+                Some(b) if mark.len() == 8 => self.take(b)?,
+                Some(_) => anyhow::bail!("the stream is cut short"),
+                None => self.stream.finish()?,
+            }
+        }
+        Ok((self.stream.schema().context("a stream with no schema")?, self.batches))
+    }
+}
+
+/// `b` with each column in memory of its own, where a batch of megabytes has them in one piece, its message: so whoever is done
+/// with a column gives its memory back.
+fn apart(b: &RecordBatch) -> Result<RecordBatch> {
+    let own = b.columns().iter().map(|c| c.to_data().get_slice_memory_size()).sum::<Result<usize, _>>()?;
+    if own < 1 << 20 || b.columns().iter().map(|c| c.get_buffer_memory_size()).sum::<usize>() <= 2 * own {
+        return Ok(b.clone());
+    }
+    let columns = b.columns().iter().map(|c| datafusion::arrow::compute::concat(&[&**c, &*c.slice(0, 0)])).collect::<Result<_, _>>()?;
+    Ok(RecordBatch::try_new(b.schema(), columns)?)
 }
 
 /// The batches of one part of a segment (`pack_with`: one batch, `sys::compact`ed, maybe in row slices), as they were
@@ -2799,33 +2834,38 @@ mod tests {
         }
     }
 
+    /// A stream a program sends gives its batches whatever pieces it comes in, compressed or not, with an end mark or without; its
+    /// big batches' columns lie apart, but the last's; one cut short, or with bytes after its end, is refused.
     #[test]
-    fn a_sent_stream_is_read_where_it_lies() {
-        use datafusion::arrow::array::{ArrayRef, Int64Array, NullArray, StringArray};
-        use datafusion::arrow::ipc::writer::StreamWriter;
-        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..5000));
-        let names: ArrayRef = Arc::new(StringArray::from_iter_values((0..5000).map(|i| format!("name {i}"))));
-        let b = RecordBatch::try_from_iter([("id", ids), ("name", names)]).unwrap();
-        let written = |b: &RecordBatch, how: IpcWriteOptions| {
-            let mut w = StreamWriter::try_new_with_options(vec![], &b.schema(), how).unwrap();
-            w.write(b).unwrap();
-            w.write(&b.slice(0, 3)).unwrap();
-            w.into_inner().unwrap()
+    fn a_sent_stream_is_read_as_it_comes() {
+        use datafusion::arrow::array::NullArray;
+        let read = |sent: &Bytes, piece: usize| {
+            let mut r = SentReader::default();
+            (0..sent.len()).step_by(piece).try_for_each(|at| r.push(sent.slice(at..sent.len().min(at + piece))))?;
+            r.end()
         };
-        let sent = Bytes::from(written(&b, IpcWriteOptions::default()));
-        let (schema, read) = decode_sent(&sent).unwrap();
-        assert_eq!((&schema, &read), (&b.schema(), &vec![b.clone(), b.slice(0, 3)]));
-        let text = read[0].column(1).to_data().buffers()[1].as_ptr();
-        assert!(sent.as_ptr_range().contains(&text), "the column's text is the body's own, not a copy");
-        // (compressed, as a client may send it; and with no end mark, a last batch of no bytes among them)
-        let packed = Bytes::from(written(&b, IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD)).unwrap()));
-        assert_eq!(decode_sent(&packed).unwrap().1, read);
-        let nulls = RecordBatch::try_from_iter([("n", Arc::new(NullArray::new(7)) as ArrayRef)]).unwrap();
-        for b in [&b, &nulls] {
-            let whole = written(b, IpcWriteOptions::default());
-            let open = Bytes::copy_from_slice(&whole[..whole.len() - 8]);
-            assert_eq!(decode_sent(&open).unwrap(), (b.schema(), vec![b.clone(), b.slice(0, 3)]), "no end mark");
-            assert!(decode_sent(&open.slice(..open.len() / 2)).is_err() || b.num_columns() == 1, "cut short");
+        let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..90_000));
+        let names: ArrayRef = Arc::new(StringArray::from_iter((0..90_000).map(|i| (i % 7 > 0).then(|| format!("name {i}")))));
+        let b = RecordBatch::try_from_iter([("id", ids.clone()), ("name", names), ("again", ids)]).unwrap();
+        let nulls = RecordBatch::try_from_iter([("n", Arc::new(NullArray::new(90_000)) as ArrayRef)]).unwrap();
+        let packed = || IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD)).unwrap();
+        for (b, how) in [(&b, IpcWriteOptions::default()), (&b, packed()), (&nulls, IpcWriteOptions::default())] {
+            let mut w = StreamWriter::try_new_with_options(vec![], &b.schema(), how).unwrap();
+            let batches = vec![b.clone(), b.slice(5, 80_000), b.slice(0, 3)];
+            batches.iter().for_each(|b| w.write(b).unwrap());
+            let sent = Bytes::from(w.into_inner().unwrap());
+            for piece in [sent.len(), 400_000, 4_093, 61].into_iter().filter(|&p| p > 100 || sent.len() < 100_000) {
+                let (schema, got) = read(&sent, piece).unwrap();
+                assert_eq!((&schema, &got), (&b.schema(), &batches), "in pieces of {piece}");
+                for b in &got[..2] {
+                    assert!(b.columns().iter().map(|c| c.get_buffer_memory_size()).sum::<usize>() < 8 << 20, "a big batch's columns each hold their own");
+                }
+                assert_eq!(read(&sent.slice(..sent.len() - 8), piece).unwrap().1, batches, "no end mark");
+                for cut in [1, 4, 7, 9, 12, 16, sent.len() / 2] {
+                    assert!(read(&sent.slice(..sent.len() - cut), piece).is_err(), "cut short by {cut}, in pieces of {piece}");
+                }
+            }
+            assert!(read(&Bytes::from([&sent[..], &sent[..]].concat()), 4_096).is_err(), "another stream after it: not left out unsaid");
         }
     }
 

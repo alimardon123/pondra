@@ -4513,8 +4513,10 @@ async fn read_by(lake: &Lake, v: &View, planned: Option<&LogicalPlan>, scope: &c
             }
             false
         });
-        let fields = columns.iter().filter_map(|c| files.fields().find(meta.stored(c)?).map(|(_, f)| f.clone())).collect();
-        read.insert(meta.folder(&t).to_string(), fields);
+        // (a keyed table's newest rows are found by its key and its delete markers, whatever a query asks of it: `query::newest_frame`)
+        let by = meta.key.iter().map(String::as_str).chain(["_deleted"]).filter(|_| !meta.key.is_empty());
+        let stored: std::collections::BTreeSet<&str> = columns.iter().filter_map(|c| meta.stored(c)).chain(by).collect();
+        read.insert(meta.folder(&t).to_string(), stored.into_iter().filter_map(|c| files.fields().find(c).map(|(_, f)| f.clone())).collect());
     }
     Ok(read)
 }
