@@ -68,11 +68,14 @@ impl AggregateUDFImpl for Paired {
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
 }
 
-/// Over some pairs: how many they are, the averages of `x` and `y`, and the sums of the squares and of the product of their distances
-/// from those. (Welford's updates: a column of one value has 0 for its squares, exactly.)
+/// Over some pairs: how many they are, the first of them (`x0`, `y0`), the averages of `x` and `y` past it, and the sums of the squares
+/// and of the product of their distances from the averages. (Welford's updates: a column of one value has 0 for its squares, exactly.
+/// An average of times in seconds since 1970 is rounded in its 7th decimal; past the first of them it is not.)
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Pairs {
     n: f64,
+    x0: f64,
+    y0: f64,
     x: f64,
     y: f64,
     xx: f64,
@@ -81,7 +84,16 @@ pub(crate) struct Pairs {
 }
 
 /// The sums as a state's columns.
-const PARTS: [(&str, fn(&mut Pairs) -> &mut f64); 6] = [("n", |p| &mut p.n), ("x", |p| &mut p.x), ("y", |p| &mut p.y), ("xx", |p| &mut p.xx), ("yy", |p| &mut p.yy), ("xy", |p| &mut p.xy)];
+const PARTS: [(&str, fn(&mut Pairs) -> &mut f64); 8] = [
+    ("n", |p| &mut p.n),
+    ("x0", |p| &mut p.x0),
+    ("y0", |p| &mut p.y0),
+    ("x", |p| &mut p.x),
+    ("y", |p| &mut p.y),
+    ("xx", |p| &mut p.xx),
+    ("yy", |p| &mut p.yy),
+    ("xy", |p| &mut p.xy),
+];
 
 impl Pairs {
     /// The states of some groups, a column for each part.
@@ -110,6 +122,10 @@ impl Tally for Pairs {
     fn put(&mut self, (y, x): (f64, f64)) {
         // (an infinity has no distance from an average: NaN in every sum it is part of)
         let [y, x] = [y, x].map(|v| if v.is_finite() { v } else { f64::NAN });
+        if self.n == 0.0 {
+            (self.x0, self.y0) = (x, y);
+        }
+        let (x, y) = (x - self.x0, y - self.y0);
         self.n += 1.0;
         let (dx, dy) = (x - self.x, y - self.y);
         self.x += dx / self.n;
@@ -127,7 +143,7 @@ impl Tally for Pairs {
             return;
         }
         let n = self.n + o.n;
-        let (dx, dy, w) = (o.x - self.x, o.y - self.y, self.n * o.n / n);
+        let (dx, dy, w) = (o.x0 - self.x0 + (o.x - self.x), o.y0 - self.y0 + (o.y - self.y), self.n * o.n / n);
         self.xx += o.xx + dx * dx * w;
         self.yy += o.yy + dy * dy * w;
         self.xy += o.xy + dx * dy * w;
@@ -160,7 +176,7 @@ impl Of {
             Of::CovarSamp => (p.n > 1.0).then(|| p.xy / (p.n - 1.0)),
             Of::CovarPop => Some(p.xy / p.n),
             Of::Slope => slope(),
-            Of::Intercept => slope().map(|slope| p.y - slope * p.x),
+            Of::Intercept => slope().map(|slope| p.y0 + p.y - slope * (p.x0 + p.x)),
             Of::R2 if p.xx == 0.0 => None,
             Of::R2 if p.yy == 0.0 => Some(1.0),
             Of::R2 => Some((p.xy / p.xx) * (p.xy / p.yy)),
@@ -317,7 +333,7 @@ mod tests {
                 let rest = if rest.contains("ROWS") { format!("{rest} OFFSET 5") } else { rest.to_string() };
                 let (near, far) = (column(format!("SELECT {f}(y, x::DOUBLE) {rest}")).await, column(format!("SELECT {f}(y, x::DOUBLE + 1.7e9) {rest}")).await);
                 assert!(!near.is_empty() && near.len() == far.len());
-                let off = near.iter().zip(&far).find(|(a, b)| (**a - **b).abs() > 1e-9 * (1.0 + a.abs()));
+                let off = near.iter().zip(&far).find(|(a, b)| (**a - **b).abs() > 1e-12 * (1.0 + a.abs()));
                 assert!(off.is_none(), "{f}(y, x) {rest}: {off:?}");
             }
         }

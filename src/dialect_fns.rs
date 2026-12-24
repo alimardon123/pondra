@@ -1451,6 +1451,30 @@ mod duck {
                 Which::KurtosisPop => "kurtosis_pop",
             }
         }
+
+        /// DuckDB's answer: NULL where DuckDB's is (too few values, or no spread), and refused where it isn't finite.
+        fn answer(self, p: Powers) -> Result<Option<f64>> {
+            let n = p.n;
+            // (the sample's skewness needs three values and its kurtosis four; the population's answers from two, as DuckDB's does)
+            let least = match self {
+                Which::Skewness => 3.0,
+                Which::Kurtosis => 4.0,
+                Which::KurtosisPop => 1.0,
+            };
+            if n < least || p.m2 == 0.0 {
+                return Ok(None);
+            }
+            let (m2, m3, m4) = (p.m2 / n, p.m3 / n, p.m4 / n);
+            let answer = match self {
+                Which::Skewness => (n * (n - 1.0)).sqrt() / (n - 2.0) * m3 / (m2 * m2.sqrt()),
+                Which::Kurtosis => (n - 1.0) * ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0)),
+                Which::KurtosisPop => m4 / (m2 * m2) - 3.0,
+            };
+            if !answer.is_finite() {
+                return Err(crate::codes::for_datafusion(crate::codes::coded("22003", format!("{} is out of range", self.name()))));
+            }
+            Ok(Some(answer))
+        }
     }
 
     /// DuckDB's `skewness(x)`, `kurtosis(x)` and `kurtosis_pop(x)`, as DuckDB 2.0 answers them
@@ -1476,38 +1500,14 @@ mod duck {
         fn return_type(&self, _: &[DataType]) -> Result<DataType> { Ok(DataType::Float64) }
         fn accumulator(&self, _: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
             Ok(crate::powers::accumulator(match self.which {
-                Which::Skewness => |p| moment(p, Which::Skewness),
-                Which::Kurtosis => |p| moment(p, Which::Kurtosis),
-                Which::KurtosisPop => |p| moment(p, Which::KurtosisPop),
+                Which::Skewness => |p| Which::Skewness.answer(p),
+                Which::Kurtosis => |p| Which::Kurtosis.answer(p),
+                Which::KurtosisPop => |p| Which::KurtosisPop.answer(p),
             }))
         }
         fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
             Ok(crate::powers::state_fields(&args))
         }
-    }
-
-    /// DuckDB's answer for `which`: NULL where DuckDB's is (too few values, or no spread), and refused where it isn't finite.
-    fn moment(p: Powers, which: Which) -> Result<Option<f64>> {
-        let n = p.n;
-        // (the sample's skewness needs three values and its kurtosis four; the population's answers from two, as DuckDB's does)
-        let least = match which {
-            Which::Skewness => 3.0,
-            Which::Kurtosis => 4.0,
-            Which::KurtosisPop => 1.0,
-        };
-        if n < least || p.m2 == 0.0 {
-            return Ok(None);
-        }
-        let (m2, m3, m4) = (p.m2 / n, p.m3 / n, p.m4 / n);
-        let answer = match which {
-            Which::Skewness => (n * (n - 1.0)).sqrt() / (n - 2.0) * m3 / (m2 * m2.sqrt()),
-            Which::Kurtosis => (n - 1.0) * ((n + 1.0) * m4 / (m2 * m2) - 3.0 * (n - 1.0)) / ((n - 2.0) * (n - 3.0)),
-            Which::KurtosisPop => m4 / (m2 * m2) - 3.0,
-        };
-        if !answer.is_finite() {
-            return Err(crate::codes::for_datafusion(crate::codes::coded("22003", format!("{} is out of range", which.name()))));
-        }
-        Ok(Some(answer))
     }
 
     /// DuckDB's `entropy(x)`: the base-2 entropy of x's values, the sum of `(c/n) * log2(n/c)` over the distinct values,
