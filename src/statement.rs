@@ -760,11 +760,11 @@ pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMa
         if crate::txn::gate(lake, sql).is_err() {
             return Ok(None);
         }
-        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys)| Lookup { point, by: By::Txn(keys) }).filter(|l| l.uncut(scope)));
+        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys)| Lookup { point, by: By::Txn(keys) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
     }
     let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
     let Some(keys) = point.keys(params) else { return Ok(None) };
-    Ok(Some(Lookup { point, by: By::Lake(keys.into_iter().map(|k| k.value).collect()) }).filter(|l| l.uncut(scope)))
+    Ok(Some(Lookup { point, by: By::Lake(keys.into_iter().map(|k| k.value).collect()) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)))
 }
 
 /// A key lookup phase 0 recognized (`lookup`).
@@ -792,12 +792,16 @@ impl Lookup {
     }
 
     /// Does `MAX_ROWS` leave its answer whole? One row always; several where `scope` has none (SQL's answer is cut).
-    fn uncut(&self, scope: &crate::rights::Scope) -> bool {
-        let keys = match &self.by {
+    fn uncut(&self, scope: &crate::rights::Scope) -> bool { self.keys() <= 1 || scope.max_rows().is_none() }
+
+    /// Is it a list that a plan answers sooner (`serve::planned_sooner`)?
+    fn planned_sooner(&self, lake: &crate::store::Lake) -> bool { crate::serve::planned_sooner(lake, &self.point.meta, self.keys()) }
+
+    fn keys(&self) -> usize {
+        match &self.by {
             By::Lake(keys) => keys.len(),
             By::Txn(keys) => keys.len(),
-        };
-        keys <= 1 || scope.max_rows().is_none()
+        }
     }
 }
 
