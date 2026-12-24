@@ -69,6 +69,7 @@ use pondra_base::ext_spec;
 mod table_formats;
 use pondra_catalog::column_types;
 // How SQL reaches a column type whose storage isn't its text: the engine's planners over the catalog's `column_types`.
+mod collations; // (COLLATE: taken where it is the order text has, else noticed or refused)
 mod column_sql;
 use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
