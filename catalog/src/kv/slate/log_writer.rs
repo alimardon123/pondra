@@ -62,12 +62,12 @@ async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
             // (no commit after the mark: the seed is the mark's own file)
             let go_on = files.go_on(mark);
             let at = async { if go_on { None } else { file_at(&store, mark).await } };
-            let (log, at) = tokio::join!(slate::log_after(store.clone(), files, mark), at);
+            let (log, at) = tokio::join!(slate::log_after(store.clone(), files, mark, true), at);
             Ok::<_, Error>(log?.map(|log| slate::Log { seed: log.seed.or(at), ..log }))
         })
-    });
+    }, u64::MAX);
     let (read, unmoved) = tokio::join!(read, unmoved(store));
-    let (names, _, all, log) = read.filter(|_| unmoved)?;
+    let (names, _, all, log) = read.ok()?.filter(|_| unmoved)?;
     Some(Seen { all, last: log.last, seed: log.seed?, names, began, term: 0, unled: None })
 }
 

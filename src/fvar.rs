@@ -724,7 +724,7 @@ impl Sums for VarSums {
 }
 
 /// `Wholes` with the sums `of` needs.
-fn wholes(of: Of) -> Box<dyn GroupsAccumulator> {
+pub(crate) fn wholes(of: Of) -> Box<dyn GroupsAccumulator> {
     if of == Of::Mean { Box::new(Wholes::<MeanSums>::new(of)) } else { Box::new(Wholes::<VarSums>::new(of)) }
 }
 
@@ -841,13 +841,14 @@ impl<S: Sums> GroupsAccumulator for Wholes<S> {
     fn size(&self) -> usize { self.g.capacity() * size_of::<S>() }
 }
 
-/// Whole numbers as one of the two types their loops are for (`put_all`, `row_states`): INT as it is, the narrower ones as
-/// INT, and UInt32 as BIGINT (a square still below 2⁶⁴); none for NULLs. Two loops where there were seven: the page's
-/// download stays within its budget (`tools/web_check.mjs`).
+/// Whole numbers as one of the two types their loops are for (`put_all`, `row_states`): INT and BIGINT as they are, the
+/// narrower ones as INT, and UInt32 as BIGINT (a square still below 2⁶⁴); none for NULLs. A BIGINT is here only as the
+/// microseconds of a date or a time (`avg.rs`): `is_whole` leaves BIGINT to DataFusion's own `avg`. Two loops where
+/// there were seven: the page's download stays within its budget (`tools/web_check.mjs`).
 fn native(values: &ArrayRef) -> Result<Option<ArrayRef>> {
     Ok(match values.data_type() {
         DataType::Null => None,
-        DataType::Int32 => Some(values.clone()),
+        DataType::Int32 | DataType::Int64 => Some(values.clone()),
         DataType::UInt32 => Some(cast(values, &DataType::Int64)?),
         t if is_whole(t) => Some(cast(values, &DataType::Int32)?),
         other => return internal_err!("{other} is not a whole number type"),

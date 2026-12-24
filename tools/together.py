@@ -11,12 +11,12 @@ One command a line, after its lane's name. Lanes run at once, and a lane's own c
 or not the one before it passed. A lane has a folder of its own as TMPDIR ($RUNNER_TEMP or /tmp, then together/<lane>: a
 lake's branches are made beside it, so two checks in one folder would meet there), and `{port}` is its first port, 3,000
 from the next lane's and below the ports the system hands out (a check uses up to 2,000 past its first). A command's
-output is printed whole once it ends, never mixed with another's. One that goes past 40 minutes is
+output is printed whole once it ends, never mixed with another's. One that goes past 25 minutes is
 killed with all it started, and what it wrote is printed. When all have ended it exits 1 if any failed, naming them."""
 import os, re, signal, subprocess, sys, tempfile, threading, time
 
 FIRST, APART, LAST = 8000, 3000, 32768  # (the first lane's port, the room each has, and where Linux's own begin)
-MOST = 40 * 60  # (seconds a command may take: under its CI job's hour, so a hang says where it was)
+MOST = 25 * 60  # (seconds a command may take, over twice the longest: under its CI job's limit, so a hang says where it was)
 
 
 def parse(text):

@@ -1,0 +1,42 @@
+# A volatile item beside an unnest is worked out for each row the unnest makes, as Postgres and DuckDB work it out: a uuid, a
+# random() and a nextval are one for each row, not one for the input row they came from. A volatile call inside the list that
+# is unnested is still drawn once for each input row. The answers are Postgres's.
+
+statement ok
+CREATE SEQUENCE ur_s
+
+statement ok
+CREATE TABLE ur_t (a INT)
+
+statement ok
+INSERT INTO ur_t VALUES (1), (2)
+
+query I
+SELECT count(DISTINCT r) FROM (SELECT unnest(ARRAY[1,2,3]) AS u, gen_random_uuid() AS r) s
+----
+3
+
+query I
+SELECT count(DISTINCT r) FROM (SELECT t.a, unnest(ARRAY[1,2,3]) AS u, random() AS r FROM ur_t t) s
+----
+6
+
+query I
+SELECT max(n) FROM (SELECT nextval('ur_s') AS n, unnest(ARRAY[1,2,3]) AS u) s
+----
+3
+
+query I
+SELECT count(*) FROM (SELECT a, unnest(ARRAY[1,2,3]) AS u, random() + a AS r FROM ur_t) s WHERE r >= a
+----
+6
+
+query I
+SELECT count(*) FROM (SELECT a, unnest(ARRAY[1,2,3]) AS u FROM ur_t) s
+----
+6
+
+query I
+SELECT count(*) FROM (SELECT unnest(ARRAY[random(), random()]) AS u FROM ur_t) s
+----
+4

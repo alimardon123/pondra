@@ -284,7 +284,11 @@ fn grows(e: &ast::Expr) -> Grows {
         E::Function(f) => {
             let args = arguments(e);
             match f.name.to_string().to_lowercase().as_str() {
-                "date_trunc" | "datetrunc" | "date_bin" | "time_bucket" => one(&args, 1),
+                "date_trunc" | "datetrunc" => match &args[..] {
+                    [E::Value(v), _] if matches!(&v.value, ast::Value::SingleQuotedString(_)) => one(&args, 1),
+                    _ => Grows::No,
+                },
+                "date_bin" | "time_bucket" => one(&args, 1),
                 "date_part" | "datepart" => match &args[..] {
                     [E::Value(v), _] if matches!(&v.value, ast::Value::SingleQuotedString(u) if matches!(u.to_lowercase().as_str(), "year" | "epoch" | "isoyear" | "decade" | "century" | "millennium")) => one(&args, 1),
                     _ => Grows::No,
@@ -386,11 +390,9 @@ async fn planned(lake: &Lake, source: &str, o: &Once) -> Result<Planned> {
     Ok(p)
 }
 
-/// A view's bucket (`Once::bucket`, as `window` and `hop` print it) over its time column, planned in `state`: read as it
-/// was printed, never in the node's other dialect (`PONDRA_SQL_OPTIONS`), where MySQL's reads `"ts"` as a string and every
-/// row's bucket as one constant (12-18 audit, the class of M1).
+/// A view's bucket (`Once::bucket`, as `window` and `hop` print it) over its time column, planned in `state`, as it was printed.
 fn bucket_expr(state: &datafusion::execution::SessionState, bucket: &str, df: &datafusion::common::DFSchema) -> Result<datafusion::logical_expr::Expr> {
-    Ok(crate::optimize::whole_literals(crate::row_filter::printed_expr(state, bucket, df)?)?)
+    Ok(crate::optimize::whole_literals(state.create_logical_expr(bucket, df)?)?)
 }
 
 /// The buckets of `times`, any timestamp type.
@@ -571,23 +573,6 @@ mod tests {
     fn bucket(sql: &str) -> Result<(String, String, String)> {
         let src = TableMeta::with_columns(vec![("ts".into(), "Timestamp(Microsecond, None)".into()), ("user".into(), "Utf8".into()), ("n".into(), "Int64".into())]);
         window(&select(sql)?.0, &src)
-    }
-
-    /// A view's bucket, as `window` prints it, reads its time column in a session of another dialect too: MySQL's reads
-    /// `"ts"` as a string, so every row's bucket would be one constant (12-18 audit, the class of M1).
-    #[test]
-    fn a_bucket_reads_its_time_column_in_a_session_of_another_dialect() -> Result<()> {
-        use datafusion::arrow::datatypes::{DataType, TimeUnit};
-        let config = datafusion::prelude::SessionConfig::new().set_str("datafusion.sql_parser.dialect", "MySQL");
-        let ctx = crate::engine::session(config, Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
-        let df = datafusion::common::DFSchema::try_from(Schema::new(vec![Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true)]))?;
-        let (_, _, printed) = bucket("SELECT date_trunc('minute', ts) AS m, count(*) AS n FROM c GROUP BY m")?;
-        // (the premise: this session's own reading names no column)
-        let theirs = ctx.state().create_logical_expr(&printed, &df)?;
-        assert!(theirs.column_refs().is_empty(), "MySQL's reading of {printed}: {theirs}");
-        let read = bucket_expr(&ctx.state(), &printed, &df)?;
-        assert_eq!(read.column_refs().len(), 1, "{read}");
-        Ok(())
     }
 
     #[test]

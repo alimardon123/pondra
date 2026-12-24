@@ -2672,10 +2672,9 @@ pub(crate) fn keeps_ids(plan: &LogicalPlan, merge: &BTreeMap<String, String>, up
 /// subquery (`grouped`: under a GROUP BY too)? Only then can it take a changed row back, since
 /// anything else it read would be as it is when the change comes, not as it was.
 pub(crate) fn alone(p: &LogicalPlan, grouped: bool) -> bool {
-    use datafusion::common::tree_node::TreeNode;
     use datafusion::logical_expr::LogicalPlan::*;
     let node = matches!(p, Projection(_) | Filter(_) | SubqueryAlias(_) | TableScan(_)) || (grouped && matches!(p, Aggregate(_)));
-    let subquery = |e: &Expr| e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true);
+    let subquery = |e: &Expr| crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)));
     node && !p.expressions().iter().any(subquery) && p.inputs().len() <= 1 && p.inputs().iter().all(|i| alone(i, grouped))
 }
 
@@ -3592,7 +3591,7 @@ async fn view_rows(lake: &Lake, v: &View, meta: &TableMeta, rows: &[RecordBatch]
 /// table's `_row_id`), and they aren't the source's (12-05: a joined table's rows read with them, then cut to its
 /// columns, gained them on one side of its union and not the other).
 pub(crate) fn carry(plan: LogicalPlan, names: &[&str], source: &str) -> Result<LogicalPlan> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::common::tree_node::Transformed;
     let of = crate::query::table_ref(source);
     fn go(plan: LogicalPlan, names: &[&str], of: &datafusion::common::TableReference) -> datafusion::common::Result<(LogicalPlan, bool)> {
         if let LogicalPlan::TableScan(_) = &plan {
@@ -3600,7 +3599,7 @@ pub(crate) fn carry(plan: LogicalPlan, names: &[&str], source: &str) -> Result<L
             return Ok((plan, read));
         }
         let mut above = crate::rerun::names(&plan, of); // (the source's own plan, inlined: its alias)
-        let plan = plan.map_children(|c| {
+        let plan = crate::optimize::inputs_mapped(plan, &mut |c| {
             let (c, read) = go(c, names, of)?;
             above |= read;
             Ok(Transformed::yes(c))
@@ -3724,8 +3723,7 @@ pub(crate) fn merges(plan: &LogicalPlan, up: Option<(&str, &TableMeta)>) -> Resu
 
 /// Whether `e` reads only `m`'s keys (and no subquery).
 fn of_keys(e: &Expr, m: &TableMeta) -> bool {
-    use datafusion::common::tree_node::TreeNode;
-    e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))).unwrap_or(true)
+    e.column_refs().iter().all(|c| m.key.contains(&c.name)) && !crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_)))
 }
 
 /// Does a GROUP BY view's query sum what may be NULL (`TableMeta::null_sums`)? A sum of a nullable value, or one with a
@@ -3762,9 +3760,9 @@ pub(crate) async fn sums_nullable(lake: &Lake, table: &str) -> Result<Vec<(Strin
 /// rule, checked as rows are written. For what the plan's nodes may give (`null_sums`), never to run it. A scan of no table
 /// of this lake is left as it is.
 async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
-    use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+    use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
     let mut names = std::collections::BTreeSet::new();
-    plan.apply(|p| {
+    crate::optimize::own_steps_seen(plan, &mut |p| {
         if let LogicalPlan::TableScan(s) = p {
             names.insert(s.table_name.to_string());
         }
@@ -3777,7 +3775,7 @@ async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
             held.insert(name, not_null);
         }
     }
-    let read = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
+    let mut read = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
         match p {
             LogicalPlan::TableScan(mut s) => {
                 let Some(not_null) = held.get(&s.table_name.to_string()).filter(|n| !n.is_empty()) else { return Ok(Transformed::no(LogicalPlan::TableScan(s))) };
@@ -3788,7 +3786,7 @@ async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
             p => Ok(Transformed::yes(p.recompute_schema()?)), // (a node above a scan read so: its schema worked out again)
         }
     };
-    Ok(plan.clone().transform_up(read)?.data)
+    Ok(crate::optimize::own_plans_up(plan.clone(), &mut read)?.data)
 }
 
 /// The query's own GROUP BY, if any: the first Aggregate below its top-level projection, sort,
@@ -3804,12 +3802,11 @@ pub(crate) fn top_aggregate(plan: &LogicalPlan) -> Option<&LogicalPlan> {
 /// A stream join view: its two tables (both of this lake, append tables), its columns from the
 /// query, and where it starts (rows written from now on, paired with whatever the other side has).
 async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: Join, from: Vec<String>, written: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
-    use datafusion::common::tree_node::TreeNode;
     let planned = crate::sys::planned(sql)?;
     let ctx = session_for(lake, &planned, "", None, scope).await?;
     let plan = crate::engine::sql(&ctx, &planned).await?.into_unoptimized_plan();
     let mut scans = vec![];
-    plan.apply(|p| {
+    crate::optimize::own_steps_seen(&plan, &mut |p| {
         if let LogicalPlan::TableScan(t) = p {
             scans.push(t.table_name.to_string());
         }

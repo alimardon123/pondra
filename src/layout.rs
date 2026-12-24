@@ -22,9 +22,9 @@ use datafusion::sql::sqlparser::{ast, dialect::GenericDialect, parser::Parser, t
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-static CREATE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)^\s*CREATE\s+(OR\s+REPLACE\s+)?((GLOBAL|LOCAL)\s+)?((TEMP|TEMPORARY|UNLOGGED|TRANSIENT)\s+)?TABLE\b").expect("a regex"));
+static CREATE: crate::text::Look = crate::text::Look::new(&["create"], || regex::Regex::new(r"(?is)^\s*CREATE\s+(OR\s+REPLACE\s+)?((GLOBAL|LOCAL)\s+)?((TEMP|TEMPORARY|UNLOGGED|TRANSIENT)\s+)?TABLE\b").expect("a regex"));
 static WORDS: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(PARTITION|PARTITIONED|CLUSTER|SEQUENCE|TTL|MERGE|USING)\b").expect("a regex"));
-static ALTER: LazyLock<regex::Regex> = LazyLock::new(|| {
+static ALTER: crate::text::Look = crate::text::Look::new(&["alter"], || {
     regex::Regex::new(r#"(?is)^\s*ALTER\s+TABLE\s+(IF\s+EXISTS\s+)?([\w."-]+)\s+(?:(MODIFY|SET)\s+)?(TTL|SEQUENCE\s+BY|USING)\s+(.+?)\s*;?\s*$"#).expect("a regex")
 });
 

@@ -32,7 +32,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (ADR-086). Text naming a zone is converted to UTC. `harness.py found`, `tests/forms/zones.slt`.
 190. **Spark's functions never change DataFusion's answers by default** (`store::spark`): only
    names DataFusion doesn't have are registered. Spark's versions of shared names come only with
-   `datafusion.sql_parser.dialect = 'spark' | 'databricks'` (`settings::apply`), or under names of
+   `SET language = 'spark'` (`datafusion.sql_parser.dialect = 'spark' | 'databricks'` is the same setting, `set::language_named`), or under names of
    their own (`spark_floor`, `sparksql::renamed`), which only `spark_sql('…')` writes for them.
 201. **An inner join runs before a LEFT JOIN only when it reads nothing of the LEFT JOIN's padded side**
    (`optimize::OuterLast`): `(a LEFT JOIN b) JOIN c ON a.x = c.y` is `(a JOIN c) LEFT JOIN b`, never
@@ -222,7 +222,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    not on a spread query's slices. At SF10 in process against main (#642 and most memory): TPC-DS 68.6 -> 64.9 s
    (q14 3.75 -> 2.01, q36 1.10 -> 0.34, q47 1.81 -> 0.67, q23 3.21 -> 2.17, q64 2.37 -> 1.95, q65 0.70 -> 0.37),
    TPC-H q15 1.01 -> 0.55; the queries flagged slower hold no copy and are as fast run interleaved; the same answers.
-   `cargo test --lib reuse::`
+   A WITH query named twice that draws its rows anew at each run (`random()`, a LIMIT whose order leaves ties:
+   `steady::redrawn`) is held whatever it costs, as the rows must be the same (`named_once.rs`): it is planned whole on
+   its own and is a leaf (`OnceExec`) to every rule above, which may push no bound or order into it; `reuse::Onces`, the
+   last rule, gives its uses one held copy.
+   `cargo test --lib reuse::` `cargo test --lib named_once::`
 478. **A grouping by a dimension's text columns groups the big table by its keys first** (`eager.rs`, eager aggregation).
    An aggregate over inner joins whose grouping names two text columns or more, or grouping sets, from whole tables
    that give no aggregate an argument and join by equalities (the dimensions), is planned as a grouping of the rest by

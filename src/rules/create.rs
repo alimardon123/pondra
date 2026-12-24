@@ -495,7 +495,7 @@ pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
     if let Some((word, p)) = places_of(t) {
         return Ok(Some(format!("{word}({p})")));
     }
-    if let Some(n) = crate::text::length_of(t, false)? {
+    if let Some(n) = crate::text::length_of(t)? {
         return Ok(Some(format!("varchar({n})")));
     }
     match t {

@@ -370,3 +370,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `a_program_that_opens_a_lake_and_reads_takes_no_term`, `a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second`, `a_program_leads_after_five_seconds_and_what_needs_a_leader_leads_first`,
    `a_program_that_reads_after_others_wrote_reads_their_rows`, `a_program_that_slept_reads_what_others_wrote_and_folded`, `three_nodes_that_start_at_once_over_a_lake_left_whole_each_write_once`,
    `a_program_that_ends_while_another_leads_leaves_that_ones_term`.
+570. **A node that reads a lake by the bucket alone holds its catalog in memory and follows the log** (`slate::log_reader`, ADR-106): a `--reader` with nobody to stream from, any node with that lake attached. A look is one GET of
+   the log's next file. "Not there" is proof of nothing new for 30 s after a listing was sent (`log_reader::FRESH`), as the collector leaves a bucket's log files a minute; both come from `slate::LOG_KEPT`, never made
+   shorter while a lake has such readers. Past it the look lists from the last file it read, which must be there with the same ETag, and the numbers must run on from it; anything else and the state is read again from the
+   snapshot, or from the store's files. `Kv::ahead` is a look now, not a wait for the poll; callers who wait share one. As a lake is opened, a snapshot over 16 MB (or none) with a store over
+   64 MB is read by SlateDB's reader as before; a held state is read again whatever its size, or its reader would stay on it.
+   Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, and the tests of `log_reader.rs`.
