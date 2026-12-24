@@ -53,7 +53,7 @@ impl AggregateUDFImpl for Paired {
         if args.is_distinct {
             return self.inner.state_fields(args);
         }
-        Ok(PARTS.iter().map(|(part, _)| Arc::new(Field::new(format_state_name(args.name, part), DataType::Float64, true))).collect())
+        Ok(PARTS.iter().map(|part| Arc::new(Field::new(format_state_name(args.name, part), DataType::Float64, true))).collect())
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { !args.is_distinct }
@@ -72,6 +72,7 @@ impl AggregateUDFImpl for Paired {
 /// of them past the first: a time in seconds since 1970, squared, has no digit left for what tells two of them apart. (As the first is
 /// one of them, taking `x * x / n` off `xx` leaves at least one part in `n + 1` of it, and nothing where all are one value.)
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(align(64))] // (a group's sums in one cache line)
 pub(crate) struct Pairs {
     n: f64,
     x0: f64,
@@ -83,31 +84,26 @@ pub(crate) struct Pairs {
     xy: f64,
 }
 
-/// The sums as a state's columns.
-const PARTS: [(&str, fn(&mut Pairs) -> &mut f64); 8] = [
-    ("n", |p| &mut p.n),
-    ("x0", |p| &mut p.x0),
-    ("y0", |p| &mut p.y0),
-    ("x", |p| &mut p.x),
-    ("y", |p| &mut p.y),
-    ("xx", |p| &mut p.xx),
-    ("yy", |p| &mut p.yy),
-    ("xy", |p| &mut p.xy),
-];
+/// A state's columns: the sums, in the order of `Pairs`' fields.
+const PARTS: [&str; 8] = ["n", "x0", "y0", "x", "y", "xx", "yy", "xy"];
 
 impl Pairs {
     /// The states of some groups, a column for each part.
     fn states(all: &[Pairs]) -> Vec<ArrayRef> {
-        PARTS.iter().map(|(_, part)| Arc::new(all.iter().map(|p| *part(&mut p.clone())).collect::<Float64Array>()) as ArrayRef).collect()
+        let mut columns = PARTS.map(|_| Vec::with_capacity(all.len()));
+        for &Pairs { n, x0, y0, x, y, xx, yy, xy } in all {
+            columns.iter_mut().zip([n, x0, y0, x, y, xx, yy, xy]).for_each(|(column, part)| column.push(part));
+        }
+        columns.into_iter().map(|column| Arc::new(Float64Array::from(column)) as ArrayRef).collect()
     }
 
-    /// The sums that a state's columns hold in row `i`.
-    fn read(states: &[ArrayRef], i: usize) -> Pairs {
-        let mut p = Pairs::default();
-        for ((_, part), column) in PARTS.iter().zip(states) {
-            *part(&mut p) = column.as_primitive::<Float64Type>().value(i);
-        }
-        p
+    /// What a state's columns hold, row by row.
+    fn read(states: &[ArrayRef]) -> impl Iterator<Item = Pairs> + '_ {
+        let columns: [&[f64]; PARTS.len()] = std::array::from_fn(|k| states[k].as_primitive::<Float64Type>().values().as_ref());
+        (0..states[0].len()).map(move |i| {
+            let [n, x0, y0, x, y, xx, yy, xy] = columns.map(|column| column[i]);
+            Pairs { n, x0, y0, x, y, xx, yy, xy }
+        })
     }
 }
 
@@ -209,7 +205,7 @@ impl Accumulator for One {
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        (0..states[0].len()).for_each(|i| self.all.merge(&Pairs::read(states, i)));
+        Pairs::read(states).for_each(|p| self.all.merge(&p));
         Ok(())
     }
 
@@ -237,8 +233,8 @@ impl GroupsAccumulator for Many {
 
     fn merge_batch(&mut self, states: &[ArrayRef], groups: &[usize], total: usize) -> Result<()> {
         self.all.resize(total, Pairs::default());
-        for (i, g) in groups.iter().enumerate() {
-            self.all[*g].merge(&Pairs::read(states, i));
+        for (p, g) in Pairs::read(states).zip(groups) {
+            self.all[*g].merge(&p);
         }
         Ok(())
     }
