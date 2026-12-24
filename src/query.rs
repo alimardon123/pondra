@@ -5,9 +5,10 @@
 //! of each key (sum, min, max).
 use crate::log_rows::{bounds_of, Lazy, LogRows, Ranges};
 use crate::store::*;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, UInt64Array};
 use datafusion::logical_expr::Expr;
+use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::{MemTable, TableProvider};
@@ -17,7 +18,7 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReser
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionState, TaskContext};
 use datafusion::physical_plan::ExecutionPlan;
-use futures::{StreamExt, TryStreamExt};
+use futures::{stream::BoxStream, StreamExt, TryStreamExt};
 use std::sync::Arc;
 
 /// A table's columns as queries read them: `answer::read_schema_of` (strings as views, and why), of
@@ -74,6 +75,43 @@ fn logical(m: Option<&TableMeta>, rows: Vec<RecordBatch>) -> Result<Vec<RecordBa
 /// and tiering don't (those files are the table's already).
 pub async fn tail_of(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool) -> Result<Vec<RecordBatch>> {
     Ok(tail_segments(lake, table, after, upto, ord, sys, filed, false).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
+}
+
+/// The log's bytes `tail_stream` holds that aren't rows yet, about: what it reads ahead while the bucket answers.
+const READ_AHEAD: u64 = 64 << 20;
+
+/// The rows of a batch `tail_stream` makes of small commits' ones.
+const JOINED: usize = 8192;
+
+/// The rows `tail_of` gives with their system columns, a slice at a time (`Logged::slices`): what a fold writes as it reads.
+/// It holds the bytes of the segments it reads ahead (`READ_AHEAD`, two at least) and one slice's rows, never the range's: four
+/// million line items are 700 MB. Small commits' rows come `JOINED` at a time, as each batch costs its writer the same, however
+/// few its rows. The queries' tail keeps none of them, as the fold's commit lets the range go.
+pub(crate) async fn tail_stream<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: u64) -> Result<BoxStream<'a, datafusion::error::Result<RecordBatch>>> {
+    let Listed { segs, meta, .. } = listed(lake, table, after, Some(upto), false).await?;
+    let meta = meta.with_context(|| format!("no table {table}"))?;
+    let schema = crate::sys::with_sys(&meta).reading().schema()?;
+    let bytes: u64 = segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.1).sum();
+    let ahead = (READ_AHEAD * segs.len() as u64 / bytes.max(1)).clamp(2, 32) as usize;
+    let read = futures::stream::iter(segs).map(move |(n, seg)| async move { lake.logged(n, &seg, table).await.map(|rows| (n, seg, rows)) }).buffered(ahead);
+    let mut few = BatchCoalescer::new(schema.clone(), JOINED).with_biggest_coalesce_batch_size(Some(JOINED / 4));
+    let rows = read.map_ok(move |(n, seg, rows)| {
+        let (schema, mut pos) = (schema.clone(), 0);
+        futures::stream::iter(rows.slices(None).map(move |b| {
+            let (b, at) = (b?, pos);
+            pos += b.num_rows() as u64;
+            conform(&crate::sys::derive(&b, n, at, seg.ts_ms)?, &schema)
+        }))
+    });
+    let rows = rows.try_flatten().map_ok(Some).chain(futures::stream::once(async { Ok(None) }));
+    let joined = rows.map(move |b| {
+        match b? {
+            Some(b) => few.push_batch(b)?,
+            None => few.finish_buffered_batch()?,
+        }
+        anyhow::Ok(futures::stream::iter(std::iter::from_fn(|| few.next_completed_batch()).collect::<Vec<_>>()).map(anyhow::Ok))
+    });
+    Ok(joined.try_flatten().map_err(|e| datafusion::error::DataFusionError::External(e.into())).boxed())
 }
 
 /// `tail_of` with the system columns, as the change feed reads them, and with `by` who made each row (`WHO`): a

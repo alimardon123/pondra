@@ -6403,7 +6403,7 @@ mod tests {
             assert_eq!(run("SELECT id FROM shop.t WHERE v = 21").await.unwrap(), "512");
             // (a row door's rows, COPY's among them: `Writer::shape`)
             let door = crate::writer::Writer::open_load(&here, theirs.clone(), "shop.t").await.map_err(anyhow::Error::from).unwrap();
-            let (batch, left_out) = door.read_sent(br#"{"v": 22}"#, false).unwrap();
+            let (batch, left_out) = door.read_sent(bytes::Bytes::from_static(br#"{"v": 22}"#), false).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(batch, left_out)).await.map_err(anyhow::Error::from).unwrap();
             assert_eq!(shaped.rows().column_by_name("id").unwrap().as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 513, "a door's row");
             // (a table that no grant of theirs names is, to them, not there: `rights::Refusal::unseen`)
@@ -17233,10 +17233,10 @@ mod tests {
             }
             // (a door's marker into the parent: refused by name; a door's row into the child: 23503)
             let p_door = crate::writer::Writer::open_load(&app, node.clone(), "p").await.map_err(anyhow::Error::from).unwrap();
-            let (marker, _) = p_door.read_sent(br#"{"id": 1, "u": 1, "_deleted": true}"#, false).unwrap();
+            let (marker, _) = p_door.read_sent(bytes::Bytes::from_static(br#"{"id": 1, "u": 1, "_deleted": true}"#), false).unwrap();
             refused(p_door.shape(crate::rules::Rows::Named(marker.clone(), crate::rules::LeftOut::None)).await.map(|_| ()).map_err(anyhow::Error::from), "0A000");
             let c_door = crate::writer::Writer::open_load(&app, node.clone(), "c").await.map_err(anyhow::Error::from).unwrap();
-            let (row, _) = c_door.read_sent(br#"{"id": 7, "pid": 9, "pu": 9}"#, false).unwrap();
+            let (row, _) = c_door.read_sent(bytes::Bytes::from_static(br#"{"id": 7, "pid": 9, "pu": 9}"#), false).unwrap();
             let sent = match c_door.put(crate::rules::Rows::Named(row, crate::rules::LeftOut::None), door_src("door-c")).await {
                 Ok(q) => q.ack.await.map(|_| ()),
                 Err(e) => Err(anyhow::Error::from(e)),
@@ -17377,7 +17377,7 @@ mod tests {
             node_write(&app, &node, "DROP TABLE b2", None).await.unwrap();
             assert_eq!(kept_for(&app, "p2").await, None, "the last key gone: the parent goes");
             let w = crate::writer::Writer::open_load(&app, node.clone(), "p2").await.map_err(anyhow::Error::from).unwrap();
-            let (b, _) = w.read_sent(br#"{"id": 5, "_deleted": true}"#, false).unwrap();
+            let (b, _) = w.read_sent(bytes::Bytes::from_static(br#"{"id": 5, "_deleted": true}"#), false).unwrap();
             let q = w.put(crate::rules::Rows::Named(b, crate::rules::LeftOut::None), door_src("marker-p2")).await.map_err(anyhow::Error::from).unwrap();
             q.ack.await.unwrap();
             // (3: DROP COLUMN, then the same in a transaction)
@@ -17415,7 +17415,7 @@ mod tests {
             node_write(&app, &node, "CREATE TABLE c7 (id BIGINT PRIMARY KEY, pid BIGINT)", None).await.unwrap();
             let first = kept_for(&app, "p7").await;
             let door = crate::writer::Writer::open_load(&app, node.clone(), "p7").await.map_err(anyhow::Error::from).unwrap();
-            let (b, _) = door.read_sent(br#"{"id": 7}"#, false).unwrap();
+            let (b, _) = door.read_sent(bytes::Bytes::from_static(br#"{"id": 7}"#), false).unwrap();
             let shaped = door.shape(crate::rules::Rows::Named(b, crate::rules::LeftOut::None)).await.map_err(anyhow::Error::from).unwrap();
             node_write(&app, &node, "ALTER TABLE c7 ADD FOREIGN KEY (pid) REFERENCES p7", None).await.unwrap();
             let second = kept_for(&app, "p7").await;
@@ -18227,6 +18227,57 @@ mod tests {
         .await
     }
 
+    /// A fold of an append table reads the log a slice at a time (`query::tail_stream`): the rows `tail_of` gives, in as many
+    /// pieces as the log has slices, none of them kept for the queries; and its file, one, has them all with their numbers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_writes_the_log_a_slice_at_a_time() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use futures::TryStreamExt;
+        use std::sync::Arc;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE big (id BIGINT, name TEXT)", None).await.unwrap();
+            let w = crate::writer::Writer::open_load(&app, node.clone(), "big").await.map_err(anyhow::Error::from).unwrap();
+            for seq in 1..=2 {
+                let ids: ArrayRef = Arc::new(Int64Array::from_iter_values((0..400_000).map(|i| i * seq)));
+                let names: ArrayRef = Arc::new(StringArray::from_iter_values((0..400_000).map(|i| format!("the name of row number {i}, of so many words that a commit is cut into slices"))));
+                let batch = RecordBatch::try_from_iter([("id", ids), ("name", names)]).unwrap();
+                w.put_sent(batch, crate::rules::LeftOut::None, "door-big".into(), seq as u64, None).await.map_err(anyhow::Error::from).unwrap().ack.await.unwrap();
+                node_write(&app, &node, "INSERT INTO big VALUES (-1, 'one'), (-2, NULL)", None).await.unwrap();
+            }
+            let upto = *app.lake.hwm.borrow();
+            let slices: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", 0, upto).await.unwrap().try_collect().await.unwrap();
+            let sizes: Vec<usize> = slices.iter().map(|b| b.num_rows()).collect();
+            assert!(sizes.len() > 4 && sizes.iter().max() < Some(&400_000), "four commits, the big ones in slices: {sizes:?}");
+            let segs = app.lake.cat.segments_naming("big", 0, "s0").await.unwrap();
+            let (key, seg) = segs.iter().max_by_key(|(_, s)| s.parts["big"][0].2).unwrap();
+            let held = app.lake.logged(key[2..].parse().unwrap(), seg, "big").await.unwrap();
+            assert!(matches!(held, crate::store::Logged::Parts(_)), "a fold's read leaves the queries' tail as it was");
+            let whole = crate::query::tail_of(&app.lake, "big", 0, Some(upto), false, true, false).await.unwrap();
+            let one = |b: &[RecordBatch]| datafusion::arrow::compute::concat_batches(&whole[0].schema(), b).unwrap();
+            assert!(one(&slices) == one(&whole), "the same rows, system columns too");
+
+            // (small commits' rows, one after another, come as one batch, each with its own commit's numbers)
+            for i in 0..5 {
+                node_write(&app, &node, &format!("INSERT INTO big VALUES ({i}, 'few')"), None).await.unwrap();
+            }
+            let few: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", upto, *app.lake.hwm.borrow()).await.unwrap().try_collect().await.unwrap();
+            let whole = crate::query::tail_of(&app.lake, "big", upto, None, false, true, false).await.unwrap();
+            assert_eq!((few.len(), few[0].num_rows()), (1, 5));
+            assert!(few[0] == datafusion::arrow::compute::concat_batches(&whole[0].schema(), &whole).unwrap(), "in the log's order");
+
+            let q = "SELECT count(*), sum(id), count(name), sum(_row_id % 1000003), sum(_version) FROM big";
+            let before = run_sql(&app, &node, q).await.unwrap();
+            run_sql(&app, &node, "CHECKPOINT").await.unwrap();
+            let meta = app.lake.cat.get::<crate::store::TableMeta>("t/big").await.unwrap().unwrap();
+            assert_eq!(meta.files.iter().map(|f| f.rows).collect::<Vec<_>>(), [800_009], "one file");
+            assert_eq!(run_sql(&app, &node, q).await.unwrap(), before);
+            marks.abort();
+        }
+        .await
+    }
+
     /// Two versions of one key in one door's batch, in a table that names itself by a UNIQUE: the batch's last version of id 1 takes
     /// code 10 away while id 2 names it, so the door's batch is refused (23503) and t stays empty. The rows come as NDJSON, as a door
     /// reads them.
@@ -18237,9 +18288,9 @@ mod tests {
             let node = crate::auth::Principal::node();
             node_write(&app, &node, "CREATE TABLE t (id BIGINT PRIMARY KEY, code BIGINT UNIQUE, up BIGINT REFERENCES t (code))", None).await.unwrap();
             let w = crate::writer::Writer::open_load(&app, node.clone(), "t").await.map_err(anyhow::Error::from).unwrap();
-            let (batch, left_out) = w.read_sent(br#"{"id": 1, "code": 10}
+            let (batch, left_out) = w.read_sent(bytes::Bytes::from_static(br#"{"id": 1, "code": 10}
 {"id": 2, "code": 20, "up": 10}
-{"id": 1, "code": 11}"#, false).unwrap();
+{"id": 1, "code": 11}"#), false).unwrap();
             let sent = match w.put(crate::rules::Rows::Named(batch, left_out), door_at("door-t", 1, None)).await {
                 Ok(q) => q.ack.await.map(|_| ()),
                 Err(e) => Err(anyhow::Error::from(e)),
