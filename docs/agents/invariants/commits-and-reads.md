@@ -393,3 +393,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `later`, answered once queued (`log::later_ok`, `log::answer_flush`): one row for any other table in the flush, and it waits for its commit.
    Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, `a_guest_beside_a_leader_reads_its_snapshot_and_log_not_the_stores_files`,
    `a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them`, `a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit`, and the tests of `log_reader.rs`.
+575. **A commit's rows are readable on the leader before its version says the commit is there** (`Lake::readable`: the catalog's entries and what changed (`Catalog::apply`), then the log's end (`Lake::visible`), then `Catalog::version`, then
+   whoever waits for rows is woken). An answer reads the version and then the rows, and is kept by that version (`Catalog::seen`): with the rows last, one that began in between was kept without them until the table's next commit, and a repeated
+   SELECT missed a row whose INSERT had been answered. Followers take a commit's changes under one lock (`Catalog::visible_n`).
+   Test: `a_commits_rows_are_readable_before_the_version_says_it_is_there`.
