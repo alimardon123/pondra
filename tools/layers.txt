@@ -282,6 +282,7 @@ numbers_in_order engine
 oom engine
 checked engine
 first_rows engine
+packed_sort engine
 moment_text engine
 decimal_sums engine
 undecided engine
