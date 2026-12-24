@@ -12162,7 +12162,7 @@ def found():
     q("CREATE TABLE kept_files (s VARCHAR, b BYTEA)")
     q("INSERT INTO kept_files VALUES (up('x'), file_read('photos/a.txt')), ('y', NULL)")
     seen["nested"] = [q("SELECT rev(up(s)) AS a FROM words ORDER BY a"), q("SELECT rev(up(rev(s))) AS a FROM words ORDER BY a"), q("SELECT s FROM words WHERE rev(up(s)) = 'BA'"),
-                      q("SELECT rev(up(s)) AS a, count(*) AS n FROM words GROUP BY rev(up(s)) ORDER BY a"), q("SELECT up(CAST(file_read('photos/a.txt') AS VARCHAR)) AS a"),
+                      q("SELECT rev(up(s)) AS a, count(*) AS n FROM words GROUP BY rev(up(s)) ORDER BY a"), q("SELECT up(decode(file_read('photos/a.txt'))) AS a"),
                       q("SELECT s, byte_length(b) AS n FROM kept_files ORDER BY s")]
     as_("a", "CREATE FUNCTION up(s VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$\n    return s.upper()\n$$")
     seen["no python"] = _raises_text(lambda: as_("r", "SELECT up('a') AS a"))
@@ -13984,7 +13984,10 @@ def server():
               "CREATE MATERIALIZED VIEW by_name AS SELECT d.name, sum(f.v) AS v FROM facts f JOIN dim d ON f.k = d.k GROUP BY d.name"]:
         at("lake", q)
     until(lambda: at("hr", "SELECT count(*) AS n FROM lake.dim", boss), [{"n": 1}], 15)  # (hr's view of lake follows its catalog)
-    seen["dim_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.dim", b'{"k": 2, "name": "two"}\n', headers={"Authorization": "Basic " + base64.b64encode(boss.encode()).decode()}))
+    def dim_append():
+        seen["dim_append"] = _raises_text(lambda: call(port, "POST", "/db/hr/append/lake.dim", b'{"k": 2, "name": "two"}\n', headers={"Authorization": "Basic " + base64.b64encode(boss.encode()).decode()}))
+        return "run it again" in seen["dim_append"]  # (hr has dim and not its view yet: nothing lands, and it says so)
+    until(dim_append, False, 15)
     seen["dim_rows"] = at("lake", "SELECT count(*) AS n FROM dim")
     checks["a row door's rows into another database's table a GROUP BY view joins are refused by name (0A000), not committed around its view (12-06 audit H3)"] = \
         "GROUP BY views that join it" in seen["dim_append"] and seen["dim_rows"] == [{"n": 1}]
@@ -34064,7 +34067,7 @@ def sparksql():
         "try": [r[0] for r in spark.sql("SELECT try_aes_decrypt(aes_encrypt('x', 'abcdefghijklmnop'), '0000111122223333') AS t").collect()],
         "short key": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'short') AS t").collect()),
         "ecb iv": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'abcdefghijklmnop', 'ECB', 'PKCS', unhex('00000000000000000000000000000000')) AS t").collect()),
-        "Pondra's SQL": q("SELECT CAST(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop') AS VARCHAR) AS t"),
+        "Pondra's SQL": q("SELECT convert_from(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop'), 'UTF8') AS t"),
     })
     ae = got["aes"]
     checks["Spark's aes_encrypt writes Spark's bytes (the docstring's GCM, with an AAD and without), each mode decrypts what it encrypts under each key length, an empty IV is random, try_aes_decrypt is NULL under a wrong key, a short key and an ECB IV are errors; Pondra's SQL has spark_aes_encrypt and spark_aes_decrypt"] = \

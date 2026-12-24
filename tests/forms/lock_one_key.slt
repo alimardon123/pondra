@@ -1,0 +1,168 @@
+# SELECT … FOR UPDATE of one row by its key: the row as its transaction has it, and none where there is none
+
+statement ok
+CREATE TABLE lk (id INT PRIMARY KEY, v TEXT, n NUMERIC(10, 2), j JSONB, "On" BOOLEAN)
+
+statement ok
+INSERT INTO lk VALUES (1, 'one', 1.50, '{"a": 1}', true), (2, 'two', NULL, NULL, false), (3, 'three', 3, '[1, 2]', NULL)
+
+# outside a transaction it is one of its own
+query ITTTT
+SELECT * FROM lk WHERE id = 1 FOR UPDATE
+----
+1 one 1.5 {"a": 1} true
+
+query T
+SELECT v FROM lk WHERE id = 9 FOR UPDATE
+----
+
+statement ok
+BEGIN
+
+query TI
+SELECT v, id FROM lk WHERE id = 2 FOR UPDATE
+----
+two 2
+
+# as a library writes it: the table's name before each column, an alias, a LIMIT, a weaker lock
+query TT
+SELECT "lk"."v", "lk"."On" FROM "lk" WHERE "lk"."id" = 3 LIMIT 21 FOR UPDATE
+----
+three NULL
+
+query T
+SELECT t.n AS price FROM lk t WHERE t.id = 1 FOR NO KEY UPDATE OF t
+----
+1.5
+
+query T
+SELECT v FROM lk WHERE id = 1 FOR SHARE
+----
+one
+
+query T
+SELECT v FROM lk WHERE id = 1 FOR UPDATE NOWAIT
+----
+one
+
+# the transaction's own rows: one changed, one made, one deleted
+statement count 1
+UPDATE lk SET v = 'TWO', n = 2 WHERE id = 2
+
+query TT
+SELECT v, n FROM lk WHERE id = 2 FOR UPDATE
+----
+TWO 2
+
+statement ok
+INSERT INTO lk (id, v) VALUES (4, 'four')
+
+query TT
+SELECT v, j FROM lk WHERE id = 4 FOR UPDATE
+----
+four NULL
+
+statement count 1
+DELETE FROM lk WHERE id = 3
+
+query T
+SELECT v FROM lk WHERE id = 3 FOR UPDATE
+----
+
+query T
+SELECT v FROM lk WHERE id = 9 FOR UPDATE
+----
+
+# an expression, another condition and a key that needs SQL's comparison are read as any query
+query T
+SELECT upper(v) FROM lk WHERE id = 1 FOR UPDATE
+----
+ONE
+
+query T
+SELECT v FROM lk WHERE id = 1 AND v = 'two' FOR UPDATE
+----
+
+query T
+SELECT v FROM lk WHERE id = 1.0 FOR UPDATE
+----
+one
+
+statement ok
+COMMIT
+
+query IT
+SELECT id, v FROM lk ORDER BY id
+----
+1 one
+2 TWO
+4 four
+
+# a snapshot kept for the whole transaction
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query T
+SELECT v FROM lk WHERE id = 1 FOR UPDATE
+----
+one
+
+statement count 1
+UPDATE lk SET v = v || '!' WHERE id = 1
+
+query T
+SELECT v FROM lk WHERE id = 1 FOR UPDATE
+----
+one!
+
+statement ok
+COMMIT
+
+# nothing is locked in a read-only transaction
+statement ok
+BEGIN READ ONLY
+
+statement error 25006
+SELECT v FROM lk WHERE id = 1 FOR UPDATE
+
+statement ok
+ROLLBACK
+
+# a column added in the transaction
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE lk ADD COLUMN w INT DEFAULT 7
+
+query TI
+SELECT v, w FROM lk WHERE id = 1 FOR UPDATE
+----
+one! 7
+
+statement ok
+ROLLBACK
+
+# a key of two columns
+statement ok
+CREATE TABLE lk2 (a INT, b TEXT, v INT, PRIMARY KEY (a, b))
+
+statement ok
+INSERT INTO lk2 VALUES (1, 'x', 10), (1, 'y', 20)
+
+query I
+SELECT v FROM lk2 WHERE b = 'y' AND a = 1 FOR UPDATE
+----
+20
+
+query I rowsort
+SELECT v FROM lk2 WHERE a = 1 FOR UPDATE
+----
+10
+20
+
+statement ok
+DROP TABLE lk2
+
+statement ok
+DROP TABLE lk

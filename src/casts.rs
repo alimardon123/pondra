@@ -727,10 +727,13 @@ fn short_offset(mut text: String) -> String {
 
 /// Row `i` of a leaf array (`f`, its formatter) as its text: `leaf_text`'s, or an interval's as Postgres writes it
 /// (`interval_text::write`: `1 day 02:00:00`, where Arrow writes `1 days 2 hours`), the time between two instants too,
-/// or an INET's address.
+/// an INET's address, or a bytea's hex after `\x`.
 fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
     if let DataType::FixedSizeBinary(INET_BYTES) = a.data_type() {
         return Ok(crate::column_types::inet::text(a.as_fixed_size_binary().value(i)));
+    }
+    if crate::engine::bytes(a.data_type()) {
+        return Ok(format!("\\x{}", f.value(i).try_to_string()?)); // (Arrow's text of bytes is their hex)
     }
     match crate::interval_text::at(a, i)? {
         Some(interval) => Ok(crate::interval_text::write(interval)),
@@ -738,15 +741,13 @@ fn leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
     }
 }
 
-/// Row `i` of a leaf array, not NULL, as Postgres's output function for its type writes it: a boolean `t` or `f`, a bytea's hex
-/// after `\x`, a float's shortest digits in Postgres's notation (`1`, `1e+20`, `Infinity`; a cast's text here has DuckDB's
+/// Row `i` of a leaf array, not NULL, as Postgres's output function for its type writes it: a boolean `t` or `f`, a float's shortest digits in Postgres's notation (`1`, `1e+20`, `Infinity`; a cast's text here has DuckDB's
 /// `1.0`), any other as `leaf` writes it.
 fn postgres_leaf(a: &dyn Array, f: &ArrayFormatter, i: usize) -> Result<String> {
     Ok(match a.data_type() {
         DataType::Boolean => String::from(if a.as_boolean().value(i) { "t" } else { "f" }),
         DataType::Float32 => float_out(a.as_primitive::<Float32Type>().value(i), 6),
         DataType::Float64 => float_out(a.as_primitive::<Float64Type>().value(i), 15),
-        t if crate::engine::bytes(t) => format!("\\x{}", f.value(i).try_to_string()?),
         _ => leaf(a, f, i)?,
     })
 }
@@ -1069,6 +1070,11 @@ pub(crate) fn leaf_written(t: &DataType) -> bool {
     interval(t) || matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
 
+/// Whether a query's own cast of a `t` to text, or a text joined to one, takes `leaf_texts`' text: a type `leaf_written` says, or a
+/// bytea (`sha256(x)::text` is `\x` and its hex, Postgres's text, which reads back as the same bytes; DuckDB writes the printable ones as
+/// characters). Bytes an INSERT gives a TEXT column stay the text they hold, in UTF-8, as a file's column of them does.
+pub(crate) fn said(t: &DataType) -> bool { leaf_written(t) || crate::engine::bytes(t) }
+
 /// Whether `t` is an interval, or the time between two instants (`ts - ts`), which Postgres calls one.
 fn interval(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_)) }
 
@@ -1132,7 +1138,7 @@ pub(crate) fn as_deep(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 fn joins(e: &Expr) -> bool {
     match e {
         Expr::BinaryExpr(b) => b.op == Operator::StringConcat,
-        Expr::ScalarFunction(f) => matches!(f.func.name(), "concat" | "concat_ws" | "array_to_string" | "format" | "quote_literal" | "quote_nullable"),
+        Expr::ScalarFunction(f) => matches!(f.func.name(), "concat" | "concat_ws" | "spark_concat" | "array_to_string" | "format" | "quote_literal" | "quote_nullable"),
         Expr::AggregateFunction(f) => f.func.name() == "string_agg",
         _ => false,
     }
@@ -1148,7 +1154,15 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         Expr::ScalarFunction(f) => (matches!(f.func.name(), "concat" | "concat_ws"), f.func.name() == "concat_ws"),
         _ => (false, false),
     };
-    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| leaf_written(&t) || lists && in_lists(&t).is_some_and(|t| leaf_written(t) || *t == DataType::Boolean));
+    let of_bytes = |e: &Expr| e.get_type(schema).is_ok_and(|t| crate::engine::bytes(&t) && !leaf_written(&t));
+    // (`string_agg` of bytes joins bytes)
+    if matches!(&e, Expr::AggregateFunction(f) if f.params.args.first().is_some_and(of_bytes)) {
+        return Ok(Transformed::no(e));
+    }
+    // (Spark's `concat` of bytes and a text joins the text they hold: its own coercion)
+    let spark = matches!(&e, Expr::ScalarFunction(f) if f.func.name() == "spark_concat");
+    let said = |t: &DataType| if spark { leaf_written(t) } else { said(t) };
+    let leaf = |e: &Expr| e.get_type(schema).is_ok_and(|t| said(&t) || lists && in_lists(&t).is_some_and(|t| said(t) || *t == DataType::Boolean));
     let mut any = false;
     let mut write = |e: &mut Expr| {
         if leaf(e) {
@@ -1164,9 +1178,11 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     match &mut e {
         Expr::BinaryExpr(b) => {
             let text = |e: &Expr| e.get_type(schema).is_ok_and(|t| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
+            // (a quoted text beside bytes is bytes: `pg_bytea::beside`)
+            let quoted = |e: &Expr, other: &Expr| matches!(e, Expr::Literal(..)) && of_bytes(other);
             match (text(&b.left), text(&b.right)) {
-                (true, false) => write(&mut b.right),
-                (false, true) => write(&mut b.left),
+                (true, false) if !quoted(&b.left, &b.right) => write(&mut b.right),
+                (false, true) if !quoted(&b.right, &b.left) => write(&mut b.left),
                 _ => (),
             }
         }
@@ -1178,8 +1194,8 @@ fn joined(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     Ok(Transformed::new(e, any, datafusion::common::tree_node::TreeNodeRecursion::Continue))
 }
 
-/// A cast to text of a timestamp, a time, a float, an interval or a difference of timestamps as a cast of its `pondra_leaf_text`;
-/// a jsonb's is `plain_text`.
+/// A cast to text of a timestamp, a time, a float, an interval, a difference of timestamps or bytes as a cast of its
+/// `pondra_leaf_text`; a jsonb's is `plain_text`.
 fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if joins(&e) {
         return joined(e, schema);
@@ -1190,7 +1206,7 @@ fn leafed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         _ => return Ok(Transformed::no(e)),
     };
     let of = value.to_field(schema).map(|(_, f)| f);
-    if !of.as_ref().is_ok_and(|f| leaf_written(f.data_type())) {
+    if !of.as_ref().is_ok_and(|f| said(f.data_type())) {
         return Ok(if of.is_ok_and(|f| crate::jsonb_order::is(&f)) { plain_text(e) } else { Transformed::no(e) });
     }
     Ok(Transformed::yes(recast(e, |v| WHOLE[3].call(vec![v]))))

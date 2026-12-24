@@ -500,17 +500,17 @@ impl AnalyzerRule for FoldedCasts {
 /// Whether the analyzer's rules may answer `e`, an expression over `schema`, otherwise than planning it alone does
 /// (`create_physical_expr`, which coerces types as the analyzer's type coercion does): a cast (`casts::Rounds` rounds one to
 /// an integer, `casts::TextCasts` writes a timestamp's text), a float, a decimal or a timestamp among its columns and literals
-/// (`WiderWins`, `WholeLiterals`, `divide::Quotients`), a jsonb or an interval (`sql_order::SqlOrder`) among its columns and
-/// literals where it compares, or anything whose type comes from elsewhere (a function, a parameter, a subquery). An expression of
+/// (`WiderWins`, `WholeLiterals`, `divide::Quotients`), a jsonb or an interval (`sql_order::SqlOrder`), a time or a bytea
+/// (`casts::TextCasts` writes what a text is joined to) among them beside an operator, or anything whose type comes from elsewhere (a function, a parameter, a subquery). An expression of
 /// none of these, `n + 1` over an integer or `excluded.v` over text, skips the analyzer (`rules::fit::evaluate_in`). A rule that
 /// rewrites anything else says so here.
 pub fn analyzed_alone(e: &Expr, schema: &DFSchema) -> bool {
     let typed = |t: &DataType| t.is_decimal() || wins(t);
-    // (a bare column or literal alone compares nothing: `SET doc = excluded.doc` skips the analyzer)
-    let compares = any_in(e, &mut |x| matches!(x, Expr::BinaryExpr(_)));
+    // (a bare column or literal alone compares and joins nothing: `SET doc = excluded.doc` skips the analyzer)
+    let beside = any_in(e, &mut |x| matches!(x, Expr::BinaryExpr(_)));
     !any_told(e, &mut |x| {
         Ok(match x {
-            Expr::Column(_) | Expr::Literal(..) => x.to_field(schema).map_or(true, |(_, f)| typed(f.data_type()) || compares && crate::sql_order::keyed(&f)),
+            Expr::Column(_) | Expr::Literal(..) => x.to_field(schema).map_or(true, |(_, f)| typed(f.data_type()) || beside && (crate::sql_order::keyed(&f) || crate::casts::said(f.data_type()))),
             Expr::BinaryExpr(_) | Expr::Not(_) | Expr::Negative(_) | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Alias(_) => false,
             _ => true,
         })
@@ -1114,18 +1114,29 @@ pub(crate) fn rewrite_typed(plan: LogicalPlan, looks: fn(&Expr) -> bool, rewrite
 }
 
 /// `p` with its schema taken again from its expressions and inputs (`LogicalPlan::recompute_schema`; a UNION's and a
-/// VALUES' too, which that keeps as they were): a column that may now be NULL says so.
+/// VALUES' too, which that keeps as they were): a column that may now be NULL says so, and one of a VALUES a rule gave another
+/// type (`'x' || b` is bytes, not text) has it in every row.
 pub(crate) fn reschema(p: LogicalPlan) -> Result<LogicalPlan> {
     use datafusion::logical_expr::{ExprSchemable, Union, Values};
     Ok(match p {
         LogicalPlan::Union(u) => LogicalPlan::Union(Union::try_new_with_loose_types(u.inputs)?), // (before type coercion its inputs' types may differ)
-        LogicalPlan::Values(Values { schema, values }) => {
+        LogicalPlan::Values(Values { schema, mut values }) => {
             let empty = datafusion::common::DFSchema::empty();
-            let fields = schema.iter().enumerate().map(|(i, (q, f))| {
+            let mut fields = Vec::with_capacity(schema.fields().len());
+            for (i, (q, f)) in schema.iter().enumerate() {
                 let nullable = f.is_nullable() || values.iter().any(|row| row.get(i).is_none_or(|e| e.nullable(&empty).unwrap_or(true)));
-                (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(nullable)))
-            });
-            let schema = datafusion::common::DFSchema::new_with_metadata(fields.collect(), schema.metadata().clone())?;
+                let is = |e: &Expr, t: &DataType| e.get_type(&empty).is_ok_and(|u| u == *t);
+                let other = values.iter().filter_map(|row| row.get(i)?.get_type(&empty).ok()).find(|t| t != f.data_type() && !t.is_null());
+                let mut f = f.as_ref().clone().with_nullable(nullable);
+                if let Some(t) = other {
+                    for e in values.iter_mut().filter_map(|row| row.get_mut(i)).filter(|e| !is(e, &t)) {
+                        *e = std::mem::take(e).cast_to(&t, &empty)?;
+                    }
+                    f = f.with_data_type(t);
+                }
+                fields.push((q.cloned(), Arc::new(f)));
+            }
+            let schema = datafusion::common::DFSchema::new_with_metadata(fields, schema.metadata().clone())?;
             LogicalPlan::Values(Values { schema: Arc::new(schema), values })
         }
         p => p.recompute_schema()?,

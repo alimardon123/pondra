@@ -40,11 +40,13 @@ struct Options {
     zone: Option<Tz>,
     /// The `timestampFormat` option, a chrono pattern: a TIMESTAMP is read and written in it.
     pattern: Option<String>,
+    /// Whether a TIMESTAMP's fraction of a second follows its text (a cast to text's: `2024-01-02 03:04:05.5`).
+    fraction: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sep: ",".into(), lead: None, trail: None, null_value: String::new(), nan: "NaN".into(), pos_inf: "Inf".into(), neg_inf: "-Inf".into(), zone: None, pattern: None }
+        Options { sep: ",".into(), lead: None, trail: None, null_value: String::new(), nan: "NaN".into(), pos_inf: "Inf".into(), neg_inf: "-Inf".into(), zone: None, pattern: None, fraction: false }
     }
 }
 
@@ -116,7 +118,7 @@ pub(super) fn java<F: std::fmt::Display + std::fmt::LowerExp + Into<f64> + Copy>
 }
 
 /// The first type in `t` Spark's writer writes its own way, not matched here: a binary, an interval (unless `cast`, the
-/// cast to text, which writes an interval as `interval_text` does). A timestamp is written in its `timestampFormat`
+/// cast to text, which writes an interval as `interval_text` does, and bytes as the text they hold). A timestamp is written in its `timestampFormat`
 /// (`texts` refuses one without it).
 fn unwritable(t: &DataType, cast: bool) -> Option<&DataType> {
     use DataType::*;
@@ -124,7 +126,7 @@ fn unwritable(t: &DataType, cast: bool) -> Option<&DataType> {
         List(f) => unwritable(f.data_type(), cast),
         Map(e, _) => unwritable(e.data_type(), cast),
         Struct(fs) => fs.iter().find_map(|f| unwritable(f.data_type(), cast)),
-        Interval(IntervalUnit::MonthDayNano) if cast => None,
+        Interval(IntervalUnit::MonthDayNano) | Binary | LargeBinary | BinaryView if cast => None,
         Null | Boolean | Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 | Float32 | Float64 | Decimal128(..) | Date32 | Timestamp(..) | Utf8 | LargeUtf8 | Utf8View => None,
         t => Some(t),
     }
@@ -237,7 +239,15 @@ fn texts<'a>(a: &'a ArrayRef, o: &Options) -> Result<Text<'a>> {
             let micros = datafusion::arrow::compute::cast(a, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
             let p = micros.as_primitive::<TimestampMicrosecondType>().clone();
             let tz = o.zone.unwrap_or_else(super::zones::utc);
-            Box::new(move |r| p.is_valid(r).then(|| super::zones::pattern_text(p.value(r), &tz, &pattern)).flatten())
+            let rest = o.fraction;
+            Box::new(move |r| {
+                let text = p.is_valid(r).then(|| super::zones::pattern_text(p.value(r), &tz, &pattern)).flatten()?;
+                Some(if rest { text + &fraction(p.value(r).rem_euclid(1_000_000).into()) } else { text })
+            })
+        }
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            let b = datafusion::arrow::compute::cast(a, &DataType::Binary)?.as_binary::<i32>().clone();
+            Box::new(move |r| b.is_valid(r).then(|| String::from_utf8_lossy(b.value(r)).into_owned()))
         }
         DataType::Interval(IntervalUnit::MonthDayNano) => {
             let p = a.as_primitive::<IntervalMonthDayNanoType>();
@@ -346,10 +356,11 @@ impl SparkCastText {
     }
 }
 
-/// Whether a type is one Spark's cast writes as text of its own (`SparkCastText`): an interval, or a struct, an array or a
-/// map that `unwritable` takes.
-fn nested_text(t: &DataType) -> bool {
-    matches!(t, DataType::Struct(_) | DataType::List(_) | DataType::Map(..) | DataType::Interval(IntervalUnit::MonthDayNano)) && unwritable(t, true).is_none()
+/// Whether a type is one Spark's cast writes as text of its own (`SparkCastText`): bytes, which it reads as UTF-8 (Pondra's
+/// cast writes their hex), an interval, or a struct, an array or a map that `unwritable` takes.
+fn own_text(t: &DataType) -> bool {
+    use DataType::*;
+    matches!(t, Struct(_) | List(_) | Map(..) | Interval(IntervalUnit::MonthDayNano) | Binary | LargeBinary | BinaryView) && unwritable(t, true).is_none()
 }
 
 impl ScalarUDFImpl for SparkCastText {
@@ -363,11 +374,11 @@ impl ScalarUDFImpl for SparkCastText {
         Ok(types.to_vec())
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        Ok(if nested_text(&types[0]) { DataType::Utf8 } else { types[0].clone() })
+        Ok(if own_text(&types[0]) { DataType::Utf8 } else { types[0].clone() })
     }
     fn simplify(&self, args: Vec<datafusion::logical_expr::Expr>, info: &datafusion::logical_expr::simplify::SimplifyContext) -> Result<datafusion::logical_expr::simplify::ExprSimplifyResult> {
         use datafusion::logical_expr::simplify::ExprSimplifyResult;
-        match args.len() == 1 && info.get_data_type(&args[0]).is_ok_and(|t| !nested_text(&t)) {
+        match args.len() == 1 && info.get_data_type(&args[0]).is_ok_and(|t| !own_text(&t)) {
             true => Ok(ExprSimplifyResult::Simplified(args.into_iter().next().expect("one argument, checked above"))),
             false => Ok(ExprSimplifyResult::Original(args)),
         }
@@ -375,12 +386,12 @@ impl ScalarUDFImpl for SparkCastText {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let n = args.number_rows;
         let x = args.args[0].to_array(n)?;
-        if !nested_text(x.data_type()) {
+        if !own_text(x.data_type()) {
             return Ok(ColumnarValue::Array(x));
         }
         // (a timestamp inside as Spark's cast writes it: Java's pattern read as the `timestampFormat` option is)
         let pattern = crate::dialect_fns::java_format("yyyy-MM-dd HH:mm:ss").map_err(|e| datafusion::common::DataFusionError::Internal(e.to_string()))?;
-        let shown = texts(&x, &Options { pattern: Some(pattern), ..Options::default() })?;
+        let shown = texts(&x, &Options { pattern: Some(pattern), fraction: true, ..Options::default() })?;
         let out: StringArray = (0..n).map(|r| shown(r)).collect();
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
@@ -668,6 +679,8 @@ mod tests {
         let ctx = super::super::functions::add(datafusion::prelude::SessionContext::new());
         for (sql, want) in [
             ("SELECT spark_cast_text(named_struct('time', TIMESTAMP '2015-08-26 00:00:00'))", "{2015-08-26 00:00:00}"),
+            ("SELECT spark_cast_text(make_array(TIMESTAMP '2015-08-26 01:02:03.5', NULL))", "[2015-08-26 01:02:03.5, null]"),
+            ("SELECT spark_cast_text(make_array(X'61', X'ff'))", "[a, \u{fffd}]"),
             ("SELECT spark_cast_text(make_array(1, NULL, 3))", "[1, null, 3]"),
             ("SELECT spark_cast_text(map(make_array('a'), make_array(1)))", "{a -> 1}"),
             ("SELECT spark_cast_text(CAST(1 AS INT))", "1"),
