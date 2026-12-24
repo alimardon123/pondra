@@ -66,7 +66,7 @@ impl Headings {
         let wanted: Vec<Option<&str>> = schema.fields().iter().zip(places).map(|(f, place)| match place.map(|i| &self.0[i]) {
             // (a field, which the plan names by its whole path: `t.s[f]`, `(s).f`)
             Some(Heading::Column(name)) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name.as_str()),
-            Some(Heading::Text(text) | Heading::Unnest(text)) => Some(text),
+            Some(Heading::Text(text) | Heading::Unnest(text)) => Some(text.as_str()),
             Some(Heading::Plan | Heading::Spread) => None,
             // (a struct's, unnested by `recursive := true`: `pondra_unnest_deep(t.s).f`)
             None => f.name().strip_prefix("pondra_unnest_deep(").and_then(|n| n.rsplit_once(").")).map(|(_, field)| field),
