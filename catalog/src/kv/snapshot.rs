@@ -108,7 +108,8 @@ pub(super) type Read = (Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log);
 /// them, the records (`BTreeMap` by key), and the log (`after` of the log's files, listed beside the snapshots, and the newest's mark). With
 /// no snapshot listed, the state starts empty at mark 0, when the log holds file 1 and at most `LOG_FILES` files (`from_nothing`).
 /// None when one of them can't be had, or the newest is over `most` bytes (none is read then): the caller opens the store. An error
-/// when the bucket itself refuses (a listing, or the snapshot's read: no rights, no network). Two round trips, three requests and one a log file since.
+/// when the bucket itself refuses (a listing, or a read of the snapshot or the log: no rights, no network). Two round trips, three
+/// requests and one a log file since.
 pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>, most: u64)
     -> Result<Option<Read>, Error> {
     let (listed, files) = tokio::try_join!(listed(store), files)?;
@@ -123,10 +124,9 @@ pub(super) async fn read(store: &Store, files: impl std::future::Future<Output =
         Err(object_store::Error::NotFound { .. }) => return Ok(None), // (a newer one took its place since the listing)
         Err(e) => return Err(Error::new(false, e)),
     };
-    // (a log file that can't be read was taken since the listing: the log can't be laid over, as with a hole in it)
-    let (Some(all), Ok(Some(log))) = (decode(&got), log) else { return Ok(None) };
+    // (a log file that isn't there was taken since the listing: the log can't be laid over, as with a hole in it)
+    let (Some(all), Some(mut log)) = (decode(&got), Error::unless_refused(log)?) else { return Ok(None) };
     let mut state = Snapshot::new(all);
-    let mut log = log;
     if state.lay(std::mem::take(&mut log.changes)).is_none() {
         return Ok(None);
     }
@@ -150,12 +150,12 @@ async fn from_nothing(files: Files, after: impl FnOnce(Files, u64) -> BoxFuture<
 
 /// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`), as a reader that
 /// moves on by `ahead`, or by itself once it is polled (`log_reader::over`); None when `read` has none, and the caller opens the
-/// store. `listed` is the time before its first request: what the log's listing says is no older than that. Its values stay slices of the
+/// store; an error when the bucket refuses, as the store's own reader would ask it again for ever. `listed` is the time before its first request: what the log's listing says is no older than that. Its values stay slices of the
 /// snapshot's body, which lives as long as they do: for a statement's life that is less than a copy of each (`log_reader::copied`).
-pub async fn opened(store: &Store, folder: bool, cache_dir: Option<std::path::PathBuf>) -> Option<Arc<dyn Kv>> {
+pub async fn opened(store: &Store, folder: bool, cache_dir: Option<std::path::PathBuf>) -> Result<Option<Arc<dyn Kv>>, Error> {
     let listed = Began::now();
-    let (_, _, all, log) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true), u64::MAX).await.ok()??;
-    Some(log_reader::over(store.clone(), folder, cache_dir, all, log.last, log.tag, listed))
+    let found = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true), u64::MAX).await;
+    Ok(Error::unless_refused(found)?.map(|(_, _, all, log)| log_reader::over(store.clone(), folder, cache_dir, all, log.last, log.tag, listed) as Arc<dyn Kv>))
 }
 
 fn encode<K: AsRef<[u8]>>(all: &BTreeMap<K, Bytes>) -> std::io::Result<Vec<u8>> {

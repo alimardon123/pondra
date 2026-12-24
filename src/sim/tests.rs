@@ -2,19 +2,45 @@
 //! (`PONDRA_SIM_SEED` runs one alone). The harness's own copies (tools/harness.py) stay for what the sim can't be: real
 //! processes, sockets and buckets.
 use super::cluster::Cluster;
-use super::faults::{Faults, Odds};
+use super::faults::{Faults, Odds, Op};
 use crate::terms::LEASE;
 use std::time::Duration;
 
 /// The seeds a scenario runs over: `PONDRA_SIM_SEED`'s alone, else `PONDRA_SIM_SEEDS` of them (2 by default) from
-/// `PONDRA_SIM_FROM` (1 by default). CI runs 8 a pull request, and 2,000 a night from one the date names, one process a
-/// seed (sim.yml, tools/sim_seeds.py); a failing seed is named in its failure, and `PONDRA_SIM_SEED` runs it again alone.
+/// `PONDRA_SIM_FROM` (1 by default). CI runs 8 a pull request, and up to 2,000 a night from one the date names, one process
+/// a seed (sim.yml, tools/sim_seeds.py); a failing seed is named in its failure, and `PONDRA_SIM_SEED` runs it again alone.
 fn seeds() -> Vec<u64> {
     if let Some(one) = crate::env::parse::<u64>("PONDRA_SIM_SEED") {
         return vec![one];
     }
     let from = crate::env::parse::<u64>("PONDRA_SIM_FROM").unwrap_or(1);
     (from..from + crate::env::parse::<u64>("PONDRA_SIM_SEEDS").unwrap_or(2)).collect()
+}
+
+/// `ways` as `seed` tries them. A scenario that starts clusters anew for each of many ways (the moment a writer falls asleep,
+/// the query a member dies in) deals them over `of` seeds in a row, a way in `of` each: between them they try every way, and
+/// each takes the time of a few. A seed alone (`PONDRA_SIM_SEED`: one of a night's) is dealt its own, and a run of fewer than
+/// `of` seeds tries every way in each, so a way that failed there fails again with `PONDRA_SIM_FROM` and `PONDRA_SIM_SEEDS=1`.
+fn dealt<T>(seed: u64, of: usize, ways: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
+    assert!(of <= 8, "a pull request's 8 seeds try every way");
+    let alone = crate::env::parse::<u64>("PONDRA_SIM_SEED").is_some();
+    dealt_in(if alone { of } else { seeds().len() }, seed, of, ways)
+}
+
+/// `dealt`, in a run of `run` seeds.
+fn dealt_in<T>(run: usize, seed: u64, of: usize, ways: impl IntoIterator<Item = T>) -> impl Iterator<Item = T> {
+    let (first, each) = if run < of { (0, 1) } else { (seed as usize % of, of) };
+    ways.into_iter().skip(first).step_by(each)
+}
+
+#[test]
+fn seeds_in_a_row_try_every_way_between_them_and_a_short_run_in_each() {
+    for of in 1..=8 {
+        let mut tried: Vec<u32> = (3..3 + of as u64).flat_map(|seed| dealt_in(8, seed, of, 0..14)).collect();
+        tried.sort();
+        assert!(tried.iter().copied().eq(0..14), "each way once over {of} seeds: {tried:?}");
+        assert!(dealt_in(of - 1, 3, of, 0..14).eq(0..14), "a run of {} seeds: every way in each", of - 1);
+    }
 }
 
 /// The rows of `answer` (a `/sql` answer: a JSON array of objects).
@@ -1001,7 +1027,7 @@ async fn a_caller_gone_mid_commit_loses_nobodys_rows() {
         c.sql(0, "INSERT INTO t VALUES (0, 0)").await.unwrap();
         c.faults(0).far(TRIP);
         let mut landed = 1;
-        for ms in (0..500).step_by(20) {
+        for ms in dealt(seed, 5, (0..500).step_by(20)) {
             let gone = Duration::from_millis(ms);
             for (what, sql) in [("files", "INSERT INTO t SELECT i, 0 FROM generate_series(1, 1) AS s(i)"), ("change", "UPDATE t SET n = n + 1 WHERE id = 0")] {
                 let ask = |job: &str| { let path = format!("/sql?job={what}-{job}-{ms}"); async move { c.ask(0, "POST", &path, sql.as_bytes().to_vec()).await } };
@@ -2490,7 +2516,7 @@ async fn a_leader_that_opened_its_store_for_a_follower_leaves_a_commit_at_the_lo
 #[tokio::test(start_paused = true)]
 async fn a_one_off_writer_that_slept_through_others_writes_its_row_once() {
     let cases = [("INSERT INTO t VALUES (1)", vec![1, 2, 3, 4]), ("CHECKPOINT", vec![2, 3, 4])];
-    for (seed, (slept_in, rows), trips) in seeds().into_iter().flat_map(|s| cases.iter().flat_map(move |case| (0..5).map(move |trips| (s, case.clone(), trips)))) {
+    for (seed, (slept_in, rows), trips) in seeds().into_iter().flat_map(|s| cases.iter().flat_map(move |case| dealt(s, 5, 0..5).map(move |trips| (s, case.clone(), trips)))) {
         let c = Cluster::new(seed, 2);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
         let sleeper = c.guest_faults(1);
@@ -2649,6 +2675,55 @@ async fn a_program_whose_first_writes_answer_is_lost_knows_its_own_file() {
     }
 }
 
+/// As `a_program_whose_first_writes_answer_is_lost_knows_its_own_file`, and what fails is the look beside the write: the bucket refuses to say
+/// what comes after the log's last file, then takes the write's. The write is in, so it is told so, and no error that a client sends it again on.
+#[tokio::test(start_paused = true)]
+async fn a_program_whose_look_fails_beside_a_write_that_lands_says_it_landed() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.owned();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1], "seed {seed}: the first read\n{}", c.met());
+        c.faults(0).set(Op::Get, Odds { fail: 1.0, ..Default::default() });
+        let (status, code, said) = c.ask_with(0, "POST", "/sql", &[], b"INSERT INTO t VALUES (2)".to_vec()).await.unwrap();
+        c.faults(0).calm();
+        assert_eq!((status, code), (200, None), "seed {seed}: the write: {}\n{}", String::from_utf8_lossy(&said), c.met());
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1, 2], "seed {seed}: the read after the write\n{}", c.met());
+        // (a read has nothing of its own in the log to go by: it says that it can't look)
+        c.faults(0).set(Op::Get, Odds { fail: 1.0, ..Default::default() });
+        let (status, code, _) = c.ask_with(0, "POST", "/sql", &[], b"SELECT id FROM t".to_vec()).await.unwrap();
+        c.faults(0).calm();
+        assert!((status, code.as_deref()) == (503, Some("08006")) || status == 200, "seed {seed}: the read: {status} {code:?}\n{}", c.met());
+    }
+}
+
+/// A node stopped while the bucket answers nothing, with a file of its log on the way and the claim of its late start waiting for that file,
+/// ends all the same: each wait of a stop has its bound.
+#[tokio::test(start_paused = true)]
+async fn a_program_stopped_while_its_claim_waits_for_the_bucket_ends() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.owned();
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        c.faults(0).freeze();
+        let write = async {
+            let _ = c.ask_with(0, "POST", "/sql", &[], b"INSERT INTO t VALUES (1)".to_vec()).await;
+        };
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(8)).await; // (it claims five seconds after its start)
+            c.stop(0);
+            c.until("member 0 ends", Duration::from_secs(120), || async { !c.up(0) }).await
+        };
+        tokio::select! {
+            ended = stop => { ended.unwrap_or_else(|e| panic!("seed {seed}: {e}")); }
+            () = async { write.await; std::future::pending().await } => {}
+        }
+    }
+}
+
 /// A program that opens a lake nobody leads leads five seconds after its start, with nothing asked of it: seven seconds on,
 /// one write to `cluster/term/` is there (ADR-105). And a statement that needs a leader, sent first thing, is answered only once
 /// the term is claimed: a `CREATE TABLE` in the first second is answered with that write already there.
@@ -2710,7 +2785,7 @@ async fn a_program_that_reads_after_others_wrote_reads_their_rows() {
 async fn a_program_that_slept_reads_what_others_wrote_and_folded() {
     for seed in seeds() {
         for slept in [45u64, 100] {
-            for trips in 0..7u32 {
+            for trips in dealt(seed, 7, 0..7u32) {
                 let c = Cluster::new(seed, 1);
                 c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
                 c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
@@ -2812,7 +2887,7 @@ async fn a_program_that_ends_while_another_leads_leaves_that_ones_term() {
 /// again. The sleeper's file, sent as it wakes, would be below all that anybody reads: its statement runs again instead. The table and the row are both there.
 #[tokio::test(start_paused = true)]
 async fn a_leader_that_slept_before_its_first_file_doesnt_take_a_deleted_files_number() {
-    for (seed, trips) in seeds().into_iter().flat_map(|s| (0..6u32).map(move |trips| (s, trips))) {
+    for (seed, trips) in seeds().into_iter().flat_map(|s| dealt(s, 6, 0..6u32).map(move |trips| (s, trips))) {
         let c = Cluster::new(seed, 1);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
         let terms = || async { c.bucket().paths("lake/cluster/term/").await.len() };
@@ -2911,7 +2986,7 @@ async fn sent_until_it_lands(c: &Cluster, g: usize, sql: &str, job: &str) -> any
 #[tokio::test(start_paused = true)]
 async fn a_leader_that_starts_beside_a_one_off_write_answers_with_its_row() {
     for seed in seeds() {
-        for step in 0..14u32 {
+        for step in dealt(seed, 7, 0..14u32) {
             let c = Cluster::new(seed, 1);
             c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
             c.faults(0).far(TRIP);
@@ -2941,7 +3016,7 @@ async fn a_leader_that_starts_beside_a_one_off_write_answers_with_its_row() {
 async fn a_one_off_writer_that_slept_alone_writes_its_row_once() {
     for seed in seeds() {
         for slept in [45u64, 55, 100] {
-            for trips in 0..7u32 {
+            for trips in dealt(seed, 7, 0..7u32) {
                 let c = Cluster::new(seed, 1);
                 c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
                 let sleeper = c.guest_faults(1);
@@ -4498,7 +4573,7 @@ async fn a_lost_members_scans_are_shared_and_every_row_counts_once() {
     ];
     let mut first = true;
     for seed in seeds() {
-        for (name, q) in queries {
+        for (name, q) in dealt(seed, 5, queries) {
             for stepped in [false, true] {
                 for point in ["after_shuffle_put", "after_shuffle_step_1_put"] {
                     let way = format!("{name}, {}, member 2 stopped at {point}", if stepped { "one step after another" } else { "all steps at once" });

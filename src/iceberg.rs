@@ -81,7 +81,7 @@ pub(crate) struct Published {
     /// serializable changes) sees only files that are new.
     #[serde(default)]
     since: BTreeMap<String, (u64, i64)>,
-    /// The table's rows as of the last version (`TableMeta::rows_at`, its last purge): a version
+    /// The table's rows as of the last version (`TableMeta::came`, its last purge): a version
     /// whose files changed but not these only rewrote them.
     #[serde(default)]
     rows: (u64, u64),
@@ -539,7 +539,7 @@ async fn publish_as(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&N
     let added: u64 = written.iter().map(|(_, a)| a).chain(more.values().flatten()).filter(data).map(|a| a.added.map_or(a.files, |x| x.0)).sum();
     // (merged, sealed or rewritten files, the same rows: a `replace`, which a writer's check of what
     // was added or deleted since it read the table passes over, as it does a compaction)
-    let rows_now = (meta.rows_at, meta.purged());
+    let rows_now = (meta.came(), meta.purged());
     let op = match (went.is_empty() && !inline_changed && fresh.is_empty(), st.version > 0 && st.rows == rows_now && named.is_none()) {
         (false, true) => "replace",
         _ if went.is_empty() && !inline_changed => "append",
@@ -1470,7 +1470,7 @@ async fn derive(lake: &Lake, table: &str, meta: &TableMeta, write: bool, history
         false => HashSet::new(),
     };
     let mk = Making { lake, dir: dir.clone(), here: here.clone(), shape: shape_s, schema, layout, cols: columns(meta), write, named: meta.named.clone(), there };
-    let mut st = Published { uuid, version: 1, shape, location: here.clone(), rows: (meta.rows_at, meta.purged()), derived: true, ..Default::default() };
+    let mut st = Published { uuid, version: 1, shape, location: here.clone(), rows: (meta.came(), meta.purged()), derived: true, ..Default::default() };
     let mut sealed = vec![];
     // (each manifest of ours read and made Iceberg's side by side, as a plan reads them: one after another, a load of a table
     // of 100 manifests on S3-compatible storage took 12 s)

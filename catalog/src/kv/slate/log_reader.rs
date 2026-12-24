@@ -82,12 +82,12 @@ struct Pause {
 }
 
 /// The catalog as a log-following reader holds it, looked at every `poll`. None where its state can't be had: no state
-/// (`begin`). The caller opens the catalog some other way then.
-pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> Option<Arc<dyn Kv>> {
-    let at = begin(&store, cache_dir.clone(), AT_OPEN).await.ok()??;
+/// (`begin`). The caller opens the catalog some other way then. An error when the bucket refuses: any other way would ask it for ever.
+pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> Result<Option<Arc<dyn Kv>>, Error> {
+    let Some(at) = Error::unless_refused(begin(&store, cache_dir.clone(), AT_OPEN).await)? else { return Ok(None) };
     let reader = over(store, folder, cache_dir, at.all.into_all(), at.last, at.tag, at.listed);
     reader.poll(poll);
-    Some(reader as Arc<dyn Kv>)
+    Ok(Some(reader as Arc<dyn Kv>))
 }
 
 /// A reader over a state already read (`snapshot::opened`'s, or `begin`'s): the catalog's records as `all`, its log's last file
@@ -395,7 +395,8 @@ mod tests {
 
     /// A store that counts its GETs and LISTs, and whose GETs of the paths it hides are not found (its LISTs still show them):
     /// a file the collector took between a listing and its read, or a manifest that can't be read. It can refuse every GET and LIST,
-    /// as a bucket does whose credentials ran out, and take its time over each GET.
+    /// as a bucket does whose credentials ran out, or every GET of the log and the manifests alone, as when they ran out once the
+    /// snapshot was read; and take its time over each GET.
     #[derive(Debug)]
     struct Counted {
         inner: InMemory,
@@ -403,12 +404,14 @@ mod tests {
         lists: AtomicU64,
         hidden: std::sync::Mutex<Vec<String>>, // path prefixes
         refuses: AtomicBool,
+        refuses_own: AtomicBool,
         slow_ms: AtomicU64,
     }
 
     impl Counted {
-        fn refused(&self) -> object_store::Result<()> {
-            match self.refuses.load(Relaxed) {
+        fn refused(&self, at: Option<&Path>) -> object_store::Result<()> {
+            let own = at.is_some_and(|at| ["catalog/wal/", "catalog/manifest/"].iter().any(|of| at.as_ref().starts_with(of)));
+            match own && self.refuses_own.load(Relaxed) || self.refuses.load(Relaxed) {
                 true => Err(object_store::Error::PermissionDenied { path: "the bucket".into(), source: "refused by the test".into() }),
                 false => Ok(()),
             }
@@ -428,7 +431,7 @@ mod tests {
         async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
             self.gets.fetch_add(1, Relaxed);
             tokio::time::sleep(Duration::from_millis(self.slow_ms.load(Relaxed))).await;
-            self.refused()?;
+            self.refused(Some(at))?;
             let path = at.to_string();
             if self.hidden.lock().unwrap().iter().any(|h| path.starts_with(h.as_str())) {
                 return Err(object_store::Error::NotFound { path, source: "hidden by the test".into() });
@@ -440,7 +443,7 @@ mod tests {
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.lists.fetch_add(1, Relaxed);
-            match self.refused() {
+            match self.refused(None) {
                 Ok(()) => self.inner.list(prefix),
                 Err(e) => futures::stream::iter([Err(e)]).boxed(),
             }
@@ -448,7 +451,7 @@ mod tests {
 
         fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.lists.fetch_add(1, Relaxed);
-            match self.refused() {
+            match self.refused(None) {
                 Ok(()) => self.inner.list_with_offset(prefix, offset),
                 Err(e) => futures::stream::iter([Err(e)]).boxed(),
             }
@@ -460,7 +463,7 @@ mod tests {
     }
 
     fn counted() -> Arc<Counted> {
-        Arc::new(Counted { inner: InMemory::new(), gets: AtomicU64::new(0), lists: AtomicU64::new(0), hidden: Default::default(), refuses: AtomicBool::new(false), slow_ms: AtomicU64::new(0) })
+        Arc::new(Counted { inner: InMemory::new(), gets: AtomicU64::new(0), lists: AtomicU64::new(0), hidden: Default::default(), refuses: AtomicBool::new(false), refuses_own: AtomicBool::new(false), slow_ms: AtomicU64::new(0) })
     }
 
     fn hide(c: &Counted, prefix: &str) { c.hidden.lock().unwrap().push(prefix.to_string()); }
@@ -851,6 +854,34 @@ mod tests {
         Ok(())
     }
 
+    /// A bucket that answers a listing and the snapshot, then refuses all else (its credentials ran out just then): the look says so at once
+    /// and holds nothing. SlateDB's reader isn't opened for it, which would ask for the manifest again for ever.
+    #[tokio::test]
+    async fn a_log_file_the_bucket_refuses_is_said_at_once() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1")]).await?;
+        let w = writer(&store).await?;
+        durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        c.refuses_own.store(true, Relaxed);
+        let begun = tokio::time::timeout(Duration::from_secs(20), begin(&store, None, AT_OPEN)).await;
+        assert!(begun.expect("an answer").is_err(), "the bucket's refusal, said");
+        // (a reader's open, as a node makes it, whatever the bucket refuses: the log and the manifests, or all)
+        for all in [false, true] {
+            c.refuses.store(all, Relaxed);
+            for poll in [crate::store::READER_POLL, crate::store::READER_ONE_SNAPSHOT] {
+                let opened = tokio::time::timeout(Duration::from_secs(20), slate::open_reader(store.clone(), false, false, None, poll)).await;
+                assert!(opened.expect("an answer").is_err(), "all refused: {all}, a look every {poll:?}: said by the open too");
+            }
+        }
+        c.refuses.store(false, Relaxed);
+        c.refuses_own.store(false, Relaxed);
+        let r = follow(&store).await?;
+        assert_model(&*r, &model(&[("a", "1"), ("b", "2")])).await?;
+        w.close().await?;
+        Ok(())
+    }
+
     /// The snapshot's reader has no task: it moves on by `ahead` and by nothing else, and once `poll` starts its task, by itself too.
     /// A lake with no snapshot whose log doesn't start at file 1 has no state to open from, so SlateDB's reader opens it, once: a
     /// reader that polls nothing (`poll` false), for the store's own open and two listings more (the snapshot's and the log's).
@@ -859,7 +890,7 @@ mod tests {
         let c = counted();
         let store: Store = c.clone();
         leader(&store, &[("a", "1")]).await?;
-        let r = snapshot::opened(&store, false, None).await.expect("the snapshot, and the log after it");
+        let r = snapshot::opened(&store, false, None).await?.expect("the snapshot, and the log after it");
         let w = writer(&store).await?;
         durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
         assert_model(&*r, &model(&[("a", "1")])).await?;
@@ -878,7 +909,7 @@ mod tests {
         w2.checkpoint().await?; // (in the store's files)
         w2.close().await?;
         s2.delete(&slate::wal_path(1)).await?;
-        assert!(snapshot::opened(&s2, false, None).await.is_none(), "a log without its first file has no state to open from");
+        assert!(snapshot::opened(&s2, false, None).await?.is_none(), "a log without its first file has no state to open from");
         let before = asked(&c2);
         let direct = slate::Reader::open(s2.clone(), false, None, crate::store::READER_ONE_SNAPSHOT).await?;
         let direct_asks = (asked(&c2).0 - before.0, asked(&c2).1 - before.1);

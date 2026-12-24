@@ -205,6 +205,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod packed_sort; // (a sort whose keys are packed into one number a row)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;

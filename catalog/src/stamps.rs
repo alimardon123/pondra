@@ -165,7 +165,7 @@ pub fn stamp(old: Option<&TableMeta>, new: &mut TableMeta, c: u64, n: u64, now: 
         took |= new.replaced.iter().any(|r| r.gone == c && r.since < c); // (a file the last whole version held, let go: its rows came out)
     }
     let added = new.files.iter().chain(&new.replaced).any(|f| f.since == c);
-    let moved = !rewound && !took && (added || let_go) && old.is_some_and(|o| o.rows_at == new.rows_at && o.purged() == new.purged());
+    let moved = !rewound && !took && (added || let_go) && old.is_some_and(|o| o.came() == new.came() && o.purged() == new.purged());
     took |= let_go && !moved;
     changed |= new.named.iter().any(|n| n.c == 0); // (an engine's commit names a version, `name`)
     new.stamped = from;

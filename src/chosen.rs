@@ -67,11 +67,8 @@ fn chose(p: &Arc<dyn ExecutionPlan>) -> Option<String> {
         let filters = if crate::join_filters::allowed(j) { ", filters its probe side" } else { "" };
         return Some(format!("hash join {:?}, {:?}{filters}", j.join_type(), j.partition_mode()));
     }
-    if let Some(s) = p.downcast_ref::<SortExec>() {
-        return Some(match s.fetch() {
-            Some(n) => format!("top {n}"),
-            None => "sort".into(),
-        });
+    if let Some(n) = p.downcast_ref::<SortExec>().and_then(|s| s.fetch()) {
+        return Some(format!("top {n}"));
     }
     if let Some(a) = p.downcast_ref::<AggregateExec>() {
         return match a.mode() {
@@ -83,6 +80,7 @@ fn chose(p: &Arc<dyn ExecutionPlan>) -> Option<String> {
     let name = p.name();
     match name {
         "ProjectionExec" | "FilterExec" | "RepartitionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "SortPreservingMergeExec" | "UnionExec" | "CooperativeExec" | "GlobalLimitExec" | "LocalLimitExec" => None,
+        "SortExec" => Some("sort".into()), // (`packed_sort` tells itself so too)
         _ => Some(name.trim_end_matches("Exec").to_string()),
     }
 }
