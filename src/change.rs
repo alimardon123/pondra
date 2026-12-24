@@ -877,11 +877,10 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
     let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
-    let point = match &stmt {
-        // (one key: no planning, ADR-036 §6. Not for a writer a filter on the table's rows holds: planned, so the filter
-        // reads the key's row, as every other row it changes)
-        crate::write::Stmt::Update(_, set, Some(cond)) if !append && !scope.filtered(&table) => crate::txn::point_change(lake, &table, &stored, None, set, cond).await?,
-        _ => None,
+    // (one key's row: no planning, ADR-036 §6)
+    let point = match crate::txn::point_change(&table, &stored, &stmt, scope) {
+        Some((key, set)) => crate::txn::change_one(lake, &table, &stored, &key, None, set, None).await?,
+        None => None,
     };
     let insert = matches!(stmt, crate::write::Stmt::Insert(..) | crate::write::Stmt::InsertInto(..));
     let rules = stored.rules()?;
