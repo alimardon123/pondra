@@ -3219,6 +3219,27 @@ mod tests {
                 .iter().map(|(c, t)| (c.to_string(), t.to_string())).collect();
             assert_eq!(pairs(door("DESCRIBE held").await, 0, 1), want, "DESCRIBE");
             assert_eq!(pairs(door("SHOW COLUMNS FROM held").await, 3, 4), want, "SHOW COLUMNS");
+            // What a table was declared with is said too: its key and its NOT NULLs take no NULL, a UNIQUE column, a DEFAULT. (Every
+            // column was said to take one, with no key, before 0.90.) A materialized view's group may be NULL.
+            let whole = |b: Vec<datafusion::arrow::array::RecordBatch>| -> Vec<String> {
+                let shown = |b: &datafusion::arrow::array::RecordBatch, i: usize, c: usize| datafusion::arrow::util::display::array_value_to_string(b.column(c), i).unwrap();
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| [0, 2, 3, 4].map(|c| shown(b, i, c)).map(|t| if t.is_empty() { "-".to_string() } else { t }).join(" "))).collect()
+            };
+            const DECLARED: &str = "(id INT PRIMARY KEY, a VARCHAR(3) NOT NULL, b INT UNIQUE, c INT DEFAULT 5, d INT, e INT, UNIQUE (d, e))";
+            let want = ["id NO PRI -", "a NO - -", "b YES UNI -", "c YES - 5", "d YES - -", "e YES - -"];
+            run(&format!("CREATE TABLE keyed {DECLARED}")).await.unwrap();
+            run("CREATE MATERIALIZED VIEW by_plain AS SELECT plain, count(*) AS n FROM held GROUP BY plain").await.unwrap();
+            assert_eq!(whole(door("DESCRIBE keyed").await), want, "a table's");
+            assert_eq!(pairs(door("SHOW COLUMNS FROM keyed").await, 3, 5).iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["NO", "NO", "YES", "YES", "YES", "YES"]);
+            assert_eq!(whole(door("DESCRIBE by_plain").await)[0], "plain YES - -", "a view's group");
+            for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON keyed TO ann"] {
+                run(sql).await.unwrap();
+            }
+            let ann = crate::signin::again(&app, &crate::auth::Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await.unwrap();
+            for name in ["keyed", "public.keyed"] {
+                let front = crate::routines::expand_front(&app.lake, &format!("DESCRIBE {name}"), &ann.scope).await.unwrap();
+                assert_eq!(whole(app.query_front(&front, &[], Some("0"), &ann.scope).await.unwrap()), want, "{name}, to one who may read it");
+            }
             assert_eq!(pairs(door("SHOW COLUMNS IN held").await, 1, 2)[0], ("public".to_string(), "held".to_string()), "its schema and table");
             assert_eq!(pairs(door("DESCRIBE held_v").await, 0, 1), vec![("u".to_string(), "text".to_string()), ("v".to_string(), "text".to_string())], "a view: its query's types");
             let answer = door("SELECT u, v FROM held").await;

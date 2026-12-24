@@ -1123,10 +1123,10 @@ pub async fn attachable(lake: &Lake, name: &str, fresh: bool) -> Result<()> {
 /// new database file.
 async fn lake_dir(dir: &str, node: &crate::node_state::NodeState) -> Result<(String, bool)> {
     let dir = &crate::memory_lake::place(dir); // (`:memory:`: a new lake in memory, which only opening makes: `Lifecycle::lead_elsewhere`)
-    if !dir.contains("://") {
-        std::fs::create_dir_all(dir).with_context(|| format!("no folder {dir}"))?;
-    }
-    let dir = full(dir)?;
+    let dir = match dir.contains("://") {
+        true => full(dir)?,
+        false => crate::store::open_store(dir, None)?.0, // (made if it isn't there, its user's alone: `folders::make`)
+    };
     if has_catalog(&dir, Some(&node.reaches)).await? {
         return Ok((dir, false));
     }
