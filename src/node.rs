@@ -3357,6 +3357,18 @@ mod tests {
             };
             assert!(got(ScalarValue::Int64(Some(77))).await, "a parameter's value: the point");
             assert!(!got(ScalarValue::Int64(None)).await, "a NULL parameter: SQL's");
+            // (rows that came straight into the table's files, or left them, after the commit it is read as of: a plan's to tell apart)
+            let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap();
+            let (upto, checks) = (app.lake.visible(), p.checks(&Default::default()).unwrap());
+            for (came, left) in [(0, 0), (1, 0), (0, 1)] {
+                let mut p = p.as_ref().clone();
+                let mut meta = p.meta.as_ref().clone();
+                meta.rows_at = meta.rows_at.max(came * (upto + 1));
+                meta.purges.extend((left > 0).then_some((upto + 1, 0)));
+                p.meta = std::sync::Arc::new(meta);
+                let read = crate::serve::by_column::rows(&app.lake, &p, &checks, (0, None), upto).await.unwrap();
+                assert_eq!(read.is_some(), came + left == 0, "files of a later commit: {came} {left}");
+            }
             // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it changes the table)
             in_session(&app, "bc-rr", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ").await.unwrap();
             let rr = crate::temp::SESSION.scope(inside("bc-rr"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();

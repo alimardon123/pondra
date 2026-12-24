@@ -44,8 +44,9 @@ const FILES: usize = 256;
 /// LIMIT). None: a plan answers it (the module's doc).
 pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most): (usize, Option<usize>), upto: u64) -> Result<Option<RecordBatch>> {
     let meta = &p.meta;
-    // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names)
-    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered || p.rest.asleep() {
+    // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names, and rows that came
+    // straight into files after `upto`, or left them, are a later commit's: a plan tells them apart)
+    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered || upto < meta.rows_at || upto < meta.purged() || p.rest.asleep() {
         return Ok(None);
     }
     // (newest first; those older than the last that may hold a value asked for neither hold a row nor hide one)
