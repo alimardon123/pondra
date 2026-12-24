@@ -215,7 +215,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
     if app.members.cut_off() && !crate::node_state::still_taken(path) {
         // (a leader that can't reach the bucket can't commit, and its reads may already be stale:
         // another node leads soon. The cluster's own calls and the health checks still go through.)
-        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], crate::statement::CUT_OFF_SAYS).into_response();
+        return not_now("57P03", crate::statement::CUT_OFF_SAYS);
     }
     let header = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(String::from);
     let credential = crate::auth::Credential::of_headers(req.headers()); // (read alike at every door: `auth::Credential`)
@@ -280,7 +280,7 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
         None if starting && needed == crate::auth::Role::None => crate::auth::Principal::of(crate::auth::Role::None), // (a probe while it catches up: answered, never held)
         // (still catching up after 10 s: its catalog may lack its leader's users, so nobody it can't sign in is let in as an
         // open node's caller: asked again in a moment, as a table it doesn't hold yet is, `Lake::table_meta_if`)
-        None if !*app.lake.caught.borrow() => return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], crate::statement::CATCHING_UP).into_response(),
+        None if !*app.lake.caught.borrow() => return not_now("57P03", crate::statement::CATCHING_UP),
         None if app.open().await => match crate::auth::cross_site(req.headers(), req.method(), from, app.members.me()) {
             Some(why) => return (StatusCode::FORBIDDEN, why).into_response(), // (a browser's page from elsewhere: `auth::cross_site`)
             None => {
@@ -366,7 +366,10 @@ async fn guard(State(app): State<App>, mut req: Request, next: Next) -> Response
 }
 
 /// What a request gets from a stopping node that doesn't take it (`guard`): a retry, at another node.
-fn stopping_says() -> Response { (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")], "this node is stopping: ask another").into_response() }
+fn stopping_says() -> Response { not_now("57P01", "this node is stopping: ask another") }
+
+/// A request turned away before any of it ran: when to ask again, and the SQLSTATE every other door says it with.
+fn not_now(code: &'static str, why: &'static str) -> Response { (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1"), ("x-pondra-sqlstate", code)], why).into_response() }
 
 /// The queries the node may stop for memory (`oom.rs`): a client's query, which its client asks again
 /// or gives up on, and a joined page's staged INSERT (`writer::insert_staged`), which its page sends again. Not
@@ -523,7 +526,7 @@ async fn append_rows(app: &App, name: &str, p: AppendParams, headers: HeaderMap,
     let name = &crate::writer::place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
     let arrow = headers.get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"application/vnd.apache.arrow"));
-    let (batch, left_out) = writer.read_sent(&body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
+    let (batch, left_out) = writer.read_sent(body, arrow)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`; the body goes with it)
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
     let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
     Ok(Json(queued.ack.await?))
