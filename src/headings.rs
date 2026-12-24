@@ -13,7 +13,7 @@ use anyhow::Result;
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_plan::{expressions::Column, projection::ProjectionExec, ExecutionPlan, PhysicalExpr};
-use datafusion::sql::sqlparser::ast::{AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, SelectItem, SetExpr, SetQuantifier, Statement};
+use datafusion::sql::sqlparser::ast::{AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Query, SelectItem, SetExpr, SetQuantifier, Statement};
 
 use crate::text::ident;
 
@@ -26,6 +26,8 @@ enum Heading {
     Column(String),
     /// By its own text.
     Text(String),
+    /// An `unnest`: a list's by its own text, a struct's as the plan names its fields.
+    Unnest(String),
     /// Any number of columns (`*`, `COLUMNS(…)`), as the plan names them.
     Spread,
 }
@@ -38,15 +40,15 @@ impl Headings {
     /// Those of a script's one statement, a query. None: its plan's names are its headings.
     pub fn of(stmts: &[Statement]) -> Option<Arc<Headings>> {
         let [Statement::Query(q)] = stmts else { return None };
-        let items: Vec<Heading> = list(&q.body)?.iter().map(heading).collect();
-        let other = |h: &Heading| matches!(h, Heading::Column(_) | Heading::Text(_));
+        let items: Vec<Heading> = list(q)?.iter().map(heading).collect();
+        let other = |h: &Heading| matches!(h, Heading::Column(_) | Heading::Text(_) | Heading::Unnest(_));
         items.iter().any(other).then(|| Arc::new(Headings(items)))
     }
 
     /// What tells two queries of one text by their headings: a front may write two spellings alike (`nvl(a, b)`, `ifnull(a, b)`).
     pub fn key(&self) -> String {
         let texts = self.0.iter().filter_map(|h| match h {
-            Heading::Column(name) | Heading::Text(name) => Some(name.as_str()),
+            Heading::Column(name) | Heading::Text(name) | Heading::Unnest(name) => Some(name.as_str()),
             Heading::Plan | Heading::Spread => None,
         });
         format!("{:?}", texts.collect::<Vec<_>>())
@@ -55,12 +57,16 @@ impl Headings {
     /// `schema` under these headings, no two alike (`1`, `1_1`: a JSON row is keyed by them). None: they are its own names, or
     /// the items don't fit its columns.
     fn schema(&self, schema: &Schema) -> Option<SchemaRef> {
-        let spreads: Vec<bool> = self.0.iter().map(|h| *h == Heading::Spread).collect();
-        let places = places(schema.fields().len(), &spreads)?;
+        let widths: Vec<Width> = self.0.iter().map(|h| match h {
+            Heading::Spread => Width::Any,
+            Heading::Unnest(_) => Width::Unnest,
+            Heading::Plan | Heading::Column(_) | Heading::Text(_) => Width::One,
+        }).collect();
+        let places = places(schema, &widths)?;
         let wanted: Vec<Option<&String>> = schema.fields().iter().zip(places).map(|(f, place)| match &self.0[place?] {
             // (a field, which the plan names by its whole path: `t.s[f]`, `(s).f`)
             Heading::Column(name) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name),
-            Heading::Text(text) => Some(text),
+            Heading::Text(text) | Heading::Unnest(text) => Some(text),
             Heading::Plan | Heading::Spread => None,
         }).collect();
         let mut taken: HashSet<String> = schema.fields().iter().zip(&wanted).filter(|(_, w)| w.is_none()).map(|(f, _)| f.name().clone()).collect();
@@ -96,10 +102,29 @@ impl Headings {
     }
 }
 
-/// Which item of a list each of an answer's `columns` is, None for one that a spread covers (`spreads`: whether an item is any
-/// number of columns). An item that is no spread is one column, and the spreads cover what those leave. None when the places
-/// can't be known: a count that doesn't fit, or two runs of spreads with another item between them.
-pub fn places(columns: usize, spreads: &[bool]) -> Option<Vec<Option<usize>>> {
+/// How many columns an item of a SELECT list is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Width {
+    One,
+    /// Any number: a `*`, `COLUMNS(…)`.
+    Any,
+    /// A list's `unnest`, one column, or a struct's, one for each field: the plan's names tell which.
+    Unnest,
+}
+
+/// Which item of a list (`items`: how many columns each is) each of an answer's columns is, None for one that is of a spread.
+/// None when the places can't be known (`placed`).
+pub fn places(columns: &Schema, items: &[Width]) -> Option<Vec<Option<usize>>> {
+    let n = columns.fields().len();
+    // (the plan names a list's `unnest` by its call, `UNNEST(t.l)`, and a struct's by the struct's fields)
+    let lists = |p: &Vec<Option<usize>>| p.iter().zip(columns.fields()).all(|(place, f)| place.is_none_or(|i| items[i] != Width::Unnest || f.name().contains('(')));
+    let spreads = |of: &dyn Fn(Width) -> bool| items.iter().map(|w| of(*w)).collect::<Vec<bool>>();
+    placed(n, &spreads(&|w| w == Width::Any)).filter(lists).or_else(|| placed(n, &spreads(&|w| w != Width::One)))
+}
+
+/// `places` where an item is a spread or one column: an item that is no spread is one column, and the spreads cover what those
+/// leave. None for a count that doesn't fit, or two runs of spreads with another item between them.
+fn placed(columns: usize, spreads: &[bool]) -> Option<Vec<Option<usize>>> {
     // (a run of spreads starts at a spread that is first or follows another item)
     let runs = spreads.windows(2).filter(|w| matches!(w, [false, true])).count() + usize::from(spreads.first() == Some(&true));
     let width = columns.checked_sub(spreads.iter().filter(|s| !**s).count())?;
@@ -126,26 +151,33 @@ pub fn written(sql: &str) -> Option<Arc<Headings>> {
     Headings::of(crate::parsed::shared(sql).as_ref().as_ref().ok()?)
 }
 
-/// The SELECT list that names a query's columns: a UNION's first; none BY NAME, which puts its sides together by theirs.
-fn list(body: &SetExpr) -> Option<&[SelectItem]> {
-    match body {
-        SetExpr::Select(s) => Some(&s.projection),
-        SetExpr::Query(q) => list(&q.body),
-        SetExpr::SetOperation { set_quantifier: SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName, .. } => None,
-        SetExpr::SetOperation { left, .. } => list(left),
-        _ => None,
+/// The SELECT list that names a query's columns: a UNION's first; none BY NAME, which puts its sides together by theirs, and
+/// none before a pipe (`|> SELECT …`), whose columns may be others.
+fn list(q: &Query) -> Option<&[SelectItem]> {
+    fn of(body: &SetExpr) -> Option<&[SelectItem]> {
+        match body {
+            SetExpr::Select(s) => Some(&s.projection),
+            SetExpr::Query(q) => list(q),
+            SetExpr::SetOperation { set_quantifier: SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName, .. } => None,
+            SetExpr::SetOperation { left, .. } => of(left),
+            _ => None,
+        }
     }
+    if q.pipe_operators.is_empty() { of(&q.body) } else { None }
 }
 
 /// `list`'s, to change.
-fn list_mut(body: &mut SetExpr) -> Option<&mut Vec<SelectItem>> {
-    list(body)?; // (none: as `list` says)
-    match body {
-        SetExpr::Select(s) => Some(&mut s.projection),
-        SetExpr::Query(q) => list_mut(&mut q.body),
-        SetExpr::SetOperation { left, .. } => list_mut(left),
-        _ => None,
+fn list_mut(q: &mut Query) -> Option<&mut Vec<SelectItem>> {
+    fn of(body: &mut SetExpr) -> Option<&mut Vec<SelectItem>> {
+        match body {
+            SetExpr::Select(s) => Some(&mut s.projection),
+            SetExpr::Query(q) => of(&mut q.body),
+            SetExpr::SetOperation { left, .. } => of(left),
+            _ => None,
+        }
     }
+    list(q)?; // (none: as `list` says)
+    of(&mut q.body)
 }
 
 /// The look of `tree_pass`: a CREATE with a SELECT in it.
@@ -173,15 +205,15 @@ fn made(stmts: &mut [Statement]) -> bool {
             Statement::CreateView(v) if v.columns.is_empty() => Some(&mut *v.query),
             _ => None,
         };
-        changed |= query.and_then(|q| list_mut(&mut q.body)).is_some_and(|items| named(items));
+        changed |= query.and_then(list_mut).is_some_and(|items| named(items));
     }
     changed
 }
 
 /// Does the door that makes a view of `query` name a column of it (`name_of`): made again at another, it may have another name.
 #[cfg(feature = "lake")]
-pub(crate) fn by_door(query: &datafusion::sql::sqlparser::ast::Query) -> bool {
-    crate::pg_catalog::speaks() && list(&query.body).is_some_and(|items| items.iter().any(|i| matches!(heading(i), Heading::Text(_))))
+pub(crate) fn by_door(query: &Query) -> bool {
+    crate::pg_catalog::speaks() && list(query).is_some_and(|items| items.iter().any(|i| matches!(heading(i), Heading::Text(_))))
 }
 
 /// The name of an expression `e` whose text is `text`: that, or what a Postgres client expects of it (`sum`, `?column?`).
@@ -192,6 +224,38 @@ fn name_of(e: &Expr, text: String) -> String {
     }
     let _ = e;
     text
+}
+
+/// `sql`, a query's text, with its columns named as a table's made of it would be: what DESCRIBE and SUMMARIZE name them.
+/// `sql` as it is where nothing is named, or it is no plain query.
+pub(crate) fn spelled(sql: &str) -> String {
+    let Ok(mut stmts) = crate::parsed::generic(sql) else { return sql.to_string() };
+    let query = match stmts.as_mut_slice() {
+        [Statement::Query(q)] => list_mut(q).is_some_and(|items| named(items)),
+        _ => false,
+    };
+    if query { crate::text::print(&stmts[0]) } else { sql.to_string() }
+}
+
+/// Are two views' queries one, but for the names `named` gave their columns: a door's own, or none by an earlier build?
+#[cfg(feature = "lake")]
+pub(crate) fn same(old: &str, new: &str) -> bool { old == new || unnamed(old).is_some_and(|old| unnamed(new) == Some(old)) }
+
+/// `sql`, a query's text, without the names that `named` gives its columns, at whichever door it did. None: no plain query.
+#[cfg(feature = "lake")]
+fn unnamed(sql: &str) -> Option<String> {
+    let mut stmts = crate::parsed::generic(sql).ok()?;
+    let [Statement::Query(q)] = stmts.as_mut_slice() else { return None };
+    for item in list_mut(q)? {
+        if let SelectItem::ExprWithAlias { expr, alias } = item {
+            let numbered = |k: &str| k.is_empty() || k.strip_prefix('_').is_some_and(|k| k.bytes().all(|b| b.is_ascii_digit()));
+            let given = |name: String| alias.quote_style == Some('"') && alias.value.strip_prefix(&name).is_some_and(numbered);
+            if given(crate::text::print(expr)) || given(crate::pg_names::colname(expr)) {
+                *item = SelectItem::UnnamedExpr(expr.clone());
+            }
+        }
+    }
+    Some(crate::text::print(&stmts[0]))
 }
 
 /// Gives each item its heading with an AS, where the plan would name it otherwise: an expression by its text, no two alike.
@@ -207,8 +271,8 @@ fn named(items: &mut [SelectItem]) -> bool {
         let (SelectItem::UnnamedExpr(e), Heading::Text(text)) = (&*item, heading) else { continue };
         let name = free(&name_of(e, text), &taken);
         taken.insert(name.clone());
-        if spreads(e) || name == "count(*)" {
-            continue; // (a struct's `unnest` is its fields; the plan's own name for it)
+        if name == "count(*)" {
+            continue; // (the plan's own name for it)
         }
         *item = SelectItem::ExprWithAlias { expr: e.clone(), alias: Ident::with_quote('"', name) };
         changed = true;
@@ -216,8 +280,14 @@ fn named(items: &mut [SelectItem]) -> bool {
     changed
 }
 
-/// May `e` be more columns than one: an `unnest`, of a struct.
-fn spreads(e: &Expr) -> bool { matches!(e, Expr::Function(f) if called(f, "unnest")) }
+/// Is `e` an `unnest`: of a struct, more columns than one.
+pub(crate) fn unnests(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) => unnests(e),
+        Expr::Function(f) => called(f, "unnest"),
+        _ => false,
+    }
+}
 
 /// `name`, or the first of `name_1`, `name_2`… that is not `taken`.
 fn free(name: &str, taken: &HashSet<String>) -> String {
@@ -228,6 +298,7 @@ fn heading(item: &SelectItem) -> Heading {
     match item {
         SelectItem::ExprWithAlias { .. } => Heading::Plan,
         SelectItem::UnnamedExpr(e) if of_columns(e) => Heading::Spread,
+        SelectItem::UnnamedExpr(e) if unnests(e) => Heading::Unnest(crate::text::print(e)),
         SelectItem::UnnamedExpr(e) => column(e).map_or_else(|| Heading::Text(crate::text::print(e)), Heading::Column),
         _ => Heading::Spread,
     }
@@ -297,6 +368,16 @@ mod tests {
             ("SELECT max(COLUMNS(*)) FROM t", &["a", "b"], &["a", "b"]),
             ("SELECT a + 1, spark_generator('explode', make_array(), l) FROM t", &["t.a + Int64(1)", "col"], &["a + 1", "col"]),
             ("VALUES (1)", &["column1"], &["column1"]),
+            // (a list's unnest is a column, a struct's its fields)
+            ("SELECT unnest(l), a + 1, * FROM t", &["UNNEST(t.l)", "t.a + Int64(1)", "a"], &["unnest(l)", "a + 1", "a"]),
+            ("SELECT *, (unnest(l)) FROM t", &["a", "UNNEST(t.l)"], &["a", "(unnest(l))"]),
+            ("SELECT unnest(s), a + 1 FROM t", &["x", "y", "t.a + Int64(1)"], &["x", "y", "a + 1"]),
+            ("SELECT unnest(s), a + 1 FROM t", &["x", "t.a + Int64(1)"], &["x", "a + 1"]),
+            ("SELECT unnest(s), a + 1, * FROM t", &["x", "y", "t.a + Int64(1)", "a"], &["x", "y", "t.a + Int64(1)", "a"]),
+            ("SELECT *, unnest(s), a + 1 FROM t", &["a", "x", "y", "t.a + Int64(1)"], &["a", "x", "y", "a + 1"]),
+            // (a pipe's columns are its own)
+            ("SELECT a + 1, b FROM t |> SELECT b, 7 AS y", &["b", "y"], &["b", "y"]),
+            ("(SELECT a + 1 FROM t |> SELECT 5 AS z)", &["z"], &["z"]),
             ("SELECT 1 + 1", &["one", "two"], &["one", "two"]),
             ("SELECT *, 1 + 1, * FROM t", &["a", "Int64(1) + Int64(1)", "a_1"], &["a", "Int64(1) + Int64(1)", "a_1"]),
         ];
@@ -308,6 +389,22 @@ mod tests {
                 None => vec![batch],
             };
             assert_eq!(got[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), *want, "{sql}");
+        }
+    }
+
+    /// A view asked again is the one there is, whichever door or build named its columns.
+    #[cfg(feature = "lake")]
+    #[test]
+    fn two_queries_that_differ_in_made_names_alone_are_the_same() {
+        let old = "SELECT k, sum(v), 1 + 1, 1 + 1 FROM t GROUP BY k";
+        let here = "SELECT k, sum(v) AS \"sum(v)\", 1 + 1 AS \"1 + 1\", 1 + 1 AS \"1 + 1_1\" FROM t GROUP BY k";
+        let postgres = "SELECT k, sum(v) AS \"sum\", 1 + 1 AS \"?column?\", 1 + 1 AS \"?column?_1\" FROM t GROUP BY k";
+        assert_eq!(spelled(old), here);
+        for (a, b) in [(old, here), (here, old), (old, postgres), (here, postgres), (here, here)] {
+            assert!(same(a, b), "{a} | {b}");
+        }
+        for other in ["SELECT k, sum(v) AS total, 1 + 1, 1 + 1 FROM t GROUP BY k", "SELECT k, sum(v), 1 + 1, 1 + 2 FROM t GROUP BY k", "SELECT k, sum(v), 1 + 1, 1 + 1 FROM t WHERE v > 0 GROUP BY k"] {
+            assert!(!same(here, other), "{other}");
         }
     }
 
@@ -323,6 +420,7 @@ mod tests {
             ("CREATE TABLE m AS SELECT spark_generator('explode', make_array(), l) FROM t", "CREATE TABLE m AS SELECT spark_generator('explode', make_array(), l) FROM t"),
             ("CREATE VIEW m AS SELECT t.user FROM t", "CREATE VIEW m AS SELECT t.user FROM t"),
             ("CREATE TABLE m AS SELECT unnest(s), * FROM t", "CREATE TABLE m AS SELECT unnest(s), * FROM t"),
+            ("CREATE TABLE m AS SELECT a + 1 FROM t |> SELECT 5 AS z", "CREATE TABLE m AS SELECT a + 1 FROM t |> SELECT 5 AS z"),
             ("CREATE TABLE m (a INT)", "CREATE TABLE m (a INT)"),
             ("SELECT a + 1 FROM t", "SELECT a + 1 FROM t"),
         ] {

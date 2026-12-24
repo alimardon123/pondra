@@ -25624,7 +25624,10 @@ def colnames():
             """HTTP heads the same columns as they were written, a second of one name apart (its rows are keyed by them)."""
             want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["1"], "SELECT 1, 1": ["1", "1_1"],
                     "SELECT a + b, sum(a) FROM t GROUP BY 1": ["a + b", "sum(a)"], "SELECT CASE WHEN a > 1 THEN b ELSE x END FROM t": ["CASE WHEN a > 1 THEN b ELSE x END"],
-                    "SELECT 'x' || c, arr[1] IS NULL, a::text FROM t": ["'x' || c", "arr[1] IS NULL", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"]}
+                    "SELECT 'x' || c, arr[1] IS NULL, a::text FROM t": ["'x' || c", "arr[1] IS NULL", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"],
+                    # (a struct's unnest is its fields, a list's a column; a pipe's columns are its own)
+                    "SELECT unnest({'f': 7, 'g': 8}), 1 + 1, 2 AS z": ["f", "g", "1 + 1", "z"], "SELECT unnest([5]), 1 + 1, *  FROM (SELECT 3 AS k)": ["unnest([5])", "1 + 1", "k"],
+                    "SELECT 1 + 1, 2 AS b |> SELECT b, 7 AS y": ["b", "y"]}
             got = {s: list(q(s)[0].keys()) for s in want}
             if got != want:
                 info["HTTP names that differ"] = {"want": want, "got": got}
@@ -25649,9 +25652,17 @@ def colnames():
             if not again or " AS " in shown["made_http_view"].split("\n", 1)[1]:
                 info["a view's text"] = shown
                 return False
-            if got != want:
-                info["made names that differ"] = {"want": want, "got": got}
-            return got == want
+            # (DESCRIBE and SUMMARIZE name a query's columns the same; a view asked again at the other door is the one there is)
+            told = [[r["column_name"] for r in q(f"{word} SELECT a + 1, sum(b) FROM t GROUP BY a")] for word in ("DESCRIBE", "SUMMARIZE")]
+            q("CREATE TABLE made_rows AS SELECT 1 AS k, 2 AS v")
+            kept = "CREATE MATERIALIZED VIEW made_kept AS SELECT k, sum(v), 1 + 1 FROM made_rows GROUP BY k"
+            q(kept)
+            with psycopg.connect(url, autocommit=True) as conn:
+                conn.execute(kept)
+            if got != want or told != [["a + 1", "sum(b)"]] * 2:
+                info["made names that differ"] = {"want": want, "got": got, "described": told}
+                return False
+            return True
 
         check("a table's and a view's columns made of a query are headed as the query is: sum(b) and 1 + 1 over HTTP, sum and ?column? over Postgres", made_names)
     finally:

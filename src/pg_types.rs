@@ -193,7 +193,7 @@ impl Shape {
 
     /// About what it holds, as `Shapes` charges it.
     fn bytes(&self) -> usize {
-        let named = |i: &pg_names::Item| 32 + match i { pg_names::Item::Named(n) => n.len(), pg_names::Item::Spread => 0 };
+        let named = |i: &pg_names::Item| 32 + match i { pg_names::Item::Named(n) => n.len(), _ => 0 };
         self.types.len() * 32 + std::mem::size_of_val(&*self.places) + self.names.as_ref().map_or(0, |n| n.iter().map(named).sum())
     }
 }
