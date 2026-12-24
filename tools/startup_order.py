@@ -188,12 +188,15 @@ def mark(a):
     with `-C save-temps`: the script places both sections for those alone. A pattern for every function's two
     sections made the link twice as long (86 s against 46), and without the cold ones 0.2 MB of them, spread
     through `.text`, kept 6–8 MB more resident."""
+    # (cargo 1.101 keeps each crate's objects in a folder of its own, no longer all in `deps`: found under what held that)
+    under = a.objects if os.path.isdir(a.objects) else os.path.dirname(a.objects.rstrip("/"))
+    objects = [os.path.join(root, f) for root, _, files in os.walk(under) for f in files if f.endswith(".o")]
+    if not objects:
+        sys.exit(f"no objects under {under}: a build made with -C save-temps leaves them")
     cold = set()
-    for root, _, files in os.walk(a.objects):
-        for f in files:
-            if f.endswith(".o"):
-                out = subprocess.run(["readelf", "-SW", os.path.join(root, f)], capture_output=True, text=True).stdout
-                cold |= {pattern(n) for n in re.findall(r"\.text\.unlikely\.(\S+)", out)}
+    for path in objects:
+        out = subprocess.run(["readelf", "-SW", path], capture_output=True, text=True).stdout
+        cold |= {pattern(n) for n in re.findall(r"\.text\.unlikely\.(\S+)", out)}
     listed = patterns(a.list)
     head = [l for l in open(a.list) if l.startswith("#")]
     with open(a.list, "w") as f:
