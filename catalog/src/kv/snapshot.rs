@@ -2,10 +2,13 @@
 //! (`catalog/snapshot/`), so a reader of one view (a `pondra sql` SELECT, with no node) opens a lake in a few requests, not
 //! its store's whole open (SlateDB's: about 25, mostly one after another; l1-wip/catalog-plan.md, piece 2).
 //!
-//! A leader writes one only when nothing is in flight (`Catalog::snapshot`): at its clean stop, and a minute at most after
-//! the last while its catalog changes. Its name says its commit, its leader's term, and where the store's log ended when it
-//! was taken (`Name`). A reader lays over it what the store's log changed after that mark (SlateDB's WAL, where every commit,
-//! and every writer's open, adds a file: `slate::log_after`). The log alone says what came after, so no term is checked.
+//! A leader writes one while it runs (`Catalog::snapshot_due`): 3 s after the last try at the soonest, at once once 32 log files
+//! came since, and a minute after the last at most. The store's snapshot is taken under the commit turn, and its flush puts
+//! every commit it holds in the log, so the log's files after the turn's mark laid over it give the catalog at the mark: a
+//! snapshot's name says that mark (the last log file it holds), its commit, and its leader's term (`Name`). A log file holds
+//! whole values and deletes only, which is why laying them in order is exact. A reader lays over the snapshot what the store's
+//! log changed after that mark (SlateDB's WAL, where every commit, and every writer's open, adds a file: `slate::log_after`).
+//! The log alone says what came after, so no term is checked. With no snapshot, a reader begins from the whole log (ADR-111).
 //! A gap in the log, or too much of it, sends the reader to open the store as before. Nothing in it is new: it is the
 //! store's own records, as a read of the whole store gives them at that commit.
 
@@ -60,11 +63,13 @@ async fn listed(store: &Store) -> Result<Vec<(Name, u64)>, Error> {
     Ok(metas.iter().filter_map(|m| Name::parse(&m.location).map(|name| (name, m.size))).collect())
 }
 
-/// Writes `all` (a read of the whole store at `name`'s commit) as `name`, and lets go of all but the newest `KEPT`. `known`:
-/// the snapshots there, when the writer knows them (a one-off writer listed them as it began, `log_writer`): the old ones go
-/// beside the write, in one round trip. None: they are listed after it.
-pub(crate) async fn write<K: AsRef<[u8]>>(store: &Store, name: Name, all: &BTreeMap<K, Bytes>, known: Option<Vec<Name>>) -> Result<(), Error> {
-    let (path, body) = (name.path(), encode(all).map_err(|e| Error::new(false, e))?);
+/// Writes `all` (the catalog at `name`'s commit) as `name`, and lets go of all but the newest `KEPT`. The state is encoded off the
+/// runtime's threads: zstd over a whole catalog would hold one. `known`: the snapshots there, when the writer knows them (a
+/// one-off writer listed them as it began, `log_writer`): the old ones go beside the write, in one round trip. None: they are
+/// listed after it.
+pub(crate) async fn write<K: AsRef<[u8]> + Send + 'static>(store: &Store, name: Name, all: BTreeMap<K, Bytes>, known: Option<Vec<Name>>) -> Result<(), Error> {
+    let path = name.path();
+    let body = tokio::task::spawn_blocking(move || encode(&all)).await.map_err(|e| Error::new(false, e))?.map_err(|e| Error::new(false, e))?;
     let put = async { store.put(&path, body.into()).await.map(drop).map_err(|e| Error::new(false, e)) };
     match known {
         Some(mut names) => {
@@ -95,13 +100,21 @@ async fn let_go(store: &Store, mut names: Vec<Name>) {
     let _ = store.delete_stream(futures::stream::iter(old).boxed()).collect::<Vec<_>>().await;
 }
 
+/// What `read` finds: the snapshot names as listed, the newest of them, its records and the log after it.
+pub(super) type Read = (Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log);
+
 /// The newest snapshot with the store's log after its mark laid over it: its names as they were listed, the newest of
-/// them, the records (`BTreeMap` by key), and the log (`after` of the log's files, listed beside the snapshots, and the newest's mark). None when
-/// one of them can't be had, or the newest is over `most` bytes (none is read then): the caller opens the store. An error when the bucket
-/// itself refuses (a listing, or the snapshot's read: no rights, no network). Two round trips, three requests and one a log file since.
-pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>, most: u64) -> Result<Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)>, Error> {
+/// them, the records (`BTreeMap` by key), and the log (`after` of the log's files, listed beside the snapshots, and the newest's mark). With
+/// no snapshot listed, the state starts empty at mark 0, when the log holds file 1 and at most `LOG_FILES` files (`from_nothing`).
+/// None when one of them can't be had, or the newest is over `most` bytes (none is read then): the caller opens the store. An error
+/// when the bucket itself refuses (a listing, or the snapshot's read: no rights, no network). Two round trips, three requests and one a log file since.
+pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>, most: u64)
+    -> Result<Option<Read>, Error> {
     let (listed, files) = tokio::try_join!(listed(store), files)?;
-    let Some((name, size)) = listed.iter().max_by_key(|(name, _)| *name).copied().filter(|(_, size)| *size <= most) else { return Ok(None) };
+    let Some((name, size)) = listed.iter().max_by_key(|(name, _)| *name).copied() else { return from_nothing(files, after).await };
+    if size > most {
+        return Ok(None);
+    }
     let names = listed.into_iter().map(|(name, _)| name).collect();
     let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, after(files, name.mark));
     let got = match got {
@@ -110,18 +123,28 @@ pub(super) async fn read(store: &Store, files: impl std::future::Future<Output =
         Err(e) => return Err(Error::new(false, e)),
     };
     // (a log file that can't be read was taken since the listing: the log can't be laid over, as with a hole in it)
-    let (Some(mut all), Ok(Some(log))) = (decode(&got), log) else { return Ok(None) };
-    for (k, v) in &log.changes {
-        // (a key is text, as `decode` checks each one of the snapshot's)
-        if std::str::from_utf8(k).is_err() {
-            return Ok(None);
-        }
-        match v {
-            Some(v) => all.insert(k.to_vec(), v.clone()),
-            None => all.remove(&k[..]),
-        };
+    let (Some(all), Ok(Some(log))) = (decode(&got), log) else { return Ok(None) };
+    let mut state = Snapshot::new(all);
+    let mut log = log;
+    if state.lay(std::mem::take(&mut log.changes)).is_none() {
+        return Ok(None);
     }
-    Ok(Some((names, name, all, log)))
+    Ok(Some((names, name, state.into_all(), log)))
+}
+
+/// The state of a log with no snapshot: empty at mark 0, with the whole log laid over it (`read`). Only when the log's listing
+/// holds file 1 and at most `LOG_FILES` files: file 1 is the first writer's fence, which the collector never takes, so a log that
+/// lost a file since shows as a hole (`log_after`), and the store's own files are read instead. A state with no commit is none.
+async fn from_nothing(files: Files, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>) -> Result<Option<Read>, Error> {
+    if !files.whole_from_first() {
+        return Ok(None);
+    }
+    let Some(mut log) = after(files, 0).await? else { return Ok(None) };
+    let mut state = Snapshot::new(BTreeMap::new());
+    if state.lay(std::mem::take(&mut log.changes)).is_none() || state.value("c").is_none() {
+        return Ok(None);
+    }
+    Ok(Some((Vec::new(), Name { mark: 0, c: 0, term: 0 }, state.into_all(), log)))
 }
 
 /// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`); None when
@@ -144,7 +167,7 @@ fn encode<K: AsRef<[u8]>>(all: &BTreeMap<K, Bytes>) -> std::io::Result<Vec<u8>> 
     Ok(out)
 }
 
-fn decode(bytes: &[u8]) -> Option<BTreeMap<Vec<u8>, Bytes>> {
+pub(super) fn decode(bytes: &[u8]) -> Option<BTreeMap<Vec<u8>, Bytes>> {
     let body = Bytes::from(zstd::decode_all(bytes.strip_prefix(MAGIC)?).ok()?);
     let (mut all, mut at) = (BTreeMap::new(), 0);
     let piece = |at: &mut usize| {
@@ -174,8 +197,12 @@ impl Snapshot {
     }
 
     /// Lays `changes` over the state, in order: each key's new value, or its removal. The keys and values are copied: a small
-    /// value that is a slice of a whole log file would keep all of it.
-    pub(super) fn lay(&mut self, changes: Changes) {
+    /// value that is a slice of a whole log file would keep all of it. None, with nothing laid, when a key is not text (a log
+    /// file of this catalog never holds one).
+    pub(super) fn lay(&mut self, changes: Changes) -> Option<()> {
+        if changes.iter().any(|(k, _)| std::str::from_utf8(k).is_err()) {
+            return None;
+        }
         for (k, v) in changes {
             if let Some(old) = self.all.remove(&k[..]) {
                 self.held -= k.len() + old.len();
@@ -185,7 +212,11 @@ impl Snapshot {
                 self.all.insert(k.to_vec(), Bytes::copy_from_slice(&v));
             }
         }
+        Some(())
     }
+
+    /// The state's records, by key: for a snapshot written of it (`write`).
+    pub(super) fn into_all(self) -> BTreeMap<Vec<u8>, Bytes> { self.all }
 
     /// The value of `key`, as `Kv::get` gives it (synchronous: for a read under a lock, which can't wait).
     pub(super) fn value(&self, key: &str) -> Option<Bytes> { self.all.get(key.as_bytes()).cloned() }
@@ -257,5 +288,39 @@ mod tests {
         assert!(s.scan(b"c".to_vec()..b"a".to_vec(), false).await.unwrap().is_empty());
         assert_eq!(s.get("c", true).await.unwrap(), Some(Bytes::from("c")));
         assert!(s.write(&[], &[]).await.is_err());
+    }
+
+    /// A lake with no snapshot is read from its whole log: the same records as the store's own read, with the log's files after
+    /// the fence laid over nothing. A file of the log gone (a hole), or a log that holds only the fence, is none: the store's
+    /// own files are read then.
+    #[tokio::test]
+    async fn a_lake_with_no_snapshot_is_read_from_its_whole_log() -> anyhow::Result<()> {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let w = slate::Writer::open(store.clone(), "memory://t", None, false, crate::node_state::NodeState::unhosted()).await?;
+        let put = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), Bytes::from(v.to_string()))).collect::<Vec<_>>();
+        w.write(&put(&[("a", "1"), ("c", "1")]), &[]).await?.durable().await?;
+        w.write(&put(&[("b", "2")]), &["a".to_string()]).await?.durable().await?;
+        w.close().await?;
+        let whole = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.as_bytes().to_vec(), Bytes::from(v.to_string()))).collect::<BTreeMap<_, _>>();
+        let got = read_log(&store).await?.expect("the whole log, from file 1");
+        assert_eq!(got, whole(&[("b", "2"), ("c", "1")]), "the records of the log, with no snapshot");
+        let reader = slate::Reader::open(store.clone(), false, None, std::time::Duration::from_secs(1)).await?;
+        let own = reader.scan_whole(b"".to_vec()..vec![0xff]).await?;
+        assert_eq!(got, own.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect(), "what the store reads, as it reads it");
+        reader.close().await?;
+        // (file 2 is the first commit's: gone, the log has a hole)
+        store.delete(&slate::wal_path(2)).await?;
+        assert!(read_log(&store).await?.is_none(), "a hole in the log: none");
+        // (a log of the fence alone: no commit, so none)
+        let bare: Store = Arc::new(object_store::memory::InMemory::new());
+        slate::Writer::open(bare.clone(), "memory://u", None, false, crate::node_state::NodeState::unhosted()).await?.close().await?;
+        assert!(read_log(&bare).await?.is_none(), "a log with no commit: none");
+        Ok(())
+    }
+
+    /// The state of `store`'s log from file 1 on, with no snapshot: what `read` gives, as the records of its state.
+    async fn read_log(store: &Store) -> anyhow::Result<Option<BTreeMap<Vec<u8>, Bytes>>> {
+        let got = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, false), u64::MAX).await?;
+        Ok(got.map(|(_, _, all, _)| all))
     }
 }

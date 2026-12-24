@@ -98,9 +98,10 @@ pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>,
     Some(reader as Arc<dyn Kv>)
 }
 
-/// The state a reader begins with: the newest snapshot with the log after its mark laid over it. Where there is none (or it is
-/// over `most`), the store's own files (`folded`) with the log after their mark. None when neither can be had. A bucket that refuses
-/// to list or to read is an error at once: SlateDB's reader would ask it again for ever.
+/// The state a reader begins with: the newest snapshot with the log after its mark laid over it, or, with no snapshot, the whole
+/// log from its first file (`snapshot::read`). Where neither is there (or the snapshot is over `most`), the store's own files
+/// (`folded`) with the log after their mark. None when none can be had. A bucket that refuses to list or to read is an error
+/// at once: SlateDB's reader would ask it again for ever.
 async fn begin(store: &Store, cache_dir: Option<PathBuf>, most: Most) -> Result<Option<At>, Error> {
     let listed = Began::now(); // (begun before any request: what the listing says is no older than this)
     let from_snapshot = snapshot::read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, false), most.snapshot).await?;
@@ -115,7 +116,9 @@ async fn begin(store: &Store, cache_dir: Option<PathBuf>, most: Most) -> Result<
     let Some((all, mark)) = whole.await.map_err(|e| Error::new(false, e))?? else { return Ok(None) };
     let Some(log) = slate::log_after(store.clone(), slate::log_files(store, None).await?, mark, false).await? else { return Ok(None) };
     let mut all = Snapshot::new(copied(all));
-    all.lay(log.changes);
+    if all.lay(log.changes).is_none() {
+        return Ok(None);
+    }
     Ok(Some(At { all, last: log.last, tag: log.tag, listed }))
 }
 
@@ -278,7 +281,9 @@ impl LogReader {
         let pairs: Vec<(u64, Bytes)> = files.iter().map(|(id, bytes, _)| (*id, bytes.clone())).collect();
         let Some(changes) = slate::changes_in(&pairs).await? else { return Ok(false) };
         let mut at = self.at.write().unwrap();
-        at.all.lay(changes);
+        if at.all.lay(changes).is_none() {
+            return Ok(false);
+        }
         if let Some((id, _, tag)) = files.last() {
             at.last = *id;
             at.tag = tag.clone();
@@ -619,7 +624,9 @@ mod tests {
         Ok(())
     }
 
-    /// A lake with no snapshot begins from the store's own files, with the log after their mark laid over, and follows on.
+    /// A lake with no snapshot begins from the store's own files, with the log after their mark laid over, and follows on. Its log
+    /// is laid over nothing only while it is whole from its first file; with the first file gone (a hole) that is no state, and the
+    /// store's files are what it begins from.
     #[tokio::test]
     async fn a_lake_with_no_snapshot_begins_from_the_stores_files() -> anyhow::Result<()> {
         let c = counted();
@@ -628,6 +635,8 @@ mod tests {
         durable_now(&w, w.write(&puts(&[("a", "1")]), &[]).await?).await?;
         w.checkpoint().await?;
         durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        let first = *log_ids(&store).await.first().expect("the log's first file");
+        store.delete(&slate::wal_path(first)).await?;
         let r = follow(&store).await?;
         assert_model(&*r, &model(&[("a", "1"), ("b", "2")])).await?;
         durable_now(&w, w.write(&puts(&[("c", "3")]), &[]).await?).await?;
@@ -750,7 +759,9 @@ mod tests {
             durable_now(&w, w.write(&puts(&[("z", "26")]), &[]).await?).await?;
             want.insert(b"z".to_vec(), Bytes::from_static(b"26"));
             match snapshotted {
-                true => w.snapshot(2, 2).await?.expect("a snapshot").await?,
+                true => {
+                    w.snapshot(2, 2).await?.expect("a snapshot").await?;
+                }
                 false => {
                     for (name, _) in snapshot_names(&store).await? {
                         store.delete(&name).await?;
