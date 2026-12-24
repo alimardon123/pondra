@@ -382,6 +382,9 @@ impl Flush {
         self.parts.iter().find_map(|p| p.src.as_ref()).map(|s| s.producer.clone()).or_else(|| changes.then(|| "txn:".into()))
     }
 
+    /// The rows it puts in the log.
+    fn rows(&self) -> u64 { self.parts.iter().map(|p| p.rows).sum() }
+
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
@@ -559,15 +562,18 @@ impl Refusal {
 /// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so. It is on its way
 /// until then (`landing::post`): no cancel or timeout says it was stopped.
 pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: calls::Call, producer: impl FnOnce() -> String) -> Result<calls::Reply> {
-    let answer = match crate::landing::post(node, to, write).await {
+    let e = match crate::landing::post(node, to, write).await {
         Err(e) if calls::unsent(node, &e) || crate::landing::stopped(&e) => return Err(e),
-        Err(e) => Err(e),
+        Err(e) => e,
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
-        Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
-        Ok(r) => led(to, r)?.whole().await,
+        Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => anyhow!("HTTP status {}", r.status),
+        Ok(r) => return led(to, r),
     };
-    answer.map_err(|e| Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(&producer()))
+    Err(lost(to, e, &producer()))
 }
+
+/// What `producer` hears when the answer of the leader at `to` to its write was lost, as `e` says (`Refusal::told`).
+pub fn lost(to: &str, e: anyhow::Error, producer: &str) -> anyhow::Error { Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(producer) }
 
 /// A statement's error, where something it did before stands, as `why` says: refused as never run (57P03: its leader moved, or
 /// its node catches up), a client sends the whole of it again by itself, which would do that part twice, or meet it. So it is
@@ -651,8 +657,9 @@ impl To {
             To::Local(seq) => seq.submit(f).await,
             To::Leader(addr, untaken, node) => {
                 let call = calls::Call::post("/cluster/commit", encode_flush(&f)?);
-                let reply = if f.answered_for() { crate::landing::post(node, addr, call).await } else { calls::call(node, addr, call).await };
-                led(addr, reply.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await
+                // (a sequence set, by no job of its client's: once more, after others took values of it, it would give those out again)
+                let reply = if f.answered_for() { ask_leader(node, addr, call, || "copy:".into()).await } else { calls::lead(node, addr, call).await.and_then(|r| led(addr, r)) };
+                reply.inspect_err(|_| untaken.notify_one())?.checked()?.json().await
             }
         }
     }
@@ -857,7 +864,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                 }
                 To::Leader(addr, untaken, node) => {
                     f.later = later_ok(lake, &f);
-                    let request = calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
+                    let request = calls::lead(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
                     drop(done.take()); // (sent in order; over HTTP they may still arrive out of order, rarely)
                     unanswered = true;
                     let response = request.await.inspect_err(|e| {
@@ -1122,6 +1129,48 @@ pub fn decode_flush(body: Bytes) -> Result<Flush> {
 
 // ---------------------------------------------------------------- the sequencer (leader)
 
+/// The rows in the log that aren't in files yet, of all tables, as the leader counts them (`Lake::backlog`): what makes writes wait
+/// (`Pace`), the gauge, and whether an idle node still has something to do. Up as a commit is made, down as a fold lands, and set right by
+/// each tiering round, which reads what each table there is has waiting (`passed`, invariant 577).
+#[derive(Default)]
+pub struct Backlog {
+    rows: std::sync::atomic::AtomicU64,
+    since: Mutex<Vec<(u64, u64)>>, // the rows of each commit since the last round's look, under its number
+}
+
+impl Backlog {
+    pub fn rows(&self) -> u64 { self.rows.load(Ordering::Relaxed) }
+
+    /// `rows` go in with commit `n`.
+    pub fn add(&self, n: u64, rows: u64) {
+        let mut since = self.since.lock().unwrap();
+        if since.len() >= 4096 {
+            // (no round looked for long, or none ever does: the older half is one entry from here on, under its last number)
+            let older = since.drain(..2048).fold((0, 0), |a, b| (b.0, a.1 + b.1));
+            since.insert(0, older);
+        }
+        match since.last_mut() {
+            Some(last) if last.0 == n => last.1 += rows,
+            _ => since.push((n, rows)),
+        }
+        self.rows.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// A fold took `rows` out of the log.
+    pub fn folded(&self, rows: u64) {
+        let _one = self.since.lock().unwrap();
+        self.rows.store(self.rows().saturating_sub(rows), Ordering::Relaxed);
+    }
+
+    /// The tables there are have `rows` waiting through commit `n`. What was counted before then is let go, with the rows whose table went:
+    /// those of a table dropped with PURGE, or of a view dropped or made again, are folded by nobody.
+    pub fn passed(&self, n: u64, rows: u64) {
+        let mut since = self.since.lock().unwrap();
+        since.retain(|c| c.0 > n);
+        self.rows.store(rows + since.iter().map(|c| c.1).sum::<u64>(), Ordering::Relaxed);
+    }
+}
+
 pub struct Sequencer {
     tx: mpsc::Sender<Arrival>,
     pub commit_ms: Arc<Mutex<Vec<f64>>>, // catalog commit latencies, for /stats
@@ -1130,18 +1179,25 @@ pub struct Sequencer {
     alone: Held, // (the tables a keyed write's leader lands rows in itself, `Sequencer::alone`: its flushes are made under them)
     ended: Arc<tokio::sync::Notify>, // (a pause, whose flushes wait in the sequencer's loop: `Hold::waiting`)
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
-    backlog: Option<u64>, // (`Pace::rows`: `behind`)
+    backlog: Option<u64>, // (`Pace::rows`: `behind`, `paced`)
     awaited: Arc<std::sync::atomic::AtomicUsize>, // (those who wait for the flushes left: no pause holds them up, `settled`)
     left: Arc<crate::lake_lock::Left>, // the flushes whose asker went away before they were committed (`settled`)
 }
 
 /// Backpressure (`serve --backlog`): while more than `rows` rows wait in the log to be tiered,
-/// commits pause, so writers slow to what tiering sustains instead of memory growing. The pause can't hold back a write that has the lake's lock,
-/// as tiering needs it: past `rows`, tiering takes the lock for its folds, so such a write waits too (`Sequencer::behind`).
+/// commits pause, so writers slow to what tiering sustains instead of memory growing. A small write goes on a quarter further
+/// (`line`). The pause can't hold back a write that has the lake's lock, as tiering needs it: an append waits before it takes the
+/// lock (`Sequencer::paced`), and past the small writes' line tiering takes the lock for its folds, so that any other such write
+/// waits too (`Sequencer::behind`).
 pub struct Pace {
     pub rows: u64,
     pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_step`)
 }
+
+/// The rows that may wait in the log, `--backlog` of them being `most`, as a write of `rows` rows goes in: a quarter more for a small
+/// one, of a hundredth of `most` or fewer. A load fills the log up to the line, and the small write that came next crossed it and
+/// waited for all the load's folds: 3 s for 77,000 rows (invariant 576, ADR-119).
+fn line(most: u64, rows: u64) -> u64 { if rows <= most / 100 { most + most / 4 } else { most } }
 
 /// One more of what a counter counts, while kept: a tiering round that holds the lake's lock (`Sequencer::tiering`), or one
 /// who waits for the flushes left (`Sequencer::settled`).
@@ -1241,7 +1297,7 @@ impl Sequencer {
             let marks = entries.iter().map(|(k, v)| Ok((&k[2..], serde_json::from_slice::<Mark>(v)?.tiered))).collect::<Result<BTreeMap<&str, u64>>>()?;
             let from = marks.values().copied().min().unwrap_or(u64::MAX - 1);
             let rows: u64 = waiting(&lake, from, None, |t| Some(marks.get(t).copied().unwrap_or(u64::MAX))).await?.values().sum();
-            lake.backlog.fetch_add(rows, Ordering::Relaxed);
+            lake.backlog.passed(next - 1, rows);
         }
         lake.node.trace("the log's backlog counted");
         let (tx, mut rx) = mpsc::channel::<Arrival>(10_000);
@@ -1291,7 +1347,15 @@ impl Sequencer {
                 // rename's hold) may be waiting for this very round, and tiering for them. So may whoever takes the lock, a
                 // tiering round too, for the flushes left (`settled`).
                 let tiering_can = |p: &Pace| asked.load(Ordering::Relaxed) == 0 && (tiers.load(Ordering::Relaxed) > 0 || p.lock.try_lock().is_ok());
-                while pace.as_ref().is_some_and(|p| lake.backlog.load(Ordering::Relaxed) > p.rows && tiering_can(p)) {
+                // Everything that queued up during the previous commit goes into this one, after the flushes a pause kept.
+                let mut batch = std::mem::take(&mut waiting);
+                batch.extend(first);
+                loop {
+                    batch.extend(std::iter::from_fn(|| rx.try_recv().ok()));
+                    let rows = batch.iter().map(|(f, _)| f.rows()).max().unwrap_or(0); // (a big one among them waits for all: they go in the order they came)
+                    if !pace.as_ref().is_some_and(|p| lake.backlog.rows() > line(p.rows, rows) && tiering_can(p)) {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 // …and for the room the lake's upkeep needs on its disk (`store::short_of_room`), while it can take the lock
@@ -1303,12 +1367,6 @@ impl Sequencer {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     eprintln!("writes go on: room on the lake's disk again, or the lake's lock is held for them");
-                }
-                // Everything that queued up during the previous commit goes into this one, after the flushes a pause kept.
-                let mut batch = std::mem::take(&mut waiting);
-                batch.extend(first);
-                while let Ok(f) = rx.try_recv() {
-                    batch.push(f);
                 }
                 (batch, waiting) = parted(batch, &pauses, &alones);
                 if batch.is_empty() {
@@ -1361,8 +1419,16 @@ impl Sequencer {
         Ok(hold)
     }
 
-    /// Do more rows wait in the log to be tiered than `--backlog` allows (`Pace`)?
-    pub fn behind(&self, lake: &Lake) -> bool { self.backlog.is_some_and(|most| lake.backlog.load(Ordering::Relaxed) > most) }
+    /// Do more rows wait in the log to be tiered than a write of `rows` rows may go in beside (`Pace`)?
+    pub fn behind(&self, lake: &Lake, rows: u64) -> bool { self.backlog.is_some_and(|most| lake.backlog.rows() > line(most, rows)) }
+
+    /// Waits while tiering is `behind` for a write of `rows` rows: an append's, before it takes the lake's lock, under which the
+    /// sequencer's own pause lets it by.
+    pub async fn paced(&self, lake: &Lake, rows: u64) {
+        while self.behind(lake, rows) && !self.tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     /// Answered once every flush sequenced before it is committed. (Alone, it writes no commit of its own: a RENAME or DROP
     /// made two, 11-30 dbt bench.)
@@ -2111,7 +2177,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             acks[i].row = before(&p.table) + rows.iter().map(|p| p.2).sum::<u64>();
             rows.push((base + p.off, p.len, p.rows));
             into.part(&p.table, p.src.as_ref().and_then(|s| s.by.as_ref()));
-            lake.backlog.fetch_add(p.rows, Ordering::Relaxed);
+            lake.backlog.add(*next, p.rows);
         }
         let seg = match (parts.is_empty() && filings.is_empty(), inlined) {
             (true, _) => 0,
@@ -2554,6 +2620,63 @@ mod tests {
         lake.cat.close().await?;
         crate::memory_lake::forget_memory(&url);
         Ok(())
+    }
+
+    /// Past the log's line a big write waits for tiering, in the sequencer and before it takes the lake's lock, and a small one goes
+    /// on a quarter further. Tiering takes the lock for its folds only once the small ones wait too.
+    #[tokio::test]
+    async fn a_small_write_goes_past_the_line_a_big_one_waits_at() -> Result<()> {
+        let url = format!("memory://line-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let seq = Sequencer::start(lake.clone(), Some(Pace { rows: 1000, lock: Arc::new(crate::lake_lock::LakeLock::of(&lake)) })).await?;
+        let table = Arc::new(TableMeta::with_columns(vec![("k".into(), "BIGINT".into())]));
+        seq.submit(Flush { defined: vec![("t".into(), table)], ..Default::default() }).await?;
+        let flush = async |n: u64, rows: i64| {
+            let batch = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef)]).unwrap();
+            let src = Src { producer: format!("w{n}"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
+            pack(&lake, &[Append { table: "t".into(), src, batch, ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }]).await
+        };
+        let holds = |rows: u64| lake.backlog.passed(u64::MAX, rows);
+        let (at_once, goes) = (Duration::from_millis(300), Duration::from_secs(20));
+        holds(1000);
+        tokio::time::timeout(goes, seq.submit(flush(1, 11).await?)).await.expect("up to the line any write goes in")?;
+        holds(1200);
+        tokio::time::timeout(goes, seq.submit(flush(2, 10).await?)).await.expect("past it a small one still does")?;
+        assert!(!seq.behind(&lake, 0), "and tiering leaves the lock to the writers");
+        let (mut big, mut before_the_lock) = (Box::pin(seq.submit(flush(3, 11).await?)), Box::pin(seq.paced(&lake, 11)));
+        assert!(tokio::time::timeout(at_once, &mut big).await.is_err(), "a big one waits");
+        assert!(tokio::time::timeout(at_once, &mut before_the_lock).await.is_err(), "and one that is to take the lock, before it does");
+        holds(1251);
+        assert!(seq.behind(&lake, 0));
+        assert!(tokio::time::timeout(at_once, seq.paced(&lake, 1)).await.is_err(), "a quarter past it a small one waits too");
+        holds(0);
+        big.await?; // (tiered: they go on)
+        before_the_lock.await;
+        assert_eq!(lake.backlog.rows(), 11, "the big one is in");
+        lake.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// A round's look at the log sets the count right through its commit, and leaves what came after it. With no look for long the
+    /// count holds, and what it keeps of the commits stays small.
+    #[test]
+    fn a_look_at_the_log_sets_the_count_of_its_waiting_rows_right() {
+        let count = Backlog::default();
+        for (n, rows) in [(5, 10), (5, 1), (6, 3), (7, 20)] {
+            count.add(n, rows);
+        }
+        count.passed(6, 4); // (ten of them were of a table that went)
+        assert_eq!(count.rows(), 24);
+        count.folded(4);
+        count.passed(7, 20);
+        assert_eq!(count.rows(), 20);
+        count.folded(30);
+        assert_eq!(count.rows(), 0, "never below none");
+        (8..20_008).for_each(|n| count.add(n, 1));
+        assert!(count.rows() == 20_000 && count.since.lock().unwrap().len() <= 4096);
+        count.passed(20_006, 0);
+        assert_eq!(count.rows(), 1);
     }
 
     /// A node that is leaving sends its own lines to its leader as `later`: nobody waits for them, so the leader answers once they are
