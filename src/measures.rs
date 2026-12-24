@@ -576,7 +576,7 @@ fn qualifiers(e: &Expr, out: &mut Vec<Option<String>>) {
 }
 
 /// The name a relation is known by in a query: its alias, or the last part of its table name.
-fn relation_name(f: &TableFactor) -> Option<String> {
+pub(crate) fn relation_name(f: &TableFactor) -> Option<String> {
     match f {
         TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => Some(text::ident(&a.name)),
         TableFactor::Table { name, alias: None, .. } => Some(last_part(name)),

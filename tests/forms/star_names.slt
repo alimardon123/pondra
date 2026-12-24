@@ -1,0 +1,70 @@
+# An item named as a column that a `*` beside it gives: both are answered. Answers are Postgres 16's.
+statement ok
+CREATE TABLE sn (a INT, t TEXT, l INT[])
+
+statement ok
+INSERT INTO sn VALUES (1, 'x', '{1,2}'), (2, 'y', '{3}'), (3, NULL, '{}')
+
+query ITTT
+SELECT *, upper(t) AS t FROM sn ORDER BY a
+----
+1 x [1, 2] X
+2 y [3] Y
+3 NULL [] NULL
+
+query IITT
+SELECT a + 10 AS a, sn.* FROM sn ORDER BY sn.a DESC
+----
+13 3 NULL []
+12 2 y [3]
+11 1 x [1, 2]
+
+query ITTIT
+SELECT *, a * 2 AS a, coalesce(t, '-') AS t FROM sn ORDER BY 1
+----
+1 x [1, 2] 2 x
+2 y [3] 4 y
+3 NULL [] 6 -
+
+query II
+SELECT count(*), max(q.a) FROM (SELECT sn.*, upper(t) AS t FROM sn) q
+----
+3 3
+
+query IITT
+SELECT a AS a, * FROM sn ORDER BY 1
+----
+1 1 x [1, 2]
+2 2 y [3]
+3 3 NULL []
+
+query ITTT
+SELECT s1.*, s2.t || '!' AS t FROM sn s1 JOIN sn s2 ON s1.a = s2.a + 1 ORDER BY s1.a
+----
+2 y [3] x!
+3 NULL [] y!
+
+query ITTIT
+SELECT *, unnest(l) AS n, a::text AS t FROM sn ORDER BY 1, 4
+----
+1 x [1, 2] 1 1
+1 x [1, 2] 2 1
+2 y [3] 3 2
+
+query ITTI
+WITH u AS (SELECT *, row_number() OVER (ORDER BY a DESC) AS a FROM sn) SELECT * FROM u ORDER BY 1
+----
+1 x [1, 2] 3
+2 y [3] 2
+3 NULL [] 1
+
+query ITTT
+SELECT *, upper(t) AS t FROM sn UNION ALL SELECT 9, 'z', NULL, 'Z' ORDER BY 1
+----
+1 x [1, 2] X
+2 y [3] Y
+3 NULL [] NULL
+9 z NULL Z
+
+statement ok
+DROP TABLE sn
