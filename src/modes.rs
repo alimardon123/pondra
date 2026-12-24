@@ -57,15 +57,10 @@ impl AggregateUDFImpl for Mode {
     fn return_field(&self, args: &[FieldRef]) -> Result<FieldRef> { pondra_base::extremes::of_its_kind(self, args) }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[0].clone()) }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        match key_type(&args.expr_fields[0])?.is_nested() {
-            true => self.create_sliding_accumulator(args), // (a type no table of values takes)
-            false => Ok(Box::new(One { met: Met::new(&args.expr_fields[0], largest(&args), false)?, best: None })),
-        }
+        Ok(Box::new(One { few: Counts::new(&args), many: None }))
     }
     // (a window's frame that rows leave)
-    fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(Counts { of: args.return_field.data_type().clone(), field: args.expr_fields[0].clone(), counts: HashMap::new(), largest: largest(&args) }))
-    }
+    fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> { Ok(Box::new(Counts::new(&args))) }
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { key_type(&args.expr_fields[0]).is_ok_and(|t| !t.is_nested()) }
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
         Ok(Box::new(Modes { met: Met::new(&args.expr_fields[0], largest(&args), true)?, groups: 0 }))
@@ -212,8 +207,57 @@ fn lists(values: ArrayRef, ends: Vec<i32>) -> ArrayRef {
     Arc::new(ListArray::new(Arc::new(Field::new_list_field(values.data_type().clone(), true)), OffsetBuffer::new(ends.into()), values, None))
 }
 
-/// The mode of one group.
+/// The values one group counts in a map of its own (`Counts`): a window over many small partitions makes a `One` for each, and
+/// a table costs more to make than so few rows to count.
+const FEW: usize = 16;
+
+/// The mode of one group: its values counted in a map, and in a table once they may be more than `FEW`.
+#[derive(Debug)]
 struct One {
+    few: Counts,
+    many: Option<Many>,
+}
+
+impl One {
+    /// Counts `rows` more rows: by `few` in the map, or, where that may take too many, `rest` in the table.
+    fn add(&mut self, rows: usize, few: impl FnOnce(&mut Counts) -> Result<()>, rest: impl FnOnce() -> Result<Rows>) -> Result<()> {
+        if self.many.is_none() {
+            if self.few.counts.len() + rows <= FEW || key_type(&self.few.field)?.is_nested() {
+                return few(&mut self.few); // (few, or of a type no table of values takes)
+            }
+            let mut many = Many { met: Met::new(&self.few.field, self.few.largest, false)?, best: None };
+            let state = self.few.state()?.iter().map(|s| s.to_array()).collect::<Result<Vec<_>>>()?;
+            many.add(&Rows::of_state(&state, None, None)?)?;
+            self.few.counts = HashMap::new();
+            self.many = Some(many);
+        }
+        self.many.as_mut().expect("made just now").add(&rest()?)
+    }
+}
+
+impl Accumulator for One {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.add(values[0].len(), |few| few.update_batch(values), || Rows::of(&values[0], None, None)) }
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.add(states[0].as_list::<i32>().values().len(), |few| few.merge_batch(states), || Rows::of_state(states, None, None))
+    }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let Some(mut many) = self.many.take() else { return self.few.state() };
+        let out = many.met.out()?;
+        let ends = vec![0, out.counts.len() as i32];
+        let one = |values: ArrayRef| ScalarValue::List(Arc::new(lists(values, ends.clone()).as_list::<i32>().clone()));
+        Ok(vec![one(out.values), one(Arc::new(Int64Array::from(out.counts)))])
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        match self.many.as_ref().and_then(|m| m.best.as_ref()) {
+            Some(b) => ScalarValue::try_from_array(&b.value, 0),
+            None => self.few.evaluate(),
+        }
+    }
+    fn size(&self) -> usize { size_of_val(self) + self.few.size() + self.many.as_ref().map_or(0, |m| m.met.size()) }
+}
+
+/// One group's values in a table, and the most frequent of them so far.
+struct Many {
     met: Met,
     best: Option<Best>,
 }
@@ -225,11 +269,11 @@ struct Best {
     value: ArrayRef,
 }
 
-impl std::fmt::Debug for One {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("One").field("values", &self.met.counts.len()).finish() }
+impl std::fmt::Debug for Many {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("Many").field("values", &self.met.counts.len()).finish() }
 }
 
-impl One {
+impl Many {
     fn add(&mut self, rows: &Rows) -> Result<()> {
         if rows.values.is_empty() {
             return Ok(());
@@ -254,25 +298,6 @@ impl One {
         }
         Ok(())
     }
-}
-
-impl Accumulator for One {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.add(&Rows::of(&values[0], None, None)?) }
-    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> { self.add(&Rows::of_state(states, None, None)?) }
-    fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        self.best = None;
-        let out = self.met.out()?;
-        let ends = vec![0, out.counts.len() as i32];
-        let one = |values: ArrayRef| ScalarValue::List(Arc::new(lists(values, ends.clone()).as_list::<i32>().clone()));
-        Ok(vec![one(out.values), one(Arc::new(Int64Array::from(out.counts)))])
-    }
-    fn evaluate(&mut self) -> Result<ScalarValue> {
-        match &self.best {
-            Some(b) => ScalarValue::try_from_array(&b.value, 0),
-            None => ScalarValue::try_from(self.met.field.data_type()),
-        }
-    }
-    fn size(&self) -> usize { size_of_val(self) + self.met.size() }
 }
 
 /// The mode of each of many groups.
@@ -362,7 +387,7 @@ impl GroupsAccumulator for Modes {
 
 /// Each value seen and how often, by its key (`sql_order::order_key` of `field`: `1 month` and `30 days` are one value, as are
 /// `0.0` and `-0.0`), with the first value seen of the key; `largest`: whether a tie goes to the largest (WITHIN GROUP's DESC),
-/// else the smallest, by the keys. For a frame that rows leave, and a type `Met` doesn't take.
+/// else the smallest, by the keys. For a frame that rows leave, a few rows, and a type `Met` doesn't take.
 #[derive(Debug)]
 struct Counts {
     of: DataType,
@@ -372,6 +397,10 @@ struct Counts {
 }
 
 impl Counts {
+    fn new(args: &AccumulatorArgs) -> Counts {
+        Counts { of: args.return_field.data_type().clone(), field: args.expr_fields[0].clone(), counts: HashMap::new(), largest: largest(args) }
+    }
+
     /// Takes `times(r)` off the count of each non-NULL value of `values` at row `r`, under the row's key; a count at 0 goes.
     fn take(&mut self, values: &ArrayRef, times: impl Fn(usize) -> i64) -> Result<()> {
         let keys = order_key(&self.field, values)?;
@@ -507,7 +536,7 @@ mod tests {
     fn one_groups_mode_is_right_after_every_batch() {
         let field: FieldRef = Arc::new(Field::new("x", DataType::Int64, true));
         for largest in [false, true] {
-            let one = || One { met: Met::new(&field, largest, false).unwrap(), best: None };
+            let one = || One { few: Counts { of: DataType::Int64, field: field.clone(), counts: HashMap::new(), largest }, many: None };
             let expected = |n: usize| {
                 let mut counts = BTreeMap::new();
                 (0..n).filter_map(|i| row(i).1).for_each(|v| *counts.entry(v).or_insert(0) += 1);
