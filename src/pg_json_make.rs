@@ -9,9 +9,8 @@
 use crate::codes::{coded, Coded};
 use crate::pg_functions::MARK;
 use crate::pg_json::{is_text, json_refusal};
-use crate::pg_bytea;
+use crate::{moment_text, pg_bytea};
 use crate::pg_text::{interval_text, time_text};
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, GenericListArray, OffsetSizeTrait, StringBuilder};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
@@ -351,8 +350,8 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
                 json_string(out, s);
             }
         }
-        DataType::Date32 => date(out, a.as_primitive::<Date32Type>().value_as_date(i)),
-        DataType::Date64 => date(out, a.as_primitive::<Date64Type>().value_as_date(i)),
+        DataType::Date32 => date(out, a.as_primitive::<Date32Type>().value(i).into()),
+        DataType::Date64 => date(out, a.as_primitive::<Date64Type>().value(i).div_euclid(86_400_000)),
         DataType::Timestamp(unit, zone) => stamp(out, a, i, unit, zone.is_some()),
         DataType::Time32(_) | DataType::Time64(_) => clock(out, a, i),
         DataType::Binary => bytea(out, a.as_binary::<i32>().value(i)),
@@ -460,33 +459,19 @@ pub(crate) fn json_string(out: &mut String, s: &str) {
 
 /// A date as JSON text. Years 0 to 9999 are written with their four digits here; chrono's `%Y` takes a sign past that,
 /// so other years keep its form.
-fn date(out: &mut String, d: Option<NaiveDate>) {
-    match d {
-        Some(d) if (0..=9999).contains(&d.year()) => {
-            let _ = write!(out, "\"{:04}-{:02}-{:02}\"", d.year(), d.month(), d.day());
-        }
-        Some(d) => json_string(out, &d.format("%Y-%m-%d").to_string()),
-        None => out.push_str("null"),
-    }
-}
+/// The day `days` after 1970-01-01 as a cast to text writes it.
+fn date(out: &mut String, days: i64) { json_string(out, &moment_text::text(|text| moment_text::day(text, days, |_| ()))); }
 
+/// A timestamp as JSON writes it: `2024-01-02T03:04:05.5`, to the microsecond, in UTC with `+00:00` when it has a zone.
 fn stamp(out: &mut String, a: &ArrayRef, i: usize, unit: &TimeUnit, zoned: bool) {
-    let at = match unit {
-        TimeUnit::Second => a.as_primitive::<TimestampSecondType>().value_as_datetime(i),
-        TimeUnit::Millisecond => a.as_primitive::<TimestampMillisecondType>().value_as_datetime(i),
-        TimeUnit::Microsecond => a.as_primitive::<TimestampMicrosecondType>().value_as_datetime(i),
-        TimeUnit::Nanosecond => a.as_primitive::<TimestampNanosecondType>().value_as_datetime(i),
+    let (count, second, cut, places) = match unit {
+        TimeUnit::Second => (a.as_primitive::<TimestampSecondType>().value(i), 1, 1, 0),
+        TimeUnit::Millisecond => (a.as_primitive::<TimestampMillisecondType>().value(i), 1_000, 1, 3),
+        TimeUnit::Microsecond => (a.as_primitive::<TimestampMicrosecondType>().value(i), 1_000_000, 1, 6),
+        TimeUnit::Nanosecond => (a.as_primitive::<TimestampNanosecondType>().value(i), 1_000_000_000, 1_000, 6),
     };
-    match at {
-        Some(at) => json_string(out, &iso_stamp(at, zoned)),
-        None => out.push_str("null"),
-    }
-}
-
-/// A timestamp as JSON writes it: `2024-01-02T03:04:05.5`, in UTC with `+00:00` when it has a zone.
-fn iso_stamp(at: NaiveDateTime, zoned: bool) -> String {
-    let micros = at.time().signed_duration_since(NaiveTime::MIN).num_microseconds().unwrap_or(0);
-    format!("{}T{}{}", at.format("%Y-%m-%d"), time_text(micros), if zoned { "+00:00" } else { "" })
+    let fraction = (count.rem_euclid(second) / cut, places);
+    json_string(out, &moment_text::text(|text| moment_text::stamp(text, count.div_euclid(second), fraction, 'T', if zoned { "+00:00" } else { "" })));
 }
 
 fn clock(out: &mut String, a: &ArrayRef, i: usize) {
@@ -1086,16 +1071,6 @@ mod tests {
         out.clear();
         json_string(&mut out, "");
         assert_eq!(out, r#""""#);
-    }
-
-    #[test]
-    fn dates_of_years_0_to_9999_are_written_as_chrono_writes_them() {
-        for (year, month, day) in [(0, 1, 1), (1, 1, 1), (999, 3, 4), (9999, 12, 31), (10_000, 1, 1)] {
-            let date_value = NaiveDate::from_ymd_opt(year, month, day).unwrap();
-            let mut out = String::new();
-            date(&mut out, Some(date_value));
-            assert_eq!(out, format!("\"{}\"", date_value.format("%Y-%m-%d")), "year {year}");
-        }
     }
 
     #[test]

@@ -1,11 +1,13 @@
 //! DuckDB's scalar functions under DuckDB's names, for what DataFusion has under others or not at all: `binom`,
 //! `equi_width_bins`, `try_strptime` and `duck_strptime` (a format that leaves parts out is filled, as DuckDB fills it),
-//! and the grapheme functions (`length_grapheme`, `left_grapheme`, `right_grapheme`, `substring_grapheme`). A NULL in
+//! `pondra_printf` (`printf`), and the grapheme functions (`length_grapheme`, `left_grapheme`, `right_grapheme`, `substring_grapheme`). A NULL in
 //! gives a NULL out. The names that are rewrites of Pondra's SQL are `dialect_fns::call`'s.
 use crate::codes::{coded, for_datafusion};
 use crate::moment_format::{Format, Formats};
 use chrono::format::{parse, Item, Parsed, StrftimeItems};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, ListArray, StringArray, TimestampMicrosecondArray};
+#[cfg(feature = "spark")]
+use {datafusion::arrow::array::BooleanArray, datafusion::arrow::buffer::NullBuffer, datafusion::arrow::compute::cast, datafusion::common::ScalarValue, std::sync::LazyLock};
 use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{internal_err, plan_err, DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -23,6 +25,84 @@ pub fn register(ctx: &SessionContext) {
     }
     for name in ["length_grapheme", "left_grapheme", "right_grapheme", "substring_grapheme"] {
         ctx.register_udf(ScalarUDF::new_from_impl(Grapheme { name, signature: Signature::variadic_any(Volatility::Immutable) }));
+    }
+    #[cfg(feature = "spark")]
+    ctx.register_udf(ScalarUDF::new_from_impl(Printf(Signature::variadic_any(Volatility::Immutable))));
+}
+
+/// DuckDB's `printf(format, x, …)`: Spark's `format_string` (`friendly` gives it this name), but NULL where any argument is, and with the
+/// text a cast writes of a value that is neither a number nor a text: Spark writes the number a DATE is held as (`19727`). A
+/// DECIMAL's `%s` is its text too, where Spark's function forgets its point.
+#[cfg(feature = "spark")]
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Printf(Signature);
+
+#[cfg(feature = "spark")]
+impl ScalarUDFImpl for Printf {
+    fn name(&self) -> &str { "pondra_printf" }
+    fn signature(&self) -> &Signature { &self.0 }
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { datafusion_spark::function::string::format_string().return_type(types) }
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let mut nulls = None;
+        let mut formats: Option<ArrayRef> = None;
+        for (at, arg) in args.args.iter_mut().enumerate() {
+            let column = match arg {
+                ColumnarValue::Array(a) => a.clone(),
+                ColumnarValue::Scalar(v) if v.is_null() => return Ok(ColumnarValue::Scalar(ScalarValue::try_from(args.return_field.data_type())?)),
+                ColumnarValue::Scalar(v) => v.to_array()?,
+            };
+            if matches!(arg, ColumnarValue::Array(_)) {
+                nulls = NullBuffer::union(nulls.as_ref(), column.logical_nulls().as_ref());
+            }
+            let Some(formats) = &formats else {
+                formats = Some(cast(&column, &DataType::Utf8)?);
+                continue;
+            };
+            let t = column.data_type();
+            if t.is_decimal() && !spelled(formats, at)? || t.is_numeric() && !t.is_decimal() || crate::leaves::is_text(t) || *t == DataType::Boolean {
+                continue;
+            }
+            let text = crate::casts::texts(&column)?;
+            args.arg_fields[at] = Arc::new(Field::new("text", text.data_type().clone(), true));
+            *arg = match arg {
+                ColumnarValue::Array(_) => ColumnarValue::Array(text),
+                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&text, 0)?),
+            };
+        }
+        match datafusion_spark::function::string::format_string().invoke_with_args(args)? {
+            ColumnarValue::Array(a) if nulls.is_some() => {
+                let without = nulls.map(|n| BooleanArray::new(!n.inner(), None)).unwrap_or_default();
+                Ok(ColumnarValue::Array(datafusion::arrow::compute::nullif(&a, &without)?))
+            }
+            answer => Ok(answer),
+        }
+    }
+}
+
+/// Whether `formats` write argument `at` as a text, `%s`. One that some of them write so and some as a number is refused: it is
+/// handed on as one or the other.
+#[cfg(feature = "spark")]
+fn spelled(formats: &ArrayRef, at: usize) -> Result<bool> {
+    static CODES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"%(?:(\d+)\$)?[-#+ 0,(]*\d*(?:\.\d+)?([A-Za-z%])").expect("a pattern"));
+    let (mut text, mut number) = (false, false);
+    for format in formats.as_string::<i32>().iter().flatten() {
+        let mut next = 0;
+        for code in CODES.captures_iter(format).filter(|c| &c[2] != "%") {
+            let of = match code.get(1) {
+                Some(n) => n.as_str().parse().unwrap_or(0),
+                None => {
+                    next += 1;
+                    next
+                }
+            };
+            if of == at {
+                *(if matches!(&code[2], "s" | "S") { &mut text } else { &mut number }) = true;
+            }
+        }
+    }
+    match text && number {
+        true => Err(refused("0A000", "printf writes a DECIMAL as a text (%s) or as a number, not both in one query: cast it, x::text")),
+        false => Ok(text),
     }
 }
 
@@ -402,6 +482,18 @@ mod tests {
     }
 
     fn ok(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    /// As DuckDB 2.0 writes them, but for a DECIMAL's `%s`, which it refuses.
+    #[cfg(feature = "spark")]
+    #[tokio::test]
+    async fn printf_writes_each_value_as_its_text() {
+        let moments = row("SELECT printf('%s|%s|%5s|%S', d, ts, true, 'x'), printf('%s', d + 1), printf('%2$s %1$s', TIME '03:04:05', [1, 2]) FROM (VALUES (DATE '2024-01-05', TIMESTAMP '2024-01-05 03:04:05.5')) t(d, ts)").await;
+        assert_eq!(moments.unwrap(), ok(&["2024-01-05|2024-01-05 03:04:05.5| true|X", "2024-01-06", "[1, 2] 03:04:05"]));
+        assert_eq!(row("SELECT printf('%s', 1.50::decimal(5,2)), printf('%%%.1f %s', 1.50::decimal(5,2), n) FROM (VALUES (2.25::decimal(4,2))) t(n)").await.unwrap(), ok(&["1.50", "%1.5 2.25"]));
+        assert_eq!(row("SELECT printf('a%s', NULL), printf('a%s', x), printf('%s %d', 'a', n), printf(x, 1), printf('%d', 7) FROM (VALUES (NULL::text, NULL::int)) t(x, n)").await.unwrap(), ok(&["NULL", "NULL", "NULL", "NULL", "7"]));
+        let both = row("SELECT printf('%1$s %1$.2f', 1.5::decimal(5,2))").await.unwrap_err();
+        assert!(both.contains("as a text (%s) or as a number"), "{both}");
+    }
 
     #[tokio::test]
     async fn binom_chooses_and_refuses() {
