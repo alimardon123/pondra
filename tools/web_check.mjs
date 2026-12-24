@@ -29,7 +29,8 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { brotliCompress, constants, gzip } from 'node:zlib';
 
 const args = process.argv.slice(2);
 const pkg = args.includes('--pkg')
@@ -67,6 +68,11 @@ const NODE_BIN = args.includes('--node-bin') ? resolve(args[args.indexOf('--node
 const IN_BROWSER = args.includes('--browser');
 
 const wasm = await readFile(join(pkg, 'pondra_web_bg.wasm'));
+// Its downloads' sizes, made in Node's own threads beside the checks: the most brotli can do takes two minutes.
+const packed = sizes && Promise.all([
+  promisify(gzip)(wasm, { level: 9 }),
+  promisify(brotliCompress)(wasm, { params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: wasm.length } }),
+]);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const ORDERS = 'id,name,qty\n1,a,5\n2,b,7\n3,c,9\n';
@@ -2448,10 +2454,7 @@ const result = {
   ...report,
 };
 if (sizes) {
-  result.gzip_bytes = gzipSync(wasm, { level: 9 }).length;
-  result.brotli_bytes = brotliCompressSync(wasm, {
-    params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: wasm.length },
-  }).length;
+  [result.gzip_bytes, result.brotli_bytes] = (await packed).map(b => b.length);
   result.wasm_budget = WASM_BUDGET;
   result.wasm_main = MAIN_WASM.wasm_bytes ? MAIN_WASM : 'not found: the line is tools/web-wasm/\'s sum';
   result.brotli_budget = BROTLI_BUDGET;

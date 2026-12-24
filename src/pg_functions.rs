@@ -7,6 +7,7 @@
 
 use crate::pg_json::is_text;
 use crate::codes::refused;
+use crate::moment_format::{Format, Formats};
 use crate::{pg_formats, pg_text};
 use datafusion::arrow::array::builder::{ListBuilder, StringBuilder};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array};
@@ -487,25 +488,30 @@ impl ScalarUDFImpl for Templated {
         // a number, or a format that isn't text, is DataFusion's call: `to_timestamp(123.5, name)` ignores
         // its format there, and `to_date(x, 12345)` is refused)
         let templates = match args.args.as_slice() {
-            [value, f] if is_text(&f.data_type()) && if self.kind == Kind::Char { is_moment(&value.data_type()) || is_span(&value.data_type()) } else { is_text(&value.data_type()) } => templates(f, args.number_rows)?,
+            [value, f] if is_text(&f.data_type()) && if self.kind == Kind::Char { is_moment(&value.data_type()) || is_span(&value.data_type()) } else { is_text(&value.data_type()) } => Formats::of(f, Read::of)?,
             [value] | [value, _] if self.kind == Kind::Timestamp => {
                 seconds_fit(value, args.number_rows)?;
                 None
             }
             _ => None,
         };
-        let Some(templates) = templates else { return self.inner.invoke_with_args(args) };
+        let Some(templates) = templates else {
+            return match self.kind == Kind::Char {
+                true => self.by_codes(args),
+                false => self.inner.invoke_with_args(args),
+            };
+        };
         let want = args.return_field.data_type().clone();
         let values = args.args[0].to_array(args.number_rows)?;
         let out = match self.kind {
             Kind::Char if is_span(values.data_type()) => span_to_char(&values, &templates)?,
             Kind::Char => to_char(&values, &templates, self.zone.as_deref())?,
-            Kind::Date => read(&values, &templates, |s, t| Ok(pg_formats::to_date(s, t)?.signed_duration_since(epoch()).num_days()), DataType::Date32)?,
+            Kind::Date => read(&values, &templates, |s, t| Ok(pg_formats::to_date(s, t)?.and_time(chrono::NaiveTime::MIN)), DataType::Date32)?,
             Kind::Timestamp => {
-                let read = read(&values, &templates, |s, t| stamp(pg_formats::to_timestamp(s, t)?, &want), want.clone())?;
+                let read = read(&values, &templates, pg_formats::to_timestamp, want.clone())?;
                 match &self.zone {
                     // (what a template with no TZH reads is the session's clock, as in Postgres)
-                    Some(z) if !templates.iter().flatten().any(|t| crate::zones::names_zone(t)) => {
+                    Some(z) if !templates.each().iter().any(|t| crate::zones::names_zone(&t.text)) => {
                         let clock = cast(&read, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
                         crate::zones::given_in(&clock, z, &want)?
                     }
@@ -518,20 +524,54 @@ impl ScalarUDFImpl for Templated {
     }
 }
 
-/// The rows' templates, when every format given is one (None when any is chrono's).
-fn templates(f: &ColumnarValue, n: usize) -> Result<Option<Vec<Option<String>>>> {
-    let texts = text_arg(&f.to_array(n)?)?;
-    Ok(texts.iter().flatten().all(|t| pg_formats::is_template(t)).then_some(texts))
+impl Templated {
+    /// `to_char` by chrono's codes (`strftime`'s), which DataFusion's reads again for each value: a format of digits, names and
+    /// plain text is written here.
+    fn by_codes(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let format = match &args.args[..] {
+            [ColumnarValue::Array(_), ColumnarValue::Scalar(f)] => f.try_as_str().flatten().and_then(Format::chrono),
+            _ => None,
+        };
+        let (Some(format), Some(ColumnarValue::Array(values))) = (format, args.args.first()) else { return self.inner.invoke_with_args(args) };
+        let own = |i: usize| {
+            let one = ScalarFunctionArgs { args: vec![ColumnarValue::Scalar(ScalarValue::try_from_array(values, i)?), args.args[1].clone()], number_rows: 1, ..args.clone() };
+            let text = self.inner.invoke_with_args(one)?.to_array(1)?;
+            Ok(text.as_string::<i32>().value(0).to_string())
+        };
+        match format.write(values, &own)? {
+            Some(texts) => Ok(ColumnarValue::Array(texts)),
+            None => self.inner.invoke_with_args(args),
+        }
+    }
+}
+
+/// A template of Postgres's, read.
+struct Read {
+    text: String,
+    template: pg_formats::Template,
+    /// The same, where it is digits, names and plain text.
+    plain: Option<Format>,
+    /// Whether a text of all its digits is read by `plain`.
+    reads: bool,
+}
+
+impl Read {
+    /// None where the format is chrono's.
+    fn of(text: &str) -> Option<Read> {
+        pg_formats::is_template(text).then(|| {
+            let template = pg_formats::Template::read(text);
+            let plain = Format::template(&template);
+            Read { text: text.into(), reads: plain.as_ref().is_some_and(Format::reads), plain, template }
+        })
+    }
 }
 
 /// A date or a timestamp, which Postgres's `to_char` templates write.
 fn is_moment(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)) }
 
-fn epoch() -> chrono::NaiveDate { chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("1970-01-01 is a date") }
-
 /// `to_char` over dates and timestamps: a zoned one as its clock in the session's zone (`zone`, where it isn't UTC) and that
 /// clock's offset (OF, TZH, TZM, TZ), and a DATE there as its midnight's, which is a TIMESTAMPTZ to Postgres's `to_char`.
-fn to_char(values: &ArrayRef, templates: &[Option<String>], zone: Option<&str>) -> Result<ArrayRef> {
+fn to_char(values: &ArrayRef, templates: &Formats<Read>, zone: Option<&str>) -> Result<ArrayRef> {
     use datafusion::arrow::datatypes::TimestampMicrosecondType;
     let instants = DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()));
     let there = match zone {
@@ -539,15 +579,18 @@ fn to_char(values: &ArrayRef, templates: &[Option<String>], zone: Option<&str>) 
         _ => None,
     };
     let micros = crate::zones::clock(there.as_ref().map_or(values, |(at, _)| at), zone)?;
-    let micros = micros.as_primitive::<TimestampMicrosecondType>();
-    let rows = (0..values.len()).map(|i| match (micros.is_valid(i), &templates[i]) {
-        (true, Some(t)) => {
-            let Some(at) = chrono::DateTime::from_timestamp_micros(micros.value(i)) else { return exec_err!("to_char: a time out of range") };
-            let offset = || there.as_ref().map_or((0, String::new()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
-            pg_formats::to_char(at.naive_utc(), t, &offset).map(Some).or_else(|e| exec_err!("to_char: {e}"))
+    let counts = micros.as_primitive::<TimestampMicrosecondType>();
+    let text = |i: usize, t: &Read| {
+        let Some(at) = chrono::DateTime::from_timestamp_micros(counts.value(i)) else { return exec_err!("to_char: a time out of range") };
+        let offset = || there.as_ref().map_or((0, String::new()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
+        pg_formats::to_char(at.naive_utc(), &t.template, &offset).or_else(|e| exec_err!("to_char: {e}"))
+    };
+    if let Some((t, plain)) = templates.one().and_then(|t| Some((t, t.plain.as_ref()?))) {
+        if let Some(texts) = plain.write(&micros, &|i| text(i, t))? {
+            return Ok(texts);
         }
-        _ => Ok(None),
-    });
+    }
+    let rows = (0..values.len()).map(|i| templates.at(i).filter(|_| counts.is_valid(i)).map(|t| text(i, t)).transpose());
     Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
 }
 
@@ -555,7 +598,7 @@ fn to_char(values: &ArrayRef, templates: &[Option<String>], zone: Option<&str>) 
 fn is_span(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_) | DataType::Time32(_) | DataType::Time64(_)) }
 
 /// `to_char` over intervals and times (`is_span`'s types as `coerce_types` leaves them).
-fn span_to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<ArrayRef> {
+fn span_to_char(values: &ArrayRef, templates: &Formats<Read>) -> Result<ArrayRef> {
     const DAY: i64 = 86_400_000_000;
     let spans: Vec<Option<pg_formats::Span>> = match values.data_type() {
         DataType::Interval(_) => values.as_primitive::<IntervalMonthDayNanoType>().iter().map(|v| v.map(|v| pg_formats::Span { months: v.months, days: v.days, micros: v.nanoseconds / 1000 })).collect(),
@@ -563,8 +606,8 @@ fn span_to_char(values: &ArrayRef, templates: &[Option<String>]) -> Result<Array
         DataType::Duration(_) => cast(values, &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| v.map(|v| pg_formats::Span { months: 0, days: (v / DAY) as i32, micros: v % DAY })).collect(),
         _ => cast(values, &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| v.map(|micros| pg_formats::Span { micros, ..Default::default() })).collect(),
     };
-    let rows = spans.into_iter().zip(templates).map(|(span, template)| match (span, template) {
-        (Some(s), Some(t)) => pg_formats::span_to_char(s, t).map(Some).map_err(|e| refused(pg_formats::code(&e), format!("to_char: {e}"))),
+    let rows = spans.into_iter().enumerate().map(|(i, span)| match (span, templates.at(i)) {
+        (Some(s), Some(t)) => pg_formats::span_to_char(s, &t.template).map(Some).map_err(|e| refused(pg_formats::code(&e), format!("to_char: {e}"))),
         _ => Ok(None),
     });
     Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
@@ -585,16 +628,23 @@ fn seconds_fit(value: &ColumnarValue, rows: usize) -> Result<()> {
     }
 }
 
-/// `to_date` and `to_timestamp`: each text read by its template into a number of `unit`s, then that type.
-fn read(values: &ArrayRef, templates: &[Option<String>], f: impl Fn(&str, &str) -> Result<i64, String>, unit: DataType) -> Result<ArrayRef> {
-    let texts = text_arg(values)?;
-    let rows = (0..values.len()).map(|i| match (&texts[i], &templates[i]) {
-        (Some(s), Some(t)) => f(s, t).map(Some).map_err(|e| refused(pg_formats::code(&e), e)),
+/// `to_date` and `to_timestamp`: each text as `f` reads it by its template, of type `want`.
+fn read(values: &ArrayRef, templates: &Formats<Read>, f: impl Fn(&str, &pg_formats::Template) -> Result<chrono::NaiveDateTime, String>, want: DataType) -> Result<ArrayRef> {
+    let texts = cast(values, &DataType::Utf8)?;
+    let rows = texts.as_string::<i32>().iter().enumerate().map(|(i, s)| match (s, templates.at(i)) {
+        (Some(s), Some(t)) => {
+            let plain = t.plain.as_ref().filter(|_| t.reads).and_then(|p| p.read(s)).and_then(chrono::DateTime::from_timestamp_micros);
+            let at = match plain {
+                Some(at) => Ok(at.naive_utc()),
+                None => f(s, &t.template),
+            };
+            at.and_then(|at| stamp(at, &want)).map(Some).map_err(|e| refused(pg_formats::code(&e), e))
+        }
         _ => Ok(None),
     });
     let numbers: ArrayRef = Arc::new(Int64Array::from(rows.collect::<Result<Vec<_>>>()?));
-    let numbers = if unit == DataType::Date32 { cast(&numbers, &DataType::Int32)? } else { numbers };
-    Ok(cast(&numbers, &unit)?)
+    let numbers = if want == DataType::Date32 { cast(&numbers, &DataType::Int32)? } else { numbers };
+    Ok(cast(&numbers, &want)?)
 }
 
 /// A timestamp as a number of the unit `want` counts in, or why it doesn't fit (a nanosecond count holds
@@ -602,6 +652,7 @@ fn read(values: &ArrayRef, templates: &[Option<String>], f: impl Fn(&str, &str) 
 fn stamp(t: chrono::NaiveDateTime, want: &DataType) -> Result<i64, String> {
     let t = t.and_utc();
     let n = match want {
+        DataType::Date32 => Some(t.timestamp().div_euclid(86_400)),
         DataType::Timestamp(TimeUnit::Second, _) => Some(t.timestamp()),
         DataType::Timestamp(TimeUnit::Millisecond, _) => Some(t.timestamp_millis()),
         DataType::Timestamp(TimeUnit::Microsecond, _) => Some(t.timestamp_micros()),

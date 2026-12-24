@@ -14,10 +14,33 @@ use datafusion::common::Result;
 /// `a`'s values as text; `other` writes the ones left to the caller. None where `a` is no timestamp with no zone or in UTC, and
 /// no time.
 pub(crate) fn of(a: &ArrayRef, other: impl Fn(usize) -> Result<String>) -> Result<Option<ArrayRef>> {
-    let (unit, date, zone) = match a.data_type() {
-        DataType::Timestamp(u, None) => (u, true, ""),
-        DataType::Timestamp(u, Some(z)) if matches!(z.as_ref(), "UTC" | "+00:00") => (u, true, "+00"),
-        DataType::Time32(u) | DataType::Time64(u) => (u, false, ""),
+    let (date, zone) = match a.data_type() {
+        DataType::Timestamp(_, zone) => (true, if zone.is_some() { "+00" } else { "" }),
+        DataType::Time32(_) | DataType::Time64(_) => (false, ""),
+        _ => return Ok(None),
+    };
+    texts(a, &other, &|out, seconds, fraction, places| {
+        let told = written(out, seconds, date);
+        if told {
+            fractional(out, fraction, places);
+            out.extend_from_slice(zone.as_bytes());
+        }
+        told
+    })
+}
+
+/// What writes a moment: given its whole seconds (since 1970, or midnight for a time), and the units past them, which are so many
+/// digits of a second. False, and nothing written, for one it leaves.
+type Writes<'a> = &'a dyn Fn(&mut Vec<u8>, i64, i64, usize) -> bool;
+
+/// `a`'s values as `write` writes them, and `other` the ones it leaves. None where `a` is no date, no timestamp with no zone or
+/// in UTC, and no time.
+pub(crate) fn texts(a: &ArrayRef, other: &dyn Fn(usize) -> Result<String>, write: Writes) -> Result<Option<ArrayRef>> {
+    let unit = match a.data_type() {
+        DataType::Date32 => &TimeUnit::Second,
+        DataType::Timestamp(u, None) => u,
+        DataType::Timestamp(u, Some(z)) if matches!(z.as_ref(), "UTC" | "+00:00") => u,
+        DataType::Time32(u) | DataType::Time64(u) => u,
         _ => return Ok(None),
     };
     let (second, places) = match unit {
@@ -26,24 +49,18 @@ pub(crate) fn of(a: &ArrayRef, other: impl Fn(usize) -> Result<String>) -> Resul
         TimeUnit::Microsecond => (1_000_000, 6),
         TimeUnit::Nanosecond => (1_000_000_000, 9),
     };
-    let counts = match a.data_type() {
-        DataType::Time32(_) => cast(&cast(a, &DataType::Int32)?, &DataType::Int64)?,
-        _ => cast(a, &DataType::Int64)?,
+    let (counts, seconds_each) = match a.data_type() {
+        DataType::Date32 => (cast(&cast(a, &DataType::Int32)?, &DataType::Int64)?, 86_400),
+        DataType::Time32(_) => (cast(&cast(a, &DataType::Int32)?, &DataType::Int64)?, 1),
+        _ => (cast(a, &DataType::Int64)?, 1),
     };
     let counts = counts.as_primitive::<Int64Type>();
     let mut text = Vec::with_capacity(a.len() * 27);
     let mut ends = Vec::with_capacity(a.len() + 1);
     ends.push(0i32);
     for (i, &count) in counts.values().iter().enumerate() {
-        if a.is_valid(i) {
-            let (seconds, fraction) = (count.div_euclid(second), count.rem_euclid(second));
-            match written(&mut text, seconds, date) {
-                true => {
-                    fractional(&mut text, fraction, places);
-                    text.extend_from_slice(zone.as_bytes());
-                }
-                false => text.extend_from_slice(other(i)?.as_bytes()),
-            }
+        if a.is_valid(i) && !write(&mut text, count.div_euclid(second) * seconds_each, count.rem_euclid(second), places) {
+            text.extend_from_slice(other(i)?.as_bytes());
         }
         ends.push(i32::try_from(text.len()).map_err(|_| datafusion::common::exec_datafusion_err!("a batch's texts take more than 2 GB"))?);
     }
@@ -52,7 +69,7 @@ pub(crate) fn of(a: &ArrayRef, other: impl Fn(usize) -> Result<String>) -> Resul
 }
 
 /// The two digits of `n`, below 100.
-fn pair(out: &mut Vec<u8>, n: i64) { out.extend_from_slice(&[b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]); }
+pub(crate) fn pair(out: &mut Vec<u8>, n: i64) { out.extend_from_slice(&[b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]); }
 
 /// `2024-01-02 03:04:05` for a moment `seconds` after 1970 (`date`), or the time alone of `seconds` after midnight. False, and
 /// nothing written, for a year of other than four digits, and for a time that is none.
