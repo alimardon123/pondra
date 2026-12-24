@@ -344,6 +344,7 @@ CASES = [
     ("postgres", "SET client_encoding = 'LATIN1'", ("22023", "client_encoding = 'UTF8'")),
     ("postgres", "SET client_encoding = 'UTF8'"),
     ("postgres", "SET DateStyle = 'SQL, DMY'", ("22023", "DateStyle = 'ISO'")),
+    ("postgres", "SET DateStyle = 'ISO, DMY'", ("0A000", "to_date")),
     ("postgres", "SET DateStyle = 'ISO, MDY'"),
     ("postgres", "SET standard_conforming_strings = off", ("22023", "backslash")),
     ("postgres", "SHOW no_such_setting", ("42704", "no_such_setting")),

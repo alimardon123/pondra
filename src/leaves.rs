@@ -1,6 +1,6 @@
 //! A value cast to a type, each leaf of it read as a cast of that leaf alone reads it (`cast_as`): text given for a TIMESTAMP
 //! is the wall-clock time it writes, an INTERVAL's, a DATE's and a TIME's too are read as Postgres reads them (`'5'` is 5
-//! seconds), a bytea's by its form (`\x00ff`), an INET's as its address and a list's by its own (`{a,b}`, `[a, 'b,c']`), and a fraction going into an
+//! seconds), a number's with its digit groups and exponent (`radix`: `1_000`, `1e2`), a bytea's by its form (`\x00ff`), an INET's as its address and a list's by its own (`{a,b}`, `[a, 'b,c']`), and a fraction going into an
 //! integer rounds, a float is the decimal its text shows (`narrowed::decimals`), a decimal the float nearest to it (`narrowed::nearest`), and a value going into text is the text a query's
 //! cast writes (`casts::texts`: `1 day 02:00:00`, `1e+20`). Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
 //! drops a fraction.
@@ -32,7 +32,7 @@ fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Lar
 /// Whether Arrow's cast of a `from` to a `to` reads another value than Postgres's and DuckDB's do.
 fn misread(from: &DataType, to: &DataType) -> bool {
     match is_text(from) {
-        true => spelling(to).is_some() || is_bytes(to) || is_list(to) || own(to).is_some(),
+        true => spelling(to).is_some() || is_bytes(to) || is_list(to) || own(to).is_some() || to.is_integer() || to.is_decimal(),
         false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to) || is_text(to) && crate::casts::own_text(from),
     }
 }
@@ -86,6 +86,7 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
         t if is_text(from) && is_bytes(t) => bytes(c, lenient)?,
         t if is_text(from) && own(t).is_some() => return own(t).map_or_else(|| Ok(c.clone()), |t| crate::column_sql::into(t, c, lenient).map_err(crate::codes::for_datafusion)),
         t if is_text(from) && spelling(t).is_some() => spelling(t).map_or_else(|| Ok(c.clone()), |s| s.texts(c, lenient))?,
+        t if is_text(from) && (t.is_integer() || t.is_decimal()) => crate::radix::texts(c, t.is_decimal()),
         t if lenient && crate::narrowed::misses(from, t) => return crate::narrowed::told(c, t), // (else `into` below does it)
         t if is_text(t) && crate::casts::own_text(from) => crate::casts::texts(c)?,
         _ => parts(c, to, lenient)?,
