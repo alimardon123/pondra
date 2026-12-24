@@ -1,0 +1,5 @@
+# tools/bench/footprint.py --only pondra,duckdb, twice after a first run that filled the page cache; 12-24, 4 cores, 16 GB, the program tuned as a release is (main 12e5c4849, 134,834,904 bytes, its download 57.5 MB), DuckDB 2.0.1 in Python 3.13. install_mb counts 2^20 bytes
+{"engine": "pondra (server)", "install_mb": 128.6, "first_answer_s": 0.04, "idle_mb": 43.4, "after_query_mb": 51.4}
+{"engine": "duckdb (in process)", "install_mb": 66.8, "first_answer_s": 0.1, "idle_mb": 62.1, "after_query_mb": 63.7}
+{"engine": "pondra (server)", "install_mb": 128.6, "first_answer_s": 0.03, "idle_mb": 44.3, "after_query_mb": 53.4}
+{"engine": "duckdb (in process)", "install_mb": 66.8, "first_answer_s": 0.13, "idle_mb": 62.0, "after_query_mb": 63.6}
