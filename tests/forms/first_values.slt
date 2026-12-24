@@ -1,0 +1,45 @@
+# first_value and last_value of each group by keys told as numbers (src/first_values.rs), and arg_max and its like, which are
+# written as them: over many groups the rows a window of the same order gives, and over few ones with NULLs, ties and texts.
+statement ok
+CREATE TABLE fv AS SELECT v AS id, v * 7919 % 13007 AS g, v * 104729 % 1000003 AS o, CASE WHEN v % 10 = 0 THEN NULL ELSE v % 17 END AS n,
+  DATE '2024-01-01' + CAST(v * 31 % 700 AS INT) AS d, CAST(v * 37 % 1001 AS DECIMAL(12, 2)) / 4 AS m, CAST(v * 41 % 999 - 500 AS DOUBLE) / 8 AS f,
+  CASE WHEN v % 11 = 0 THEN NULL ELSE repeat('x', CAST(v % 30 AS INT)) || v END AS s FROM generate_series(1, 60000) t(v)
+
+# (each group's last by a key of no ties, and by two keys)
+query II
+SELECT count(*), count(*) FILTER (WHERE a.x IS DISTINCT FROM b.x OR a.y IS DISTINCT FROM b.y OR a.z IS DISTINCT FROM b.z)
+FROM (SELECT g, last_value(s ORDER BY o) AS x, first_value(s ORDER BY d DESC, o) AS y, first_value(id ORDER BY n DESC NULLS LAST, o DESC) AS z FROM fv GROUP BY g) a
+JOIN (SELECT g, max(CASE WHEN r1 = 1 THEN s END) AS x, max(CASE WHEN r2 = 1 THEN s END) AS y, max(CASE WHEN r3 = 1 THEN id END) AS z
+  FROM (SELECT *, row_number() OVER (PARTITION BY g ORDER BY o DESC) AS r1, row_number() OVER (PARTITION BY g ORDER BY d DESC, o) AS r2,
+    row_number() OVER (PARTITION BY g ORDER BY n DESC NULLS LAST, o DESC) AS r3 FROM fv) GROUP BY g) b USING (g)
+----
+13007 0
+
+# (arg_max leaves out rows whose value or key is NULL)
+query IIII
+SELECT count(*), sum(x), sum(length(y)), sum(z) FROM (SELECT g, arg_max(id, o) AS x, arg_min(s, o) AS y, arg_max(id, CASE WHEN n IS NOT NULL THEN o END) AS z FROM fv GROUP BY g)
+----
+13007 401278957 250869 400316439
+
+query IIII
+SELECT count(*), sum(x), sum(length(y)), sum(z) FROM (SELECT g, max(CASE WHEN o = p THEN id END) AS x, max(CASE WHEN o = q THEN s END) AS y, max(CASE WHEN o = r THEN id END) AS z
+  FROM (SELECT *, max(o) OVER (PARTITION BY g) AS p, min(o) FILTER (WHERE s IS NOT NULL) OVER (PARTITION BY g) AS q, max(o) FILTER (WHERE n IS NOT NULL) OVER (PARTITION BY g) AS r FROM fv) GROUP BY g)
+----
+13007 401278957 250869 400316439
+
+query ITTTT
+SELECT id % 3 AS k, arg_max(s, f * 100000000 + id), arg_min(s, o), first_value(d ORDER BY m DESC, id), last_value(s ORDER BY f, d, id) FILTER (WHERE id < 100) FROM fv GROUP BY k ORDER BY k
+----
+0 xxxxxxxxxxxxxxx59745 12900 2024-03-06 xxxxxxxxxxxxxxxxxxxxxxxx24
+1 xxxxxxxxxxxxxxxxxxx59209 xxxxxxxxxxxxxxxxxxxxxxxxxxxx58198 2025-06-18 xxxxxxxxxxxxx73
+2 xxxxxxxx58478 xxxxxxxxxxxxxxxxxxxxxxxxxxxxx35549 2024-10-23 xxxxxxxxxxxxxxxxxxxxxxx23
+
+query IT
+SELECT id % 3 AS k, first_value(s ORDER BY id) FILTER (WHERE id > 60000) FROM fv GROUP BY k ORDER BY k
+----
+0 NULL
+1 NULL
+2 NULL
+
+statement ok
+DROP TABLE fv

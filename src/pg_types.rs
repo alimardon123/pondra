@@ -53,6 +53,9 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// A join's answer (`serve::joined`): its columns' types, their names as its schema has them, and their places.
+    pub fn of(types: Vec<Option<Ty>>, names: Vec<String>, places: Places) -> Shape { Shape { types, names: Some(names.into_iter().map(pg_names::Item::Named).collect()), places } }
+
     /// A key lookup's (`serve::Point::shape`): its columns have no names of their own.
     pub fn unnamed(types: Vec<Option<Ty>>, places: Places) -> Shape { Shape { types, names: None, places } }
 
@@ -193,7 +196,7 @@ impl Shape {
 
     /// About what it holds, as `Shapes` charges it.
     fn bytes(&self) -> usize {
-        let named = |i: &pg_names::Item| 32 + match i { pg_names::Item::Named(n) => n.len(), pg_names::Item::Spread => 0 };
+        let named = |i: &pg_names::Item| 32 + match i { pg_names::Item::Named(n) => n.len(), _ => 0 };
         self.types.len() * 32 + std::mem::size_of_val(&*self.places) + self.names.as_ref().map_or(0, |n| n.iter().map(named).sum())
     }
 }

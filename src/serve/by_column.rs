@@ -117,7 +117,7 @@ fn plain(lake: &Lake, p: &Point, checks: &[Check]) -> bool {
 /// Can file `f` hold a row that meets `checks`? Not where a column's range rules out every value asked for.
 fn may_hold(f: &DataFile, checks: &[Check]) -> bool {
     checks.iter().all(|c| match c {
-        Check::Null(..) => true,
+        Check::Null(..) | Check::Than(..) => true, // (what it asks another column to hold rules out more)
         Check::Any(c, values) => f.range(c, values.data_type()).is_none_or(|(least, most)| (0..values.len()).any(|v| within(&least, &most, values, v))),
     })
 }
@@ -129,7 +129,7 @@ fn within(least: &ScalarValue, most: &ScalarValue, values: &ArrayRef, v: usize) 
 }
 
 /// The columns `names` of `whole`, each once. None: one that `whole` doesn't have.
-fn columns<'a>(whole: &Schema, names: impl Iterator<Item = &'a str>) -> Option<SchemaRef> {
+pub(super) fn columns<'a>(whole: &Schema, names: impl Iterator<Item = &'a str>) -> Option<SchemaRef> {
     let mut fields = vec![];
     for name in names {
         let field = whole.field_with_name(name).ok()?;
@@ -203,15 +203,15 @@ const LONGEST: u32 = 64;
 
 impl Rest {
     /// Is this asking one of those? It is counted then.
-    fn asleep(&self) -> bool { self.left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() }
+    pub(super) fn asleep(&self) -> bool { self.left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() }
 
-    fn sleep(&self) {
+    pub(super) fn sleep(&self) {
         let next = (self.last.load(Relaxed) * 2).clamp(1, LONGEST);
         self.last.store(next, Relaxed);
         self.left.store(next, Relaxed);
     }
 
-    fn wake(&self) { self.last.store(0, Relaxed) }
+    pub(super) fn wake(&self) { self.last.store(0, Relaxed) }
 }
 
 /// The rows that meet the checks, whatever newer row of their key there may be: as batches of the columns read, where each
@@ -223,12 +223,12 @@ impl Found {
     /// `enough` of them. None: too many to compare, or found (`rest` is told).
     fn of(parts: &[Part], read: &SchemaRef, checks: &[Check], counts: bool, enough: Option<usize>, rest: &Rest) -> Result<Option<Found>> {
         // (each column's place in `read`, the values as its type, and their ends)
-        let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), Check::Null(..) => None }).map(|(c, values)| {
+        let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), _ => None }).map(|(c, values)| {
             let at = read.index_of(c)?;
             let values = in_type_of(read.field(at).data_type(), values)?;
             Ok((at, bounds(std::slice::from_ref(&values)), Check::Any(c.clone(), values)))
         }).collect::<Result<Vec<_>>>()?;
-        let checks: Vec<Check> = checks.iter().filter(|c| matches!(c, Check::Null(..))).cloned().chain(asked.iter().map(|(_, _, c)| c.clone())).collect();
+        let checks: Vec<Check> = checks.iter().filter(|c| !matches!(c, Check::Any(..))).cloned().chain(asked.iter().map(|(_, _, c)| c.clone())).collect();
         let each: usize = checks.iter().map(cost).sum();
         let (mut batches, mut compared) = (vec![], 0);
         for part in parts {
@@ -275,7 +275,7 @@ impl Found {
 fn cost(c: &Check) -> usize {
     match c {
         Check::Null(..) => 1,
-        Check::Any(_, values) => values.len() * if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) { 4 } else { 1 },
+        Check::Any(_, values) | Check::Than(_, _, values) => values.len() * if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) { 4 } else { 1 },
     }
 }
 

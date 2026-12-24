@@ -737,14 +737,17 @@ impl Writer {
     /// not a change's new versions (`How::Change`), whose rows the caller's filters read before it changed them, and whose
     /// inserted rows (a MERGE's, an upsert's) were checked as it proposed them (`change::proposed_rows`). A caller that
     /// sees the rows before they go (RETURNING) or checks them against others' (a key's lock) has them here.
-    pub async fn shape(&self, rows: Rows) -> Result<Shaped, Refused> {
+    pub fn shape(&self, rows: Rows) -> impl Future<Output = Result<Shaped, Refused>> + Send + '_ { self.shape_over(rows, None) }
+
+    /// `shape`, of a change's new rows, over the old ones they replace (`had`: their FOREIGN KEYs ask for the keys it changed).
+    pub(crate) async fn shape_over(&self, rows: Rows, had: Option<&crate::links::Had>) -> Result<Shaped, Refused> {
         // (its DEFAULTs run for its scope, so an identity's or a default's `nextval` moves its sequence for whoever may move
         // it, `seq::may_move`: the writer's, given in hand, not read off the task; a door that holds its caller in hand, as
         // Postgres's COPY between its messages does, has it here)
         // (another database's table: its DEFAULTs' and identities' sequences are that database's, moved by the caller's grants on
         // its tables here)
         let (lake, table) = self.placed();
-        let mut node = crate::defaults::Node::at(lake, &self.who.scope, self.at).copying(self.copies);
+        let mut node = crate::defaults::Node::at(lake, &self.who.scope, self.at).copying(self.copies).over(had);
         if self.there.is_some() {
             node = node.of_database(&self.app.lake, self.table.split('.').next().unwrap_or_default());
         }

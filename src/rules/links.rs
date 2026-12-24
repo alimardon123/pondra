@@ -97,7 +97,8 @@ pub(crate) fn in_order<'a>(t: &'a Table, name: &'a str) -> impl Iterator<Item = 
 /// Each of `t`'s FOREIGN KEY links over `rows`, in order (`in_order`), as a write's rows meet them. For each link:
 /// 0. with `full`, a live row whose key is part NULL is bad from the start, asked of no one: Fail refuses at once, in
 ///    Postgres's MATCH FULL words.
-/// a. the candidates are the rows not marked `_deleted` (a NULL marker counts as not deleted) with every link column non-null;
+/// a. the candidates are the rows not marked `_deleted` (a NULL marker counts as not deleted) with every link column non-null, but
+///    those a change left with the key they had, of an enforced link (`Host::left`), as in Postgres;
 /// b. the candidates' link columns make the distinct tuples `values` (named by the link's keys), each candidate's tuple found;
 /// c. a self-reference (the parent is this table) takes its own batch first: a tuple a row of this batch holds is held here;
 /// d. the other tuples are asked of `host` once (`Host::held`), and a NULL answer counts as not held;
@@ -115,9 +116,11 @@ pub(crate) async fn check<H: Host>(t: &Table, name: &str, mut rows: RecordBatch,
         let gone = rows.column_by_name("_deleted").and_then(|d| d.as_boolean_opt()).cloned();
         let deleted = |i: usize| gone.as_ref().is_some_and(|d| d.is_valid(i) && d.value(i));
         let key_columns = link.columns.iter().map(|c| rows.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<ArrayRef>>>()?;
-        let candidate: Vec<bool> = (0..n).map(|i| !deleted(i) && key_columns.iter().all(|c| c.is_valid(i))).collect();
         // (a key that waits for its transaction's COMMIT, which looks at the rows it kept: `links::again`)
         let put_off = host.waits(name, link);
+        let left = if link.enforced && !put_off { host.left(link, &rows)? } else { None };
+        let left = |i: usize| left.as_ref().is_some_and(|l| l.value(i));
+        let candidate: Vec<bool> = (0..n).map(|i| !deleted(i) && !left(i) && key_columns.iter().all(|c| c.is_valid(i))).collect();
         // (MATCH FULL: a live row whose key is part NULL breaks the link, asked of no one; all NULL passes)
         let mut bad: Vec<bool> = (0..n).map(|i| link.full && !put_off && !deleted(i) && half(&key_columns, i)).collect();
         if link.rule.on == OnViolation::Fail && bad.contains(&true) {

@@ -19,7 +19,9 @@ use crate::shown::{each, in_place, Runs, ShownExec};
 use crate::undecided::may_fail;
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, UInt32Array};
 use datafusion::arrow::buffer::BooleanBuffer;
-use datafusion::arrow::compute::{kernels::cmp::eq, take, FilterBuilder};
+#[cfg(feature = "lake")]
+use datafusion::arrow::compute::kernels::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
+use datafusion::arrow::compute::{take, FilterBuilder};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{internal_err, Result};
@@ -70,14 +72,23 @@ impl Cell {
         Ok(compared(some.as_ref().unwrap_or(&self.array), &self.of, self.from, op, than))
     }
 
-    /// The rows that hold `value`, one value of the column's type and no NULL: told from how the column is held where that
-    /// tells it, or once it is made wide.
+    /// The rows whose value, no NULL, compares so with `value`, one of the column's type: told from how the column is held
+    /// where that tells it, or once it is made wide.
     #[cfg(feature = "lake")]
-    pub fn equal(&mut self, value: &ArrayRef) -> Result<BooleanBuffer> {
-        if let Some(is) = self.compared(None, Operator::Eq, value)? {
+    pub fn compares(&mut self, op: Operator, value: &ArrayRef) -> Result<BooleanBuffer> {
+        if let Some(is) = self.compared(None, op, value)? {
             return Ok(is);
         }
-        let is = eq(&self.read(None)?, &Scalar::new(value))?;
+        let by = match op {
+            Operator::Eq => eq,
+            Operator::NotEq => neq,
+            Operator::Lt => lt,
+            Operator::LtEq => lt_eq,
+            Operator::Gt => gt,
+            Operator::GtEq => gt_eq,
+            op => return internal_err!("{op} compares no two values"),
+        };
+        let is = by(&self.read(None)?, &Scalar::new(value))?;
         trues(ColumnarValue::from(Arc::new(is) as ArrayRef), self.array.len())
     }
 }

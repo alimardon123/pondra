@@ -2213,14 +2213,13 @@ async fn run(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: 
     use crate::runs::Did;
     let (goal, mut wrote) = (app.lake.visible(), 0);
     loop {
-        let to = step(&app.lake, view, v, STEP_ROWS).await?;
-        let last = to.is_none_or(|to| to >= goal);
-        match run_to(app, seq, view, v, turn, to, turn.tick.filter(|_| last)).await? {
-            (Did::Wrote(n), _) if !last => wrote += n,
-            (Did::Ran, _) if !last => {}
-            (Did::Wrote(n), why) => return Ok((Did::Wrote(wrote + n), why)),
+        let (last, did, why) = run_step(app, seq, view, v, turn, goal).await?;
+        match did {
+            Did::Wrote(n) if !last => wrote += n,
+            Did::Ran if !last => {}
+            Did::Wrote(n) => return Ok((Did::Wrote(wrote + n), why)),
             // (another run committed first, and the next one reads on from it)
-            (did, why) => return Ok((if wrote > 0 { Did::Wrote(wrote) } else { did }, why)),
+            did => return Ok((if wrote > 0 { Did::Wrote(wrote) } else { did }, why)),
         }
     }
 }
@@ -2253,26 +2252,33 @@ async fn step(lake: &Lake, view: &str, v: &View, most: u64) -> Result<Option<u64
     Ok(to.filter(|_| more)) // (nothing after it: all there is, so that no step finds nothing to do)
 }
 
-/// `run`, up to commit `to` (None: all there is), marking `tick`.
-async fn run_to(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: &View, turn: &Turn, to: Option<u64>, tick: Option<u64>) -> Result<(crate::runs::Did, Option<String>)> {
+/// One step of `run`, which ends with the one that reaches commit `goal`: whether this is that one (it alone marks the turn's
+/// tick), and what it did.
+async fn run_step(app: &crate::app::App, seq: &crate::log::Sequencer, view: &str, v: &View, turn: &Turn, goal: u64) -> Result<(bool, crate::runs::Did, Option<String>)> {
     let lake = &app.lake;
     let r = v.rerun.as_ref().context("not run again")?;
     let job = crate::views::job_id(view, v);
     let done: Option<u64> = lake.cat.get(&producer_key(&producer(job))).await?;
+    let ends = |to: Option<u64>| to.is_none_or(|to| to >= goal);
+    let to = step(lake, view, v, STEP_ROWS).await?;
     let now = to.unwrap_or(lake.visible());
     if now > 0 && done.is_none_or(|d| d < now) && r.versions.is_none() {
         // (`at`: a commit after the one `now` is in, which the member's reads take in first)
         let away = crate::views::Away::rerun(view, v, lake.cat.committed(), done, now, turn.due);
         if let Some(ran) = crate::views::placed(app, &away, &v.sql, crate::views::run_bound(turn.took)).await? {
             turn.upto.store(now, std::sync::atomic::Ordering::Relaxed);
-            return match ran.changed {
-                Some(c) => commit_away(lake, seq, &app.lock, view, job, r, done, now, c, &turn.waited, tick).await,
-                None => Ok((crate::runs::Did::Nothing, None)), // (nothing it reads changed there: no commit)
+            let (did, why) = match ran.changed {
+                Some(c) => commit_away(lake, seq, &app.lock, view, job, r, done, now, c, &turn.waited, turn.tick.filter(|_| ends(to))).await?,
+                None => (crate::runs::Did::Nothing, None), // (nothing it reads changed there: no commit)
             };
+            return Ok((ends(to), did, why));
         }
     }
     let _slot = waiting(&turn.waited, crate::views::slot(lake)).await; // (waiting for a slot is not the run's time)
-    here(lake, seq, &app.lock, view, v, turn, to, tick).await
+    // (the step again, from what is there now: beside a load, rows for several steps come while a run waits for its slot)
+    let to = step(lake, view, v, STEP_ROWS).await?;
+    let (did, why) = here(lake, seq, &app.lock, view, v, turn, to, turn.tick.filter(|_| ends(to))).await?;
+    Ok((ends(to), did, why))
 }
 
 /// The views (by their run's id) whose first rows a run kept from the change (`Work::Top`): what a test reads to know
@@ -2767,13 +2773,12 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
 }
 
 /// Table `name`'s rows in `segments`' parts as the log holds them, to span them where this node keeps no tail of them, or
-/// where a tier round filed them across the window (`of_records`): decoded (`Lake::segment_rows`, which keeps those past the
+/// where a tier round filed them across the window (`of_records`): decoded (`Lake::segments_rows`, which keeps those past the
 /// table's files' mark, the ones a whole run reads next), in their stored names, never conformed into a tail, which a whole
 /// run it may send them to builds once itself.
 async fn log_rows<'a>(lake: &Lake, name: &str, segments: impl Iterator<Item = &'a (String, Arc<Segment>)>) -> Result<Vec<RecordBatch>> {
-    use futures::{StreamExt, TryStreamExt};
-    let reads: Vec<_> = segments.filter_map(|(k, s)| Some((k.get(2..)?.parse::<u64>().ok()?, s))).map(|(n, s)| lake.segment_rows(n, s, name)).collect();
-    let rows: Vec<Rows> = futures::stream::iter(reads).buffered(16).try_collect().await?;
+    let segs: Vec<(u64, &Segment)> = segments.filter_map(|(k, s)| Some((k.get(2..)?.parse::<u64>().ok()?, s.as_ref()))).collect();
+    let rows = lake.segments_rows(&segs, name, None).await?;
     Ok(rows.iter().flat_map(|r| r.iter().filter(|b| b.num_rows() > 0).cloned()).collect())
 }
 
@@ -2903,6 +2908,12 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         Work::Keys(t, _) | Work::Span(t, _) => t.clone(),
         Work::Top(_, added) if added.iter().all(|b| b.num_rows() == 0) => return Ok((None, true)),
         Work::Top(t, _) if t.by.is_empty() => return Ok((None, false)),
+        // (no key is there twice: 2 million of them were made distinct at every step beside a load, 0.2 to 2 s)
+        Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| {
+            let b = b.project(&t.by.iter().map(|k| b.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
+            let named = |(i, f): (usize, &Arc<Field>)| Field::new(format!("__k{i}"), f.data_type().clone(), true);
+            Ok(RecordBatch::try_new(Arc::new(Schema::new(b.schema().fields().iter().enumerate().map(named).collect::<Vec<_>>())), b.columns().to_vec())?)
+        }).collect::<Result<Vec<_>>>()?,
         Work::Top(t, added) => {
             let ctx = SessionContext::new();
             let keys = t.by.iter().enumerate().map(|(i, k)| ident(k).alias(format!("__k{i}"))).collect::<Vec<_>>();
@@ -3282,7 +3293,7 @@ pub(crate) async fn commit(lake: &Lake, seq: &crate::log::Sequencer, view: &str,
     }
 }
 
-/// A run here (`run_to`).
+/// A run here (`run_step`).
 #[allow(clippy::too_many_arguments)]
 async fn here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, view: &str, v: &View, turn: &Turn, to: Option<u64>, tick: Option<u64>) -> Result<(crate::runs::Did, Option<String>)> {
     let (due, waited) = (turn.due, &turn.waited);

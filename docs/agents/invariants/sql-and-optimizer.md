@@ -335,6 +335,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    those of groups still coming; beside any other function, DataFusion's window calls them a group at a time (`Alone`). An answer is
    made anew for each cut, so no batch keeps another's rows. `cargo test --lib partitions_together_answer_as_each_alone`,
    `cargo test --lib a_rank_is_a_bigint`
+581. **A group's first and last value by an order answer as DataFusion's, and their states mix with its** (`first_values.rs`; `arg_max`
+   and `max_by` are written as them). A row's keys are one number (`packed_sort::places`, 127 bits), in the order arrow's
+   comparison has; keys that don't fit, and a call without an ORDER BY, are DataFusion's. Of rows with equal keys the first met
+   stays, or for a last value the last. The rows a later one beat are let go of once they are most of what is held, so a
+   group costs its best row. `cargo test --lib first_values::`, `tests/forms/first_values.slt`
 502. **A filter that a join makes for its other side keeps every row the join matches** (`join_filters::fit`). The join takes `0.0`
    and `-0.0` for one value, and a list's NULL for a NULL; the filter's bounds and its list of keys don't. A float's filter is
    widened by both zeros, and lets every row through where the build side holds a NaN (a Parquet footer's greatest value leaves NaN

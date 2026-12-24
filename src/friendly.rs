@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval", "regr_avgx", "regr_avgy", "any_value",
+    "make_interval", "regr_avgx", "regr_avgy", "any_value", "printf",
 ];
 
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
@@ -4109,6 +4109,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                     }
                 }
                 ("list", 1) => f.name = ObjectName::from(vec![Ident::new("array_agg")]), // (DuckDB's name for it)
+                ("printf", _) if cfg!(feature = "spark") => f.name = ObjectName::from(vec![Ident::new("pondra_printf")]),
                 ("apply" | "list_apply" | "array_apply", 2) => f.name = ObjectName::from(vec![Ident::new("array_transform")]),
                 ("filter", 2) if matches!(a[1], Expr::BinaryOp { op: BinaryOperator::Arrow, .. }) => f.name = ObjectName::from(vec![Ident::new("array_filter")]),
                 ("transform", 2) if matches!(a[1], Expr::BinaryOp { op: BinaryOperator::Arrow, .. }) => f.name = ObjectName::from(vec![Ident::new("array_transform")]), // (Spark's `transform(arr, x -> …)`)
@@ -5451,7 +5452,7 @@ fn described(sql: &str) -> Option<String> {
     let m = DESCRIBE.captures(crate::text::first_word(sql))?;
     let what = m[1].trim();
     match (QUERY.is_match(what), NAME.is_match(what)) {
-        (true, _) => Some(format!("({what}) AS __described")),
+        (true, _) => Some(format!("({}) AS __described", crate::headings::spelled(what))),
         (false, true) if !["share", "table", "extended", "formatted", "history", "detail"].contains(&what.to_lowercase().as_str()) => Some(what.to_string()),
         (false, false) if FILE.is_match(what) => Some(what.to_string()),
         _ => None,
@@ -5481,7 +5482,7 @@ pub async fn summarize<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> R
     let Some(m) = SUMMARIZE.captures(sql) else { return Ok(None) };
     let what = m[1].trim();
     let from = match Regex::new(r"(?i)^(select|from|with|values)\b").expect("a regex").is_match(what) {
-        true => format!("({what}) AS __summarized"),
+        true => format!("({}) AS __summarized", crate::headings::spelled(what)),
         false => what.to_string(),
     };
     let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0")))).await?;

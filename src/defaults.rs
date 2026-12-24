@@ -69,6 +69,7 @@ pub struct Node<'a> {
     at: Option<chrono::DateTime<chrono::Utc>>,
     spans: bool,
     copies: bool, // (`copying`)
+    had: Option<&'a crate::links::Had>, // (`over`)
 }
 
 /// The node's own work's scope (`Principal::node`: whole, asked as an admin's). Kept here once, so `Node::of_node` and the
@@ -78,10 +79,10 @@ fn node_scope() -> crate::rights::Scope { crate::auth::Principal::node().scope }
 impl<'a> Node<'a> {
     /// The host of a write on `lake` for whom `scope` is: `now()` in a DEFAULT is the time its values are worked out, and a
     /// DEFAULT's `nextval` moves a sequence for `scope` (`Scope::onto`, `seq::may_move`).
-    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, asked: None, scope: scope.clone(), at: None, spans: false, copies: false } }
+    pub fn new(lake: &'a crate::store::Lake, scope: &crate::rights::Scope) -> Self { Node { lake, asked: None, scope: scope.clone(), at: None, spans: false, copies: false, had: None } }
 
     /// `new`, for the node's own work (what no request asked for): its DEFAULTs move sequences as the node.
-    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, asked: None, scope: node_scope(), at: None, spans: false, copies: false } }
+    pub fn of_node(lake: &'a crate::store::Lake) -> Self { Node { lake, asked: None, scope: node_scope(), at: None, spans: false, copies: false, had: None } }
 
     /// `new`, with `now()` in a DEFAULT `at` (when given): an INSERT … SELECT's query's start, so a left-out column's
     /// `DEFAULT now()` is the `now()` its SELECT gives, as in Postgres, where both are the statement's.
@@ -97,6 +98,9 @@ impl<'a> Node<'a> {
     /// `at`'s, for rows copied from the table their own is made of (`replace::copy_rows`), when `copies`: a FOREIGN KEY that leaves a
     /// row out (ON VIOLATION DROP ROW) did so as each was written, so one there stays though its parent has gone since.
     pub fn copying(self, copies: bool) -> Self { Node { copies, ..self } }
+
+    /// `new`'s, for a change's new rows, over the old ones they replace: `rules::Host::left`.
+    pub(crate) fn over(self, had: Option<&'a crate::links::Had>) -> Self { Node { had, ..self } }
 }
 
 impl crate::rules::Host for Node<'_> {
@@ -107,6 +111,10 @@ impl crate::rules::Host for Node<'_> {
     fn waits(&self, name: &str, link: &crate::rules::Link) -> bool {
         self.copies && link.rule.on == crate::rules::OnViolation::Drop
             || link.enforced && (crate::txn::waits(&crate::links::mark(name, &link.rule.id), link.held.defer) || crate::txn::switched_off(name))
+    }
+
+    fn left(&self, link: &crate::rules::Link, rows: &datafusion::arrow::record_batch::RecordBatch) -> Result<Option<datafusion::arrow::array::BooleanArray>> {
+        self.had.map_or(Ok(None), |had| had.left(&link.columns, rows))
     }
 
     // (the smaller: the snapshot is the session's lake's, `lake` may be another database's)
