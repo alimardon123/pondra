@@ -67,7 +67,7 @@ async fn view(store: &Store, told: Option<kv::Listed>) -> Option<Seen> {
         })
     }, u64::MAX);
     let (read, unmoved) = tokio::join!(read, unmoved(store));
-    let (names, _, all, log) = read.filter(|_| unmoved)?;
+    let (names, _, all, log) = read.ok()?.filter(|_| unmoved)?;
     Some(Seen { all, last: log.last, seed: log.seed?, names, began, term: 0, unled: None })
 }
 

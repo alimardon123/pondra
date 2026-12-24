@@ -16,6 +16,7 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStoreExt};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -28,8 +29,17 @@ const ASK_MOST: u64 = 16;
 /// Most files a listing reads at once.
 const READ_AT_ONCE: usize = 16;
 
-/// The largest snapshot a reader holds: past it, it is read by SlateDB's reader as before.
-const SNAPSHOT_MOST: u64 = 16 << 20;
+/// The largest state `begin` reads, in bytes: a snapshot's object, and the store's own files (estimated).
+struct Most {
+    snapshot: u64,
+    files: u64,
+}
+
+/// As a lake is opened: past both, SlateDB's reader reads it as before. (Small in the tests, which grow a lake past it.)
+const AT_OPEN: Most = if cfg!(test) { Most { snapshot: 64 << 10, files: 256 << 10 } } else { Most { snapshot: 16 << 20, files: 64 << 20 } };
+
+/// As a held state is read again: any, since one as large is in memory already, and there is no other reader to go to.
+const ANY: Most = Most { snapshot: u64::MAX, files: u64::MAX };
 
 /// The first wait before a state is read again, and the longest (`pause_for`).
 const FIRST_WAIT: Duration = Duration::from_secs(1);
@@ -41,7 +51,8 @@ pub(super) struct LogReader {
     folder: bool, // a folder's log is listed at every look: a listing costs nothing there
     cache_dir: Option<PathBuf>,
     at: RwLock<At>, // a write lock holds one batch at a time, and is never held across an await
-    looking: tokio::sync::Mutex<Pause>, // one look at a time
+    looking: tokio::sync::Mutex<Looks>, // one look at a time
+    begun: AtomicU64, // how many looks began (`Looks::done`)
     looks: OnceLock<tokio::task::AbortHandle>, // the task that looks every `poll`, which `close` stops
 }
 
@@ -51,6 +62,15 @@ struct At {
     last: u64,
     tag: Option<String>,
     listed: Began,
+}
+
+/// What a look leaves for the next one.
+#[derive(Default)]
+struct Looks {
+    done: u64,                              // the number of the last look that ended without an error, as `begun` counted it
+    failing: Option<(Began, bool)>,         // since when every look failed, and whether the log says so already
+    before: Option<(u64, Option<String>)>, // the file held before the news of the last look, to be asked for once more (`remade`)
+    pause: Pause,
 }
 
 /// A state that couldn't be read again: no look until `until`, and the wait after the next one.
@@ -63,15 +83,15 @@ struct Pause {
 /// The catalog as a log-following reader holds it, looked at every `poll`. None where its state can't be had: no state
 /// (`begin`). The caller opens the catalog some other way then.
 pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>, poll: Duration) -> Option<Arc<dyn Kv>> {
-    let at = begin(&store, cache_dir.clone()).await.ok()??;
-    let reader = Arc::new(LogReader { store, folder, cache_dir, at: RwLock::new(at), looking: tokio::sync::Mutex::new(Pause::default()), looks: OnceLock::new() });
+    let at = begin(&store, cache_dir.clone(), AT_OPEN).await.ok()??;
+    let reader = Arc::new(LogReader { store, folder, cache_dir, at: RwLock::new(at), looking: Default::default(), begun: AtomicU64::new(0), looks: OnceLock::new() });
     // (the task holds the reader weakly: it ends once the reader is dropped, and `close` stops it)
     let held = Arc::downgrade(&reader);
     let task = crate::spawns::untracked(async move {
         loop {
             tokio::time::sleep(poll).await;
             let Some(reader) = held.upgrade() else { return };
-            let _ = reader.look().await; // (an error: the next look tries again)
+            let _ = reader.look().await; // (an error: the next look tries again, and the log says so when none gets through, `Looks::failed`)
         }
     });
     let _ = reader.looks.set(task.abort_handle());
@@ -79,17 +99,18 @@ pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>,
 }
 
 /// The state a reader begins with: the newest snapshot with the log after its mark laid over it. Where there is none (or it is
-/// over `SNAPSHOT_MOST`), the store's own files (`folded`) with the log after their mark. None when neither can be had.
-async fn begin(store: &Store, cache_dir: Option<PathBuf>) -> Result<Option<At>, Error> {
+/// over `most`), the store's own files (`folded`) with the log after their mark. None when neither can be had. A bucket that refuses
+/// to list or to read is an error at once: SlateDB's reader would ask it again for ever.
+async fn begin(store: &Store, cache_dir: Option<PathBuf>, most: Most) -> Result<Option<At>, Error> {
     let listed = Began::now(); // (begun before any request: what the listing says is no older than this)
-    let from_snapshot = snapshot::read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, false), SNAPSHOT_MOST).await;
+    let from_snapshot = snapshot::read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, false), most.snapshot).await?;
     if let Some((_, _, all, log)) = from_snapshot {
         return Ok(Some(At { all: Snapshot::new(copied(all)), last: log.last, tag: log.tag, listed }));
     }
     // (in a task of its own: a look may be cut short, and SlateDB's reader dropped midway through its open polls for ever)
     let whole = {
         let store = store.clone();
-        crate::spawns::untracked(async move { slate::folded(&store, cache_dir).await })
+        crate::spawns::untracked(async move { slate::folded(&store, cache_dir, most.files).await })
     };
     let Some((all, mark)) = whole.await.map_err(|e| Error::new(false, e))?? else { return Ok(None) };
     let Some(log) = slate::log_after(store.clone(), slate::log_files(store, None).await?, mark, false).await? else { return Ok(None) };
@@ -122,21 +143,50 @@ fn pause_for(pause: &mut Pause, why: &str) {
     pause.until = Some(crate::clock::now() + pause.next);
 }
 
+impl Looks {
+    /// A look failed. Once none has got through for `FRESH`, the log says so, once: what is read since is the last state held.
+    fn failed(&mut self, e: &Error) {
+        let (since, told) = self.failing.get_or_insert_with(|| (Began::now(), false));
+        if !*told && since.age() >= FRESH {
+            *told = true;
+            eprintln!("a reader of the catalog's log can't read it, for {} s now, and answers from what it read before: {e}", since.age().as_secs());
+        }
+    }
+}
+
 impl LogReader {
-    /// A look: the log's next files are asked for, or, once the log's listing is older than `FRESH` (or in a folder), the log is
-    /// listed. One look at a time; none while a state that couldn't be read is waited for.
+    /// A look, one at a time, and none while a state that couldn't be read is waited for. Those who wait for one that runs share the
+    /// next: one that began after a caller came, and ended well, is that caller's too.
     async fn look(&self) -> Result<(), Error> {
-        let mut pause = self.looking.lock().await;
-        if pause.until.is_some_and(|until| crate::clock::now() < until) {
+        let came = self.begun.load(SeqCst);
+        let mut looks = self.looking.lock().await;
+        if looks.done > came || looks.pause.until.is_some_and(|until| crate::clock::now() < until) {
             return Ok(());
         }
+        let this = self.begun.fetch_add(1, SeqCst) + 1;
+        let looked = self.look_now(&mut looks).await;
+        match &looked {
+            Ok(()) => (looks.done, looks.failing) = (this, None),
+            Err(e) => looks.failed(e),
+        }
+        looked
+    }
+
+    /// The log's next files are asked for, or, once the log's listing is older than `FRESH` (or in a folder), the log is listed.
+    async fn look_now(&self, looks: &mut Looks) -> Result<(), Error> {
         if self.folder || self.listed_age() >= FRESH {
-            return self.list(&mut pause).await;
+            return self.list(looks).await;
         }
         let mut ask: u64 = 1;
         loop {
-            let last = self.at.read().unwrap().last;
-            let want: Vec<Option<(Bytes, Option<String>)>> = futures::stream::iter(last + 1..=last + ask).map(|id| self.fetch(id)).buffered(ask as usize).try_collect().await?;
+            let (last, tag) = self.end();
+            let next = futures::stream::iter(last + 1..=last + ask).map(|id| self.fetch(id)).buffered(ask as usize).try_collect();
+            let (want, remade): (Vec<Option<(Bytes, Option<String>)>>, bool) = tokio::try_join!(next, self.remade(&looks.before))?;
+            if remade {
+                self.again(looks, true).await;
+                return Ok(());
+            }
+            looks.before = None;
             let mut found = Vec::new();
             let mut missed = false;
             for (i, got) in want.into_iter().enumerate() {
@@ -148,15 +198,19 @@ impl LogReader {
                     }
                 }
             }
+            // (a file is there past the one held: the round after this one, or the next look, asks whether that one is still the same)
+            if ask == 1 && !found.is_empty() {
+                looks.before = Some((last, tag));
+            }
             if !self.apply(found, None).await? {
-                self.again(&mut pause, false).await;
+                self.again(looks, false).await;
                 return Ok(());
             }
             if missed {
                 // (not there: that proves the log has no next file only while its listing is fresh)
                 return match self.listed_age() < FRESH {
                     true => Ok(()),
-                    false => self.list(&mut pause).await,
+                    false => self.list(looks).await,
                 };
             }
             ask = (ask * 2).min(ASK_MOST);
@@ -166,12 +220,9 @@ impl LogReader {
     /// Lists the log from the last file held, and reads what came after it. The listing must start with that file, as the same
     /// file (its ETag), and run on by one number: else the state is read again (`again`, which replaces it only if the log was
     /// replaced, or the state is newer). `listed` moves to this listing's start once what it lists is held.
-    async fn list(&self, pause: &mut Pause) -> Result<(), Error> {
+    async fn list(&self, looks: &mut Looks) -> Result<(), Error> {
         let now = Began::now();
-        let (last, tag) = {
-            let at = self.at.read().unwrap();
-            (at.last, at.tag.clone())
-        };
+        let (last, tag) = self.end();
         let wal = Path::from(slate::WAL);
         let listing = match last {
             0 => self.store.list(Some(&wal)),
@@ -191,7 +242,7 @@ impl LogReader {
         let runs_on = files.windows(2).all(|w| w[1].0 == w[0].0 + 1);
         if !head || !runs_on {
             let replaced = files.is_empty() || files.first().is_some_and(|(id, m)| last > 0 && *id == last && !same_tag(&m.e_tag, &tag));
-            self.again(pause, replaced).await;
+            self.again(looks, replaced).await;
             return Ok(());
         }
         // (the files after the one held, 16 at once; one gone since the listing sends the state to be read again)
@@ -206,13 +257,13 @@ impl LogReader {
             match got {
                 Some((bytes, tag)) => found.push((id, bytes, tag)),
                 None => {
-                    self.again(pause, false).await;
+                    self.again(looks, false).await;
                     return Ok(());
                 }
             }
         }
         if !self.apply(found, Some(now)).await? {
-            self.again(pause, false).await;
+            self.again(looks, false).await;
         }
         Ok(())
     }
@@ -241,17 +292,34 @@ impl LogReader {
     /// The state is read again (`begin`), and replaces the one held when `replaced` (the log was made again in the same place),
     /// or when the new one is at the same file as the held one or after it. One that can't be had, or an older one, waits
     /// (`pause_for`); a state taken clears the wait.
-    async fn again(&self, pause: &mut Pause, replaced: bool) {
-        let held = self.at.read().unwrap().last;
-        match begin(&self.store, self.cache_dir.clone()).await {
+    async fn again(&self, looks: &mut Looks, replaced: bool) {
+        let held = self.end().0;
+        match begin(&self.store, self.cache_dir.clone(), ANY).await {
             Ok(Some(new)) if replaced || new.last >= held => {
                 *self.at.write().unwrap() = new;
-                *pause = Pause::default();
+                (looks.before, looks.pause) = (None, Pause::default());
             }
-            Ok(Some(_)) => pause_for(pause, "the state the bucket gives is older than the one held"),
-            Ok(None) => pause_for(pause, "the bucket gives no state to read"),
-            Err(e) => pause_for(pause, &e.to_string()),
+            Ok(Some(_)) => pause_for(&mut looks.pause, "the state the bucket gives is older than the one held"),
+            Ok(None) => pause_for(&mut looks.pause, "the bucket gives no state to read"),
+            Err(e) => pause_for(&mut looks.pause, &e.to_string()),
         }
+    }
+
+    /// Is the log's file `held`, by its number and ETag, another file now: the log was made again in the same place, and what was laid
+    /// over the state after it is another lake's. (One that is gone was folded and taken: that says nothing.)
+    async fn remade(&self, held: &Option<(u64, Option<String>)>) -> Result<bool, Error> {
+        let Some((id, tag)) = held.as_ref().filter(|(id, _)| *id > 0) else { return Ok(false) };
+        match self.store.head(&slate::wal_path(*id)).await {
+            Ok(now) => Ok(!same_tag(&now.e_tag, tag)),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(Error::new(false, e)),
+        }
+    }
+
+    /// The log's last file as the state holds it, by its number and ETag.
+    fn end(&self) -> (u64, Option<String>) {
+        let at = self.at.read().unwrap();
+        (at.last, at.tag.clone())
     }
 
     /// The file `id` of the log, with its ETag, or None when it isn't there.
@@ -303,16 +371,28 @@ mod tests {
     use futures::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::{CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     /// A store that counts its GETs and LISTs, and whose GETs of the paths it hides are not found (its LISTs still show them):
-    /// a file the collector took between a listing and its read, or a manifest that can't be read.
+    /// a file the collector took between a listing and its read, or a manifest that can't be read. It can refuse every GET and LIST,
+    /// as a bucket does whose credentials ran out, and take its time over each GET.
     #[derive(Debug)]
     struct Counted {
         inner: InMemory,
         gets: AtomicU64,
         lists: AtomicU64,
         hidden: std::sync::Mutex<Vec<String>>, // path prefixes
+        refuses: AtomicBool,
+        slow_ms: AtomicU64,
+    }
+
+    impl Counted {
+        fn refused(&self) -> object_store::Result<()> {
+            match self.refuses.load(Relaxed) {
+                true => Err(object_store::Error::PermissionDenied { path: "the bucket".into(), source: "refused by the test".into() }),
+                false => Ok(()),
+            }
+        }
     }
 
     impl std::fmt::Display for Counted {
@@ -327,6 +407,8 @@ mod tests {
 
         async fn get_opts(&self, at: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
             self.gets.fetch_add(1, Relaxed);
+            tokio::time::sleep(Duration::from_millis(self.slow_ms.load(Relaxed))).await;
+            self.refused()?;
             let path = at.to_string();
             if self.hidden.lock().unwrap().iter().any(|h| path.starts_with(h.as_str())) {
                 return Err(object_store::Error::NotFound { path, source: "hidden by the test".into() });
@@ -338,12 +420,18 @@ mod tests {
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.lists.fetch_add(1, Relaxed);
-            self.inner.list(prefix)
+            match self.refused() {
+                Ok(()) => self.inner.list(prefix),
+                Err(e) => futures::stream::iter([Err(e)]).boxed(),
+            }
         }
 
         fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.lists.fetch_add(1, Relaxed);
-            self.inner.list_with_offset(prefix, offset)
+            match self.refused() {
+                Ok(()) => self.inner.list_with_offset(prefix, offset),
+                Err(e) => futures::stream::iter([Err(e)]).boxed(),
+            }
         }
 
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> { self.inner.list_with_delimiter(prefix).await }
@@ -352,7 +440,7 @@ mod tests {
     }
 
     fn counted() -> Arc<Counted> {
-        Arc::new(Counted { inner: InMemory::new(), gets: AtomicU64::new(0), lists: AtomicU64::new(0), hidden: Default::default() })
+        Arc::new(Counted { inner: InMemory::new(), gets: AtomicU64::new(0), lists: AtomicU64::new(0), hidden: Default::default(), refuses: AtomicBool::new(false), slow_ms: AtomicU64::new(0) })
     }
 
     fn hide(c: &Counted, prefix: &str) { c.hidden.lock().unwrap().push(prefix.to_string()); }
@@ -396,12 +484,15 @@ mod tests {
 
     /// The reader's state as `open` begins it, with no task to look every `poll`: the tests look themselves.
     async fn follow(store: &Store) -> anyhow::Result<Arc<LogReader>> {
-        let at = begin(store, None).await?.expect("a state to read");
-        Ok(Arc::new(LogReader { store: store.clone(), folder: false, cache_dir: None, at: RwLock::new(at), looking: tokio::sync::Mutex::new(Pause::default()), looks: OnceLock::new() }))
+        let at = begin(store, None, AT_OPEN).await?.expect("a state to read");
+        Ok(Arc::new(LogReader { store: store.clone(), folder: false, cache_dir: None, at: RwLock::new(at), looking: Default::default(), begun: AtomicU64::new(0), looks: OnceLock::new() }))
     }
 
+    /// The reader's listing is `secs` old.
+    fn listed_ago(r: &LogReader, secs: u64) { r.at.write().unwrap().listed = Began::ago(Duration::from_secs(secs)); }
+
     /// The reader's listing is two minutes old: the next look lists the log (`FRESH`).
-    fn age(r: &LogReader) { r.at.write().unwrap().listed = Began::ago(Duration::from_secs(120)); }
+    fn age(r: &LogReader) { listed_ago(r, 120); }
 
     /// The reader's requests so far: its GETs and LISTs.
     fn asked(c: &Counted) -> (u64, u64) { (c.gets.load(Relaxed), c.lists.load(Relaxed)) }
@@ -573,6 +664,164 @@ mod tests {
         let before = asked(&c);
         r.look().await?;
         assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (0, 0), "the look waits: nothing asked");
+        Ok(())
+    }
+    /// "Not there" counts for half the time the collector leaves a file: a listing younger than that is asked for the next file
+    /// alone, an older one is made again. News read by a GET doesn't make the listing younger: it says nothing of a file taken before.
+    #[tokio::test]
+    async fn a_missing_file_proves_nothing_once_the_listing_is_old() -> anyhow::Result<()> {
+        assert!(FRESH * 2 <= slate::LOG_KEPT, "a file must outlive a listing that is still trusted");
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1")]).await?;
+        let r = follow(&store).await?;
+        listed_ago(&r, FRESH.as_secs() - 5);
+        let before = asked(&c);
+        r.look().await?;
+        assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (1, 0), "a young listing: one GET, no LIST");
+        let w = writer(&store).await?;
+        durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
+        r.look().await?;
+        assert_model(&*r, &model(&[("a", "1"), ("b", "2")])).await?;
+        assert!(r.listed_age() >= FRESH - Duration::from_secs(5), "news by a GET leaves the listing as old as it was");
+        listed_ago(&r, slate::LOG_KEPT.as_secs() / 2 + 1);
+        let before = asked(&c);
+        r.look().await?;
+        assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (0, 1), "an old one: one LIST, no GET");
+        w.close().await?;
+        Ok(())
+    }
+
+    /// Those who look while a look runs share the next one: 32 at once ask the bucket twice, not 32 times, and each sees what was in
+    /// the log when it came.
+    #[tokio::test]
+    async fn looks_that_wait_share_one() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1")]).await?;
+        let r = follow(&store).await?;
+        c.slow_ms.store(20, Relaxed);
+        let before = asked(&c);
+        futures::future::try_join_all((0..32).map(|_| r.look())).await?;
+        assert_eq!((asked(&c).0 - before.0, asked(&c).1 - before.1), (2, 0), "one that runs, and one for all who came meanwhile");
+        // (a commit that is in when the caller comes, while a look that began before it still runs, shows once the caller's look ends)
+        let w = writer(&store).await?;
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            durable_now(&w, w.write(&puts(&[("b", "2")]), &[]).await?).await?;
+            r.look().await?;
+            assert_model(&*r, &model(&[("a", "1"), ("b", "2")])).await
+        };
+        let (first, late) = tokio::join!(r.look(), late);
+        first?;
+        late?;
+        w.close().await?;
+        Ok(())
+    }
+
+    /// A lake that grew past what a reader takes on at its open (`AT_OPEN`) is read again whole when the reader loses its place in the
+    /// log, from its snapshot and, with none, from the store's own files: it never stays on the state it held.
+    #[tokio::test]
+    async fn a_lake_that_grew_past_the_limits_is_still_read_again() -> anyhow::Result<()> {
+        for snapshotted in [true, false] {
+            let c = counted();
+            let store: Store = c.clone();
+            leader(&store, &[("a", "1")]).await?;
+            let r = follow(&store).await?;
+            let w = writer(&store).await?;
+            // (values that don't pack: 640 KB of them, in the snapshot too)
+            let mut x = 88172645463325252u64;
+            let mut value = || -> Bytes {
+                let noise = |_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x.to_le_bytes()
+                };
+                (0..2048).flat_map(noise).collect::<Vec<u8>>().into()
+            };
+            let mut want = model(&[("a", "1")]);
+            for i in 0..40 {
+                let (k, v) = (format!("k{i:02}"), value());
+                w.write(&[(k.clone(), v.clone())], &[]).await?;
+                want.insert(k.into_bytes(), v);
+            }
+            w.checkpoint().await?;
+            durable_now(&w, w.write(&puts(&[("z", "26")]), &[]).await?).await?;
+            want.insert(b"z".to_vec(), Bytes::from_static(b"26"));
+            match snapshotted {
+                true => w.snapshot(2, 2).await?.expect("a snapshot").await?,
+                false => {
+                    for (name, _) in snapshot_names(&store).await? {
+                        store.delete(&name).await?;
+                    }
+                }
+            }
+            assert!(begin(&store, None, AT_OPEN).await?.is_none(), "too large to begin with: SlateDB's reader reads it");
+            // (its last file is gone, as the collector takes it from under a reader that slept)
+            store.delete(&slate::wal_path(r.end().0)).await?;
+            age(&r);
+            r.look().await?;
+            assert_model(&*r, &want).await?;
+            w.close().await?;
+        }
+        Ok(())
+    }
+
+    /// The snapshots' objects.
+    async fn snapshot_names(store: &Store) -> anyhow::Result<Vec<(Path, u64)>> { Ok(store.list(Some(&Path::from(snapshot::DIR))).map_ok(|m| (m.location, m.size)).try_collect().await?) }
+
+    /// A lake made again in the same place, whose new log runs past the reader's last file while its listing is young, is read anew: the
+    /// next file is there, but the one before it isn't the file the reader read.
+    #[tokio::test]
+    async fn a_lake_made_again_with_a_longer_log_is_read_anew() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1"), ("old", "1")]).await?;
+        let r = follow(&store).await?;
+        let last = r.end().0;
+        let all: Vec<Path> = store.list(None).map_ok(|m| m.location).try_collect().await?;
+        for at in &all {
+            store.delete(at).await?;
+        }
+        leader(&store, &[("a", "2")]).await?;
+        let w = writer(&store).await?;
+        let mut want = model(&[("a", "2")]);
+        for i in 0..last + 2 {
+            let k = format!("n{i}");
+            durable_now(&w, w.write(&puts(&[(&k, "1")]), &[]).await?).await?;
+            want.insert(k.into_bytes(), Bytes::from_static(b"1"));
+        }
+        assert!(*log_ids(&store).await.last().unwrap() > last && r.listed_age() < FRESH);
+        r.look().await?;
+        assert_model(&*r, &want).await?;
+        w.close().await?;
+        Ok(())
+    }
+
+    /// A bucket that refuses (credentials that ran out): no state to begin with, said at once and with nothing left behind that asks
+    /// again; a reader that holds one keeps it, says so once when no look has got through for `FRESH`, and goes on once it is let in.
+    #[tokio::test]
+    async fn a_bucket_that_refuses_is_said_once_and_asked_no_more_than_that() -> anyhow::Result<()> {
+        let c = counted();
+        let store: Store = c.clone();
+        leader(&store, &[("a", "1")]).await?;
+        let r = follow(&store).await?;
+        c.refuses.store(true, Relaxed);
+        let before = asked(&c);
+        assert!(begin(&store, None, AT_OPEN).await.is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(asked(&c).0 == before.0 && asked(&c).1 - before.1 <= 2, "the two listings at most, and no store opened that tries for ever");
+        let told = |r: &LogReader| r.looking.try_lock().unwrap().failing.as_ref().map(|(_, told)| *told);
+        assert!(r.look().await.is_err());
+        assert_eq!(told(&r), Some(false), "one failed look is no news");
+        r.looking.try_lock().unwrap().failing = Some((Began::ago(FRESH), false));
+        assert!(r.look().await.is_err());
+        assert_eq!(told(&r), Some(true), "none got through for that long: said");
+        assert_model(&*r, &model(&[("a", "1")])).await?;
+        c.refuses.store(false, Relaxed);
+        r.look().await?;
+        assert_eq!(told(&r), None);
         Ok(())
     }
 }

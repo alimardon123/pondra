@@ -97,32 +97,37 @@ async fn let_go(store: &Store, mut names: Vec<Name>) {
 
 /// The newest snapshot with the store's log after its mark laid over it: its names as they were listed, the newest of
 /// them, the records (`BTreeMap` by key), and the log (`after` of the log's files, listed beside the snapshots, and the newest's mark). None when
-/// one of them can't be had, or the newest is over `most` bytes (none is read then): the caller opens the store. Two round trips, three requests and one a log file since.
-pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>, most: u64) -> Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)> {
-    let (listed, files) = tokio::try_join!(listed(store), files).ok()?;
-    let (name, size) = *listed.iter().max_by_key(|(name, _)| *name)?;
-    if size > most {
-        return None;
-    }
+/// one of them can't be had, or the newest is over `most` bytes (none is read then): the caller opens the store. An error when the bucket
+/// itself refuses (a listing, or the snapshot's read: no rights, no network). Two round trips, three requests and one a log file since.
+pub(super) async fn read(store: &Store, files: impl std::future::Future<Output = Result<Files, Error>>, after: impl FnOnce(Files, u64) -> BoxFuture<'static, Result<Option<Log>, Error>>, most: u64) -> Result<Option<(Vec<Name>, Name, BTreeMap<Vec<u8>, Bytes>, Log)>, Error> {
+    let (listed, files) = tokio::try_join!(listed(store), files)?;
+    let Some((name, size)) = listed.iter().max_by_key(|(name, _)| *name).copied().filter(|(_, size)| *size <= most) else { return Ok(None) };
     let names = listed.into_iter().map(|(name, _)| name).collect();
     let (got, log) = tokio::join!(async { store.get(&name.path()).await?.bytes().await }, after(files, name.mark));
-    let mut all = decode(&got.ok()?)?;
-    let log = log.ok()??;
+    let got = match got {
+        Ok(got) => got,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None), // (a newer one took its place since the listing)
+        Err(e) => return Err(Error::new(false, e)),
+    };
+    // (a log file that can't be read was taken since the listing: the log can't be laid over, as with a hole in it)
+    let (Some(mut all), Ok(Some(log))) = (decode(&got), log) else { return Ok(None) };
     for (k, v) in &log.changes {
         // (a key is text, as `decode` checks each one of the snapshot's)
-        std::str::from_utf8(k).ok()?;
+        if std::str::from_utf8(k).is_err() {
+            return Ok(None);
+        }
         match v {
             Some(v) => all.insert(k.to_vec(), v.clone()),
             None => all.remove(&k[..]),
         };
     }
-    Some((names, name, all, log))
+    Ok(Some((names, name, all, log)))
 }
 
 /// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`); None when
 /// `read` has none, and the caller opens the store.
 pub async fn opened(store: &Store) -> Option<Arc<dyn Kv>> {
-    let (_, _, all, _) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true), u64::MAX).await?;
+    let (_, _, all, _) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true), u64::MAX).await.ok()??;
     Some(Arc::new(Snapshot::new(all)))
 }
 

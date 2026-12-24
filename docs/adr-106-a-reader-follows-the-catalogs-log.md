@@ -15,7 +15,8 @@ Such a reader holds the catalog in memory, from the snapshot with the log after 
 whoever wrote it: a leader, a one-off writer (ADR-098), a late node (ADR-105).
 
 1. **A look is one request:** a GET of the log's next file (`last + 1`). When it is there its changes go in, in one step, and the look asks for the next 2, 4,
-   8, 16 at once, until one isn't there. When it isn't there, nothing is new.
+   8, 16 at once, until one isn't there. When it isn't there, nothing is new. Beside the second round it asks for the head of the file it held before: another file
+   there (its ETag) means the lake was made again in the same place, and the state is read again (4). Looks that wait for one that runs share the next.
 2. **"Not there" is proof only for 30 s after the log was listed.** The collector deletes a folded file a minute after it was written, on a bucket, so past that the
    number may have been written and taken away. The time runs from before the listing was sent to when the answer came, by the larger of the wall
    clock and the other one, which stands still while a machine sleeps. The minute is one constant (`slate::LOG_KEPT`) that the collector's floor and the
@@ -28,11 +29,12 @@ whoever wrote it: a leader, a one-off writer (ADR-098), a late node (ADR-105).
 4. **The state begins, and begins again,** from the newest snapshot and the log after it, or, where that can't be had (a leader under steady load writes none), from the
    store's own files read once (SlateDB's reader without its log, the manifest's replay point the mark) and the log after them. A state read again
    replaces the one held when it ends at the same file or after, or when the log was replaced (a lake made again in the same place). One that can't be
-   had is asked for again after 1 s, then 2, 4, up to 30, and the log says so once.
-5. **`Kv::ahead` is a look now.** A write into an attached lake asks for one when its answer comes, and doesn't wait for the poll.
+   had is asked for again after 1 s, then 2, 4, up to 30, and the log says so once. It says once, too, when no look has got through for 30 s: what is read
+   since is the state held. A bucket that refuses the listings or the snapshot is an error at once: the store's files aren't opened then, as SlateDB asks for ever.
+5. **`Kv::ahead` is a look now.** A write into an attached lake asks for one when its answer comes and its mark isn't in the view yet, and doesn't wait for the poll.
 6. **A `--reader` node opens the lake beside its look at the terms**, as a guest that reads does.
-7. **A catalog too big to hold** (its snapshot's object over 16 MB, or the store's files over 64 MB) is read by SlateDB's reader as before. What is held is counted in the
-   node's memory (`Charged`); one that grows past the limit while it is held stays held until the node starts again.
+7. **A catalog too big to hold as the lake is opened** (its snapshot's object over 16 MB, or none, and the store's files over 64 MB) is read by SlateDB's reader as before. What
+   is held is counted in the node's memory (`Charged`); one that grows past the limits while it is held stays held until the node starts again, and is read again (4) whatever its size.
 
 A node that follows a live leader's stream keeps SlateDB's reader: it asks the bucket nothing while the stream is up.
 A guest that reads one statement keeps its one view: no look, no task.

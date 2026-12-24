@@ -107,9 +107,6 @@ pub struct Log {
 /// ADR-106 point 2): never to be made shorter.
 pub(super) const LOG_KEPT: Duration = Duration::from_secs(60);
 
-/// The most a folded read (`folded`) holds of the store's files, estimated: past it a reader reads the store as it did.
-const FOLDED_MOST: u64 = 64 << 20;
-
 /// Most WAL files `log_after` reads: past this many after a snapshot, a reader opens the store instead.
 pub const LOG_FILES: usize = 64;
 
@@ -243,15 +240,15 @@ pub(super) async fn changes_in(files: &[(u64, Bytes)]) -> Result<Option<Changes>
 
 /// The catalog as of the store's own files, with no log: SlateDB's reader opens the store and reads all of it (its log
 /// left out, as `streamed` readers have it), with the mark its manifest's replay point is at. The caller lays the log after the
-/// mark over it. Its files are read in full at most `FOLDED_MOST` (estimated), else None. What it gives may hold part of
+/// mark over it. None when its files hold more than `most` (estimated). What it gives may hold part of
 /// the log already, so the log is always listed after it.
-pub(super) async fn folded(store: &Store, cache_dir: Option<PathBuf>) -> Result<Option<(BTreeMap<Vec<u8>, Bytes>, u64)>, Error> {
+pub(super) async fn folded(store: &Store, cache_dir: Option<PathBuf>, most: u64) -> Result<Option<(BTreeMap<Vec<u8>, Bytes>, u64)>, Error> {
     let reader = Reader::open(store.clone(), true, cache_dir, crate::store::READER_ONE_SNAPSHOT).await?;
     let read = async {
         let manifest = reader.r.manifest();
         let mark = manifest.replay_after_wal_id();
         let size: u64 = manifest.l0().iter().map(|f| f.estimate_size()).sum::<u64>() + manifest.compacted().iter().map(|run| run.estimate_size()).sum::<u64>();
-        if size > FOLDED_MOST {
+        if size > most {
             return Ok::<_, Error>(None);
         }
         let all: BTreeMap<Vec<u8>, Bytes> = collect(reader.r.scan_with_options(b"".to_vec()..vec![0xff], &whole()).await?).await?.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect();
