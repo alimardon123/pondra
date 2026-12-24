@@ -25,8 +25,8 @@ two rows of that comparison where Pondra was behind. The other was the peak memo
 3. **Only for a view that looks the other tables up**: a view of one table never reads its files again, and nothing is noted for it.
 4. **A fold reads a big log part in pieces of 8 MB** (`query::tail_stream`, `log::PartReader`), two ahead, where it read whole segments, two
    ahead (45 MB each, of a million line items). So the memory a fold holds doesn't grow with the appends' size.
-5. **`/append` reads its rows as they arrive** (`writer::Sent`, `log::SentReader`): each batch of an Arrow stream once its last byte is here,
-   and the batches joined a column at a time (`rules::fit::joined`). It had the whole request first, as it had arrived and in one piece, and
+5. **`/append` reads its rows as they arrive** (`writer::Sent`, `log::SentReader`): each batch of an Arrow stream past 32 MB once its last byte is here,
+   and the batches joined a column at a time (`rules::fit::joined`). A smaller one is read whole, in one piece, as its rows are read where they lie. It had the whole request first, as it had arrived and in one piece, and
    then its rows beside it: 330 of the 633 MB that a load's peak held. A second stream after the first's end mark, which was passed
    over without a word, is refused. The rows are still checked together before the first goes in, which ADR-112 left the request whole for.
 
@@ -46,3 +46,17 @@ before.
 
 ## What it gives
 
+The program before and after, on 4 cores and 16 GB, with TPC-H's rows at SF10 in requests of a million:
+
+| | before | after |
+|---|---|---|
+| Changes of 0.1% right after a load of 30 million rows, Q5 kept | 0.51, 0.56, 0.40, 0.28, 0.20, then 0.12 s | 0.13 to 0.16 s, the first as the tenth |
+| CPU of the first | 1.4 s | 0.27 s |
+| The peak memory of that load and its changes | 1.8 GB | 2.7 GB |
+| 39 million rows loaded, both programs fed a request each in turns | 67.5 s of CPU | 63.0 s |
+| Their peak memory | 1,195 MB | 952 MB |
+| All of SF10 loaded, each alone, the peak of three runs | 1,369 to 1,444 MB | 1,136 to 1,305 MB |
+| SF1 loaded in two batches, Q5 kept, the peak of three runs | 1,399 to 1,479 MB | 1,314 to 1,411 MB |
+
+A load with a kept join holds more while it runs: the columns its changes will read are there with it, where they came after it. They stay within
+the share they had (ADR-101), an eighth of what the node may hold in memory. With Q5 kept, the same rows in turns took the same CPU within 3%.

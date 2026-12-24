@@ -62,27 +62,33 @@ pub enum Sent {
 
 #[cfg(feature = "doors")]
 impl Sent {
-    /// Reads `body` as its pieces come, `size` bytes in all as far as its sender says: an Arrow stream's rows as they are here,
-    /// never the stream beside them (`log::SentReader`). One that isn't one is read to its end all the same, so a sender still
-    /// sending hears why. Past `BODY` bytes it is refused.
+    /// Reads `body` as its pieces come, `size` bytes in all as far as its sender says. A big Arrow stream's rows are read as they are
+    /// here, never the stream beside them (`log::SentReader`); a small one's once it is, from where they lie, which copies less.
+    /// One that isn't one is read to its end all the same, so a sender still sending hears why. Past `BODY` bytes it is refused.
     pub async fn read<E: std::fmt::Display>(mut body: impl futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin, size: u64, arrow: bool) -> Result<Self> {
-        let (mut rows, mut text, mut len) = (Ok(crate::log::SentReader::default()), bytes::BytesMut::new(), 0);
+        const SMALL: u64 = 32 << 20;
+        let whole = !arrow || (1..=SMALL).contains(&size);
+        let (mut rows, mut all, mut len) = (Ok(crate::log::SentReader::default()), bytes::BytesMut::new(), 0);
         while let Some(piece) = futures::StreamExt::next(&mut body).await {
             let piece = piece.map_err(|e| crate::codes::coded("08006", format!("the request's body broke off: {e}")))?;
             len += piece.len();
             if len > BODY {
                 return Err(crate::codes::coded("54000", "a request's body is at most 1 GiB: send the rows in several"));
             }
-            if !arrow {
-                text.reserve(if text.is_empty() { (size as usize).clamp(piece.len(), BODY) } else { piece.len() });
-                text.extend_from_slice(&piece);
+            if whole {
+                all.reserve(if all.is_empty() { (size as usize).clamp(piece.len(), BODY) } else { piece.len() });
+                all.extend_from_slice(&piece);
             } else if let Ok(reader) = &mut rows {
                 if let Err(e) = reader.push(piece) {
                     rows = Err(e);
                 }
             }
         }
-        Ok(if arrow { Self::Arrow(rows.and_then(|r| r.end())) } else { Self::Json(text.freeze()) })
+        Ok(match (arrow, whole) {
+            (true, true) => Self::Arrow(crate::log::SentReader::whole(all.freeze())),
+            (true, false) => Self::Arrow(rows.and_then(|r| r.end())),
+            (false, _) => Self::Json(all.freeze()),
+        })
     }
 }
 
@@ -830,6 +836,7 @@ mod tests {
             assert_eq!(text, "{\"v\": 1}\n".repeat(3));
         }
         assert!(matches!(read(vec![], 0, true).await, Ok(Sent::Arrow(Err(_)))), "a stream with no schema");
+        assert!(matches!(read(pieces(3, b"not one"), 21, true).await, Ok(Sent::Arrow(Err(_)))), "a small one, here whole");
         let left = std::sync::atomic::AtomicUsize::new(3);
         let body = futures::StreamExt::map(futures::stream::iter(pieces(3, b"not an Arrow stream, nor the start of one")), |p: Piece| {
             left.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);

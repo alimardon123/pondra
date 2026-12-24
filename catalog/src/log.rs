@@ -2327,9 +2327,17 @@ pub fn decode(ipc: &[u8]) -> Result<Vec<RecordBatch>> {
 pub struct SentReader {
     stream: StreamDecoder,
     batches: Vec<RecordBatch>,
+    whole: bool,
 }
 
 impl SentReader {
+    /// Reads a stream that is here whole, `ipc`, where it lies: its batches are of its memory, and nothing is copied out.
+    pub fn whole(ipc: Bytes) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+        let mut r = Self { whole: true, ..Self::default() };
+        r.push(ipc)?;
+        r.end()
+    }
+
     pub fn push(&mut self, piece: Bytes) -> Result<()> {
         let mut piece = Buffer::from(piece);
         while let Some(b) = self.stream.decode(&mut piece)? {
@@ -2340,7 +2348,7 @@ impl SentReader {
 
     /// (the one before it apart by now: a body of one batch is copied nowhere)
     fn take(&mut self, b: RecordBatch) -> Result<()> {
-        if let Some(last) = self.batches.last_mut() {
+        if let Some(last) = self.batches.last_mut().filter(|_| !self.whole) {
             *last = apart(last)?;
         }
         self.batches.push(b);
@@ -2865,6 +2873,7 @@ mod tests {
                     assert!(read(&sent.slice(..sent.len() - cut), piece).is_err(), "cut short by {cut}, in pieces of {piece}");
                 }
             }
+            assert_eq!(SentReader::whole(sent.clone()).unwrap(), (b.schema(), batches));
             assert!(read(&Bytes::from([&sent[..], &sent[..]].concat()), 4_096).is_err(), "another stream after it: not left out unsaid");
         }
     }
