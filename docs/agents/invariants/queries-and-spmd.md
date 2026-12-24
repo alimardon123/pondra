@@ -141,7 +141,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and parameter types from it too; in a transaction `statement::lookup` (phase 0, every door); a one-key UPDATE or DELETE of a
    keyed table, or one of a few keys, is `txn::point_change`, in a transaction or not, for a writer who may read the whole table; a
    `FOR UPDATE` of one key's row is `txn::locked_key`. One reader names the key for all of them, `serve::asked_of`, with what else the
-   WHERE asks of its row (`deleted_at IS NULL`, `version = 3`: each is held against the row found), so a spelling it takes (`"t"."id" = 5`, `id IN (5)`, `$1::INTEGER`, `1=1`) is taken by a
+   WHERE asks of its row (`deleted_at IS NULL`, `version = 3`, `stock >= 1`: each is held against the row found), so a spelling it takes (`"t"."id" = 5`, `id IN (5)`, `$1::INTEGER`, `1=1`) is taken by a
    read and a write alike: a statement a Python, Ruby, Java or TypeScript library sends must stay among them
    (`one_keys_row_is_found_unplanned_however_its_table_is_named`). A read of several keys (`id IN (1, 2)`, `id = ANY($1)`) is one
    lookup of them all (`serve::found_many`, up to `serve::BATCH`), each key once and in their order. A lookup
@@ -196,12 +196,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    was (`doubles_that_are_decimals_are_held_as_counts`). The statistics count the wide
    bytes (`hot::Sizes::more`): the planner's sides are what a query holds. `narrow::tests::a_batch_held_narrow_is_read_as_it_was`
    (i64's and u64's ends, a decimal's distance of 2^64), `hot::tests::statistics_count_from_the_held_sizes_what_the_listed_batches_hold`.
-534. **Log rows read in some of their columns are never kept as the table's rows** (`query::tail_bounded`, `Lake::segment_columns`).
+534. **Log rows read in some of their columns are never kept as the table's rows** (`query::tail_bounded`, `Lake::segments_rows`).
    A log past what a node keeps whole (`TAILS`, 256 MB) is read in the columns the scan asks for, and kept under those columns'
    own form, held narrow as the hot cache holds a file's (`hot::Piece`), in pieces that end where a segment ends (`Tail::hold`):
-   a fold leaves the pieces past its mark (`Tail::within`), and past the room the oldest stay (`Tail::cut`). A log that fits is
-   read whole, once for every query, or its next columns would decode it again. A segment's rows are kept whole or not at all,
-   as they answer any columns. `node::tests::a_log_past_what_is_kept_is_read_in_the_columns_asked`, `query::tail_pieces`.
+   a fold leaves the pieces past its mark (`Tail::within`), and past the room the oldest stay (`Tail::cut`). A big append's
+   pieces, made on several cores, are all of its segments, and go together. A log that fits is read whole, once for every query,
+   or its next columns would decode it again; one that turns out not to fit is kept in the columns asked too (`Tail::narrow`).
+   A segment's rows are kept whole or not at all, as they answer any columns.
+   `node::tests::a_log_past_what_is_kept_is_read_in_the_columns_asked`, `query::tail_pieces`.
 213. **A lookup's index of the log tail holds for one `tiered` mark and the key's types, and the row
    a hash names is checked** (`serve::Tail`): it is extended with only the segments after the last
    it holds, in order, a later row winning; when the table's `tiered` moves it is made again (the
@@ -278,9 +280,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `statement::query`): the Postgres port asks phase 5 with `Takes::KeptRows`, so its answer is kept as
    HTTP's Arrow answer and either door's is the other's. The same statement as bound, at the same versions
    of what it reads (`KeptBy`: its tables' (`Catalog::seen`), or else the catalog's), gets the same answer,
-   and identical statements asking at once share one run. Never inside a transaction, never for what may
-   answer otherwise (`remembers`' list), never under MAX_ROWS; a user granted some tables has its answers
-   kept under its grants' key (`Scope::key`). An answer over 1 MB is its caller's alone. `harness.py
+   and identical statements asking at once share one run. Inside a transaction only a READ COMMITTED one's that
+   has changed nothing (`txn::reads_as_anyone`), whose run reads as of the version its answer is kept by, not as of
+   when its statement began (`txn::caught_up`): `a_transaction_that_only_reads_takes_and_leaves_remembered_answers`,
+   `an_answer_a_transaction_leaves_misses_no_commit`. Never for what may answer otherwise (`remembers`' list), never
+   under MAX_ROWS; a user granted some tables has its answers kept under its grants' key (`Scope::key`). An answer over 1 MB is its caller's alone. `harness.py
    remembered`: one run for five asks from two connections, one run for HTTP's Arrow and the port, a commit
    to another table (no run), a transaction's own write, now() and temporary tables, a setting, parameters
    in text and binary, a user's grants.
@@ -365,3 +369,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the old one's. What isn't sure is a plan's: a column not held, a row filter, a cap on rows, a transaction that wrote the table
    or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
    what it did. `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
+584. **A join by key answers as of one commit** (`serve::joined`, ADR-122): a row found by its key, a list of keys or a parent, with
+   the row each JOIN or LEFT JOIN finds by the joined table's whole key, is looked up a table at a time with no plan, each table as
+   it is by then. So the catalog's version is read before the plan is taken, and the answer counts only where none of its tables
+   changed since (`Catalog::seen`, `Catalog::still`); else it is looked up once more, then planned. It counts on 575: a commit's
+   rows are readable before the version says it is there.
+   `a_join_by_key_reads_its_tables_as_of_one_commit`, `a_join_by_key_answers_what_the_plan_answers`, `tests/forms/join_by_key.slt`.

@@ -170,16 +170,17 @@ fn hide_tree(stmts: &mut Vec<datafusion::sql::sqlparser::ast::Statement>, named:
 pub fn planned_front(front: &crate::front::Expanded, hide: bool) -> anyhow::Result<crate::front::Expanded> {
     // (a front with no tree: its places `Lost`, as `planned`'s text had them; read by nothing below, which has the front's own)
     let sent = if front.tree.is_some() { front.sent } else { crate::codes::Places::Lost };
+    let headings = front.headings.clone();
     // (a text that the front didn't parse and whose parse the statement doesn't keep, `parsed::keeps`: its parse held no
     // longer than this rewrite, as `parsed::keep` holds none, and the text goes down alone, parsed again by its plan, as before)
     let long = front.tree.is_none() && !crate::parsed::keeps(&front.text);
     Ok(match rewritten(&front.text, front.tree.as_ref(), hide)? {
         Rewrite::None => crate::front::Expanded { sent, ..front.clone() },
-        Rewrite::Same(tree) => crate::front::Expanded { text: front.text.clone(), tree: (!long).then_some(tree), sent }, // (its parse goes down all the same: none is made again)
+        Rewrite::Same(tree) => crate::front::Expanded { text: front.text.clone(), tree: (!long).then_some(tree), sent, headings }, // (its parse goes down all the same: none is made again)
         Rewrite::Changed(stmts) => {
             let text = crate::text::text_held(&stmts); // (held to its print, as `text_kept` holds a tree it keeps)
             let tree = (!long).then(|| std::sync::Arc::new(Ok(stmts)));
-            crate::front::Expanded { text, tree, sent: sent.and(crate::codes::Places::Tree) }
+            crate::front::Expanded { text, tree, sent: sent.and(crate::codes::Places::Tree), headings }
         }
     })
 }
@@ -322,7 +323,7 @@ mod tests {
         use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
         let asof = "SELECT * FROM trades t ASOF JOIN quotes q MATCH_CONDITION (t.ts >= q.ts) ON t.sym = q.sym";
         crate::context::sync_scope(|| for sql in ["SELECT *, _row_id FROM t", "SELECT * FROM t WHERE _deleted", asof] {
-            let fronts = Expanded { text: sql.into(), tree: Some(std::sync::Arc::new(crate::parsed::generic(sql))), sent: crate::codes::Places::Sent };
+            let fronts = Expanded { text: sql.into(), tree: Some(std::sync::Arc::new(crate::parsed::generic(sql))), sent: crate::codes::Places::Sent, headings: None };
             let out = planned_front(&Expanded::of_text(sql.into()), true).unwrap();
             assert!(crate::parsed::already(&out.text).is_none(), "its print is no text's parse: {}", out.text);
             let Some(Ok(stmts)) = out.tree.as_deref() else { panic!("a tree handed on: {sql}") };

@@ -175,6 +175,9 @@ pub fn ran_at_once(word: &str) -> String {
     format!("{word} ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it")
 }
 
+/// The notice for DDL in a transaction that was refused once what the transaction had kept, `ran`, had run before it.
+pub fn ran_before(ran: &str) -> String { format!("this statement was refused, but {ran} before it in this transaction ran at once, and ROLLBACK won't undo it") }
+
 /// The notice for an agent's write to its branch in a transaction (`txn::on_branch`, step 6 piece 6d-2 D): it ran as a commit
 /// of its own.
 pub fn branch_at_once(word: &str, table: &str) -> String {

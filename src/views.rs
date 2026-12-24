@@ -1084,7 +1084,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         let joins = |j: &Option<Join>| j.as_ref().map(|j| (j.time.clone(), j.within_secs));
         let onces = |o: &Option<Once>| o.as_ref().map(|o| (o.bucket.clone(), o.lateness_secs, o.idle_secs, o.hop.clone()));
         let rules = |r: &[Expect]| r.iter().map(|e| (e.name.clone(), e.check.clone(), e.on)).collect::<Vec<_>>(); // (a whole-table rule's id is the view's own)
-        let same = (v.query() == sql || v.query() == as_written) && windows(&v.emit) == windows(&emit) && gaps(&v.sessions) == gaps(&sessions) && joins(&v.join) == joins(&join) && rules(&v.expect) == rules(&expect) && onces(&v.once) == onces(&keep)
+        let same = [sql, as_written].iter().any(|q| crate::headings::same(v.query(), q)) && windows(&v.emit) == windows(&emit) && gaps(&v.sessions) == gaps(&sessions) && joins(&v.join) == joins(&join) && rules(&v.expect) == rules(&expect) && onces(&v.once) == onces(&keep)
             && v.rerun.as_ref().and_then(|r| r.lag_secs) == lag_secs && v.rerun.as_ref().map(|r| &r.moves).unwrap_or(&Default::default()) == &moves
             && v.rerun.as_ref().and_then(|r| r.newest.as_ref()) == newest.as_ref() && v.rerun.as_ref().and_then(|r| r.versions.as_ref()) == versions.as_ref() && v.defined == defined;
         ensure!(same, "view {name} already exists, with other SQL or options");

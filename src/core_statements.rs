@@ -354,7 +354,7 @@ fn alter_database(w: &mut Words) -> Result<Stmt> {
         if w.is("refresh") {
             let tables = if w.0.is_empty() { vec![] } else { w.names()? };
             w.done()?;
-            return Ok(Stmt::Ddl(vec![Ddl::Refresh { database: Some(database), tables }]));
+            return Ok(Stmt::Ddl(vec![Ddl::Refresh { database: Some(database), tables, pinned: None }]));
         }
         if w.is("reset") {
             w.expect_sym('(')?;

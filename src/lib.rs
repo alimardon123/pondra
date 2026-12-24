@@ -107,6 +107,8 @@ mod diff_steps;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's passes; a page calls them from step 4)
 mod expander;
 mod front;
+mod beside_rows;
+mod headings;
 use pondra_base::codes;
 use pondra_base::needs;
 mod dialect_fns;
@@ -268,6 +270,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod time_steps;
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
+#[cfg(feature = "lake")] mod by_key; // (a keyed table's rows parted in one pass, in key order: `tier::keyed_files`)
 #[cfg(feature = "lake")] mod versions; // (each key's versions from commits, or its first row: SCD types 2 and 0, M10b)
 #[cfg(feature = "lake")] use pondra_catalog::replica;
 #[cfg(feature = "lake")] use pondra_catalog::records; // (the catalog's record scheme: every prefix, and whose it is)

@@ -4332,9 +4332,9 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     // (and an agent's write to its branch, another database's table: `txn::branch_at_once`, step 6 piece 6d-2 D)
     let note = match Box::pin(crate::txn::ddl_at_once(app, &stmt)).await? {
         Some(note) => Some(note),
-        None => crate::txn::branch_at_once(&stmt, &by.scope)?,
+        None => crate::txn::branch_at_once(&stmt, &by.scope)?.map(|note| (note, None)),
     };
-    if let Some(note) = note {
+    if let Some((note, stays)) = note {
         // (a rename at once in a transaction keeps its readers and grants on its name: `ddl::rename`'s `stays`)
         let stmt = match stmt {
             Stmt::Ddl(mut ds) => {
@@ -4347,7 +4347,11 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
             }
             s => s,
         };
-        let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await?;
+        let out = Box::pin(crate::txn::at_once(run_listed(app, stmt, job, files, by))).await;
+        if let (Err(_), Some(stays)) = (&out, stays) {
+            crate::routines::heard(crate::answer::Notice::notice(stays));
+        }
+        let out = out?;
         if out["exists"] != true && out["unchanged"] != true {
             crate::routines::heard(crate::answer::Notice::notice(note)); // (IF NOT EXISTS left the table as it was: nothing ran)
         }
@@ -5310,10 +5314,23 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
             _ => sent_one(app, d.clone(), &format!("{job}#ddl{i}"), named, files, by).await,
         };
         out = Box::pin(made_ready(app, &d, done, Some(&format!("{job}#ddl{i}")), move |s| sent_one(app, s, job, named, files, by))).await?;
+        reads_refresh(lake, &d, &mut out).await;
         breaking(lake, &mut out, &by.scope).await?;
         told(&out);
     }
     Ok(out)
+}
+
+/// `ALTER DATABASE b REFRESH` of a branch attached here is in this node's reads of it before it answers, as a write to it is
+/// (`seen_there`): up to the commit its leader gave (`branch::refresh`), which isn't its asker's to see, 5 s at most.
+async fn reads_refresh(lake: &Lake, d: &crate::ddl::Ddl, out: &mut Value) {
+    let crate::ddl::Ddl::Refresh { database: Some(db), .. } = d else { return };
+    let commit = out.as_object_mut().and_then(|o| o.remove("commit")).and_then(|c| c.as_u64());
+    let other = lake.attached.read().unwrap().iter().find(|(n, _)| n == db).map(|(_, l)| l.clone());
+    if let (Some(other), Some(commit)) = (other, commit) {
+        holds(&other, commit, std::time::Duration::from_secs(5)).await;
+        let _ = other.refresh().await; // (and how far this node reads it, as in `seen_from`)
+    }
 }
 
 /// `done`, what carrying `d` out answered, once what it made is ready (`App::settle`). Where the rows there refuse it, nothing is made:
@@ -5730,7 +5747,7 @@ pub async fn reserve(lake: &Lake) -> Option<crate::log::Reserved> {
 /// sent with (`apply_once`).
 pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::lake_lock::LakeLock, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
     match d {
-        crate::ddl::Ddl::Refresh { database, tables } => crate::branch::refresh(lake, seq, lock, database, tables, by).await,
+        crate::ddl::Ddl::Refresh { database, tables, pinned } => crate::branch::refresh(lake, seq, lock, (database, tables, pinned), by).await,
         crate::ddl::Ddl::SetLocation { database, to } => crate::memory::set_location(lake, &database, &to, &by.scope).await, // (copies outside the lake's lock: `memory.rs`)
         crate::ddl::Ddl::RefreshView { name } => crate::rerun::refresh_here(lake, &name).await, // (it waits for the view's run, which takes the lock)
         d @ (crate::ddl::Ddl::BackupDatabase { .. } | crate::ddl::Ddl::RestoreDatabase { .. }) => Box::pin(crate::backup::statement(lake, Some(lock), d, &by.scope)).await, // (on the heap, as in `sent_one`; a request the leader takes: its own owner, beside its lock)
