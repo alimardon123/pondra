@@ -170,6 +170,8 @@ A condition may ask more of the row its key finds: that a column is, or isn't, `
 is a lookup too:
 
 ```sql
+CREATE TABLE products (id INT PRIMARY KEY, stock INT);
+INSERT INTO products VALUES (1, 3);
 UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1;
 ```
 
