@@ -68,8 +68,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A node that lives finds that out by its beats (`Cluster::stop_following`). One that never beats (`pondra sql`), or that
    writes to another lake (`write::deliver`), looks at the term's mark (`terms::over`). The write then ends as one whose
    answer was lost, never sent again (`calls::lead`; a query's parts on that node run on). A leader that didn't answer as the
-   program came is written to through the bucket alone, where whoever leads next finds the request.
-   `cargo test --lib leader_that_freezes_ends`.
+   program came is written to through the bucket alone, where whoever leads next finds the request. (Not at `pondra://`: the
+   mark there is read through the frozen node itself.) `cargo test --lib leader_that_freezes_ends`.
 11. **Catalog memtable flushes are rationed:** one loop, every 5 s, only if something committed
    (a second on once 32 files of its WAL wait, `Catalog::checkpoint_due`: files, not commits, which share them),
    plus one when a leader takes over (followers' views read no WAL and need it). Each flush is a

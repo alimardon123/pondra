@@ -237,7 +237,7 @@ pub fn over(node: &crate::node_state::NodeState) { node.calls.over.send_replace(
 pub struct Over(pub String);
 
 impl std::fmt::Display for Over {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} stopped answering, and no longer leads: ask again", self.0) }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{} stopped answering, and no longer leads", self.0) }
 }
 
 impl std::error::Error for Over {}
