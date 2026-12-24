@@ -119,7 +119,7 @@ impl Reading<'_> {
                 (self.of, self.at) = ((n, ts_ms), 0);
             }
             match read {
-                Came::Rows(rows) => self.rows = rows.slices(None),
+                Came::Rows(rows) => self.rows = rows.slices(),
                 Came::Piece(bytes, first) => self.part.push(bytes, first)?,
             }
         }
@@ -221,11 +221,12 @@ struct Listed {
 }
 
 impl Listed {
-    /// The least memory its log rows of `table` take in `s`'s columns: a string or a list its place (16 bytes) alone.
-    fn bytes(&self, table: &str, s: &Schema) -> usize {
+    /// The least memory its log rows of `table` take in `s`'s columns, a string or a list its place (16 bytes) alone; or
+    /// `a_row` bytes each, where they were found to take more (`Tail::a_row`).
+    fn bytes(&self, table: &str, s: &Schema, a_row: usize) -> usize {
         let rows: u64 = self.segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.2).sum();
         let width = |f: &Arc<Field>| match f.data_type() { DataType::Boolean => 0, t => t.primitive_width().unwrap_or(16) };
-        rows as usize * s.fields().iter().map(width).sum::<usize>()
+        rows as usize * s.fields().iter().map(width).sum::<usize>().max(a_row)
     }
 }
 
@@ -249,16 +250,15 @@ async fn listed(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: 
 #[allow(clippy::too_many_arguments)]
 async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys: bool, filed: bool, by: bool, only: Option<&SchemaRef>) -> Result<Vec<(u64, Vec<RecordBatch>)>> {
     let segs = &listed.segs;
-    // Fetch many segments at once: on object storage each one may be a round trip. (A file
-    // commit's rows come with their system columns: the log's rows get theirs from their segment.)
-    let fetches: Vec<_> = segs.iter().map(|(n, seg)| async move {
-        let mut rows: Vec<(RecordBatch, bool)> = lake.segment_columns(*n, seg, table, only.map(|s| s.as_ref())).await?.iter().map(|b| (b.clone(), true)).collect();
-        if filed {
-            rows.extend(filed_rows(lake, seg, table, false, 0, u64::MAX).await?.into_iter().map(|b| (b, false)));
-        }
-        anyhow::Ok(rows)
-    }).collect();
-    let fetched: Vec<Vec<(RecordBatch, bool)>> = futures::stream::iter(fetches).buffered(32).try_collect().await?;
+    let logged = lake.segments_rows(&segs.iter().map(|(n, seg)| (*n, seg.as_ref())).collect::<Vec<_>>(), table, only).await?;
+    let mut fetched: Vec<Vec<(RecordBatch, bool)>> = logged.iter().map(|rows| rows.iter().map(|b| (b.clone(), true)).collect()).collect();
+    if filed {
+        // (many at once, as each may be a round trip to the bucket; a file commit's rows come with their system columns, where
+        // the log's get theirs from their segment)
+        let files: Vec<_> = segs.iter().map(|(_, seg)| filed_rows(lake, seg, table, false, 0, u64::MAX)).collect();
+        let files: Vec<Vec<RecordBatch>> = futures::stream::iter(files).buffered(32).try_collect().await?;
+        fetched.iter_mut().zip(files).for_each(|(rows, more)| rows.extend(more.into_iter().map(|b| (b, false))));
+    }
     // (a merge table's markers too: `TableMeta::reading`)
     let target = match (only, &listed.meta) {
         (Some(only), _) => Some(only.clone()),
@@ -306,7 +306,7 @@ async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys
 /// committed since. Each query had conformed every segment's rows again (its strings copied into
 /// views) and planned and run a batch a segment: hundreds of small ones while rows stream in,
 /// which made dashboards three times as costly while writes landed.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Tail {
     of: (u64, Form),         // the table's `tiered` mark, and the flags and fields it was read with
     through: u64,            // every segment up to here is in it
@@ -318,6 +318,7 @@ pub struct Tail {
     /// The rows of a tail read by column (`only`) that fill a batch or more, held small (`hot::Piece`), oldest first.
     pieces: Vec<Span>,
     bytes: usize,
+    a_row: usize, // what a row of the table was found to take whole, by a read that had no room for them (`narrow`); else 0
 }
 
 /// The rows of a tail read by column that fill a batch or more, held small (`hot::Piece`): those of the segments `first` to
@@ -415,8 +416,9 @@ impl Tail {
 
     /// A tail read by column (`s`'s columns) with its rows of a batch or more held as pieces, cut at segments' ends: a
     /// piece closes once it has `PIECE` rows or at the last segment, so a fold, which stops at a segment, finds most of
-    /// them whole. Fewer rows than a batch stay as they are.
-    fn hold(&mut self, s: &SchemaRef) -> Result<()> {
+    /// them whole. A big append's rows are several pieces of the same segments (`shared`), and `cores` pieces are made at once.
+    /// Fewer rows than a batch stay as they are.
+    async fn hold(&mut self, s: &SchemaRef, cores: usize) -> Result<()> {
         if self.rows.iter().map(|b| b.num_rows()).sum::<usize>() < TAIL_BATCH {
             return Ok(());
         }
@@ -424,16 +426,35 @@ impl Tail {
         let ends = std::mem::take(&mut self.ends);
         self.bounds.clear();
         self.ranges = Default::default();
-        let (mut from, mut first) = (0, None::<u64>);
+        let (mut from, mut first, mut parts) = (0, None::<u64>, vec![]);
         for (i, &(n, end)) in ends.iter().enumerate() {
             first.get_or_insert(n);
             if end - from >= PIECE || i + 1 == ends.len() {
-                let part = slice_rows(&rows, from, end - from);
-                self.pieces.push(Span { first: first.take().unwrap_or(n), last: n, rows: crate::hot::Piece::of(s, &part)? });
+                let first = first.take().unwrap_or(n);
+                parts.extend(shared(slice_rows(&rows, from, end - from)).into_iter().map(|rows| (first, n, rows, s.clone())));
                 from = end;
             }
         }
+        drop(rows); // (each piece's go as it is made)
+        let made = futures::stream::iter(parts).map(|(first, last, rows, s)| async move {
+            let rows = crate::spawns::on_a_core(move || crate::hot::Piece::of(&s, &rows)).await??;
+            anyhow::Ok(Span { first, last, rows })
+        });
+        self.pieces.extend(made.buffered(cores).try_collect::<Vec<_>>().await?);
         self.bytes = self.pieces.iter().map(|p| p.rows.bytes()).sum();
+        Ok(())
+    }
+
+    /// A whole tail as a read of its columns `asked` alone has it (`s`, their schema), not held yet.
+    fn narrow(&mut self, asked: &[usize], s: &SchemaRef) -> Result<()> {
+        self.a_row = self.bytes.div_ceil(self.rows.iter().map(|b| b.num_rows()).sum::<usize>().max(1));
+        for b in &mut self.rows {
+            *b = RecordBatch::try_new(s.clone(), asked.iter().map(|&i| b.column(i).clone()).collect())?;
+        }
+        self.bounds = self.bounds.iter().map(|b| asked.iter().map(|&i| b[i].clone()).collect()).collect();
+        self.ranges = Default::default();
+        self.of.1 .2 = s.fields().clone();
+        self.bytes = self.rows.iter().map(|b| b.get_array_memory_size()).sum();
         Ok(())
     }
 
@@ -463,6 +484,7 @@ impl Tail {
 
     /// The tail as it is kept in `most` bytes: whole where it fits, else its oldest pieces that do, so a log past the room
     /// costs a read of what is past it alone. Its rows go first: they are the newest, and `through` is then the last piece's.
+    /// Pieces of the same segments go together, as `through` says all its rows are here.
     /// None when no piece is left.
     fn cut(mut self, most: usize) -> Option<Tail> {
         if self.bytes <= most {
@@ -473,13 +495,32 @@ impl Tail {
         self.ends.clear();
         self.ranges = Default::default();
         let mut bytes: usize = self.pieces.iter().map(|p| p.rows.bytes()).sum();
-        while bytes > most {
-            bytes -= self.pieces.pop()?.rows.bytes();
+        let mut gone = u64::MAX; // (the first segment of the oldest piece let go)
+        while bytes > most || self.pieces.last().is_some_and(|p| p.last >= gone) {
+            let p = self.pieces.pop()?;
+            (bytes, gone) = (bytes - p.rows.bytes(), p.first);
         }
         self.through = self.pieces.last()?.last;
         self.bytes = bytes;
         Some(self)
     }
+}
+
+/// The rows of a piece as several cores make it: a piece from each `PIECE` rows or more, cut between batches alone, as a
+/// piece holds its batches' strings whole.
+fn shared(rows: Vec<RecordBatch>) -> Vec<Vec<RecordBatch>> {
+    let mut left: usize = rows.iter().map(|b| b.num_rows()).sum();
+    let (mut out, mut last, mut held) = (vec![], vec![], 0);
+    for b in rows {
+        if held >= PIECE && left >= PIECE {
+            out.push(std::mem::take(&mut last));
+            held = 0;
+        }
+        (held, left) = (held + b.num_rows(), left - b.num_rows());
+        last.push(b);
+    }
+    out.push(last);
+    out
 }
 
 /// Rows `from` to `from + len` of `rows`, as slices of their batches.
@@ -540,7 +581,7 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
     let (through, bytes) = kept.as_ref().map_or((meta.tiered, 0), |t| (t.through, t.bytes));
     if through < upto {
         let new = listed(lake, name, through, Some(upto), false).await?;
-        if bytes + new.bytes(name, &form) > most {
+        if bytes + new.bytes(name, &form, 0) > most {
             return Ok(None);
         }
         if let (Some(t), true) = (&kept, new.segs.is_empty()) {
@@ -559,7 +600,10 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
 /// alone: each of a table's small changes during a load, joined to three million line items still in the log for four of
 /// their sixteen columns, had unpacked every column of them, 0.9 s and 650 MB of its 1.3 s. Such a tail is held as pieces
 /// (`Tail::hold`), so a read of the next commits takes the kept pieces of its own mark (`Tail::within`) and adds what is
-/// new. Fewer are read whole: once for every query, and the next only adds what is new.
+/// new. Fewer are read whole: once for every query, and the next only adds what is new. What their columns' widths say is a
+/// guess (a string's bytes are not in it), so rows read whole may be past that room: the columns asked are then kept as such a
+/// tail (`Tail::narrow`), with what a row took, and the next read goes on from it. They were not kept at all, and every query
+/// of a table with 1.4 to 1.7 million line items in the log read them again.
 #[allow(clippy::too_many_arguments)]
 async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
     if upto.is_some_and(|u| u <= after) {
@@ -569,17 +613,19 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
         let (rows, bounds) = t.upto_bounded(u);
         (!rows.is_empty() || !t.pieces.is_empty()).then(|| (rows, bounds, t.clone()))
     };
+    let narrow = asked.filter(|a| a.len() < s.fields().len()).map(|a| anyhow::Ok((a, Arc::new(s.project(a)?)))).transpose()?;
     let (mut s, mut only) = (s.clone(), false);
     loop {
         let form = (keyed, sys, s.fields().clone());
-        let (found, most) = {
+        let (found, a_row, most) = {
             let tails = tails_of(lake);
             let mut tails = tails.lock().unwrap();
-            let found = tails.get(table).and_then(|forms| forms.iter().find(|t| t.of.1 == form && match only {
+            let forms = tails.get(table).map_or(&[][..], |forms| forms);
+            let found = forms.iter().find(|t| t.of.1 == form && match only {
                 true => t.of.0 <= after, // (read by column: a form of an older mark, its pieces of the segments since `after`)
                 false => t.of.0 == after,
-            }).cloned());
-            (found, tails.most())
+            }).cloned();
+            (found, forms.iter().map(|t| t.a_row).max().unwrap_or(0), tails.most())
         };
         let kept: Option<Arc<Tail>> = match (only, found) {
             (true, Some(t)) => t.within(after, upto).map(Arc::new),
@@ -590,16 +636,20 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
                 return Ok(of_it(t, u));
             }
         }
-        let mut t = kept.map_or_else(|| Tail { of: (after, form), through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 }, |t| t.as_ref().clone());
+        let mut t = kept.map_or_else(|| Tail { of: (after, form), through: after, a_row, ..Default::default() }, |t| t.as_ref().clone());
         let listed = listed(lake, table, t.through, upto, false).await?;
-        if let Some(asked) = asked.filter(|a| !only && a.len() < s.fields().len() && t.bytes + listed.bytes(table, &s) > most) {
-            (s, only) = (Arc::new(s.project(asked)?), true);
+        if let Some((_, n)) = narrow.as_ref().filter(|_| !only && t.bytes + listed.bytes(table, &s, a_row) > most) {
+            (s, only) = (n.clone(), true);
             continue;
         }
         t.add(segments_read(lake, table, &listed, keyed, sys, false, false, only.then_some(&s)).await?, &s)?;
         t.through = t.through.max(listed.seen);
+        if let Some((asked, n)) = narrow.as_ref().filter(|_| !only && t.bytes > most) {
+            t.narrow(asked, n)?;
+            (s, only) = (n.clone(), true);
+        }
         if only {
-            t.hold(&s)?;
+            t.hold(&s, lake.partitions()).await?;
         }
         let t = Arc::new(t);
         let kept = match only {
@@ -3645,7 +3695,7 @@ async fn stored_views_body(lake: &Lake, sql: &str, listing: bool, scope: &crate:
     let stored = stored(lake).await?; // (decoded and expanded only when named: every query paid for every view)
     loop {
         let more: Vec<(&String, &bytes::Bytes)> = stored.iter()
-            .filter(|(k, _)| !views.iter().any(|(m, _): &(String, String)| m == &k[2..]) && (listing || crate::text::mentions(&text, &k[2..]))).collect();
+            .filter(|(k, _)| !views.iter().any(|(m, _): &(String, String)| m == &k[2..]) && (listing || crate::text::reads(&text, &k[2..]))).collect();
         if more.is_empty() {
             return Ok(views);
         }
@@ -3902,7 +3952,7 @@ mod tests {
         use std::sync::Arc;
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let batch = |v: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(v))]).unwrap();
-        let mut t = super::Tail { of: (3, Default::default()), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = super::Tail { of: (3, Default::default()), through: 9, ..Default::default() };
         // (segments 4, 6 and 9 with rows of it, 7 with none; 6's in two batches)
         t.add(vec![(4, vec![batch(vec![1, 2])]), (6, vec![batch(vec![3]), batch(vec![4, 5])]), (7, vec![]), (9, vec![batch(vec![6])])], &schema).unwrap();
         let values = |bs: Vec<RecordBatch>| bs.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
@@ -5071,7 +5121,7 @@ mod tests {
 
     /// A tail of form `name` at mark `of` through segment `through`, `bytes` long (the cache keeps only sizes here).
     fn tail(name: &str, of: u64, through: u64, bytes: usize) -> Arc<Tail> {
-        Arc::new(Tail { of: (of, form(name)), through, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes })
+        Arc::new(Tail { of: (of, form(name)), through, bytes, ..Default::default() })
     }
 
     type Cache = Tails;
@@ -5111,8 +5161,8 @@ mod tests {
         // (each map hashes with keys of its own, so some copy prints its entries the other way round)
         let b = (0..64).map(|_| json()).find(|b| format!("{b:?}") != format!("{a:?}")).expect("a copy that prints otherwise");
         let mut c = cache();
-        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, a)), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 100 }));
-        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, b.clone())), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 100 }));
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, a)), through: 9, bytes: 100, ..Default::default() }));
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, b.clone())), through: 9, bytes: 100, ..Default::default() }));
         assert_eq!(kept(&c), 1, "one form: the second read found the first's tail, and keeps none of its own");
         assert!(c.peek("t").unwrap()[0].of == (5, (true, true, b)), "found by the copy that prints otherwise");
     }
@@ -5201,7 +5251,7 @@ mod tests {
         // Two `Arc`s of one schema, as two segments' batches may carry them.
         let (first, second) = (fresh(), fresh());
         assert!(!Arc::ptr_eq(&first, &second));
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, ..Default::default() };
         t.add(vec![(1, vec![batch(&first, vec![1, 2])])], &first).unwrap();
         t.add(vec![(2, vec![batch(&second, vec![3])])], &fresh()).unwrap();
         assert_eq!(t.bounds.len(), t.rows.len());
@@ -5231,7 +5281,7 @@ mod tests {
             let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![from, from + 1])), Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![version, version]))];
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         };
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, ..Default::default() };
         t.add(vec![(1, vec![b(1, 5)]), (2, vec![b(3, 6)]), (3, vec![b(5, 7)])], &schema).unwrap();
         assert_eq!(t.bounds.len(), 3);
         assert!(t.bounds.iter().all(|slots| slots.iter().all(|slot| slot.get().is_none())), "nothing is worked out before a scan asks");
@@ -5254,7 +5304,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let v = |range: std::ops::Range<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(range)) as ArrayRef]).unwrap();
         // Two small batches that fill `TAIL_BATCH` together: `add` re-cuts them at 8,192, so segment 1 ends inside the first.
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, ..Default::default() };
         t.add(vec![(1, vec![v(0..5000)]), (2, vec![v(5000..10000)])], &schema).unwrap();
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.bounds.len(), 2);
@@ -5288,7 +5338,7 @@ mod tests {
 #[cfg(test)]
 mod tail_pieces {
     //! A tail read by column, held in pieces (`Tail::hold`): what `within` and `cut` keep of it for a read of later segments.
-    use super::{Span, Tail};
+    use super::{Span, Tail, PIECE};
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::arrow::record_batch::RecordBatch;
@@ -5303,7 +5353,7 @@ mod tail_pieces {
 
     fn tail(pieces: Vec<Span>, through: u64) -> Tail {
         let bytes = pieces.iter().map(|p| p.rows.bytes()).sum();
-        Tail { of: (0, Default::default()), through, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces, bytes }
+        Tail { of: (0, Default::default()), through, pieces, bytes, ..Default::default() }
     }
 
     /// Pieces of segments 1-2, 3-5 and 6-8, through 8.
@@ -5352,12 +5402,30 @@ mod tail_pieces {
         assert_eq!(kept.peek("t").unwrap().len(), 1, "a mark inside its last piece leaves the other form none");
     }
 
-    #[test]
-    fn a_tail_of_a_batch_or_more_is_held_in_pieces_cut_at_segments() {
+    /// A big append is several pieces of one segment, made at once, in its rows' order: a mark at the segment leaves none of
+    /// them, and room for some keeps none, as a tail through a segment holds all its rows.
+    #[tokio::test]
+    async fn a_big_append_is_pieces_that_come_and_go_together() {
+        let s = schema();
+        let mut t = tail(vec![], 0);
+        t.add(vec![(1, vec![batch(10)]), (2, vec![batch(2 * PIECE), batch(PIECE), batch(PIECE), batch(9)]), (3, vec![batch(PIECE)])], &s).unwrap();
+        t.hold(&s, 4).await.unwrap();
+        let of = |t: &Tail| t.pieces.iter().map(|p| (p.first, p.last, p.rows.rows())).collect::<Vec<_>>();
+        assert_eq!(of(&t), vec![(1, 2, 2 * PIECE + 10), (1, 2, PIECE), (1, 2, PIECE + 9), (3, 3, PIECE)]);
+        assert!(t.within(1, None).is_none(), "the first piece holds rows of both sides of mark 1");
+        assert_eq!(t.within(2, None).map(|t| of(&t)), Some(vec![(3, 3, PIECE)]));
+        assert_eq!(t.within(0, Some(1)).map(|t| (of(&t), t.through)), Some((vec![], 0)));
+        let bytes = |n: usize| t.pieces[..n].iter().map(|p| p.rows.bytes()).sum::<usize>();
+        assert_eq!(t.clone().cut(bytes(3)).map(|t| (of(&t).len(), t.through, t.bytes)), Some((3, 2, bytes(3))));
+        assert!(t.clone().cut(bytes(2)).is_none(), "segment 2 whole or not at all, and segment 1 is in its first piece");
+    }
+
+    #[tokio::test]
+    async fn a_tail_of_a_batch_or_more_is_held_in_pieces_cut_at_segments() {
         let s = schema();
         let mut t = tail(vec![], 0);
         t.add(vec![(1, vec![batch(5_000)]), (2, vec![batch(5_000)])], &s).unwrap();
-        t.hold(&s).unwrap();
+        t.hold(&s, 4).await.unwrap();
         assert!(t.rows.is_empty() && t.ends.is_empty(), "the rows are pieces now");
         assert_eq!(t.pieces.iter().map(|p| (p.first, p.last, p.rows.rows())).collect::<Vec<_>>(), vec![(1, 2, 10_000)]);
         assert!(t.within(1, None).is_none(), "a fold of segment 1 stops inside the piece");

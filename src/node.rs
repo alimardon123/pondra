@@ -2346,7 +2346,7 @@ mod tests {
                 ("SELECT v FROM q WHERE id = $1 AND v = $1", serde_json::json!({"1": 1})),
                 ("SELECT v FROM q WHERE id = 1 AND v = 1.5", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND v = NULL", serde_json::json!({})),
-                ("SELECT v FROM q WHERE id = 1 AND v > 1", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND v > 1.5", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND v", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND (v = 1 OR v IS NULL)", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND w IS NULL", serde_json::json!({})),
@@ -2688,6 +2688,11 @@ mod tests {
             assert!(!kept && e.as_ref().unwrap() == &want, "two values, a string and a number: answers as the literal does, not remembered");
             let (f, kept) = run(K, j!({"1": "y", "2": 0})).await;
             assert!(kept && f.as_ref().unwrap() == &want, "two values again: remembered");
+            for heading in ["nvl(v, 0)", "ifnull(v, 0)"] {
+                let (answer, kept) = run(&format!("SELECT {heading} FROM a WHERE v = 2"), j!({})).await;
+                let answer = String::from_utf8(answer.unwrap()).unwrap();
+                assert!(!kept && answer.contains(&format!("\"{heading}\":2")), "{heading}, which the front writes as COALESCE: {answer}");
+            }
             // (a string 1 and an integer 1 are two answers: the second is not the first's, whatever it answers or refuses)
             const T: &str = "SELECT count(*) AS n FROM a WHERE k = $1";
             run(T, j!({"1": "1"})).await.0.ok();
@@ -2969,6 +2974,14 @@ mod tests {
                     (format!("SELECT o.id FROM {t} o WHERE o.customer = 77 ORDER BY o.id"), true),
                     (format!("SELECT count(*) FROM {t} WHERE customer = 77 AND flag IS NOT NULL"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND name = 'a' LIMIT 1 OFFSET 0"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND id < 4 ORDER BY id DESC LIMIT 2"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND id >= 2 AND id <= 4 ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND id BETWEEN 2 AND 5 ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND amount > 10 ORDER BY id"), true),
+                    (format!("SELECT count(*) FROM {t} WHERE customer = 77 AND amount <> 40"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND name <> 'a' ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND flag <> true ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND amount > -5 AND amount < 1000000000000 ORDER BY id"), true),
                 ]
             };
             let tables = ["o", "oc"];
@@ -3241,7 +3254,7 @@ mod tests {
 
     /// What a text is answered by, a point by another column or none (`serve::point_of`): the statements it takes, and those it
     /// leaves to SQL: an ORDER BY of a number, of an expression, of a uuid or a float; a count with a sort or a page or by key;
-    /// a negative LIMIT; OR, `<`, and a table with no key.
+    /// a negative LIMIT; OR, `<` alone or of a text, a time or another column, and a table with no key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_point_by_another_column_takes_the_orders_and_counts_it_can_answer() {
         async {
@@ -3261,6 +3274,9 @@ mod tests {
                 "SELECT 1 AS one FROM o WHERE customer = 77 LIMIT 1",
                 "SELECT id FROM o WHERE customer = 77 ORDER BY id LIMIT 0",
                 "SELECT id FROM o WHERE customer = 77 ORDER BY id LIMIT 2 OFFSET 1",
+                "SELECT id FROM o WHERE customer = 77 AND id < 900 ORDER BY id DESC LIMIT 10",
+                "SELECT id FROM o WHERE customer = 77 AND amount BETWEEN 5 AND 10",
+                "SELECT id FROM o WHERE customer = 77 AND name <> 'closed'",
             ];
             let refused = [
                 "SELECT id FROM o WHERE customer = 77 ORDER BY 1",
@@ -3275,6 +3291,12 @@ mod tests {
                 "SELECT id FROM o WHERE customer = 77 LIMIT -1",
                 "SELECT id FROM o WHERE customer = 77 OR amount = 1",
                 "SELECT id FROM o WHERE customer < 77",
+                "SELECT id FROM o WHERE customer <> 77",
+                "SELECT id FROM o WHERE customer = 77 AND name < 'b'",
+                "SELECT id FROM o WHERE customer = 77 AND at < '2026-01-01'",
+                "SELECT id FROM o WHERE customer = 77 AND f > 1",
+                "SELECT id FROM o WHERE customer = 77 AND amount > id",
+                "SELECT id FROM o WHERE customer = 77 AND amount NOT BETWEEN 5 AND 10",
                 "SELECT id FROM nk WHERE customer = 77",
             ];
             for sql in takes {
@@ -9316,7 +9338,8 @@ mod tests {
 
     /// A table's rows in the log past what a node keeps of them are read in the columns a query asks for, and answer as the
     /// whole rows do: a filter on a column not selected, no column at all, the system columns, a column added since. What is
-    /// kept is those columns, and never passes for the table's whole rows.
+    /// kept is those columns, and never passes for the table's whole rows. So too where the rows read whole turn out to take
+    /// more than their columns' widths said (64 bytes a row here), by which there was room for them.
     #[tokio::test]
     async fn a_log_past_what_is_kept_is_read_in_the_columns_asked() {
         async {
@@ -9340,7 +9363,7 @@ mod tests {
                 ("SELECT sum(id) + 0 AS n FROM t", "72030003"),
                 ("SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id", "12003"),
             ];
-            for most in [256 << 20, 100_000] {
+            for most in [256 << 20, 12_003 * 64, 100_000] {
                 crate::query::keep_tails_within(&app.lake, most);
                 for pass in 0..2 {
                     // (twice, each text its own: the second read is of what the first kept, and gives the same rows)
@@ -9349,9 +9372,9 @@ mod tests {
                     }
                 }
                 let kept = crate::query::kept_forms(&app.lake, "t");
-                match most {
-                    100_000 => assert!(kept.iter().all(|f| f.3 < 5) && kept.iter().any(|f| (f.2, f.3) == (12_003, 1)), "the numbers asked for alone: {kept:?}"),
-                    _ => assert!(kept.iter().any(|f| f.2 == 12_003 && f.3 >= 5), "the rows whole: {kept:?}"),
+                match most == 256 << 20 {
+                    true => assert!(kept.iter().any(|f| f.2 == 12_003 && f.3 >= 5), "the rows whole: {kept:?}"),
+                    false => assert!(kept.iter().all(|f| f.3 < 5) && kept.iter().any(|f| (f.2, f.3) == (12_003, 1)), "the numbers asked for alone, within {most}: {kept:?}"),
                 }
             }
             run_sql(&app, &node, "INSERT INTO t VALUES (12003, 'text', 3, 1, 'x')").await.unwrap();
@@ -15340,7 +15363,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let tree = |sql: &str| Some(std::sync::Arc::new(crate::parsed::generic(sql)));
             let one = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b[0].column(0).as_primitive::<Int64Type>().value(0);
-            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: crate::codes::Places::Lost };
+            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: crate::codes::Places::Lost, headings: None };
             match (app.query_front(&front, &[], Some("0"), &node.scope).await, crate::parsed::checked()) {
                 (Err(e), true) => assert!(format!("{e:#}").contains("one parse"), "{e:#}"),
                 (r, checked) => assert_eq!((one(r.unwrap()), checked), (2, false), "planned from the tree"),
@@ -15349,7 +15372,7 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
             crate::write::on_node(&app, crate::write::parse("INSERT INTO t VALUES (7)").unwrap(), None, &node).await.unwrap();
             let sql = "SELECT *, _row_id FROM t";
-            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: crate::codes::Places::Lost }, &[], Some("0"), &node.scope).await.unwrap();
+            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: crate::codes::Places::Lost, headings: None }, &[], Some("0"), &node.scope).await.unwrap();
             let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
             // (in a statement's context, with no tree: its text parsed once and rewritten as a tree, an ASOF JOIN's too, which
@@ -15367,7 +15390,7 @@ mod tests {
                     assert!(printed != sql && crate::parsed::already(&printed).is_none(), "its print is no text's parse: {printed}");
                 }
                 // (the files door plans the ASOF query from its front's tree too: its answer is the same, and its print is no text's parse)
-                let asof_front = Expanded { text: asof.into(), tree: tree(asof), sent: crate::codes::Places::Lost };
+                let asof_front = Expanded { text: asof.into(), tree: tree(asof), sent: crate::codes::Places::Lost, headings: None };
                 let answer = crate::statement::query(&app, &asof_front, &crate::statement::How { spread: Some("0"), ..crate::statement::How::NONE }, true, &node.scope, crate::answer::Takes::Rows).await.unwrap();
                 let b = crate::statement::whole(answer).await.unwrap().rows;
                 assert_eq!(one(b), 40, "the files door: the latest quote at or before the trade");
@@ -18441,6 +18464,39 @@ mod tests {
         for c in ["a", "b"] {
             node_write(app, &node, &format!("CREATE TABLE {c}{t} (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES p{t})"), None).await.unwrap();
         }
+    }
+
+    /// An ALTER of a parent that leaves its names alone waits for COMMIT, as any other, though the transaction took a key to the parent
+    /// off before it: one that is refused, and a ROLLBACK, leave the key as it was (it was gone, without a word), and a COMMIT has both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parents_alter_after_its_key_is_dropped_waits_for_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            node_write(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY, v BIGINT)", None).await.unwrap();
+            node_write(&app, &node, "INSERT INTO p VALUES (1, NULL)", None).await.unwrap();
+            node_write(&app, &node, "CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT CONSTRAINT k REFERENCES p (id))", None).await.unwrap();
+            for refused_one in ["ALTER TABLE p ALTER COLUMN v SET NOT NULL", "ALTER TABLE p ADD CONSTRAINT high CHECK (id > 5)"] {
+                in_session(&app, "t", "BEGIN").await.unwrap();
+                in_session(&app, "t", "ALTER TABLE c DROP CONSTRAINT k").await.unwrap();
+                assert!(in_session(&app, "t", refused_one).await.is_err(), "{refused_one}");
+                in_session(&app, "t", "ROLLBACK").await.unwrap();
+                assert!(kept_for(&app, "p").await.is_some(), "{refused_one}: the key is there still");
+                refused(node_write(&app, &node, "INSERT INTO c VALUES (1, 9)", None).await, "23503");
+            }
+            let alters = ["ALTER TABLE c DROP CONSTRAINT k", "ALTER TABLE p ADD CONSTRAINT low CHECK (id < 5)", "ALTER TABLE p ALTER COLUMN v SET DEFAULT 7", "ALTER TABLE p ADD COLUMN w BIGINT", "ALTER TABLE p ALTER COLUMN id SET NOT NULL"];
+            for (end, kept) in [("ROLLBACK", true), ("COMMIT", false)] {
+                for sql in std::iter::once("BEGIN").chain(alters).chain([end]) {
+                    in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+                assert_eq!(kept_for(&app, "p").await.is_some(), kept, "{end}");
+                assert_eq!(node_write(&app, &node, "INSERT INTO c VALUES (1, 9)", None).await.is_err(), kept, "{end}: an orphan");
+                assert_eq!(run_sql(&app, &node, "SELECT * FROM p").await.unwrap(), if kept { "1 " } else { "1  " }, "{end}: its columns");
+            }
+            refused(node_write(&app, &node, "INSERT INTO p (id) VALUES (6)", None).await, "23514");
+            marks.abort();
+        }
+        .await
     }
 
     /// A key taken off lets its parent go: `kept_for` stays while one key is left and is None after the last goes, by each of: DROP

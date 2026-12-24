@@ -13,6 +13,7 @@ use datafusion::arrow::compute::kernels::cmp::{eq, lt_eq};
 use datafusion::arrow::compute::{cast, interleave_record_batch, lexsort_to_indices, nullif, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::logical_expr::Operator;
 use crate::file_formats::{BlockIndex, Stored};
 use datafusion::scalar::ScalarValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -252,9 +253,20 @@ pub struct Asked {
     made: bool, // (it casts a value or works one out, `CAST('5' AS INT)`, `-5`: each text's own to look at, `slots`)
 }
 
-/// What a condition asks of a column: to hold no value (`false`: to hold one), or any of these.
+/// What a condition asks of a column: to hold no value (`false`: to hold one), any of these, or one that compares so with this.
 #[derive(Clone, Debug, PartialEq)]
-enum Asks { Null(bool), Any(Vec<Said>) }
+enum Asks { Null(bool), Any(Vec<Said>), Than(Operator, Said) }
+
+impl Asks {
+    /// The values it is written with.
+    fn said(&self) -> &[Said] {
+        match self {
+            Asks::Null(_) => &[],
+            Asks::Any(said) => said,
+            Asks::Than(_, v) => std::slice::from_ref(v),
+        }
+    }
+}
 
 /// The keys a statement asks for, each once and in their order, and what else their rows are to meet: an `Asked` with its
 /// parameters' values in place.
@@ -265,14 +277,18 @@ pub struct Sought {
 
 /// What a row of the key found is to meet (`meeting`): column by column, as `Asks`.
 #[derive(Clone)]
-pub enum Check { Null(String, bool), Any(String, ArrayRef) }
+pub enum Check { Null(String, bool), Any(String, ArrayRef), Than(String, Operator, ArrayRef) }
+
+impl Check {
+    /// The column it is of.
+    fn column(&self) -> &str { match self { Check::Null(c, _) | Check::Any(c, _) | Check::Than(c, ..) => c } }
+}
 
 impl Asked {
     /// Each value it is written with, and the column it is of: the key's in key order, then the rest's.
     fn said<'a>(&'a self, meta: &'a TableMeta) -> impl Iterator<Item = (&'a str, &'a Said)> {
         let key = meta.key.iter().zip(&self.key).flat_map(|(c, said)| said.iter().map(move |v| (c.as_str(), v)));
-        let of = |a: &'a Asks| match a { Asks::Any(said) => said.as_slice(), Asks::Null(_) => &[] };
-        key.chain(self.rest.iter().flat_map(move |(c, a)| of(a).iter().map(move |v| (c.as_str(), v))))
+        key.chain(self.rest.iter().flat_map(|(c, a)| a.said().iter().map(move |v| (c.as_str(), v))))
     }
 
     /// What its values hold, as the node's line counts it.
@@ -284,7 +300,11 @@ impl Asked {
     fn with(&self, meta: &TableMeta, mut f: impl FnMut(&str, &Said) -> Option<Said>) -> Option<Asked> {
         let mut each = |c: &str, said: &[Said]| said.iter().map(|v| f(c, v)).collect::<Option<Vec<_>>>();
         let key = meta.key.iter().zip(&self.key).map(|(c, said)| each(c, said)).collect::<Option<_>>()?;
-        let rest = self.rest.iter().map(|(c, a)| Some((c.clone(), match a { Asks::Any(said) => Asks::Any(each(c, said)?), a => a.clone() }))).collect::<Option<_>>()?;
+        let rest = self.rest.iter().map(|(c, a)| Some((c.clone(), match a {
+            Asks::Null(none) => Asks::Null(*none),
+            Asks::Any(said) => Asks::Any(each(c, said)?),
+            Asks::Than(op, _) => Asks::Than(*op, each(c, a.said())?.pop()?),
+        }))).collect::<Option<_>>()?;
         Some(Asked { key, rest, made: self.made })
     }
 
@@ -362,17 +382,19 @@ impl Asked {
     /// What the rows of the keys are to meet (`Sought::checks`), its parameters' values taken from `params`. None when SQL
     /// answers one of them (`check`).
     fn checks(&self, meta: &TableMeta, params: &HashMap<String, serde_json::Value>) -> Option<Vec<Check>> {
+        let values = |c: &String, a: &Asks| {
+            let t = meta.columns().find(|(n, _)| n == c).map(|(_, t)| t)?;
+            let values = values_of(meta, c, a.said(), params)?;
+            if values.is_empty() || values.len() > BATCH || !values.iter().all(|v| exact(t, v)) {
+                return None;
+            }
+            let values = values.iter().map(|v| typed_as(t, v)).collect::<Result<Vec<_>>>().ok()?;
+            ScalarValue::iter_to_array(values).ok()
+        };
         let check = |(c, a): &(String, Asks)| Some(match a {
             Asks::Null(none) => Check::Null(c.clone(), *none),
-            Asks::Any(said) => {
-                let t = meta.columns().find(|(n, _)| n == c).map(|(_, t)| t)?;
-                let values = values_of(meta, c, said, params)?;
-                if values.is_empty() || values.len() > BATCH || !values.iter().all(|v| exact(t, v)) {
-                    return None;
-                }
-                let values = values.iter().map(|v| typed_as(t, v)).collect::<Result<Vec<_>>>().ok()?;
-                Check::Any(c.clone(), ScalarValue::iter_to_array(values).ok()?)
-            }
+            Asks::Any(_) => Check::Any(c.clone(), values(c, a)?),
+            Asks::Than(op, _) => Check::Than(c.clone(), *op, values(c, a)?),
         });
         self.rest.iter().map(check).collect()
     }
@@ -395,12 +417,11 @@ pub(crate) fn meeting(rows: RecordBatch, checks: &[Check]) -> Result<RecordBatch
 }
 
 /// Which of `rows` (their columns named by `schema`) meet every one of `checks`, each column compared as it is held
-/// (`Cell::equal`).
+/// (`Cell::compares`).
 fn met(rows: &mut crate::unread::Unread, schema: &datafusion::arrow::datatypes::Schema, checks: &[Check]) -> Result<BooleanBuffer> {
     let mut met = BooleanBuffer::new_set(rows.rows);
     for check in checks {
-        let (Check::Null(c, _) | Check::Any(c, _)) = check;
-        let cell = &mut rows.cells[schema.index_of(c)?];
+        let cell = &mut rows.cells[schema.index_of(check.column())?];
         let is = match check {
             Check::Null(_, none) => {
                 let held = cell.array.logical_nulls().map_or_else(|| BooleanBuffer::new_set(rows.rows), |n| n.inner().clone());
@@ -410,10 +431,13 @@ fn met(rows: &mut crate::unread::Unread, schema: &datafusion::arrow::datatypes::
                 let values = in_type_of(&cell.of, values)?;
                 let mut any = BooleanBuffer::new_unset(rows.rows);
                 for v in (0..values.len()).filter(|v| values.is_valid(*v)) {
-                    any = &any | &cell.equal(&values.slice(v, 1))?;
+                    any = &any | &cell.compares(Operator::Eq, &values.slice(v, 1))?;
                 }
                 any
             }
+            // (a file of before the column's type was changed holds it as it was: a value that type can't hold is compared all the same)
+            Check::Than(_, op, value) if cell.of == *value.data_type() => cell.compares(*op, value)?,
+            Check::Than(_, op, value) => crate::unread::Cell::from(cast(&cell.read(None)?, value.data_type())?).compares(*op, value)?,
         };
         met = &met & &is;
     }
@@ -1192,8 +1216,9 @@ fn compared(meta: &TableMeta, c: &str) -> bool {
 
 /// What `filter` asks of the relation called `from` (`column`): `<key> = <value> [AND …]`, each of `meta`'s key columns once, in the
 /// spellings applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`), or any of a list of values (`id IN (5, 6)`,
-/// `id = ANY($1)`); and of its other columns that they hold no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
-/// `NOT archived`). None: any other condition.
+/// `id = ANY($1)`); and of any column that it holds no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
+/// `NOT archived`), another than it names (`state <> 'closed'`), or a whole number less or greater (`stock >= 1`, `id BETWEEN 5 AND 9`).
+/// None: any other condition.
 fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
     let (mut key, rest, made) = conditions(meta, from, filter)?;
     Some(Asked { key: meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?, rest, made })
@@ -1201,7 +1226,7 @@ fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpars
 
 /// What a point's condition asks (`point_of`): the key's values, when it names every key column; else what it asks by another
 /// column. Then the key columns it names are compared as the rest are (`compared`), and at least one of the rest must hold
-/// a value (`Asks::Any`): a condition that is only NULL tests is SQL's. None when SQL answers it.
+/// a value (`Asks::Any`): a condition that is only NULL tests or comparisons is SQL's. None when SQL answers it.
 fn point_asked(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
     let (mut key, mut rest, made) = conditions(meta, from, filter)?;
     if meta.key.iter().all(|k| key.contains_key(k)) {
@@ -1253,6 +1278,18 @@ fn conditions(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpa
                 (Expr::Value(l), Expr::Value(r)) if l.value == r.value && matches!(l.value, Value::Number(..)) => continue, // (`1=1`)
                 (c, v) => (c, std::slice::from_ref(v), false),
             },
+            Expr::BinaryOp { left, op, right } => {
+                rest.push(than(meta, held(left)?, op, right)?);
+                made |= !matches!(right.as_ref(), Expr::Value(_));
+                continue;
+            }
+            Expr::Between { expr, negated: false, low, high } => {
+                for (op, v) in [(BinaryOperator::GtEq, low), (BinaryOperator::LtEq, high)] {
+                    rest.push(than(meta, held(expr)?, &op, v)?);
+                    made |= !matches!(v.as_ref(), Expr::Value(_));
+                }
+                continue;
+            }
             Expr::InList { expr, list, negated: false } => (expr.as_ref(), list.as_slice(), false),
             Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left.as_ref(), std::slice::from_ref(right.as_ref()), true),
             _ => return None,
@@ -1271,6 +1308,22 @@ fn conditions(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlpa
         }
     }
     Some((key, rest, made))
+}
+
+/// What `c <op> v` asks of column `c`: that it is another than `v`, where the two are compared as `=` compares them (`compared`), or a
+/// whole number less or greater. None: any other comparison, and a column whose order is SQL's to tell (a text's, a time's).
+fn than(meta: &TableMeta, c: String, op: &datafusion::sql::sqlparser::ast::BinaryOperator, v: &datafusion::sql::sqlparser::ast::Expr) -> Option<(String, Asks)> {
+    use datafusion::sql::sqlparser::ast::BinaryOperator as B;
+    let (op, told) = match op {
+        B::NotEq => (Operator::NotEq, compared(meta, &c)),
+        B::Lt => (Operator::Lt, whole(meta, &c)),
+        B::LtEq => (Operator::LtEq, whole(meta, &c)),
+        B::Gt => (Operator::Gt, whole(meta, &c)),
+        B::GtEq => (Operator::GtEq, whole(meta, &c)),
+        _ => return None,
+    };
+    let said = told.then(|| value(meta, &c, v, false))??;
+    Some((c, Asks::Than(op, said)))
 }
 
 /// What a schema kept with a plan holds, as the node's line counts it.
@@ -2631,17 +2684,20 @@ mod tests {
         // (several keys, each once and in their order; and what else a row is to meet, by column)
         let keys = |cond: &str| sought_by(&meta, || asked_where(&meta, "s.t", cond)).map(|s| s.keys.iter().map(|k| k.text.join("/")).collect::<Vec<_>>().join(" "));
         assert_eq!(keys("b IN ('y', 'x') AND a IN (2, 1, 2)").as_deref(), Some("1/x 1/y 2/x 2/y"));
+        let shown = |values: &ArrayRef| (0..values.len()).map(|i| datafusion::arrow::util::display::array_value_to_string(values, i).unwrap()).collect::<Vec<_>>().join("|");
         let checks = |cond: &str| {
             let checks = sought_by(&meta, || asked_where(&meta, "s.t", &format!("a = 1 AND {cond} AND b = 'x'")))?.checks;
             Some(checks.iter().map(|c| match c {
                 Check::Null(c, none) => format!("{c} {none}"),
-                Check::Any(c, values) => format!("{c} {}", (0..values.len()).map(|i| datafusion::arrow::util::display::array_value_to_string(values, i).unwrap()).collect::<Vec<_>>().join("|")),
+                Check::Any(c, values) => format!("{c} {}", shown(values)),
+                Check::Than(c, op, value) => format!("{c} {op} {}", shown(value)),
             }).collect::<Vec<_>>().join(", "))
         };
-        for (cond, asks) in [("v = 3", "v 3"), ("t.v IN (3, '4')", "v 3|4"), ("v IS NULL", "v true"), ("(\"t\".\"u\" IS NOT NULL)", "u false"), ("u = 'O''Brien' AND v = -1", "v -1, u O'Brien"), ("a IS NOT NULL", "a false")] {
+        for (cond, asks) in [("v = 3", "v 3"), ("t.v IN (3, '4')", "v 3|4"), ("v IS NULL", "v true"), ("(\"t\".\"u\" IS NOT NULL)", "u false"), ("u = 'O''Brien' AND v = -1", "v -1, u O'Brien"), ("a IS NOT NULL", "a false"),
+            ("v > 3", "v > 3"), ("v <> 3", "v != 3"), ("t.v <= -3 AND v >= CAST('-9' AS INT)", "v >= -9, v <= -3"), ("(v BETWEEN 3 AND 5)", "v >= 3, v <= 5"), ("u != 'O''Brien'", "u != O'Brien"), ("a < 9", "a < 9")] {
             assert_eq!(checks(cond).as_deref(), Some(asks), "{cond}");
         }
-        for sqls in ["v > 3", "v <> 3", "v = u", "v = NULL", "v = 1.5", "v = 'x'", "v NOT IN (1)", "u = 5", "v", "NOT v", "w IS NULL", "x.v = 3", "(v = 3 OR v IS NULL)", "v IS NOT DISTINCT FROM 3", "_version = 3"] {
+        for sqls in ["v > 1.5", "v < 99999999999999999999", "u > 'a'", "v > u", "v <> NULL", "v NOT BETWEEN 3 AND 5", "3 < v", "v = u", "v = NULL", "v = 1.5", "v = 'x'", "v NOT IN (1)", "u = 5", "v", "NOT v", "w IS NULL", "x.v = 3", "(v = 3 OR v IS NULL)", "v IS NOT DISTINCT FROM 3", "_version = 3"] {
             assert_eq!(checks(sqls), None, "SQL's to answer: {sqls}");
         }
         let flag = { let mut entry = TableMeta::with_columns(vec![("f".into(), "Boolean".into())]); entry.key = vec!["f".into()]; entry };

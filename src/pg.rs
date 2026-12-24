@@ -1387,7 +1387,7 @@ impl Backend {
                 let answer = crate::statement::query(&self.app, &one, &crate::statement::How::NONE, false, scope, crate::answer::Takes::Rows).await?;
                 Ok((crate::statement::whole(answer).await?.rows, one.text))
             }
-            None => Ok((crate::app::answering(self.app.query(sql, None, scope)).await?, sql.to_string())),
+            None => Ok((crate::app::answering(crate::headings::written(sql), self.app.query(sql, None, scope)).await?, sql.to_string())),
         }
     }
 

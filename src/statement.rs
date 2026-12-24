@@ -1062,7 +1062,10 @@ async fn describe_in(app: &App, sql: &str, given: Option<&HashMap<String, serde_
         None => {}
     }
     Ok(match plain_of(app, &read, scope).await? {
-        Some((_, one)) => Described::Rows(crate::with_writes::planned(app, &one.text, scope).await?),
+        Some((_, one)) => {
+            let schema = crate::with_writes::planned(app, &one.text, scope).await?;
+            Described::Rows(match one.headings() { Some(h) => h.of_schema(schema), None => schema }) // (headed as its run's rows are)
+        }
         None => Described::Runs,
     })
 }
@@ -1205,7 +1208,9 @@ async fn query_bound(app: &App, front: &crate::front::Expanded, params: &crate::
         return Ok(run_once(app, how, front, params, files, scope, takes).await?.1);
     };
     // (a user granted some tables: kept under what it may read, `Scope::key`, so an answer made under other grants is never its)
-    let key = format!("{kept}|{}|{}|{}|{values}{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
+    // (and under its headings where the front wrote its text: `Headings::key`)
+    let headed = front.headings.as_ref().map(|h| h.key()).unwrap_or_default();
+    let key = format!("{kept}|{}|{}|{}|{values}{headed}{one}", how.spread.unwrap_or(""), if files { "owner" } else { "" }, scope.key());
     let stale = how.stale.filter(|_| how.after.is_none()); // (read-your-writes wins)
     Ok(match app.remembered(key, one, version, stale, scope, || run_once(app, how, front, params, files, scope, takes)).await? {
         Kept::Bytes(kept) => Some(takes.kept(kept)?),
@@ -1248,7 +1253,7 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
         // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
         // EXPLAIN's is collected)
         let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);
-        crate::app::answering(async {
+        crate::app::answering(front.headings(), async {
             match files {
                 true => {
                     // (a file here: this node only; planned from its tree, rewritten as `query_front` rewrites it, but with
@@ -1938,7 +1943,7 @@ pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights:
 /// moves without a commit (the clock, the session's temporary tables or settings, whoever asks), or one cut or too big to keep.
 pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
     let run = || async {
-        let batches = crate::app::answering(app.query(sql, None, scope)).await?;
+        let batches = crate::app::answering(crate::headings::written(sql), app.query(sql, None, scope)).await?;
         let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
         let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, scope, rows))?;
         let keep = (cut.is_empty() && !big(&batches)).then(|| rows.clone());

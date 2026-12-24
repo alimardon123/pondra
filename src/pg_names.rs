@@ -4,9 +4,11 @@
 //! way (`count(*)`, `Int64(1)`), and a SELECT may name two columns alike on Postgres (`SELECT c.oid, c.* …`),
 //! where DataFusion needs `oid_1`. So the Postgres port names each column as Postgres does, from the
 //! statement as written, and sends that name. Only the names change: nothing is planned or answered
-//! differently, and HTTP, Flight and MCP keep DataFusion's names. Where the names can't be read the same
+//! differently, and HTTP, Flight and MCP head a column with no name as it was written (`headings.rs`). Where the names can't be read the same
 //! way as the columns (a `*` inside a scalar subquery, a list that doesn't fit the schema), the answer
 //! keeps DataFusion's names.
+
+use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::sql::sqlparser::ast::{self, AccessExpr, Expr, ObjectName, Query, SelectItem, SetExpr, Statement, TrimWhereField};
@@ -22,6 +24,8 @@ pub const KEY: &str = "pg_name";
 pub enum Item {
     Named(String),
     Spread,
+    /// An `unnest`: a list's by its name, a struct's as the schema names its fields (`headings::Width`).
+    Unnest,
 }
 
 /// The items of a query's SELECT list, or of a write's RETURNING. A query's are its leftmost SELECT's, as
@@ -29,7 +33,7 @@ pub enum Item {
 /// included: DataFusion's `column1`… are Postgres's own names.
 pub fn of(stmt: &Statement) -> Option<Vec<Item>> {
     match stmt {
-        Statement::Query(q) => body(&q.body),
+        Statement::Query(q) => query(q),
         Statement::Insert(i) => list(i.returning.as_deref()?),
         Statement::Update(u) => list(u.returning.as_deref()?),
         Statement::Delete(d) => list(d.returning.as_deref()?),
@@ -37,10 +41,13 @@ pub fn of(stmt: &Statement) -> Option<Vec<Item>> {
     }
 }
 
+/// (None before a pipe, `|> SELECT …`: its columns may be others)
+fn query(q: &Query) -> Option<Vec<Item>> { if q.pipe_operators.is_empty() { body(&q.body) } else { None } }
+
 fn body(s: &SetExpr) -> Option<Vec<Item>> {
     match s {
         SetExpr::Select(s) => list(&s.projection),
-        SetExpr::Query(q) => body(&q.body),
+        SetExpr::Query(q) => query(q),
         SetExpr::SetOperation { left, .. } => body(left),
         SetExpr::Table(_) => Some(vec![Item::Spread]),
         _ => None,
@@ -50,6 +57,7 @@ fn body(s: &SetExpr) -> Option<Vec<Item>> {
 fn list(items: &[SelectItem]) -> Option<Vec<Item>> {
     items.iter().map(|i| match i {
         SelectItem::UnnamedExpr(e) if is_columns(e) => Some(Item::Spread),
+        SelectItem::UnnamedExpr(e) if crate::headings::unnests(e) => Some(Item::Unnest),
         SelectItem::UnnamedExpr(e) => item(colname(e)),
         SelectItem::ExprWithAlias { alias, .. } => Some(Item::Named(ident(alias))),
         SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => Some(Item::Spread),
@@ -67,7 +75,7 @@ fn is_columns(e: &Expr) -> bool { matches!(e, Expr::Function(f) if last(&f.name)
 pub const NAMELESS: &str = "?column?";
 
 /// The name of a SELECT item without an alias: Postgres's, `NAMELESS` when it has none.
-fn colname(e: &Expr) -> String {
+pub(crate) fn colname(e: &Expr) -> String {
     match figure(e) {
         (name, strength) if strength > 0 => name,
         _ => NAMELESS.into(),
@@ -201,35 +209,20 @@ fn last(n: &ObjectName) -> String { n.0.last().and_then(|p| p.as_ident()).map(id
 
 /// The names of `schema`'s columns by place, as Postgres names them. A `Named` item is one column with its
 /// own name. The columns a `Spread` covers keep the schema's names, since a table's columns are never
-/// renamed (DataFusion's `oid_1` is only ever on an item the query wrote). A `Spread` covers the columns
-/// the `Named` items leave. None when the places can't be known: a count that doesn't fit, or two runs of
-/// `Spread`s with a `Named` item between them.
+/// renamed (DataFusion's `oid_1` is only ever on an item the query wrote). None when the places can't be known (`headings::places`).
 pub fn named(schema: &Schema, items: &[Item]) -> Option<Vec<String>> {
-    let fields = schema.fields();
-    let fixed = items.iter().filter(|i| matches!(i, Item::Named(_))).count();
-    // (a run of spreads starts at a spread that is first or follows a named item)
-    let runs = items.windows(2).filter(|w| matches!(w, [Item::Named(_), Item::Spread])).count() + usize::from(matches!(items.first(), Some(Item::Spread)));
-    if runs > 1 {
-        return None;
-    }
-    let width = fields.len().checked_sub(fixed)?;
-    if runs == 0 && width != 0 {
-        return None;
-    }
-    let mut out: Vec<String> = vec![];
-    let mut spread_done = false;
-    for it in items {
-        match it {
-            Item::Named(name) => out.push(name.clone()),
-            Item::Spread if !spread_done => {
-                spread_done = true;
-                let at = out.len(); // (the named items before the run are one column each)
-                out.extend(fields[at..at + width].iter().map(|f| f.name().clone()));
-            }
-            Item::Spread => {}
-        }
-    }
-    Some(out)
+    use crate::headings::Width;
+    let widths: Vec<Width> = items.iter().map(|i| match i {
+        Item::Named(_) => Width::One,
+        Item::Spread => Width::Any,
+        Item::Unnest => Width::Unnest,
+    }).collect();
+    let name = |(f, place): (&Arc<Field>, Option<usize>)| match place.map(|i| &items[i]) {
+        Some(Item::Named(name)) => name.clone(),
+        Some(Item::Unnest) => "unnest".into(),
+        _ => f.name().clone(),
+    };
+    Some(schema.fields().iter().zip(crate::headings::places(schema, &widths)?).map(name).collect())
 }
 
 /// The name a column is sent under: its Postgres name when `pg_types::typed` gave it one, else its own.

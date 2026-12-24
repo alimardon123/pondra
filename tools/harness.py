@@ -6220,6 +6220,10 @@ def described():
         "sum beside distinct": "SELECT count(DISTINCT l_orderkey) AS n, sum(l_extendedprice) AS s, sum(l_quantity) AS qty FROM lineitem",
         "grouped": "SELECT l_returnflag, count(DISTINCT l_suppkey) AS n, sum(l_tax) AS t, round(avg(l_quantity), 1) AS q FROM lineitem GROUP BY l_returnflag",
         "no rows": "SELECT round(sum(l_extendedprice) / sum(l_quantity), 2) AS r FROM lineitem WHERE l_orderkey < 0 GROUP BY l_suppkey",
+        # (headed as written, `src/headings.rs`: as sent, rewritten by the front, and with no rows)
+        "no names": "SELECT count(*), sum(l_quantity) / 2, 1 + 1, l_returnflag FROM lineitem GROUP BY l_returnflag",
+        "no names, rewritten": "SELECT nvl(l_tax, 0), l_quantity::double * 2 FROM lineitem",
+        "no names, no rows": "SELECT sum(l_quantity) * 2 FROM lineitem WHERE l_orderkey < 0 GROUP BY l_suppkey",
     })
     bad = {}
     try:
@@ -6277,7 +6281,7 @@ def described():
         node.kill()
     if bad:
         print("described otherwise than sent:", json.dumps(bad, indent=1, default=str), file=sys.stderr)
-    checks = {f"a query is described as it's sent: TPC-H's {len(queries) - 4} and four decimal shapes, over Flight, ADBC and Postgres, "
+    checks = {f"a query is described as it's sent: TPC-H's {len(queries) - 7}, four decimal shapes and three with no names, over Flight, ADBC and Postgres, "
               "and a plain EXPLAIN over Postgres in Postgres's text shape (Flight's in ours)": not bad}
     print(json.dumps({"described": checks}))
     return all(checks.values())
@@ -8854,9 +8858,9 @@ def names():
     apart = [cols("SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM t WHERE id > 1)"), cols("SELECT max(id), (SELECT max(id) FROM t) FROM t"),
              cols("SELECT id + 1, id + 1, id + 1 FROM t"), cols("SELECT (SELECT max(id) FROM t), (SELECT min(id) FROM t)"),
              cols("SELECT id * 2, id::DOUBLE * 2, CAST(id AS DOUBLE) * 2 FROM t"), cols("SELECT NULL, NULL, count(*), count(*) FROM t")]
-    checks["two subqueries of one column's name, max(id) beside (SELECT max(id) FROM t), id + 1 thrice and id * 2 beside id::DOUBLE * 2 run, named as written (DuckDB); subqueries apart keep theirs; NULL and count(*) twice, which DataFusion names as written, run too"] = \
-        apart == [["(SELECT count(*) FROM t)", "(SELECT count(*) FROM t WHERE id > 1)"], ["max(t.id)", "(SELECT max(id) FROM t)"],
-                  ["t.id + Int64(1)", "id + 1", "id + 1_1"], ["max(t.id)", "min(t.id)"], ["t.id * Int64(2)", "id::DOUBLE * 2", "CAST(id AS DOUBLE) * 2"],
+    checks["two subqueries of one column's name, max(id) beside (SELECT max(id) FROM t), id + 1 thrice and id * 2 beside id::DOUBLE * 2 run, each named as written (DuckDB); NULL and count(*) twice run too"] = \
+        apart == [["(SELECT count(*) FROM t)", "(SELECT count(*) FROM t WHERE id > 1)"], ["max(id)", "(SELECT max(id) FROM t)"],
+                  ["id + 1", "id + 1_1", "id + 1_2"], ["(SELECT max(id) FROM t)", "(SELECT min(id) FROM t)"], ["id * 2", "id::DOUBLE * 2", "CAST(id AS DOUBLE) * 2"],
                   ["NULL", "NULL_1", "count(*)", "count(*)_1"]]
     # aggregates that differ only by a cast: DataFusion names both sum(t.id), and refused the query
     alone = lambda q: [list(r.values()) for r in db.sql(q).rows()]
@@ -8868,7 +8872,7 @@ def names():
     grouped = alone("SELECT id % 3 AS g, sum(id), sum(id::DOUBLE) FROM t GROUP BY 1 HAVING sum(id::DOUBLE) > 0 ORDER BY sum(id::DOUBLE) DESC")
     window = alone("SELECT sum(id) OVER (), sum(id::DOUBLE) OVER () FROM t LIMIT 1")
     checks["aggregates that differ only by a cast (sum(id) and sum(id::DOUBLE); min(x), min(x::INT) and max(x::INT); three count(DISTINCT …); round(sum(…)) twice) each answer as alone, in HAVING, ORDER BY and a window too, named as written"] = \
-        together == each and cols(f"SELECT {', '.join(sets[0])} FROM t") == ["sum(t.id)", "sum(id::DOUBLE)"] and having == (["sum(id::DOUBLE)"], [[500500.0]]) \
+        together == each and cols(f"SELECT {', '.join(sets[0])} FROM t") == ["sum(id)", "sum(id::DOUBLE)"] and having == (["sum(id::DOUBLE)"], [[500500.0]]) \
         and grouped == [[1, 167167, 167167.0], [0, 166833, 166833.0], [2, 166500, 166500.0]] and window == [[500500, 500500.0]]
     # each fallback equals its standard name
     sql_pairs = {"read_parquet": ["parquet_scan"], "read_csv": ["read_csv_auto"], "read_json": ["read_json_auto", "read_ndjson"], "read_delta": ["delta_scan"], "read_iceberg": ["iceberg_scan"]}
@@ -12118,7 +12122,7 @@ def found():
                            q("SELECT a, c FROM unopt ORDER BY a"),
                            q("SET datafusion.optimizer.max_passes = 0; SELECT arrow_cast('2026-10-12', 'Date32') + 1 AS d, coalesce(NULL, 2) AS n")]
     checks["with datafusion.optimizer.max_passes = 0, an INSERT into a DOUBLE column, UPDATE … FROM, arrow_cast and coalesce answer"] = \
-        seen["unoptimized"] == ["", [{"a": 1, "c": 2.0}, {"a": 2, "c": 1e20}], [{"Int64(1)": 1}], [{"a": 1, "c": 3.5}, {"a": 2, "c": 1e20}],
+        seen["unoptimized"] == ["", [{"a": 1, "c": 2.0}, {"a": 2, "c": 1e20}], [{"1": 1}], [{"a": 1, "c": 3.5}, {"a": 2, "c": 1e20}],
                                 [{"d": "2026-10-13", "n": 2}]]
     # A producer's batches count from seq=1: seq 0 would be taken for one already written.
     q("CREATE TABLE ev (user VARCHAR, n BIGINT)")
@@ -25511,8 +25515,8 @@ def colnames():
     a CASE takes its ELSE's name, `c.oid, c.*` over pg_catalog.pg_collation names two columns `oid`, and an UPDATE's
     RETURNING names its items as a SELECT does. psycopg sees those names three ways: a plain execute (the extended
     protocol), the same statement prepared and run twice, and the simple protocol (`pgconn.exec_`, then each column's
-    `fname`). The rows are unchanged: the same values HTTP answers for the same statements. HTTP keeps DataFusion's
-    names (`count(*)`, `a` and `a_1`, `Int64(1)`), so the change is the Postgres port's alone."""
+    `fname`). The rows are unchanged: the same values HTTP answers for the same statements. HTTP names
+    them as they were written (`count(*)`, `a` and `a_1`, `1`: `src/headings.rs`), so these names are the Postgres port's alone."""
     import psycopg
     lake = new_lake()
     port, pg = A.port + 1, A.port + 10
@@ -25617,14 +25621,50 @@ def colnames():
         check(f"rows: the Postgres port's answers to {len(SAME_ROWS)} statements are HTTP's, value for value", rows_same)
 
         def http_names():
-            """HTTP keeps DataFusion's names for the same statements: count(*), a and a_1, Int64(1)."""
-            got = {s: list(q(s)[0].keys()) for s in ("SELECT count(*) FROM t", "SELECT a, a FROM t", "SELECT 1")}
-            want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["Int64(1)"]}
+            """HTTP heads the same columns as they were written, a second of one name apart (its rows are keyed by them)."""
+            want = {"SELECT count(*) FROM t": ["count(*)"], "SELECT a, a FROM t": ["a", "a_1"], "SELECT 1": ["1"], "SELECT 1, 1": ["1", "1_1"],
+                    "SELECT a + b, sum(a) FROM t GROUP BY 1": ["a + b", "sum(a)"], "SELECT CASE WHEN a > 1 THEN b ELSE x END FROM t": ["CASE WHEN a > 1 THEN b ELSE x END"],
+                    "SELECT 'x' || c, arr[1] IS NULL, a::text FROM t": ["'x' || c", "arr[1] IS NULL", "a"], "SELECT 2 AS two, 1 + 1": ["two", "1 + 1"],
+                    # (a struct's unnest is its fields, a list's a column; a pipe's columns are its own)
+                    "SELECT unnest({'f': 7, 'g': 8}), 1 + 1, 2 AS z": ["f", "g", "1 + 1", "z"], "SELECT unnest([5]), 1 + 1, *  FROM (SELECT 3 AS k)": ["unnest([5])", "1 + 1", "k"],
+                    "SELECT 1 + 1, 2 AS b |> SELECT b, 7 AS y": ["b", "y"]}
+            got = {s: list(q(s)[0].keys()) for s in want}
             if got != want:
                 info["HTTP names that differ"] = {"want": want, "got": got}
             return got == want
 
-        check("HTTP keeps DataFusion's names: count(*), a and a_1, Int64(1) (the change is the Postgres port's alone)", http_names)
+        check("HTTP heads a column with no name as it was written: count(*), 1, a + b, arr[1] IS NULL; a and a_1 for a column twice", http_names)
+
+        def made_names():
+            """A table and a view made of a query have the names its door heads the query with (Postgres 16 refuses the second `?column?`)."""
+            query = "SELECT a, count(*), sum(b), 1 + 1, a + 1 FROM t GROUP BY a"
+            with psycopg.connect(url, autocommit=True) as conn:
+                conn.execute(f"CREATE TABLE made_pg AS {query}")
+                conn.execute(f"CREATE VIEW made_pg_view AS {query}")
+            q(f"CREATE TABLE made_http AS {query}")
+            q(f"CREATE VIEW made_http_view AS {query}")
+            written, postgres = ["a", "count(*)", "sum(b)", "1 + 1", "a + 1"], ["a", "count", "sum", "?column?", "?column?_1"]
+            want = {"made_http": written, "made_http_view": written, "made_pg": postgres, "made_pg_view": postgres}
+            # (a view's text makes it again at any door: one that Postgres's names are in says them)
+            shown = {t: q(f"SHOW CREATE VIEW {t}")[0]["definition"] for t in ("made_http_view", "made_pg_view")}
+            again = q(shown["made_pg_view"].replace("made_pg_view", "made_again")) and list(q("SELECT * FROM made_again")[0].keys()) == postgres
+            got = {t: list(q(f"SELECT * FROM {t}")[0].keys()) for t in want}
+            if not again or " AS " in shown["made_http_view"].split("\n", 1)[1]:
+                info["a view's text"] = shown
+                return False
+            # (DESCRIBE and SUMMARIZE name a query's columns the same; a view asked again at the other door is the one there is)
+            told = [[r["column_name"] for r in q(f"{word} SELECT a + 1, sum(b) FROM t GROUP BY a")] for word in ("DESCRIBE", "SUMMARIZE")]
+            q("CREATE TABLE made_rows AS SELECT 1 AS k, 2 AS v")
+            kept = "CREATE MATERIALIZED VIEW made_kept AS SELECT k, sum(v), 1 + 1 FROM made_rows GROUP BY k"
+            q(kept)
+            with psycopg.connect(url, autocommit=True) as conn:
+                conn.execute(kept)
+            if got != want or told != [["a + 1", "sum(b)"]] * 2:
+                info["made names that differ"] = {"want": want, "got": got, "described": told}
+                return False
+            return True
+
+        check("a table's and a view's columns made of a query are headed as the query is: sum(b) and 1 + 1 over HTTP, sum and ?column? over Postgres", made_names)
     finally:
         if node is not None:
             node.kill()

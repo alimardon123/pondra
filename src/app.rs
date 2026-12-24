@@ -159,13 +159,14 @@ impl App {
 tokio::task_local! {
     /// The query turn of the statement this task runs (`App::query_listed`).
     static TURN: Turn;
-    /// Set around the query whose answer a door sends back (`answering`).
-    static ANSWERING: ();
+    /// Set around the query whose answer a door sends back (`answering`), with what its columns are headed by there.
+    static ANSWERING: Option<Arc<crate::headings::Headings>>;
 }
 
 /// `f`, a door's query whose rows it sends back: the one answer `MAX_ROWS` cuts (`App::run_query`). Any other query, one a
 /// write, a script's loop, a variable or a procedure reads, runs whole, wherever it runs (11-20 audit H1).
-pub async fn answering<F: std::future::Future>(f: F) -> F::Output { ANSWERING.scope((), f).await }
+/// Its columns go out under `headings`.
+pub async fn answering<F: std::future::Future>(headings: Option<Arc<crate::headings::Headings>>, f: F) -> F::Output { ANSWERING.scope(headings, f).await }
 
 /// A door's answer under `MAX_ROWS n` (`cap`): its first n rows, and when it had more, its batches saying so and the cut
 /// said at every door (`answer::cut`, `answer::cut_said`), and true. The one cut: a query's (`App::run_query`), a write's
@@ -504,7 +505,9 @@ impl App {
         let top = top && !explained; // (an explained query's operators' rows are kept whole)
         // (`MAX_ROWS`: the door's answer, at most this many rows, collected whole so its door can say it was cut before its
         // first byte. Only a door's answer (`answering`): never a query inside another one, nor one a write or a script reads)
-        let cap = scope.max_rows().filter(|_| top && ANSWERING.try_with(|_| ()).is_ok());
+        let answering = ANSWERING.try_with(|headings| headings.clone()).ok().filter(|_| top);
+        let cap = scope.max_rows().filter(|_| answering.is_some());
+        let headings = &answering.flatten().filter(|_| !explained);
         // (on the heap where it is made: the request scope and the planning that wrap it, and every caller's future, move
         // a pointer, not this future, which is big and which they copied four times a statement)
         let run = Box::pin(async {
@@ -574,7 +577,10 @@ impl App {
                     datafusion::logical_expr::LogicalPlan::Analyze(a) if tokio::runtime::Handle::try_current().is_err() => {
                         crate::engine::analyzed(&plan, task, a.analyze_level).await?
                     }
-                    _ if top && cap.is_none() => crate::query::collect_or_send(plan.clone(), task).await?,
+                    _ if top && cap.is_none() => {
+                        let headed = headings.as_ref().map_or_else(|| plan.clone(), |h| h.over(plan.clone()));
+                        crate::query::collect_or_send(headed, task).await?
+                    }
                     _ => crate::query::collect(plan.clone(), task).await?,
                 };
                 crate::query::mark("run to the end");
@@ -619,6 +625,10 @@ impl App {
                 // (a cut answer is always collected, never streamed (`top && cap.is_none()` above), so its first batch carries
                 // the cut mark before its first byte. If MAX_ROWS ever streams, the mark moves to its End's status)
                 debug_assert!(cap.is_none() || handed.is_none(), "a cut answer handed over in pieces");
+                let batches = match headings {
+                    Some(h) => h.on(batches),
+                    None => batches,
+                };
                 let (batches, _) = cut(batches, cap)?;
                 Ok(batches.into_iter().map(crate::answer::compact).collect()) // (an answer kept or sent holds only its own strings)
             }
