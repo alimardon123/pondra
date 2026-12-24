@@ -3824,6 +3824,8 @@ async fn frame_rows(node: &crate::node_state::NodeState, df: DataFrame) -> Resul
 /// greatest value, when it holds no NULL and is of a type files keep ranges of (not a float).
 pub(crate) struct Touched {
     plan: LogicalPlan,
+    /// How many there are.
+    keys: usize,
     ranges: Vec<Option<(ScalarValue, ScalarValue)>>,
     /// With its windows' frames, the span of its keys' rows a run reads and works out (`Span`, G1e).
     span: Option<Span>,
@@ -3831,13 +3833,28 @@ pub(crate) struct Touched {
     rows: Option<Vec<u64>>,
 }
 
+impl Touched {
+    /// Are they so few of `table`'s rows, and its rows so wide beside `keys`, that a read finds them by their keys first, and unpacks
+    /// their other columns then? Each lies in a page of its own, so most pages are left as they are. (Of 10 M rows with 100 letters
+    /// each, one is read for 60 ms of CPU so, where unpacking all takes 1,100; 66 for 240; 1,000 for as much as all. One number
+    /// beside the key is unpacked as soon as asked.)
+    pub(crate) fn few_of(&self, table: &TableMeta, keys: &[String]) -> Result<bool> {
+        const APART: u64 = 20_000;
+        const WIDE: usize = 24; // (bytes a row, unpacked; a text counts as four numbers)
+        let rows: u64 = table.files.iter().map(|f| f.rows).sum();
+        let wide = || anyhow::Ok(table.schema()?.fields().iter().filter(|f| !keys.contains(f.name())).map(|f| f.data_type().primitive_width().unwrap_or(32)).sum::<usize>() >= WIDE);
+        Ok(self.keys as u64 * APART <= rows && wide()?)
+    }
+}
+
 /// The touched keys as a table to join with: one batch of their own (a `DISTINCT`'s batches are
 /// slices that each count the whole of what it held).
 pub(crate) fn scan(rows: Vec<RecordBatch>) -> Result<Touched> {
     let rows = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
     let ranges = rows.columns().iter().map(|c| prunes(c).then(|| crate::sketch::min_max(std::slice::from_ref(c))).flatten()).collect();
+    let keys = rows.num_rows();
     let t = datafusion::datasource::MemTable::try_new(rows.schema(), vec![vec![rows]])?;
-    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, ranges, span: None, rows: None })
+    Ok(Touched { plan: LogicalPlanBuilder::scan(TOUCHED, datafusion::datasource::provider_as_source(Arc::new(t)), None)?.build()?, keys, ranges, span: None, rows: None })
 }
 
 /// Do a column's values make a range a scan prunes files by (`Touched::ranges`, `spanned`): no NULL, and an order a file's
@@ -4100,6 +4117,10 @@ pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: 
             plan = cut_to(&plan, &ident(&s.name), &s.out)?; // (G1e: the rows a run of the span works out; the rest stay)
         }
         plan = semi(&plan, &keys.iter().map(|k| ident(k)).collect::<Vec<_>>(), t)?;
+        let few = match lake.cat.meta(&table_key(view)).await? { Some(m) => t.few_of(&m, keys)?, None => false };
+        if few {
+            ctx.state_ref().write().config_mut().options_mut().execution.parquet.pushdown_filters = true; // (their keys first)
+        }
     }
     collected(&lake.node, &ctx, plan).await
 }

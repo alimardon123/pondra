@@ -15471,6 +15471,53 @@ mod tests {
         assert!(flipped.is_empty() && gone.is_empty(), "paths changed (PONDRA_BLESS=1 writes them, once reviewed):\n\n{}\n{}", flipped.join("\n\n"), gone.iter().map(|g| format!("no longer pinned: {}", g.lines().next().unwrap_or_default())).collect::<Vec<_>>().join("\n"));
     }
 
+    /// A view's rows of a few touched keys are found by their keys first (`rerun::Touched::few_of`), and are those a read of the
+    /// whole table finds: in two files, in the log, a deleted one, a NULL key, a key no row has. Not where the keys are more than one
+    /// in 20,000 of its rows, nor where its rows are narrow.
+    #[tokio::test]
+    async fn a_views_few_touched_rows_are_those_of_a_whole_read() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in [
+                "CREATE TABLE wide (k BIGINT, v VARCHAR, w VARCHAR)",
+                "CREATE TABLE narrow (k BIGINT, n BIGINT)",
+                "INSERT INTO wide SELECT CASE WHEN value <> 77 THEN value * 7919 % 100003 END, 'v' || value, md5(value::VARCHAR) || md5((value + 1)::VARCHAR) FROM range(60000)",
+                "INSERT INTO narrow SELECT value * 7919 % 100003, value FROM range(100003)",
+                "CHECKPOINT",
+                "INSERT INTO wide SELECT value * 7919 % 100003, 'v' || value, md5(value::VARCHAR) || md5((value + 1)::VARCHAR) FROM range(60000, 100003)",
+                "DELETE FROM wide WHERE v = 'v5'",
+                "CHECKPOINT",
+                "INSERT INTO wide VALUES (7919, 'again', 'in the log'), (200000, 'new', 'in the log')",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let entry = |t: &'static str| { let lake = app.lake.clone(); async move { lake.cat.meta(&crate::store::table_key(t)).await.unwrap().unwrap() } };
+            let touched = |keys: Vec<Option<i64>>| crate::rerun::scan(vec![RecordBatch::try_from_iter([("__k0", std::sync::Arc::new(Int64Array::from(keys)) as ArrayRef)]).unwrap()]).unwrap();
+            let shown = |b: Vec<RecordBatch>| {
+                let mut lines: Vec<String> = datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string().lines().filter(|l| !l.starts_with('+') && !l.contains("_row_id")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+                lines.sort();
+                lines
+            };
+            let few = |k: Option<i64>| touched(vec![k]);
+            let (wide, narrow, by) = (entry("wide").await, entry("narrow").await, ["k".to_string()]);
+            for (keys, table, is) in [(1, &wide, true), (5, &wide, true), (6, &wide, false), (1, &narrow, false)] {
+                assert_eq!(touched(vec![Some(1); keys]).few_of(table, &by).unwrap(), is, "{keys} keys of {} columns", table.columns().count());
+            }
+            let every = crate::rerun::old_rows(&app.lake, "wide", &by, None, app.lake.visible()).await.unwrap();
+            let every = shown(every);
+            // (v1's key is in the log too; v70000's in the second file; v5 is deleted; v77's key is NULL)
+            for (k, n) in [(Some(7919), 2), (Some(70000 * 7919 % 100003), 1), (Some(5 * 7919), 0), (None, 1), (Some(200000), 1), (Some(-3), 0)] {
+                let found = shown(crate::rerun::old_rows(&app.lake, "wide", &by, Some(&few(k)), app.lake.visible()).await.unwrap());
+                let is = format!("| {} ", k.map(|k| format!("{k} |")).unwrap_or("|".into()));
+                assert_eq!(found, every.iter().filter(|l| l.starts_with(is.trim_end())).cloned().collect::<Vec<_>>(), "{k:?}");
+                assert_eq!(found.len(), n, "{k:?}: {found:?}");
+            }
+        }
+        .await
+    }
+
     /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection
     /// between (`hot::TopFirst`), so the first file sets its bound and the rest are pruned as they open, by the ranges and
     /// the no-NULLs their entries keep: `DESC` puts NULLs first, so its bound is `at IS NULL OR at > b`. Before, going down
