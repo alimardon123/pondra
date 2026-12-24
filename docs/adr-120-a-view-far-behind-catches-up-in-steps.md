@@ -31,7 +31,20 @@ most of the table again each time.
 
 ## Measured
 
-MEASURED
+Nexmark's 20 queries kept as views at once, the events sent as fast as they are taken, on 4 cores and 16 GB, every answer compared with DuckDB's. Before
+is main with #2086 and #2088, after is the same with this.
+
+| | before | after |
+|---|---|---|
+| 60 million events: seconds until every answer is there | 288 | 291 |
+| CPU seconds | 1,063 | 1,077 |
+| Peak memory | 6,406 MB | 6,358 MB |
+| 100 million events: seconds | 690 | 644 |
+| CPU seconds | 2,301 | 2,294 |
+| Peak memory | 10,545 MB | 10,078 MB |
+
+At 100 million, Q18's runs held up to 18 million rows before and made the peak, 86 s for one run, with 836 MB of the queries' memory reserved besides; 257 MB now. What makes the peak after it is Q16's distinct counts
+and memory no query has reserved, which other changes take on. At 60 million its runs were never that far behind, and nothing changes. One run each: a few percent are not told apart.
 
 ## Considered
 
