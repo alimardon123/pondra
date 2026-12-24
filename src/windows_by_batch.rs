@@ -699,7 +699,7 @@ mod tests {
     #[tokio::test]
     async fn aggregates_over_frames() {
         let aggregates = [
-            "sum(i)", "sum(f)", "sum(dec)", "avg(i)", "avg(f)", "avg(dec)", "count(*)", "count(s5)", "min(f)", "max(f)", "max(CAST(f AS REAL))", "max(s40)", "max(i)", "min(i)",
+            "sum(i)", "sum(f)", "sum(dec)", "avg(i)", "avg(f)", "avg(dec)", "count(*)", "count(s5)", "min(f)", "max(f)", "max(CAST(-f AS REAL))", "max(s40)", "max(i)", "min(i)",
             "min(dec)", "max(t)", "sum(i * 1000000000000)", "stddev(i)", "count(DISTINCT i)",
         ];
         let frames = [
