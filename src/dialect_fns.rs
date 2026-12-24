@@ -263,7 +263,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (a NULL map is NULL; a key's value is compared as IS NOT DISTINCT FROM, so a NULL value matches a NULL one)
         ("map_contains_value", 2) => format!("array_has(map_values({}), {})", t[0], t[1]),
         ("map_contains_entry", 3) => format!(
-            "CASE WHEN {0} IS NULL THEN NULL ELSE map_contains({0}, {1}) AND array_element(map_extract({0}, {1}), 1) IS NOT DISTINCT FROM {2} END",
+            "CASE WHEN {0} IS NULL THEN NULL ELSE map_contains({0}, {1}) AND map_extract_value({0}, {1}) IS NOT DISTINCT FROM {2} END",
             t[0], t[1], t[2]
         ),
         // (NULL matches NULL in DECODE, as Snowflake and Oracle have it)
