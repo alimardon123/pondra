@@ -3,8 +3,8 @@
 //! generic dialect: about 0.4M instructions each for a TPC-H query, where a copy of what one parse made is a fifteenth of that.
 //! So a statement's texts are kept with what they parsed to, in its context (`context.rs`), and each look takes its own
 //! copy, to change as it likes. A text's tokens are kept the same way (`text::tokens`).
+use crate::dialect::Generic;
 use datafusion::sql::sqlparser::ast::{self, Expr, Query, Statement};
-use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::Tokenizer;
 use std::ops::ControlFlow;
@@ -43,7 +43,7 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
 }
 
 /// `sql` parsed as `generic` parses it, and kept nowhere: for a text that isn't one the running statement asks for again.
-pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sql, Parser::parse_sql(&GenericDialect {}, sql)?) }
+pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sql, Parser::parse_sql(&Generic, sql)?) }
 
 /// One expression, and one query, read from a text as `once` reads statements.
 pub fn expression(sql: &str) -> Result<Expr, ParserError> { next_expression(&mut part(sql)?) }
@@ -53,9 +53,9 @@ pub fn query(sql: &str) -> Result<Box<Query>, ParserError> { next_query(&mut par
 /// A parser at the start of a function's body or another part of a statement kept as its text: the front's hooks never see it,
 /// so Postgres's `ONLY t` is taken off here.
 pub fn part(sql: &str) -> Result<Parser<'static>, ParserError> {
-    let mut toks = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location()?;
+    let mut toks = Tokenizer::new(&Generic, sql).tokenize_with_location()?;
     crate::dialect::without_only(&mut toks);
-    Ok(Parser::new(&GenericDialect {}).with_tokens_with_locations(toks))
+    Ok(Parser::new(&Generic).with_tokens_with_locations(toks))
 }
 
 /// The expression, or the query, a statement of Pondra's own has next, as `settled` holds one.
@@ -110,7 +110,7 @@ fn made(sql: &str) -> Parsed {
     let parsed = match crate::text::tokens(sql) {
         Some(t) if t.only && crate::dialect::names_only(&t.solid_refs()) => Err(ParserError::ParserError("ONLY before a table".into())),
         Some(t) => Parser::new(&crate::dialect::Generic).with_tokens_with_locations(Arc::try_unwrap(t).map_or_else(|t| t.spanned(), crate::text::Tokens::into_spanned)).parse_statements(),
-        None => Parser::parse_sql(&GenericDialect {}, sql),
+        None => Parser::parse_sql(&Generic, sql),
     }
     .and_then(|s| settled_parse(sql, s));
     if let (Ok(stmts), true) = (&parsed, checked()) {
@@ -137,7 +137,7 @@ fn settled_parse(sql: &str, stmts: Vec<Statement>) -> Result<Vec<Statement>, Par
 pub fn reads_back(s: &Statement) -> bool {
     let printed = s.to_string(); // (the print as it reads back: sqlparser's copy writes it so)
     // (parsed here, not by `generic`: its check would ask this of the print again)
-    match Parser::parse_sql(&GenericDialect {}, &printed).and_then(settled).as_deref() {
+    match Parser::parse_sql(&Generic, &printed).and_then(settled).as_deref() {
         Ok([back]) => back == s || back.to_string() == printed,
         _ => false,
     }
@@ -264,7 +264,7 @@ pub(crate) fn held(sql: &str, stmts: &[Statement]) {
 
 /// That `stmts` is `sql`'s own parse (`held`, `keep`).
 fn holds(sql: &str, stmts: &[Statement]) {
-    let theirs = Parser::parse_sql(&GenericDialect {}, sql).and_then(settled);
+    let theirs = Parser::parse_sql(&Generic, sql).and_then(settled);
     // (a panic: a request's is answered as an error, so a gate's run names the text; neither caller says anything back)
     assert!(theirs.as_deref().is_ok_and(|t| t == stmts), "one parse: a tree kept is not its text's parse, for {sql}\nthe tree: {stmts:?}\nthe text's: {theirs:?}");
 }
@@ -276,6 +276,7 @@ pub fn checked() -> bool { crate::env::front_checked() }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
 
     #[test]
     fn a_text_parses_as_sqlparser_parses_it_again_and_again() {

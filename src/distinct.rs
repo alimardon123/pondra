@@ -398,7 +398,15 @@ fn spell(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         expr_up(e, &mut |e| match e {
             Expr::WindowFunction(mut w) if spellable(&w) && w.params.args[0].to_field(schema.as_ref()).is_ok_and(|(_, f)| crate::outer_rows::loose(&f)) => {
                 let first = w.params.args.remove(0);
-                w.params.args.insert(0, Expr::ScalarFunction(ScalarFunction::new_udf(SPELLING.clone(), vec![first])));
+                // (a count of a JSONB's values goes by its keys, as `count(DISTINCT j)` does: `'2'` and `'2.0'` are one; any other
+                // argument, a JSONB's included, is given its bytes' spelling)
+                let jsonb = matches!(&w.fun, WindowFunctionDefinition::AggregateUDF(u) if u.name() == "count")
+                    && first.to_field(schema.as_ref()).is_ok_and(|(_, f)| crate::jsonb_order::is(&f));
+                let one = match jsonb {
+                    true => crate::sql_order::same_key(first, &schema)?,
+                    false => Expr::ScalarFunction(ScalarFunction::new_udf(SPELLING.clone(), vec![first])),
+                };
+                w.params.args.insert(0, one);
                 Ok(Transformed::yes(Expr::WindowFunction(w)))
             }
             e => Ok(Transformed::no(e)),

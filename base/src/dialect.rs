@@ -322,6 +322,9 @@ macro_rules! generic_methods {
 impl Dialect for Fallback {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
 
+    // (as `Generic`)
+    fn supports_alter_column_type_using(&self) -> bool { true }
+
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         for (name, h) in &self.hooks {
             let Hook::Prefix(read) = h.hook else { continue };
@@ -371,12 +374,15 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`.
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named` and an ALTER COLUMN …
+/// TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
 
 impl Dialect for Generic {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
+
+    fn supports_alter_column_type_using(&self) -> bool { true }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
 
@@ -463,8 +469,13 @@ pub fn only(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserE
     spliced(d, p, edits)
 }
 
-/// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table.
-pub(crate) fn names_only(t: &[&Token]) -> bool { !only_tables(t).is_empty() }
+/// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table, or a BETWEEN that an unquoted
+/// SYMMETRIC or ASYMMETRIC follows: GenericDialect reads that word as a name (`SYMMETRIC -3` is a column less 3), so the
+/// fallback dialect's hook reads the BETWEEN (`friendly`'s `between`).
+pub(crate) fn names_only(t: &[&Token]) -> bool {
+    !only_tables(t).is_empty()
+        || t.windows(2).any(|w| matches!(w, [Token::Word(a), Token::Word(b)] if a.keyword == Keyword::BETWEEN && b.quote_style.is_none() && matches!(b.keyword, Keyword::SYMMETRIC | Keyword::ASYMMETRIC)))
+}
 
 /// A text's tokens without its ONLYs before a table: for a text read with no hook (`parsed::query`, a session's own dialect).
 pub fn without_only(toks: &mut Vec<TokenWithSpan>) {

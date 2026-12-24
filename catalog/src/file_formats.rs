@@ -98,12 +98,7 @@ pub trait BlockIndex: Send + Sync {
     /// Block `b`'s columns `columns`, its rows in `pages` (`(first_row, rows)`, in order, none overlapping), in one batch.
     /// Without a way to read only those: the columns read whole, and the rows taken from them.
     fn read_column_rows<'a>(&'a self, file: &'a Stored, b: usize, columns: &'a [&'a str], pages: &'a [(usize, usize)]) -> BoxFuture<'a, Result<RecordBatch>> {
-        Box::pin(async move {
-            let block = self.read_columns(file, b, columns).await?;
-            let n = block.num_rows();
-            let parts: Vec<RecordBatch> = pages.iter().map(|&(from, rows)| block.slice(from.min(n), rows.min(n.saturating_sub(from)))).collect();
-            Ok(datafusion::arrow::compute::concat_batches(&block.schema(), &parts)?)
-        })
+        Box::pin(async move { taken(&self.read_columns(file, b, columns).await?, pages) })
     }
     /// Loads what `pages_holding` and `read_column_rows` read (Parquet: the page index), once. Without one: nothing to load.
     fn load_pages<'a>(&'a self, _file: &'a Stored) -> BoxFuture<'a, Result<()>> { Box::pin(async { Ok(()) }) }
@@ -111,14 +106,19 @@ pub trait BlockIndex: Send + Sync {
     fn pages_loaded(&self) -> bool { true }
     /// The bytes its index holds in memory (`serve::Groups` charges them).
     fn bytes(&self) -> usize { 0 }
-    /// Block `b`'s rows from place `from`, `n` of them (fewer at its end), every column: where the format can, only what
-    /// holds them (Parquet: their pages). Without a way to: the block read whole, and the rows taken from it.
-    fn read_rows<'a>(&'a self, file: &'a Stored, b: usize, from: usize, n: usize) -> BoxFuture<'a, Result<RecordBatch>> {
-        Box::pin(async move {
-            let block = self.read(file, b).await?;
-            Ok(block.slice(from.min(block.num_rows()), n.min(block.num_rows().saturating_sub(from))))
-        })
+    /// Block `b`'s rows at `places` (`(from, rows)`, in order, none overlapping; fewer past its end), every column, in one batch: where
+    /// the format can, only what holds them, read together (Parquet: their pages). Without a way to: the block read whole, and the rows
+    /// taken from it.
+    fn read_rows<'a>(&'a self, file: &'a Stored, b: usize, places: &'a [(usize, usize)]) -> BoxFuture<'a, Result<RecordBatch>> {
+        Box::pin(async move { taken(&self.read(file, b).await?, places) })
     }
+}
+
+/// `block`'s rows at `places` (`(from, rows)`), in one batch.
+fn taken(block: &RecordBatch, places: &[(usize, usize)]) -> Result<RecordBatch> {
+    let n = block.num_rows();
+    let parts: Vec<RecordBatch> = places.iter().map(|&(from, rows)| block.slice(from.min(n), rows.min(n.saturating_sub(from)))).collect();
+    Ok(datafusion::arrow::compute::concat_batches(&block.schema(), &parts)?)
 }
 
 /// A file's columns decoded from its bytes (`hot.rs`: a file's columns kept in memory, decoded one at a time).

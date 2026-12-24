@@ -962,7 +962,7 @@ pub struct Rounds;
 /// Whether an expression casts to an integer, to text, to an INTERVAL, a DATE, a TIME or a timestamp, to a decimal,
 /// to a BOOLEAN or to a nested type, a constant past a float's range to it, or compares a map's literal key: what `Rounds` changes (its look, and the rule's skip).
 fn rounds_at(e: &Expr) -> bool {
-    to_integer(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e) || past_float(e).is_some()
+    crate::radix::to_number(e).is_some() || is_arrow_cast(e) || to_text(e) || map_key(e) || crate::leaves::to_spelled(e) || crate::column_sql::typed_cast(e) || to_boolean(e) || crate::narrowed::may_round(e) || crate::leaves::to_nested(e) || past_float(e).is_some()
 }
 
 impl Looks for Rounds {

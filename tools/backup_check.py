@@ -165,9 +165,11 @@ def model(n, v, ids=None):
 def since_model(old, got, at):
     """`differences`, but for the rows pondra.runs gained after the model was asked: a job's runs of one minute are written
     as a row once the minute is over (`runs.rs` `fold_due`), and a minute that ends between the model and the backup puts
-    rows in the backup that the model can't have (the train of 12-19 and PR 2003's run of 12-23 failed on them)."""
+    rows in the backup that the model can't have (the train of 12-19 and PR 2003's run of 12-23 failed on them). One that
+    ends while the model is asked puts them in both, and there they are compared (PR 2058's first run)."""
     runs = "rows of pondra.runs"
-    return differences(old, {**got, runs: [r for r in got.get(runs, []) if json.loads(r)["_created_at"] <= at]})
+    had = set(old.get(runs, []))
+    return differences(old, {**got, runs: [r for r in got.get(runs, []) if r in had or json.loads(r)["_created_at"] <= at]})
 
 
 def chain(bin, work, ports, checks):

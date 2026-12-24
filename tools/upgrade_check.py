@@ -1382,8 +1382,9 @@ def drain_check(new_bin, work, port):
             len(http_work_said) > 2 and all(v == 200 for v in http_work_all) and http_before["idle"] == [200, 200] and http_idle_said == 503)
         info["a transaction at work over HTTP, told to stop"] = {"its statements and COMMIT": http_work_all, "one left idle": http_idle_said}
     n.p.wait(60)
-    info["while stopping"] = {"/ready": ready[0], "/healthz": health[0], "a new query": [new[0], new[2][:80], {k.lower(): v for k, v in new[1].items()}.get("retry-after")]}
-    checks["told to stop, a node isn't ready, and turns new requests away to be retried (503, Retry-After)"] = ready[0] == 503 and health[0] == 200 and new[0] == 503 and "retry-after" in {k.lower() for k in new[1]}
+    said = {k.lower(): v for k, v in new[1].items()}
+    info["while stopping"] = {"/ready": ready[0], "/healthz": health[0], "a new query": [new[0], new[2][:80], said.get("retry-after"), said.get("x-pondra-sqlstate")]}
+    checks["told to stop, a node isn't ready, and turns new requests away to be retried (503, Retry-After, 57P01)"] = ready[0] == 503 and health[0] == 200 and new[0] == 503 and "retry-after" in said and said.get("x-pondra-sqlstate") == "57P01"
     checks["…a request on an HTTP connection kept alive from before too (503), never answered"] = (
         kept_first.status == 200 and kept_then[0] == 503 and "this node is stopping" in kept_then[1])
     want = (rows // 7) * 21 + sum(range(rows % 7))
