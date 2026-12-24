@@ -455,6 +455,25 @@ mod tests {
         assert_eq!(got[13], "count");
     }
 
+    /// An `unnest` is called so, as the plan names it and as an answer that has its headings does (the evening audit of 12-24, M3).
+    #[test]
+    fn an_unnest_is_named_under_the_plans_names_and_under_the_written_ones() {
+        for (sql, plan, want) in [
+            ("SELECT unnest(l) FROM t", vec!["UNNEST(t.l)"], "unnest"),
+            ("SELECT (unnest(l)), unnest(l) FROM t", vec!["UNNEST(t.l)", "UNNEST(t.l)_1"], "unnest,unnest"),
+            ("SELECT unnest(l), a + 1, * FROM t", vec!["UNNEST(t.l)", "t.a + Int64(1)", "a", "l"], "unnest,?column?,a,l"),
+            ("SELECT *, count(*), \"unnest\"(ARRAY[1, 2]) FROM t", vec!["a", "count(*)", "UNNEST(make_array(Int64(1),Int64(2)))"], "a,count,unnest"),
+            ("SELECT unnest(s), a + 1 FROM t", vec!["x", "y", "t.a + Int64(1)"], "x,y,?column?"),
+        ] {
+            let parsed = stmt(sql);
+            let plan = Arc::new(schema(&plan));
+            let headed = crate::headings::Headings::of(std::slice::from_ref(&parsed)).unwrap().of_schema(plan.clone());
+            for schema in [plan, headed] {
+                assert_eq!(named(&schema, &of(&parsed).unwrap()).map(|n| n.join(",")).as_deref(), Some(want), "{sql}: {schema:?}");
+            }
+        }
+    }
+
     #[test]
     fn named_gives_up_when_it_cannot_tell() {
         let one = |sql: &str, names: &[&str]| named(&schema(names), &of(&stmt(sql)).unwrap());
