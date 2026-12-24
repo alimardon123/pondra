@@ -84,7 +84,15 @@ struct State {
     busy: HashSet<String>,           // files being loaded
     once: std::collections::VecDeque<String>, // files a scan read once, oldest first (the next read loads them)
     read_once: HashSet<String>,      // the same, to look one up: a plan of 100,000 cold files looks each up (`twice`)
+    noted: HashMap<String, Noted>,   // a kept view's query -> what its changes read (`Hot::note`)
     need: HashMap<String, usize>,    // files that didn't fit: the bytes they decode to, so no read decodes them again until that much is free
+}
+
+/// What the changes of a kept view read of the tables it joins: when they last did, and the columns by the table's folder, each
+/// as a scan of its files reads it.
+struct Noted {
+    at: Instant,
+    read: HashMap<String, Vec<FieldRef>>,
 }
 
 struct Col {
@@ -544,9 +552,24 @@ impl Hot {
         }
     }
 
+    /// Whether what the changes of a kept view with the query `sql` read is noted here (`note`), which it is again then. (True with
+    /// no hot columns: there is nothing to note.)
+    pub fn noted(&self, sql: &str) -> bool {
+        !self.on() || self.state.lock().unwrap().noted.get_mut(sql).filter(|n| n.at.elapsed() < LATELY).map(|n| n.at = Instant::now()).is_some()
+    }
+
+    /// Notes what those changes read (`Noted`): a file of those tables written from now on keeps these columns, read before or
+    /// not. A load of one table after another left the last ones' files unread until the first change of another table, and
+    /// that one and the four after it read them as Parquet: 0.5 s each over 30 million line items, 0.12 s once held.
+    pub fn note(&self, sql: &str, read: HashMap<String, Vec<FieldRef>>) {
+        let mut s = self.state.lock().unwrap();
+        s.noted.retain(|_, n| n.at.elapsed() < LATELY);
+        s.noted.insert(sql.to_string(), Noted { at: Instant::now(), read });
+    }
+
     /// What a new file of the table whose files are under `folder` keeps of its rows, like `schema`'s, as it is written
-    /// (`tier::Encoding`): the columns the table is held with (`columns`). None when it is held with none, or the rows lack
-    /// one of them: `load` reads the file later.
+    /// (`tier::Encoding`): the columns the table is held with, and those a kept view's changes read (`columns`). None when there
+    /// are none, or the rows lack one of them: `load` reads the file later.
     pub fn keeping(self: &Arc<Self>, lake: &Lake, folder: &str, schema: &Schema) -> Option<Keeping> {
         let columns: Vec<Kept> = self.columns(folder, schema).into_iter().map(|(of, asked)| Some(Kept { at: schema.index_of(of.name()).ok()?, of, asked, arrays: vec![], bytes: 0 })).collect::<Option<_>>()?;
         let line = lake.ledger().filter(|_| !self.own).cloned();
@@ -556,6 +579,12 @@ impl Hot {
     #[cfg(test)]
     pub(crate) fn has(&self, path: &str) -> bool { held(&self.state.lock().unwrap().rows, path) }
 
+    /// The columns held of the file at `path`, by name.
+    #[cfg(test)]
+    pub(crate) fn names(&self, path: &str) -> std::collections::BTreeSet<String> {
+        self.state.lock().unwrap().cols.keys().filter(|(f, _)| f == path).map(|(_, c)| c.clone()).collect()
+    }
+
     /// `column` of the file at `path`, held as a read would leave it.
     #[cfg(test)]
     pub(crate) fn held(&self, path: &str, column: &str, arrays: Vec<ArrayRef>) {
@@ -564,8 +593,8 @@ impl Hot {
     }
 
     /// The columns of `schema` (by name) that the table's files under `folder` are held with here,
-    /// each with the type it is held as and when it was last asked for, if lately (`Col::asked`, `LATELY`). Empty when hot is off or none of the
-    /// table is held.
+    /// each with the type it is held as and when it was last asked for, if lately (`Col::asked`, `LATELY`); and those that a kept
+    /// view's changes read (`note`), asked for by nobody. Empty when hot is off or there are none.
     fn columns(&self, folder: &str, schema: &Schema) -> Vec<(FieldRef, Option<Instant>)> {
         if !self.on() {
             return vec![];
@@ -573,12 +602,15 @@ impl Hot {
         let s = self.state.lock().unwrap();
         let prefix = format!("data/{folder}/"); // (the slash: table `t` doesn't take `t2`'s files)
         let files: Vec<&String> = s.rows.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)).map(|(k, _)| k).collect();
+        let noted: Vec<&FieldRef> = s.noted.values().filter(|n| n.at.elapsed() < LATELY).filter_map(|n| n.read.get(folder)).flatten().collect();
         schema
             .fields()
             .iter()
             .filter_map(|f| {
                 let mut held = files.iter().filter_map(|file| s.cols.get(&(file.to_string(), f.name().clone()))).peekable();
-                let of = held.peek()?.column.of.clone();
+                let Some(of) = held.peek().map(|c| c.column.of.clone()) else {
+                    return noted.iter().find(|n| n.name() == f.name()).map(|n| ((*n).clone(), None));
+                };
                 Some((Arc::new(Field::new(f.name(), of, true)), held.filter_map(|c| c.asked).max().filter(|at| at.elapsed() < LATELY)))
             })
             .collect()

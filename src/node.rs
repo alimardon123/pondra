@@ -17970,6 +17970,42 @@ mod tests {
         .await
     }
 
+    /// A file of a table that a kept view joins holds in memory, from when it is written, the columns the view's changes read of
+    /// it, though none read it yet (`rerun::note_reads`): the tables of a load come one after another. The others are not held,
+    /// nor any of a table no such view reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_holds_what_a_kept_join_reads_from_when_it_is_written() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for s in [
+                "CREATE TABLE people (id BIGINT, town TEXT, age BIGINT)",
+                "CREATE TABLE sales (n BIGINT, who BIGINT, amount BIGINT, note TEXT)",
+                "CREATE TABLE alone (n BIGINT, amount BIGINT)",
+                "CREATE MATERIALIZED VIEW by_town AS SELECT p.town, sum(s.amount) AS total FROM sales s JOIN people p ON s.who = p.id WHERE s.n > 0 GROUP BY p.town",
+                "CREATE MATERIALIZED VIEW plain AS SELECT n, sum(amount) AS total FROM alone GROUP BY n",
+                "INSERT INTO people VALUES (1, 'Oslo', 30), (2, 'Rome', 40)",
+                "INSERT INTO alone VALUES (1, 1)",
+                "INSERT INTO sales SELECT i, 1 + i % 2, i, 'n' FROM range(1, 1001) t(i)",
+                "CHECKPOINT",
+            ] {
+                run_sql(&app, &node, s).await.unwrap();
+            }
+            let hot = crate::hot::of(&app.lake);
+            for (table, held) in [("sales", vec!["amount", "n", "who"]), ("people", vec!["id", "town"]), ("alone", vec![])] {
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&format!("t/{table}")).await.unwrap().unwrap();
+                assert_eq!(meta.files.len(), 1, "{table}");
+                assert_eq!(hot.names(&meta.files[0].path).into_iter().collect::<Vec<_>>(), held, "{table}");
+            }
+            run_sql(&app, &node, "INSERT INTO people VALUES (3, 'Oslo', 50)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO sales VALUES (2000, 3, 7, 'n')").await.unwrap();
+            let kept = run_sql(&app, &node, "SELECT * FROM by_town ORDER BY town").await.unwrap();
+            assert_eq!(kept, run_sql(&app, &node, "SELECT p.town, sum(s.amount) AS total FROM sales s JOIN people p ON s.who = p.id WHERE s.n > 0 GROUP BY p.town ORDER BY town").await.unwrap());
+            marks.abort();
+        }
+        .await
+    }
+
     /// Two versions of one key in one door's batch, in a table that names itself by a UNIQUE: the batch's last version of id 1 takes
     /// code 10 away while id 2 names it, so the door's batch is refused (23503) and t stays empty. The rows come as NDJSON, as a door
     /// reads them.

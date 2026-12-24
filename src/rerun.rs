@@ -780,6 +780,7 @@ fn cuts(shape: &LogicalPlan) -> Result<Cuts> {
 async fn joined_cuts(lake: &Lake, v: &View, now: u64, scope: &crate::rights::Scope) -> Result<(Cuts, Vec<String>)> {
     let sql = crate::sys::planned(&v.sql)?;
     let shape = shape(lake, &sql, &v.source, Some(now), scope).await?.context("a GROUP BY over joins reads only this lake's tables")?;
+    note_reads(lake, v, Some(&shape), scope).await;
     let c = cuts(&shape)?;
     let tables = follows(v);
     let names = c.leaves.iter().map(|t| named(t, &tables).cloned().with_context(|| format!("it reads {t}, which it doesn't follow"))).collect::<Result<Vec<_>>>()?;
@@ -4480,6 +4481,42 @@ pub(crate) async fn shape(lake: &Lake, sql: &str, source: &str, at: Option<u64>,
         ctx.register_table(table_ref(t), Arc::new(empty))?;
     }
     Ok(Some(crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan()))
+}
+
+/// Notes with the hot columns what the changes of view `v` read of the tables it joins (`Hot::note`), unless it is noted
+/// (nothing, where that can't be told: no write fails for it). `shape`: its query's (`shape`), where the caller has it.
+pub(crate) async fn note_reads(lake: &Lake, v: &View, shape: Option<&LogicalPlan>, scope: &crate::rights::Scope) {
+    let hot = crate::hot::of(lake);
+    if !hot.noted(&v.sql) {
+        hot.note(&v.sql, Box::pin(read_by(lake, v, shape, scope)).await.unwrap_or_default());
+    }
+}
+
+/// The columns a view's query scans of each table of this lake it reads, by the table's folder, each as its files are read.
+async fn read_by(lake: &Lake, v: &View, planned: Option<&LogicalPlan>, scope: &crate::rights::Scope) -> Result<std::collections::HashMap<String, Vec<datafusion::arrow::datatypes::FieldRef>>> {
+    let sql = crate::sys::planned(&v.sql)?;
+    let plan = match planned {
+        Some(p) => p.clone(),
+        None => shape(lake, &sql, &v.source, None, scope).await?.context("it reads this lake's tables")?,
+    };
+    let plan = lake.session().state().optimize(&plan)?;
+    let mut read = std::collections::HashMap::new();
+    for t in reads(lake, &sql, &v.source).await?.0 {
+        let meta = lake.cat.meta(&table_key(&t)).await?.with_context(|| format!("no table {t}"))?;
+        let (of, files) = (table_ref(&t), meta.reading().read_schema()?);
+        let mut columns = std::collections::BTreeSet::new();
+        crate::optimize::any_step(&plan, &mut |p| {
+            if let LogicalPlan::TableScan(s) = p {
+                if names(p, &of) {
+                    columns.extend(s.projected_schema.fields().iter().map(|f| f.name().clone()));
+                }
+            }
+            false
+        });
+        let fields = columns.iter().filter_map(|c| files.fields().find(meta.stored(c)?).map(|(_, f)| f.clone())).collect();
+        read.insert(meta.folder(&t).to_string(), fields);
+    }
+    Ok(read)
 }
 
 /// The views a write worked out whole, by lake: `rules_of_change::plain_joins` didn't hold (tests say which views must never be).
