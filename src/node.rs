@@ -8077,6 +8077,28 @@ mod tests {
                 let all = |of: String| ran(format!("SELECT string_agg(concat_ws(' ', k, v, at), ',' ORDER BY k) FROM ({of}) x"));
                 assert_eq!(all("SELECT * FROM newest".into()).await, all(first.into()).await);
             }
+            // (and of what is there once a run has its slot, not of what was as it asked for one: beside a load a step took in all
+            // that came while it waited)
+            ran("ALTER MATERIALIZED VIEW newest RESUME".into()).await;
+            crate::rerun::refresh_here(&app.lake, "newest").await.unwrap();
+            let mut held = vec![];
+            for _ in 0..crate::env::value::<usize>("PONDRA_VIEW_RUNS").max(1) {
+                held.push(crate::views::slot(&app.lake).await);
+            }
+            let (done, mut asked) = (app.lake.visible(), None);
+            for i in 0..12 {
+                ran(format!("INSERT INTO t SELECT n * 7919 % 1700, 'v' || n, n FROM generate_series({0}, {0} + 299) g(n)", 6001 + i * 300)).await;
+                if i == 1 {
+                    let app = app.clone();
+                    asked = Some(tokio::spawn(async move { crate::rerun::refresh_here(&app.lake, "newest").await }));
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await; // (600 rows, less than a step: the run waits)
+                }
+            }
+            drop(held);
+            asked.unwrap().await.unwrap().unwrap();
+            crate::rerun::refresh_here(&app.lake, "newest").await.unwrap();
+            let steps: Vec<u64> = app.lake.segments_after(done).await.unwrap().iter().map(|(_, s)| s.rows_of("newest")).filter(|n| *n > 0).collect();
+            assert!(steps.len() == 3 && steps.iter().all(|n| *n <= 1200), "a slot waited for: {steps:?}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
