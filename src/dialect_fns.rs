@@ -892,6 +892,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::radix::register(ctx); // pondra_whole_text(x): what `radix::WholeTexts` puts under a text's cast to an integer
     crate::first_values::register(ctx); // first_value and last_value of each group, by packed keys (`arg_max`)
     crate::quantiles::register(ctx);
+    ctx.register_udaf(crate::modes::mode()); // spark_mode(x): the most frequent value, `mode` of every door
     crate::duck_aggs::register(ctx);
     crate::duck_names::register(ctx);
     crate::tried::register(ctx); // pondra_try(NULL, __tried -> (x)): DuckDB's TRY(x), NULL where x fails
