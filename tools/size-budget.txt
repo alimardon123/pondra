@@ -118,6 +118,6 @@ linux-x64 195200000 73000000
 # failed here. This floor is that plus 2%, until a car keeps the artifact again and the line follows main.
 linux-x64-release 388600000 114700000
 # A release's program for Linux x64, built from a profile of itself at work (ADR-110), beside its line above. Not room to
-# grow into: 138.8 MB on 12-24 where the same code without a profile was 160.9, so a program over this one was not
-# matched by its profile (build.yml says it for a release, and fails a change to tools/pgo/).
-linux-x64-profiled 152000000 62000000
+# grow into: 133.6 MB on 12-24 (56.8 to download) where the same code without a profile was 154.1 (61.5), and this is halfway,
+# so a program over it was not matched by its profile (build.yml says it for a release, and fails a change to tools/pgo/).
+linux-x64-profiled 144000000 59200000

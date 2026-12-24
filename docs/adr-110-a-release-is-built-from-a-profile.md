@@ -1,7 +1,7 @@
 # ADR 110: a release is built from a profile of itself at work
 
 12-24. The last step of the size pass before 0.90.0, after ADR-099 and ADR-102. It changes how a release's program for Linux on
-x64 is built, not its code.
+x64 is built, and one loop of its code.
 
 ## What it is
 
@@ -32,21 +32,36 @@ the program is built without a profile and the run says so.
 
 ## Measured
 
-The program of one commit, linked with thin LTO both times, with a profile and without, in turns on 4 cores, all answers the same:
+The program of one commit, linked as a release is (fat LTO), with a profile and without, in turns on 4 cores, all answers the same:
 
 | | without | with a profile | |
 |---|---:|---:|---:|
-| The program | 160.9 MB | 138.8 MB | -14% |
-| The download (gzip) | 59.6 MB | 56.2 MB | -6% |
-| TPC-H at scale 1 from memory, 22 queries | 1 | 0.95 of the time | none slower |
-| TPC-DS at scale 1, 99 queries (geometric mean) | 1 | 0.92 of the time | q07, q26 and q27 slower by 0 to 3 ms |
-| 5,594 statements of `every.py` over 2 ms (geometric mean) | 1 | 0.82 of the time | `lpad`, `rpad`, `levenshtein` 1.2 |
-| An idle node's memory | 104.9 MB | 79.7 MB | -24% |
-| `pondra sql`, start to answer | 44.5 ms | 41.5 ms | -7% |
-| 16 clients: key lookups, small GROUP BYs, INSERTs a second | 52,960, 1,251, 3,647 | 56,665, 1,615, 3,995 | +7%, +29%, +10% |
+| The program | 154.1 MB | 133.6 MB | -13% |
+| The download (gzip) | 61.5 MB | 56.8 MB | -8% |
+| TPC-H at scale 1 from memory, 22 queries, twice | 1 | 0.97 and 0.95 of the time | none slower |
+| The same with 0.3 GB of memory, so its joins spill | 1 | 0.97 of the time | none slower |
+| The same on three nodes (geometric mean) | 1 | 0.91 of the time | none slower |
+| TPC-DS at scale 1, 99 queries (geometric mean) | 1 | 0.93 of the time | none slower |
+| 5,562 statements over 2 ms, every function on every type (geometric mean) | 1 | 0.89 of the time | `levenshtein` 1.2 to 1.8, mended |
+| A load of 6 M rows, plain and clustered | 4.00 s, 12.22 s | 4.04 s, 12.19 s | level |
+| A change of 0.1% taken into a kept view | 137 ms | 132 ms | level |
+| 16 clients: SELECT 1, key lookups, small GROUP BYs, INSERTs a second | 49,530, 58,380, 1,427, 3,421 | 53,440, 59,800, 1,778, 3,534 | +8%, +2%, +25%, +3% |
+| `pondra sql`, start to answer | 44.5 ms | 44.6 ms | level |
+| An idle node's memory | 84.5 MB | 79.5 MB | -6% |
 
-That profile had seen no TPC-DS query and, as a bench kills its nodes and a killed process writes no counts, next to nothing of TPC-H
-either: they judge it as work it didn't know. The training now stops nodes instead, and has TPC-DS and those functions in it.
+Those two were built on one machine of ours. The program GitHub builds, as a release does, is 134.0 MB and 57.2 MB to download.
+
+A query that looked slower in a first run was asked again alone, many times over fresh loads: TPC-H's q1 from memory takes 60 to 73 ms
+in either program, by where a load happens to put its columns, and six queries of TPC-DS were level over 30 rounds.
+
+One function was slower. `levenshtein` takes the least of three numbers for each pair of letters, and which one it is can't be
+guessed. The profile made that two branches, where it had been two moves. Leaving the function out of the profile made it slower still.
+So our copy of `datafusion-common` (ADR-099) says it in the code, with `select_unpredictable`, and compares ASCII by the byte: 15%
+faster than before in either build. A loop like it, where a branch is a coin toss, is where to look first when a profile makes
+something slower.
+
+A first trial's training killed its nodes, as a bench does, and a killed process writes no counts: the profile had seen next to nothing
+of TPC-H. The training stops its nodes, and holds TPC-DS too.
 
 ## Not taken
 
