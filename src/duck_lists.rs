@@ -15,9 +15,9 @@
 //! `array_distinct` is made again without its alias `list_distinct`, and `character_length` is made under each of its
 //! names, so none is left to DataFusion's (`pg_bytea` makes `length` again, Postgres's). A test checks that every name
 //! is one function's; `alone` makes a function again under one of its names only.
-use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayData, ArrayRef, AsArray, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal128Array, Int64Array, ListArray, MutableArrayData, StringArray};
+use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayData, ArrayRef, AsArray, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal128Array, Int64Array, ListArray, MutableArrayData, StringArray, UInt32Array};
 use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{cast, filter, interleave, is_not_null};
+use datafusion::arrow::compute::{cast, filter, interleave, is_not_null, take};
 use datafusion::arrow::datatypes::{i256, ArrowNativeType, DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
@@ -867,6 +867,11 @@ fn laid(columns: &[ArrayRef]) -> Result<ArrayRef> {
         Some(8) => numbers_laid::<i64>(columns),
         Some(16) => numbers_laid::<i128>(columns),
         Some(32) => numbers_laid::<i256>(columns),
+        _ if matches!(of, DataType::Utf8View | DataType::BinaryView) => {
+            let all = datafusion::arrow::compute::concat(&columns.iter().map(|c| c.as_ref()).collect::<Vec<_>>())?; // (their views alone: no text is copied)
+            let places = (0..rows).flat_map(|row| (0..wide).map(move |c| (c * rows + row) as u32));
+            return Ok(take(&all, &UInt32Array::from_iter_values(places), None)?);
+        }
         _ => {
             let places: Vec<(usize, usize)> = (0..rows).flat_map(|row| (0..wide).map(move |c| (c, row))).collect();
             return Ok(interleave(&columns.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), &places)?);

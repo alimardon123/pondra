@@ -907,6 +907,8 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// `string_split`, `string_split_regex` and Postgres's `regexp_split_to_array` (`split`), and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
 /// `kurtosis_pop` and `entropy`.
 mod duck {
+    use datafusion::arrow::compute::kernels::length::length;
+    use datafusion::functions::unicode::character_length;
     use datafusion::arrow::array::{make_comparator, new_empty_array, Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
     use datafusion::arrow::compute::{cast, SortOptions};
     use datafusion::arrow::buffer::OffsetBuffer;
@@ -1786,18 +1788,13 @@ mod duck {
         fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
             columnar::answered(args, |args| {
                 let [x] = &args.args[..] else { return exec_err!("len takes one value") };
-                let a = x.to_array(args.number_rows)?;
-                let n: Int64Array = match a.data_type() {
-                    DataType::List(_) => a.as_list::<i32>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
-                    DataType::LargeList(_) => a.as_list::<i64>().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
-                    DataType::FixedSizeList(..) => a.as_fixed_size_list().iter().map(|l| l.map(|l| l.len() as i64)).collect(),
-                    DataType::Null => Int64Array::new_null(a.len()),
-                    _ => {
-                        let s = datafusion::arrow::compute::cast(&a, &DataType::Utf8)?;
-                        s.as_string::<i32>().iter().map(|s| s.map(|s| s.chars().count() as i64)).collect()
-                    }
+                let (rows, a) = (args.number_rows, x.to_array(args.number_rows)?);
+                let n = match a.data_type() {
+                    DataType::Null => a,
+                    t if listed(t) => length(&a)?,
+                    _ => character_length().invoke_with_args(args)?.to_array(rows)?,
                 };
-                Ok(Arc::new(n))
+                Ok(cast(&n, &DataType::Int64)?)
             })
         }
     }
