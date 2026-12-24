@@ -1123,7 +1123,7 @@ mod duck {
 
     /// `s` cut at each `sep`, as DuckDB's string_split cuts it: whole when `sep` is NULL, a character each when it is empty
     /// (an empty `s` is one empty piece), else at each occurrence of `sep`. `to` takes the pieces.
-    fn split_text(s: &str, sep: Option<&str>, mut to: impl FnMut(&str)) {
+    pub(super) fn split_text(s: &str, sep: Option<&str>, mut to: impl FnMut(&str)) {
         let mut letters = sep.unwrap_or_default().chars();
         match (sep, letters.next(), letters.next()) {
             (None, ..) => to(s),
@@ -2048,7 +2048,11 @@ mod tests {
 
     #[test]
     fn a_text_is_cut_at_each_separator_or_into_characters() {
-        let cut = super::duck::split_text;
+        let cut = |s, sep| {
+            let mut pieces = Vec::new();
+            super::duck::split_text(s, sep, |piece| pieces.push(piece.to_owned()));
+            pieces
+        };
         assert_eq!(cut(",a,", Some(",")), ["", "a", ""]);
         assert_eq!(cut("a,,b", Some(",")), ["a", "", "b"]);
         assert_eq!(cut("a, b", Some(", ")), ["a", "b"]); // (a separator of several characters cuts at each)
