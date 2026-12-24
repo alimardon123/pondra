@@ -152,7 +152,7 @@ SELECT 99999999999999999999999999999999999999 + 1
 statement error 22003 numeric field overflow
 SELECT -99999999999999999999999999999999999999 - 1
 
-statement error 22003 numeric field overflow
+statement error 22003 Overflow happened on
 SELECT 12000000000000000000.0 * 12000000000000000000
 
 statement error 22003 numeric field overflow
