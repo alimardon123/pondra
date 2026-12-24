@@ -88,7 +88,11 @@ fn sums<T: ArrowPrimitiveType>(lists: &ListArray, to: &DataType) -> Result<Array
         }
         out.append_option(sum);
     }
-    Ok(Arc::new(out.finish()))
+    let sums: ArrayRef = Arc::new(out.finish());
+    if !crate::checked::digits_fit(&ColumnarValue::Array(Arc::clone(&sums))) {
+        return Err(refused("22003", format!("list_sum: the sum is past a {to}")));
+    }
+    Ok(sums)
 }
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
