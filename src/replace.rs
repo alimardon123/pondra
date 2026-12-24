@@ -229,11 +229,11 @@ where
         return Err(crate::codes::coded("0A000", format!("{name} {held}, so {c} isn't written again with its new type: ALTER TABLE {name} ADD COLUMN new with the type, then UPDATE {name} SET new = …, then DROP COLUMN {c}, then RENAME new TO {c}")));
     }
     crate::ddl::retypable(lake, name, &m, r).await?;
-    let value = copied_value(lake, r).await?;
+    let (planned, held, enumerated) = crate::write::column_type(lake, &r.sql_type).await?;
+    let value = copied_value(r, held.as_deref(), enumerated.is_some())?;
     using_checks(lake, name, &value, r.using.as_deref()).await?;
     let m = m.logical(); // (as SQL names it)
     let stored = m.stored(c).map(str::to_string).ok_or_else(|| anyhow::anyhow!(crate::rules::alter::no_column(name, c)))?;
-    let (planned, held, enumerated) = crate::write::column_type(lake, &r.sql_type).await?;
     if let Some(default) = m.col(&stored).filter(|c| c.identity.is_none()).and_then(|c| c.default.clone()) {
         crate::defaults::validate(c, &planned, &default).await.map_err(|_| crate::codes::coded("42804", format!("default for column \"{c}\" cannot be cast automatically to type {}: ALTER TABLE {name} ALTER COLUMN {c} DROP DEFAULT first", r.sql_type)))?;
     }
@@ -260,18 +260,17 @@ where
 /// The part of an ALTER COLUMN … TYPE's copy that gives the column its value (`CAST((x) AS T)`, x the USING or the column), as the
 /// staged table's writer takes it: a moment's digits rounded to them (`meant::ROUNDED`), a uuid, JSON or JSONB checked by its own
 /// function, text for a length or an enum (the staged table checks it as an INSERT does: 22001, 22P02), else the type as written.
-async fn copied_value(lake: &Lake, r: &crate::ddl::Retyped) -> Result<String> {
+fn copied_value(r: &crate::ddl::Retyped, held: Option<&str>, enumerated: bool) -> Result<String> {
     let x = r.using.clone().unwrap_or_else(|| crate::objects::ident(&r.column));
-    let (_, held, enumerated) = crate::write::column_type(lake, &r.sql_type).await?;
     if let Some(declared) = crate::types::declared(&r.sql_type)? {
         if let Some(p) = crate::type_names::rounded_to(&declared) {
             let plain = crate::rules::create::plain_moment(&declared).map(|t| t.to_string()).unwrap_or_default();
             return Ok(format!("{}(CAST(({x}) AS {plain}), {p})", crate::meant::ROUNDED));
         }
     }
-    Ok(match held.as_deref() {
+    Ok(match held {
         Some(h @ ("uuid" | "json" | "jsonb")) => format!("pondra_{h}(CAST(({x}) AS TEXT))"),
-        _ if held.is_some() || enumerated.is_some() => format!("CAST(({x}) AS TEXT)"),
+        _ if held.is_some() || enumerated => format!("CAST(({x}) AS TEXT)"),
         _ => format!("CAST(({x}) AS {})", r.sql_type),
     })
 }
