@@ -2896,7 +2896,7 @@ mod tests {
                     }
                     for t in tables {
                         for (sql, expect) in cases(t) {
-                            let short = crate::statement::by_column(&app.lake, &sql, &[], &scope).await.unwrap();
+                            let short = crate::statement::unplanned(&app.lake, &sql, &[], &scope).await.unwrap();
                             assert_eq!(short.is_some(), expect, "{stage}: {sql}: answered by the point");
                             let Some(short) = short else { continue };
                             let planned = app.query(&sql, Some("0"), &scope).await.unwrap();
@@ -2907,10 +2907,10 @@ mod tests {
                     let by = |v: ScalarValue| vec![("1".to_string(), v)];
                     for t in tables {
                         let sent = format!("SELECT id, name FROM {t} WHERE customer = $1 ORDER BY id");
-                        let got = crate::statement::by_column(&app.lake, &sent, &by(ScalarValue::Int64(Some(77))), &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sent}: a parameter's answer by the point"));
+                        let got = crate::statement::unplanned(&app.lake, &sent, &by(ScalarValue::Int64(Some(77))), &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sent}: a parameter's answer by the point"));
                         let planned = app.query(&format!("SELECT id, name FROM {t} WHERE customer = 77 ORDER BY id"), Some("0"), &scope).await.unwrap();
                         assert_same(stage, &sent, &got, &planned);
-                        let null = crate::statement::by_column(&app.lake, &sent, &by(ScalarValue::Int64(None)), &scope).await.unwrap();
+                        let null = crate::statement::unplanned(&app.lake, &sent, &by(ScalarValue::Int64(None)), &scope).await.unwrap();
                         assert!(null.is_none(), "{stage}: {sent}: a NULL parameter is SQL's");
                     }
                 }
@@ -2959,6 +2959,188 @@ mod tests {
             let columns = |b: &RecordBatch| b.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.metadata().clone())).collect::<Vec<_>>();
             assert_eq!(columns(short), columns(first), "{stage}: {sql}: the columns' names, types and marks");
         }
+    }
+
+    /// The tables of a row and its parent (`orders`, `customers`, `regions`, `prices`), with the rows the join tests read.
+    async fn join_tables(app: &crate::app::App, node: &crate::auth::Principal) {
+        run_sql(app, node, "CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, email VARCHAR(50), doc JSONB, tag UUID, region BIGINT)").await.unwrap();
+        run_sql(app, node, "CREATE TABLE regions (id INT PRIMARY KEY, name VARCHAR)").await.unwrap();
+        run_sql(app, node, "CREATE TABLE prices (item BIGINT, day BIGINT, price NUMERIC(10,2), PRIMARY KEY (item, day))").await.unwrap();
+        run_sql(app, node, "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, item BIGINT, day BIGINT, total NUMERIC(10,2), name VARCHAR)").await.unwrap();
+        run_sql(app, node, "INSERT INTO customers (id, name, email, doc, tag, region) VALUES (1, 'ann', 'ann@x', NULL, '00000000-0000-0000-0000-000000000001', 1), (2, 'bo', 'bo@x', NULL, NULL, 1), (3, 'cy', NULL, NULL, NULL, NULL), (4, 'di', 'di@x', NULL, NULL, 2)").await.unwrap();
+        run_sql(app, node, "INSERT INTO regions (id, name) VALUES (1, 'north'), (2, 'south')").await.unwrap();
+        run_sql(app, node, "INSERT INTO prices (item, day, price) VALUES (1, 1, 1.50), (1, 2, 2.50), (2, 1, 3.00), (2, 2, 3.50)").await.unwrap();
+        run_sql(app, node, "INSERT INTO orders (id, customer, item, day, total, name) VALUES (1, 1, 1, 1, 10.00, 'o1'), (2, 2, 2, 2, 5.00, 'o2'), (3, NULL, 1, 1, 7.00, 'o3'), (4, 99, 1, 1, 8.00, 'o4'), (5, 3, 2, 1, 9.00, 'o5'), (6, 4, 1, 2, 4.00, 'o6'), (7, 1, 2, 2, 6.00, 'o7')").await.unwrap();
+    }
+
+    /// A join by key answers what the plan answers (`serve::joined`), in every part of its tables: the log alone, one file, several
+    /// files and the log, and files alone, with a parent moved, deleted and written again in each part. Each statement is answered
+    /// as the plan answers it (`app.query`, which takes no point), and a join it can't answer is the plan's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_by_key_answers_what_the_plan_answers() {
+        use datafusion::scalar::ScalarValue;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let scope = node.scope.clone();
+            join_tables(&app, &node).await;
+            let cases = [
+                "SELECT o.id, o.total, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 5",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 ORDER BY o.id",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.customer = 99",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 3",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT OUTER JOIN customers c ON c.id = o.customer WHERE o.id = 4",
+                "SELECT o.id, c.name AS cname FROM orders o INNER JOIN customers c ON c.id = o.customer WHERE o.id = 4",
+                "SELECT o.id, c.name AS cname FROM orders o INNER JOIN customers c ON o.customer = c.id WHERE o.id IN (1, 2, 3, 4)",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON (c.id = o.customer) WHERE o.id = 1",
+                "SELECT o.id, p.price FROM orders o JOIN prices p ON p.day = o.day AND p.item = o.item WHERE o.id = 5",
+                "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item AND p.day = o.day WHERE o.id = 5",
+                "SELECT o.id, c.name AS cname, r.name AS rname FROM orders o JOIN customers c ON c.id = o.customer JOIN regions r ON r.id = c.region WHERE o.id = 6",
+                "SELECT o.id, c.name AS cname, r.name AS rname FROM orders o LEFT JOIN customers c ON c.id = o.customer LEFT JOIN regions r ON r.id = c.region WHERE o.id = 3",
+                "SELECT * FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT o.*, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT c.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 7",
+                "SELECT o.id AS oid, c.id AS cid FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 2",
+                "SELECT o.id, c.name AS cname FROM orders o INNER JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY o.id LIMIT 2 OFFSET 1",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.item = 1 ORDER BY o.total DESC, o.id LIMIT 3",
+                "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.customer = 1 AND o.name = 'o1'",
+            ];
+            let check = |stage: &'static str| {
+                let (app, scope) = (app.clone(), scope.clone());
+                async move {
+                    for t in ["orders", "customers", "prices", "regions"] {
+                        app.query(&format!("SELECT * FROM {t}"), Some("0"), &scope).await.unwrap();
+                    }
+                    let hot = crate::hot::of(&app.lake);
+                    for _ in 0..2000 {
+                        if hot.usage().2 == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    for sql in cases {
+                        let short = crate::statement::unplanned(&app.lake, sql, &[], &scope).await.unwrap();
+                        let Some(short) = short else { panic!("{stage}: {sql}: answered by the join") };
+                        let planned = app.query(sql, Some("0"), &scope).await.unwrap();
+                        assert_same(stage, sql, &short, &planned);
+                    }
+                    // (a parameter's value is the literal's: the same answer as its text written with the value)
+                    let sent = "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = $1";
+                    let by = vec![("1".to_string(), ScalarValue::Int64(Some(5)))];
+                    let got = crate::statement::unplanned(&app.lake, sent, &by, &scope).await.unwrap().unwrap_or_else(|| panic!("{stage}: {sent}: a parameter's answer by the join"));
+                    let planned = app.query("SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 5", Some("0"), &scope).await.unwrap();
+                    assert_same(stage, sent, &got, &planned);
+                    // (a list sent as one parameter is SQL's)
+                    let list = "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = ANY($1)";
+                    assert!(crate::statement::unplanned(&app.lake, list, &by, &scope).await.unwrap().is_none(), "{stage}: {list}: SQL's");
+                }
+            };
+            // (the log alone: no fold yet)
+            check("log").await;
+            app.tier_all(0).await.unwrap();
+            check("one file").await;
+            // (a parent moved, deleted and written again, in the files and then in the log)
+            run_sql(&app, &node, "UPDATE orders SET customer = 4 WHERE id = 1").await.unwrap();
+            run_sql(&app, &node, "DELETE FROM customers WHERE id = 2").await.unwrap();
+            run_sql(&app, &node, "UPDATE customers SET name = 'di2' WHERE id = 4").await.unwrap();
+            run_sql(&app, &node, "UPDATE regions SET name = 'south2' WHERE id = 2").await.unwrap();
+            run_sql(&app, &node, "DELETE FROM prices WHERE item = 2 AND day = 2").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO prices (item, day, price) VALUES (2, 2, 4.00)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            run_sql(&app, &node, "INSERT INTO customers (id, name, email, doc, tag, region) VALUES (2, 'bo3', NULL, NULL, NULL, 2)").await.unwrap();
+            run_sql(&app, &node, "UPDATE customers SET region = 1 WHERE id = 4").await.unwrap();
+            run_sql(&app, &node, "DELETE FROM orders WHERE id = 6").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO orders (id, customer, item, day, total, name) VALUES (6, 1, 1, 2, 4.50, 'o6b')").await.unwrap();
+            check("several files and the log").await;
+            app.tier_all(0).await.unwrap();
+            check("files alone").await;
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// What a join by key takes is what is listed here, and what it leaves to a plan is every other join: USING, NATURAL, RIGHT,
+    /// FULL, CROSS, an extra condition, `<`, a part of a key, a column that isn't a key, a condition or a sort on the joined table,
+    /// a bare name two tables have, a count, a grouping, a table joined twice unaliased, and columns with one name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_by_key_takes_what_it_can_answer() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            join_tables(&app, &node).await;
+            let taken = "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 5";
+            assert!(crate::serve::plan_of(&app.lake, taken).await.unwrap().is_some(), "the positive control: a join by key");
+            let left = [
+                "SELECT o.id FROM orders o JOIN customers c USING (id) WHERE o.id = 1",
+                "SELECT o.id FROM orders o NATURAL JOIN customers c WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o RIGHT JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o FULL JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT o.id FROM orders o CROSS JOIN customers c WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer AND c.name = 'ann' WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id < o.customer WHERE o.id = 1",
+                "SELECT o.id, p.price FROM orders o JOIN prices p ON p.item = o.item WHERE o.id = 5",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.name = o.name WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.name = 'ann'",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 ORDER BY c.name",
+                "SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND name = 'o1'",
+                "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
+                "SELECT orders.id FROM orders JOIN customers ON customers.id = orders.customer JOIN customers ON customers.id = orders.item WHERE orders.id = 1",
+                "SELECT o.total, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT *, o.* FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                "SELECT o.id, c.name AS cname FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
+            ];
+            for sql in left {
+                assert!(crate::serve::plan_of(&app.lake, sql).await.unwrap().is_none(), "{sql}: SQL's to answer");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A join by key reads its tables as of one commit: `a` and `b` are changed together in one transaction, 300 times, and a join
+    /// of their rows read meanwhile answers at least 100 times, every answer's two values equal (`unplanned`'s `catalog.still` check).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_by_key_reads_its_tables_as_of_one_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE a (id BIGINT PRIMARY KEY, b BIGINT, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE b (id BIGINT PRIMARY KEY, v BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO a VALUES (1, 1, 0)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO b VALUES (1, 0)").await.unwrap();
+            let sql = "SELECT a.v, b.v AS bv FROM a JOIN b ON b.id = a.b WHERE a.id = 1";
+            app.query("SELECT * FROM a", Some("0"), &node.scope).await.unwrap();
+            app.query("SELECT * FROM b", Some("0"), &node.scope).await.unwrap();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let writer = async {
+                for i in 1..=300 {
+                    in_session(&app, "writer", &format!("BEGIN; UPDATE a SET v = {i} WHERE id = 1; UPDATE b SET v = {i} WHERE id = 1; COMMIT")).await.unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            };
+            let reader = async {
+                let (mut answered, mut torn) = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(rows) = crate::statement::unplanned(&app.lake, sql, &[], &node.scope).await.unwrap() {
+                        answered += 1;
+                        let (a, b) = (rows.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap(), rows.column(1).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap());
+                        torn += (0..rows.num_rows()).filter(|&r| a.value(r) != b.value(r)).count();
+                    }
+                    tokio::task::yield_now().await;
+                }
+                (answered, torn)
+            };
+            let ((), (answered, torn)) = tokio::join!(writer, reader);
+            assert_eq!(torn, 0, "a join's two values from two commits");
+            assert!(answered >= 100, "answered {answered} times while 300 commits landed");
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
     }
 
     /// What a text is answered by, a point by another column or none (`serve::point_of`): the statements it takes, and those it
@@ -3039,7 +3221,7 @@ mod tests {
             let by = |v: ScalarValue| vec![("1".to_string(), v)];
             let answered = |scope: &Scope, params: Vec<(String, ScalarValue)>| {
                 let (lake, scope) = (app.lake.clone(), scope.clone());
-                async move { crate::statement::by_column(&lake, sql, &params, &scope).await.unwrap().is_some() }
+                async move { crate::statement::unplanned(&lake, sql, &params, &scope).await.unwrap().is_some() }
             };
             assert!(answered(&node.scope, vec![]).await, "the positive control: the node reads it by the point");
             let capped = {
@@ -3053,33 +3235,33 @@ mod tests {
             let sent = "SELECT id FROM o WHERE customer = $1 ORDER BY id";
             let got = |v: ScalarValue| {
                 let (lake, scope) = (app.lake.clone(), node.scope.clone());
-                async move { crate::statement::by_column(&lake, sent, &by(v), &scope).await.unwrap().is_some() }
+                async move { crate::statement::unplanned(&lake, sent, &by(v), &scope).await.unwrap().is_some() }
             };
             assert!(got(ScalarValue::Int64(Some(77))).await, "a parameter's value: the point");
             assert!(!got(ScalarValue::Int64(None)).await, "a NULL parameter: SQL's");
             // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it changes the table)
             in_session(&app, "bc-rr", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ").await.unwrap();
-            let rr = crate::temp::SESSION.scope(inside("bc-rr"), crate::statement::by_column(&app.lake, sql, &[], &node.scope)).await.unwrap();
+            let rr = crate::temp::SESSION.scope(inside("bc-rr"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
             assert!(rr.is_none(), "REPEATABLE READ: the plan");
             in_session(&app, "bc-rr", "ROLLBACK").await.unwrap();
             in_session(&app, "bc-rc", "BEGIN").await.unwrap();
-            let rc = crate::temp::SESSION.scope(inside("bc-rc"), crate::statement::by_column(&app.lake, sql, &[], &node.scope)).await.unwrap();
+            let rc = crate::temp::SESSION.scope(inside("bc-rc"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
             assert!(rc.is_some(), "READ COMMITTED with nothing of its own in the table: the point");
             in_session(&app, "bc-rc", "INSERT INTO o VALUES (4, 77, 40)").await.unwrap();
-            let wrote = crate::temp::SESSION.scope(inside("bc-rc"), crate::statement::by_column(&app.lake, sql, &[], &node.scope)).await.unwrap();
+            let wrote = crate::temp::SESSION.scope(inside("bc-rc"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
             assert!(wrote.is_none(), "a transaction that wrote the table: the plan");
             in_session(&app, "bc-rc", "ROLLBACK").await.unwrap();
             // (a transaction that truncates the table, or alters it, has the table of its own too)
             for (session, change) in [("bc-trunc", "TRUNCATE o"), ("bc-alter", "ALTER TABLE o ADD COLUMN z BIGINT")] {
                 in_session(&app, session, "BEGIN").await.unwrap();
                 in_session(&app, session, change).await.unwrap();
-                let got = crate::temp::SESSION.scope(inside(session), crate::statement::by_column(&app.lake, sql, &[], &node.scope)).await.unwrap();
+                let got = crate::temp::SESSION.scope(inside(session), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
                 assert!(got.is_none(), "{change}: the plan");
                 in_session(&app, session, "ROLLBACK").await.unwrap();
             }
             // (its columns and the commit it read at are the history's, as a plan's are)
             let from = app.lake.visible();
-            let (found, note) = crate::history::noted(crate::statement::by_column(&app.lake, "SELECT id FROM o WHERE customer = 77 ORDER BY amount", &[], &node.scope)).await;
+            let (found, note) = crate::history::noted(crate::statement::unplanned(&app.lake, "SELECT id FROM o WHERE customer = 77 ORDER BY amount", &[], &node.scope)).await;
             assert!(found.unwrap().is_some() && note.version == Some(from), "read at {from}: {:?}", note.version);
             let named: Vec<String> = note.columns.unwrap_or_default().iter().map(|(t, c)| format!("{}.{c}", t.rsplit('.').next().unwrap_or_default())).collect();
             assert_eq!(named, ["o.amount", "o.customer", "o.id"], "the columns the history names");
@@ -3091,6 +3273,32 @@ mod tests {
                 answered(&node.scope, vec![]).await; // (it rests an asking after it gave up)
             }
             assert!(answered(&node.scope, vec![]).await, "a log within what is kept: the point again");
+            // (a join by key reads its joined table as the statement reads it: a row filter, a grant it lacks, or a transaction that
+            // wrote or repeats its snapshot is the plan's too)
+            run_sql(&app, &node, "CREATE TABLE jc (id BIGINT PRIMARY KEY, name VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO jc VALUES (77, 'seventy-seven'), (5, 'five')").await.unwrap();
+            let joined = "SELECT o.id, jc.name AS cn FROM o JOIN jc ON jc.id = o.customer WHERE o.customer = 77 ORDER BY o.id";
+            let asked_join = |scope: &Scope| {
+                let (lake, scope) = (app.lake.clone(), scope.clone());
+                async move { crate::statement::unplanned(&lake, joined, &[], &scope).await.unwrap().is_some() }
+            };
+            assert!(asked_join(&node.scope).await, "the positive control: a join by key");
+            let jc_filtered = Scope::granted(std::sync::Arc::new(Access::granted(vec![
+                Grant { privilege: Privilege::Select, on: On::Table("o".into()), columns: vec![], rows: None },
+                Grant { privilege: Privilege::Select, on: On::Table("jc".into()), columns: vec![], rows: Some("id > 0".into()) },
+            ])));
+            assert!(!asked_join(&jc_filtered).await, "a row filter on the joined table: the plan");
+            let jc_not_granted = Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: Privilege::Select, on: On::Table("o".into()), columns: vec![], rows: None }])));
+            assert!(!asked_join(&jc_not_granted).await, "a joined table not granted: the plan");
+            in_session(&app, "jw", "BEGIN").await.unwrap();
+            in_session(&app, "jw", "INSERT INTO jc VALUES (78, 'x')").await.unwrap();
+            let wrote = crate::temp::SESSION.scope(inside("jw"), crate::statement::unplanned(&app.lake, joined, &[], &node.scope)).await.unwrap();
+            assert!(wrote.is_none(), "a transaction that wrote the joined table: the plan");
+            in_session(&app, "jw", "ROLLBACK").await.unwrap();
+            in_session(&app, "jr", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ").await.unwrap();
+            let rr = crate::temp::SESSION.scope(inside("jr"), crate::statement::unplanned(&app.lake, joined, &[], &node.scope)).await.unwrap();
+            assert!(rr.is_none(), "REPEATABLE READ: the plan");
+            in_session(&app, "jr", "ROLLBACK").await.unwrap();
             // (a table tagged deprecated: the plan tells or refuses its reader)
             let none = Default::default();
             let by_key = || crate::statement::lookup(&app.lake, "SELECT amount FROM o WHERE id = 1", &none, &node.scope);

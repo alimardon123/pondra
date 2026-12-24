@@ -365,3 +365,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the old one's. What isn't sure is a plan's: a column not held, a row filter, a cap on rows, a transaction that wrote the table
    or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
    what it did. `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
+581. **A join by key answers as of one commit** (`serve::joined`, ADR-122): a row found by its key, a list of keys or a parent, with
+   the row each JOIN or LEFT JOIN finds by the joined table's whole key, is looked up a table at a time with no plan, each table as
+   it is by then. So the catalog's version is read before the plan is taken, and the answer counts only where none of its tables
+   changed since (`Catalog::seen`, `Catalog::still`); else it is looked up once more, then planned.
+   `a_join_by_key_reads_its_tables_as_of_one_commit`, `a_join_by_key_answers_what_the_plan_answers`, `tests/forms/join_by_key.slt`.
