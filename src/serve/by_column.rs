@@ -9,7 +9,7 @@
 //! It answers what a plan would, or leaves it to one (None): where a column isn't held, or the rows to look through are so
 //! many that a plan, which shares them among the cores, is the faster.
 
-use super::{batched, in_type_of, last_matches, met, planned_sooner, sorted_by_first, Check, Point, BATCH};
+use super::{batched, in_type_of, last_matches, met, planned_sooner, sorted_by, Check, Point, BATCH};
 use crate::hot::Held;
 use crate::in_turn::Kept;
 use crate::log_rows::{bounds_of, Lazy};
@@ -356,7 +356,7 @@ fn hidden(parts: &[Part], names: &SchemaRef, rows: &RecordBatch, places: &[((u64
                 return Ok(None);
             }
             let batch = part.batch(b, key.len()).whole(names)?;
-            let last = last_matches(&batch, sorted_by_first(&batch, key[0])?, &key, &keys, &js)?;
+            let last = last_matches(&batch, sorted_by(&batch, &key)?, &key, &keys, &js)?;
             for (j, at) in js.into_iter().zip(last) {
                 hidden[j] = at.is_some_and(|at| places[j] != (part.place, at));
             }

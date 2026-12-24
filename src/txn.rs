@@ -1895,10 +1895,10 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
     }
     let lake = &app.lake;
     caught_up(lake); // (an action of the same ALTER before it may have run at once)
-    // (a key this transaction took off is still in the catalog, which would refuse a DROP, ALTER or RENAME of its parent: that
-    // runs at once, after the DROP CONSTRAINT, as `made_at_once` has it)
-    for t in ddl_tables(stmt) {
-        let (_, name) = crate::ddl::resolve(lake, &t).await?;
+    // (a key this transaction took off is still in the catalog, which would refuse a DROP or RENAME of its parent, or of a column
+    // there: that runs at once, after the DROP CONSTRAINT, as `made_at_once` has it)
+    for t in ddl_tables(stmt).iter().filter(|_| !leaves_names(stmt)) {
+        let (_, name) = crate::ddl::resolve(lake, t).await?;
         if !unlinked(&name).is_empty() {
             return Ok(None);
         }
@@ -4226,8 +4226,9 @@ pub fn temp_at_once() -> Result<Option<String>> { at_once_notice("CREATE TEMP TA
 
 /// DDL in this session's open transaction runs at once (ADR-067 §8): a commit of its own that ROLLBACK won't undo (the
 /// notice says so, once it has run: `on_node_listed`). Refused by name on a table this transaction has written, and under
-/// REPEATABLE READ (`at_once_notice`). None: the statement isn't DDL, or no transaction is open.
-pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<String>> {
+/// REPEATABLE READ (`at_once_notice`). With the notice for once it has run, the one for when it is refused: what the transaction
+/// had kept ran before it, and stays. None: the statement isn't DDL, or no transaction is open.
+pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<(String, Option<String>)>> {
     if !is_ddl(stmt) {
         return Ok(None);
     }
@@ -4266,8 +4267,8 @@ pub async fn ddl_at_once(app: &crate::app::App, stmt: &Stmt) -> Result<Option<St
     let making = if matches!(stmt, Stmt::Create(_)) { names } else { vec![] }; // (a CREATE's table is made as the renames run: `made_at_once`)
     let ran = Box::pin(made_at_once(app, &making)).await?; // (boxed: its future is made for DDL in a transaction alone)
     Ok(Some(match ran {
-        None => note,
-        Some(ran) => format!("{note}. So did {ran} before it in this transaction"),
+        None => (note, None),
+        Some(ran) => (format!("{note}. So did {ran} before it in this transaction"), Some(crate::rules::txn::ran_before(&ran))),
     }))
 }
 
@@ -4498,6 +4499,17 @@ fn ddl_tables(stmt: &Stmt) -> Vec<String> {
     }
 }
 
+/// Does the ALTER `stmt` leave its table, and each column there, the name and the type it has (a column or a rule more or less, a
+/// default)? A FOREIGN KEY that names the table doesn't stand in its way.
+fn leaves_names(stmt: &Stmt) -> bool {
+    use crate::ddl::{Change, Ddl};
+    match stmt {
+        Stmt::AddColumn(..) | Stmt::AddFilled(..) => true,
+        Stmt::Ddl(ds) => ds.iter().all(|d| matches!(d, Ddl::Constraint { .. } | Ddl::AlterColumn { change: Change::Default(_) | Change::NotNull(_) | Change::Place(_), .. })),
+        _ => false,
+    }
+}
+
 fn ddl_names(d: &crate::ddl::Ddl) -> Vec<String> {
     use crate::ddl::Ddl;
     match d {
@@ -4619,6 +4631,9 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
     let inserted = inserted_row(meta, &proposed)?;
     let Ok(mut keys) = keys_of(&proposed, &meta.key) else { return Ok(None) };
     let Some(key) = keys.pop() else { return Ok(None) };
+    if crate::serve::spelled_twice(meta, &key) {
+        return Ok(None); // (a lookup finds the row of one spelling alone)
+    }
     let (key, proposed, inserted) = (&key, &proposed, &inserted);
     let (done, at, keys) = passes(l, snapshot, |at| async move {
         let Some(meta) = entry_now(l).await? else { return Ok((None, vec![])) };
