@@ -1,9 +1,9 @@
 //! Spark's `reverse`, `concat`, `decode`, `validate_utf8`, `try_validate_utf8` and `conv`, as `spark_reverse`, … (Pondra's
 //! own SQL keeps the names free, or keeps its own meaning: its `concat` skips a NULL, its `decode` reads hex and base64).
 //! Spark SQL's calls and pondra.spark's `F.reverse`, … are these, through `Spark::names`.
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
-use datafusion::common::{exec_err, plan_err, DataFusionError, Result};
+use datafusion::common::{exec_err, plan_err, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use std::sync::Arc;
@@ -68,7 +68,8 @@ impl ScalarUDFImpl for SparkReverse {
 
 /// Spark's `concat`: texts (anything else as its text) or bytes joined, as `datafusion_spark`'s, or arrays joined, as
 /// `array_concat` joins them; NULL where any part is NULL, an array's too (Spark's, where the node's `concat` skips a NULL
-/// and `datafusion_spark`'s writes an array as its text).
+/// and `datafusion_spark`'s writes an array as its text). Bytes beside anything else are the text all the parts' bytes hold
+/// (`concat(X'C3', X'A9', 'x')` is `éx`), as Spark's cast of bytes to a string reads them.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct SparkConcat {
     joined: Arc<ScalarUDF>, // (texts and bytes: datafusion_spark's concat)
@@ -86,6 +87,9 @@ impl SparkConcat {
     }
 }
 
+/// Whether a `concat` of these joins bytes with something that is none.
+fn mixed(types: &[DataType]) -> bool { types.iter().any(crate::engine::bytes) && !types.iter().all(crate::engine::bytes) }
+
 impl ScalarUDFImpl for SparkConcat {
     fn name(&self) -> &str {
         "spark_concat"
@@ -98,7 +102,14 @@ impl ScalarUDFImpl for SparkConcat {
             let shown = types.iter().map(super::functions::spark_type).collect::<Vec<_>>().join(", ");
             return plan_err!("concat({shown}): arrays join only arrays, as Spark's concat");
         }
-        self.of(types).coerce_types(types)
+        if let Some(t) = types.iter().find(|t| list(t)) {
+            let typed = types.iter().map(|u| if u.is_null() { t.clone() } else { u.clone() }).collect::<Vec<_>>();
+            return self.arrays.coerce_types(&typed);
+        }
+        if mixed(types) {
+            return Ok(types.iter().map(|t| if crate::engine::bytes(t) { DataType::Binary } else { DataType::Utf8 }).collect());
+        }
+        self.joined.coerce_types(types)
     }
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         datafusion::common::internal_err!("spark_concat's type is return_field_from_args's")
@@ -107,11 +118,22 @@ impl ScalarUDFImpl for SparkConcat {
         let types = args.arg_fields.iter().map(|f| f.data_type().clone()).collect::<Vec<_>>();
         let f = self.of(&types);
         let nullable = args.arg_fields.iter().any(|f| f.is_nullable());
-        let t = if Arc::ptr_eq(f, &self.arrays) { f.return_type(&types)? } else { f.return_field_from_args(args)?.data_type().clone() };
+        let t = if mixed(&types) { DataType::Utf8 } else if Arc::ptr_eq(f, &self.arrays) { f.return_type(&types)? } else { f.return_field_from_args(args)?.data_type().clone() };
         Ok(Arc::new(datafusion::arrow::datatypes::Field::new(self.name(), t, nullable)))
     }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let types = args.arg_fields.iter().map(|f| f.data_type().clone()).collect::<Vec<_>>();
+        if mixed(&types) {
+            let field = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(DataType::Binary));
+            args.args = args.args.iter().map(|a| a.cast_to(&DataType::Binary, None)).collect::<Result<_>>()?;
+            args.arg_fields = args.arg_fields.iter().map(field).collect();
+            args.return_field = field(&args.return_field);
+            let read = |a: &ArrayRef| a.as_binary::<i32>().iter().map(|b| b.map(String::from_utf8_lossy)).collect::<StringArray>();
+            return Ok(match self.joined.invoke_with_args(args)? {
+                ColumnarValue::Scalar(v) => ColumnarValue::Scalar(ScalarValue::try_from_array(&read(&v.to_array()?), 0)?),
+                ColumnarValue::Array(a) => ColumnarValue::Array(Arc::new(read(&a))),
+            });
+        }
         if !types.iter().any(list) {
             return self.joined.invoke_with_args(args);
         }

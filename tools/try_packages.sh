@@ -78,6 +78,16 @@ else
       env -u PONDRA_VERSION PATH="$try/serve:$PATH" SHELL=/bin/bash HOME="$try/hashed-home" PONDRA_INSTALL="$try/of-$kind" sh "$root/install.sh" > /dev/null
       [ -x "$try/of-$kind/pondra" ] && [ "$(head -1 "$try/took")" = "$name" ] || { echo "install.sh took $(cat "$try/took") of a release with a .tar.$kind" >&2; exit 1; }
     done
+    # its SHA256SUMS doesn't come: a named release that has one is refused, one from before 0.34.0 goes in unchecked
+    rm "$try/release/SHA256SUMS"
+    for v in 0.34.0 0.90.0 1.0.0; do
+      if PONDRA_VERSION=$v PATH="$try/serve:$PATH" SHELL=/bin/bash HOME="$try/hashed-home" PONDRA_INSTALL="$try/unsummed" sh "$root/install.sh" > /dev/null 2> "$try/refused.err" || [ -e "$try/unsummed/pondra" ]; then
+        echo "install.sh installed $v without its SHA256SUMS" >&2; exit 1
+      fi
+      grep -q "couldn't download the release's SHA256SUMS" "$try/refused.err" || { echo "install.sh didn't say why it refused $v:" >&2; cat "$try/refused.err" >&2; exit 1; }
+    done
+    PONDRA_VERSION=0.33.0 PATH="$try/serve:$PATH" SHELL=/bin/bash HOME="$try/hashed-home" PONDRA_INSTALL="$try/unsummed" sh "$root/install.sh" > /dev/null 2>&1
+    [ -x "$try/unsummed/pondra" ] || { echo "install.sh didn't install 0.33.0, which has no SHA256SUMS" >&2; exit 1; }
   fi
 fi
 echo "packages and installer ok"

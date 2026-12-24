@@ -1,0 +1,63 @@
+# Postgres's typed constant of a uuid, json or jsonb, `jsonb '…'`, is its cast, `'…'::jsonb`. Each was refused ("Unsupported SQL
+# type JSONB"). Postgres 16's answers; DuckDB reads `uuid '…'` and `json '…'` so too.
+query TTT
+SELECT jsonb '{"b": 1, "a": 2}', json '{"b": 1, "a": 2}', uuid 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'
+----
+{"a": 2, "b": 1} {"b": 1, "a": 2} a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+query TTB
+SELECT jsonb '{"a": [1, 2]}' -> 'a', json '{"a": 1}' ->> 'a', jsonb '{"a": 1}' @> jsonb '{}'
+----
+[1, 2] 1 true
+
+query TT
+SELECT pg_typeof(uuid 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), pg_typeof(jsonb '1')
+----
+uuid jsonb
+
+statement error 22P02 invalid input syntax for type uuid: "x"
+SELECT uuid 'x'
+
+statement error 22P02 invalid input syntax for type json
+SELECT jsonb '{'
+
+# in a table's default, a filter, a CASE and a VALUES
+statement ok
+CREATE TABLE tyc (id UUID DEFAULT uuid 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', doc JSONB DEFAULT jsonb '{}', n INT)
+
+statement ok
+INSERT INTO tyc VALUES (uuid 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', jsonb '{"k": 1.0}', 1)
+
+statement ok
+INSERT INTO tyc (n) VALUES (2)
+
+query TTI
+SELECT id, doc, n FROM tyc WHERE doc <> jsonb '{"k": 2}' ORDER BY n
+----
+b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"k": 1.0} 1
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {} 2
+
+query IT
+SELECT n, CASE WHEN id = uuid 'B0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11' THEN jsonb '[1]' ELSE doc END FROM tyc ORDER BY n
+----
+1 [1]
+2 {}
+
+# (a column or an alias of the name stays one)
+query TT
+SELECT uuid, json FROM (SELECT 'u' AS uuid, 'j' AS json) AS t
+----
+u j
+
+query T
+SELECT 'x' json
+----
+x
+
+statement ok
+DROP TABLE tyc
+
+query TT
+SELECT jsonb_array_element_text(NULL, 0), jsonb_array_element_text('[5]', 0)
+----
+NULL 5

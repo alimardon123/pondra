@@ -320,6 +320,10 @@ Meanwhile, a query big enough to spread runs only on the nodes of the release th
 plan it differently. The nodes of the other release are left out of it, not given a wrong share, and
 `pondra_spread_fewer_total{reason="release"}` counts each such query.
 
+Until the leader is upgraded too, don't send a `CREATE TABLE … AS` that named its job (the clients' `job=`) again
+through another node while its first try may still run. A leader older than 0.90.0 lets the first try take the table
+away with the second one's rows in it.
+
 On machines of their own that looks like this, however you run the binary:
 
 ```bash norun
