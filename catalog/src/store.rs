@@ -5662,7 +5662,7 @@ impl Catalog {
                 Ok(held) => held,
                 Err(e) => {
                     self.snapshotted.lock().unwrap().wait = SNAPSHOT_EVERY; // (a minute before the next try)
-                    return Err(e.into());
+                    return Err(self.fenced(e)); // (its flush may be the first to hear of a newer leader)
                 }
             };
             let mut s = self.snapshotted.lock().unwrap();
