@@ -289,7 +289,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let gone = crate::ddl::let_go(&dir, name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: this one takes its place)
     if crate::ddl::has_catalog(&dir, Some(&lake.node.reaches)).await? {
         ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from);
-        let attached = crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await?; // (an ATTACH plans nothing)
+        let attached = attach(lake, name, dir).await?;
         if let Some(a) = &of.agent {
             crate::agent::keep(lake, name, a).await?; // (the node's own, at a sign-in: an agent's branch kept for its EXPIRING again, `agent::ready`)
         }
@@ -349,7 +349,7 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
             return Err(e.context(format!("cloning {}", of.from)));
         }
     };
-    let attached = crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await?;
+    let attached = attach(lake, name, dir).await?;
     let mut out = j!({"database": name, "cloned": of.from, "tables": made["tables"], "dir": attached["dir"]});
     let notes: Vec<&str> = gone.as_deref().into_iter().chain(made["notice"].as_str()).collect();
     if !notes.is_empty() {
@@ -394,6 +394,11 @@ async fn base(lake: &Lake, from: &str) -> Result<(String, Bases)> {
     let Some(other) = other else { bail!("no database {from} here: a clone is of this database or one attached to it") };
     let bases = other.cat.get(BASES).await?.unwrap_or_default();
     Ok((other.url.clone(), bases))
+}
+
+/// The lake at `dir`, a branch made or found there, attached here as `name`. (By the node: an ATTACH plans nothing.)
+async fn attach(lake: &Lake, name: &str, dir: String) -> Result<Value> {
+    crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await
 }
 
 /// What a pin answers: its time, and when it was written (by that leader's clock), the key its pin
@@ -1070,8 +1075,9 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         // (another database's: its own leader does it, and this lake's lock isn't held meanwhile)
         let other = lake.attached.read().unwrap().iter().find(|(n, _)| *n == db).map(|(_, l)| l.clone());
         let other = other.with_context(|| format!("no database {db} here"))?;
-        // (its base is this lake: pinned here before it is asked, as `create` does. A `pondra sql` leads this lake with no address:
-        // the branch's leader would wait for it to end, and it for that leader's answer)
+        // (its base is this lake: pinned here before it is asked, as `create` does, by the node, as that leader would ask it: `may` was
+        // asked of the user. A `pondra sql` leads this lake with no address: the branch's leader would wait for it to end, and it for
+        // that leader's answer)
         let pinned = match other.cat.get::<Bases>(BASES).await? {
             Some(b) if b.base == lake.url => {
                 let away = b.own().is_some_and(|(_, b)| b.away());
