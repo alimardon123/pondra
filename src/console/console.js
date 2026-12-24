@@ -652,8 +652,8 @@ const palette = async () => (await more()).palette();
 // ------------------------------------------------------------------ settings, sign-in, keys
 function signin() {
   const token = T.token();
-  if (!token) return askToken('The token this node was started with (--admin-token, --write-token or --read-token)');
-  menu($('#signin'), [{ label: 'Sign in as someone else…', icon: 'key', run: () => askToken('A token this node takes') }, { label: 'Sign out', icon: 'close', run: () => { store.set('pondra.token', null); store.set('pondra.user', null); drawSignin(); refresh(); } }]);
+  if (!token) return askToken();
+  menu($('#signin'), [{ label: 'Sign in as someone else…', icon: 'key', run: () => askToken() }, { label: 'Sign out', icon: 'close', run: () => { store.set('pondra.token', null); store.set('pondra.user', null); drawSignin(); refresh(); } }]);
 }
 function drawSignin() { const b = $('#signin'), on = !!T.token(), who = store.get('pondra.user'); b.replaceChildren(icon(on ? 'key' : 'user'), on ? who || 'Signed in' : 'Sign in'); b.classList.toggle('on', on); }
 // (the sign-in dialog: settings.js)
@@ -737,7 +737,7 @@ function core() {
   NEW.forEach(([id, ic, title, run]) => register.command({ id, title, run }));
   for (const [id, title, keys, fn] of [['search', 'Search tables, files and commands', 'Ctrl K', palette], ['left', 'Show or hide the left pane', 'Ctrl B', () => pane('left')], ['bottom', 'Show or hide the bottom panel', 'Ctrl J', () => pane('bottom')],
     ['right', 'Show or hide the right pane', 'Ctrl Alt B', () => pane('right')], ['settings', 'Settings', '', settings],
-    ['restart', 'Restart Python', '', restart], ['python', 'Choose the Python…', '', choosePython], ['token', 'Sign in with a token…', '', () => askToken('The token this node was started with')],
+    ['restart', 'Restart Python', '', restart], ['python', 'Choose the Python…', '', choosePython], ['token', 'Sign in with a token…', '', () => askToken()],
     ['refresh', 'Refresh the catalog', '', refresh], ['keys', 'Keys', '?', () => settings('keys')]]) register.command({ id, title, keys, run: fn });
 }
 

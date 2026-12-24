@@ -25,7 +25,7 @@ one has moved on. [What stays stable](/pondra/reference/stability/) says what ev
 
 ## Upgrading to 0.90
 
-0.90 is the release after 0.33: 0.34 and 0.90 were never published, so what they changed comes with 0.90. Its tests
+0.90 is the release after 0.33: 0.34 and 0.80 were never published, so what they changed comes with 0.90. Its tests
 open a lake made by every release since 0.22, and upgrade a cluster of 0.33 nodes to 0.90 one node at a
 time while it takes writes. What follows is what you may have to change.
 
@@ -43,13 +43,16 @@ time while it takes writes. What follows is what you may have to change.
   `PONDRA_ADMIN_TOKEN_PREVIOUS`: it rewraps what the old one sealed.
 - **A node the shell or a `connect()` starts answers only that program**, a token or a signed-in user. Open
   its console from the link the shell prints.
-- **A lake whose nodes share a master key moves to format 3** as soon as every node runs 0.90: an admin
-  token, `PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND` or `PONDRA_SHARED_KEY_FILE` (which the Compose file
-  sets). Its leader then seals the lake's own keys and makes them new, so everyone signed in to the
-  console signs in again; tokens keep working. 0.33 refuses the lake from then on. A grant on another
-  database moves it to format 4, and an identity provider to format 5
-  ([formats](#which-releases-can-open-a-lake)). To be able to go back to 0.33, keep a copy of the lake from
+- **Everyone signed in to the console signs in again** where the lake's nodes share a master key (an admin
+  token, `PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND` or `PONDRA_SHARED_KEY_FILE`, which the Compose file sets):
+  the first 0.90 node to lead seals the lake's own keys and makes them new. Passwords and tokens keep working.
+- **`pondra sql --dir` beside a server with an admin token needs that token, to read too** (`PONDRA_ADMIN_TOKEN`).
+  0.33 read without it, so set it in the jobs that do.
+- **Every lake moves to format 38 by itself**, seconds after every node runs 0.90, and 0.33 refuses it from then
+  on ([formats](#which-releases-can-open-a-lake)). To be able to go back to 0.33, keep a copy of the lake from
   before the upgrade, as [above](#before-you-upgrade).
+- **A lake in a folder could be read by every user of its machine**, the catalog and the lake's keys too. 0.90 makes a
+  new lake's folder its user's alone and leaves those there are as they are: `chmod 700` each that others shouldn't read.
 
 </Aside>
 
@@ -64,8 +67,10 @@ time while it takes writes. What follows is what you may have to change.
 - An `INSERT … ON CONFLICT DO UPDATE` that gives one key twice (21000). `DO NOTHING` keeps the first.
 - A row with more values than the table has columns (42601). A keyed table's delete marker, `_deleted`,
   is given only by name (`INSERT INTO t (id, _deleted) …`), never as one value too many.
-- A value given for a `GENERATED ALWAYS` identity column (428C9), and a value longer than its `VARCHAR(n)`
-  (22001).
+- A text longer than its `VARCHAR(n)` or `CHAR(n)` (22001), in a column made from now on. One that 0.33 made keeps taking
+  them until `ALTER TABLE t ALTER COLUMN v TYPE VARCHAR(3)` sets its limit.
+- `SET DateStyle` to an order that reads the day first (0A000, with the date to write): 0.33 took it, and still read
+  `'03/04/2024'` as 4 March. A column with a scale below zero (`numeric(5,-1)`) is refused too.
 - An `INSERT INTO` a name no table has (42P01; `CREATE TABLE … AS SELECT` makes one), rows for a table
   dropped or renamed away (42P01), and a table with two primary keys (42P16).
 - A database, an attached lake or a catalog named `pondra`, the system's own name (42939). A schema, database, attached
@@ -88,8 +93,11 @@ time while it takes writes. What follows is what you may have to change.
 - **`map_extract` and `element_at` of a key the map lacks are `[]`**, as in DuckDB, where they were `[NULL]`.
 - **A string compared with a `jsonb` column is compared as JSON**, so `j = '{"b": 1, "a": 2}'` finds the
   row holding `{"a": 2, "b": 1}`.
-- **A `DOUBLE` that meets a `DECIMAL` is a `DOUBLE`**, and `avg` over a `DECIMAL` rounds its last place
-  where 0.33 cut it off.
+- **A `DOUBLE` that meets a `DECIMAL` is a `DOUBLE`**, and `avg` over a `DECIMAL` keeps 16 places, rounded, as a
+  quotient does: `1.6666666666666667`, where it was `1.66666`.
+- **`DESCRIBE t` names its columns `column_name`, `column_type`, `null`, `key`, `default` and `extra`**, as DuckDB does (they were
+  `column_name`, `data_type` and `is_nullable`), `SHOW TABLES` gives `name`, and `information_schema.columns` writes types
+  as Postgres does (`bigint`, `double precision`, where it wrote `Int64`, `Float32`). Look at the scripts that read them.
 - **A decimal's `round(x, 2)` has the scale it rounds to** wherever its type is told before its rows:
   a table made by `CREATE TABLE … AS SELECT round(sum(a) / sum(b), 2) …` takes `DECIMAL(33, 2)`, not
   `DECIMAL(34, 16)`, and Flight, ADBC and Postgres describe it so. A table made before keeps its types.
@@ -121,15 +129,12 @@ time while it takes writes. What follows is what you may have to change.
   and `2,y` used to lose its first row, which became the names; its columns are `column0` and `column1` now. Say
   `header => true` for a file whose names look like values (`country,2019,2020`), in a view over it too. A column with a
   value like `01234` is text.
-- MySQL's codes in `date_format(ts, '%d/%m/%Y')` and a JSON path after `->>` (`payload->>'$.a.b'`) now read
-  as those databases read them. 0.33 answered both wrongly.
+- **A JSON path after `->>`** (`payload->>'$.a.b'`) is read as MySQL reads it, where 0.33 answered null, and
+  `date_format` takes MySQL's codes that it refused (`%i`).
 - **Arithmetic refuses to overflow** (22003): `+`, `-`, `*` and `sum` of BIGINTs no longer wrap round, nor do those of DECIMALs
   past 38 digits.
 - **A quoted number beside a `DECIMAL` is the number it writes**, as in Postgres: `price = '1.005'` finds no row of a
   `DECIMAL(10, 2)` column, where 0.33 rounded it to the column's places and found 1.01, in an `UPDATE` and a `DELETE` too.
-- **A `BYTEA` written as text is Postgres's `\x` and its hex**, where 0.33 gave the bytes read as letters:
-  `CAST(file_read(path) AS VARCHAR)` is now that hex, and `decode(file_read(path))` is the text. Make again a materialized
-  view that casts bytes to text.
 - **`FLOAT` is 8 bytes**, as in Postgres; `REAL` stays 4. Columns already made keep their type.
 - **A `TIMESTAMPTZ` is read and written in the session's time zone**, as in Postgres. A session that sets none is in
   UTC, as before.
@@ -178,13 +183,12 @@ time while it takes writes. What follows is what you may have to change.
 - **A materialized view whose query has a subquery, made before 0.90.0**, follows the tables in it only once you make
   it again with `CREATE OR REPLACE`.
 - **Materialized view options `window`, `size_secs`, `session`, `gap_secs`, `lateness_secs`, `lag` and `expect` are
-  refused by name**: a window is the query's `GROUP BY`, `SCHEDULE` says when, and `EXPECT` is a clause.
+  refused by name**: a window is the query's `GROUP BY`, `SCHEDULE` says when, and `EXPECT` is a clause. So is
+  `refresh`, since Pondra picks how a view is kept from its query. A view made with it keeps its way.
   `pondra.expectations` is `pondra.checks`.
 - **A table keeps its past for 7 days**, where it was a day (`retention`).
 - **Some settings have new names** (`PONDRA_CACHE_MB` is `PONDRA_MEMORY_CACHE_MB`); an old name is refused and names
   the new one.
-- **A lake moves to format 38** by itself once every node runs 0.90.0. 0.33.0 refuses it from then on, so keep a copy
-  of the lake if you may need to go back.
 
 ### Memory, disks and metrics
 
@@ -229,7 +233,7 @@ def stats(port):
 ```
 
 ```text
-[('leader', '0.90.0', 1), ('follower', '0.90.0', 1)]
+[('leader', '0.90.0', 38), ('follower', '0.90.0', 38)]
 ```
 
 ```python
@@ -410,8 +414,7 @@ can't read. Until something moves it, the release before still opens it.
 | 3 | 0.90 | a lake's own keys sealed by a master key every node shares (`PONDRA_SECRET_KEY`, `PONDRA_KMS_COMMAND`, or the admin token when neither is set): from the first write in a lake the release makes, otherwise by its leader once every node knows format 3 |
 | 4 | 0.90 | a grant on another database (`GRANT … ON DATABASE`, `GRANT CLONE ON DATABASE`), which a node of 0.33 can't read: made only once every node knows format 4 |
 | 5 | 0.90 | an identity provider (`CREATE IDENTITY PROVIDER`), which an older node would ignore: made only once every node knows format 5 |
-| 6 to 16 | 0.90 | 6 to 8 (a table's files with their column ranges, typed) by themselves once every node knows them; 9 to 16 by what first needs each; all of them with 17 |
-| 17 | 0.90 | **every lake, by itself**, seconds after every node knows format 17: each table's record tells which files each of its versions held. It takes the lake past 6 to 16 as well, so a release before it refuses the lake from then on: keep a copy of the lake before you upgrade if you may want to go back |
+| 6 to 38 | 0.90 | **every lake, by itself**, seconds after every node knows format 38 (what each table's versions held and who wrote them, foreign keys that are enforced, a log that is smaller). A release before 0.90 refuses the lake from then on: keep a copy of the lake before you upgrade if you may want to go back |
 
 An older release refuses a newer lake by name, before it reads anything. The message has this shape,
 with the lake, its format and the release that wrote it filled in:
