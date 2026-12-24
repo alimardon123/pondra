@@ -4,7 +4,8 @@
 //! share one reservation per partition. A window that streams copies its string columns plain (`plain_below`), so the
 //! strings its views point into are no longer uncounted; still uncounted: what DataFusion keeps inside a window beyond
 //! those rows (a frame's rows behind those given out, `WindowAggExec`'s concatenation, the view columns a partition key
-//! or a function reads, which stay views).
+//! or a function reads, which stay views). Every streaming window gets this pair, but one `windows_by_batch` takes, which holds
+//! a few rows and counts them itself (its refusal is `refusal`, as this one's).
 //! `LeanExec` is the other operator here: a sort's output of strings holds only its own rows' strings (`LeanSorts`), and so
 //! does a join's whose rows another join gathers (`LeanBuilds`).
 use datafusion::arrow::array::Array;
@@ -13,7 +14,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{cast, CastExpr, Column};
 use datafusion::physical_expr::utils::collect_columns;
@@ -140,7 +141,7 @@ fn key_columns(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     crate::optimize::execs_seen(plan, &mut |node| {
         let streams = node.downcast_ref::<BoundedWindowAggExec>().map(|w| w.window_expr());
-        let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr()));
+        let windows = streams.or_else(|| node.downcast_ref::<WindowAggExec>().map(|w| w.window_expr())).or_else(|| crate::windows_by_batch::functions(node));
         for key in windows.unwrap_or_default().iter().flat_map(|w| w.partition_by()) {
             names.extend(collect_columns(key).into_iter().map(|c| c.name().to_string()));
         }
@@ -321,11 +322,7 @@ impl ExecutionPlan for HeldInExec {
 
     fn execute(&self, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let held = self.slots.0.lock().unwrap().get(&p).cloned();
-        // (the limit of the pool this query runs on, read once: its figure goes in the refusal's words, if it has one)
-        let limit = match ctx.memory_pool().memory_limit() {
-            MemoryLimit::Finite(bytes) => Some(bytes),
-            _ => None,
-        };
+        let pool = Arc::clone(ctx.memory_pool());
         // (the sorts feeding the window merge fewer spilled runs at once, so the pool keeps room for it: `store::window_sorts`)
         let ctx = crate::store::window_sorts(ctx);
         let s = self.input.execute(p, ctx)?;
@@ -339,21 +336,53 @@ impl ExecutionPlan for HeldInExec {
             }
             let b = bytes(&batch, extra);
             let mut h = held.lock().unwrap();
-            h.reservation.try_grow(b).map_err(|_| {
-                let figure = limit.map_or(String::new(), |bytes| format!(" ({} MB)", bytes >> 20));
-                let message = format!("out of memory: a window holds more rows than this node's memory for queries{figure}: partition it by more columns, or {}", crate::env::raise_memory());
-                // ("Resources exhausted" is what starts the frugal retry (`query::exhausted`): a window over whole partitions is
-                // answered there as a GROUP BY. A streaming window's retry would run out the same way, so its refusal is a plain
-                // error. Both give 53200 on every door, by the message's words.)
-                match whole {
-                    true => DataFusionError::ResourcesExhausted(message),
-                    false => DataFusionError::Execution(message),
-                }
-            })?;
+            h.reservation.try_grow(b).map_err(|_| refusal(pool.as_ref(), whole))?;
             h.batches.push_back((batch.num_rows(), b));
             Ok(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
+    }
+}
+
+/// The refusal of a window's batch that `pool` can't take: `ResourcesExhausted` where the window is over whole partitions (the
+/// frugal retry answers it), else a plain error. Both give 53200 on every door, by the message's words.
+pub(crate) fn refusal(pool: &dyn MemoryPool, whole: bool) -> DataFusionError {
+    let figure = match pool.memory_limit() {
+        MemoryLimit::Finite(bytes) => format!(" ({} MB)", bytes >> 20),
+        _ => String::new(),
+    };
+    let message = format!("out of memory: a window holds more rows than this node's memory for queries{figure}: partition it by more columns, or {}", crate::env::raise_memory());
+    // ("Resources exhausted" is what starts the frugal retry (`query::exhausted`): a window over whole partitions is answered
+    // there as a GROUP BY. A streaming window's retry would run out the same way, so its refusal is a plain error.)
+    match whole {
+        true => DataFusionError::ResourcesExhausted(message),
+        false => DataFusionError::Execution(message),
+    }
+}
+
+/// The memory of a window's step. It takes part in the pool from its start, whatever it holds: a sort alone in the pool fills it, and
+/// then its own merge finds no room (a `row_number()` over a million rows was refused under a user's 16 MB). It counts what is held
+/// past two batches: no step of DataFusion's counts those in its hand, and beside a sort's merge there may be no room for them (a lead
+/// over 700,000 rows was refused at 200 MB).
+pub(crate) struct Room {
+    pool: Arc<dyn MemoryPool>,
+    whole: bool,
+    hand: usize,
+    taken: MemoryReservation,
+}
+
+impl Room {
+    /// For the step `name`, over whole partitions or not (`refusal`).
+    pub(crate) fn new(name: String, pool: &Arc<dyn MemoryPool>, whole: bool) -> Self {
+        Room { pool: Arc::clone(pool), whole, hand: 0, taken: MemoryConsumer::new(name).with_can_spill(true).register(pool) }
+    }
+
+    /// A batch of so many bytes came in.
+    pub(crate) fn came(&mut self, bytes: usize) { self.hand = self.hand.max(2 * bytes); }
+
+    /// The step holds so many bytes now: refused where the pool has no room for them.
+    pub(crate) fn hold(&self, bytes: usize) -> Result<()> {
+        self.taken.try_resize(bytes.saturating_sub(self.hand)).map_err(|_| refusal(self.pool.as_ref(), self.whole))
     }
 }
 

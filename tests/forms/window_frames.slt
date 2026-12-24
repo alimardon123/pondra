@@ -1,0 +1,86 @@
+# Aggregates over frames of sorted rows, by rows and by a key (window_frames.rs)
+statement ok
+CREATE TABLE sales (id INT, shop INT, day DATE, at TIMESTAMP, price NUMERIC(10,2), n INT, w DOUBLE PRECISION)
+
+statement ok
+INSERT INTO sales SELECT i, i % 90, DATE '2024-01-01' + (i * 7) % 366, TIMESTAMP '2024-01-01 00:00:00' + ((i * 7919) % 500000) * INTERVAL '1 minute', CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 37 % 10000) / 100.0 END, i % 50, (i % 17) / 8.0 FROM generate_series(1, 9000) t(i)
+
+# the last 7 days, 24 hours and 1 month, by group
+query TTTIII
+SELECT sum(a), round(sum(b), 4), sum(c), max(d), min(e), count(f) FROM (SELECT sum(price) OVER w a, avg(price) OVER w b, count(price) OVER w c, max(n) OVER w d, min(n) OVER w e, sum(w) OVER w f FROM sales WINDOW w AS (PARTITION BY shop ORDER BY day RANGE BETWEEN INTERVAL '6 days' PRECEDING AND CURRENT ROW)) q
+----
+1387409.95 447013.84 27865 49 0 9000
+
+query TTR
+SELECT sum(a), sum(c), sum(f) FROM (SELECT sum(price) OVER w a, count(*) OVER w c, sum(w) OVER w f FROM sales WINDOW w AS (ORDER BY at RANGE BETWEEN INTERVAL '24 hours' PRECEDING AND CURRENT ROW)) q
+----
+10906172.5 237889 237812.25
+
+query TT
+SELECT sum(a), sum(c) FROM (SELECT sum(n) OVER w a, count(*) OVER w c FROM sales WINDOW w AS (PARTITION BY shop ORDER BY at DESC RANGE BETWEEN INTERVAL '1 month' PRECEDING AND INTERVAL '2 days' FOLLOWING)) q
+----
+2125049 86710
+
+# by a number and a DECIMAL, over NULLs, with frames of no rows
+query TTI
+SELECT sum(a), sum(c), count(a) FROM (SELECT sum(n) OVER w a, count(*) OVER w c FROM sales WINDOW w AS (PARTITION BY shop ORDER BY price RANGE BETWEEN 2.5 PRECEDING AND 1.25 FOLLOWING)) q
+----
+4953210 202089 9000
+
+query TTI
+SELECT sum(a), sum(c), count(a) FROM (SELECT sum(n) OVER w a, count(*) OVER w c FROM sales WINDOW w AS (PARTITION BY shop ORDER BY price NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 1 PRECEDING)) q
+----
+1687437 68732 6428
+
+query TTI
+SELECT sum(a), sum(c), count(a) FROM (SELECT sum(price) OVER w a, count(*) OVER w c FROM sales WINDOW w AS (PARTITION BY shop ORDER BY id RANGE BETWEEN 100 FOLLOWING AND 300 FOLLOWING)) q
+----
+807349.7 17550 8813
+
+query TT
+SELECT sum(a), sum(c) FROM (SELECT sum(n) OVER w a, count(*) OVER w c FROM sales WINDOW w AS (ORDER BY w DESC RANGE BETWEEN 0.25 PRECEDING AND 0.5 FOLLOWING)) q
+----
+728417726 29711321
+
+# so many rows around each
+query TTTIR
+SELECT sum(a), round(sum(b), 4), sum(c), sum(d), sum(e) FROM (SELECT sum(price) OVER w a, avg(price) OVER w b, count(price) OVER w c, max(n) OVER w d, sum(w) OVER w e FROM sales WINDOW w AS (PARTITION BY shop ORDER BY day, id ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)) q
+----
+2801930.57 447050.4086 56414 386900 61091.625
+
+query TTTI
+SELECT sum(a), sum(c), sum(d), count(a) FROM (SELECT sum(n) OVER w a, count(price) OVER w c, min(price) OVER w d FROM sales WINDOW w AS (PARTITION BY shop ORDER BY id ROWS BETWEEN 5 PRECEDING AND 3 PRECEDING)) q
+----
+634610 23928 167489.04 8730
+
+query TTI
+SELECT sum(a), sum(c), count(a) FROM (SELECT sum(n) OVER w a, count(price) OVER w c FROM sales WINDOW w AS (PARTITION BY shop ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING)) q
+----
+642395 24174 8820
+
+query ITTTTI
+SELECT shop, day, price, sum(price) OVER w, round(avg(n) OVER w, 4), count(*) OVER w FROM sales WHERE shop = 3 AND id < 1200 WINDOW w AS (PARTITION BY shop ORDER BY day RANGE BETWEEN INTERVAL '30 days' PRECEDING AND INTERVAL '30 days' FOLLOWING) ORDER BY day
+----
+3 2024-01-22 1.11 35.32 18 2
+3 2024-02-09 34.21 35.32 18 2
+3 2024-03-22 NULL 34.11 13 2
+3 2024-04-09 34.11 34.11 13 2
+3 2024-05-21 0.91 34.92 33 2
+3 2024-06-08 34.01 102.63 33 3
+3 2024-07-02 67.71 102.53 23 3
+3 2024-07-20 0.81 68.52 23 2
+3 2024-08-31 67.61 68.32 18 2
+3 2024-09-18 0.71 102.73 26.3333 3
+3 2024-10-12 34.41 102.63 33 3
+3 2024-10-30 67.51 101.92 33 2
+3 2024-12-11 34.31 101.72 28 2
+3 2024-12-29 67.41 101.72 28 2
+
+# an edge past its type's range is no edge
+query T
+SELECT sum(c) FROM (SELECT count(*) OVER (ORDER BY id RANGE BETWEEN 2147483647 PRECEDING AND 2147483647 FOLLOWING) c FROM sales) q
+----
+81000000
+
+statement ok
+DROP TABLE sales

@@ -284,6 +284,8 @@ oom engine
 checked engine
 first_rows engine
 packed_sort engine
+window_frames engine
+windows_by_batch engine
 moment_format engine
 moment_text engine
 decimal_sums engine
@@ -347,6 +349,7 @@ ranks engine
 tasks engine
 temp engine
 tier engine
+time_steps engine
 top engine
 txn engine
 types engine

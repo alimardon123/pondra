@@ -63,7 +63,7 @@ Options:
           [default: 0]
 
       --backlog <BACKLOG>
-          Rows allowed to wait in the log for tiering before commits pause (backpressure). Lower it for less memory, raise it to absorb longer bursts
+          Rows allowed to wait in the log for tiering before commits pause (backpressure). Small writes (a hundredth of it or fewer rows) pause a quarter later. Lower it for less memory, raise it to absorb longer bursts
           
           [default: 10000000]
 
