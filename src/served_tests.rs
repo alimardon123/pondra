@@ -252,7 +252,7 @@ mod tests {
                 let (f, s) = (f.clone(), s.clone());
                 async move {
                     s.fetch_add(1, SeqCst);
-                    if f.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    if f.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
                     }
                     next.run(req).await
