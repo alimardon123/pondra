@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures::future::Either;
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
+use datafusion::arrow::ipc::writer::{write_message, DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions};
 use datafusion::arrow::ipc::{reader::{StreamDecoder, StreamReader}, CompressionType};
 use datafusion::arrow::record_batch::RecordBatch;
 use serde::{Deserialize, Serialize};
@@ -382,6 +382,9 @@ impl Flush {
         self.parts.iter().find_map(|p| p.src.as_ref()).map(|s| s.producer.clone()).or_else(|| changes.then(|| "txn:".into()))
     }
 
+    /// The rows it puts in the log.
+    fn rows(&self) -> u64 { self.parts.iter().map(|p| p.rows).sum() }
+
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).
     fn barrier(&self) -> bool {
@@ -559,15 +562,18 @@ impl Refusal {
 /// again (audit 12-22 H2). A leader that was never reached wrote nothing, and the call's own error says so. It is on its way
 /// until then (`landing::post`): no cancel or timeout says it was stopped.
 pub async fn ask_leader(node: &crate::node_state::NodeState, to: &str, write: calls::Call, producer: impl FnOnce() -> String) -> Result<calls::Reply> {
-    let answer = match crate::landing::post(node, to, write).await {
+    let e = match crate::landing::post(node, to, write).await {
         Err(e) if calls::unsent(node, &e) || crate::landing::stopped(&e) => return Err(e),
-        Err(e) => Err(e),
+        Err(e) => e,
         // (a node's own refusal names its SQLSTATE, or is a 503 made before the write ran; 502 and 504 are a proxy's)
-        Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => Err(anyhow!("HTTP status {}", r.status)),
-        Ok(r) => led(to, r)?.whole().await,
+        Ok(r) if matches!(r.status, 502 | 504) && r.sqlstate.is_none() => anyhow!("HTTP status {}", r.status),
+        Ok(r) => return led(to, r),
     };
-    answer.map_err(|e| Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(&producer()))
+    Err(lost(to, e, &producer()))
 }
+
+/// What `producer` hears when the answer of the leader at `to` to its write was lost, as `e` says (`Refusal::told`).
+pub fn lost(to: &str, e: anyhow::Error, producer: &str) -> anyhow::Error { Refusal { why: format!("the answer of the leader at {to} was lost ({e:#})"), lost: true }.told(producer) }
 
 /// A statement's error, where something it did before stands, as `why` says: refused as never run (57P03: its leader moved, or
 /// its node catches up), a client sends the whole of it again by itself, which would do that part twice, or meet it. So it is
@@ -651,8 +657,9 @@ impl To {
             To::Local(seq) => seq.submit(f).await,
             To::Leader(addr, untaken, node) => {
                 let call = calls::Call::post("/cluster/commit", encode_flush(&f)?);
-                let reply = if f.answered_for() { crate::landing::post(node, addr, call).await } else { calls::call(node, addr, call).await };
-                led(addr, reply.inspect_err(|_| untaken.notify_one())?)?.checked()?.json().await
+                // (a sequence set, by no job of its client's: once more, after others took values of it, it would give those out again)
+                let reply = if f.answered_for() { ask_leader(node, addr, call, || "copy:".into()).await } else { calls::lead(node, addr, call).await.and_then(|r| led(addr, r)) };
+                reply.inspect_err(|_| untaken.notify_one())?.checked()?.json().await
             }
         }
     }
@@ -857,7 +864,7 @@ async fn send(lake: &Lake, to: &To, mut pending: Vec<Append>, mut turn: Option<o
                 }
                 To::Leader(addr, untaken, node) => {
                     f.later = later_ok(lake, &f);
-                    let request = calls::call(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
+                    let request = calls::lead(&node, addr, calls::Call::post("/cluster/commit", encode_flush(&f)?));
                     drop(done.take()); // (sent in order; over HTTP they may still arrive out of order, rarely)
                     unanswered = true;
                     let response = request.await.inspect_err(|e| {
@@ -1043,11 +1050,11 @@ fn logged(b: &RecordBatch, small: bool) -> Result<RecordBatch> {
 
 /// Each part's rows as the log holds them (`logged`, then `encode_ipc`; no bytes for no rows), and their count in the part. Past a
 /// slice of values on a thread that may block, so what is worked out beside it goes on (`pack_seeded`).
-async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Part, Vec<u8>)>> {
+async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Part, Pieces)>> {
     let values: usize = parts.iter().map(|(_, b)| crate::answer::size(b)).fold(0, usize::saturating_add);
     let encode = move || {
         let one = |(part, b): (Part, RecordBatch)| {
-            let bytes = if b.num_rows() > 0 { encode_ipc(&[logged(&b, small)?])? } else { vec![] };
+            let bytes = if b.num_rows() > 0 { encode_pieces(&[logged(&b, small)?], slices_of, CompressionType::ZSTD)? } else { Pieces::default() };
             Ok((Part { rows: b.num_rows() as u64, ..part }, bytes))
         };
         crate::machine::own_work(values, || parts.into_iter().map(one).collect())
@@ -1090,21 +1097,18 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
     let small = crate::format::at_packed(&lake.cat).await; // (once: the lake's format is read before both encodes below)
     let (appended, made) = tokio::try_join!(encoded(appended, small), derived(lake, &by_table, &by))?;
     let made = encoded(made.into_iter().map(|(table, batch)| (part(&table, None, None, None), batch)).collect(), small).await?;
-    let (mut data, mut parts) = (vec![], vec![]);
+    let (mut data, mut parts) = (Pieces::default(), vec![]);
     for (part, bytes) in appended.into_iter().chain(made) {
         parts.push(Part { off: data.len() as u64, len: bytes.len() as u64, ..part });
-        match data.is_empty() {
-            true => data = bytes,
-            false => data.extend(bytes),
-        }
+        data.append(bytes);
     }
     let mut f = Flush { parts, packed, ..Default::default() };
     if data.len() > inline_bytes(lake) {
         f.path = format!("log/{}-{:015}.seg", uuid::Uuid::new_v4().simple(), now_ms()); // (a random first part: every node's flushes spread over the key range, C5; the catalog holds each path)
-        lake.put(&f.path, data).await?;
+        lake.put(&f.path, data.into_iter().collect::<object_store::PutPayload>()).await?;
         maybe_crash("after_seg_put", &lake.node);
     } else {
-        f.data = data.into();
+        f.data = data.whole().into();
     }
     Ok(f)
 }
@@ -1125,6 +1129,48 @@ pub fn decode_flush(body: Bytes) -> Result<Flush> {
 
 // ---------------------------------------------------------------- the sequencer (leader)
 
+/// The rows in the log that aren't in files yet, of all tables, as the leader counts them (`Lake::backlog`): what makes writes wait
+/// (`Pace`), the gauge, and whether an idle node still has something to do. Up as a commit is made, down as a fold lands, and set right by
+/// each tiering round, which reads what each table there is has waiting (`passed`, invariant 577).
+#[derive(Default)]
+pub struct Backlog {
+    rows: std::sync::atomic::AtomicU64,
+    since: Mutex<Vec<(u64, u64)>>, // the rows of each commit since the last round's look, under its number
+}
+
+impl Backlog {
+    pub fn rows(&self) -> u64 { self.rows.load(Ordering::Relaxed) }
+
+    /// `rows` go in with commit `n`.
+    pub fn add(&self, n: u64, rows: u64) {
+        let mut since = self.since.lock().unwrap();
+        if since.len() >= 4096 {
+            // (no round looked for long, or none ever does: the older half is one entry from here on, under its last number)
+            let older = since.drain(..2048).fold((0, 0), |a, b| (b.0, a.1 + b.1));
+            since.insert(0, older);
+        }
+        match since.last_mut() {
+            Some(last) if last.0 == n => last.1 += rows,
+            _ => since.push((n, rows)),
+        }
+        self.rows.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    /// A fold took `rows` out of the log.
+    pub fn folded(&self, rows: u64) {
+        let _one = self.since.lock().unwrap();
+        self.rows.store(self.rows().saturating_sub(rows), Ordering::Relaxed);
+    }
+
+    /// The tables there are have `rows` waiting through commit `n`. What was counted before then is let go, with the rows whose table went:
+    /// those of a table dropped with PURGE, or of a view dropped or made again, are folded by nobody.
+    pub fn passed(&self, n: u64, rows: u64) {
+        let mut since = self.since.lock().unwrap();
+        since.retain(|c| c.0 > n);
+        self.rows.store(rows + since.iter().map(|c| c.1).sum::<u64>(), Ordering::Relaxed);
+    }
+}
+
 pub struct Sequencer {
     tx: mpsc::Sender<Arrival>,
     pub commit_ms: Arc<Mutex<Vec<f64>>>, // catalog commit latencies, for /stats
@@ -1133,18 +1179,25 @@ pub struct Sequencer {
     alone: Held, // (the tables a keyed write's leader lands rows in itself, `Sequencer::alone`: its flushes are made under them)
     ended: Arc<tokio::sync::Notify>, // (a pause, whose flushes wait in the sequencer's loop: `Hold::waiting`)
     tiering: Arc<std::sync::atomic::AtomicUsize>, // (tiering rounds holding the lake's lock: `Pace`)
-    backlog: Option<u64>, // (`Pace::rows`: `behind`)
+    backlog: Option<u64>, // (`Pace::rows`: `behind`, `paced`)
     awaited: Arc<std::sync::atomic::AtomicUsize>, // (those who wait for the flushes left: no pause holds them up, `settled`)
     left: Arc<crate::lake_lock::Left>, // the flushes whose asker went away before they were committed (`settled`)
 }
 
 /// Backpressure (`serve --backlog`): while more than `rows` rows wait in the log to be tiered,
-/// commits pause, so writers slow to what tiering sustains instead of memory growing. The pause can't hold back a write that has the lake's lock,
-/// as tiering needs it: past `rows`, tiering takes the lock for its folds, so such a write waits too (`Sequencer::behind`).
+/// commits pause, so writers slow to what tiering sustains instead of memory growing. A small write goes on a quarter further
+/// (`line`). The pause can't hold back a write that has the lake's lock, as tiering needs it: an append waits before it takes the
+/// lock (`Sequencer::paced`), and past the small writes' line tiering takes the lock for its folds, so that any other such write
+/// waits too (`Sequencer::behind`).
 pub struct Pace {
     pub rows: u64,
     pub lock: Arc<crate::lake_lock::LakeLock>, // the lake's, which tiering takes (`App::tier_step`)
 }
+
+/// The rows that may wait in the log, `--backlog` of them being `most`, as a write of `rows` rows goes in: a quarter more for a small
+/// one, of a hundredth of `most` or fewer. A load fills the log up to the line, and the small write that came next crossed it and
+/// waited for all the load's folds: 3 s for 77,000 rows (invariant 576, ADR-119).
+fn line(most: u64, rows: u64) -> u64 { if rows <= most / 100 { most + most / 4 } else { most } }
 
 /// One more of what a counter counts, while kept: a tiering round that holds the lake's lock (`Sequencer::tiering`), or one
 /// who waits for the flushes left (`Sequencer::settled`).
@@ -1244,7 +1297,7 @@ impl Sequencer {
             let marks = entries.iter().map(|(k, v)| Ok((&k[2..], serde_json::from_slice::<Mark>(v)?.tiered))).collect::<Result<BTreeMap<&str, u64>>>()?;
             let from = marks.values().copied().min().unwrap_or(u64::MAX - 1);
             let rows: u64 = waiting(&lake, from, None, |t| Some(marks.get(t).copied().unwrap_or(u64::MAX))).await?.values().sum();
-            lake.backlog.fetch_add(rows, Ordering::Relaxed);
+            lake.backlog.passed(next - 1, rows);
         }
         lake.node.trace("the log's backlog counted");
         let (tx, mut rx) = mpsc::channel::<Arrival>(10_000);
@@ -1294,7 +1347,15 @@ impl Sequencer {
                 // rename's hold) may be waiting for this very round, and tiering for them. So may whoever takes the lock, a
                 // tiering round too, for the flushes left (`settled`).
                 let tiering_can = |p: &Pace| asked.load(Ordering::Relaxed) == 0 && (tiers.load(Ordering::Relaxed) > 0 || p.lock.try_lock().is_ok());
-                while pace.as_ref().is_some_and(|p| lake.backlog.load(Ordering::Relaxed) > p.rows && tiering_can(p)) {
+                // Everything that queued up during the previous commit goes into this one, after the flushes a pause kept.
+                let mut batch = std::mem::take(&mut waiting);
+                batch.extend(first);
+                loop {
+                    batch.extend(std::iter::from_fn(|| rx.try_recv().ok()));
+                    let rows = batch.iter().map(|(f, _)| f.rows()).max().unwrap_or(0); // (a big one among them waits for all: they go in the order they came)
+                    if !pace.as_ref().is_some_and(|p| lake.backlog.rows() > line(p.rows, rows) && tiering_can(p)) {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 // …and for the room the lake's upkeep needs on its disk (`store::short_of_room`), while it can take the lock
@@ -1306,12 +1367,6 @@ impl Sequencer {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     eprintln!("writes go on: room on the lake's disk again, or the lake's lock is held for them");
-                }
-                // Everything that queued up during the previous commit goes into this one, after the flushes a pause kept.
-                let mut batch = std::mem::take(&mut waiting);
-                batch.extend(first);
-                while let Ok(f) = rx.try_recv() {
-                    batch.push(f);
                 }
                 (batch, waiting) = parted(batch, &pauses, &alones);
                 if batch.is_empty() {
@@ -1364,8 +1419,16 @@ impl Sequencer {
         Ok(hold)
     }
 
-    /// Do more rows wait in the log to be tiered than `--backlog` allows (`Pace`)?
-    pub fn behind(&self, lake: &Lake) -> bool { self.backlog.is_some_and(|most| lake.backlog.load(Ordering::Relaxed) > most) }
+    /// Do more rows wait in the log to be tiered than a write of `rows` rows may go in beside (`Pace`)?
+    pub fn behind(&self, lake: &Lake, rows: u64) -> bool { self.backlog.is_some_and(|most| lake.backlog.rows() > line(most, rows)) }
+
+    /// Waits while tiering is `behind` for a write of `rows` rows: an append's, before it takes the lake's lock, under which the
+    /// sequencer's own pause lets it by.
+    pub async fn paced(&self, lake: &Lake, rows: u64) {
+        while self.behind(lake, rows) && !self.tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     /// Answered once every flush sequenced before it is committed. (Alone, it writes no commit of its own: a RENAME or DROP
     /// made two, 11-30 dbt bench.)
@@ -2114,7 +2177,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             acks[i].row = before(&p.table) + rows.iter().map(|p| p.2).sum::<u64>();
             rows.push((base + p.off, p.len, p.rows));
             into.part(&p.table, p.src.as_ref().and_then(|s| s.by.as_ref()));
-            lake.backlog.fetch_add(p.rows, Ordering::Relaxed);
+            lake.backlog.add(*next, p.rows);
         }
         let seg = match (parts.is_empty() && filings.is_empty(), inlined) {
             (true, _) => 0,
@@ -2240,9 +2303,7 @@ fn stamp_file(d: &mut DataFile, seg: u64, ms: u64) {
 /// 7.8–9.0 s in slices, with the same log bytes). The slices' messages go in order, so the stream reads
 /// as if the batch were written whole, in as many batches as slices: a reader takes them all (`constraints::decode`),
 /// and a logged batch's row ids, one first id for the stream (`sys::compact`), run on across them (`decode_part`).
-pub fn encode_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    encode_sliced(batches, |values| (values / SLICE).clamp(1, slices_here()))
-}
+pub fn encode_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> { encode_sliced(batches, slices_of) }
 
 /// ZSTD's level, a data file's too: TPC-H's rows are written a quarter faster than at Arrow's own, 3, in 1 to 4% more bytes, and
 /// a logged batch lives until its rows are in files.
@@ -2261,6 +2322,59 @@ fn slices_here() -> usize {
     crate::store::partitions_of(crate::store::memory_limit())
 }
 
+/// How many slices a batch of this many bytes of values is cut into on this machine.
+fn slices_of(values: usize) -> usize { (values / SLICE).clamp(1, slices_here()) }
+
+/// Bytes in the pieces they were made in, in order: a big one is kept as it is and small ones are put together, so what is written
+/// from them (a log object, `pack_as`) is never held a second time as one run of bytes (ADR-117).
+#[derive(Default)]
+struct Pieces {
+    done: Vec<Bytes>,
+    last: Vec<u8>, // (still added to: after `done`)
+}
+
+impl Pieces {
+    /// The least a piece of its own holds.
+    const OWN: usize = 1 << 20;
+
+    fn len(&self) -> usize { self.done.iter().map(Bytes::len).sum::<usize>() + self.last.len() }
+
+    fn push(&mut self, bytes: Bytes) {
+        if bytes.len() < Self::OWN {
+            return self.last.extend_from_slice(&bytes);
+        }
+        self.end_last();
+        self.done.push(bytes);
+    }
+
+    fn append(&mut self, more: Pieces) { more.into_iter().for_each(|b| self.push(b)); }
+
+    fn end_last(&mut self) {
+        if !self.last.is_empty() {
+            self.done.push(std::mem::take(&mut self.last).into());
+        }
+    }
+
+    /// One run of bytes: copied only where there are several pieces, each let go as it is.
+    fn whole(self) -> Vec<u8> {
+        if self.done.is_empty() {
+            return self.last;
+        }
+        let mut all = Vec::with_capacity(self.len());
+        self.into_iter().for_each(|b| all.extend_from_slice(&b));
+        all
+    }
+}
+
+impl IntoIterator for Pieces {
+    type Item = Bytes;
+    type IntoIter = std::vec::IntoIter<Bytes>;
+    fn into_iter(mut self) -> Self::IntoIter {
+        self.end_last();
+        self.done.into_iter()
+    }
+}
+
 /// The batches as one Arrow IPC stream, each cut into `slices(values)` row slices, where `values` is the batch's bytes
 /// of values. One path for every batch, as StreamWriter does inside (the schema message, then each batch's dictionary
 /// messages and batch message, then the end-of-stream marker), so one slice writes StreamWriter's bytes. A batch's
@@ -2268,17 +2382,17 @@ fn slices_here() -> usize {
 /// messages are appended in row order. A schema with a dictionary column is never cut: each slice would carry its own
 /// dictionaries, which a reader takes as replacements of the first.
 pub fn encode_sliced(batches: &[RecordBatch], slices: impl Fn(usize) -> usize) -> Result<Vec<u8>> {
-    encode_as(batches, slices, CompressionType::ZSTD)
+    Ok(encode_pieces(batches, slices, CompressionType::ZSTD)?.whole())
 }
 
 /// `encode_ipc`, compressed by LZ4: what a shuffle's pieces are sent and kept as (`spill.rs`). They live for one query,
 /// and LZ4 writes them about 2 times as fast as ZSTD and reads them 3 times as fast, at about 1.6 times the bytes
 /// (TPC-DS web_sales' keys and sums, 12-06). On 3 nodes of 2 cores, TPC-DS SF10's shuffles went 5 to 27% faster.
 pub fn encode_piece(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    encode_as(batches, |values| (values / SLICE).clamp(1, slices_here()), CompressionType::LZ4_FRAME)
+    Ok(encode_pieces(batches, slices_of, CompressionType::LZ4_FRAME)?.whole())
 }
 
-fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: CompressionType) -> Result<Vec<u8>> {
+fn encode_pieces(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: CompressionType) -> Result<Pieces> {
     let values: usize = batches.iter().map(crate::answer::size).fold(0, usize::saturating_add);
     // (compressed only where a usize is 8 bytes: arrow-ipc 59 writes a compressed buffer's length as a `usize`, 4 bytes on a
     // page's wasm32, and reads it back as 8, so a page's log couldn't be read ("Invalid uncompressed length"); 60 fixes it,
@@ -2291,15 +2405,15 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
     let generator = IpcDataGenerator {};
     let mut tracker = DictionaryTracker::new(false);
     let mut ctx = IpcWriteContext::default();
-    let mut buf = vec![];
-    write_message(&mut buf, generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &opts), &opts)?;
+    let mut buf = Pieces::default();
+    add_message(&mut buf, generator.schema_to_bytes_with_dictionary_tracker(&schema, &mut tracker, &opts), &opts)?;
     for b in batches {
         let b = crate::answer::compact(b.clone());
         let n = if dictionaries { 1 } else { slices(crate::answer::size(&b)).min(b.num_rows()) };
         if n <= 1 {
             let (dicts, batch) = generator.encode(&b, &mut tracker, &opts, &mut ctx)?;
             for m in dicts.into_iter().chain(std::iter::once(batch)) {
-                write_message(&mut buf, m, &opts)?;
+                add_message(&mut buf, m, &opts)?;
             }
             continue;
         }
@@ -2316,25 +2430,32 @@ fn encode_as(batches: &[RecordBatch], slices: impl Fn(usize) -> usize, codec: Co
                 .collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("a log slice's encoder panicked")))).collect::<Result<Vec<_>>>()
         })?;
-        for p in parts {
-            buf.extend_from_slice(&p);
-        }
+        parts.into_iter().for_each(|p| buf.append(p));
     }
     // The end-of-stream marker: the continuation marker, then a zero length (metadata V5, as the writer writes it).
-    buf.extend_from_slice(&[0xff; 4]);
-    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.last.extend_from_slice(&[0xff; 4]);
+    buf.last.extend_from_slice(&0u32.to_le_bytes());
     Ok(buf)
+}
+
+/// A message's header (which says its body's length), then its body, padded as the encoder left it: `write_message`'s bytes, the
+/// body not copied where it is a piece of its own.
+fn add_message(to: &mut Pieces, mut message: EncodedData, opts: &IpcWriteOptions) -> Result<()> {
+    let body = std::mem::take(&mut message.arrow_data);
+    write_message(&mut to.last, message, opts)?;
+    to.push(body.into());
+    Ok(())
 }
 
 /// One slice's messages: its dictionaries (none for a schema without them), then its batch, with a dictionary tracker
 /// and a codec context of its own.
-fn encode_slice(part: &RecordBatch, opts: &IpcWriteOptions) -> Result<Vec<u8>> {
+fn encode_slice(part: &RecordBatch, opts: &IpcWriteOptions) -> Result<Pieces> {
     let mut tracker = DictionaryTracker::new(false);
     let mut ctx = IpcWriteContext::default();
     let (dicts, batch) = IpcDataGenerator {}.encode(part, &mut tracker, opts, &mut ctx)?;
-    let mut out = vec![];
+    let mut out = Pieces::default();
     for m in dicts.into_iter().chain(std::iter::once(batch)) {
-        write_message(&mut out, m, opts)?;
+        add_message(&mut out, m, opts)?;
     }
     Ok(out)
 }
@@ -2498,6 +2619,63 @@ mod tests {
         lake.cat.close().await?;
         crate::memory_lake::forget_memory(&url);
         Ok(())
+    }
+
+    /// Past the log's line a big write waits for tiering, in the sequencer and before it takes the lake's lock, and a small one goes
+    /// on a quarter further. Tiering takes the lock for its folds only once the small ones wait too.
+    #[tokio::test]
+    async fn a_small_write_goes_past_the_line_a_big_one_waits_at() -> Result<()> {
+        let url = format!("memory://line-{}", uuid::Uuid::new_v4().simple());
+        let lake = Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
+        let seq = Sequencer::start(lake.clone(), Some(Pace { rows: 1000, lock: Arc::new(crate::lake_lock::LakeLock::of(&lake)) })).await?;
+        let table = Arc::new(TableMeta::with_columns(vec![("k".into(), "BIGINT".into())]));
+        seq.submit(Flush { defined: vec![("t".into(), table)], ..Default::default() }).await?;
+        let flush = async |n: u64, rows: i64| {
+            let batch = RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef)]).unwrap();
+            let src = Src { producer: format!("w{n}"), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
+            pack(&lake, &[Append { table: "t".into(), src, batch, ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }]).await
+        };
+        let holds = |rows: u64| lake.backlog.passed(u64::MAX, rows);
+        let (at_once, goes) = (Duration::from_millis(300), Duration::from_secs(20));
+        holds(1000);
+        tokio::time::timeout(goes, seq.submit(flush(1, 11).await?)).await.expect("up to the line any write goes in")?;
+        holds(1200);
+        tokio::time::timeout(goes, seq.submit(flush(2, 10).await?)).await.expect("past it a small one still does")?;
+        assert!(!seq.behind(&lake, 0), "and tiering leaves the lock to the writers");
+        let (mut big, mut before_the_lock) = (Box::pin(seq.submit(flush(3, 11).await?)), Box::pin(seq.paced(&lake, 11)));
+        assert!(tokio::time::timeout(at_once, &mut big).await.is_err(), "a big one waits");
+        assert!(tokio::time::timeout(at_once, &mut before_the_lock).await.is_err(), "and one that is to take the lock, before it does");
+        holds(1251);
+        assert!(seq.behind(&lake, 0));
+        assert!(tokio::time::timeout(at_once, seq.paced(&lake, 1)).await.is_err(), "a quarter past it a small one waits too");
+        holds(0);
+        big.await?; // (tiered: they go on)
+        before_the_lock.await;
+        assert_eq!(lake.backlog.rows(), 11, "the big one is in");
+        lake.cat.close().await?;
+        crate::memory_lake::forget_memory(&url);
+        Ok(())
+    }
+
+    /// A round's look at the log sets the count right through its commit, and leaves what came after it. With no look for long the
+    /// count holds, and what it keeps of the commits stays small.
+    #[test]
+    fn a_look_at_the_log_sets_the_count_of_its_waiting_rows_right() {
+        let count = Backlog::default();
+        for (n, rows) in [(5, 10), (5, 1), (6, 3), (7, 20)] {
+            count.add(n, rows);
+        }
+        count.passed(6, 4); // (ten of them were of a table that went)
+        assert_eq!(count.rows(), 24);
+        count.folded(4);
+        count.passed(7, 20);
+        assert_eq!(count.rows(), 20);
+        count.folded(30);
+        assert_eq!(count.rows(), 0, "never below none");
+        (8..20_008).for_each(|n| count.add(n, 1));
+        assert!(count.rows() == 20_000 && count.since.lock().unwrap().len() <= 4096);
+        count.passed(20_006, 0);
+        assert_eq!(count.rows(), 1);
     }
 
     /// A node that is leaving sends its own lines to its leader as `later`: nobody waits for them, so the leader answers once they are
@@ -2676,7 +2854,7 @@ mod tests {
         for big in [SLICE as i64 / 8 + 1, 10] {
             let part = |t: &str| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default() };
             let given = [("a", of(big)), ("b", of(0)), ("a", of(1))];
-            let made = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect(), false).await.unwrap();
+            let made: Vec<(Part, Vec<u8>)> = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect(), false).await.unwrap().into_iter().map(|(p, b)| (p, b.whole())).collect();
             assert_eq!(made.len(), given.len());
             for ((part, bytes), (table, rows)) in made.iter().zip(&given) {
                 assert_eq!((part.table.as_str(), part.rows as usize, bytes.is_empty()), (*table, rows.num_rows(), rows.num_rows() == 0));
@@ -2701,15 +2879,15 @@ mod tests {
             Ok(datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?)
         };
         assert!(!crate::format::at_packed(&lake.cat).await, "a lake nobody stamped isn't at PACKED");
-        let plain = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?;
-        assert!(!has(plain[0].1.as_slice()), "as they were, before the format moves");
+        let plain = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?.remove(0).1.whole();
+        assert!(!has(&plain), "as they were, before the format moves");
         crate::format::set(&lake, crate::format::PACKED).await?;
-        let packed = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?;
-        assert!(has(packed[0].1.as_slice()), "the marks, once the lake is at PACKED");
+        let packed = encoded(vec![(part(), rows.clone())], crate::format::at_packed(&lake.cat).await).await?.remove(0).1.whole();
+        assert!(has(&packed), "the marks, once the lake is at PACKED");
         let only = Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("price", DataType::Decimal128(15, 2), true)]);
-        for bytes in [&plain[0].1, &packed[0].1] {
-            assert_eq!(read(bytes.as_slice(), None)?, rows, "whole");
-            let some = read(bytes.as_slice(), Some(&only))?;
+        for bytes in [&plain, &packed] {
+            assert_eq!(read(bytes, None)?, rows, "whole");
+            let some = read(bytes, Some(&only))?;
             assert_eq!((some.num_columns(), some.column_by_name("k"), some.column_by_name("price")), (2, rows.column_by_name("k"), rows.column_by_name("price")), "two columns");
         }
         // (a stamped batch, packed, cut in four: each slice's row ids run on from the slices before)
@@ -2917,6 +3095,29 @@ mod tests {
             assert_eq!(decode(&ipc).unwrap().len(), batches.iter().map(|b| k.min(b.num_rows())).sum::<usize>(), "{k} slices: a batch a slice");
             assert_eq!(rows_in(&ipc), rows_in(&one), "{k} slices");
         }
+    }
+
+    /// A big batch's stream stays in the pieces it was compressed in, whole or cut in slices, and they are the stream's bytes in
+    /// order; small messages go together, however many they are (ADR-117).
+    #[test]
+    fn a_big_stream_stays_in_the_pieces_it_was_made_in() {
+        let mut x = 7i64;
+        let hard = Int64Array::from_iter_values((0..600_000).map(|_| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            x
+        })); // (numbers that don't compress: 4.8 MB)
+        let big = RecordBatch::try_from_iter([("k", Arc::new(hard) as ArrayRef)]).unwrap();
+        for k in [1, 4] {
+            let pieces = encode_pieces(std::slice::from_ref(&big), |_| k, CompressionType::ZSTD).unwrap();
+            assert_eq!(pieces.done.iter().filter(|b| b.len() >= Pieces::OWN).count(), k, "a body a slice, as it was compressed");
+            let len = pieces.len();
+            let bytes = pieces.whole();
+            assert!((len, rows_in(&bytes)) == (bytes.len(), big.clone()), "{k} slices");
+            assert!(k > 1 || bytes == stream_writer_ipc(std::slice::from_ref(&big)), "whole: StreamWriter's bytes");
+        }
+        let mut small = Pieces::default();
+        (0..100).for_each(|i| small.append(encode_pieces(&[big.slice(i, 1)], |_| 1, CompressionType::ZSTD).unwrap()));
+        assert_eq!(small.into_iter().count(), 1, "a flush of small appends is one run of bytes");
     }
 
     /// Nested columns cut into slices read back as the whole and take about its bytes: arrow-ipc writes a sliced list's,

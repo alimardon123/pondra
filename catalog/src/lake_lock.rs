@@ -287,7 +287,7 @@ mod tests {
         let lake = Lake::open(&format!("memory://paused-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         let lock = Arc::new(LakeLock::of(&lake));
         let seq = Sequencer::start(lake.clone(), Some(crate::log::Pace { rows: 0, lock: lock.clone() })).await?;
-        lake.backlog.store(1, Relaxed); // (writers are paused until it is tiered)
+        lake.backlog.passed(u64::MAX, 1); // (writers are paused until it is tiered)
         let tiering = seq.tiering();
         drop(seq.enqueue(Flush { puts: vec![("x/left".into(), b"1".to_vec())], ..Default::default() }).await?);
         let held = tokio::time::timeout(Duration::from_secs(10), lock.lock()).await.expect("the round takes the lock");
@@ -295,7 +295,7 @@ mod tests {
         let mut next = Box::pin(seq.submit(Flush { puts: vec![("x/next".into(), b"1".to_vec())], ..Default::default() }));
         assert!(tokio::time::timeout(Duration::from_millis(200), &mut next).await.is_err(), "a writer's own waits for the round still");
         drop((held, tiering));
-        lake.backlog.store(0, Relaxed);
+        lake.backlog.passed(u64::MAX, 0);
         next.await?;
         lake.cat.close().await
     }

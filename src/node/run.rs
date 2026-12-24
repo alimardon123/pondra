@@ -230,7 +230,8 @@ impl Held {
     /// loops, then its catalog's own work, so nothing of it writes the lake once its term is given back (a keep-alive
     /// left running would write the leader's mark again).
     pub(crate) async fn stop(&self) {
-        let (term, lake) = (self.led().await, self.lake.get());
+        // (a claim under way waits for the bucket, which may not answer: a term it takes later is given up by its lease)
+        let (term, lake) = (tokio::time::timeout(Duration::from_secs(10), self.led()).await.ok().flatten(), self.lake.get());
         let t0 = crate::clock::Instant::now();
         let tr = |w: &str| if crate::env::is_set("PONDRA_TRACE_START") { eprintln!("stop: {w} {:.2} s", t0.elapsed().as_secs_f64()) };
         // (a lake in memory goes with its node: no other node will read what it made durable)
@@ -665,6 +666,12 @@ impl Node {
             if streamed {
                 cluster.mirroring(cluster::mirror(lake.clone(), cluster.leader().addr.clone(), Some(cluster.leader().n), addr.clone(), replica, down.clone()));
                 if !lives {
+                    // (it never beats, `follow`: a leader that goes away without a word, frozen say, is found by its term's mark)
+                    let (its, url, of, this) = (lake.store.clone(), lake.url.clone(), cluster.leader().clone(), here.clone());
+                    here.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
+                        crate::terms::over(&its, &of, Some(this.at(&url))).await;
+                        crate::calls::over(&this);
+                    });
                     // (a guest synced the lakes attached in SQL once, in `start_app`, from a view that skips the WAL, and
                     // syncs no more: an ATTACH its leader made in the last few seconds wasn't there yet, and `pondra sql`
                     // found no such table until the leader's next checkpoint. Once it holds what its leader had: again.)

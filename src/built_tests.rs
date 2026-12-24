@@ -2044,7 +2044,7 @@ mod log {
         let marks: Vec<u64> = lake.cat.scan::<TableMeta>("t/", "t0").await?.into_iter().map(|(_, m)| m.tiered).collect();
         assert_eq!(marks, [2, 0], "the entries' marks, parsed whole");
         let leads = Sequencer::start(lake.clone(), None).await?;
-        assert_eq!(lake.backlog.load(Ordering::Relaxed), 2 + 7 + 3, "a's after segment 2, all of b's, none of the dropped table's");
+        assert_eq!(lake.backlog.rows(), 2 + 7 + 3, "a's after segment 2, all of b's, none of the dropped table's");
         drop(leads);
         done(lake, dir).await
     }
@@ -2706,17 +2706,17 @@ mod store {
         let all = || b"".to_vec()..vec![0xff];
         let whole = writer.cat.kv.scan_whole(all()).await?;
         assert!(whole.contains_key("d/00000000000000000009") && !whole.contains_key("t/s0002"));
-        let read = opened().await.expect("trusted: nothing after its mark");
+        let read = opened().await?.expect("trusted: nothing after its mark");
         assert_eq!(read.scan(all(), false).await?, whole, "what a whole read finds, byte for byte");
         assert_eq!(read.get("t/s0001", false).await?.as_deref(), Some(&b"{\"i\":-1}"[..]));
         // (a put, a change and a delete after the snapshot: the log's files laid over it)
         commit(vec![("t/later", "{}"), ("t/s0003", "{\"i\":-3}")], &["t/s0004"]).await?;
-        let laid = opened().await.expect("the commits after it are laid over");
+        let laid = opened().await?.expect("the commits after it are laid over");
         assert_eq!(laid.scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "a put, a change and a delete after it");
         assert_eq!(laid.get("t/s0003", false).await?.as_deref(), Some(&b"{\"i\":-3}"[..]));
         assert!(laid.get("t/s0004", false).await?.is_none(), "deleted after it");
         writer.cat.checkpoint().await?; // (flushed: its log files still there)
-        assert_eq!(opened().await.expect("after a checkpoint").scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "flushed, its log still there");
+        assert_eq!(opened().await?.expect("after a checkpoint").scan(all(), false).await?, writer.cat.kv.scan_whole(all()).await?, "flushed, its log still there");
         // (a hole: the first of the log's two files after the mark gone, as the collector takes the older ones and never the
         // last, so the log is not laid over the snapshot; back in place, it is)
         commit(vec![("t/last", "{}")], &[]).await?;
@@ -2725,24 +2725,24 @@ mod store {
         let first = object_store::path::Path::from(format!("catalog/wal/{:020}.sst", mark + 1));
         let kept_file = store.get(&first).await?.bytes().await?;
         store.delete(&first).await?;
-        assert!(opened().await.is_none(), "a hole in the log after the mark");
+        assert!(opened().await?.is_none(), "a hole in the log after the mark");
         store.put(&first, kept_file.into()).await?;
-        assert!(opened().await.is_some(), "the file back");
+        assert!(opened().await?.is_some(), "the file back");
         // (a second writer opens while the first still stands: its fence, an empty file, and its commit are laid over, also
         // over a snapshot the first writes late, fenced out and not knowing it)
         let second = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        assert_eq!(opened().await.expect("after a writer's open").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "a writer's open, its fence laid over");
+        assert_eq!(opened().await?.expect("after a writer's open").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "a writer's open, its fence laid over");
         second.cat.commit(vec![("t/seconds".to_string(), b"{}".to_vec())], &["t/s0005".to_string()]).await?;
         second.cat.wait_durable(second.cat.committed()).await;
         assert!(writer.cat.snapshot(7).await?, "the first's late one");
-        assert_eq!(opened().await.expect("over a late snapshot").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "the second's commit is laid over the first's late snapshot");
+        assert_eq!(opened().await?.expect("over a late snapshot").scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "the second's commit is laid over the first's late snapshot");
         let _ = writer.cat.close().await; // (fenced out: its last flush is refused)
         // (more than `LOG_FILES` commits after the snapshot: the store is opened, not the snapshot)
         for i in 0..=crate::kv::slate::LOG_FILES {
             second.cat.commit(vec![(format!("t/more{i:03}"), b"{}".to_vec())], &[]).await?;
             second.cat.wait_durable(second.cat.committed()).await;
         }
-        assert!(opened().await.is_none(), "more than {} log files after it", crate::kv::slate::LOG_FILES);
+        assert!(opened().await?.is_none(), "more than {} log files after it", crate::kv::slate::LOG_FILES);
         for round in 0..2 {
             second.cat.commit(vec![("t/round".to_string(), format!("{round}").into_bytes())], &[]).await?;
             second.cat.wait_durable(second.cat.committed()).await;
@@ -2750,7 +2750,7 @@ mod store {
         }
         let kept: Vec<_> = futures::TryStreamExt::try_collect::<Vec<_>>(store.list(Some(&object_store::path::Path::from(crate::kv::snapshot::DIR)))).await?;
         assert_eq!(kept.len(), 2, "the newest two: {kept:?}");
-        let read = opened().await.expect("the newest");
+        let read = opened().await?.expect("the newest");
         assert_eq!(read.scan(all(), false).await?, second.cat.kv.scan_whole(all()).await?, "as it stands now");
         second.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;

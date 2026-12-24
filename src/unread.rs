@@ -17,14 +17,14 @@ use crate::kept_keys::{Asks, Lookups};
 use crate::narrow::{compared, wide, Base};
 use crate::shown::{each, in_place, Runs, ShownExec};
 use crate::undecided::may_fail;
-use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, UInt32Array};
 use datafusion::arrow::buffer::BooleanBuffer;
-use datafusion::arrow::compute::{take, FilterBuilder};
+use datafusion::arrow::compute::{kernels::cmp::eq, take, FilterBuilder};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{internal_err, Result};
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use datafusion::physical_plan::filter::FilterExec;
@@ -43,6 +43,11 @@ pub(crate) struct Cell {
     pub array: ArrayRef,
     pub of: DataType,
     pub from: Base,
+}
+
+impl From<ArrayRef> for Cell {
+    /// A column held as a query reads it.
+    fn from(array: ArrayRef) -> Cell { Cell { of: array.data_type().clone(), array, from: Base::Itself } }
 }
 
 impl Cell {
@@ -64,6 +69,17 @@ impl Cell {
         let some = at.map(|at| take(&self.array, at, None)).transpose()?;
         Ok(compared(some.as_ref().unwrap_or(&self.array), &self.of, self.from, op, than))
     }
+
+    /// The rows that hold `value`, one value of the column's type and no NULL: told from how the column is held where that
+    /// tells it, or once it is made wide.
+    #[cfg(feature = "lake")]
+    pub fn equal(&mut self, value: &ArrayRef) -> Result<BooleanBuffer> {
+        if let Some(is) = self.compared(None, Operator::Eq, value)? {
+            return Ok(is);
+        }
+        let is = eq(&self.read(None)?, &Scalar::new(value))?;
+        trues(ColumnarValue::from(Arc::new(is) as ArrayRef), self.array.len())
+    }
 }
 
 /// A batch's columns as they are held (the module's doc), and its rows.
@@ -75,7 +91,7 @@ pub(crate) struct Unread {
 impl From<RecordBatch> for Unread {
     fn from(b: RecordBatch) -> Unread {
         let rows = b.num_rows();
-        Unread { cells: b.columns().iter().map(|a| Cell { array: a.clone(), of: a.data_type().clone(), from: Base::Itself }).collect(), rows }
+        Unread { cells: b.columns().iter().map(|a| Cell::from(a.clone())).collect(), rows }
     }
 }
 

@@ -22,8 +22,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::stats::Precision;
 use datafusion::common::{Result, ScalarValue, Statistics};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -40,18 +39,15 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
-use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::statistics::ChildStats;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
 use datafusion::physical_plan::{
     replace_children_if_necessary, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, PlanProperties, SendableRecordBatchStream, StatisticsArgs,
 };
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
-
-/// The least memory the sort works in that takes a group's first where no more is to be had.
-const LEAST: usize = 2 << 20;
 
 /// Plans a query that reads each group's first row alone with `FirstRowsExec` (the module's doc). Before the rule that places
 /// the sorts and the exchanges, which then puts an exchange between its two steps, and a sort where the rows' order is asked for.
@@ -217,6 +213,10 @@ impl FirstRowsExec {
         Ok(FirstRowsExec { input, of, whole, props: Arc::new(props), metrics: ExecutionPlanMetricsSet::new() })
     }
 
+    /// One of the two steps, for a test of the plans it stands in.
+    #[cfg(test)]
+    pub(crate) fn by(input: Arc<dyn ExecutionPlan>, by: Vec<Arc<dyn PhysicalExpr>>, whole: bool) -> Self { Self::new(input, First { by, order: vec![] }, whole).unwrap() }
+
     /// The columns that say a row's group.
     pub(crate) fn keys(&self) -> &[Arc<dyn PhysicalExpr>] { &self.of.by }
 
@@ -303,13 +303,12 @@ impl ExecutionPlan for FirstRowsExec {
         let probe = &ctx.session_config().options().execution;
         let (many, mut asked) = (probe.skip_partial_aggregation_probe_ratio_threshold, probe.skip_partial_aggregation_probe_rows_threshold);
         let out = futures::stream::once(async move {
-            let (mut seen, mut largest, mut rest) = (0, 0, false);
+            let (mut seen, mut rest) = (0, false);
             while let Some(batch) = input.next().await {
                 let batch = batch?;
                 let _timer = elapsed.timer();
                 held.take(&batch)?;
                 seen += batch.num_rows();
-                largest = largest.max(crate::answer::size(&batch));
                 if !whole && seen >= asked {
                     asked = seen * 2;
                     rest = held.at.len() as f64 > many * seen as f64;
@@ -328,15 +327,10 @@ impl ExecutionPlan for FirstRowsExec {
                 return Ok(futures::stream::iter(firsts).boxed());
             }
             // (all the rows held, those behind another of their group too)
-            let (size, mut left) = (held.size(), held.bytes);
+            let mut left = held.bytes;
             let batches = held.batches.into_iter().filter(|b| b.num_rows() > 0);
             if whole {
-                // (what is held may be next to nothing, where others had taken the memory first: a sort works with some batches)
-                let bytes = size.max(8 * largest).max(LEAST);
-                memory.resize(bytes);
-                let rows = futures::stream::iter(batches.map(Ok)).chain(input.map_ok(crate::answer::compact)); // (a batch's own rows alone, as the sort counts what they hold on to)
-                let firsts = sorted(of, RecordBatchStreamAdapter::new(shape, rows), with_its_own(&ctx, bytes)?)?;
-                return Ok(firsts.inspect(move |_| _ = &memory).boxed()); // (held till the sort's last row is out)
+                return sorted(of, shape, batches.collect(), input, memory, &ctx);
             }
             let handed = futures::stream::iter(batches.map(move |batch| {
                 left -= crate::answer::size(&batch); // (each batch let go as it is handed on)
@@ -351,20 +345,10 @@ impl ExecutionPlan for FirstRowsExec {
     }
 }
 
-/// `ctx` with `bytes` of memory of its own, which its caller has reserved, for a sort that starts when no more is to be had: beside
-/// the statement's others, whose merges take what is free, it might not get its first batch's.
-fn with_its_own(ctx: &TaskContext, bytes: usize) -> Result<Arc<TaskContext>> {
-    let runtime = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env()).with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes))).build_arc()?;
-    let config = ctx.session_config().clone().with_sort_spill_reservation_bytes(bytes / 4);
-    let (scalar, higher, aggregate, window) = (ctx.scalar_functions().clone(), ctx.higher_order_functions().clone(), ctx.aggregate_functions().clone(), ctx.window_functions().clone());
-    Ok(Arc::new(TaskContext::new(ctx.task_id(), ctx.session_id(), config, scalar, higher, aggregate, window, runtime)))
-}
-
-/// Each group's first row of `rows` by a sort of them all, which spills.
-fn sorted(of: First, rows: impl futures::Stream<Item = Result<RecordBatch>> + datafusion::physical_plan::RecordBatchStream + Send + 'static, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-    let schema = rows.schema();
+/// Each group's first row of `held` and then `input`, by a sort of them all, which spills: `memory` had no more to give.
+fn sorted(of: First, schema: SchemaRef, held: Vec<RecordBatch>, input: SendableRecordBatchStream, memory: MemoryReservation, ctx: &Arc<TaskContext>) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let Some(order) = of.sort() else { return datafusion::common::internal_err!("a group's first row with no key") };
-    let sorted = SortExec::new(order, crate::few_groups::Rest::over(Box::pin(rows))).execute(0, ctx)?;
+    let (_, sorted) = crate::packed_sort::by_merging(order, Arc::clone(&schema), held, input, memory, true, ctx)?;
     let keys = RowConverter::new(of.by.iter().map(|e| Ok(SortField::new(e.data_type(&schema)?))).collect::<Result<_>>()?)?;
     let mut last: Option<OwnedRow> = None;
     let firsts = sorted.map(move |batch| {
@@ -375,7 +359,7 @@ fn sorted(of: First, rows: impl futures::Stream<Item = Result<RecordBatch>> + da
         last = rows.num_rows().checked_sub(1).map(|i| rows.row(i).owned()).or(last.take());
         Ok(filter_record_batch(&batch, &first)?)
     });
-    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, firsts)))
+    Ok(firsts.boxed())
 }
 
 /// `exprs` over a batch's rows.
@@ -404,6 +388,8 @@ struct Held {
     // (kept for their room)
     ids: Vec<usize>,
     won: Vec<usize>,
+    /// The batches a batch taken in left with no group's first row.
+    emptied: Vec<usize>,
 }
 
 impl Held {
@@ -412,7 +398,7 @@ impl Held {
         let groups = new_group_values(Arc::new(Schema::new(keys)), &GroupOrdering::None)?;
         let sorts = of.order.iter().map(|o| Ok(SortField::new_with_options(o.expr.data_type(schema)?, o.options))).collect::<Result<Vec<_>>>()?;
         let order = if sorts.is_empty() { None } else { Some((RowConverter::new(sorts)?, of.order.iter().map(|o| Arc::clone(&o.expr)).collect())) };
-        Ok(Held { by: of.by.clone(), groups, order, at: vec![], places: Places::default(), batches: vec![], live: vec![], total: 0, bytes: 0, rows: rows.max(1), ids: vec![], won: vec![] })
+        Ok(Held { by: of.by.clone(), groups, order, at: vec![], places: Places::default(), batches: vec![], live: vec![], total: 0, bytes: 0, rows: rows.max(1), ids: vec![], won: vec![], emptied: vec![] })
     }
 
     /// Takes a batch's rows: those that are a group's first so far are held.
@@ -441,6 +427,9 @@ impl Held {
                 self.won.push(g);
                 if was != NONE.0 {
                     self.live[was] -= 1;
+                    if self.live[was] == 0 {
+                        self.emptied.push(was);
+                    }
                 }
             }
             self.at[g] = (now, row);
@@ -457,12 +446,10 @@ impl Held {
             self.at[g].1 = row;
         }
         self.hold(kept);
-        for b in 0..now {
-            if self.live[b] == 0 && self.batches[b].num_rows() > 0 {
-                self.total -= self.batches[b].num_rows();
-                self.bytes -= crate::answer::size(&self.batches[b]);
-                self.batches[b] = RecordBatch::new_empty(batch.schema());
-            }
+        for b in self.emptied.drain(..) {
+            self.total -= self.batches[b].num_rows();
+            self.bytes -= crate::answer::size(&self.batches[b]);
+            self.batches[b] = RecordBatch::new_empty(batch.schema());
         }
         // (as many rows let go as are held, or as many batches as would hold them many times over)
         if self.total > 2 * self.at.len() + self.rows || self.batches.len() > 2 * (self.at.len() / self.rows) + 256 {
