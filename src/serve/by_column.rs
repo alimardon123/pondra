@@ -9,7 +9,7 @@
 //! It answers what a plan would, or leaves it to one (None): where a column isn't held, or the rows to look through are so
 //! many that a plan, which shares them among the cores, is the faster.
 
-use super::{in_type_of, last_matches, met, sorted_by_first, Check, Point};
+use super::{in_type_of, last_matches, met, sorted_by, Check, Point};
 use crate::hot::Held;
 use crate::in_turn::Kept;
 use crate::log_rows::{bounds_of, Lazy};
@@ -44,8 +44,9 @@ const FILES: usize = 256;
 /// LIMIT). None: a plan answers it (the module's doc).
 pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most): (usize, Option<usize>), upto: u64) -> Result<Option<RecordBatch>> {
     let meta = &p.meta;
-    // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names)
-    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered || p.rest.asleep() {
+    // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names, and rows that came
+    // straight into files after `upto`, or left them, are a later commit's: a plan tells them apart)
+    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered || upto < meta.rows_at || upto < meta.purged() || p.rest.asleep() {
         return Ok(None);
     }
     // (newest first; those older than the last that may hold a value asked for neither hold a row nor hide one)
@@ -301,7 +302,7 @@ fn hidden(parts: &[Part], names: &SchemaRef, rows: &RecordBatch, places: &[((u64
                 return Ok(None);
             }
             let batch = part.batch(b, key.len()).whole(names)?;
-            let last = last_matches(&batch, sorted_by_first(&batch, key[0])?, &key, &keys, &js)?;
+            let last = last_matches(&batch, sorted_by(&batch, &key)?, &key, &keys, &js)?;
             for (j, at) in js.into_iter().zip(last) {
                 hidden[j] = at.is_some_and(|at| places[j] != (part.place, at));
             }

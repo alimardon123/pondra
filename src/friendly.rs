@@ -3439,9 +3439,13 @@ fn args(f: &Function) -> Vec<&Expr> {
 fn within_group(f: &mut Function) -> Result<()> {
     let n = function_name(f);
     if n == "mode" && f.within_group.len() == 1 && args(f).is_empty() {
-        let by = f.within_group.remove(0);
-        ensure!(by.options.asc != Some(false), crate::codes::coded("0A000", "mode() WITHIN GROUP (ORDER BY x DESC): the greatest of the values that tie isn't taken yet: ORDER BY x gives the least"));
-        f.args = FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(by.expr))], clauses: vec![] });
+        // (the first of the values that tie, by the order it says: with DESC the greatest, which `spark_mode` reads so; or the least)
+        if f.within_group[0].options.asc == Some(false) {
+            f.name = ObjectName::from(vec![Ident::new("spark_mode")]);
+            return Ok(());
+        }
+        let x = f.within_group.remove(0).expr;
+        f.args = FunctionArguments::List(FunctionArgumentList { duplicate_treatment: None, args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(x))], clauses: vec![] });
         return Ok(());
     }
     if f.within_group.is_empty() || !matches!(n.as_str(), "string_agg" | "listagg") {
@@ -6680,7 +6684,7 @@ mod tests {
         assert_eq!(call("LISTAGG(status, ',') WITHIN GROUP (ORDER BY id DESC)").unwrap(), "string_agg(status, ',' ORDER BY id DESC)");
         assert_eq!(call("percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)").unwrap(), "percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)");
         assert_eq!(call("mode() WITHIN GROUP (ORDER BY status)").unwrap(), "spark_mode(status)");
-        assert!(call("mode() WITHIN GROUP (ORDER BY status DESC)").is_err());
+        assert_eq!(call("mode() WITHIN GROUP (ORDER BY status DESC)").unwrap(), "spark_mode() WITHIN GROUP (ORDER BY status DESC)");
         assert_eq!(call("(a, b) OVERLAPS (c, INTERVAL '1 day')").unwrap(), "pondra_overlaps(a, b, c, INTERVAL '1 day')");
         assert!(call("(a, b, c) OVERLAPS (d)").is_err() && wanted("SELECT (a, b) OVERLAPS (c, d) FROM t"));
         assert!(wanted("SELECT STRING_AGG(status, ', ') WITHIN GROUP (ORDER BY id) FROM orders"));

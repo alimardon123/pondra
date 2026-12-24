@@ -3357,6 +3357,18 @@ mod tests {
             };
             assert!(got(ScalarValue::Int64(Some(77))).await, "a parameter's value: the point");
             assert!(!got(ScalarValue::Int64(None)).await, "a NULL parameter: SQL's");
+            // (rows that came straight into the table's files, or left them, after the commit it is read as of: a plan's to tell apart)
+            let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap();
+            let (upto, checks) = (app.lake.visible(), p.checks(&Default::default()).unwrap());
+            for (came, left) in [(0, 0), (1, 0), (0, 1)] {
+                let mut p = p.as_ref().clone();
+                let mut meta = p.meta.as_ref().clone();
+                meta.rows_at = meta.rows_at.max(came * (upto + 1));
+                meta.purges.extend((left > 0).then_some((upto + 1, 0)));
+                p.meta = std::sync::Arc::new(meta);
+                let read = crate::serve::by_column::rows(&app.lake, &p, &checks, (0, None), upto).await.unwrap();
+                assert_eq!(read.is_some(), came + left == 0, "files of a later commit: {came} {left}");
+            }
             // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it changes the table)
             in_session(&app, "bc-rr", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ").await.unwrap();
             let rr = crate::temp::SESSION.scope(inside("bc-rr"), crate::statement::unplanned(&app.lake, sql, &[], &node.scope)).await.unwrap();
@@ -12476,12 +12488,48 @@ mod tests {
                 let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == view).unwrap().1;
                 let (before, s) = (app.lake.visible(), v.sessions.clone().unwrap());
                 let (n, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, 0, most).await.unwrap();
-                assert!(n > 300 && reach < wm, "{n} sessions of {view}");
+                assert!(n > 300 && reach.is_some_and(|r| r < wm), "{n} sessions of {view}");
                 took.push(app.lake.visible() - before);
             }
             assert!(took[0] == 1 && took[1] >= 20, "commits: {took:?}");
             let all = async |view: &str| run_sql(&app, &node, &format!("SELECT string_agg(concat_ws(' ', k, s, n), ',' ORDER BY k, s) FROM {view}")).await.unwrap();
             assert_eq!(all("steps").await, all("whole").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A session view's run that another one overtook (it was started elsewhere meanwhile, and emitted up to a time of its own) appends
+    /// nothing and hands on no bound: the sessions that ended since the other's time are the next run's to emit, and it reads from the
+    /// bound (`open_key`), so one of this run's would have left them behind it for good.
+    #[tokio::test]
+    async fn a_session_views_overtaken_run_moves_no_bound() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let made = "SELECT k, count(*) AS n FROM t GROUP BY k, SESSION(ts, INTERVAL '10 seconds') EMIT FINAL";
+            for sql in [
+                "CREATE TABLE t (k BIGINT, ts TIMESTAMP)".to_string(),
+                format!("CREATE MATERIALIZED VIEW s AS {made}"),
+                "INSERT INTO t SELECT i % 5, TIMESTAMP '2026-12-24 10:00:00' + i * INTERVAL '7 seconds' FROM generate_series(1, 1000) g(i)".into(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let wm: i64 = run_sql(&app, &node, "SELECT epoch_us(max(ts)) FROM t").await.unwrap().parse().unwrap();
+            let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == "s").unwrap().1;
+            let (s, half) = (v.sessions.clone().unwrap(), wm - 3_500_000_000);
+            let run = async |wm: i64, done: u64| {
+                let ran = crate::views::sessions(&app.lake, app.log().unwrap(), "s", &v, &s, wm, done, u64::MAX).await.unwrap();
+                if let Some(reach) = ran.1 {
+                    app.lake.cat.commit(vec![(crate::views::open_key(crate::views::job_id("s", &v)), serde_json::to_vec(&reach).unwrap())], &[]).await.unwrap(); // (as `hand_out_away`)
+                }
+                ran
+            };
+            let (first, _) = run(half, 0).await;
+            assert_eq!(run(wm, 0).await, (0, None), "overtaken: the other emitted up to {half}");
+            let (rest, _) = run(wm, half as u64).await;
+            assert!(first > 400 && first + rest == 998, "{first} sessions, then {rest}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }

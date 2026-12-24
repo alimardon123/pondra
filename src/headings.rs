@@ -118,8 +118,10 @@ pub enum Width {
 /// None when the places can't be known (`placed`).
 pub fn places(columns: &Schema, items: &[Width]) -> Option<Vec<Option<usize>>> {
     let n = columns.fields().len();
-    // (the plan names a list's `unnest` by its call, `UNNEST(t.l)`, and a struct's by the struct's fields)
-    let lists = |p: &Vec<Option<usize>>| p.iter().zip(columns.fields()).all(|(place, f)| place.is_none_or(|i| items[i] != Width::Unnest || f.name().starts_with("UNNEST(")));
+    // (the plan names a list's `unnest` by its call, `UNNEST(t.l)`, as these headings do, `(unnest(l))`: the Postgres port places an
+    // answer that has them already. A struct's has the names of the struct's fields)
+    let called = |f: &Field| f.name().trim_start_matches(['(', '"']).split_at_checked(6).is_some_and(|(n, rest)| n.eq_ignore_ascii_case("unnest") && rest.starts_with(['(', '"']));
+    let lists = |p: &Vec<Option<usize>>| p.iter().zip(columns.fields()).all(|(place, f)| place.is_none_or(|i| items[i] != Width::Unnest || called(f)));
     let spreads = |of: &dyn Fn(Width) -> bool| items.iter().map(|w| of(*w)).collect::<Vec<bool>>();
     placed(n, &spreads(&|w| w == Width::Any)).filter(lists).or_else(|| placed(n, &spreads(&|w| w != Width::One)))
 }
@@ -318,7 +320,7 @@ fn of_columns(e: &Expr) -> bool {
     }).is_break()
 }
 
-fn called(f: &datafusion::sql::sqlparser::ast::Function, name: &str) -> bool { f.name.0.len() == 1 && f.name.0[0].as_ident().is_some_and(|i| i.value.eq_ignore_ascii_case(name)) }
+pub(crate) fn called(f: &datafusion::sql::sqlparser::ast::Function, name: &str) -> bool { f.name.0.len() == 1 && f.name.0[0].as_ident().is_some_and(|i| i.value.eq_ignore_ascii_case(name)) }
 
 /// The name of the column that `e` is, or of the field of one, or of the measure (`MEASURE(revenue)`); a cast of it has its name.
 fn column(e: &Expr) -> Option<String> {
