@@ -99,11 +99,10 @@ impl Pairs {
 
     /// What a state's columns hold, row by row.
     fn read(states: &[ArrayRef]) -> impl Iterator<Item = Pairs> + '_ {
-        let columns: [&[f64]; PARTS.len()] = std::array::from_fn(|k| states[k].as_primitive::<Float64Type>().values().as_ref());
-        (0..states[0].len()).map(move |i| {
-            let [n, x0, y0, x, y, xx, yy, xy] = columns.map(|column| column[i]);
-            Pairs { n, x0, y0, x, y, xx, yy, xy }
-        })
+        let part = |k: usize| states[k].as_primitive::<Float64Type>().values().as_ref();
+        let (n, x0, y0, x, y, xx, yy, xy): (&[f64], &[f64], &[f64], &[f64], &[f64], &[f64], &[f64], &[f64]) =
+            (part(0), part(1), part(2), part(3), part(4), part(5), part(6), part(7));
+        (0..n.len()).map(move |i| Pairs { n: n[i], x0: x0[i], y0: y0[i], x: x[i], y: y[i], xx: xx[i], yy: yy[i], xy: xy[i] })
     }
 }
 
@@ -128,9 +127,12 @@ impl Tally for Pairs {
         self.xy += x * y;
     }
 
+    #[inline]
     fn merge(&mut self, o: &Pairs) {
         if self.n == 0.0 {
             *self = *o;
+        } else if o.n == 1.0 {
+            self.put((o.y0, o.x0)); // (as most are where the groups are many)
         } else if o.n > 0.0 {
             // (`o`'s sums as they are past this one's first pair)
             let (dx, dy) = (o.x0 - self.x0, o.y0 - self.y0);
