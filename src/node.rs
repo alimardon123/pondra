@@ -19616,6 +19616,9 @@ mod tests {
     /// already, is answered as if the first had never been, and the rule it was answered for stays. It found the first's rule there.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rule_added_while_a_stopped_alter_still_looked_stays() {
+        // (a look that never ends here: one over the table's rows, 0.7 s, was through before the clock it was stopped by
+        // had a turn, on a machine whose threads all read)
+        const LOOK: &str = "SELECT count(*) AS n FROM generate_series(1, 4000000000) g(v) WHERE length(v::TEXT) < 1";
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
@@ -19637,7 +19640,7 @@ mod tests {
                         true => m.checks.clear(),
                         false => m.set_not_null("a", false),
                     };
-                    let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), off, "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 200))) < 0"));
+                    let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&before, &after), off, LOOK));
                     while crate::store::json(&*entry().await) == crate::store::json(&before) {
                         assert!(tokio::time::timeout(std::time::Duration::from_millis(1), looks.as_mut()).await.is_err(), "stopped as it looks at the rows");
                     }
@@ -19654,7 +19657,7 @@ mod tests {
             let now = (*entry().await).clone();
             {
                 let _again = app.lock.lock().await;
-                let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&now, &now), |m| m.set_not_null("a", false), "SELECT count(*) AS n FROM t WHERE length(md5(repeat(a::TEXT, 1000))) < 0"));
+                let mut looks = std::pin::pin!(crate::constraints::held_from_now(&app.lake, "t", (&now, &now), |m| m.set_not_null("a", false), LOOK));
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(100), looks.as_mut()).await.is_err(), "stopped as it looks");
             }
             drop(app.lock.lock().await);

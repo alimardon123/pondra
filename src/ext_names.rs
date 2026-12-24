@@ -33,7 +33,7 @@ pub fn version(spec: &Spec) -> Result<Option<i64>> {
 
 /// Might `sql` name files? (A cheap test, before anything is parsed.)
 pub fn mentions(sql: &str) -> bool {
-    static FILES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static FILES: crate::text::Look = crate::text::Look::new(&["'", "read_", "scan"], || {
         crate::text::look(r"(?i)'(s3|r2|gs|gcs|az|azure|abfss?|https?)://|\b(from|join|using)\s+'|\b(read_parquet|parquet_scan|read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_arrow|read_delta|read_iceberg|delta_scan|iceberg_scan)\s*\(")
     });
     FILES.is_match(sql)
@@ -373,7 +373,7 @@ fn plain(u: &str) -> Result<ListingTableUrl> {
 pub fn mentioned(sql: &str) -> bool { NAMES.is_match(sql) }
 
 /// A quoted `ext:` name (`names`, `mentioned`).
-static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#""(ext:[A-Za-z0-9_-]+)""#).expect("a regex"));
+static NAMES: crate::text::Look = crate::text::Look::new(&["ext:"], || regex::Regex::new(r#""(ext:[A-Za-z0-9_-]+)""#).expect("a regex"));
 
 /// The tables of files named in `sql` (after `routines::expand`).
 pub fn names(sql: &str) -> Vec<String> {

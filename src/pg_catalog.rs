@@ -74,7 +74,7 @@ pub fn asked(sql: &str) -> bool { wanted(sql) && (POSTGRES.try_with(|_| ()).is_o
 /// `pg_catalog.` before a name, one of `CATALOG`'s tables right after FROM or JOIN, or `information_schema.` before one of
 /// Postgres's tables of it (`swapped`): the SQL door's `information_schema` is the Postgres door's (step 8, D2b; its routines R).
 fn names_catalog(sql: &str) -> bool {
-    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static NAMES: crate::text::Look = crate::text::Look::new(&["pg_", "information_schema"], || {
         let names = CATALOG.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("|");
         let info = swapped().collect::<Vec<_>>().join("|");
         regex::Regex::new(&format!(r#"(?i)\bpg_catalog\s*\.\s*\w|\b(?:from|join)\s+(?:{names})\b|\binformation_schema"?\s*\.\s*"?(?:{info})\b"#)).expect("a regex")
