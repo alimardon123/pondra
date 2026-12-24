@@ -890,7 +890,7 @@ fn no_setting(n: &str) -> Option<(&'static str, String)> {
     unknown("")
 }
 
-/// `DateStyle`'s words Pondra takes, with the order of days and months each asks for (none: the one there was).
+/// The words of a `DateStyle` whose dates are ISO's, with the order of days and months each asks for (none: the one there was).
 const DATE_STYLES: &[(&str, Option<&str>)] =
     &[("iso", None), ("mdy", Some("MDY")), ("us", Some("MDY")), ("noneuro", Some("MDY")), ("noneuropean", Some("MDY")), ("dmy", Some("DMY")), ("euro", Some("DMY")), ("european", Some("DMY")), ("ymd", Some("YMD"))];
 
@@ -925,8 +925,8 @@ fn spelled(n: &str, value: String) -> String {
 /// it has now); a node's own setting, by its name or
 /// another engine's (`memory_limit`), whatever the value (55P02, saying how a node is given it); a name no setting has
 /// (`no_setting`); a value that isn't of the
-/// setting's kind (22023); one Pondra does another way (`Setting::only`). `DEFAULT` is always kept. `DateStyle` takes any
-/// order of days and months, but only ISO's output. None: kept.
+/// setting's kind (22023); one Pondra does another way (`Setting::only`). `DEFAULT` is always kept. `DateStyle` takes ISO's
+/// output and the order months are read in here, before the day: another order would be read wrong. None: kept.
 fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     let n = n.to_lowercase();
     if let Some(why) = crate::settings::renamed(&n) {
@@ -944,11 +944,18 @@ fn refused(n: &str, value: &str) -> Option<(&'static str, String)> {
     }
     let v = value.trim().to_lowercase();
     if n == "datestyle" {
-        let other = styles(value).into_iter().find(|w| !DATE_STYLES.iter().any(|(d, _)| d == w))?;
-        return Some(("22023", match other.as_str() {
-            "postgres" | "sql" | "german" => format!("DateStyle {other}: dates are shown as ISO 8601 here (2026-10-11): SET DateStyle = 'ISO'"),
-            _ => format!("invalid value for parameter \"DateStyle\": \"{value}\""),
-        }));
+        let styles = styles(value);
+        if let Some(other) = styles.iter().find(|w| !DATE_STYLES.iter().any(|(d, _)| d == w)) {
+            return Some(("22023", match other.as_str() {
+                "postgres" | "sql" | "german" => format!("DateStyle {other}: dates are shown as ISO 8601 here (2026-10-11): SET DateStyle = 'ISO'"),
+                _ => format!("invalid value for parameter \"DateStyle\": \"{value}\""),
+            }));
+        }
+        // (never kept and not followed: 3 April would be stored as 4 March, and nobody told)
+        let order = styles.iter().filter_map(|w| DATE_STYLES.iter().find(|(d, _)| d == w)?.1).next_back();
+        return order.filter(|o| *o != "MDY").map(|_| {
+            ("0A000", format!("DateStyle \"{value}\": a date's text is read month first here, 03/04/2024 as 4 March: write 2024-04-03, or read the text with to_date('03/04/2024', 'DD/MM/YYYY')"))
+        });
     }
     if n == "intervalstyle" && crate::interval_text::Style::named(value).is_none() {
         return Some(("22023", format!("invalid value for parameter \"IntervalStyle\": \"{value}\": it takes postgres, postgres_verbose, sql_standard or iso_8601")));
@@ -1711,11 +1718,11 @@ mod tests {
             let (c, why) = code(n, v).unwrap_or_else(|| panic!("{n} = {v} is refused"));
             assert!(c == "22023" && why.starts_with(&format!("invalid value for parameter \"{n}\": \"{v}\": it takes")) && why.contains(what), "{why}");
         }
-        for (n, v, c) in [("client_encoding", "LATIN1", "22023"), ("standard_conforming_strings", "off", "22023"), ("autocommit", "off", "22023"), ("default_transaction_isolation", "serializable", "0A000"), ("transaction_isolation", "SERIALIZABLE", "0A000"), ("DateStyle", "SQL, DMY", "22023")] {
+        for (n, v, c) in [("client_encoding", "LATIN1", "22023"), ("standard_conforming_strings", "off", "22023"), ("autocommit", "off", "22023"), ("default_transaction_isolation", "serializable", "0A000"), ("transaction_isolation", "SERIALIZABLE", "0A000"), ("DateStyle", "SQL, DMY", "22023"), ("DateStyle", "ISO, DMY", "0A000"), ("datestyle", "ymd", "0A000"), ("DateStyle", "European", "0A000"), ("DateStyle", "ISO, MDY, DMY", "0A000")] {
             assert_eq!(code(n, v).map(|c| c.0), Some(c), "{n} = {v}");
         }
         for (n, v) in [("statement_timeout", "1.5s"), ("lock_timeout", "200ms"), ("idle_in_transaction_session_timeout", "5min"), ("idle_session_timeout", "10min"), ("default_transaction_read_only", "ON"), ("client_encoding", "utf8"), ("autocommit", "yes"), ("search_path", "crm, public"),
-            ("default_transaction_isolation", "repeatable read"), ("DateStyle", "ISO, DMY"), ("extra_float_digits", "3"), ("application_name", "psql"), ("statement_timeout", "DEFAULT")] {
+            ("default_transaction_isolation", "repeatable read"), ("DateStyle", "ISO, MDY"), ("DateStyle", "US"), ("DateStyle", "iso"), ("extra_float_digits", "3"), ("application_name", "psql"), ("statement_timeout", "DEFAULT")] {
             assert!(code(n, v).is_none(), "{n} = {v} keeps");
         }
         assert_eq!((name("TIME ZONE"), name("Worker_Threads"), name("Search_Path")), ("datafusion.execution.time_zone".into(), "datafusion.execution.target_partitions".into(), "search_path".into()));
@@ -1740,7 +1747,7 @@ mod tests {
     /// A value is kept by the one spelling Postgres tells a client, whatever it was given; one it doesn't take is refused.
     #[test]
     fn a_value_is_kept_as_postgres_says_it() {
-        for (n, v, kept) in [("client_encoding", "'utf-8'", "UTF8"), ("client_encoding", "unicode", "UTF8"), ("client_encoding", "sql_ascii", "SQL_ASCII"), ("datestyle", "iso", "ISO, MDY"), ("datestyle", "ISO, European", "ISO, DMY"), ("datestyle", "ymd", "ISO, YMD"),
+        for (n, v, kept) in [("client_encoding", "'utf-8'", "UTF8"), ("client_encoding", "unicode", "UTF8"), ("client_encoding", "sql_ascii", "SQL_ASCII"), ("datestyle", "iso", "ISO, MDY"), ("datestyle", "ISO, NonEuropean", "ISO, MDY"),
             ("intervalstyle", "POSTGRES", "postgres"), ("intervalstyle", "ISO_8601", "iso_8601"), ("intervalstyle", "Sql_Standard", "sql_standard"), ("intervalstyle", "postgres_verbose", "postgres_verbose"), ("default_transaction_read_only", "TRUE", "on"), ("standard_conforming_strings", "1", "on"), ("application_name", "My App", "My App"), ("extra_float_digits", "3", "3")] {
             assert_eq!(spelled(n, v.into()), kept, "{n} = {v}");
             assert!(refused(n, kept).is_none(), "{n} = {kept}");

@@ -19,31 +19,47 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: read # (the build run's packages)
+  actions: read # (the build run's packages, which `check` tries)
   contents: read
 
 env:
   GH_TOKEN: ${{ github.token }}
-  SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   check:
     uses: ./.github/workflows/deploy-check.yml
 
+  released: # (release.yml publishes a tag's packages once its build is green: what goes out from here is what it published)
+    name: the release is out
+    needs: [check]
+    if: startsWith(github.ref, 'refs/tags/v') && (vars.PUBLISH_IMAGE == 'true' || vars.PUBLISH_PACKAGES == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 190
+    steps:
+      - name: Wait for every file its SHA256SUMS lists # (the build goes on after `check` has its packages: macOS, the suites)
+        run: |
+          for _ in $(seq 180); do
+            if curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/SHA256SUMS" -o sums; then
+              gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > there || true
+              awk '{ print $2 }' sums | grep -vxFf there || exit 0
+            fi
+            sleep 60
+          done
+          echo "::error::no release $GITHUB_REF_NAME with all its files after three hours" && exit 1
+
   publish:
     name: publish the image and the chart
-    needs: [check]
+    needs: [released]
     if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_IMAGE == 'true'
     runs-on: ubuntu-24.04
     permissions:
-      actions: read
       contents: read
       packages: write # (ghcr.io)
       id-token: write # (the signature: GitHub's identity, no key to keep)
       attestations: write
     steps:
       - uses: actions/checkout@v5
-      - run: bash tools/ci_artifact.sh linux-x64 "$SHA" && bash tools/ci_artifact.sh linux-arm64 "$SHA" && python3 tools/image.py --dist dist --out ctx
+      - run: python3 tools/image.py --release "${GITHUB_REF_NAME#v}" --out ctx
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
@@ -73,7 +89,7 @@ jobs:
 
   packages:
     name: publish to Homebrew, Scoop and winget
-    needs: [check]
+    needs: [released]
     if: startsWith(github.ref, 'refs/tags/v') && vars.PUBLISH_PACKAGES == 'true'
     runs-on: windows-latest # (wingetcreate is Windows's)
     defaults:
@@ -87,13 +103,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - name: The release's archives (release.yml publishes them)
-        run: |
-          for _ in $(seq 60); do
-            gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx pondra-windows-x64.zip && exit 0
-            sleep 30
-          done
-          echo "::error::no release $GITHUB_REF_NAME with its archives after 30 minutes" && exit 1
       - run: python tools/distribute.py --version "${GITHUB_REF_NAME#v}" --release --date "$(date -u +%F)" --out out
       - name: The tap (<owner>/homebrew-pondra) and the bucket (<owner>/scoop-pondra)
         if: env.HAS_PACKAGES_TOKEN == 'true'

@@ -13,13 +13,16 @@ for a in "$@"; do
   if [ -n "$take" ]; then name=$a; break; fi
   if [ "$a" = --crate-name ]; then take=1; fi
 done
-# The program's own crate (`pondra`: 91% of a release build, half of it the front end on one core, 12-19) with rustc's
-# parallel front end when PONDRA_RUSTC_THREADS says how many threads (build.yml's linux-x64 release build sets it).
-# `-Zthreads` is unstable, so RUSTC_BOOTSTRAP is for that one compile alone: every other crate, and every shipped
-# build (dist, never through this wrapper), compiles as stable Rust does. The parallel front end has had deadlocks: a
-# build that stalls or dies in the root crate drops PONDRA_RUSTC_THREADS first.
-if [ "$name" = pondra ] && [ -n "$PONDRA_RUSTC_THREADS" ]; then
-  RUSTC_BOOTSTRAP=1 exec "$rustc" "$@" -Zthreads="$PONDRA_RUSTC_THREADS"
+# The program's own crate (`pondra`: 91% of a release build, half of it the front end on one core, 12-19) with the flags
+# in PONDRA_RUSTC_FLAGS, which build.yml sets. `-Zthreads=4`, rustc's parallel front end, makes the same program byte for
+# byte: the pull requests' program and the page's module (the one thing of these that ships; the packages' programs, dist,
+# never come through this wrapper). `-Ccodegen-units=256 -Clto=off` too, half the time of its code's making (12-24), only
+# where the build is run there and then: no size or speed is read off it, and nobody is given it.
+# `-Zthreads` is unstable, so RUSTC_BOOTSTRAP is for that one compile alone: every other crate compiles as stable Rust
+# does. The parallel front end has had deadlocks: a build that stalls or dies in the root crate drops `-Zthreads` first.
+if [ "$name" = pondra ] && [ -n "$PONDRA_RUSTC_FLAGS" ]; then
+  # shellcheck disable=SC2086 # (several flags)
+  RUSTC_BOOTSTRAP=1 exec "$rustc" "$@" $PONDRA_RUSTC_FLAGS
 fi
 case " $PONDRA_CACHED_CRATES " in
   *" $name "*) if [ -n "$name" ] && command -v sccache > /dev/null; then exec sccache "$rustc" "$@"; fi ;;

@@ -2367,7 +2367,9 @@ impl Encoding {
         Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), seen, sketches, hot, sending: None })
     }
 
-    fn write(&mut self, b: &RecordBatch) -> Result<()> {
+    fn write(&mut self, b: &RecordBatch) -> Result<()> { crate::machine::own_work(self.bytes().max(crate::answer::size(b)), || self.add(b)) }
+
+    fn add(&mut self, b: &RecordBatch) -> Result<()> {
         self.seen.add(b)?;
         if let Some(sketches) = &mut self.sketches {
             sketches.add(b);
@@ -2404,7 +2406,7 @@ impl Encoding {
     /// The file's bytes, finished, and its entry but for where it goes: its ranges typed in a lake of format 8 (`typed`).
     fn finish(self, typed: bool) -> Result<(Vec<u8>, DataFile)> {
         let Encoding { w, rows, sys, mut seen, sketches, format, .. } = self;
-        let done = w.finish()?; // (its statistics: the file's min and max, as its format kept them, without a second pass)
+        let done = crate::machine::own_work(w.bytes(), || w.finish())?; // (its statistics: the file's min and max, as its format kept them, without a second pass)
         let ((stats, bounds), nulls, sketch) = (crate::bounds::kept(&seen.ranges(done.stats.as_ref()), typed), Some(seen.nulls()), sketches.map(|s| s.done()).unwrap_or_default());
         let (bytes, sizes) = (done.bytes.len() as u64, done.stats.sizes());
         let buf = done.bytes;

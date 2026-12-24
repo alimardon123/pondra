@@ -23955,10 +23955,10 @@ mod tests {
         assert!(!told.iter().any(|t| t.starts_with("S search_path") || t.starts_with("V ")), "{told:?}");
         assert_eq!(client.ask("SELECT 1").await, ["D 1", "C SELECT 1", "Z I"], "nothing set, nothing told");
 
-        let sent = [("user", "ann"), ("database", "postgres"), ("options", "-c lock_timeout=2s -c TimeZone=Asia/Tokyo"), ("TimeZone", "Europe/Rome"), ("DateStyle", "iso, dmy"),
+        let sent = [("user", "ann"), ("database", "postgres"), ("options", "-c lock_timeout=2s -c TimeZone=Asia/Tokyo"), ("TimeZone", "Europe/Rome"), ("DateStyle", "iso, us"),
             ("client_encoding", "'utf-8'"), ("application_name", "pool"), ("extra_float_digits", "2"), ("geqo", "off"), ("_pq_.new", "1"), ("replication", "off")];
         let (mut client, told) = Client::open(&door, &sent).await;
-        for said in ["V _pq_.new", "S TimeZone=Europe/Rome", "S DateStyle=ISO, DMY", "S client_encoding=UTF8", "S application_name=pool", "Z I"] {
+        for said in ["V _pq_.new", "S TimeZone=Europe/Rome", "S DateStyle=ISO, MDY", "S client_encoding=UTF8", "S application_name=pool", "Z I"] {
             assert!(told.iter().any(|t| t == said), "{said}: {told:?}");
         }
         assert_eq!((client.value("SHOW lock_timeout").await.as_str(), client.value("SHOW extra_float_digits").await.as_str(), client.value("SHOW geqo").await.as_str()), ("2s", "2", "off"));
@@ -23972,7 +23972,7 @@ mod tests {
         assert_eq!(client.value("SHOW lock_timeout").await, "2s", "DISCARD ALL too");
 
         for (name, value, code, words) in [("nosuch", "1", "42704", "unrecognized configuration parameter \"nosuch\""), ("client_encoding", "LATIN1", "22023", "client_encoding = 'LATIN1'"),
-            ("replication", "database", "0A000", "replication"), ("lock_timeout", "soon", "22023", "lock_timeout"), ("shared_buffers", "1GB", "55P02", "shared_buffers")] {
+            ("replication", "database", "0A000", "replication"), ("DateStyle", "ISO, DMY", "0A000", "month first"), ("lock_timeout", "soon", "22023", "lock_timeout"), ("shared_buffers", "1GB", "55P02", "shared_buffers")] {
             let (mut refused, told) = Client::open(&door, &[("user", "ann"), (name, value)]).await;
             assert!(told[0].starts_with(&format!("E {code} ")) && told[0].contains(words), "{name} = {value}: {told:?}");
             assert_eq!(refused.answered().await, Vec::<String>::new(), "{name} = {value}: its connection ends");
