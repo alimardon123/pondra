@@ -29,9 +29,14 @@ use std::time::Duration;
 /// What a read finds when the state is let go and the store is not open: a bug of this file, not of the store.
 const LET_GO: &str = "the catalog's state is let go, and its store is not open";
 
-/// Every this many of the log's files, a one-off writer opens the whole store (`Kv::crowded`): a replay of a few dozen files
-/// at most, where the store's own open replays them all (ADR-094, point 6).
-const FOLD: u64 = 32;
+/// Every this many of the log's files, a one-off writer opens the whole store (`Kv::crowded`): a replay of at most this many
+/// files, where the store's own open replays them all (ADR-094, point 6; ADR-112). One number for a short program and for a
+/// server that leads on its log.
+pub(crate) const FOLD: u64 = 256;
+
+/// A one-off writer's log files of this many bytes open the whole store too (`Kv::crowded`), however few they are: a server
+/// on its log has no other bound on it, and a load of big commits would replay many megabytes at each open (ADR-112).
+const FOLD_BYTES: u64 = 4 << 20;
 
 /// The number of the first WAL file SlateDB writes in the staged database: after the seed (1) and the fence of its open (2).
 /// `lake_file` maps it to the lake's first new log file.
@@ -120,7 +125,7 @@ async fn open_log(view: Seen, store: Store, lake: &str, cache_dir: Option<PathBu
     let memory = InMemory::new();
     memory.put(&slate::wal_path(1), seed.into()).await.map_err(|e| Error::new(false, e))?;
     let gate = unled.map_or_else(|| Gate::led(&store, &node, term, last + 1, began), Gate::Unled);
-    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1, gate });
+    let staged = Arc::new(Staged { memory, lake: store.clone(), put: Put::after(last), first: last + 1, gate, bytes: AtomicU64::new(0) });
     let snapshotted = newest(&names);
     let db = slate::staged(staged.clone(), lake, &node).await?;
     Ok(Arc::new(LogWriter {
@@ -153,6 +158,7 @@ struct Staged {
     put: Put,
     first: u64,
     gate: Gate, // when a log file may go out, and be believed
+    bytes: AtomicU64, // the bytes of the log files it put (`FOLD_BYTES`)
 }
 
 /// The lake's log file a path of the staged database is, with its number there; None for anything that stays in memory.
@@ -178,6 +184,7 @@ impl ObjectStore for Staged {
                     return Err(object_store::Error::AlreadyExists { path: lake_at.to_string(), source: "this writer looked at the lake too long ago".into() });
                 }
                 self.put.trying(id);
+                let size = body.content_length() as u64;
                 let put = self.lake.put_opts(&lake_at, body, opts).await;
                 self.gate.after_a_file(id, &put).await;
                 if put.is_err() {
@@ -185,6 +192,7 @@ impl ObjectStore for Staged {
                 }
                 let put = put?;
                 self.put.landed(id);
+                self.bytes.fetch_add(size, Relaxed);
                 Ok(put)
             }
             None => self.memory.put_opts(at, body, opts).await,
@@ -424,7 +432,7 @@ impl Kv for LogWriter {
         match self.whole.get() {
             Some(whole) => whole.crowded(),
             // (or a node follows, and no `tend` came before this one stops: its view reads the store, not the log)
-            None => folds(self.mark, self.staged.put.last()) || self.followed.load(Relaxed),
+            None => folds(self.mark, self.staged.put.last()) || self.staged.bytes.load(Relaxed) >= FOLD_BYTES || self.followed.load(Relaxed),
         }
     }
 
@@ -920,10 +928,10 @@ mod tests {
         Ok(())
     }
 
-    /// A log writer with a `tend` after each of seventy writes opens the store at the tend after the write that passes the
+    /// A log writer with a `tend` after each of `FOLD + 40` writes opens the store at the tend after the write that passes the
     /// first multiple of `FOLD` past its view's last file, and the model holds over all of them.
     #[tokio::test]
-    async fn a_log_writer_opens_the_store_once_its_log_passes_a_multiple_of_32() -> anyhow::Result<()> {
+    async fn a_log_writer_opens_the_store_once_its_log_passes_its_fold() -> anyhow::Result<()> {
         let store: Store = Arc::new(InMemory::new());
         leader(&store, &[("a", "0")]).await?;
         let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
@@ -932,7 +940,7 @@ mod tests {
         let at = (start / FOLD + 1) * FOLD;
         let mut want = model(&[("a", "0")]);
         let mut opened = None;
-        for i in 0..70u64 {
+        for i in 0..FOLD + 40 {
             let key = format!("k{i:03}");
             durable_now(&*kv, kv.write(&puts(&[(key.as_str(), "v")]), &[]).await?).await?;
             want.insert(key.into_bytes(), Bytes::from_static(b"v"));
@@ -948,6 +956,39 @@ mod tests {
         let whole = slate::Writer::open(store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
         assert_model(&whole, &want).await?;
         whole.close().await?;
+        Ok(())
+    }
+
+    /// A log writer's files add up to `FOLD_BYTES` too: five commits of a megabyte each, none of them compressible, and a `tend`
+    /// after each. The store opens at the tend after the fourth, the first commit that takes the files it put to `FOLD_BYTES`.
+    #[tokio::test]
+    async fn a_log_writer_folds_by_its_bytes_too() -> anyhow::Result<()> {
+        let store: Store = Arc::new(InMemory::new());
+        leader(&store, &[("a", "0")]).await?;
+        let kv = open_log(view(&store).await.expect("a view"), store.clone(), "memory://t", None, false, NodeState::unhosted()).await?;
+        let mut want = model(&[("a", "0")]);
+        let mut noise = 0x9e37_79b9_7f4a_7c15u64; // (xorshift: the bytes don't compress)
+        let mut opened = None;
+        for i in 0..5u64 {
+            let value: Vec<u8> = (0..1usize << 20)
+                .map(|_| {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 7;
+                    noise ^= noise << 17;
+                    noise as u8
+                })
+                .collect();
+            want.insert(format!("big{i}").into_bytes(), Bytes::from(value.clone()));
+            durable_now(&*kv, kv.write(&[(format!("big{i}"), Bytes::from(value))], &[]).await?).await?;
+            let before = kv.whole.get().is_none();
+            kv.tend().await?;
+            if before && kv.whole.get().is_some() {
+                opened = Some(i);
+            }
+        }
+        assert_eq!(opened, Some(3), "the store opens at the tend after the fourth commit");
+        assert_model(&*kv, &want).await?;
+        kv.close().await?;
         Ok(())
     }
 }

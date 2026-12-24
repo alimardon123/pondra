@@ -2278,11 +2278,13 @@ async fn a_node_that_started_light_and_was_killed_loses_nothing() {
         let c = Cluster::new(seed, 2);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
         c.start(0).await.unwrap();
-        for i in 1..=40 {
-            c.sql(0, &format!("INSERT INTO t VALUES ({i})")).await.unwrap_or_else(|e| panic!("seed {seed}: row {i}: {e:#}"));
+        for block in 0..4 {
+            // (each INSERT of a text is its own commit, so a file of the log: 276 files, past a fold of 256)
+            let text: String = (block * 69 + 1..=block * 69 + 69).map(|i| format!("INSERT INTO t VALUES ({i}); ")).collect();
+            c.sql(0, &text).await.unwrap_or_else(|e| panic!("seed {seed}: rows of block {block}: {e:#}"));
         }
         c.kill(0);
-        let want: Vec<i64> = (1..=40).collect();
+        let want: Vec<i64> = (1..=276).collect();
         let all = c.guest(1, "SELECT id FROM t ORDER BY id", "read after the kill").await.unwrap();
         assert_eq!(ids_of(&all), want, "seed {seed}: a guest's read after the kill\n{}", c.met());
         c.start(1).await.unwrap();
@@ -2346,26 +2348,55 @@ async fn a_one_off_writer_after_a_killed_node_opens_the_store_whole() {
     }
 }
 
-/// Seventy one-off inserts: every row is there for a guest's read and for a node's, and the log folds into the store now and
-/// then (a whole open, where the log has grown past its fold, `crowded`), so the store gains manifests.
+/// The number of the newest object under `dir` (`lake/catalog/wal/<n>.sst`, `lake/catalog/manifest/<n>.manifest`): 0 for none.
+async fn newest_under(c: &Cluster, dir: &str) -> u64 {
+    c.bucket().paths(dir).await.iter().filter_map(|p| p.rsplit('/').next()?.split('.').next()?.parse::<u64>().ok()).max().unwrap_or(0)
+}
+
+/// One-off writers fold the log into the store now and then: once the log passes a multiple of 256 files (`FOLD`; the sim can't name
+/// the constant, so the number is written here), the writer that passes it opens the store whole, and no guest reads the store before that. A text of many
+/// INSERTs is a commit, so a file of the log, each. Rows then come one at a time until the log's last file is one short of the fold;
+/// 90 s later (so that the collector takes the older files) one INSERT crosses it, and the newest manifest's number grows. The INSERT
+/// after that reads nothing under `lake/catalog/manifest`: the crossing writer's stop left a snapshot that ends the log with a
+/// commit. Every row is there once, for a guest's read and for a node's.
 #[tokio::test(start_paused = true)]
 async fn one_off_writers_fold_the_log_now_and_then() {
     for seed in seeds() {
         let c = Cluster::new(seed, 2);
         c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
-        let manifests_at_start = c.bucket().paths("lake/catalog/manifest").await.len();
-        for i in 1..=70 {
-            c.guest(1, &format!("INSERT INTO t VALUES ({i})"), &format!("row {i}")).await.unwrap_or_else(|e| panic!("seed {seed}: row {i}: {e:#}"));
+        for g in 1..=3 {
+            c.guest_faults(g).far(TRIP); // (its calls listed: `Faults::trips`)
         }
-        let want: Vec<i64> = (1..=70).collect();
-        let all = c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
+        let began = crate::clock::now();
+        let mut rows = 0i64;
+        for g in 1..=3 {
+            let text: String = (0..20).map(|_| { rows += 1; format!("INSERT INTO t VALUES ({rows}); ") }).collect();
+            c.guest(g, &text, &format!("twenty rows, guest {g}")).await.unwrap_or_else(|e| panic!("seed {seed}: guest {g}: {e:#}"));
+        }
+        while newest_under(&c, "lake/catalog/wal/").await < 255 {
+            rows += 1;
+            c.guest(1, &format!("INSERT INTO t VALUES ({rows})"), &format!("row {rows}")).await.unwrap_or_else(|e| panic!("seed {seed}: row {rows}: {e:#}\n{}", c.met()));
+        }
+        let manifests_before = newest_under(&c, "lake/catalog/manifest/").await;
+        let read_manifests: Vec<String> = (1..=3).flat_map(|g| c.guest_faults(g).trips(began)).filter(|t| t.contains("lake/catalog/manifest")).collect();
+        assert!(read_manifests.is_empty(), "seed {seed}: a guest read the store before the fold\n{}", read_manifests.join("\n"));
+        tokio::time::sleep(Duration::from_secs(90)).await; // (past the collector's minute)
+        rows += 1;
+        c.guest(2, &format!("INSERT INTO t VALUES ({rows})"), "the one that crosses the fold").await.unwrap_or_else(|e| panic!("seed {seed}: row {rows}: {e:#}\n{}", c.met()));
+        let manifests = newest_under(&c, "lake/catalog/manifest/").await;
+        assert!(manifests > manifests_before, "seed {seed}: the store opened whole: its newest manifest is {manifests}, {manifests_before} before\n{}", c.met());
+        rows += 1;
+        let began = crate::clock::now();
+        c.guest(3, &format!("INSERT INTO t VALUES ({rows})"), "the one after it").await.unwrap_or_else(|e| panic!("seed {seed}: row {rows}: {e:#}\n{}", c.met()));
+        let calls = c.guest_faults(3).trips(began);
+        assert!(!calls.iter().any(|t| t.contains("lake/catalog/manifest")), "seed {seed}: the write after the fold read the store's manifests\n{}", calls.join("\n"));
+        let want: Vec<i64> = (1..=rows).collect();
+        let all = c.guest(1, "SELECT id FROM t ORDER BY id", "read").await.unwrap();
         assert_eq!(ids_of(&all), want, "seed {seed}: a guest's read\n{}", c.met());
         c.start(0).await.unwrap();
         let all = c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap();
         assert_eq!(ids_of(&all), want, "seed {seed}: a node's read\n{}", c.met());
-        let manifests = c.bucket().paths("lake/catalog/manifest").await.len();
-        assert!(manifests >= manifests_at_start + 2, "seed {seed}: {manifests} manifests, {manifests_at_start} at the start: the log never folded into the store\n{}", c.met());
-        println!("seed {seed}: 70 one-off inserts: {manifests} manifests, {manifests_at_start} at the start");
+        println!("seed {seed}: {rows} one-off inserts: the newest manifest {manifests_before} -> {manifests}");
     }
 }
 

@@ -5642,7 +5642,9 @@ impl Catalog {
                 return Ok(None);
             }
             let held = self.snapshotted.lock().unwrap().last.filter(|&(held, t)| t == term && held >= c);
-            if held.is_some() {
+            // (nothing changed since, and the log has no file since either: a writer that wrote its snapshot and then opened the store
+            // has the store's fence as its last file, which is no commit)
+            if held.is_some() && self.kv.unsnapshotted() == 0 {
                 self.snapshotted.lock().unwrap().tried = Instant::now(); // (nothing changed since: the next one a minute on)
                 return Ok(None);
             }
@@ -5687,7 +5689,7 @@ impl Catalog {
     /// Leader, its last writes made: the memtable written out as it stops (5 s at most). One that may be too short-lived for a
     /// node's loops, a one-off writer or a program still on its log alone, first does for the store what they would once that is due
     /// (`crowded`): the log folded into it, its level 0 compacted, and the log's files that a minute passed over cleared. So
-    /// every 32nd file or so one program pays about two seconds, and no lake needs a node for it.
+    /// every 256th file (or 4 MB of its log) or so one program pays about two seconds, and no lake needs a node for it (ADR-112).
     pub async fn checkpoint_last(&self) -> Result<()> {
         match self.crowded() && (self.life.one_off() || self.kv.snapshot_apart()) {
             true => self.tidy(8, Duration::from_secs(60), true).await,

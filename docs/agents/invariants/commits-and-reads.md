@@ -281,7 +281,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the log's files up to and including `mark` leave it, zstd. It writes one 3 s after its last try at the soonest, at once once 32 of
    the log's files came since, and a minute after the last at most; it never holds a node's loop up (its own loop in `node.rs`). The
    store's snapshot is taken under the commit turn; the flush after it puts every commit the snapshot holds into the log, and the log's
-   files after the turn's mark are laid over that snapshot, in order, to the last file that landed (`Put::sure`). A log file holds
+   files after the turn's mark are laid over that snapshot, in order, to the last file that landed (`Put::sure`). A stop ends the log with a commit,
+   so the mark is a file that holds one: a leader whose log's last file is its own store's fence writes its commit's record again in that snapshot (`Writer::snapshot`), and a
+   snapshot is written when the log has a file since the last, even if the commit is the same (ADR-112). A log file holds
    whole values and deletes only, so laying the files in order gives the state at that file: a merge would break this, and a merge in
    the log is refused. A put that answered an error may have landed, so the mark stops before it until a later file lands. A reader of
    one view (`READER_ONE_SNAPSHOT`, no stream) lists the snapshots and the log at once (`kv::slate::log_files`), then reads the newest and
@@ -336,14 +338,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    A leader writes that number only once its catalog closed whole in its time (`Kv::log_end`), so nothing of its term can come after. Anything
    else (killed, an older release's empty `left`, a gap, a long log) opens the store whole: its empty fence file takes the number that a leader which
    was cut off would write next, so the collector must never take fences (`slate::collector`). A log file is the lake's last number + 1, written if absent, whatever
-   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 32 files (looked at after its last commit, `Catalog::checkpoint_last`), or for a CHECKPOINT, it changes to the whole store for good.
+   the staged store calls it. The stop writes the snapshot, then `left`. Past a multiple of 256 files, or 4 MB of its own log files (`FOLD`, `FOLD_BYTES`; looked at after its last commit, `Catalog::checkpoint_last`), or for a CHECKPOINT, it changes to the whole store for good.
    Tests: `a_one_off_write_adds_to_the_log_and_opens_no_store`, `a_one_off_writer_after_a_killed_node_opens_the_store_whole`,
    `one_off_writers_fold_the_log_now_and_then`, `one_off_writes_at_the_same_moment_each_land_once`, `a_one_off_writer_that_slept_through_others_writes_its_row_once`, `a_view_is_gone_on_from_only_where_the_leader_before_says_its_log_ends`,
    `a_one_off_writer_commits_by_the_log_and_reads_what_a_model_holds`, `the_collector_keeps_every_fence`.
 563. **Every leader starts on the catalog's log, and opens the store whole only where a follower or a long log needs it** (`kv::claimed`,
    `Cluster::join`, `write::lead`, `backup::take_here`, `Lake::open_as`, `Lake::leave`, `Catalog::tend`, `Catalog::followed`, ADR-096). A node that may lead reads
    the view beside its claim (`kv::claimed`) and takes it with the term where it is `proven`, as a one-off writer does (562), so its start asks no store's manifest.
-   It opens the store whole once its log passes a multiple of 32 files (`tend`, or `Catalog::checkpoint_last` as a short program stops), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
+   It opens the store whole once its log passes a multiple of 256 files, or 4 MB of its own (`tend`, or `Catalog::checkpoint_last` as a short program stops), once a node of the lake follows its stream (`followed`, in `peers::feed`, not for a page),
    and at a `CHECKPOINT` (`app::checkpoint` folds the catalog first). Its stop is `Lake::leave`: the snapshot, the close, and `left` with the log's end when the close returned in time; `left` goes out beside a
    snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.
@@ -360,7 +362,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Tests: `every_type_comes_back_as_it_was`, `a_wrong_mark_is_an_error` (catalog/src/packed_rows.rs), `packed_rows_come_back_from_the_log` (catalog/src/log.rs).
 565. **A program of one statement that writes rows takes no term where the lake was left whole: all it commits is one file of the log** (`cluster::alone`, `unled.rs`,
    `Catalog::answer_staged`, `Node::finish`, `Guest::WritesOnce`, ADR-098). Whether the next term is still nobody's is asked after the snapshots and the log's files are listed (`kv::view_then`), so a leader whose file or snapshot it saw is seen. It claims all the same
-   where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 32, the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
+   where `left` doesn't say the log's end, the inbox holds anything, the log is about to pass a multiple of 256 (or 4 MB of its own), the answers carry no date, or it lost two races. Its file is the log's next number, created if absent: refused, the
    statement runs again with its job. So a leader that lives answers nobody before a file of its own is in the log (`Catalog::begin`). A statement that runs for 5 s, and a file that goes out 40 s after the look, claim the next term first
    (`Unled::lead`), and an answer 50 s after the look is not believed: the collector leaves a bucket's log files a minute (`slate::collector_of`), whatever `PONDRA_GC_SECS` says.
    A writer with a term asks before and after its first file too, once its look is as old (`unled::Gate`, `First::holds`): the number may have been a one-off writer's file that the next leader folded and deleted.
