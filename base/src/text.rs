@@ -114,6 +114,17 @@ pub fn list_of(names: &[String]) -> String { names.iter().map(|n| listed(n)).col
 /// One part of a name: as written if quoted, else in lower case.
 pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
 
+/// The column that `e` is, by its last name: `region`, `c.region`, and `e.user`, which the parser reads as a call of `user` (a
+/// function of no arguments) and SQL plans as the column.
+pub fn column_of(e: &ast::Expr) -> Option<&ast::Ident> {
+    match e {
+        ast::Expr::Identifier(i) => Some(i),
+        ast::Expr::CompoundIdentifier(parts) => parts.last(),
+        ast::Expr::Function(f) if matches!(f.args, ast::FunctionArguments::None) && f.name.0.len() > 1 && f.over.is_none() => f.name.0.last()?.as_ident(),
+        _ => None,
+    }
+}
+
 /// `sql` from its first word on: past leading whitespace and comments (`-- …`, `/* … */`, which nest as the tokenizer
 /// reads them: `/* a /* b */ c */` is one). Every look at where a statement's code starts reads it here (`status.rs`,
 /// `audit.rs`; 11-06 audit M7: each skipped comments its own way).

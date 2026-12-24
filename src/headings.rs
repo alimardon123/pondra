@@ -245,9 +245,10 @@ fn called(f: &datafusion::sql::sqlparser::ast::Function, name: &str) -> bool { f
 
 /// The name of the column that `e` is, or of the field of one, or of the measure (`MEASURE(revenue)`); a cast of it has its name.
 fn column(e: &Expr) -> Option<String> {
+    if let Some(name) = crate::text::column_of(e) {
+        return Some(ident(name));
+    }
     match e {
-        Expr::Identifier(i) => Some(ident(i)),
-        Expr::CompoundIdentifier(parts) => parts.last().map(ident),
         Expr::CompoundFieldAccess { access_chain, .. } => match access_chain.last() {
             Some(AccessExpr::Dot(Expr::Identifier(i))) => Some(ident(i)),
             _ => None,
@@ -279,6 +280,7 @@ mod tests {
             ("SELECT a AS x, a + 1 FROM t", &["x", "t.a + Int64(1)"], &["x", "a + 1"]),
             ("SELECT a::text, t.a, (a) FROM t", &["a", "a_1", "a_2"], &["a", "a_1", "a_2"]), // (a column's cast has its name, and the plan tells three of one name apart)
             ("SELECT st.f, (st).g, st.h.i FROM t", &["t.st[f]", "(st).g", "t.st[h][i]"], &["f", "g", "i"]),
+            ("SELECT t.user FROM t", &["user"], &["user"]), // (which the parser reads as a call of `user`)
             ("SELECT l[1], j->'k' FROM t", &["t.l[Int64(1)]", "j -> 'k'"], &["l[1]", "j -> 'k'"]),
             ("SELECT x::int, * FROM t", &["x::INT", "x"], &["x::INT", "x"]), // (named so beside a column of its name: `friendly`)
             ("SELECT 1, 1, 1", &["Int64(1)", "1", "1_1"], &["1", "1_1", "1_2"]),
@@ -313,6 +315,7 @@ mod tests {
             ("CREATE MATERIALIZED VIEW m AS SELECT upper('a\"b')", "CREATE MATERIALIZED VIEW m AS SELECT upper('a\"b') AS \"upper('a\"\"b')\""),
             // (as they are: names of its own, a column's, a struct's fields, no query)
             ("CREATE VIEW m (x) AS SELECT a + 1 FROM t", "CREATE VIEW m (x) AS SELECT a + 1 FROM t"),
+            ("CREATE VIEW m AS SELECT t.user FROM t", "CREATE VIEW m AS SELECT t.user FROM t"),
             ("CREATE TABLE m AS SELECT unnest(s), * FROM t", "CREATE TABLE m AS SELECT unnest(s), * FROM t"),
             ("CREATE TABLE m (a INT)", "CREATE TABLE m (a INT)"),
             ("SELECT a + 1 FROM t", "SELECT a + 1 FROM t"),

@@ -145,16 +145,7 @@ pub(crate) fn key_of(table: &str, column: &str) -> String {
 
 /// A dimension without an alias is named by its column: `c.region` is `region`.
 fn dimension_name(expr: &Expr) -> Result<String> {
-    match expr {
-        Expr::Identifier(i) => Ok(text::ident(i)),
-        Expr::CompoundIdentifier(parts) => parts.last().map(text::ident).ok_or_else(|| invalid(format!("name the dimension {expr} (... AS name)"))),
-        // (`e.user`: a word that is also a function with no arguments, `user`, makes the parser read the
-        // whole name as a call of it, which SQL plans as the column)
-        Expr::Function(f) if matches!(f.args, ast::FunctionArguments::None) && f.name.0.len() > 1 && f.over.is_none() => {
-            f.name.0.last().and_then(|p| p.as_ident()).map(text::ident).ok_or_else(|| invalid(format!("name the dimension {expr} (... AS name)")))
-        }
-        _ => Err(invalid(format!("name the dimension {expr} (... AS name)"))),
-    }
+    text::column_of(expr).map(text::ident).ok_or_else(|| invalid(format!("name the dimension {expr} (... AS name)")))
 }
 
 /// Whether a query's text carries a measure.
