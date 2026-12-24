@@ -5725,7 +5725,7 @@ impl Catalog {
     /// Leader, its last writes made: the memtable written out as it stops (5 s at most). One that may be too short-lived for a
     /// node's loops, a one-off writer or a program still on its log alone, first does for the store what they would once that is due
     /// (`crowded`): the log folded into it, its level 0 compacted, and the log's files that a minute passed over cleared. So
-    /// every 256th file (or 4 MB of its log) or so one program pays about two seconds, and no lake needs a node for it (ADR-113).
+    /// every 256th file (or 4 MB of its log) or so one program pays for it, 7 s on a far bucket, and no lake needs a node for it (ADR-113).
     pub async fn checkpoint_last(&self) -> Result<()> {
         match self.crowded() && (self.life.one_off() || self.kv.snapshot_apart()) {
             true => self.tidy(8, Duration::from_secs(60), true).await,
@@ -6435,6 +6435,39 @@ pub(crate) mod tests {
     use super::*;
     use object_store::local::LocalFileSystem;
     use pondra_platform::folders::Local;
+
+    /// A leader on its log that wrote its snapshot, and has opened the store since (`followed`), writes another as it stops, though it
+    /// committed nothing in between: the log then ends with a commit, not with the store's empty file, so the next one goes on from the log.
+    #[tokio::test]
+    async fn a_store_opened_since_the_last_snapshot_leaves_a_log_that_ends_with_a_commit() -> Result<()> {
+        let (store, node): (Store, _) = (Arc::new(object_store::memory::InMemory::new()), crate::node_state::NodeState::unhosted());
+        // (a bucket's catalog: a folder's log is as cheap to read as a snapshot, so none is due for it)
+        let open = |view| crate::kv::leader(view, store.clone(), "memory://t", None, false, node.clone());
+        let one = |k: &str| vec![(k.to_string(), b"1".to_vec())];
+        let first = Catalog::writer(open(None).await?, Instant::now(), &node).await?;
+        first.commit(one("x/0"), &[]).await?;
+        assert!(first.snapshot(1).await?, "a snapshot, which a view needs");
+        first.close().await?;
+        let view = crate::kv::view(&store).await;
+        assert!(view.is_some(), "the lake's view");
+        let cat = Catalog::writer(open(view).await?, Instant::now(), &node).await?;
+        let last = || async {
+            let log: Vec<_> = store.list(Some(&"catalog/wal".into())).try_collect().await.unwrap();
+            log.into_iter().max_by(|a, b| a.location.cmp(&b.location)).unwrap().size
+        };
+        cat.commit(one("x/1"), &[]).await?;
+        cat.wait_durable(cat.committed()).await;
+        assert!(cat.snapshot(2).await?, "its own");
+        cat.followed();
+        cat.tend().await?;
+        assert_eq!(last().await, 0, "the store's own file ends the log");
+        assert!(cat.snapshot(2).await?, "another, though nothing was committed");
+        assert!(last().await > 0, "a commit ends the log");
+        assert!(!cat.snapshot(2).await?, "and no third");
+        cat.close().await?;
+        assert_eq!(crate::kv::view(&store).await.map(|v| v.last()), cat.log_end(), "the next goes on from there");
+        Ok(())
+    }
 
     /// A snapshot is due with 32 log files since the last try after 3 s, and with fewer a minute after it; never within the wait
     /// (3 s, or a minute after an error), and a minute later only after an error.

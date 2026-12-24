@@ -30,4 +30,16 @@ log's last file was then the store's fence, which is empty, and a writer goes on
 
 ## Consequences
 
-NUMBERS
+- One-row INSERTs by `pondra sql`, one after another, no server running (197 ms a write, 100 ms a read, simulated):
+
+  | | Before | After |
+  |---|---|---|
+  | an INSERT | 0.50 s, 9-10 requests | 0.50 s, 9-10 requests |
+  | the one that folds | 6.3-7.7 s, once in 32 files | 7.1 s, 325 requests, once in 256 |
+  | the one after it | 3.8 s | 0.50 s |
+  | 256 of them, about | 210 s | 135 s |
+
+- Of the fold's 7.1 s, the store's open is 2.3 s (256 files read in 0.6 s of it), its fence and its flush 1.4 s, the collector 1.8 s (18 requests one after another; the 200 files it takes go in one), the snapshot 0.8 s, the close 0.4 s.
+  The first shape of it, with none of the cuts of point 4, took 8.2 s. What is left to cut is on the list for later: the collector's four kinds of file side by side, and beside the snapshot.
+- Tests: `one_off_writers_fold_the_log_now_and_then`, `a_short_program_folds_a_long_log_as_it_stops`, `a_store_opened_since_the_last_snapshot_leaves_a_log_that_ends_with_a_commit`,
+  `a_leader_that_opened_its_store_for_a_follower_leaves_a_commit_at_the_logs_end`.
