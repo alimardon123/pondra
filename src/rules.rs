@@ -195,6 +195,10 @@ pub trait Host: Sync {
     /// Does `link` of table `name` wait for the COMMIT of the transaction these rows are kept in, which looks at every row it kept
     /// (`links::again`)? False: it is looked at now.
     fn waits(&self, _name: &str, _link: &Link) -> bool { false }
+
+    /// Which of `rows`, a change's new rows, it left with the key of the enforced `link` they had: those are asked of no parent
+    /// (`links::Had`). None: none of them, as of an INSERT's.
+    fn left(&self, _link: &Link, _rows: &RecordBatch) -> Result<Option<BooleanArray>> { Ok(None) }
 }
 
 /// `batches` as one batch, each conformed to the first one's schema (or, where some have `_row_id`, the first of those: a new row's is
