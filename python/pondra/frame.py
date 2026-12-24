@@ -627,7 +627,7 @@ def _inet_text(v):
     return f"::ffff:{ip.ipv4_mapped}" if ip.ipv4_mapped else str(ip)  # (Python before 3.13 writes a mapped one in hex)
 
 
-def shown_type(field):
+def _shown_type(field):
     """The type `field` has once its addresses are text, at any depth (inside a list, a struct or a map too); None when
     no address is marked in it, so a table's schema alone says whether it needs any work."""
     import pyarrow as pa
@@ -635,7 +635,7 @@ def shown_type(field):
         return pa.string()
     t = field.type
     if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
-        inner = shown_type(t.value_field)
+        inner = _shown_type(t.value_field)
         if inner is None:
             return None
         vf = pa.field(t.value_field.name, inner, t.value_field.nullable)
@@ -644,13 +644,13 @@ def shown_type(field):
         return pa.large_list(vf) if pa.types.is_large_list(t) else pa.list_(vf)
     if pa.types.is_struct(t):
         kids = [t.field(i) for i in range(t.num_fields)]
-        shown = [shown_type(k) for k in kids]
+        shown = [_shown_type(k) for k in kids]
         if builtins.all(s is None for s in shown):
             return None
         return pa.struct([k if s is None else pa.field(k.name, s, k.nullable) for k, s in zip(kids, shown)])
     if pa.types.is_map(t):
         k, i = t.key_field, t.item_field
-        ks, its = shown_type(k), shown_type(i)
+        ks, its = _shown_type(k), _shown_type(i)
         if ks is None and its is None:
             return None
         kf = k if ks is None else pa.field(k.name, ks, k.nullable)
@@ -681,7 +681,7 @@ def _shown(table):
     list, a struct or a map too), is its text, as every other answer gives it. A table asked for as Arrow keeps its type,
     so it goes back into the lake as it was. A table with no address in its schema comes back as it is, untouched."""
     import pyarrow as pa
-    types = [shown_type(f) for f in table.schema]
+    types = [_shown_type(f) for f in table.schema]
     if builtins.all(t is None for t in types):
         return table
     fields, columns = [], []
