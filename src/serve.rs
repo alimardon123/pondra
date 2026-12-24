@@ -4,13 +4,11 @@
 //! statistics), and a block is decoded once and then kept in memory. A lookup costs a scan of one
 //! cached block — tens of microseconds — instead of planning and running a query.
 use crate::store::*;
-
-/// A point by another column than a key, answered from the held columns (`by_column::rows`).
-pub(crate) mod by_column;
 use crate::forms::form;
 use crate::ledger::{ByteLru, Charged};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{make_comparator, Array, ArrayRef, BooleanArray, DynComparator, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt32Array};
+use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::kernels::cmp::{eq, lt_eq};
 use datafusion::arrow::compute::{cast, interleave_record_batch, lexsort_to_indices, nullif, take_record_batch, SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
@@ -19,6 +17,8 @@ use crate::file_formats::{BlockIndex, Stored};
 use datafusion::scalar::ScalarValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+
+pub(crate) mod by_column;
 
 /// Decoded blocks and the rows lookups found in blocks too big to keep whole, in one budget (least recently used out past
 /// `new`'s bytes), and files' indexes, per node. The indexes are charged their bytes too, and given back once the rest is
@@ -389,20 +389,34 @@ pub(crate) fn meeting(rows: RecordBatch, checks: &[Check]) -> Result<RecordBatch
     if checks.is_empty() || rows.num_rows() == 0 {
         return Ok(rows);
     }
-    let mut met = vec![true; rows.num_rows()];
+    let met = met(&mut rows.clone().into(), rows.schema_ref(), checks)?;
+    Ok(datafusion::arrow::compute::filter_record_batch(&rows, &BooleanArray::new(met, None))?)
+}
+
+/// Which of `rows` (their columns named by `schema`) meet every one of `checks`, each column compared as it is held
+/// (`Cell::equal`).
+fn met(rows: &mut crate::unread::Unread, schema: &datafusion::arrow::datatypes::Schema, checks: &[Check]) -> Result<BooleanBuffer> {
+    let mut met = BooleanBuffer::new_set(rows.rows);
     for check in checks {
-        match check {
-            Check::Null(c, none) => {
-                let column = rows.column_by_name(c).with_context(|| format!("no column {c}"))?;
-                met.iter_mut().enumerate().for_each(|(r, met)| *met &= column.is_null(r) == *none);
+        let (Check::Null(c, _) | Check::Any(c, _)) = check;
+        let cell = &mut rows.cells[schema.index_of(c)?];
+        let is = match check {
+            Check::Null(_, none) => {
+                let held = cell.array.logical_nulls().map_or_else(|| BooleanBuffer::new_set(rows.rows), |n| n.inner().clone());
+                if *none { !&held } else { held }
             }
-            Check::Any(c, values) => {
-                let a = Against::new(&rows, &[c.as_str()], std::slice::from_ref(values))?;
-                met.iter_mut().enumerate().for_each(|(r, met)| *met &= (0..values.len()).any(|v| a.equal(r, v)));
+            Check::Any(_, values) => {
+                let values = in_type_of(&cell.of, values)?;
+                let mut any = BooleanBuffer::new_unset(rows.rows);
+                for v in (0..values.len()).filter(|v| values.is_valid(*v)) {
+                    any = &any | &cell.equal(&values.slice(v, 1))?;
+                }
+                any
             }
-        }
+        };
+        met = &met & &is;
     }
-    Ok(datafusion::arrow::compute::filter_record_batch(&rows, &BooleanArray::from(met))?)
+    Ok(met)
 }
 
 /// `rows` sorted by `order`'s columns, each in its direction, NULLs where it says (`Order::by`). Rows of one sort key's value
@@ -1664,16 +1678,16 @@ fn sorted_by_first(batch: &RecordBatch, key: &str) -> Result<bool> {
 fn owned(batch: &RecordBatch) -> Result<RecordBatch> { Ok(take_record_batch(batch, &UInt32Array::from_iter_values(0..batch.num_rows() as u32))?) }
 
 /// How many unsorted keys a batch is walked for, from its end each, before its rows are hashed instead.
-const UNSORTED_WALK: usize = 8;
+const UNSORTED_WALK: usize = 2;
 
-/// A key column as `col`'s type, to compare with `col`. The key is cast to the batch's type (the type `block` checked the order
-/// in), and cast back: a key the batch's type can't hold exactly (an overflow, a float rounded by Float64 → Float32) is NULL,
+/// A key column as type `t`, a batch's, to compare with its column. The key is cast to the batch's type (the type `block` checked
+/// the order in), and cast back: a key the batch's type can't hold exactly (an overflow, a float rounded by Float64 → Float32) is NULL,
 /// so it matches nothing, as comparing in the key's own type did.
-fn in_type_of(col: &ArrayRef, key: &ArrayRef) -> Result<ArrayRef> {
-    if col.data_type() == key.data_type() {
+fn in_type_of(t: &DataType, key: &ArrayRef) -> Result<ArrayRef> {
+    if t == key.data_type() {
         return Ok(key.clone());
     }
-    let there = cast(key, col.data_type())?;
+    let there = cast(key, t)?;
     let back = cast(&there, key.data_type())?;
     let same = eq(&back.as_ref(), &key.as_ref())?;
     let changed = BooleanArray::from_iter(same.iter().map(|m| Some(!m.unwrap_or(false))));
@@ -1691,7 +1705,7 @@ struct Against {
 impl Against {
     fn new(batch: &RecordBatch, names: &[&str], keys: &[ArrayRef]) -> Result<Against> {
         let cols = names.iter().map(|c| batch.column_by_name(c).cloned().context("key column missing")).collect::<Result<Vec<ArrayRef>>>()?;
-        let keys = cols.iter().zip(keys).map(|(col, key)| in_type_of(col, key)).collect::<Result<Vec<_>>>()?;
+        let keys = cols.iter().zip(keys).map(|(col, key)| in_type_of(col.data_type(), key)).collect::<Result<Vec<_>>>()?;
         let cmps = cols.iter().zip(&keys).map(|(col, key)| Ok(make_comparator(col.as_ref(), key.as_ref(), SortOptions::default())?)).collect::<Result<Vec<_>>>()?;
         Ok(Against { cols, keys, cmps })
     }
@@ -1704,8 +1718,8 @@ impl Against {
 }
 
 /// For each key `j` in `js`, in that order: the last row of `batch` equal to it (`equal`), or None. `sorted` says the batch is
-/// sorted by its first column (`block`'s check), so a key's rows are one range, found by two binary searches. Unsorted, a few keys
-/// are walked from the end; more are hashed, a key's hash naming the batch's last row of that hash.
+/// sorted by its first column (`block`'s check), so a key's rows are one range, found by two binary searches. Unsorted, a key or
+/// two are walked from the end; for more, each row's hash is looked for among the keys'.
 fn last_matches(batch: &RecordBatch, sorted: bool, names: &[&str], keys: &[ArrayRef], js: &[usize]) -> Result<Vec<Option<usize>>> {
     let a = Against::new(batch, names, keys)?;
     let n = batch.num_rows();
@@ -1722,14 +1736,33 @@ fn last_matches(batch: &RecordBatch, sorted: bool, names: &[&str], keys: &[Array
         return Ok(js.iter().map(|&j| walk(j, 0, n)).collect());
     }
     let (row_hashes, key_hashes) = (hash_columns(&a.cols)?, hash_columns(&a.keys)?);
-    // (a later row of a hash wins: the hash's last row, which is a key's last equal row when it is equal)
-    let last_row: HashMap<u64, usize> = row_hashes.into_iter().enumerate().map(|(r, h)| (h, r)).collect();
-    Ok(js.iter().map(|&j| match last_row.get(&key_hashes[j]) {
-        _ if a.keys.iter().any(|k| k.is_null(j)) => None, // (matches nothing: no walk)
-        None => None,
-        Some(&r) if a.equal(r, j) => Some(r),
-        Some(_) => walk(j, 0, n), // (a collision: another value with the same hash)
-    }).collect())
+    // (the keys by their hash, those of one hash after each other; and a bit of each hash in a small table, which most rows of
+    // other keys are passed over by)
+    let bits = (js.len() * 8).next_power_of_two() - 1;
+    let (mut some, mut by_hash, mut after) = (vec![false; bits + 1], HashMap::with_capacity(js.len()), vec![None; js.len()]);
+    let mut left = 0;
+    for (at, &j) in js.iter().enumerate().filter(|(_, &j)| a.keys.iter().all(|k| k.is_valid(j))) {
+        some[key_hashes[j] as usize & bits] = true;
+        after[at] = by_hash.insert(key_hashes[j], at);
+        left += 1;
+    }
+    let mut out = vec![None; js.len()];
+    for r in (0..n).rev() {
+        if left == 0 {
+            break;
+        }
+        if !some[row_hashes[r] as usize & bits] {
+            continue;
+        }
+        let mut next = by_hash.get(&row_hashes[r]).copied();
+        while let Some(at) = next {
+            if out[at].is_none() && a.equal(r, js[at]) {
+                (out[at], left) = (Some(r), left - 1);
+            }
+            next = after[at];
+        }
+    }
+    Ok(out)
 }
 
 /// The first index in 0..n where `before` is false (it is true on a prefix): a binary search.

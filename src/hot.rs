@@ -182,7 +182,7 @@ fn buffers(d: &ArrayData, f: &mut dyn FnMut(&datafusion::arrow::buffer::Buffer))
 pub(crate) struct Held {
     columns: Vec<Arc<Column>>,
     pub(crate) rows: Arc<Vec<usize>>,
-    pub(crate) ranges: Arc<HashMap<String, crate::scan::Bounds>>,
+    ranges: Arc<HashMap<String, crate::scan::Bounds>>,
 }
 
 impl Held {
@@ -196,6 +196,9 @@ impl Held {
 
     /// The i-th batch of the columns `projection` names (indexes into `columns`), as they are held.
     pub(crate) fn batch(&self, projection: &[usize], i: usize) -> Unread { Unread { cells: projection.iter().map(|&c| self.columns[c].cell(i)).collect(), rows: self.rows[i] } }
+
+    /// Each of its columns' least and greatest value in each of its batches, where they are known.
+    pub(crate) fn ends(&self) -> Vec<Option<crate::scan::Bounds>> { self.columns.iter().map(|c| c.ranges.clone()).collect() }
 
     /// Held columns `columns` (one per field of `fields`, in its order), with each one's ranges by its field's name.
     fn new(fields: &[FieldRef], rows: Arc<Vec<usize>>, columns: Vec<Arc<Column>>) -> Held {

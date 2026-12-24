@@ -1,97 +1,91 @@
-//! A point by another column than a key (`Point::by_column`): the rows of a keyed table that meet a statement's checks, found in
-//! the columns the statement names, with no plan. It answers only where the columns it reads are held in memory (`hot`) and
-//! the work is small: a plan answers anything else, and the answer here is what the plan's would be. The rows of the log
-//! and of the files a check may hold are read; a row is the table's newest version of its key, which the parts newer than
-//! it say (`newest`), so a row moved to another parent, deleted or written again is answered as the plan answers it.
+//! Rows found by another column than the key (`Point::by_column`: a customer's last ten orders, or how many it has), read
+//! from the columns held in memory (`hot`) and the log's rows a node keeps (`query::log_rows`), with no plan: planning one
+//! takes ten times as long as looking through the 50,000 rows of a column it reads.
+//!
+//! The values asked for are compared with the columns as they are held (`met`), in the batches whose ranges may hold them,
+//! and only the rows that meet them are read. A row found counts when no newer part of the table holds its key (`hidden`):
+//! each file holds one row a key, a newer file's stands above an older one's, and the log's rows above both.
+//!
+//! It answers what a plan would, or leaves it to one (None): where a column isn't held, or the rows to look through are so
+//! many that a plan, which shares them among the cores, is the faster.
 
-use super::{last_matches, Against, Check, Point};
-use crate::store::{DataFile, Lake, TableMeta};
+use super::{in_type_of, last_matches, met, sorted_by_first, Check, Point};
+use crate::hot::Held;
+use crate::in_turn::Kept;
+use crate::log_rows::{bounds_of, Lazy};
+use crate::scan::{bounds, Bounds};
+use crate::store::{DataFile, Lake};
+use crate::unread::{Cell, Unread};
 use anyhow::{Context, Result};
-use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
-use datafusion::arrow::compute::{concat_batches, filter_record_batch, take_record_batch};
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar, UInt32Array};
+use datafusion::arrow::buffer::BooleanBuffer;
+use datafusion::arrow::compute::kernels::cmp::{gt_eq, lt_eq};
+use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use pondra_catalog::bounds::Ranged;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::sync::Arc;
 
-/// The most comparisons it makes: the rows of the asked files and of the log, each times the values its checks compare
-/// (a text's counts four), past which the plan is the cheaper.
-const COMPARED: u64 = 1 << 20;
+/// The most comparisons it makes: each row of the batches asked, for each value it is compared with (a text's counts four).
+const COMPARED: usize = 1 << 20;
 
-/// The most rows of the parts newer than the found rows it looks at for their keys.
+/// The most rows of newer parts it looks through for the keys of the rows found.
 const LOOKED: usize = 1 << 17;
 
-/// The most rows it finds: more are the plan's to sort and cut.
+/// The most rows it finds: more are a plan's to sort and cut.
 const MOST: usize = 2_000;
 
-/// The answer of `p` as of commit `upto`, for the rows that meet `checks`, cut by `cut` (its LIMIT and OFFSET). None where
-/// the plan answers it: a table or a read this doesn't cover, a column not held, or more rows or comparisons than the
-/// limits above.
-pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], cut: (usize, Option<usize>), upto: u64) -> Result<Option<RecordBatch>> {
-    // (the files are read as of the catalog's entries: a commit past them is in the log, and one before them is not this read's)
-    if !plain(lake, p, checks) || upto < p.meta.tiered {
+/// The most files it looks at: a table of more is a plan's, which keeps what it knows of them.
+const FILES: usize = 256;
+
+/// The answer of `p` as of commit `upto`, of the rows that meet `checks`, cut as `cut` says (`Point::cut`: its OFFSET and its
+/// LIMIT). None: a plan answers it (the module's doc).
+pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most): (usize, Option<usize>), upto: u64) -> Result<Option<RecordBatch>> {
+    let meta = &p.meta;
+    // (files are read as of the table's entry: a commit before its mark is of files this entry no longer names)
+    if !plain(lake, p, checks) || meta.files.len() > FILES || upto < meta.tiered {
         return Ok(None);
     }
-    let mut files: Vec<&DataFile> = p.meta.files.iter().collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.ord)); // (newest first)
-    // (the files older than the last one that may hold a wanted row hide nothing and hold none: they are dropped)
-    let last = files.iter().rposition(|f| asked_file(f, checks));
-    files.truncate(last.map_or(0, |i| i + 1));
-    let asked: Vec<bool> = files.iter().map(|f| asked_file(f, checks)).collect();
-    let Some(log) = log_rows(lake, &p.meta, &p.table, upto).await? else { return Ok(None) };
-    let per_row: u64 = checks.iter().map(compare_cost).sum();
-    let asked_rows: u64 = files.iter().zip(&asked).filter(|(_, a)| **a).map(|(f, _)| f.rows).sum();
-    let log_count: u64 = log.iter().map(|b| b.num_rows() as u64).sum();
-    if asked_rows.saturating_mul(per_row) > COMPARED || log_count.saturating_mul(per_row) > COMPARED {
-        return Ok(None);
-    }
-    // (no newer part can hide a row when there is one file and no log: then the keys aren't read)
-    let alone = files.len() <= 1 && log_count == 0;
-    let full = p.meta.reading().read_schema()?;
-    let key_names: Vec<String> = p.meta.key.clone();
-    let mut wanted: Vec<String> = vec![];
-    let marker = full.field_with_name("_deleted").ok().map(|_| "_deleted".to_string());
-    let read = p.read.fields().iter().map(|f| f.name().clone());
-    let key = if alone { vec![] } else { key_names.clone() };
-    for n in read.chain(key).chain(marker) {
-        if !wanted.contains(&n) {
-            wanted.push(n);
-        }
-    }
-    let (Some(proj), Some(key_schema)) = (project(&full, &wanted), project(&full, &key_names)) else { return Ok(None) };
+    // (newest first; those older than the last that may hold a value asked for neither hold a row nor hide one)
+    let mut files: Vec<(&DataFile, bool)> = meta.files.iter().map(|f| (f, may_hold(f, checks))).collect();
+    files.sort_by_key(|(f, _)| Reverse(f.ord));
+    files.truncate(files.iter().rposition(|(_, asked)| *asked).map_or(0, |i| i + 1));
+    let log = crate::query::log_rows(lake, meta, &p.table, upto).await?;
+    let alone = log.is_empty() && files.iter().all(|(f, _)| f.ord == files[0].0.ord); // (no part is newer than another: no key is read)
+    let whole = meta.reading().read_schema()?;
+    let keys = if alone { 0 } else { meta.key.len() };
+    let deleted = whole.fields().iter().map(|f| f.name()).filter(|n| *n == "_deleted");
+    let Some(read) = columns(&whole, meta.key[..keys].iter().chain(p.read.fields().iter().map(|f| f.name())).chain(deleted)) else { return Ok(None) };
     let hot = crate::hot::of(lake);
-    let mut found = Found::default();
-    for (b, batch) in log.iter().enumerate() {
-        if !found.add(0, b, &crate::query::conform(batch, &proj)?, checks)? {
-            return Ok(None);
+    let mut parts = log.iter().enumerate().map(|(i, (rows, ends))| Part::log(i, rows, ends.as_ref(), &read)).collect::<Result<Vec<_>>>()?;
+    for (f, _) in files.iter().filter(|(_, asked)| *asked) {
+        let Some(held) = hot.whole(f, &read) else { return Ok(None) };
+        parts.push(Part::file(f, held));
+    }
+    let Some(found) = Found::of(&parts, &read, checks)? else { return Ok(None) };
+    // (the log's parts, and those of the files newer than a row found, the keys alone)
+    parts.truncate(log.len());
+    let oldest = found.places.iter().map(|(of, _)| *of).min();
+    let names = columns(&whole, meta.key.iter()).context("a key's column is missing")?;
+    if !alone {
+        for (f, _) in files.iter().filter(|(f, _)| oldest.is_some_and(|o| Part::place(f) > o)) {
+            let Some(held) = hot.whole(f, &names) else { return Ok(None) };
+            parts.push(Part::file(f, held));
         }
     }
-    let all_proj: Vec<usize> = (0..proj.fields().len()).collect();
-    for (i, f) in files.iter().enumerate().filter(|(i, _)| asked[*i]) {
-        let Some(held) = hot.whole(f, &proj) else { return Ok(None) };
-        for b in 0..held.rows.len() {
-            if !found.add(i + 1, b, &held.batch(&all_proj, b).whole(&proj)?, checks)? {
-                return Ok(None);
-            }
-        }
+    let mut rows = concat_batches(&read, &found.rows)?;
+    if !alone && rows.num_rows() > 0 {
+        let Some(hidden) = hidden(&parts, &names, &rows, &found.places)? else { return Ok(None) };
+        rows = filter_record_batch(&rows, &BooleanArray::new(!&hidden, None))?;
     }
-    let all = match found.rows.is_empty() {
-        true => RecordBatch::new_empty(proj.clone()),
-        false => concat_batches(&proj, &found.rows)?,
-    };
-    let rows = match alone || found.places.is_empty() {
-        true => all,
-        false => {
-            let Some(counts) = newest(lake, p, &files, &log, &key_schema, &all, &found.places)? else { return Ok(None) };
-            filter_record_batch(&all, &BooleanArray::from(counts))?
-        }
-    };
-    Ok(Some(cut_rows(p.shaped(&rows, &[])?, cut)))
+    let answer = p.shaped(&rows, &[])?;
+    let skip = skip.min(answer.num_rows());
+    Ok(Some(answer.slice(skip, most.unwrap_or(usize::MAX).min(answer.num_rows() - skip))))
 }
 
-/// Whether `p` may be answered this way at all: a table that is in the lake's own files (not sealed, nor kept by another
-/// format, nor read from outside), with hot columns on, that reads no system column, and that asks a value of a column.
+/// Whether `p` may be answered so at all: its table's files are the lake's own and all named by its entry, their columns are
+/// held, it reads no system column, and it asks for a value.
 fn plain(lake: &Lake, p: &Point, checks: &[Check]) -> bool {
     p.meta.sealed.is_none()
         && p.meta.kept_by().is_none()
@@ -101,138 +95,170 @@ fn plain(lake: &Lake, p: &Point, checks: &[Check]) -> bool {
         && checks.iter().any(|c| matches!(c, Check::Any(..)))
 }
 
-/// The log's rows past the files up to `upto`, in the form a query reads them (`query::log_rows`); None where the plan reads them.
-async fn log_rows(lake: &Lake, meta: &TableMeta, table: &str, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
-    crate::query::log_rows(lake, meta, table, upto).await
-}
-
-/// Can file `f` hold a row the checks want? Not where its own ranges rule a `Check::Any` out: none of its values lies within
-/// the column's least and greatest. A range it can't read holds everything.
-fn asked_file(f: &DataFile, checks: &[Check]) -> bool {
+/// Can file `f` hold a row that meets `checks`? Not where a column's range rules out every value asked for.
+fn may_hold(f: &DataFile, checks: &[Check]) -> bool {
     checks.iter().all(|c| match c {
         Check::Null(..) => true,
-        Check::Any(col, values) => match f.range(col, values.data_type()) {
-            Some((lo, hi)) => (0..values.len()).any(|v| within(&lo, &hi, values, v)),
-            None => true,
-        },
+        Check::Any(c, values) => f.range(c, values.data_type()).is_none_or(|(least, most)| (0..values.len()).any(|v| within(&least, &most, values, v))),
     })
 }
 
-/// Is value `v` of `values` within `lo` and `hi`? Where the two can't be compared, it is: nothing is ruled out on a guess.
-fn within(lo: &ScalarValue, hi: &ScalarValue, values: &ArrayRef, v: usize) -> bool {
-    let Ok(x) = ScalarValue::try_from_array(values, v) else { return true };
-    !matches!(lo.partial_cmp(&x), Some(Ordering::Greater)) && !matches!(x.partial_cmp(hi), Some(Ordering::Greater))
+/// Is value `v` of `values` within `least` and `most`? One that can't be compared with them may be.
+fn within(least: &ScalarValue, most: &ScalarValue, values: &ArrayRef, v: usize) -> bool {
+    let Ok(value) = ScalarValue::try_from_array(values, v) else { return true };
+    !matches!(least.partial_cmp(&value), Some(Ordering::Greater)) && !matches!(most.partial_cmp(&value), Some(Ordering::Less))
 }
 
-/// What one check costs per row, in comparisons (`COMPARED`): each of its values, a text's four times.
-fn compare_cost(c: &Check) -> u64 {
-    match c {
-        Check::Null(..) => 1,
-        Check::Any(_, values) => values.len() as u64 * if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) { 4 } else { 1 },
+/// The columns `names` of `whole`, each once. None: one that `whole` doesn't have.
+fn columns<'a>(whole: &Schema, names: impl Iterator<Item = &'a String>) -> Option<SchemaRef> {
+    let mut fields = vec![];
+    for name in names {
+        let field = whole.field_with_name(name).ok()?;
+        if !fields.contains(field) {
+            fields.push(field.clone());
+        }
     }
-}
-
-/// The columns `names` of `full`, as a schema of their own, in their order. None if one is missing.
-fn project(full: &SchemaRef, names: &[String]) -> Option<SchemaRef> {
-    let fields = names.iter().map(|n| full.field_with_name(n).ok().map(|f| Arc::new(f.clone()))).collect::<Option<Vec<_>>>()?;
     Some(Arc::new(Schema::new(fields)))
 }
 
-/// Where a found row is: the part it is in (0 the log, then the files newest first) and its batch and row in that part.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Place {
-    rank: usize,
-    batch: usize,
-    row: usize,
+/// A part of the table, its columns as they are held (`columns`' order): a file, or a batch of the log's rows.
+struct Part {
+    place: (u64, usize), // how new its rows are: a file's generation, and the log's batches above them, in their order
+    rows: Rows,
+    ends: Vec<Option<Bounds>>, // each column's least and greatest value in each of its batches, where they are known
 }
 
-/// The rows found so far, as batches of the read columns, and where each is (`places`, in the order of the batches' rows).
-#[derive(Default)]
-struct Found {
-    rows: Vec<RecordBatch>,
-    places: Vec<Place>,
+enum Rows { File(Held), Log(RecordBatch) }
+
+/// The first of a log's batches' `Part::place`: above every file's.
+const LOG: u64 = u64::MAX;
+
+/// A log's batch of fewer rows than this is looked through whole: its ranges take longer to work out.
+const SMALL: usize = 64;
+
+impl Part {
+    fn place(f: &DataFile) -> (u64, usize) { (f.ord, 0) }
+
+    fn file(f: &DataFile, held: Held) -> Part { Part { place: Part::place(f), ends: held.ends(), rows: Rows::File(held) } }
+
+    /// The log's `i`-th batch `rows`, whose columns' ranges are kept in `ends`: the columns of `read`.
+    fn log(i: usize, rows: &RecordBatch, ends: Option<&Lazy>, read: &SchemaRef) -> Result<Part> {
+        let at = read.fields().iter().map(|f| rows.schema_ref().index_of(f.name())).collect::<std::result::Result<Vec<_>, _>>()?;
+        let of = |c: &usize| ends.filter(|_| rows.num_rows() >= SMALL).and_then(|ends| bounds_of(rows, ends, *c));
+        Ok(Part { place: (LOG, i), ends: at.iter().map(of).collect(), rows: Rows::Log(rows.project(&at)?) })
+    }
+
+    /// How many rows each of its batches has.
+    fn sizes(&self) -> Vec<usize> {
+        match &self.rows {
+            Rows::File(held) => held.rows.to_vec(),
+            Rows::Log(rows) => vec![rows.num_rows()],
+        }
+    }
+
+    /// Its batch `b`, its first `n` columns.
+    fn batch(&self, b: usize, n: usize) -> Unread {
+        match &self.rows {
+            Rows::File(held) => held.batch(&(0..n).collect::<Vec<_>>(), b),
+            Rows::Log(rows) => Unread { cells: rows.columns()[..n].iter().map(|a| Cell::from(a.clone())).collect(), rows: rows.num_rows() },
+        }
+    }
+
+    /// Which of its batches may hold a value of column `c` from the least to the greatest of `asked` (`bounds`, of one batch):
+    /// all of them where either isn't known.
+    fn overlaps(&self, c: usize, asked: Option<&Bounds>) -> Result<Option<BooleanBuffer>> {
+        let (Some(ends), Some(asked)) = (&self.ends[c], asked) else { return Ok(None) };
+        let (least, most) = (Scalar::new(asked[0].clone()), Scalar::new(asked[1].clone()));
+        let sure = |is: BooleanArray| match is.nulls() { Some(n) => is.values() | &!n.inner(), None => is.values().clone() };
+        Ok(Some(&sure(lt_eq(&ends[0], &most)?) & &sure(gt_eq(&ends[1], &least)?)))
+    }
 }
+
+/// The rows that meet the checks, whatever newer row of their key there may be: as batches of the columns read, and where
+/// each row is, its part's place and its own in that part's batch.
+struct Found { rows: Vec<RecordBatch>, places: Vec<((u64, usize), usize)> }
 
 impl Found {
-    /// Adds the rows of `batch` (batch `batch_no` of part `rank`) that meet `checks` and aren't deleted. False once there are
-    /// more than `MOST`.
-    fn add(&mut self, rank: usize, batch_no: usize, batch: &RecordBatch, checks: &[Check]) -> Result<bool> {
-        let rows = met(batch, checks)?;
-        if rows.is_empty() {
-            return Ok(true);
+    /// The rows of `parts`, of the columns `read`, that meet `checks` and aren't deleted. None: too many to compare, or found.
+    fn of(parts: &[Part], read: &SchemaRef, checks: &[Check]) -> Result<Option<Found>> {
+        // (each column's place in `read`, the values as its type, and their ends)
+        let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), Check::Null(..) => None }).map(|(c, values)| {
+            let at = read.index_of(c)?;
+            let values = in_type_of(read.field(at).data_type(), values)?;
+            Ok((at, bounds(std::slice::from_ref(&values)), Check::Any(c.clone(), values)))
+        }).collect::<Result<Vec<_>>>()?;
+        let checks: Vec<Check> = checks.iter().filter(|c| matches!(c, Check::Null(..))).cloned().chain(asked.iter().map(|(_, _, c)| c.clone())).collect();
+        let each: usize = checks.iter().map(cost).sum();
+        let (mut batches, mut compared) = (vec![], 0);
+        for part in parts {
+            let may = asked.iter().map(|(at, ends, _)| part.overlaps(*at, ends.as_ref())).collect::<Result<Vec<_>>>()?;
+            for (b, rows) in part.sizes().into_iter().enumerate().filter(|(b, _)| may.iter().flatten().all(|may| may.value(*b))) {
+                compared += rows * each;
+                batches.push((part, b));
+            }
+            if compared > COMPARED {
+                return Ok(None);
+            }
         }
-        let at = UInt32Array::from(rows.iter().map(|&r| r as u32).collect::<Vec<_>>());
-        self.rows.push(take_record_batch(batch, &at)?);
-        self.places.extend(rows.into_iter().map(|row| Place { rank, batch: batch_no, row }));
-        Ok(self.places.len() <= MOST)
+        let mut found = Found { rows: vec![], places: vec![] };
+        let deleted = read.index_of("_deleted").ok();
+        for (part, b) in batches {
+            let mut batch = part.batch(b, read.fields().len());
+            let mut is = met(&mut batch, read, &checks)?;
+            if let Some(gone) = deleted.map(|d| batch.cells[d].read(None)).transpose()? {
+                is = &is & &!&crate::in_turn::trues(gone.into(), batch.rows)?;
+            }
+            let at: Vec<u32> = is.set_indices_u32().collect();
+            if at.is_empty() {
+                continue;
+            }
+            found.places.extend(at.iter().map(|&row| (part.place, row as usize)));
+            if found.places.len() > MOST {
+                return Ok(None);
+            }
+            found.rows.push(batch.kept(Kept::At(UInt32Array::from(at)), None)?.whole(read)?);
+        }
+        Ok(Some(found))
     }
 }
 
-/// The rows of `batch` that meet every check and aren't deleted (`_deleted` valid and true is a deleted row).
-fn met(batch: &RecordBatch, checks: &[Check]) -> Result<Vec<usize>> {
-    let mut met = vec![true; batch.num_rows()];
-    for check in checks {
-        match check {
-            Check::Null(c, none) => {
-                let column = batch.column_by_name(c).with_context(|| format!("no column {c}"))?;
-                met.iter_mut().enumerate().for_each(|(r, met)| *met &= column.is_null(r) == *none);
-            }
-            Check::Any(c, values) => {
-                let a = Against::new(batch, &[c.as_str()], std::slice::from_ref(values))?;
-                met.iter_mut().enumerate().for_each(|(r, met)| *met &= (0..values.len()).any(|v| a.equal(r, v)));
-            }
-        }
+/// What a check costs a row, in comparisons (`COMPARED`).
+fn cost(c: &Check) -> usize {
+    match c {
+        Check::Null(..) => 1,
+        Check::Any(_, values) => values.len() * if matches!(values.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) { 4 } else { 1 },
     }
-    if let Some(deleted) = batch.column_by_name("_deleted").and_then(|c| c.as_any().downcast_ref::<BooleanArray>()) {
-        met.iter_mut().enumerate().for_each(|(r, met)| *met &= !(deleted.is_valid(r) && deleted.value(r)));
-    }
-    Ok((0..met.len()).filter(|&r| met[r]).collect())
 }
 
-/// For each found row (`places`, in `all`'s order): whether it is the table's newest version of its key. The parts newer than
-/// a row are looked at for its key, newest part first: a key's newest version is the first match, and it counts only if it is
-/// the row itself. A key's own part is the last one looked at for it. None where a part newer than one of them isn't held.
-fn newest(lake: &Lake, p: &Point, files: &[&DataFile], log: &[RecordBatch], key_schema: &SchemaRef, all: &RecordBatch, places: &[Place]) -> Result<Option<Vec<bool>>> {
-    let names: Vec<&str> = p.meta.key.iter().map(String::as_str).collect();
-    let keys: Vec<ArrayRef> = names.iter().map(|k| all.column_by_name(k).cloned().context("key column missing")).collect::<Result<_>>()?;
-    let deepest = places.iter().map(|q| q.rank).max().unwrap_or(0);
-    let looked = log.iter().map(|b| b.num_rows()).sum::<usize>() + files.iter().take(deepest).map(|f| f.rows as usize).sum::<usize>();
-    if looked > LOOKED {
-        return Ok(None);
-    }
-    let hot = crate::hot::of(lake);
-    let key_all: Vec<usize> = (0..key_schema.fields().len()).collect();
-    let mut settled: Vec<Option<Place>> = vec![None; places.len()];
-    for rank in 0..=deepest {
-        let parts: Vec<RecordBatch> = match rank {
-            0 => log.iter().map(|b| crate::query::conform(b, key_schema)).collect::<Result<_>>()?,
-            _ => {
-                let Some(held) = hot.whole(files[rank - 1], key_schema) else { return Ok(None) };
-                (0..held.rows.len()).map(|b| held.batch(&key_all, b).whole(key_schema)).collect::<std::result::Result<_, _>>()?
-            }
-        };
-        // (a part's last batch first: its later rows are the newer ones)
-        for (b, batch) in parts.iter().enumerate().rev() {
-            let js: Vec<usize> = (0..places.len()).filter(|&j| settled[j].is_none() && places[j].rank >= rank).collect();
+/// Which of the rows found (`rows`, at `places`) a newer row of their key hides: one in a newer part of `parts`, or later in
+/// the same batch of the log. `names` are the key's columns, which are the first of every part's. None: too many rows to look
+/// through.
+fn hidden(parts: &[Part], names: &SchemaRef, rows: &RecordBatch, places: &[((u64, usize), usize)]) -> Result<Option<BooleanBuffer>> {
+    let key: Vec<&str> = names.fields().iter().map(|f| f.name().as_str()).collect();
+    let keys: Vec<ArrayRef> = key.iter().map(|k| rows.column_by_name(k).cloned().context("a key's column is missing")).collect::<Result<_>>()?;
+    let ends = bounds(&keys[..1]);
+    let mut hidden = vec![false; places.len()];
+    let mut looked = 0;
+    for part in parts {
+        let may = part.overlaps(0, ends.as_ref())?;
+        for (b, n) in part.sizes().into_iter().enumerate().filter(|(b, _)| may.as_ref().is_none_or(|may| may.value(*b))) {
+            let older = |of: (u64, usize)| of < part.place || (of == part.place && of.0 == LOG);
+            let js: Vec<usize> = (0..places.len()).filter(|&j| !hidden[j] && older(places[j].0)).collect();
             if js.is_empty() {
                 break;
             }
-            let hits = last_matches(batch, false, &names, &keys, &js)?;
-            for (&j, hit) in js.iter().zip(hits) {
-                if let Some(row) = hit {
-                    settled[j] = Some(Place { rank, batch: b, row });
-                }
+            looked += n;
+            if looked > LOOKED {
+                return Ok(None);
+            }
+            let batch = part.batch(b, key.len()).whole(names)?;
+            let last = last_matches(&batch, sorted_by_first(&batch, key[0])?, &key, &keys, &js)?;
+            for (j, at) in js.into_iter().zip(last) {
+                hidden[j] = at.is_some_and(|at| places[j] != (part.place, at));
             }
         }
     }
-    Ok(Some(places.iter().zip(&settled).map(|(own, newest)| *newest == Some(*own)).collect()))
-}
-
-/// `rows` sliced as a LIMIT and an OFFSET cut them (`Point::cut`).
-fn cut_rows(rows: RecordBatch, (skip, at): (usize, Option<usize>)) -> RecordBatch {
-    let skip = skip.min(rows.num_rows());
-    let len = at.map_or(rows.num_rows() - skip, |a| a.min(rows.num_rows() - skip));
-    rows.slice(skip, len)
+    Ok(Some(hidden.into_iter().collect()))
 }
 
 #[cfg(test)]
@@ -254,11 +280,11 @@ mod tests {
     /// is, and so is one whose range can't be read or compared: nothing is ruled out on a guess.
     #[test]
     fn a_file_whose_range_rules_the_value_out_is_not_asked_and_one_that_holds_it_is() {
-        assert!(!asked_file(&file("1", "5"), &[customer(77)]), "77 is past the file's 5: the file holds none");
-        assert!(asked_file(&file("1", "100"), &[customer(77)]), "77 lies within 1 to 100");
-        assert!(asked_file(&file("77", "77"), &[customer(77)]), "a range's own end is within it");
-        assert!(asked_file(&file("x", "y"), &[customer(77)]), "a range that doesn't read as the column's type is asked");
-        assert!(asked_file(&file("1", "5"), &[Check::Null("customer".into(), true)]), "a NULL test rules nothing out");
+        assert!(!may_hold(&file("1", "5"), &[customer(77)]), "77 is past the file's 5: the file holds none");
+        assert!(may_hold(&file("1", "100"), &[customer(77)]), "77 lies within 1 to 100");
+        assert!(may_hold(&file("77", "77"), &[customer(77)]), "a range's own end is within it");
+        assert!(may_hold(&file("x", "y"), &[customer(77)]), "a range that doesn't read as the column's type is asked");
+        assert!(may_hold(&file("1", "5"), &[Check::Null("customer".into(), true)]), "a NULL test rules nothing out");
     }
 
     /// Values of another type than the range's are compared as nothing: `within` says yes.

@@ -457,8 +457,7 @@ pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, u
 }
 
 /// The form a query reads a table's log in (`Tail::of`): its read schema, a keyed table's with `_ord` last, whether it is keyed,
-/// and whether it has the system columns. `kept_tail`, `log_rows` and `sources_body` all take it from here, so one kept tail
-/// serves each of them.
+/// and whether it has the system columns. One place says it, so one kept tail serves each reader.
 pub(crate) fn log_form(meta: &TableMeta) -> Result<(SchemaRef, bool, bool)> {
     let (schema, keyed) = (meta.read_schema()?, !meta.key.is_empty());
     let sys = meta.columns().any(|(c, _)| c == crate::text::ROW_ID);
@@ -469,21 +468,12 @@ pub(crate) fn log_form(meta: &TableMeta) -> Result<(SchemaRef, bool, bool)> {
     Ok((Arc::new(Schema::new(fields)), keyed, sys))
 }
 
-/// A keyed table's log rows past its files, up to segment `upto`, oldest first (so the newest is last), from the tail a node
-/// keeps of it in the form a query reads (`log_form`). Nothing is read here but the catalog's list of the table's segments: a
-/// tail whose mark is before `upto` serves as far as no segment naming the table lies between, and any such segment is read by
-/// the plan. None where the node keeps no tail of that form or one is short. Some(empty) when there are none.
-pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
-    if upto <= meta.tiered {
-        return Ok(Some(vec![]));
-    }
-    let (s, keyed, sys) = log_form(meta)?;
-    let of = (meta.tiered, (keyed, sys, s.fields().clone()));
-    let Some(kept) = tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of).cloned()) else { return Ok(None) };
-    if kept.through < upto && !listed(lake, name, kept.through, Some(upto), false).await?.segs.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(kept.between(meta.tiered, upto)))
+/// A keyed table's log rows past its files up to segment `upto`, oldest first, as its queries read them (`sources_body`):
+/// the batches of the tail the node keeps of it, read as far as `upto` and kept on, each with its columns' ranges.
+pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u64) -> Result<Vec<(RecordBatch, Option<Lazy>)>> {
+    let (form, keyed, sys) = log_form(meta)?;
+    let read = tail_bounded(lake, name, meta.tiered, Some(upto), keyed, sys, &form, None).await?;
+    Ok(read.map(|(rows, bounds, _)| rows.into_iter().zip(bounds).collect()).unwrap_or_default())
 }
 
 /// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes), as its queries read
