@@ -228,6 +228,14 @@ pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
     with(|_, note| note.columns.get_or_insert_with(Default::default).extend(named));
 }
 
+/// The same for a read with no plan (`serve::Point`): the columns of `table` it names, and the commit it read at.
+pub fn looked_up<'a>(table: &str, columns: impl Iterator<Item = &'a str>, at: u64) {
+    with(|_, note| {
+        note.columns.get_or_insert_with(Default::default).extend(columns.map(|c| (table.to_string(), c.to_string())));
+        note.version = Some(at);
+    });
+}
+
 fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collections::BTreeSet<(String, String)> {
     use datafusion::logical_expr::{Expr, LogicalPlan};
     use std::collections::HashMap;

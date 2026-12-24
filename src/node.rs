@@ -2842,7 +2842,6 @@ mod tests {
     /// own and at a CLUSTER BY another column's table. Its answer is the plan's (`app.query`, which takes no point).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_point_by_another_column_answers_what_the_plan_answers() {
-        use datafusion::arrow::array::RecordBatch;
         use datafusion::scalar::ScalarValue;
         async {
             let (app, marks) = lake_app().await;
@@ -2877,10 +2876,10 @@ mod tests {
                 ]
             };
             let tables = ["o", "oc"];
-            run("CREATE TABLE o (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT, name VARCHAR, flag BOOLEAN, at TIMESTAMP)".into()).await.unwrap();
-            run("CREATE TABLE oc (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT, name VARCHAR, flag BOOLEAN, at TIMESTAMP) WITH (cluster_by = 'customer')".into()).await.unwrap();
+            run("CREATE TABLE o (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT, name VARCHAR, flag BOOLEAN, at TIMESTAMP, doc JSONB, tag UUID)".into()).await.unwrap();
+            run("CREATE TABLE oc (id BIGINT PRIMARY KEY, customer BIGINT, amount BIGINT, name VARCHAR, flag BOOLEAN, at TIMESTAMP, doc JSONB, tag UUID) WITH (cluster_by = 'customer')".into()).await.unwrap();
             for t in tables {
-                run(format!("INSERT INTO {t} VALUES (1, 77, 10, 'a', true, TIMESTAMP '2026-01-01 00:00:00'), (2, 77, NULL, NULL, false, NULL), (3, 5, 30, 'c', NULL, TIMESTAMP '2026-01-03 00:00:00'), (4, 77, 40, 'd', true, TIMESTAMP '2026-01-04 00:00:00'), (5, 8, NULL, 'e', true, NULL), (6, 77, 20, 'a', false, TIMESTAMP '2026-01-02 00:00:00')")).await.unwrap();
+                run(format!("INSERT INTO {t} (id, customer, amount, name, flag, at) VALUES (1, 77, 10, 'a', true, TIMESTAMP '2026-01-01 00:00:00'), (2, 77, NULL, NULL, false, NULL), (3, 5, 30, 'c', NULL, TIMESTAMP '2026-01-03 00:00:00'), (4, 77, 40, 'd', true, TIMESTAMP '2026-01-04 00:00:00'), (5, 8, NULL, 'e', true, NULL), (6, 77, 20, 'a', false, TIMESTAMP '2026-01-02 00:00:00')")).await.unwrap();
             }
             // (the answers as they are: planned, and by the point, once the table's columns are held and its log is kept)
             let check = |stage: &'static str| {
@@ -2924,7 +2923,7 @@ mod tests {
             for t in tables {
                 run(format!("UPDATE {t} SET customer = 5 WHERE id = 1")).await.unwrap();
                 run(format!("DELETE FROM {t} WHERE id = 4")).await.unwrap();
-                run(format!("INSERT INTO {t} VALUES (4, 77, 41, 'd2', true, TIMESTAMP '2026-01-05 00:00:00')")).await.unwrap();
+                run(format!("INSERT INTO {t} (id, customer, amount, name, flag, at) VALUES (4, 77, 41, 'd2', true, TIMESTAMP '2026-01-05 00:00:00')")).await.unwrap();
                 run(format!("UPDATE {t} SET name = 'a' WHERE id = 2")).await.unwrap();
             }
             app.tier_all(0).await.unwrap();
@@ -2932,7 +2931,7 @@ mod tests {
                 run(format!("UPDATE {t} SET customer = 77 WHERE id = 3")).await.unwrap();
                 run(format!("DELETE FROM {t} WHERE id = 6")).await.unwrap();
                 run(format!("UPDATE {t} SET amount = 25 WHERE id = 5")).await.unwrap();
-                run(format!("INSERT INTO {t} VALUES (7, 77, NULL, 'z', NULL, TIMESTAMP '2026-01-06 00:00:00')")).await.unwrap();
+                run(format!("INSERT INTO {t} (id, customer, amount, name, flag, at) VALUES (7, 77, NULL, 'z', NULL, TIMESTAMP '2026-01-06 00:00:00')")).await.unwrap();
             }
             check("several files and the log").await;
             app.tier_all(0).await.unwrap();
@@ -2956,14 +2955,9 @@ mod tests {
             want.sort_by_key(|r| r.to_string());
         }
         assert_eq!(got, want, "{stage}: {sql}: the rows");
-        if let Some(first) = planned.iter().find(|b| b.num_rows() > 0) {
-            // (a text is Utf8 in a point's answer, as phase 0's is, and a view in a plan's: the same values, so one type here)
-            let text = |t: &datafusion::arrow::datatypes::DataType| match t {
-                datafusion::arrow::datatypes::DataType::Utf8View | datafusion::arrow::datatypes::DataType::LargeUtf8 => datafusion::arrow::datatypes::DataType::Utf8,
-                t => t.clone(),
-            };
-            let names = |s: &datafusion::arrow::datatypes::Schema| s.fields().iter().map(|f| (f.name().clone(), text(f.data_type()))).collect::<Vec<(String, datafusion::arrow::datatypes::DataType)>>();
-            assert_eq!(names(&short.schema()), names(&first.schema()), "{stage}: {sql}: the columns' names and types");
+        if let Some(first) = planned.first() {
+            let columns = |b: &RecordBatch| b.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.metadata().clone())).collect::<Vec<_>>();
+            assert_eq!(columns(short), columns(first), "{stage}: {sql}: the columns' names, types and marks");
         }
     }
 
@@ -3083,6 +3077,26 @@ mod tests {
                 assert!(got.is_none(), "{change}: the plan");
                 in_session(&app, session, "ROLLBACK").await.unwrap();
             }
+            // (its columns and the commit it read at are the history's, as a plan's are)
+            let from = app.lake.visible();
+            let (found, note) = crate::history::noted(crate::statement::by_column(&app.lake, "SELECT id FROM o WHERE customer = 77 ORDER BY amount", &[], &node.scope)).await;
+            assert!(found.unwrap().is_some() && note.version == Some(from), "read at {from}: {:?}", note.version);
+            let named: Vec<String> = note.columns.unwrap_or_default().into_iter().map(|(t, c)| format!("{}.{c}", t.rsplit('.').next().unwrap_or_default())).collect();
+            assert_eq!(named, ["o.amount", "o.customer", "o.id"], "the columns the history names");
+            // (more of the log than the node keeps whole: a plan reads it by column)
+            crate::query::keep_tails_within(&app.lake, 1);
+            assert!(!answered(&node.scope, vec![]).await, "a log past what is kept: the plan");
+            crate::query::keep_tails_within(&app.lake, 64 << 20);
+            for _ in 0..2 {
+                answered(&node.scope, vec![]).await; // (it rests an asking after it gave up)
+            }
+            assert!(answered(&node.scope, vec![]).await, "a log within what is kept: the point again");
+            // (a table tagged deprecated: the plan tells or refuses its reader)
+            let none = Default::default();
+            let by_key = || crate::statement::lookup(&app.lake, "SELECT amount FROM o WHERE id = 1", &none, &node.scope);
+            assert!(by_key().await.unwrap().is_some(), "a key's row, looked up");
+            run_sql(&app, &node, "ALTER TABLE o SET TAG deprecated = 'use orders'").await.unwrap();
+            assert!(!answered(&node.scope, vec![]).await && by_key().await.unwrap().is_none(), "a deprecated table: the plan");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }

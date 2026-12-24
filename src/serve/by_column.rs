@@ -52,16 +52,22 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
     let mut files: Vec<(&DataFile, bool)> = meta.files.iter().map(|f| (f, may_hold(f, checks))).collect();
     files.sort_by_key(|(f, _)| Reverse(f.ord));
     files.truncate(files.iter().rposition(|(_, asked)| *asked).map_or(0, |i| i + 1));
-    let log = crate::query::log_rows(lake, meta, &p.table, upto).await?;
+    let Some(log) = crate::query::log_rows(lake, meta, &p.table, upto).await? else {
+        p.rest.sleep();
+        return Ok(None);
+    };
     let alone = log.is_empty() && files.iter().all(|(f, _)| f.ord == files[0].0.ord); // (no part is newer than another: no key is read)
     let whole = meta.reading().read_schema()?;
     let keys = if alone { 0 } else { meta.key.len() };
-    let deleted = whole.fields().iter().map(|f| f.name()).filter(|n| *n == "_deleted");
-    let Some(read) = columns(&whole, meta.key[..keys].iter().chain(p.read.fields().iter().map(|f| f.name())).chain(deleted)) else { return Ok(None) };
+    let deleted = whole.field_with_name("_deleted").ok().map(|f| f.name().as_str());
+    let Some(read) = columns(&whole, meta.key[..keys].iter().map(String::as_str).chain(p.named()).chain(deleted)) else { return Ok(None) };
     let hot = crate::hot::of(lake);
     let mut parts = log.iter().enumerate().map(|(i, (rows, ends))| Part::log(i, rows, ends.as_ref(), &read)).collect::<Result<Vec<_>>>()?;
     for (f, _) in files.iter().filter(|(_, asked)| *asked) {
-        let Some(held) = hot.whole(f, &read) else { return Ok(None) };
+        let Some(held) = hot.whole(f, &read) else {
+            p.rest.sleep();
+            return Ok(None);
+        };
         parts.push(Part::file(f, held));
     }
     // (with no newer part to look in, a count needs no row, and an answer in no order only as many as it gives)
@@ -73,10 +79,13 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
     // (the log's parts, and those of the files newer than a row found, the keys alone)
     parts.truncate(log.len());
     let oldest = found.places.iter().map(|(of, _)| *of).min();
-    let names = columns(&whole, meta.key.iter()).context("a key's column is missing")?;
+    let names = columns(&whole, meta.key.iter().map(String::as_str)).context("a key's column is missing")?;
     if !alone {
         for (f, _) in files.iter().filter(|(f, _)| oldest.is_some_and(|o| Part::place(f) > o)) {
-            let Some(held) = hot.whole(f, &names) else { return Ok(None) };
+            let Some(held) = hot.whole(f, &names) else {
+                p.rest.sleep();
+                return Ok(None);
+            };
             parts.push(Part::file(f, held));
         }
     }
@@ -89,7 +98,7 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
         rows = filter_record_batch(&rows, &BooleanArray::new(!&hidden, None))?;
     }
     p.rest.wake();
-    let answer = p.shaped(&rows, &[])?;
+    let answer = p.looked_up(rows)?;
     let skip = skip.min(answer.num_rows());
     Ok(Some(answer.slice(skip, most.unwrap_or(usize::MAX).min(answer.num_rows() - skip))))
 }
@@ -98,10 +107,9 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
 /// held, it reads no system column, and it asks for a value.
 fn plain(lake: &Lake, p: &Point, checks: &[Check]) -> bool {
     p.meta.sealed.is_none()
-        && p.meta.kept_by().is_none()
         && p.meta.ext.is_none()
         && crate::hot::of(lake).on()
-        && !p.read.fields().iter().any(|f| crate::text::NAMES.contains(&f.name().as_str()))
+        && !p.named().any(|c| crate::text::NAMES.contains(&c))
         && checks.iter().any(|c| matches!(c, Check::Any(..)))
 }
 
@@ -120,7 +128,7 @@ fn within(least: &ScalarValue, most: &ScalarValue, values: &ArrayRef, v: usize) 
 }
 
 /// The columns `names` of `whole`, each once. None: one that `whole` doesn't have.
-fn columns<'a>(whole: &Schema, names: impl Iterator<Item = &'a String>) -> Option<SchemaRef> {
+fn columns<'a>(whole: &Schema, names: impl Iterator<Item = &'a str>) -> Option<SchemaRef> {
     let mut fields = vec![];
     for name in names {
         let field = whole.field_with_name(name).ok()?;
@@ -229,6 +237,7 @@ impl Found {
                 batches.push((part, b));
             }
             if compared > COMPARED {
+                rest.sleep();
                 return Ok(None);
             }
         }
@@ -333,5 +342,37 @@ mod tests {
         assert!(within(&ScalarValue::Int64(Some(1)), &ScalarValue::Int64(Some(5)), &text, 0));
         let five: ArrayRef = Arc::new(Int64Array::from(vec![5]));
         assert!(!within(&ScalarValue::Int64(Some(6)), &ScalarValue::Int64(Some(9)), &five, 0), "5 is below 6");
+    }
+
+    /// A look that gave up lets the next askings go to a plan: one, then two, four … `LONGEST` at most; one that answers starts
+    /// it over.
+    #[test]
+    fn a_look_that_gave_up_rests_for_longer_each_time_until_one_answers() {
+        let rest = Rest::default();
+        let slept = || (0..).take_while(|_| rest.asleep()).count() as u32;
+        assert_eq!(slept(), 0, "a new point's first asking is a look");
+        for n in [1, 2, 4, 8, 16, 32, LONGEST, LONGEST] {
+            rest.sleep();
+            assert_eq!(slept(), n);
+        }
+        rest.wake();
+        rest.sleep();
+        assert_eq!(slept(), 1, "one that answered starts it over");
+    }
+
+    /// The rows of a part of the log that meet the checks: all of them, their number alone, or as many as are enough; and none
+    /// where they are more than it answers with.
+    #[test]
+    fn the_rows_found_are_all_a_number_or_as_many_as_are_enough() {
+        let read: SchemaRef = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new("customer", DataType::Int64, true)]));
+        let rows = RecordBatch::try_new(read.clone(), vec![Arc::new(Int64Array::from_iter_values((0..9_000).map(|i| i % 3)))]).unwrap();
+        let parts = [Part::log(0, &rows, None, &read).unwrap()];
+        let of = |checks: &[Check], counts: bool, enough: Option<usize>| Found::of(&parts, &read, checks, counts, enough, &Rest::default()).unwrap();
+        let few = of(&[customer(1)], false, Some(5)).unwrap();
+        assert_eq!((few.count, few.places.iter().map(|(_, row)| *row).collect::<Vec<_>>()), (5, vec![1, 4, 7, 10, 13]));
+        let counted = of(&[customer(1)], true, None).unwrap();
+        assert_eq!((counted.count, counted.rows.len()), (3_000, 0), "a count takes no row");
+        assert!(of(&[customer(1)], false, None).is_none(), "3,000 rows are a plan's");
+        assert_eq!(of(&[customer(7)], false, None).unwrap().count, 0);
     }
 }

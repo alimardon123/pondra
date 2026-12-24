@@ -429,3 +429,32 @@ DEALLOCATE p
 
 statement ok
 DEALLOCATE a
+
+# in a transaction, over the rows as it has them: sorted as the statement asks
+statement ok
+BEGIN
+
+statement ok
+UPDATE kl SET n = 5 WHERE id = 3
+
+query II
+SELECT id, n FROM kl WHERE id IN (1, 2, 3) ORDER BY id DESC
+----
+3 5
+2 20
+1 10
+
+query I
+SELECT id FROM kl WHERE id IN (3, 1, 2) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM kl WHERE id IN (1, 2, 3) ORDER BY id DESC LIMIT 1
+----
+3
+
+statement ok
+ROLLBACK

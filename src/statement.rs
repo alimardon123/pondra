@@ -716,6 +716,7 @@ pub(crate) async fn by_column(lake: &crate::store::Lake, sql: &str, params: &cra
     let rows = crate::serve::by_column::rows(lake, &p, &checks, cut, upto).await?;
     if rows.is_some() {
         crate::query::read_whole(&p.table);
+        crate::history::looked_up(&p.table, p.named(), upto);
     }
     Ok(rows)
 }
@@ -865,6 +866,7 @@ impl Lookup {
     /// Its rows there are, as its point's columns. None: SQL answers it after all (in a transaction, a row changed since its
     /// snapshot).
     pub(crate) async fn rows(&self, lake: &crate::store::Lake) -> Result<Option<RecordBatch>> {
+        crate::history::looked_up(&self.point.table, self.point.named(), crate::txn::snapshot().unwrap_or_else(|| lake.visible()));
         match &self.by {
             By::Lake(sought) => self.point.rows(lake, sought).await.map(Some),
             By::Txn(keys, checks) => crate::txn::lookup_rows(lake, &self.point, keys, checks).await,
@@ -1233,7 +1235,8 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
 /// (`pages::keep`) and the remembered bytes say the same.
 async fn stamp(app: &App, front: &crate::front::Expanded, scope: &crate::rights::Scope, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
     // (the front's tree, or the parse the statement's plan made of its text (`context::already`): none is made here)
-    let Some(parsed) = front.tree.clone().or_else(|| crate::context::already(&front.text)) else { return batches };
+    // (rows found with no plan had no parse: one is made of the text)
+    let parsed = front.tree.clone().or_else(|| crate::context::already(&front.text)).unwrap_or_else(|| crate::parsed::shared(&front.text));
     let (Some(first), Ok(tree)) = (batches.first(), parsed.as_ref()) else { return batches };
     let [stmt] = tree.as_slice() else { return batches };
     let mut schema = first.schema();

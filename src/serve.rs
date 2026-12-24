@@ -419,13 +419,14 @@ fn met(rows: &mut crate::unread::Unread, schema: &datafusion::arrow::datatypes::
     Ok(met)
 }
 
-/// `rows` sorted by `order`'s columns, each in its direction, NULLs where it says (`Order::by`). Rows of one sort key's value
-/// keep their order, as SQL's sort doesn't say which comes first either.
+/// `rows` (their columns by the table's names) sorted by `order`'s columns, each in its direction, NULLs where it says
+/// (`Order::by`); which of two rows of the same values comes first isn't said, as SQL doesn't.
 fn ordered(rows: RecordBatch, order: &[Order]) -> Result<RecordBatch> {
     if order.is_empty() || rows.num_rows() < 2 {
         return Ok(rows);
     }
-    let by: Vec<SortColumn> = order.iter().map(|o| SortColumn { values: rows.column(o.at).clone(), options: Some(o.by) }).collect();
+    let column = |o: &Order| Ok(SortColumn { values: rows.column_by_name(&o.col).with_context(|| format!("no column {}", o.col))?.clone(), options: Some(o.by) });
+    let by = order.iter().map(column).collect::<Result<Vec<_>>>()?;
     Ok(take_record_batch(&rows, &lexsort_to_indices(&by, None)?)?)
 }
 
@@ -474,25 +475,17 @@ pub struct Point {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Gives { Columns, Number(i64, bool), Count(bool) }
 
-/// One column the rows are sorted by (`ORDER BY`): `at` is its place in `Point::read`, `col` its name, `by` its direction and
-/// NULLs' place, `said` whether the statement says where the NULLs go (`unsure`).
+/// One column the rows are sorted by (`ORDER BY`): `by` is its direction and NULLs' place, `said` whether the statement says
+/// where the NULLs go (`unsure`).
 #[derive(Clone, Debug)]
-pub struct Order {
-    pub at: usize,
-    pub col: String,
-    pub by: SortOptions,
-    pub said: bool,
-}
+struct Order { col: String, by: SortOptions, said: bool }
 
 impl Point {
     /// A point query's plan, with its answer's and read columns made now, so a lookup builds its answer with no schema to
-    /// make. `order`: each column its rows are sorted by, with its direction and NULLs' place, and whether those are said
-    /// (`Order`). An error means SQL answers the statement (`point_of`).
-    pub fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, asked: Asked, order: Vec<(String, SortOptions, bool)>) -> Result<Point> {
+    /// make. An error means SQL answers the statement (`point_of`).
+    fn new(table: String, meta: Arc<TableMeta>, names: Vec<String>, shown: Vec<String>, asked: Asked, order: Vec<Order>) -> Result<Point> {
         let types: HashMap<&str, &str> = meta.columns().collect();
-        let reads: Vec<String> = names.iter().chain(asked.rest.iter().map(|(c, _)| c)).chain(order.iter().map(|(c, _, _)| c)).cloned().collect();
-        let first_order = names.len() + asked.rest.len();
-        let order: Vec<Order> = order.into_iter().enumerate().map(|(j, (col, by, said))| Order { at: first_order + j, col, by, said }).collect();
+        let reads: Vec<String> = names.iter().chain(asked.rest.iter().map(|(c, _)| c)).chain(order.iter().map(|o| &o.col)).cloned().collect();
         let schema_of = |labels: &[String]| -> Result<datafusion::arrow::datatypes::SchemaRef> {
             let columns = reads.iter().zip(labels).map(|(c, n)| Ok((n.clone(), types.get(c.as_str()).with_context(|| format!("column {c} isn't in its table"))?.to_string())))
                 .collect::<Result<Vec<_>>>()?;
@@ -554,6 +547,12 @@ impl Point {
             Gives::Count(true) => crate::pg_types::Shape::named(&self.shown[0]),
             Gives::Columns => crate::pg_types::Shape::unnamed(self.types(), places),
         }
+    }
+
+    /// The columns its statement names: those it returns, those its rows are found by, and those they are sorted by.
+    pub fn named(&self) -> impl Iterator<Item = &str> {
+        let key = if self.by_column() { &[][..] } else { &self.meta.key[..] };
+        self.names.iter().chain(key).chain(self.asked.rest.iter().map(|(c, _)| c)).chain(self.order.iter().map(|o| &o.col)).map(String::as_str)
     }
 
     /// Is it a point by another column than a key (`point_of`): a condition that names no key, or not all of them, which
@@ -624,6 +623,24 @@ impl Point {
         Ok(RecordBatch::try_new(self.schema.clone(), columns)?)
     }
 
+    /// The rows a by-column look found (`by_column::rows`; their columns by the table's names, as its queries read them) as its
+    /// answer: sorted, its columns under the names it gives them, typed and marked as a plan's.
+    fn looked_up(&self, rows: RecordBatch) -> Result<RecordBatch> {
+        if self.gives != Gives::Columns {
+            return self.shaped(&rows, &[]);
+        }
+        let rows = ordered(rows, &self.order)?;
+        let of = |(c, n): (&String, &String)| {
+            let i = rows.schema_ref().index_of(c)?;
+            Ok((rows.schema_ref().field(i).clone().with_name(n), rows.column(i).clone()))
+        };
+        let (fields, columns): (Vec<_>, Vec<_>) = self.names.iter().zip(&self.shown).map(of).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+        Ok(RecordBatch::try_new(Arc::new(datafusion::arrow::datatypes::Schema::new(fields)), columns)?)
+    }
+
+    /// Does its statement sort its rows?
+    pub fn sorts(&self) -> bool { !self.order.is_empty() }
+
     /// The rows there are of `keys` that meet `checks` (`sought`), in the keys' order: as its columns.
     pub async fn rows(&self, lake: &Lake, sought: &Sought) -> Result<RecordBatch> {
         match sought.keys.as_slice() {
@@ -644,7 +661,7 @@ impl Point {
 /// table's entry, and leaves no kept `Point` with the table's old columns and files. A node whose catalog has no version
 /// (a follower between seeds) works it out each time.
 pub async fn point(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<Arc<Point>>> {
-    Ok(worked_out(lake, sql).await?.filter(|p| scope.reads(&p.table, p.names.iter().chain(&p.meta.key).chain(p.asked.rest.iter().map(|(c, _)| c)).chain(p.order.iter().map(|o| &o.col)).map(String::as_str))))
+    Ok(worked_out(lake, sql).await?.filter(|p| scope.reads(&p.table, p.meta.key.iter().map(String::as_str).chain(p.named()))))
 }
 
 async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Arc<Point>>> {
@@ -800,7 +817,7 @@ pub(crate) async fn point_of(lake: &Lake, sql: &str) -> Result<Option<Point>> {
     let Some(order) = order_of(&meta, &from, &names, &shown, q.order_by.as_ref()) else { return Ok(None) };
     // (a key lookup's rows are one key's, or a few keys': a sort by a key column is the keys' own order; by another column
     // it is SQL's, as it was)
-    if !by_column && order.iter().any(|(col, _, _)| !meta.key.contains(col)) {
+    if !by_column && order.iter().any(|o| !meta.key.contains(&o.col)) {
         return Ok(None);
     }
     let point = Point::new(table, meta, names, shown, asked, order).ok().map(|p| Point { limit, offset, ..p });
@@ -828,7 +845,7 @@ fn counting(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<Opt
 /// the statement says it. Unsaid, NULLs are last ascending and first descending, as SQL sorts them. None for anything else
 /// (a number, an expression, `ORDER BY ALL`, `WITH FILL`, `INTERPOLATE`), and for a column whose stored order isn't its
 /// value's (`ordered_by_value`).
-fn order_of(meta: &TableMeta, from: &[String], names: &[String], shown: &[String], by: Option<&datafusion::sql::sqlparser::ast::OrderBy>) -> Option<Vec<(String, SortOptions, bool)>> {
+fn order_of(meta: &TableMeta, from: &[String], names: &[String], shown: &[String], by: Option<&datafusion::sql::sqlparser::ast::OrderBy>) -> Option<Vec<Order>> {
     use datafusion::sql::sqlparser::ast::{Expr, OrderByKind};
     let Some(by) = by else { return Some(vec![]) };
     let OrderByKind::Expressions(items) = &by.kind else { return None };
@@ -858,7 +875,7 @@ fn order_of(meta: &TableMeta, from: &[String], names: &[String], shown: &[String
         }
         let descending = i.options.asc == Some(false);
         let nulls_first = i.options.nulls_first.unwrap_or(descending);
-        Some((col, SortOptions { descending, nulls_first }, i.options.nulls_first.is_some()))
+        Some(Order { col, by: SortOptions { descending, nulls_first }, said: i.options.nulls_first.is_some() })
     }).collect()
 }
 
@@ -969,9 +986,9 @@ fn numeral(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64
 }
 
 /// A table a key lookup answers without SQL: keyed, with no merge, no renamed or moved columns, no event-time order and no
-/// TTL (SQL answers those).
+/// TTL (SQL answers those), and not tagged deprecated (a plan tells or refuses who reads one: `set::tell_checks`).
 fn pointable(meta: &TableMeta) -> bool {
-    !meta.key.is_empty() && meta.merge.is_empty() && !meta.mapped() && !meta.moved() && meta.order.is_none() && meta.ttl.is_none()
+    crate::about::deprecated("", &meta.about).is_none() && !meta.key.is_empty() && meta.merge.is_empty() && !meta.mapped() && !meta.moved() && meta.order.is_none() && meta.ttl.is_none()
 }
 
 /// What a cast on a key's value leaves as it is (`$1::INTEGER`, which SQLAlchemy sends its drivers; `'…'::uuid`, psycopg's): a whole

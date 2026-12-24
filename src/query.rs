@@ -471,10 +471,31 @@ pub(crate) fn log_form(meta: &TableMeta) -> Result<(SchemaRef, bool, bool)> {
 
 /// A keyed table's log rows past its files up to segment `upto`, oldest first, as its queries read them (`sources_body`):
 /// the batches of the tail the node keeps of it, read as far as `upto` and kept on, each with its columns' ranges.
-pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u64) -> Result<Vec<(RecordBatch, Option<Lazy>)>> {
+/// None: they are more than the node keeps whole, which a plan reads by column (`tail_bounded`).
+pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u64) -> Result<Option<Vec<(RecordBatch, Option<Lazy>)>>> {
+    if upto <= meta.tiered {
+        return Ok(Some(vec![]));
+    }
     let (form, keyed, sys) = log_form(meta)?;
+    let of = (meta.tiered, (keyed, sys, form.fields().clone()));
+    let (kept, most) = {
+        let tails = tails_of(lake);
+        let mut tails = tails.lock().unwrap();
+        (tails.get(name).and_then(|forms| forms.iter().find(|t| t.of == of).cloned()), tails.most())
+    };
+    let (through, bytes) = kept.as_ref().map_or((meta.tiered, 0), |t| (t.through, t.bytes));
+    if through < upto {
+        let new = listed(lake, name, through, Some(upto), false).await?;
+        if bytes + new.bytes(name, &form) > most {
+            return Ok(None);
+        }
+        if let (Some(t), true) = (&kept, new.segs.is_empty()) {
+            let (rows, bounds) = t.upto_bounded(upto);
+            return Ok(Some(rows.into_iter().zip(bounds).collect()));
+        }
+    }
     let read = tail_bounded(lake, name, meta.tiered, Some(upto), keyed, sys, &form, None).await?;
-    Ok(read.map(|(rows, bounds, _)| rows.into_iter().zip(bounds).collect()).unwrap_or_default())
+    Ok(Some(read.map(|(rows, bounds, _)| rows.into_iter().zip(bounds).collect()).unwrap_or_default()))
 }
 
 /// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes), as its queries read
