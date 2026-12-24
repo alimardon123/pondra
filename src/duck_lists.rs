@@ -15,10 +15,10 @@
 //! `array_distinct` is made again without its alias `list_distinct`, and `character_length` is made under each of its
 //! names, so none is left to DataFusion's (`pg_bytea` makes `length` again, Postgres's). A test checks that every name
 //! is one function's; `alone` makes a function again under one of its names only.
-use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayRef, AsArray, BinaryArray, BooleanArray, Decimal128Array, Int64Array, ListArray, MutableArrayData, StringArray};
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::{cast, filter, is_not_null};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
+use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayData, ArrayRef, AsArray, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal128Array, Int64Array, ListArray, MutableArrayData, StringArray, UInt32Array};
+use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+use datafusion::arrow::compute::{cast, filter, interleave, is_not_null, take};
+use datafusion::arrow::datatypes::{i256, ArrowNativeType, DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -74,6 +74,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 
 /// Postgres's `a @> b` over lists, `pondra_holds(a, b)`.
 fn holds() -> ScalarUDF { named(datafusion::functions_nested::array_has::array_has_all_udf(), Kind::Holds, "pondra_holds", vec![]) }
+
+/// A list of a row's values, `[a, b]`: `make_array`, and DuckDB's `array_value`.
+pub(crate) fn made() -> ScalarUDF { named(datafusion::functions_nested::make_array::make_array_udf(), Kind::Made, "make_array", vec!["make_list".into(), "array_value".into()]) }
 
 fn concat() -> ScalarUDF { wrapped(datafusion::functions_nested::concat::array_concat_udf().as_ref().clone(), Kind::Cat) }
 
@@ -241,6 +244,8 @@ enum Kind {
     HasAny,
     /// The items both lists hold, each once and without NULL items; NULL for a NULL first list, empty for a NULL second.
     Shared,
+    /// `inner`'s answer, a list of each row's values, its columns laid a whole column at a time (`laid`).
+    Made,
     /// The first list resized to the size given, a NULL size as 0.
     Resized,
     /// `inner`'s answer as an INTEGER (how many items a list has, its lists' too).
@@ -310,7 +315,7 @@ impl Lists {
             Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
             Kind::Cat => types.iter().any(|t| t.is_null()) && types.iter().any(listed),
             Kind::Series => types.iter().any(DataType::is_decimal),
-            Kind::NoNulls | Kind::Same | Kind::Written | Kind::Sized | Kind::Has | Kind::Slice => false,
+            Kind::NoNulls | Kind::Same | Kind::Written | Kind::Sized | Kind::Has | Kind::Slice | Kind::Made => false,
         }
     }
     /// `inner`'s argument types for these types: where it looks for an item or for another list's (`Has`, `HasAll`,
@@ -829,6 +834,11 @@ impl ScalarUDFImpl for Lists {
                     let n = args.number_rows;
                     self.inner.invoke_with_args(padded(&self.name, args))?.into_array(n)?
                 }
+                Kind::Made if types.iter().all(|t| *t == types[0] && !t.is_null()) && !types.is_empty() => {
+                    let columns = args.args.iter().map(|a| a.to_array(args.number_rows)).collect::<Result<Vec<_>>>()?;
+                    let items = laid(&columns)?;
+                    Arc::new(ListArray::try_new(Arc::new(Field::new_list_field(types[0].clone(), true)), OffsetBuffer::from_repeated_length(columns.len(), args.number_rows), items, None)?)
+                }
                 kind => {
                     let args = match kind { Kind::Has => alike(args, false)?, Kind::Element | Kind::Slice => near(args), _ => args };
                     let n = args.number_rows;
@@ -838,6 +848,51 @@ impl ScalarUDFImpl for Lists {
             Ok(out)
         })
     }
+}
+
+/// The values of `columns`, all of one type and length, row by row: each row's first, its second and so on. DataFusion's
+/// `make_array` copies them one at a time through a call by pointer, which was most of what `[a, b, c]` and the function over it
+/// took (12-24).
+fn laid(columns: &[ArrayRef]) -> Result<ArrayRef> {
+    let (rows, wide, of) = (columns[0].len(), columns.len(), columns[0].data_type());
+    // (an interval's fields need not lie where a number of its size has to)
+    let items = match of.primitive_width().filter(|_| rows > 0 && !matches!(of, DataType::Interval(_))) {
+        Some(1) => numbers_laid::<i8>(columns),
+        Some(2) => numbers_laid::<i16>(columns),
+        Some(4) => numbers_laid::<i32>(columns),
+        Some(8) => numbers_laid::<i64>(columns),
+        Some(16) => numbers_laid::<i128>(columns),
+        Some(32) => numbers_laid::<i256>(columns),
+        _ if matches!(of, DataType::Utf8View | DataType::BinaryView) => {
+            let all = datafusion::arrow::compute::concat(&columns.iter().map(|c| c.as_ref()).collect::<Vec<_>>())?; // (their views alone: no text is copied)
+            let places = (0..rows).flat_map(|row| (0..wide).map(move |c| (c * rows + row) as u32));
+            return Ok(take(&all, &UInt32Array::from_iter_values(places), None)?);
+        }
+        _ => {
+            let places: Vec<(usize, usize)> = (0..rows).flat_map(|row| (0..wide).map(move |c| (c, row))).collect();
+            return Ok(interleave(&columns.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), &places)?);
+        }
+    };
+    let nulls = columns.iter().any(|c| c.null_count() > 0).then(|| {
+        let mut valid = BooleanBufferBuilder::new(rows * wide);
+        valid.append_n(rows * wide, true);
+        for (c, column) in columns.iter().enumerate() {
+            let missing = column.nulls().filter(|n| n.null_count() > 0).map(|n| !n.inner());
+            missing.iter().flat_map(|m| m.set_indices()).for_each(|row| valid.set_bit(row * wide + c, false));
+        }
+        NullBuffer::new(valid.finish())
+    });
+    Ok(make_array(ArrayData::builder(of.clone()).len(rows * wide).add_buffer(items).nulls(nulls).build()?))
+}
+
+/// `laid`'s numbers, each of the bytes an `N` has.
+fn numbers_laid<N: ArrowNativeType>(columns: &[ArrayRef]) -> Buffer {
+    let mut items = vec![N::default(); columns[0].len() * columns.len()];
+    for (c, column) in columns.iter().enumerate() {
+        let data = column.to_data();
+        items[c..].iter_mut().step_by(columns.len()).zip(data.buffer::<N>(0)).for_each(|(to, from)| *to = *from);
+    }
+    Buffer::from_vec(items)
 }
 
 /// `lpad`'s and `rpad`'s arguments, a length below 0 as 0: both give the empty text (Postgres's). DataFusion's adds up a column's
@@ -955,10 +1010,12 @@ pub(crate) fn items_of(list: &ArrayRef, row: usize) -> ArrayRef {
 
 #[cfg(test)]
 mod tests {
+    use super::laid;
     use crate::casts::array_out;
-    use datafusion::arrow::array::{ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, ListArray, StringArray};
+    use datafusion::arrow::array::{ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array, ListArray, PrimitiveArray, StringArray, StructArray};
     use datafusion::arrow::buffer::OffsetBuffer;
-    use datafusion::arrow::datatypes::{Field, Int32Type};
+    use datafusion::arrow::compute::{cast, filter, is_not_null};
+    use datafusion::arrow::datatypes::{DataType, Field, Fields, Int32Type, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, DECIMAL128_MAX_PRECISION};
 
     #[test]
     fn array_out_writes_items_as_postgres_does() {
@@ -1009,6 +1066,36 @@ mod tests {
     }
 
     fn ok(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+
+    /// A list made of columns is DataFusion's `make_array`'s, of every type, with NULLs and without, whole columns and pieces.
+    #[test]
+    fn a_list_of_columns_is_the_rows_values() {
+        let whole: ArrayRef = Arc::new(Int64Array::from_iter((0..300).map(|i| (i % 7 != 3).then_some(i * 37 % 101))));
+        let texts = cast(&whole, &DataType::Utf8).unwrap();
+        let pair = Fields::from(vec![Field::new("a", DataType::Int64, true), Field::new("b", DataType::Utf8, true)]);
+        let list = Arc::new(Field::new_list_field(DataType::Int64, true));
+        let types = [
+            DataType::Int8, DataType::UInt8, DataType::Int16, DataType::Int32, DataType::UInt32, DataType::Int64, DataType::UInt64, DataType::Float32, DataType::Float64, DataType::Boolean, DataType::Utf8, DataType::Utf8View, DataType::LargeUtf8,
+            DataType::Binary, DataType::Date32, DataType::Time64(TimeUnit::Microsecond), DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), DataType::Decimal128(DECIMAL128_MAX_PRECISION, 2), DataType::Decimal256(60, 3),
+            DataType::Interval(IntervalUnit::MonthDayNano), DataType::Struct(pair.clone()), DataType::List(list.clone()),
+        ];
+        for t in types {
+            let column: ArrayRef = match &t {
+                DataType::Binary => cast(&texts, &t).unwrap(),
+                DataType::Interval(_) => Arc::new(PrimitiveArray::<IntervalMonthDayNanoType>::from_iter(whole.as_primitive::<Int64Type>().iter().map(|v| v.map(|v| IntervalMonthDayNano::new(1, v as i32, v))))),
+                DataType::Struct(_) => Arc::new(StructArray::new(pair.clone(), vec![whole.clone(), texts.clone()], whole.nulls().cloned())),
+                DataType::List(_) => Arc::new(ListArray::new(list.clone(), OffsetBuffer::from_lengths((0..300).map(|i| i % 2)), whole.clone(), whole.nulls().cloned())),
+                DataType::Date32 => cast(&cast(&whole, &DataType::Int32).unwrap(), &t).unwrap(),
+                _ => cast(&whole, &t).unwrap(),
+            };
+            let held = filter(&column, &is_not_null(&column).unwrap()).unwrap();
+            for columns in [vec![column.slice(0, 100), column.slice(101, 100), held.slice(3, 100)], vec![held.slice(0, 5), held.slice(90, 5)], vec![column.slice(9, 40)], vec![column.slice(0, 0), column.slice(7, 0)]] {
+                let theirs = datafusion::functions_nested::make_array::array_array::<i32>(&columns, t.clone(), "item").unwrap();
+                let ours = laid(&columns).unwrap();
+                assert_eq!(&ours, theirs.as_list::<i32>().values(), "{t}");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_lists_length_is_its_number_of_items() {
