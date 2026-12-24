@@ -14999,6 +14999,51 @@ mod tests {
         .await
     }
 
+    /// In a transaction a key lookup sent with its key as a parameter is read by its text as it was sent, not by one text a value: its
+    /// answer is the transaction's own version of the row, else its snapshot's, also where the row changed since (planned, the value
+    /// written in). A statement that lacks a value fails the transaction, as any does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_key_lookup_takes_its_key_as_a_parameter() {
+        use futures::TryStreamExt;
+        use serde_json::json as j;
+        async {
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE TABLE kv (k VARCHAR PRIMARY KEY, v BIGINT)", "INSERT INTO kv VALUES ('a', 1), ('b', 2), ('c', 3), ('it''s', 4)"] {
+                in_session(&app, "other", sql).await.unwrap();
+            }
+            const SQL: &str = "SELECT v FROM kv WHERE k = $1";
+            let asked = |params: serde_json::Value| {
+                let app = &app;
+                async move {
+                    let who = crate::routines::Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+                    let req = crate::routines::Request { sql: SQL.into(), params: params.as_object().cloned().unwrap().into_iter().collect(), ..Default::default() };
+                    let ran = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some("json"), rows: None });
+                    let parts: Vec<bytes::Bytes> = in_named(app, "s", ran).await?.expect("an answer").encoded().try_collect().await?;
+                    anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&parts.concat())?)
+                }
+            };
+            in_session(&app, "s", "BEGIN ISOLATION LEVEL REPEATABLE READ").await.unwrap();
+            assert_eq!(asked(j!({"1": "a"})).await.unwrap(), j!([{"v": 1}]));
+            assert_eq!(asked(j!({"1": "it's"})).await.unwrap(), j!([{"v": 4}]));
+            assert_eq!(asked(j!({"1": "z"})).await.unwrap(), j!([]), "no such key");
+            for sql in ["UPDATE kv SET v = 10 WHERE k = 'a'", "DELETE FROM kv WHERE k = 'c'"] {
+                in_session(&app, "s", sql).await.unwrap();
+            }
+            in_session(&app, "other", "UPDATE kv SET v = 20 WHERE k = 'b'").await.unwrap();
+            assert_eq!(asked(j!({"1": "a"})).await.unwrap(), j!([{"v": 10}]), "its own version");
+            assert_eq!(asked(j!({"1": "c"})).await.unwrap(), j!([]), "gone here");
+            let plans = app.lake.state::<crate::serve::PointPlans>().unwrap();
+            assert!(plans.holds(SQL) && !plans.holds("SELECT v FROM kv WHERE k = 'a'"), "its text as it was sent is read, and none made for a value");
+            assert_eq!(asked(j!({"1": "b"})).await.unwrap(), j!([{"v": 2}]), "its snapshot's, not the version since");
+            asked(j!({"2": "a"})).await.expect_err("no value for $1");
+            assert_eq!(crate::codes::of(&asked(j!({"1": "a"})).await.unwrap_err()), "25P02", "it failed the transaction");
+            in_session(&app, "s", "ROLLBACK").await.unwrap();
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A lone statement whose values no plan binds typed (an expression value, a placeholder in a select list, a write's
     /// values) answers as the statement with them written in does, and a repeat is remembered.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -16724,7 +16769,7 @@ mod tests {
             for sql in ["SELECT * FROM kv WHERE id = 1 FOR UPDATE", "SELECT kv.id, kv.c FROM kv WHERE kv.id = 1 FOR UPDATE NOWAIT", "SELECT \"kv\".* FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1 FOR UPDATE"] {
                 let stmts = crate::parsed::once(sql).unwrap();
                 let datafusion::sql::sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!("{sql}: a query") };
-                let (p, key, _) = in_named(&app, "s", crate::txn::locked_key(&app.lake, crate::txn::locking_one(q).as_deref(), "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
+                let (p, key, _) = in_named(&app, "s", crate::txn::locked_key(&app.lake, crate::txn::locking_one(q).as_deref(), &Default::default(), "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
                 assert_eq!((p.table.as_str(), key), ("kv", vec!["1".to_string()]), "{sql}");
             }
             in_session(&app, "s", "ROLLBACK").await.unwrap();
@@ -22636,7 +22681,7 @@ mod tests {
                     match crate::write::parse(sql) {
                         _ if sql.is_empty() => Box::pin(crate::txn::as_one(&app, None, false, || async { anyhow::Ok(()) })).await.map(drop),
                         Some(stmt) => crate::write::on_node(&app, stmt, None, &node).await.map(drop),
-                        None => Box::pin(crate::txn::locked_read(&app, sql, &who)).await.map(drop),
+                        None => Box::pin(crate::txn::locked_read(&app, sql, &Default::default(), &who)).await.map(drop),
                     }
                 });
                 let e = crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some("txn-1".into())), Box::pin(run)).await.expect_err(sql);

@@ -5781,8 +5781,8 @@ impl Visitor for Locking {
 /// it returns. It runs with their keys appended to its columns, so `ORDER BY 1` means what it says. Outside a transaction it
 /// is one of its own, as Postgres's is: it waits for whoever holds its rows, or is refused, and lets its locks go as it ends;
 /// what this can't lock (a join, a view, more rows than `LOCK_MAX`), Postgres could, and it is answered there as a plain read is.
-/// Any other statement: None. `who` asks it: its scope reads the rows, and it may lock them (`lock_select`).
-pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines::Who) -> Result<Option<Vec<RecordBatch>>> {
+/// Any other statement: None. `params`: the values sent with it. `who` asks it: its scope reads the rows, and it may lock them (`lock_select`).
+pub async fn locked_read(app: &crate::app::App, sql: &str, params: &HashMap<String, Value>, who: &crate::routines::Who) -> Result<Option<Vec<RecordBatch>>> {
     if !may_lock(sql) {
         return Ok(None);
     }
@@ -5794,9 +5794,9 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
         // (SKIP LOCKED: refused here, and outside a transaction at the front, `dialect_stmts::skip_locked`)
         let Some((q, lock)) = lock_clause(stmt)? else { continue };
         if let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) {
-            return lock_select(app, open, q, lock, who).await.map(Some);
+            return lock_select(app, open, q, lock, params, who).await.map(Some);
         }
-        let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, lock, who);
+        let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, lock, params, who);
         return match Box::pin(as_one(app, None, false, alone)).await {
             Err(e) if crate::codes::of(&e) == "0A000" => Ok(None),
             rows => Ok(Some(rows?.unwrap_or_default())), // (no job names it, so it is no duplicate)
@@ -5829,7 +5829,7 @@ fn lock_clause(stmt: &Statement) -> Result<Option<(&Query, &LockClause)>> {
 
 /// One locking read in the transaction (`locked_read`): its rows are locked (waited for as `lock_timeout` says; at once with
 /// NOWAIT) and returned as they are under the locks. The answer's rows are the last run's, without the key columns.
-async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool, u64), q: &Query, lock: &LockClause, who: &crate::routines::Who) -> Result<Vec<RecordBatch>> {
+async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool, u64), q: &Query, lock: &LockClause, params: &HashMap<String, Value>, who: &crate::routines::Who) -> Result<Vec<RecordBatch>> {
     let scope = &who.scope;
     let lake = &app.lake;
     if ro {
@@ -5880,7 +5880,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
         let (one, cols) = (&one, &cols);
         async move {
             // (found again each pass: its lock may have been waited for while the table was altered, or its rows moved to files)
-            if let Some((p, key, checks)) = locked_key(lake, one.as_deref(), table_name, scope).await? {
+            if let Some((p, key, checks)) = locked_key(lake, one.as_deref(), params, table_name, scope).await? {
                 match current(lake, table_name, &p.meta, &key, Some(at)).await? {
                     Current::Row(r) => {
                         let row = p.shaped(&r, &checks)?;
@@ -5892,7 +5892,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
                     Current::Changed => {} // (since the snapshot: SQL reads the row it held, or none)
                 }
             }
-            let text = crate::text::sql(&Statement::Query(Box::new(with_keys(q, cols))));
+            let text = crate::routines::bind_given(&crate::text::sql(&Statement::Query(Box::new(with_keys(q, cols)))), params)?;
             let (schema, batches) = run_at(lake, &text, at, scope).await?;
             let (rows, keys) = split_keys(&schema, &batches, n, append)?;
             if keys.len() > LOCK_MAX {
@@ -5915,10 +5915,10 @@ pub(crate) fn locking_one(q: &Query) -> Option<String> {
 
 /// The one row that `read` (`locking_one`) of table `name` names by its key (`SELECT … WHERE id = 5 FOR UPDATE`, an ORM's
 /// `with_for_update`), with what else it asks of the row, as a key lookup in a transaction takes it (`lookup_key`): read with no plan. None: SQL reads it.
-pub(crate) async fn locked_key(lake: &Lake, read: Option<&str>, name: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<String>, Vec<crate::serve::Check>)>> {
+pub(crate) async fn locked_key(lake: &Lake, read: Option<&str>, params: &HashMap<String, Value>, name: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<String>, Vec<crate::serve::Check>)>> {
     let Some(read) = read else { return Ok(None) };
     // (of one key: several rows are locked in the order SQL reads them)
-    Ok(lookup_key(lake, read, scope).await?.and_then(|(p, mut keys, checks)| (p.table == name && keys.len() == 1).then(|| (p, keys.remove(0), checks))))
+    Ok(lookup_key(lake, read, params, scope).await?.and_then(|(p, mut keys, checks)| (p.table == name && keys.len() == 1).then(|| (p, keys.remove(0), checks))))
 }
 
 /// `q` with its table's key columns (or `_row_id`s) appended to its projection, aliased apart: its own columns, and what
@@ -7820,9 +7820,9 @@ fn joined(alias: &str, row: &RecordBatch, proposed: &RecordBatch) -> Result<(Rec
 
 /// A key lookup in this session's transaction (phase 0, `statement::lookup`, which trims `sql` and leaves temporary tables
 /// to SQL; and a locking read's row, `locked_key`): its point, its keys as text (`key_text`), and what else their rows are to meet. None: SQL reads it: no transaction (no snapshot), a locking read
-/// (`LOCKING`), a table the transaction made, dropped or altered (`own_in`), a parameter in the key, or a key the text
+/// (`LOCKING`), a table the transaction made, dropped or altered (`own_in`), a parameter in the key that `params` lacks, or a key the text
 /// can't say.
-pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<Vec<String>>, Vec<crate::serve::Check>)>> {
+pub(crate) async fn lookup_key(lake: &Lake, sql: &str, params: &HashMap<String, Value>, scope: &crate::rights::Scope) -> Result<Option<(Arc<crate::serve::Point>, Vec<Vec<String>>, Vec<crate::serve::Check>)>> {
     if snapshot().is_none() {
         return Ok(None);
     }
@@ -7834,7 +7834,7 @@ pub(crate) async fn lookup_key(lake: &Lake, sql: &str, scope: &crate::rights::Sc
     if own_in(lake, &p.table).is_some() {
         return Ok(None); // (a table it made, dropped or altered: SQL reads it as the transaction has it, not the lake's row)
     }
-    let Some(crate::serve::Sought { keys, checks }) = p.sought(&HashMap::new()) else { return Ok(None) };
+    let Some(crate::serve::Sought { keys, checks }) = p.sought(params) else { return Ok(None) };
     if keys.len() > 1 && p.sorts() {
         return Ok(None); // (`lookup_rows` reads them one by one, in the keys' order: SQL sorts them)
     }
