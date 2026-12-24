@@ -63,12 +63,12 @@ pub enum Sent {
 #[cfg(feature = "doors")]
 impl Sent {
     /// Reads `body` as its pieces come, `size` bytes in all as far as its sender says. A big Arrow stream's rows are read as they are
-    /// here, never the stream beside them (`log::SentReader`); a small one's once it is, from where they lie, which copies less.
+    /// here, never the stream beside them (`sent::SentReader`); a small one's once it is, from where they lie, which copies less.
     /// One that isn't one is read to its end all the same, so a sender still sending hears why. Past `BODY` bytes it is refused.
     pub async fn read<E: std::fmt::Display>(mut body: impl futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin, size: u64, arrow: bool) -> Result<Self> {
         const SMALL: u64 = 32 << 20;
         let whole = !arrow || (1..=SMALL).contains(&size);
-        let (mut rows, mut all, mut len) = (Ok(crate::log::SentReader::default()), bytes::BytesMut::new(), 0);
+        let (mut rows, mut all, mut len) = (Ok(crate::sent::SentReader::of((size as usize).min(BODY))), bytes::BytesMut::new(), 0);
         while let Some(piece) = futures::StreamExt::next(&mut body).await {
             let piece = piece.map_err(|e| crate::codes::coded("08006", format!("the request's body broke off: {e}")))?;
             len += piece.len();
@@ -85,7 +85,7 @@ impl Sent {
             }
         }
         Ok(match (arrow, whole) {
-            (true, true) => Self::Arrow(crate::log::SentReader::whole(all.freeze())),
+            (true, true) => Self::Arrow(crate::sent::SentReader::whole(all.freeze())),
             (true, false) => Self::Arrow(rows.and_then(|r| r.end())),
             (false, _) => Self::Json(all.freeze()),
         })

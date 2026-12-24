@@ -430,6 +430,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_catalog::naming; // (what a lake and its objects may be called)
 #[cfg(feature = "lake")] use pondra_catalog::pins;
 #[cfg(feature = "doors")] use pondra_base::store_wire; // (served.rs's wire names: the store moved to catalog, which takes it itself)
+#[cfg(feature = "doors")] use pondra_catalog::sent;
 #[cfg(feature = "doors")] mod sync;
 #[cfg(feature = "lake")] use pondra_catalog::row_stamps;
 #[cfg(feature = "lake")] mod sys;
