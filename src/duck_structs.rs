@@ -33,8 +33,6 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(map_get(Asked::List).with_aliases(["element_at"])); // (in place of DataFusion's own)
     ctx.register_udf(ScalarUDF::new_from_impl(Cross(any(2))));
     // (DataFusion's own, under DuckDB's names: `with_aliases` keeps the function's own name too)
-    let make = ctx.udf("make_array").expect("DataFusion's make_array");
-    ctx.register_udf((*make).clone().with_aliases(["array_value"]));
     ctx.register_udf(ScalarUDF::new_from_impl(ListZip(variadic())).with_aliases(["array_zip"]));
     // (DataFusion's arrays_zip, whose alias list_zip is ListZip's now, under its own name alone: a session rebuilt from this one
     // registers each function under its aliases again, in no set order, and would give list_zip back to it)

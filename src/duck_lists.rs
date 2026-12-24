@@ -76,8 +76,8 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 /// Postgres's `a @> b` over lists, `pondra_holds(a, b)`.
 fn holds() -> ScalarUDF { named(datafusion::functions_nested::array_has::array_has_all_udf(), Kind::Holds, "pondra_holds", vec![]) }
 
-/// A list of a row's values, `[a, b]`: `make_array`.
-fn made() -> ScalarUDF { wrapped(datafusion::functions_nested::make_array::make_array_udf().as_ref().clone(), Kind::Made) }
+/// A list of a row's values, `[a, b]`: `make_array`, and DuckDB's `array_value`.
+fn made() -> ScalarUDF { named(datafusion::functions_nested::make_array::make_array_udf(), Kind::Made, "make_array", vec!["make_list".into(), "array_value".into()]) }
 
 fn concat() -> ScalarUDF { wrapped(datafusion::functions_nested::concat::array_concat_udf().as_ref().clone(), Kind::Cat) }
 
