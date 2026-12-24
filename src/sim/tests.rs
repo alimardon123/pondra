@@ -2555,6 +2555,45 @@ async fn a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second() {
     }
 }
 
+/// As `a_program_that_writes_one_row_takes_no_term_and_leads_at_its_second`, and the bucket's answer to the first write's file is lost: the
+/// file is there, and nobody has heard. It is the program's own all the same: the reads beside the write and after it are answered, the
+/// write is told that it landed (never 57P03, on which a client sends it again: its row would be there twice), and the second write claims
+/// the term.
+#[tokio::test(start_paused = true)]
+async fn a_program_whose_first_writes_answer_is_lost_knows_its_own_file() {
+    for seed in seeds() {
+        let c = Cluster::new(seed, 1);
+        c.guest(0, "CREATE TABLE t (id BIGINT)", "made").await.unwrap();
+        c.guest(1, "INSERT INTO t VALUES (1)", "one").await.unwrap();
+        c.owned();
+        c.faults(0).far(TRIP);
+        c.start(0).await.unwrap_or_else(|e| panic!("seed {seed}: the start: {e:#}\n{}", c.met()));
+        c.faults(0).lose_answer(".sst"); // (the log's next file)
+        let done = std::cell::Cell::new(false);
+        let write = async {
+            let told = c.ask_with(0, "POST", "/sql", &[], b"INSERT INTO t VALUES (2)".to_vec()).await;
+            done.set(true);
+            told
+        };
+        let reads = async {
+            while !done.get() {
+                c.sql(0, "SELECT count(*) AS n FROM t").await.unwrap_or_else(|e| panic!("seed {seed}: a read beside the write: {e:#}\n{}", c.met()));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (told, ()) = tokio::join!(write, reads);
+        let (status, code, said) = told.unwrap_or_else(|e| panic!("seed {seed}: the write: {e:#}\n{}", c.met()));
+        assert_eq!((status, code), (200, None), "seed {seed}: the write: {}\n{}", String::from_utf8_lossy(&said), c.met());
+        assert!(!c.faults(0).losing(), "seed {seed}: no answer was lost\n{}", c.met());
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1, 2], "seed {seed}: the read after the write\n{}", c.met());
+        c.sql(0, "INSERT INTO t VALUES (3)").await.unwrap_or_else(|e| panic!("seed {seed}: the second write: {e:#}\n{}", c.met()));
+        assert_eq!(ids_of(&c.sql(0, "SELECT id FROM t ORDER BY id").await.unwrap()), vec![1, 2, 3], "seed {seed}: the read after the second write\n{}", c.met());
+        c.stop(0);
+        c.until("member 0 ends", Duration::from_secs(40), || async { !c.up(0) }).await.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert_eq!(ids_of(&c.guest(2, "SELECT id FROM t ORDER BY id", "read").await.unwrap()), vec![1, 2, 3], "seed {seed}: a guest's read\n{}", c.met());
+    }
+}
+
 /// A program that opens a lake nobody leads leads five seconds after its start, with nothing asked of it: seven seconds on,
 /// one write to `cluster/term/` is there (ADR-105). And a statement that needs a leader, sent first thing, is answered only once
 /// the term is claimed: a `CREATE TABLE` in the first second is answered with that write already there.
