@@ -178,6 +178,12 @@ fn made(stmts: &mut [Statement]) -> bool {
     changed
 }
 
+/// Does the door that makes a view of `query` name a column of it (`name_of`): made again at another, it may have another name.
+#[cfg(feature = "lake")]
+pub(crate) fn by_door(query: &datafusion::sql::sqlparser::ast::Query) -> bool {
+    crate::pg_catalog::speaks() && list(&query.body).is_some_and(|items| items.iter().any(|i| matches!(heading(i), Heading::Text(_))))
+}
+
 /// The name of an expression `e` whose text is `text`: that, or what a Postgres client expects of it (`sum`, `?column?`).
 fn name_of(e: &Expr, text: String) -> String {
     #[cfg(feature = "lake")]

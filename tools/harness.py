@@ -25642,7 +25642,13 @@ def colnames():
             q(f"CREATE VIEW made_http_view AS {query}")
             written, postgres = ["a", "count(*)", "sum(b)", "1 + 1", "a + 1"], ["a", "count", "sum", "?column?", "?column?_1"]
             want = {"made_http": written, "made_http_view": written, "made_pg": postgres, "made_pg_view": postgres}
+            # (a view's text makes it again at any door: one that Postgres's names are in says them)
+            shown = {t: q(f"SHOW CREATE VIEW {t}")[0]["definition"] for t in ("made_http_view", "made_pg_view")}
+            again = q(shown["made_pg_view"].replace("made_pg_view", "made_again")) and list(q("SELECT * FROM made_again")[0].keys()) == postgres
             got = {t: list(q(f"SELECT * FROM {t}")[0].keys()) for t in want}
+            if not again or " AS " in shown["made_http_view"].split("\n", 1)[1]:
+                info["a view's text"] = shown
+                return False
             if got != want:
                 info["made names that differ"] = {"want": want, "got": got}
             return got == want
