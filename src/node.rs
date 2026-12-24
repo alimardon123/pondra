@@ -2346,7 +2346,7 @@ mod tests {
                 ("SELECT v FROM q WHERE id = $1 AND v = $1", serde_json::json!({"1": 1})),
                 ("SELECT v FROM q WHERE id = 1 AND v = 1.5", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND v = NULL", serde_json::json!({})),
-                ("SELECT v FROM q WHERE id = 1 AND v > 1", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND v > 1.5", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND v", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND (v = 1 OR v IS NULL)", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND w IS NULL", serde_json::json!({})),
@@ -2974,6 +2974,14 @@ mod tests {
                     (format!("SELECT o.id FROM {t} o WHERE o.customer = 77 ORDER BY o.id"), true),
                     (format!("SELECT count(*) FROM {t} WHERE customer = 77 AND flag IS NOT NULL"), true),
                     (format!("SELECT id FROM {t} WHERE customer = 77 AND name = 'a' LIMIT 1 OFFSET 0"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND id < 4 ORDER BY id DESC LIMIT 2"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND id >= 2 AND id <= 4 ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND id BETWEEN 2 AND 5 ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND amount > 10 ORDER BY id"), true),
+                    (format!("SELECT count(*) FROM {t} WHERE customer = 77 AND amount <> 40"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND name <> 'a' ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND flag <> true ORDER BY id"), true),
+                    (format!("SELECT id FROM {t} WHERE customer = 77 AND amount > -5 AND amount < 1000000000000 ORDER BY id"), true),
                 ]
             };
             let tables = ["o", "oc"];
@@ -3246,7 +3254,7 @@ mod tests {
 
     /// What a text is answered by, a point by another column or none (`serve::point_of`): the statements it takes, and those it
     /// leaves to SQL: an ORDER BY of a number, of an expression, of a uuid or a float; a count with a sort or a page or by key;
-    /// a negative LIMIT; OR, `<`, and a table with no key.
+    /// a negative LIMIT; OR, `<` alone or of a text, a time or another column, and a table with no key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_point_by_another_column_takes_the_orders_and_counts_it_can_answer() {
         async {
@@ -3266,6 +3274,9 @@ mod tests {
                 "SELECT 1 AS one FROM o WHERE customer = 77 LIMIT 1",
                 "SELECT id FROM o WHERE customer = 77 ORDER BY id LIMIT 0",
                 "SELECT id FROM o WHERE customer = 77 ORDER BY id LIMIT 2 OFFSET 1",
+                "SELECT id FROM o WHERE customer = 77 AND id < 900 ORDER BY id DESC LIMIT 10",
+                "SELECT id FROM o WHERE customer = 77 AND amount BETWEEN 5 AND 10",
+                "SELECT id FROM o WHERE customer = 77 AND name <> 'closed'",
             ];
             let refused = [
                 "SELECT id FROM o WHERE customer = 77 ORDER BY 1",
@@ -3280,6 +3291,12 @@ mod tests {
                 "SELECT id FROM o WHERE customer = 77 LIMIT -1",
                 "SELECT id FROM o WHERE customer = 77 OR amount = 1",
                 "SELECT id FROM o WHERE customer < 77",
+                "SELECT id FROM o WHERE customer <> 77",
+                "SELECT id FROM o WHERE customer = 77 AND name < 'b'",
+                "SELECT id FROM o WHERE customer = 77 AND at < '2026-01-01'",
+                "SELECT id FROM o WHERE customer = 77 AND f > 1",
+                "SELECT id FROM o WHERE customer = 77 AND amount > id",
+                "SELECT id FROM o WHERE customer = 77 AND amount NOT BETWEEN 5 AND 10",
                 "SELECT id FROM nk WHERE customer = 77",
             ];
             for sql in takes {
