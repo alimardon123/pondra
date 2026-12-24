@@ -397,7 +397,7 @@ fn worth(p: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     if ["DynamicFilter", "WorkTable", "ReuseExec", "scalar_subquery("].iter().any(|s| text.contains(s)) || answers_otherwise(p)? {
         return Ok(false);
     }
-    if !crate::optimize::any_exec(p, &mut |n| ["Aggregate", "Join", "Window"].iter().any(|s| n.name().contains(s))) {
+    if !crate::optimize::any_exec(p, &mut |n| ["Aggregate", "FirstRows", "Join", "Window"].iter().any(|s| n.name().contains(s))) {
         return Ok(false);
     }
     if groups_at_top(p) {

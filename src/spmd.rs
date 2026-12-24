@@ -2942,7 +2942,9 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
         // (each group's first row, in a GROUP BY's two steps: `first_rows`)
         "FirstRowsExec" if has("FirstRowsExec: some ") => one,
         "FirstRowsExec" => match one? {
-            Keyed | Whole => one,
+            Whole => one,
+            Keyed if !single => one, // (one partition asks for no exchange: a group's rows may be on every node)
+            Keyed => None,
             Ranged => by_range(p.children()[0], &group_keys(p), exchanges).then_some(Ranged),
             Split => None,
         },

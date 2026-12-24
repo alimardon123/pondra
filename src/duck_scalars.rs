@@ -75,22 +75,27 @@ fn summed(item: &DataType) -> Option<DataType> {
 fn sums<T: ArrowPrimitiveType>(lists: &ListArray, to: &DataType) -> Result<ArrayRef> {
     let ends = lists.value_offsets();
     let from = ends[0] as usize;
-    let items = cast(&lists.values().slice(from, ends[lists.len()] as usize - from), to)?; // (all the lists' at once)
+    let given = lists.values().slice(from, ends[lists.len()] as usize - from);
+    let items = cast(&given, to)?; // (all the lists' at once)
     let items = items.as_primitive::<T>();
-    let past = |e: datafusion::arrow::error::ArrowError| refused("22003", format!("list_sum: the sum is past a {to} ({e})"));
+    let past = || refused("22003", format!("list_sum: the sum is past a {to}"));
     let mut out = PrimitiveArray::<T>::builder(lists.len()).with_data_type(to.clone());
     for (row, ends) in ends.windows(2).enumerate() {
         let mut sum = None;
         if lists.is_valid(row) {
-            for i in (ends[0] as usize - from..ends[1] as usize - from).filter(|&i| items.is_valid(i)) {
-                sum = Some(sum.unwrap_or(T::Native::ZERO).add_checked(items.value(i)).map_err(past)?);
+            for i in ends[0] as usize - from..ends[1] as usize - from {
+                match items.is_valid(i) {
+                    true => sum = Some(sum.unwrap_or(T::Native::ZERO).add_checked(items.value(i)).map_err(|_| past())?),
+                    false if given.is_valid(i) => return Err(past()), // (an item past `to` itself: a UBIGINT's)
+                    false => {}
+                }
             }
         }
         out.append_option(sum);
     }
     let sums: ArrayRef = Arc::new(out.finish());
     if !crate::checked::digits_fit(&ColumnarValue::Array(Arc::clone(&sums))) {
-        return Err(refused("22003", format!("list_sum: the sum is past a {to}")));
+        return Err(past());
     }
     Ok(sums)
 }

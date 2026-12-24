@@ -8,7 +8,7 @@
 //! `array_agg(x ORDER BY y)` and `string_agg(x, ',' ORDER BY y)` under a GROUP BY take their rows in order, from a sort by group
 //! and then by `y` (`ListsInOrder`).
 use crate::optimize::{any_exec, execs_up, wants, Looks, PhysicalLooks};
-use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Column, Result, ScalarValue};
@@ -19,13 +19,14 @@ use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{cast, lit, when, Accumulator, Aggregate, AggregateUDF, AggregateUDFImpl, Documentation, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan, Projection, ReversedUDAF, Signature};
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalSortExpr};
+use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalSortExpr, ScalarFunctionExpr};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
@@ -203,12 +204,19 @@ fn unsorted_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>
     Arc::clone(plan).with_new_children(vec![unsorted_rows(picked.input())?]).ok()
 }
 
+/// Whether a sort by `e` puts the rows a GROUP BY takes for one group together as equals: not where `e` draws anew each time it is
+/// asked (`random()`), nor for a float, whose -0.0 and 0.0 are one group and two places in a sort, but as its key.
+pub(crate) fn sorts_as_groups(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    let key = e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| f.name() == "pondra_order_key");
+    !is_volatile(e) && (key || e.data_type(schema).is_ok_and(|t| !pondra_base::nested::holds(&t, &|t| t.is_floating())))
+}
+
 /// The GROUP BY of `first` in one step over its rows sorted by group and then by the order its lists ask for; None where a sort
 /// by its columns would not put a group's rows together as equals.
 fn in_one_step(first: &AggregateExec, rows: Arc<dyn ExecutionPlan>, exchange: &RepartitionExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let schema = first.input_schema();
     let keys = first.group_expr().input_exprs();
-    if !keys.iter().all(|e| crate::first_rows::sorts_as_groups(e, &schema)) {
+    if !keys.iter().all(|e| sorts_as_groups(e, &schema)) {
         return Ok(None);
     }
     let order = first.aggr_expr().iter().find(|a| !a.order_bys().is_empty()).map(|a| a.order_bys().to_vec()).unwrap_or_default();
@@ -219,7 +227,10 @@ fn in_one_step(first: &AggregateExec, rows: Arc<dyn ExecutionPlan>, exchange: &R
         if a.order_bys().is_empty() {
             return Ok(Arc::clone(a));
         }
-        let made = AggregateExprBuilder::new(Arc::new(a.fun().clone()), a.expressions()).schema(Arc::clone(&schema)).alias(a.name()).with_ignore_nulls(a.ignore_nulls());
+        let mut made = AggregateExprBuilder::new(Arc::new(a.fun().clone()), a.expressions()).schema(Arc::clone(&schema)).alias(a.name()).with_ignore_nulls(a.ignore_nulls());
+        if let Some(said) = a.human_display() {
+            made = made.human_display(said).human_display_alias(a.human_display_alias().unwrap_or_default()); // (the plan's line says the order still)
+        }
         Ok(Arc::new(made.build()?))
     };
     let lists = first.aggr_expr().iter().map(plain).collect::<Result<Vec<_>>>()?;

@@ -6,13 +6,14 @@
 //! `FirstRowsExec` holds, for each group it has met, the one row that comes first by `o`, and hands those up once its input is
 //! read. It stands twice, as a GROUP BY does: over each partition as it comes, so few rows cross the exchange, and over each
 //! group's rows in one partition, for the answer. The first of the two may hand up more than it has to: where most rows are
-//! groups of their own (`MANY`) or no memory is left, it hands up what it holds and then its input as it comes. The second
+//! groups of their own (as a partial GROUP BY's) or no memory is left, it hands up what it holds and then its input as it comes. The second
 //! answers one row for each group, whatever it takes: with no memory left it sorts what it holds and the rest of its input by
 //! `k, o`, which spills, and takes each group's first of that.
 //!
 //! Which of two rows that tie by `o` is a group's first is not settled in SQL: the one met first stays, as in a sort of one run.
 
 use crate::optimize::{any_exec, execs_up, PhysicalLooks};
+use crate::ordered_aggs::sorts_as_groups;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::{filter_record_batch, interleave_record_batch, take_record_batch};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
@@ -28,7 +29,7 @@ use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::utils::split_conjunction;
 use datafusion::physical_expr::window::StandardWindowExpr;
-use datafusion::physical_expr::{Distribution, LexOrdering, PhysicalSortExpr, PhysicalSortRequirement, ScalarFunctionExpr};
+use datafusion::physical_expr::{Distribution, LexOrdering, PhysicalSortExpr, PhysicalSortRequirement};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::group_values::{new_group_values, GroupValues};
@@ -49,11 +50,8 @@ use datafusion::physical_plan::{
 use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
 
-/// The share of the rows read that may be groups of their own before the first of the two steps hands its rows on as they come,
-/// as a partial GROUP BY does. Asked first at `ASKED` rows, then each time twice as many have come: a group's rows may lie far
-/// apart.
-const MANY: f64 = crate::optimize::SKIP_PARTIAL;
-const ASKED: usize = 100_000;
+/// The least memory the sort works in that takes a group's first where no more is to be had.
+const LEAST: usize = 2 << 20;
 
 /// Plans a query that reads each group's first row alone with `FirstRowsExec` (the module's doc). Before the rule that places
 /// the sorts and the exchanges, which then puts an exchange between its two steps, and a sort where the rows' order is asked for.
@@ -89,13 +87,6 @@ impl PhysicalOptimizerRule for FirstRows {
 fn same_columns(a: &Arc<dyn ExecutionPlan>, b: &Arc<dyn ExecutionPlan>) -> bool {
     let (a, b) = (a.schema(), b.schema());
     a.fields().len() == b.fields().len() && a.fields().iter().zip(b.fields()).all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type() && a.metadata() == b.metadata() && (b.is_nullable() || !a.is_nullable()))
-}
-
-/// Whether a sort by `e` puts the rows a GROUP BY takes for one group together as equals: not where `e` draws anew each time it is
-/// asked (`random()`), nor for a float, whose -0.0 and 0.0 are one group and two places in a sort, but as its key.
-pub(crate) fn sorts_as_groups(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
-    let key = e.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| f.name() == "pondra_order_key");
-    !is_volatile(e) && (key || e.data_type(schema).is_ok_and(|t| !pondra_base::nested::holds(&t, &|t| t.is_floating())))
 }
 
 /// What says which row of a group is its first: the group's columns, and the order in it.
@@ -141,18 +132,21 @@ impl First {
 /// and its rows don't come in its order already, when it needs no sort.
 fn numbered(plan: &Arc<dyn ExecutionPlan>) -> Option<First> {
     let filter = plan.downcast_ref::<FilterExec>()?;
-    let mut column = split_conjunction(filter.predicate()).into_iter().find_map(only_first)?;
+    let mut columns = split_conjunction(filter.predicate()).into_iter().filter_map(only_first).collect::<Vec<_>>();
     let mut below = filter.input();
     while let Some(p) = below.downcast_ref::<ProjectionExec>() {
-        column = p.expr().get(column)?.expr.downcast_ref::<Column>()?.index();
+        columns = columns.into_iter().filter_map(|c| Some(p.expr().get(c)?.expr.downcast_ref::<Column>()?.index())).collect();
         below = p.input();
+    }
+    if columns.is_empty() {
+        return None;
     }
     let window = below.downcast_ref::<BoundedWindowAggExec>()?;
     let [of] = window.window_expr() else { return None };
     let function = of.as_any().downcast_ref::<StandardWindowExpr>()?.get_standard_func_expr().as_any().downcast_ref::<WindowUDFExpr>()?;
     let first = First { by: of.partition_by().to_vec(), order: of.order_by().to_vec() };
     let input = window.input();
-    (function.fun().name() == "row_number" && column == input.schema().fields().len() && first.holds(&input.schema()) && !first.comes(input)).then_some(first)
+    (function.fun().name() == "row_number" && columns.contains(&input.schema().fields().len()) && first.holds(&input.schema()) && !first.comes(input)).then_some(first)
 }
 
 /// The column `e` compares with a number so that 1 alone is left of 1, 2, 3, …: `c = 1`, `c <= 1`, `c < 2`, either way round.
@@ -303,16 +297,22 @@ impl ExecutionPlan for FirstRowsExec {
         let handed = MetricBuilder::new(&self.metrics).counter("handed_on", p);
         let elapsed = baseline.elapsed_compute().clone();
         let (of, whole, shape) = (self.of.clone(), self.whole, Arc::clone(&schema));
+        // The share of the rows read that may be groups of their own before the first of the two steps hands its rows on as they
+        // come, as a partial GROUP BY's. Asked first at `asked` rows, then each time twice as many have come: a group's rows may
+        // lie far apart.
+        let probe = &ctx.session_config().options().execution;
+        let (many, mut asked) = (probe.skip_partial_aggregation_probe_ratio_threshold, probe.skip_partial_aggregation_probe_rows_threshold);
         let out = futures::stream::once(async move {
-            let (mut seen, mut asked, mut rest) = (0, ASKED, false);
+            let (mut seen, mut largest, mut rest) = (0, 0, false);
             while let Some(batch) = input.next().await {
                 let batch = batch?;
                 let _timer = elapsed.timer();
                 held.take(&batch)?;
                 seen += batch.num_rows();
+                largest = largest.max(crate::answer::size(&batch));
                 if !whole && seen >= asked {
                     asked = seen * 2;
-                    rest = held.at.len() as f64 > MANY * seen as f64;
+                    rest = held.at.len() as f64 > many * seen as f64;
                 }
                 if rest || memory.try_resize(held.size()).is_err() {
                     rest = true;
@@ -328,16 +328,17 @@ impl ExecutionPlan for FirstRowsExec {
                 return Ok(futures::stream::iter(firsts).boxed());
             }
             // (all the rows held, those behind another of their group too)
-            let (size, mut left, batches) = (held.size(), held.bytes, held.batches);
+            let (size, mut left) = (held.size(), held.bytes);
+            let batches = held.batches.into_iter().filter(|b| b.num_rows() > 0);
             if whole {
                 // (what is held may be next to nothing, where others had taken the memory first: a sort works with some batches)
-                let bytes = size.max(8 * batches.iter().map(crate::answer::size).max().unwrap_or(0));
+                let bytes = size.max(8 * largest).max(LEAST);
                 memory.resize(bytes);
-                let rows = futures::stream::iter(batches.into_iter().map(Ok)).chain(input);
+                let rows = futures::stream::iter(batches.map(Ok)).chain(input.map_ok(crate::answer::compact)); // (a batch's own rows alone, as the sort counts what they hold on to)
                 let firsts = sorted(of, RecordBatchStreamAdapter::new(shape, rows), with_its_own(&ctx, bytes)?)?;
                 return Ok(firsts.inspect(move |_| _ = &memory).boxed()); // (held till the sort's last row is out)
             }
-            let handed = futures::stream::iter(batches.into_iter().map(move |batch| {
+            let handed = futures::stream::iter(batches.map(move |batch| {
                 left -= crate::answer::size(&batch); // (each batch let go as it is handed on)
                 memory.resize(left);
                 Ok(batch)
@@ -624,6 +625,7 @@ mod tests {
             ("SELECT g, v FROM t QUALIFY 2 > row_number() OVER (PARTITION BY g ORDER BY v)", true),
             ("SELECT g, v + 1 AS w FROM (SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v) AS n FROM t) WHERE n = 1 AND v > 4", true),
             ("SELECT g, v FROM t QUALIFY row_number() OVER (PARTITION BY g) = 1", true),
+            ("SELECT g, v FROM (SELECT g, v, o, row_number() OVER (PARTITION BY g ORDER BY v) AS n FROM t) WHERE o = 1 AND n = 1", true),
             ("SELECT g, v FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY v) = 2", false),
             ("SELECT g, v FROM t QUALIFY row_number() OVER (PARTITION BY g ORDER BY v) >= 1", false),
             ("SELECT g, v FROM t QUALIFY rank() OVER (PARTITION BY g ORDER BY o) = 1", false),
@@ -645,5 +647,21 @@ mod tests {
             let (plan, _) = asked(&ctx, sql).await;
             assert_eq!(plan.contains("FirstRowsExec"), cut, "{sql}\n{plan}");
         }
+    }
+
+    /// Rows in their order's order, each batch's newer than all before it: the first of the two steps lets each batch go for the
+    /// next, and hands on what it holds in the middle of it.
+    #[tokio::test]
+    async fn rows_in_order_are_let_go_and_handed_on() {
+        let ctx = session(10, 3, 1 << 30).await;
+        for set in ["probe_rows_threshold = 20000", "probe_ratio_threshold = 0"] {
+            ctx.sql(&format!("SET datafusion.execution.skip_partial_aggregation_{set}")).await.unwrap();
+        }
+        ctx.sql("CREATE TABLE u AS SELECT v, v % 7 AS g, make_array(v) AS l, arrow_cast('text ' || v, 'Utf8') AS s FROM generate_series(0, 199999) x(v)").await.unwrap().collect().await.unwrap();
+        let sql = "SELECT string_agg(v || ' ' || l[1] || ' ' || s, ',' ORDER BY v) FROM (SELECT DISTINCT ON (g) g, v, l, s FROM u ORDER BY g, v DESC)";
+        let (plan, batches) = asked(&ctx, sql).await;
+        assert!(plan.contains("FirstRowsExec"), "{plan}");
+        let wanted = (199_993..200_000).map(|v| format!("{v} {v} text {v}")).collect::<Vec<_>>().join(",");
+        assert_eq!(datafusion::arrow::util::display::array_value_to_string(batches[0].column(0), 0).unwrap(), wanted);
     }
 }

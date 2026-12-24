@@ -2232,7 +2232,7 @@ impl PhysicalOptimizerRule for EarlyProbes {
 /// Whether a plan gives its first row only once it has read all its input: it groups, sorts or
 /// windows somewhere.
 fn waits(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    any_exec(plan, &mut |p| p.is::<AggregateExec>() || p.is::<SortExec>() || p.name() == "WindowAggExec")
+    any_exec(plan, &mut |p| p.is::<AggregateExec>() || p.is::<SortExec>() || matches!(p.name(), "FirstRowsExec" | "WindowAggExec"))
 }
 
 /// DataFusion's physical rules, with Pondra's placed where they work best.

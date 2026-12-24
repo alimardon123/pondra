@@ -69,8 +69,9 @@ impl ListAgg {
         let ends = lists.value_offsets();
         let mut groups = self.agg.create_groups_accumulator(said)?;
         let (mut from, mut of) = (ends[0] as usize, Vec::with_capacity(RUN));
-        let mut read = |of: &mut Vec<usize>| -> Result<()> {
-            groups.update_batch(&[lists.values().slice(from, of.len())], of, None, lists.len())?;
+        // (`met` groups so far: a run without a NULL tells the accumulator that each of them has a value)
+        let mut read = |of: &mut Vec<usize>, met: usize| -> Result<()> {
+            groups.update_batch(&[lists.values().slice(from, of.len())], of, None, met)?;
             from += of.len();
             of.clear();
             Ok(())
@@ -82,11 +83,11 @@ impl ListAgg {
                 of.resize(of.len() + next, row);
                 left -= next;
                 if of.len() == RUN {
-                    read(&mut of)?;
+                    read(&mut of, row + 1)?;
                 }
             }
         }
-        read(&mut of)?;
+        read(&mut of, lists.len())?;
         let mut answers = cast(&groups.evaluate(EmitTo::All)?, &of_none.data_type())?;
         if ends.windows(2).any(|ends| ends[0] == ends[1]) {
             let empty = BooleanArray::from_iter(ends.windows(2).map(|ends| Some(ends[0] == ends[1])));
@@ -199,6 +200,16 @@ mod tests {
                 }
                 assert_eq!(all[0], each.join(" "), "{f}");
             }
+        }
+    }
+
+    /// A list of NULLs alone says NULL whatever stands in the lists beside it, past the items one run takes too.
+    #[tokio::test]
+    async fn a_list_of_nulls_is_null_after_many_items() {
+        for (f, item) in [("bit_and", "v"), ("bit_or", "v"), ("bit_xor", "v"), ("bool_and", "true"), ("bool_or", "true"), ("sum", "v")] {
+            let list = format!("CASE WHEN v = 8000 THEN array_append([{item}], NULL)[2:2] ELSE array_repeat({item}, 10) END");
+            let got = row(&format!("SELECT count(*), string_agg(CASE WHEN list_{f}(l) IS NULL THEN v END::text, ' ') FROM (SELECT v, {list} AS l FROM generate_series(1, 8192) x(v))")).await.unwrap();
+            assert_eq!(got, ["8192", "8000"], "{f}");
         }
     }
 
