@@ -869,3 +869,78 @@ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 {"a": 1} 10.0.0.1 four 2024-01-01 10:11:12.
 
 statement ok
 DROP TABLE same_t
+
+# What a table is laid out or let go by goes with the column: a partition of the day of a text, or a time to live by one, is refused by
+# name and the table stays; a plain partition and a cluster column are the new values'.
+statement ok
+CREATE TABLE laid (id INT, c TIMESTAMP) PARTITION BY (day(c))
+
+statement ok
+INSERT INTO laid VALUES (1, '2024-01-01 10:00:00')
+
+statement error PARTITION BY: .* day or hour\(a time\)
+ALTER TABLE laid ALTER COLUMN c TYPE TEXT
+
+query IT
+SELECT id, date_trunc('hour', c)::text FROM laid
+----
+1 2024-01-01 10:00:00
+
+statement ok
+DROP TABLE laid
+
+statement ok
+CREATE TABLE laid (id INT PRIMARY KEY, c TIMESTAMP) WITH (ttl = 'c:3600')
+
+statement ok
+INSERT INTO laid VALUES (1, '2999-01-01 10:00:00')
+
+statement error TTL: a timestamp or date column
+ALTER TABLE laid ALTER COLUMN c TYPE TEXT
+
+query IT
+SELECT id, date_trunc('hour', c)::text FROM laid
+----
+1 2999-01-01 10:00:00
+
+statement ok
+DROP TABLE laid
+
+statement ok
+CREATE TABLE laid (id INT, c TIMESTAMP) CLUSTER BY (c)
+
+statement ok
+INSERT INTO laid VALUES (2, '2024-01-02'), (1, '2024-01-01')
+
+statement ok
+ALTER TABLE laid ALTER COLUMN c TYPE TEXT USING left(c::text, 10)
+
+query IT
+SELECT id, c FROM laid ORDER BY id
+----
+1 2024-01-01
+2 2024-01-02
+
+statement ok
+DROP TABLE laid
+
+# A USING that is the column's own cast to a shorter length cuts, as the cast does in Postgres.
+statement ok
+CREATE TABLE cut_t (a TEXT, b TEXT)
+
+statement ok
+INSERT INTO cut_t VALUES ('abcdef', 'abcdef')
+
+statement ok
+ALTER TABLE cut_t ALTER COLUMN a TYPE char(3) USING a::char(3)
+
+statement ok
+ALTER TABLE cut_t ALTER COLUMN b TYPE varchar(3) USING b::varchar(3)
+
+query TT
+SELECT a, b FROM cut_t
+----
+abc abc
+
+statement ok
+DROP TABLE cut_t
