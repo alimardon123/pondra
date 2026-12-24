@@ -24,7 +24,7 @@ pub async fn run(dir: &str) -> Result<()> {
 /// SQL read files on this machine (`FROM 'D:\data\jan.csv'`, as DuckDB's shell does), its log.
 pub(crate) fn start(dir: &str) -> Result<(Child, String, String, std::path::PathBuf)> {
     if !dir.contains("://") {
-        std::fs::create_dir_all(dir)?;
+        crate::folders::make(dir)?;
     }
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let log = std::env::temp_dir().join(format!("pondra-shell-{port}.log"));
@@ -130,7 +130,7 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
     if tty {
         let others = databases(&http, base).await.unwrap_or_default();
         let others = if others.len() > 1 { format!(" Databases: {}.", others.join(", ")) } else { String::new() };
-        eprintln!("Pondra {} on {dir}, also at {base}.{others} End each statement with ;  .tables and .databases list them, .save <folder> keeps a lake in memory there, .quit leaves.", env!("CARGO_PKG_VERSION"));
+        eprintln!("Pondra {} on {dir}, also at {base}.{others} End each statement with ;  .tables and .databases list them, .help lists the commands, .quit leaves.", env!("CARGO_PKG_VERSION"));
         eprintln!("The console, as this shell: {base}/#key={key}"); // (its key: the page then reads this machine's files as the shell does, and only while the shell runs)
     }
     let (mut sql, mut failed) = (String::new(), false);
@@ -141,29 +141,33 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
         }
         let mut line = String::new();
         let end = std::io::stdin().lock().read_line(&mut line)? == 0;
-        if let Some(target) = sql.is_empty().then(|| save_target(&line)).flatten() {
-            match save(&http, base, key, &session, node, log, &target).await {
-                Ok(()) => held = false, // (the node started again at its new place: it holds nothing of the session now)
-                Err(e) => {
-                    eprintln!("Error: {e:#}");
-                    failed = true;
+        match sql.trim().is_empty().then(|| command(&line)).flatten() {
+            None => {}
+            Some(Said::Leave) => break,
+            Some(Said::Sql(query)) => line = query,
+            Some(Said::Shown(text)) => {
+                println!("{text}");
+                line.clear();
+            }
+            Some(Said::Save(target)) => {
+                match save(&http, base, key, &session, node, log, &target).await {
+                    Ok(()) => held = false, // (the node started again at its new place: it holds nothing of the session now)
+                    Err(e) => {
+                        eprintln!("Error: {e:#}");
+                        failed = true;
+                    }
                 }
+                line.clear();
             }
-            if end {
-                break;
+            Some(Said::Unknown(word)) => {
+                eprintln!("Error: {word} is no command: .help lists them");
+                failed = true;
+                line.clear();
             }
-            continue;
-        }
-        match (sql.is_empty(), line.trim()) {
-            (true, ".quit" | ".exit" | "\\q") => break,
-            (true, ".databases") => line = format!("{DATABASES};"),
-            // (`pondra.tables`: a materialized view says so, which `information_schema.tables` can't)
-            (true, ".tables") => line = "SELECT lake, schema, name, kind FROM pondra.tables ORDER BY 1, 2, 3;".into(),
-            _ => {}
         }
         sql.push_str(&line);
         let (statements, rest) = if end { (vec![std::mem::take(&mut sql)], String::new()) } else { crate::routines::statements(&sql) }; // (the last may lack its ;)
-        sql = rest;
+        sql = if rest.is_empty() && !end { commented(&sql) } else { rest };
         for statement in statements.iter().filter(|s| !s.trim().is_empty()) {
             let at = Instant::now();
             let mut request = http.post(format!("{base}/sql?format=table")).header("x-pondra-owner", key).header("x-pondra-session", &session).body(statement.trim().to_string());
@@ -223,10 +227,54 @@ fn held_after(was: bool, r: &reqwest::Response) -> bool {
     }
 }
 
-/// The target of a `.save` line (`.save <target>`, its quotes optional), if the line is one.
-fn save_target(line: &str) -> Option<String> {
-    let rest = line.trim().strip_prefix(".save")?;
-    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim().trim_matches(|c: char| c == '\'' || c == '"').to_string())
+/// What `.help` prints.
+const HELP: &str = "\
+.tables            the tables and views of this lake and those beside it
+.databases         this lake and those beside it
+.save <folder>     keep a lake held in memory (pondra :memory:) in a folder, or at a bucket's URL
+.quit              leave (or Ctrl-D)
+Anything else is SQL, and ends with a semicolon: DESCRIBE orders; lists a table's columns.
+The guide: https://alimardon123.github.io/pondra/";
+
+/// What a line typed where a statement starts says to the shell itself.
+#[derive(Debug, PartialEq)]
+enum Said {
+    Leave,
+    /// A text to print (`HELP`).
+    Shown(&'static str),
+    /// It is short for this statement.
+    Sql(String),
+    /// `.save <target>`.
+    Save(String),
+    /// It is written as a command, and is none of them (`.tables orders`: `.tables` takes nothing).
+    Unknown(String),
+}
+
+/// `line` as a command of the shell's: one of its own (a word after a dot, as SQLite's and DuckDB's), psql's for the same, or the bare
+/// words people type first (`help`, `exit`, `quit`), a semicolon after it or not. None: it is SQL. (Taken as SQL, a command
+/// waited for its semicolon with the statements after it, and then all of them failed.)
+fn command(line: &str) -> Option<Said> {
+    let line = line.trim().trim_end_matches(';').trim_end();
+    let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    Some(match (word.to_lowercase().as_str(), rest.trim()) {
+        (".quit" | ".exit" | "\\q" | "exit" | "quit", "") => Said::Leave,
+        (".help" | "\\?" | "\\h" | "help", "") => Said::Shown(HELP),
+        (".databases" | "\\l", "") => Said::Sql(format!("{DATABASES};")),
+        // (`pondra.tables`: a materialized view says so, which `information_schema.tables` can't)
+        (".tables" | "\\d" | "\\dt", "") => Said::Sql("SELECT lake, schema, name, kind FROM pondra.tables ORDER BY 1, 2, 3;".into()),
+        ("\\d", table) => Said::Sql(format!("DESCRIBE {table};")),
+        (".save", target) => Said::Save(target.trim_matches(|c: char| c == '\'' || c == '"').to_string()),
+        (w, _) if w.starts_with(['.', '\\']) => Said::Unknown(line.to_string()),
+        _ => return None,
+    })
+}
+
+/// The comment at the end of `text` that no line has closed yet (`/* …`), empty if there is none: what its next lines hold is no
+/// command and no statement. (Dropped as a comment is, its other lines were read as SQL.)
+fn commented(text: &str) -> String {
+    let (more, mut from) = (format!("{text}\nx"), None); // (a word after it is code, unless the comment holds it too)
+    crate::text::stretches(&more, |s, r| from = (matches!(s, crate::text::Stretch::Comment) && r.end == more.len()).then_some(r.start));
+    from.map(|at| text[at..].to_string()).unwrap_or_default()
 }
 
 /// `.save <target>`: the lake held in memory moves to `target` (`ALTER DATABASE … SET LOCATION`), and the shell
@@ -263,3 +311,37 @@ pub(crate) fn stop(node: &mut Child) {
     let _ = node.wait();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_is_a_command_of_the_shell_s_or_sql() {
+        for line in [".quit", ".exit", "\\q", "exit", "quit;", "  EXIT ; "] {
+            assert_eq!(command(line), Some(Said::Leave), "{line}");
+        }
+        for line in ["help", "help;", ".help", "\\?", "\\h"] {
+            assert_eq!(command(line), Some(Said::Shown(HELP)), "{line}");
+        }
+        assert_eq!(command(".databases\n"), command("\\l"));
+        assert!(matches!(command(".tables;"), Some(Said::Sql(q)) if q.contains("pondra.tables") && q.ends_with(';')));
+        assert_eq!(command("\\d \"My orders\""), Some(Said::Sql("DESCRIBE \"My orders\";".into())));
+        assert_eq!(command(".save 'my lake'"), Some(Said::Save("my lake".into())));
+        assert_eq!(command(".save"), Some(Said::Save(String::new())), "`save` says what it needs");
+        assert_eq!(command(".schema orders"), Some(Said::Unknown(".schema orders".into())));
+        assert_eq!(command("\\dt orders"), Some(Said::Unknown("\\dt orders".into())));
+        assert_eq!(command("\\timing"), Some(Said::Unknown("\\timing".into())));
+        for line in ["SELECT 1;", "", "-- .quit", "help me", "quit smoking", "(SELECT 1)"] {
+            assert_eq!(command(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_comment_not_closed_yet_is_kept_for_its_next_line() {
+        assert_eq!(commented("SELECT 1; /* what this\n"), "/* what this\n");
+        assert_eq!(commented("/* one /* two */\n"), "/* one /* two */\n");
+        for text in ["", "SELECT 1;\n", "/* closed */\n", "-- a line's\n"] {
+            assert_eq!(commented(text), "", "{text}");
+        }
+    }
+}

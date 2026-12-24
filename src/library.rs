@@ -119,6 +119,9 @@ impl Opened {
     pub fn open(mut options: Options) -> anyhow::Result<Opened> {
         options.dir = crate::memory_lake::place(&options.dir); // (`:memory:`: a new lake in this process's memory)
         let memory = crate::memory_lake::in_memory(&options.dir).then(|| options.dir.clone());
+        if !options.dir.contains("://") {
+            crate::folders::make(&options.dir)?; // (one that can't be made is said now: the node would try to start for 15 s)
+        }
         // (the ports bound before the claim: a failed bind changes nothing, and needs no `release`)
         crate::node::Ports::bind(&mut options)?;
         claim()?;

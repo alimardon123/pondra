@@ -219,6 +219,13 @@ def child_reopen():
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def open_to_others(scratch):
+    """The lakes in `scratch` that other users of this machine could read, their catalogs and keys too: none should be. How
+    many lakes there are comes first, so a check of no lake doesn't pass."""
+    lakes = sorted(os.listdir(scratch))
+    return [len(lakes), *(f"{n} {os.stat(os.path.join(scratch, n)).st_mode & 0o777:o}" for n in lakes if os.name != "nt" and os.stat(os.path.join(scratch, n)).st_mode & 0o077)]
+
+
 def child_second():
     import warnings
     import pondra
@@ -241,6 +248,7 @@ def child_second():
         other.sql("CREATE TABLE o (id INT)")
         other.sql("INSERT INTO o VALUES (1)")
         other_rows = other.sql("SELECT count(*) AS n FROM o").rows()[0]["n"]
+        b.sql(f"ATTACH '{os.path.join(scratch, 'attached')}' AS attached")  # (and one a statement makes)
         memory = pondra.connect()  # (a second lake in memory: beside it too)
         memory_one = memory.sql("SELECT 1 AS one").rows()[0]["one"]
         beside = [getattr(other, "process", None) is not None, getattr(memory, "process", None) is not None]
@@ -255,7 +263,7 @@ def child_second():
             pondra.local(os.path.join(scratch, "third")).close()
         warned = sorted(str(w.message).split(" goes")[0].split()[-1] for w in caught if issubclass(w.category, DeprecationWarning))
         url = pondra.connect("http://127.0.0.1:9")  # (a URL: a connection, nothing started)
-        return {"shared": shared, "apart": apart, "left": left, "other_rows": other_rows, "memory_one": memory_one,
+        return {"open_to_others": open_to_others(scratch), "shared": shared, "apart": apart, "left": left, "other_rows": other_rows, "memory_one": memory_one,
                 "beside": beside, "again_here": again_here, "warned": warned, "url": [url.url, getattr(url, "_handle", None)]}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -268,10 +276,11 @@ def child_misspelt():
     try:
         message = refusal(lake, memory_gbb=2)
         refused = refusal(lake, settings={"default_table_format": "delta"})
+        address = [refusal(os.path.join(scratch, "localhost:8080")), os.listdir(scratch)]  # (no new lake in a folder of a server's name)
         db = pondra.connect(lake, settings={"default_file_format": "PARQUET", "application_name": "check's"})
         shown = [list(db.sql(f"SHOW {n}").rows()[0].values())[0] for n in ("default_file_format", "application_name")]
         db.close()
-        return {"message": message, "refused": refused, "shown": shown}
+        return {"message": message, "refused": refused, "address": address, "shown": shown}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -516,6 +525,7 @@ def judge_second(f):
         f"another lake and another memory lake while it is open: a node beside this process each {f['beside']}, answering"
     yield f["again_here"] == 2, f"its last connection closed, the lake connected again opens here: {f['again_here']} rows (2)"
     yield f["warned"] == ["pondra.local()", "pondra.open()"], f"local() and open() warn that they go at 1.0: {f['warned']}"
+    yield f["open_to_others"] == [4], f"each new lake's folder, opened here, beside or by ATTACH, is its user's alone: {f['open_to_others']} (4 lakes, none open to others)"
     yield f["url"] == ["http://127.0.0.1:9", None], f"a URL is a connection to a node, nothing started: {f['url']}"
 
 
@@ -524,6 +534,8 @@ def judge_misspelt(f):
     yield message is not None and "memory_gbb isn't a setting (did you mean memory_gb?)" in message, f"a misspelt setting: {message or 'accepted'}"
     refused = f["refused"]
     yield refused is not None and "WITH (publish = 'delta')" in refused, f"settings= with a value SET refuses: {refused or 'accepted'}"
+    said, made = f["address"]
+    yield said is not None and "restarted" not in said and "http://localhost:8080" in said and "localhost:8080" not in made, f"a server's address with no http:// is no new lake: {said or 'opened'}, {made} there"
     yield f["shown"] == ["parquet", "check's"], f"settings= SETs the session's, as it opens: SHOW gives {f['shown']}"
 
 
@@ -594,6 +606,8 @@ def judge_js_reopen(f):
     yield f["shared"] and f["same_count"] == 2 and f["left"] == 2, \
         f"the same lake again: one node ({f['shared']}), {f['same_count']} rows; closed, the other still answers: {f['left']} (2)"
     yield f["beside"] and f["other_one"] == 1, f"another lake while one is open: a node beside this process ({f['beside']}), answering"
+    yield len(f["lakes"]) == 3 and f["open_to_others"] == [], f"each new lake's folder ({f['lakes']}) is its user's alone: open to others {f['open_to_others']}"
+    yield f["address"] is not None and "restarted" not in f["address"] and "http://localhost:8080" in f["address"], f"a server's address with no http:// is no new lake: {f['address'] or 'opened'}"
     yield f["warned"] == ["pondra's open()"], f"open() warns that it goes at 1.0: {f['warned']}"
     misspelt, changed = f["misspelt"], f["changed"]
     # (the misspelt name holds "memory_gb" itself, so the nearest name is what is looked for, after "did you mean")

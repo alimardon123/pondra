@@ -170,7 +170,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    commands make one), a request without the program's key (`x-pondra-owner`), a token or a user's
    sign-in gets 401, "this node answers only the program that started it…". While no admin token is set,
    the key is also the `admin` user's password at the doors that take one. `pondra sql` with no token
-   sends the lake's own key for its nodes. A lake folder such a node finds empty is made 0700.
+   sends the lake's own key for its nodes. A new lake's folder is 0700 whichever form or statement makes it:
+   `folders::make` is the one maker, so a client never makes one itself, and it refuses a server's address
+   (`localhost:8080`) as a new lake's name. One a program made empty for such a node is made 0700 too.
    `harness.py owned`: "a request without the program's key: 401…", "its Postgres port takes the
    program's key as admin's password…", "the folder it made is its user's alone (0700)".
 379. **A lake served with tokens remembers it** (`users::mark_signed`, `signed`; `App::open`;

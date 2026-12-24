@@ -771,10 +771,8 @@ let turn = Promise.resolve();
  * or one beside it. */
 async function opening(db, lake, { python, port }, settings) {
   if (!lake.includes("://") && lake !== ":memory:") {
-    const { mkdirSync } = await import("node:fs");
     const { resolve } = await import("node:path");
-    mkdirSync(lake, { recursive: true });
-    lake = resolve(lake);
+    lake = resolve(lake); // (its node makes the folder, its user's alone)
   }
   db.lake = lake; // (where the lake is: a folder, a bucket's URL, or ":memory:")
   if (!(held && lake !== ":memory:" && held.lake === lake)) {
@@ -837,7 +835,6 @@ async function beside(db, dir, { port, flags = [], timeout = 120, python = true,
   const { join } = await import("node:path");
   const exe = await binary();
   port ??= await freePort();
-  if (!dir.includes("://") && dir !== ":memory:") fs.mkdirSync(dir, { recursive: true });
   const log = join(tmpdir(), `pondra-${port}.log`);
   const errors = fs.openSync(log, "a");
   const args = ["serve", "--dir", dir, "--addr", `127.0.0.1:${port}`, "--stop-with-stdin", ...(python ? ["--python", "auto"] : []), ...flags];
