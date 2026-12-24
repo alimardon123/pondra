@@ -1354,7 +1354,7 @@ pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, St
     }
     let conditions = checks.iter().map(|(n, c)| (n, c)).chain(row_rules);
     for (n, c) in conditions {
-        if let Some(e) = crate::rules::not_a_row_rule(c) {
+        if let Some(e) = crate::rules::not_a_row_rule(c, "check constraint") {
             return Err(e.context(format!("CONSTRAINT {n}")));
         }
         crate::rules::fit::breaking(crate::defaults::base(), &empty, c).with_context(|| format!("CONSTRAINT {n} CHECK ({c})"))?;

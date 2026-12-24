@@ -132,7 +132,7 @@ Not in the lake, on each node:
 catalog; nothing already written changes. Parquet files and log segments written before read
 the column as null (log rows are conformed to the current columns by name). Delta gets a new
 `metaData` action; the next Iceberg snapshot carries the new schema (columns mapped by name).
-`RENAME COLUMN`, `DROP COLUMN` and `ALTER COLUMN c TYPE` (a type only widens: a bigger integer,
+`RENAME COLUMN`, `DROP COLUMN` and `ALTER COLUMN c TYPE` (a type that widens: a bigger integer,
 REAL to DOUBLE, a DECIMAL with more digits) change the catalog alone too: no file is rewritten
 (*Columns renamed or dropped*, below).
 

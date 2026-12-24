@@ -1169,7 +1169,7 @@ pub(crate) fn ruled(table: &str, m: &mut TableMeta, rule: &Rule) -> Result<()> {
             m.set_not_null(&stored, true);
         }
         Rule::Check(name, cond) => {
-            if let Some(e) = crate::rules::not_a_row_rule(cond) {
+            if let Some(e) = crate::rules::not_a_row_rule(cond, "check constraint") {
                 return Err(e.context(format!("CONSTRAINT {name}")));
             }
             ensure!(!taken(table, m, name), name_taken(table, name, false));

@@ -104,10 +104,33 @@ mod dialect {
     #[test]
     fn the_fronts_generic_reads_every_text_as_generic_does() {
         let corpus = crate::passes::tests::corpus();
+        // (an ALTER with a USING, which GenericDialect refuses at that word: `an_alters_using_is_kept_as_it_is`)
+        let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
-            assert_eq!(Parser::parse_sql(&Generic, sql), generic(sql), "Generic reads otherwise: {sql}");
+            let want = generic(sql);
+            if !using(&want, sql) {
+                assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
+            }
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());
+    }
+
+    /// An ALTER COLUMN … TYPE's USING, an expression of Pondra's SQL, is read by the front's own parse with no hook asked, and
+    /// its text is read again, wherever it is asked for, as the same tree.
+    #[test]
+    fn an_alters_using_is_kept_as_it_is() {
+        for sql in [
+            "ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint USING (\"c\"::bigint)",
+            "ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2) USING CAST((c) AS numeric(10, 2))",
+            "ALTER TABLE t ALTER COLUMN type TYPE INT USING ((type))",
+            "ALTER TABLE t ALTER COLUMN c TYPE TEXT USING upper(a || - -b)",
+        ] {
+            let kept = crate::parsed::generic(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(crate::parsed::once(sql).as_ref(), Ok(&kept), "{sql}");
+            assert_eq!(parse(sql).1, Vec::<&str>::new(), "no hook: {sql}");
+            assert!(kept[0].to_string().contains(" USING "), "{sql}: {}", kept[0]);
+            assert!(crate::parsed::reads_back(&kept[0]), "its print reads as it: {sql}");
+        }
     }
 
     /// A list comprehension reads as the tree generic reads the text its old text pass wrote (`array_transform(…)`), so the
@@ -287,10 +310,6 @@ mod dialect {
             ("INSERT INTO s.t AS x (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = x.x + excluded.x WHERE X.x > 1 RETURNING x.*, id", "INSERT INTO s.t (id, x) SELECT y.id, 1 FROM y ON CONFLICT (id) DO UPDATE SET x = t.x + excluded.x WHERE t.x > 1 RETURNING t.*, id"),
             ("INSERT INTO \"T t\" AS x VALUES (1) RETURNING x.id", "INSERT INTO \"T t\" VALUES (1) RETURNING \"T t\".id"),
             ("INSERT INTO t AS x VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = x.id)", "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(u.n) FROM u WHERE u.id = t.id)"),
-            // (its USING on a change of type, where it is TYPE's own cast: Knex writes one each time)
-            ("ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint USING (\"c\"::bigint)", "ALTER TABLE \"t\" ALTER COLUMN \"c\" TYPE bigint"),
-            ("ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2) USING CAST((c) AS numeric(10, 2))", "ALTER TABLE t ALTER c SET DATA TYPE NUMERIC(10, 2)"),
-            ("ALTER TABLE t ALTER COLUMN type TYPE INT USING ((type))", "ALTER TABLE t ALTER COLUMN type TYPE INT"),
             // (two forms in one, and SQL Server's TOP beside a name)
             ("SELECT count(*) FILTER (x > 1) AS n FROM t TABLESAMPLE 10% LIMIT 50%", "SELECT count(*) FILTER (WHERE x > 1) AS n FROM t TABLESAMPLE 10 PERCENT LIMIT pondra_limit_percent(50)"),
             ("SELECT DISTINCT TOP (2) top.x FROM t AS top TABLESAMPLE 10%", "SELECT DISTINCT TOP (2) \"top\".x FROM t AS \"top\" TABLESAMPLE 10 PERCENT"),
@@ -320,7 +339,7 @@ mod dialect {
         // (an alias a subquery of the conflict's could mean otherwise, `excluded`, and none after AS, are left for generic to refuse)
         for sql in [
             "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(x.n) FROM u AS x)", "INSERT INTO t AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = (SELECT max(t.n) FROM t WHERE t.id = x.id)",
-            "INSERT INTO t AS excluded VALUES (1) ON CONFLICT (id) DO UPDATE SET n = excluded.n", "INSERT INTO t AS SELECT 1", "INSERT INTO t x VALUES (1)", "ALTER TABLE t ALTER COLUMN c TYPE INT USING length(c)",
+            "INSERT INTO t AS excluded VALUES (1) ON CONFLICT (id) DO UPDATE SET n = excluded.n", "INSERT INTO t AS SELECT 1", "INSERT INTO t x VALUES (1)", 
         ] {
             assert!(parse(sql).0.is_err(), "{sql}");
         }

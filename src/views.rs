@@ -1611,7 +1611,7 @@ async fn expectations(lake: &Lake, name: &str, source: &str, planned: &str, meta
             crate::rules::whole::Partials::plan(base, &empty.schema(), &w).with_context(what)?;
             continue;
         }
-        if let Some(err) = crate::rules::not_a_row_rule(&e.check) {
+        if let Some(err) = crate::rules::not_a_row_rule(&e.check, "check constraint") {
             return Err(err.context(format!("check {} of {name}", e.name)));
         }
         crate::rules::fit::breaking(crate::defaults::base(), &empty, &e.check).with_context(|| format!("check {} of {name}: CHECK ({})", e.name, e.check))?;

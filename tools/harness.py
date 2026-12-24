@@ -7598,7 +7598,7 @@ def columns():
     q("CREATE MATERIALIZED VIEW per_user AS SELECT user, count(*) AS n FROM clicks GROUP BY user")
     refused = {
         "a key column": _raises(lambda: q("ALTER TABLE users DROP COLUMN id")),
-        "narrowing": _raises(lambda: q("ALTER TABLE events ALTER COLUMN total TYPE INT")),
+        "narrowing to a text too short": _raises(lambda: q("ALTER TABLE events ALTER COLUMN total TYPE VARCHAR(1)")),
         "a column a view reads": _raises(lambda: q("ALTER TABLE clicks RENAME COLUMN user TO who")),
         "a partition column": (q("DROP MATERIALIZED VIEW per_user"), _raises(lambda: q("ALTER TABLE clicks DROP COLUMN ts")))[1],
         "a clash": _raises(lambda: q("ALTER TABLE events RENAME COLUMN user TO id")),
@@ -25984,10 +25984,13 @@ def filecols():
             d = open_check.duck(lake)
             renamed = lambda scan: [tuple(r) for r in d.execute(f"SELECT id, picture FROM {scan} ORDER BY id").fetchall()]
             info["renamed delta"], info["renamed iceberg"] = renamed(f"delta_scan('{lake}/data/pub')"), renamed(f"iceberg_scan('{open_check.iceberg_metadata(lake, 'pub')}')")
-            info["retyped"] = http_err("/sql", b"ALTER TABLE pub ALTER COLUMN picture TYPE TEXT")
+            texts = [(r["id"], r.get("p")) for r in q("SELECT id, picture::text AS p FROM pub ORDER BY id")]
+            q("ALTER TABLE pub ALTER COLUMN picture TYPE TEXT")  # (each FILE as its text, the rows written again and published so)
+            d = open_check.duck(lake)
+            info["retyped"] = [texts, [(r["id"], r.get("picture")) for r in q("SELECT id, picture FROM pub ORDER BY id")], renamed(f"iceberg_scan('{open_check.iceberg_metadata(lake, 'pub')}')")]
             return info["duckdb delta"] == want and info["duckdb iceberg"] == want and info["renamed delta"] == [w[:2] for w in want] == info["renamed iceberg"] \
-                and info["retyped"][1] == "42804" and "picture is file:" in info["retyped"][2]
-        check("published as Delta and Iceberg, DuckDB reads each FILE as its struct, through a column added and one renamed; its type doesn't change", published)
+                and info["retyped"] == [texts] * 3
+        check("published as Delta and Iceberg, DuckDB reads each FILE as its struct, through a column added and one renamed, and as its text once an ALTER makes it TEXT", published)
 
         def structs():
             import open_check
@@ -27815,9 +27818,16 @@ def uuids():
         return refused[1] == "42804" and "a column is a uuid only from when it is made" in refused[2] and still_text
 
     def alter_type():
-        """ALTER COLUMN … TYPE: text never becomes a uuid (42804); a uuid to UUID is no change; a uuid to TEXT is text from then
-        on (Postgres casts it so), and so is one CREATE OR ALTER declares VARCHAR."""
+        """ALTER COLUMN … TYPE: a text that is no uuid keeps its column text (22P02), and one whose texts all are becomes a uuid; a
+        uuid to UUID is no change; a uuid to TEXT is text from then on (Postgres casts it so), and so is one CREATE OR ALTER
+        declares VARCHAR."""
         to_uuid = err("ALTER TABLE u ALTER COLUMN name TYPE UUID")
+        good = fresh()
+        q("CREATE TABLE tu (v TEXT)")
+        q(f"INSERT INTO tu VALUES ('{good.upper()}')")
+        q("ALTER TABLE tu ALTER COLUMN v TYPE UUID")
+        with psycopg.connect(url, autocommit=True) as conn:
+            became = conn.execute("SELECT v FROM tu").fetchall() == [(uuid.UUID(good),)] and err("INSERT INTO tu VALUES ('nope')")[1] == "22P02"
         same = err("ALTER TABLE u ALTER COLUMN other TYPE UUID")[0]
         to_text = err("ALTER TABLE u ALTER COLUMN parent TYPE TEXT")[0]
         nope = err(f"INSERT INTO u (id, name, parent) VALUES ('{fresh()}', 'as-text', 'nope')")[0]
@@ -27827,9 +27837,9 @@ def uuids():
         declared = err("CREATE OR ALTER TABLE u (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name VARCHAR, parent VARCHAR, other VARCHAR)")[0]
         other = err(f"INSERT INTO u (id, name, other) VALUES ('{fresh()}', 'other-text', 'nope')")[0]
         shown = text_of(q("SHOW CREATE TABLE u"))
-        info["ALTER COLUMN name TYPE UUID (status, sqlstate); other TYPE UUID; parent TYPE TEXT; 'nope' into parent; "
-             "type codes of parent, other; CREATE OR ALTER other VARCHAR; 'nope' into other; SHOW CREATE"] = [to_uuid[:2], same, to_text, nope, codes, declared, other, shown]
-        return (to_uuid[1] == "42804" and same == to_text == nope == declared == other == 200 and codes == [25, 2950]
+        info["ALTER COLUMN name TYPE UUID (status, sqlstate); a column of uuids' texts became one; other TYPE UUID; parent TYPE TEXT; 'nope' into parent; "
+             "type codes of parent, other; CREATE OR ALTER other VARCHAR; 'nope' into other; SHOW CREATE"] = [to_uuid[:2], became, same, to_text, nope, codes, declared, other, shown]
+        return (to_uuid[1] == "22P02" and became and same == to_text == nope == declared == other == 200 and codes == [25, 2950]
                 and re.search(r'\bid"?\s+uuid\b', shown) and not re.search(r'\b(parent|other)"?\s+uuid\b', shown))
 
     try:
@@ -27861,7 +27871,7 @@ def uuids():
         check("ALTER TABLE ADD COLUMN other UUID: upper case refused, a canonical value taken and read back", add_column)
         check("RENAME COLUMN ref TO parent keeps it a uuid: 'nope' refused, psycopg returns uuid.UUID", rename_column)
         check("CREATE OR ALTER TABLE turning the VARCHAR name into UUID is refused 42804, and the column stays text", create_or_alter)
-        check("ALTER COLUMN … TYPE: VARCHAR to UUID refused 42804, UUID to UUID no change, UUID to TEXT is text from then on "
+        check("ALTER COLUMN … TYPE: VARCHAR to UUID refused 22P02 while a text is no uuid and taken once each is one, UUID to UUID no change, UUID to TEXT is text from then on "
               "(psycopg 25, 'nope' taken), as is CREATE OR ALTER's VARCHAR", alter_type)
         check("a table's uuid, json and jsonb columns go out in an Arrow answer named by their Arrow extension types (pondra.uuid, "
               "arrow.json, pondra.jsonb); a Parquet file of it with the names reads as the table's rows through Pondra, DuckDB and pyarrow", types_go_out)
@@ -28926,13 +28936,17 @@ def jsons():
         return bad[1] == "22P02" and got == (json.loads(GOOD["doc"]), 114) and kind == [("extra", "json", 114)]
 
     def alter_to_json():
-        """A text column can't become JSON in place (its rows were never checked): 42804, and the column stays text. Its own
+        """A text column becomes JSON once each of its texts is some: 22P02 while one isn't, and the column stays text. Its own
         table, so no view names j's columns (a view's refusal is a separate one)."""
         q("CREATE TABLE jt (id INT PRIMARY KEY, note TEXT)")
+        q("INSERT INTO jt (id, note) VALUES (1, 'not json, but text'), (2, '[1, 2]')")
         refused = err("ALTER TABLE jt ALTER COLUMN note TYPE JSON")
-        still = err("INSERT INTO jt (id, note) VALUES (1, 'not json, but text')")[0] == 200
-        info["ALTER COLUMN note TYPE JSON: (status, sqlstate, body); a text value that isn't JSON still taken"] = [refused, still]
-        return refused[1] == "42804" and still
+        still = err("INSERT INTO jt (id, note) VALUES (3, 'text still')")[0] == 200
+        q("DELETE FROM jt WHERE id <> 2")
+        taken, bad = err("ALTER TABLE jt ALTER COLUMN note TYPE JSON")[0], err("INSERT INTO jt (id, note) VALUES (4, 'not json')")[1]
+        got = first_typed("SELECT note FROM jt")
+        info["ALTER COLUMN note TYPE JSON: (status, sqlstate, body); a text value that isn't JSON still taken; taken without them, 'not json' then, the value read (type code)"] = [refused, still, taken, bad, got]
+        return refused[1] == "22P02" and still and taken == 200 and bad == "22P02" and got == ([1, 2], 114)
 
     # Postgres 16's JSON operators (pg_json.rs, round 35). Each expected answer was asked of Postgres 16 (json for the
     # paths, jsonb for containment and existence; `::text` makes them the text the port sends a text column). The same
@@ -29263,7 +29277,7 @@ def jsons():
         check("SQLAlchemy over HTTP (pondra+http): the same round trip; the identity's options read from their JSON text as a dict",
               lambda: sa_round_trip(sa.create_engine(f"pondra+http://127.0.0.1:{port}")))
         check("ALTER TABLE ADD COLUMN extra JSON is json (catalog); 'not json' is 22P02; a valid value is read back as a dict", add_column)
-        check("ALTER COLUMN note TYPE JSON on a text column is refused 42804; the column stays text", alter_to_json)
+        check("ALTER COLUMN note TYPE JSON on a text column is refused 22P02 while a text isn't JSON, the column staying text, and taken once each is", alter_to_json)
         check("setup: a table with a JSON and a TEXT column holding one document (row 1), NULLs (row 2), and a TEXT value that isn't JSON",
               operator_setup)
         check("#> and #>> over HTTP, on a JSON column and a TEXT column, with the path as '{b,0}' and as ARRAY['b','0'], and the other "

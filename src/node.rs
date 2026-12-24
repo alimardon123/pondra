@@ -6568,6 +6568,248 @@ mod tests {
         .await
     }
 
+    /// `ALTER TABLE … ALTER COLUMN … TYPE … USING` whose rows are written again (`replace::retyped`): the table made again with
+    /// its values; a bad value, a USING Postgres refuses or a DEFAULT that doesn't hold leaves the rows and the type as they were;
+    /// and an ALTER sent again under its job is answered as a duplicate, not run twice.
+    #[test]
+    fn a_column_retyped_with_its_rows_written_again() {
+        on_a_deep_stack(retyped_steps)
+    }
+
+    async fn retyped_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let sent = |sql: &str, job: Option<&str>| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), job.map(str::to_string), &node);
+            let run = |sql: &'static str| {
+                let sent = sent(sql, None);
+                async move { sent.await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let refused = |sql: &'static str| {
+                let sent = sent(sql, None);
+                async move {
+                    let e = sent.await.err().unwrap_or_else(|| panic!("{sql}: taken"));
+                    (crate::codes::of(&e), format!("{e:#}"))
+                }
+            };
+            let read = |sql: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            let entry = |table: &'static str| {
+                let lake = app.lake.clone();
+                async move { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap() }
+            };
+
+            run("CREATE TABLE r (id BIGINT PRIMARY KEY, v TEXT)").await;
+            run("INSERT INTO r VALUES (1, '1'), (2, '2')").await;
+            run("ALTER TABLE r ALTER COLUMN v TYPE INT USING v::int").await;
+            assert_eq!(read("SELECT id, v + 1 FROM r ORDER BY id").await, "1 2\n2 3", "the values as the new type");
+            run("ALTER TABLE r ALTER COLUMN v TYPE TEXT").await;
+            run("ALTER TABLE r ALTER COLUMN v TYPE INT").await;
+            assert_eq!(read("SELECT id, v + 1 FROM r ORDER BY id").await, "1 2\n2 3", "and with no USING, cast");
+
+            run("CREATE TABLE b (v TEXT)").await;
+            run("INSERT INTO b VALUES ('x')").await;
+            let (code, said) = refused("ALTER TABLE b ALTER COLUMN v TYPE INT USING v::int").await;
+            assert_eq!(code, "22P02", "{said}");
+            assert_eq!(read("SELECT v FROM b").await, "x", "the row and its type, as they were");
+
+            run("CREATE TABLE d (id BIGINT, a TEXT DEFAULT 'five')").await;
+            let (code, said) = refused("ALTER TABLE d ALTER COLUMN a TYPE INT USING a::int").await;
+            assert_eq!(code, "42804", "{said}");
+            assert!(said.contains("DROP DEFAULT first"), "{said}");
+
+            let (code, _) = refused("ALTER TABLE r ALTER COLUMN v TYPE INT USING sum(id)").await;
+            assert_eq!(code, "42803", "an aggregate isn't a USING's");
+
+            // (the same statement under one job twice: the second is answered as a duplicate, and the rows are written once)
+            let once = sent("ALTER TABLE r ALTER COLUMN v TYPE TEXT USING v::TEXT", Some("retype-1")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(once["table"], "r");
+            let again = sent("ALTER TABLE r ALTER COLUMN v TYPE TEXT USING v::TEXT", Some("retype-1")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(again["duplicate"], true);
+            assert_eq!(read("SELECT id, v FROM r ORDER BY id").await, "1 1\n2 2");
+
+            // (the type of a column by its stored name, as a fresh table of the type says it: the same string)
+            let dtype = |t: &'static str, c: &'static str| {
+                let lake = app.lake.clone();
+                async move {
+                    let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(t)).await.unwrap().unwrap();
+                    let stored = m.stored(c).unwrap().to_string();
+                    m.col(&stored).unwrap().dtype.to_string()
+                }
+            };
+            run("CREATE TABLE tt (v TEXT)").await;
+            run("CREATE TABLE tb (n BIGINT)").await;
+
+            // A widening changes the entry alone: the table's files, its making and its feed stay. A rewrite makes it anew, and
+            // the table as it was before is still read by its version (`AT (VERSION => …)`), in its old type.
+            run("CREATE TABLE w (id BIGINT, n INT)").await;
+            run("INSERT INTO w VALUES (1, 10), (2, 20)").await;
+            app.tier_all(0).await.unwrap();
+            let before = entry("w").await;
+            assert!(!before.files.is_empty(), "its rows are in files");
+            let paths = |m: &crate::store::TableMeta| m.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+            let feed_before = feed_by(&app, "w").await;
+            run("ALTER TABLE w ALTER COLUMN n TYPE BIGINT USING n::bigint").await;
+            let widened = entry("w").await;
+            assert_eq!(paths(&widened), paths(&before), "a widening writes no file again");
+            assert_eq!(widened.made, before.made, "the table it was");
+            assert_eq!(feed_by(&app, "w").await, feed_before, "and the feed tells of no change");
+            assert_eq!(dtype("w", "n").await, dtype("tb", "n").await, "BIGINT now");
+            let was_at = app.lake.visible(); // (the version before the rewrite below)
+            run("ALTER TABLE w ALTER COLUMN n TYPE TEXT").await;
+            assert_ne!(entry("w").await.made, widened.made, "a rewrite makes the table anew");
+            assert_eq!(dtype("w", "n").await, dtype("tt", "v").await, "TEXT now");
+            assert_eq!(read("SELECT id, n FROM w ORDER BY id").await, "1 10\n2 20", "its values as TEXT");
+            assert_eq!(run_sql(&app, &node, &format!("SELECT id, n + 1 FROM w AT (VERSION => {was_at}) ORDER BY id")).await.unwrap(), "1 11\n2 21", "as it was before, read");
+
+            // A rewrite copies its rows as `add_key`'s copy does (`replace::copy_rows`): each row's `_row_id` and `_updated_at` are
+            // read the same way after either, and the feed of the two tables is the same. (`_changed_by` is the feed's column.)
+            run("CREATE TABLE ka (id BIGINT, n INT)").await;
+            run("INSERT INTO ka VALUES (1, 10), (2, 20)").await;
+            run("CREATE TABLE rb (id BIGINT, n INT)").await;
+            run("INSERT INTO rb VALUES (1, 10), (2, 20)").await;
+            let sys = |t: &'static str| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &format!("SELECT id, _row_id, _updated_at IS NULL FROM {t} ORDER BY id")).await.unwrap() }
+            };
+            let (ka_before, rb_before) = (sys("ka").await, sys("rb").await);
+            run("ALTER TABLE ka ADD PRIMARY KEY (id)").await;
+            run("ALTER TABLE rb ALTER COLUMN n TYPE TEXT").await;
+            let (ka_after, rb_after) = (sys("ka").await, sys("rb").await);
+            assert_eq!(rb_after.lines().count(), 2, "both rows");
+            // (each row as `id`, whether its `_row_id` is the one it had, and whether its `_updated_at` is NULL)
+            let shape = |before: &str, after: &str| -> String {
+                before
+                    .lines()
+                    .zip(after.lines())
+                    .map(|(b, a)| {
+                        let (b, a): (Vec<&str>, Vec<&str>) = (b.split(' ').collect(), a.split(' ').collect());
+                        format!("{} {} {}", a[0], if a[1] == b[1] { "kept" } else { "new" }, a[2])
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(shape(&rb_before, &rb_after), shape(&ka_before, &ka_after), "a rewrite reads its rows as ADD PRIMARY KEY's copy leaves them");
+            assert_eq!(feed_by(&app, "rb").await, feed_by(&app, "ka").await, "and its feed as ADD PRIMARY KEY's");
+
+            // A published table: its Iceberg table is the same after a column's type changes, its metadata has one schema, with the
+            // new type and no snapshot from before, and each Parquet file names a column by the field id the metadata gives it.
+            run("CREATE TABLE pub (a BIGINT, b BIGINT, c INT) WITH (publish = 'iceberg')").await;
+            run("INSERT INTO pub VALUES (1, 2, 3), (2, 4, 6)").await;
+            run("ALTER TABLE pub DROP COLUMN b").await;
+            run("INSERT INTO pub (a, c) VALUES (3, 9)").await;
+            let publish = |app: &crate::app::App| {
+                let app = app.clone();
+                async move {
+                    app.tier_all(0).await.unwrap();
+                    crate::outside::publish_all(&app.lake).await.unwrap();
+                }
+            };
+            // (the table's entry and its latest Iceberg metadata, as `outside` writes them)
+            let metadata = |app: &crate::app::App| {
+                let lake = app.lake.clone();
+                async move {
+                    let m = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("pub")).await.unwrap().unwrap();
+                    let dir = format!("data/{}/metadata", m.folder("pub"));
+                    let v = String::from_utf8(lake.object(&format!("{dir}/version-hint.text")).await.unwrap().to_vec()).unwrap();
+                    let body = lake.object(&format!("{dir}/v{}.metadata.json", v.trim())).await.unwrap();
+                    (m, serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+                }
+            };
+            publish(&app).await;
+            let (_, before) = metadata(&app).await;
+            let was_snapshot = before["current-snapshot-id"].clone();
+            run("ALTER TABLE pub ALTER COLUMN c TYPE TEXT").await;
+            publish(&app).await;
+            let (pm, after) = metadata(&app).await;
+            assert_eq!(after["table-uuid"], before["table-uuid"], "the same Iceberg table");
+            assert_eq!(after["schemas"].as_array().unwrap().len(), 1, "one schema");
+            let fields = after["schemas"][0]["fields"].as_array().unwrap().clone();
+            let id_of = |name: &str| fields.iter().find(|f| f["name"] == name).map(|f| f["id"].as_i64().unwrap());
+            assert_eq!(fields.iter().find(|f| f["name"] == "c").unwrap()["type"], "string", "the new type");
+            assert!(after["snapshots"].as_array().unwrap().iter().all(|s| s["snapshot-id"] != was_snapshot), "no snapshot from before");
+            assert_eq!((id_of("a"), id_of("c")), (Some(1), Some(2)), "numbered as a table made anew, as CREATE OR REPLACE's is: no file from before is in it");
+            let (mut checked, mut files) = (0, 0);
+            for f in &pm.files {
+                files += 1;
+                let bytes = app.lake.object(&f.path).await.unwrap();
+                let reader = datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+                for field in reader.schema().fields() {
+                    if let Some(want) = id_of(field.name().as_str()) {
+                        assert_eq!(pondra_catalog::scan::field_id(field), Some(want), "{}: {}", f.path, field.name());
+                        checked += 1;
+                    }
+                }
+            }
+            assert!(files > 0 && checked >= files, "each file names its columns, {checked} in {files} files");
+
+            // A bad value in a later set of the copy: the table is 20 MB, past REWRITE_SET, so the last set holds the bad row. The
+            // ALTER is refused, the table is as it was with its old type, and no staged table is left.
+            run("CREATE TABLE big (id BIGINT, v TEXT)").await;
+            run("INSERT INTO big SELECT value, repeat('0', 1000000) FROM range(1, 21)").await;
+            run("UPDATE big SET v = '1' || repeat('0', 999999) WHERE id = 20").await;
+            let big = entry("big").await;
+            let (code, said) = refused("ALTER TABLE big ALTER COLUMN v TYPE INT USING v::int").await;
+            assert!(code == "22P02" || code == "22003", "{code}: {said}");
+            assert_eq!(entry("big").await.marks, big.marks, "the table it was");
+            assert_eq!(dtype("big", "v").await, dtype("tt", "v").await, "its old type");
+            assert!(!crate::sys::staged_any("big"), "no staged table is left");
+            assert_eq!(read("SELECT count(*) FROM big").await, "20", "all of its rows");
+            assert_eq!(read("SELECT length(v) FROM big WHERE id = 20").await, "1000000", "and the bad one, as it was");
+
+            // A row that lands while the copy runs, shaped by the old type: the replace is refused (40001) and the row is there as it
+            // was written; the ALTER sent again writes every row in the new type.
+            run("CREATE TABLE q (id BIGINT, v TEXT)").await;
+            run("INSERT INTO q VALUES (1, '1')").await;
+            let during = {
+                let (on, by) = (app.clone(), node.clone());
+                move |s: crate::write::Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+                    let (on, by) = (on.clone(), by.clone());
+                    Box::pin(async move {
+                        if matches!(&s, crate::write::Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::ReplaceTable { .. }])) {
+                            run_sql(&on, &by, "INSERT INTO q VALUES (2, '2')").await?;
+                        }
+                        crate::write::on_node(&on, s, None, &by).await
+                    })
+                }
+            };
+            let crate::write::Stmt::Retype(table, r) = crate::write::parse("ALTER TABLE q ALTER COLUMN v TYPE INT USING v::int").unwrap() else {
+                panic!("an ALTER that writes its rows again");
+            };
+            let job = crate::replace::run_of("retype-during");
+            let mut armed = |_: &str| {};
+            let out = crate::replace::retyped(&during, &app, &table, &r, &job, &mut armed, &node).await;
+            assert_eq!(crate::codes::of(&out.expect_err("a row came while it was copied")), "40001");
+            assert_eq!(read("SELECT id, v FROM q ORDER BY id").await, "1 1\n2 2", "the row that came is there, as it was written");
+            assert_eq!(dtype("q", "v").await, dtype("tt", "v").await, "and the type is still the old one");
+            assert!(!crate::sys::staged_any("q"), "no staged table is left");
+            run("ALTER TABLE q ALTER COLUMN v TYPE INT USING v::int").await;
+            assert_eq!(read("SELECT id, v + 1 FROM q ORDER BY id").await, "1 2\n2 3", "sent again, every row in the new type");
+
+            // In a transaction a widening is the transaction's own, gone with its ROLLBACK and there after its COMMIT, and an ALTER that
+            // writes the rows again runs at once with the notice ADD PRIMARY KEY gives.
+            run("CREATE TABLE x (id BIGINT, n INT)").await;
+            run("INSERT INTO x VALUES (1, 10)").await;
+            let was = dtype("x", "n").await;
+            for (end, now) in [("ROLLBACK", was), ("COMMIT", dtype("tb", "n").await)] {
+                let (out, _) = crate::routines::with_notices(run_sql(&app, &node, &format!("BEGIN; ALTER TABLE x ALTER COLUMN n TYPE BIGINT USING n::bigint; {end}"))).await;
+                out.unwrap_or_else(|e| panic!("{e:#}"));
+                assert_eq!(dtype("x", "n").await, now, "the widening after {end}");
+            }
+            let (out, heard) = crate::routines::with_notices(run_sql(&app, &node, "BEGIN; ALTER TABLE x ALTER COLUMN n TYPE TEXT; ROLLBACK")).await;
+            out.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(dtype("x", "n").await, dtype("tt", "v").await, "and the rewrite is kept too");
+            let said = crate::rules::txn::ran_at_once("ALTER TABLE");
+            assert!(heard.iter().any(|n| n.text == said), "{:?}", heard.iter().map(|n| n.text.clone()).collect::<Vec<_>>());
+
+            assert!(entry("r").await.key.iter().any(|k| k == "id"), "still keyed by id");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `ALTER TABLE … ADD COLUMN` with a value for the rows there (ADR-090). A table with no rows takes the column in its entry
     /// alone: the table it was. One with rows is made again with them: a constant or `now()` is one value for all of them, a
     /// `random()` one each, a sequence counts them in the order they were written; it keeps its key, its layout, its rules and
@@ -6998,6 +7240,7 @@ mod tests {
                 let out = match &stmt {
                     Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&refusing, &app, table, (key, named), &first, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&refusing, &app, table, f, identity.as_ref(), *if_not_exists, &first, &mut armed, &node)).await,
+                    Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&refusing, &app, table, r, &first, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
                 };
                 let e = out.expect_err("refused once its rows were copied");
@@ -7046,6 +7289,7 @@ mod tests {
                 let out = match &crate::write::parse(sql).unwrap() {
                     Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&run, &app, table, (key, named), &job, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, &app, table, f, identity.as_ref(), *if_not_exists, &job, &mut armed, &node)).await,
+                    Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, &app, table, r, &job, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
                 };
                 let e = out.expect_err("another table is there now");
