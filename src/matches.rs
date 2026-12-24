@@ -13,7 +13,7 @@ use crate::codes::coded;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, StructArray};
 use datafusion::arrow::compute::{cast, concat_batches, filter_record_batch, interleave_record_batch};
-use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::ScalarValue;
 use datafusion::dataframe::DataFrame;
@@ -142,14 +142,14 @@ struct Marker {
 
 /// The keys of a run, each once: a row's key is its index in `all`. Rows are looked up by their PARTITION BY columns' row
 /// encoding; `by_key` finds the id of a key given by value (due keys, markers).
-struct Keys { part: Vec<(String, DataType)>, conv: Option<RowConverter>, by_row: HashMap<Box<[u8]>, u32>, by_key: HashMap<Key, u32>, all: Vec<Key> }
+struct Keys { part: Vec<FieldRef>, conv: Option<RowConverter>, by_row: HashMap<Box<[u8]>, u32>, by_key: HashMap<Key, u32>, all: Vec<Key> }
 
 impl Keys {
     /// The keys of a run over the PARTITION BY columns `part` (none: the one key of the view, id 0).
-    fn new(part: &[(String, DataType)]) -> Result<Keys> {
+    fn new(part: &[FieldRef]) -> Result<Keys> {
         let conv = match part.is_empty() {
             true => None,
-            false => Some(RowConverter::new(part.iter().map(|(_, t)| SortField::new(t.clone())).collect())?),
+            false => Some(RowConverter::new(part.iter().map(|f| SortField::new(f.data_type().clone())).collect())?),
         };
         let mut keys = Keys { part: part.to_vec(), conv, by_row: HashMap::new(), by_key: HashMap::new(), all: vec![] };
         if part.is_empty() {
@@ -325,9 +325,11 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
     let held_meta: Arc<TableMeta> = Arc::new(table_meta(lake, &held_name).await?);
     let resume_meta: Arc<TableMeta> = Arc::new(table_meta(lake, &resume_name).await?);
     let view_meta = table_meta(lake, view).await?;
-    let time_type = dtype(&column_type(&src, &m.time)?)?;
-    let cols: Vec<(String, DataType)> = src.columns().map(|(c, t)| Ok((c.to_string(), dtype(t)?))).collect::<Result<_>>()?;
-    let part: Vec<(String, DataType)> = m.part.iter().map(|p| Ok((p.clone(), dtype(&column_type(&src, p)?)?))).collect::<Result<_>>()?;
+    let of_source = src.typed_schema()?; // (a jsonb column marked as one: the pattern's comparisons, and one partition for 1 and 1.0)
+    let cols: &[FieldRef] = of_source.fields();
+    let column = |c: &String| of_source.field_with_name(c).with_context(|| format!("no column {c}"));
+    let time_type = column(&m.time)?.data_type().clone();
+    let part: Vec<FieldRef> = m.part.iter().map(|p| Ok(Arc::new(column(p)?.clone()))).collect::<Result<_>>()?;
     let t = ident(m.time.as_str());
 
     // The dues: each key's live thread's due time, from the whole of `$resume`, once (a leader's first run).
@@ -364,7 +366,7 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
         false => 0,
     };
 
-    let s_schema: SchemaRef = Arc::new(Schema::new(fields_of(&cols).chain([Field::new(ROW_ID, DataType::Int64, true)]).collect::<Vec<_>>()));
+    let s_schema: SchemaRef = Arc::new(Schema::new(fields_of(cols).chain([Field::new(ROW_ID, DataType::Int64, true)]).collect::<Vec<_>>()));
     let s_list: Vec<RecordBatch> = s_batches.iter().filter(|b| b.num_rows() > 0).map(|b| crate::query::conform(b, &s_schema)).collect::<Result<_>>()?;
     let n_s: usize = s_list.iter().map(|b| b.num_rows()).sum();
 
@@ -395,7 +397,7 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
     let touched = keys_batch(&keys.all, &part)?;
     let only = (!part.is_empty()).then_some(&touched);
     let resume = resume_map(&read_state(lake, &resume_name, at, only).await?, &part)?;
-    let held_all = rows_as(&held_schema_of(&cols), &read_state(lake, &held_name, at, only).await?)?;
+    let held_all = rows_as(&held_schema_of(cols), &read_state(lake, &held_name, at, only).await?)?;
     let held_kid = keys.ids(&held_all)?;
     let held_ids = ints(&held_all, "__mr_row")?;
 
@@ -413,9 +415,9 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
     }
     times_in.extend(micros_of(&held_all, &m.time)?);
     let counts: Vec<(i64, i64)> = keys.all.iter().map(|k| resume.get(k).map_or((0, 0), |r| (r.0, r.1))).collect();
-    let in_schema = input_schema(&cols, &time_type);
+    let in_schema = input_schema(cols, &time_type);
     let parts: Vec<&RecordBatch> = s_list.iter().chain([&held_all]).collect();
-    let input = input_of(&in_schema, &cols, &parts, &ids_in, &kid_in, &counts, &stamp(&time_type, w)?)?;
+    let input = input_of(&in_schema, cols, &parts, &ids_in, &kid_in, &counts, &stamp(&time_type, w)?)?;
 
     // The matcher in open mode: the matches, and the markers that say what stays held.
     let ictx = over_ctx(lake, &v.source, in_schema.clone(), input.clone(), &m.inner, &crate::auth::Principal::node().scope).await?;
@@ -467,8 +469,8 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
         }
     }
     let (new_at, gone_at) = delta(&kid_in, &times_in, &ids_in, n_s, &keep);
-    let new_held = held_rows_of(&pick(&input, &in_schema, &new_at)?, &cols)?;
-    let gone_held = held_rows_of(&pick(&input, &in_schema, &gone_at)?, &cols)?;
+    let new_held = held_rows_of(&pick(&input, &in_schema, &new_at)?, cols)?;
+    let gone_held = held_rows_of(&pick(&input, &in_schema, &gone_at)?, cols)?;
     let resume_out = resume_batch(&markers, &part, &resume_meta)?;
     let (wv, w0v) = (w as u64, w0);
     let view_meta = Arc::new(view_meta);
@@ -654,13 +656,11 @@ fn column_type(src: &TableMeta, column: &str) -> Result<String> {
     src.columns().find(|(c, _)| *c == column).map(|(_, t)| t.to_string()).with_context(|| format!("no column {column}"))
 }
 
-fn dtype(t: &str) -> Result<DataType> { crate::answer::dtype(t) }
-
 /// Fields for `cols`, nullable.
-fn fields_of(cols: &[(String, DataType)]) -> impl Iterator<Item = Field> + '_ { cols.iter().map(|(c, t)| Field::new(c, t.clone(), true)) }
+fn fields_of(cols: &[FieldRef]) -> impl Iterator<Item = Field> + '_ { cols.iter().map(|f| f.as_ref().clone().with_nullable(true)) }
 
 /// A held row's schema: the source's columns, and `__mr_row`, the source row's id.
-fn held_schema_of(cols: &[(String, DataType)]) -> SchemaRef { Arc::new(Schema::new(fields_of(cols).chain([Field::new("__mr_row", DataType::Int64, true)]).collect::<Vec<_>>())) }
+fn held_schema_of(cols: &[FieldRef]) -> SchemaRef { Arc::new(Schema::new(fields_of(cols).chain([Field::new("__mr_row", DataType::Int64, true)]).collect::<Vec<_>>())) }
 
 /// The rows of a state table, as it is at `at` (a keyed table's versions merged, its delete markers left out): all of
 /// them, or with `keys`, only the rows of those keys.
@@ -678,7 +678,9 @@ async fn read_state(lake: &Lake, name: &str, at: u64, keys: Option<&RecordBatch>
 
 /// The rows of `__state` (registered in `ctx`) whose key is one of `keys`'s rows: a NULL key finds its NULL rows.
 async fn of_keys(ctx: &SessionContext, keys: &RecordBatch) -> Result<Vec<RecordBatch>> {
-    let on: Vec<String> = keys.schema().fields().iter().map(|f| { let c = crate::text::quoted(f.name()); format!("k.{c} IS NOT DISTINCT FROM s.{c}") }).collect();
+    // (the state keeps a jsonb as the text its row had, `1.0`; a key has the spelling its equals share, `1`)
+    let state = |f: &Field, c: &str| if crate::jsonb_order::is(f) { format!("pondra_is_jsonb(s.{c})") } else { format!("s.{c}") };
+    let on: Vec<String> = keys.schema().fields().iter().map(|f| { let c = crate::text::quoted(f.name()); format!("k.{c} IS NOT DISTINCT FROM {}", state(f, &c)) }).collect();
     ctx.register_table("__keys", Arc::new(MemTable::try_new(keys.schema(), vec![vec![keys.clone()]])?))?;
     let text = format!("SELECT s.* FROM __keys k RIGHT SEMI JOIN __state s ON {}", on.join(" AND "));
     Ok(crate::engine::sql(ctx, &text).await?.collect().await?)
@@ -715,16 +717,17 @@ fn flush_parts(parts: Vec<Append>, table: &str, meta: &TableMeta, producer: &str
 }
 
 /// A key of each row of `b`: its PARTITION BY columns as SQL compares them (`[true]` with no PARTITION BY).
-fn keys_of(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<Key>> {
+fn keys_of(b: &RecordBatch, part: &[FieldRef]) -> Result<Vec<Key>> {
     let cols = part_cols(b, part)?;
     (0..b.num_rows()).map(|i| key_at(&cols, i)).collect()
 }
 
 /// The PARTITION BY columns of `b`, cast to their types as keys compare them, -0.0 as 0.0: one partition, as the query
-/// makes them (`order_keys::one_spelling`).
-fn part_cols(b: &RecordBatch, part: &[(String, DataType)]) -> Result<Vec<ArrayRef>> {
-    part.iter().map(|(c, t)| Ok(crate::order_keys::one_spelling(&cast(b.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?)?)).collect()
-}
+/// makes them (`sql_order::one_spelling`: a jsonb's 1.0 as 1).
+fn part_cols(b: &RecordBatch, part: &[FieldRef]) -> Result<Vec<ArrayRef>> { part.iter().map(|f| Ok(crate::sql_order::one_spelling(f, &column_of(b, f)?)?)).collect() }
+
+/// `b`'s column of `f`'s name, in its type.
+fn column_of(b: &RecordBatch, f: &Field) -> Result<ArrayRef> { Ok(cast(b.column_by_name(f.name()).with_context(|| format!("no column {}", f.name()))?, f.data_type())?) }
 
 fn key_at(cols: &[ArrayRef], row: usize) -> Result<Key> {
     match cols.is_empty() {
@@ -746,7 +749,7 @@ fn micros_of(b: &RecordBatch, time: &str) -> Result<Vec<i64>> {
 }
 
 /// The resume rows read, by key.
-fn resume_map(rows: &[RecordBatch], part: &[(String, DataType)]) -> Result<Resume> {
+fn resume_map(rows: &[RecordBatch], part: &[FieldRef]) -> Result<Resume> {
     let mut out = HashMap::new();
     for b in rows {
         let keys = keys_of(b, part)?;
@@ -762,7 +765,7 @@ fn resume_map(rows: &[RecordBatch], part: &[(String, DataType)]) -> Result<Resum
 }
 
 /// The markers of the matcher's rows, by key (each key's last row carries one).
-fn markers_of(batches: &[RecordBatch], part: &[(String, DataType)]) -> Result<Vec<(Key, Marker)>> {
+fn markers_of(batches: &[RecordBatch], part: &[FieldRef]) -> Result<Vec<(Key, Marker)>> {
     let mut out = vec![];
     for b in batches {
         let keys = keys_of(b, part)?;
@@ -779,7 +782,7 @@ fn markers_of(batches: &[RecordBatch], part: &[(String, DataType)]) -> Result<Ve
 
 /// The run's input's schema: the source's columns, `_row_id`, the key's `__mr_ok` (look-back rows) and `__mr_om` (matches),
 /// and `__mr_w` (W, as the time column is typed).
-fn input_schema(cols: &[(String, DataType)], time: &DataType) -> SchemaRef {
+fn input_schema(cols: &[FieldRef], time: &DataType) -> SchemaRef {
     let mut fields: Vec<Field> = fields_of(cols).collect();
     fields.extend([Field::new(ROW_ID, DataType::Int64, true), Field::new("__mr_ok", DataType::Int64, true), Field::new("__mr_om", DataType::Int64, true), Field::new("__mr_w", time.clone(), true)]);
     Arc::new(Schema::new(fields))
@@ -788,7 +791,7 @@ fn input_schema(cols: &[(String, DataType)], time: &DataType) -> SchemaRef {
 /// The run's input, in parts: S's rows, then the held rows of K (`parts`, one batch each), with their ids (`ids`, over all
 /// the parts), each row with its key's counts (`counts`: `k` and `m`, one per key id, read through `kid`) and W.
 #[allow(clippy::too_many_arguments)]
-fn input_of(schema: &SchemaRef, cols: &[(String, DataType)], parts: &[&RecordBatch], ids: &[i64], kid: &[u32], counts: &[(i64, i64)], w: &ScalarValue) -> Result<Vec<RecordBatch>> {
+fn input_of(schema: &SchemaRef, cols: &[FieldRef], parts: &[&RecordBatch], ids: &[i64], kid: &[u32], counts: &[(i64, i64)], w: &ScalarValue) -> Result<Vec<RecordBatch>> {
     let mut out = vec![];
     let mut at = 0;
     for rows in parts {
@@ -821,8 +824,8 @@ fn pick(parts: &[RecordBatch], schema: &SchemaRef, at: &[usize]) -> Result<Recor
 }
 
 /// Some rows as the input's: their columns by name, with their row ids, their counts and W.
-fn input_part(schema: &SchemaRef, cols: &[(String, DataType)], rows: &RecordBatch, ids: &[i64], ok: &[i64], om: &[i64], w: &ScalarValue) -> Result<RecordBatch> {
-    let mut out: Vec<ArrayRef> = cols.iter().map(|(c, t)| Ok(cast(rows.column_by_name(c).with_context(|| format!("no column {c}"))?, t)?)).collect::<Result<_>>()?;
+fn input_part(schema: &SchemaRef, cols: &[FieldRef], rows: &RecordBatch, ids: &[i64], ok: &[i64], om: &[i64], w: &ScalarValue) -> Result<RecordBatch> {
+    let mut out: Vec<ArrayRef> = cols.iter().map(|f| column_of(rows, f)).collect::<Result<_>>()?;
     out.push(Arc::new(Int64Array::from(ids.to_vec())));
     out.push(Arc::new(Int64Array::from(ok.to_vec())));
     out.push(Arc::new(Int64Array::from(om.to_vec())));
@@ -832,8 +835,8 @@ fn input_part(schema: &SchemaRef, cols: &[(String, DataType)], rows: &RecordBatc
 
 /// Input rows as held rows to write: the source's columns, the source row's id as `__mr_row`, and `_deleted` (false: a
 /// keyed table's change marks the rows that go).
-fn held_rows_of(b: &RecordBatch, cols: &[(String, DataType)]) -> Result<RecordBatch> {
-    let mut arrays: Vec<ArrayRef> = cols.iter().map(|(c, _)| Ok(b.column_by_name(c).with_context(|| format!("no column {c}"))?.clone())).collect::<Result<_>>()?;
+fn held_rows_of(b: &RecordBatch, cols: &[FieldRef]) -> Result<RecordBatch> {
+    let mut arrays: Vec<ArrayRef> = cols.iter().map(|f| column_of(b, f)).collect::<Result<_>>()?;
     arrays.push(Arc::new(Int64Array::from(ints(b, ROW_ID)?)));
     arrays.push(Arc::new(BooleanArray::from(vec![false; b.num_rows()])));
     let mut fields: Vec<Field> = held_schema_of(cols).fields().iter().map(|f| f.as_ref().clone()).collect();
@@ -843,7 +846,7 @@ fn held_rows_of(b: &RecordBatch, cols: &[(String, DataType)]) -> Result<RecordBa
 
 /// The key columns of `keys`, one row per key: `part`'s columns, or with no PARTITION BY one `__mr_all` column (the key is
 /// `[true]`). No keys: an empty batch of the same columns.
-fn keys_batch(keys: &[Key], part: &[(String, DataType)]) -> Result<RecordBatch> {
+fn keys_batch(keys: &[Key], part: &[FieldRef]) -> Result<RecordBatch> {
     let fields: Vec<Field> = match part.is_empty() {
         true => vec![Field::new("__mr_all", DataType::Boolean, true)],
         false => fields_of(part).collect(),
@@ -857,7 +860,7 @@ fn keys_batch(keys: &[Key], part: &[(String, DataType)]) -> Result<RecordBatch> 
 }
 
 /// `$resume`'s rows for the keys with a marker: the key's columns, `k`, `m` (the marker's `next_m`) and `due`.
-fn resume_batch(markers: &[(Key, Marker)], part: &[(String, DataType)], meta: &TableMeta) -> Result<RecordBatch> {
+fn resume_batch(markers: &[(Key, Marker)], part: &[FieldRef], meta: &TableMeta) -> Result<RecordBatch> {
     let schema = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?;
     if markers.is_empty() {
         return Ok(RecordBatch::new_empty(schema));
@@ -1094,7 +1097,7 @@ mod tests {
 
     #[test]
     fn the_input_carries_each_keys_counts_and_w() -> Result<()> {
-        let cols = vec![("symbol".to_string(), DataType::Utf8), ("price".to_string(), DataType::Float64)];
+        let cols: Vec<FieldRef> = vec![Arc::new(Field::new("symbol", DataType::Utf8, true)), Arc::new(Field::new("price", DataType::Float64, true))];
         let time = DataType::Timestamp(TimeUnit::Microsecond, None);
         let schema = input_schema(&cols, &time);
         let s = RecordBatch::try_from_iter(vec![
@@ -1133,7 +1136,7 @@ mod tests {
 
     #[test]
     fn keys_are_one_id_each_across_batches() -> Result<()> {
-        let part = vec![("symbol".to_string(), DataType::Utf8)];
+        let part: Vec<FieldRef> = vec![Arc::new(Field::new("symbol", DataType::Utf8, true))];
         let batch = |s: Vec<Option<&str>>| -> Result<RecordBatch> { Ok(RecordBatch::try_from_iter(vec![("symbol", Arc::new(datafusion::arrow::array::StringArray::from(s)) as ArrayRef)])?) };
         let mut keys = Keys::new(&part)?;
         assert_eq!(keys.ids(&batch(vec![Some("A"), None, None])?)?, [0, 1, 1]);
@@ -1152,7 +1155,7 @@ mod tests {
     #[test]
     fn the_two_zeros_are_one_partition() -> Result<()> {
         // (as the query's MATCH_RECOGNIZE makes them, and `=`: a -0.0 row joins the 0.0 rows' partition, in a batch and across batches)
-        let part = vec![("g".to_string(), DataType::Float64)];
+        let part: Vec<FieldRef> = vec![Arc::new(Field::new("g", DataType::Float64, true))];
         let batch = |g: Vec<f64>| -> Result<RecordBatch> { Ok(RecordBatch::try_from_iter(vec![("g", Arc::new(datafusion::arrow::array::Float64Array::from(g)) as ArrayRef)])?) };
         let mut keys = Keys::new(&part)?;
         assert_eq!(keys.ids(&batch(vec![0.0, -0.0, 5.0])?)?, [0, 0, 1]);
@@ -1163,7 +1166,7 @@ mod tests {
 
     #[test]
     fn keys_batch_has_a_row_per_key() -> Result<()> {
-        let part = vec![("symbol".to_string(), DataType::Utf8)];
+        let part: Vec<FieldRef> = vec![Arc::new(Field::new("symbol", DataType::Utf8, true))];
         let key = |s: Option<&str>| vec![ScalarValue::Utf8(s.map(String::from))];
         let two = keys_batch(&[key(Some("A")), key(None)], &part)?;
         assert_eq!(two.num_rows(), 2);

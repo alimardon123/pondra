@@ -19,6 +19,7 @@
 use pondra_base::nested::holds;
 use crate::optimize::{any_expr, expr_up, named_exprs, plans_told, wants, Looks};
 use crate::casts::external;
+use crate::extremes;
 use crate::jsonb_order;
 use crate::order_keys;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
@@ -42,14 +43,16 @@ static GREATEST: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::ord
 static LEAST: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::order_keys::best("pondra_least", false)));
 /// max and min of a type that has keys, under names of their own: DataFusion gives an aggregate named `max` or `min` a filter
 /// that skips what its own order puts behind the best so far (`AggregateExec::init_dynamic_filter`).
-static MAX: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| Arc::new(crate::extremes::max("pondra_max")));
-static MIN: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| Arc::new(crate::extremes::min("pondra_min")));
+static EXTREMES: LazyLock<[Arc<AggregateUDF>; 2]> = LazyLock::new(|| [extremes::max("pondra_max"), extremes::min("pondra_min")].map(Arc::new));
+/// A jsonb's max and min.
+static JSONB_EXTREMES: LazyLock<[Arc<AggregateUDF>; 2]> = LazyLock::new(|| [extremes::max_by("pondra_jsonb_max", jsonb_order::keys), extremes::min_by("pondra_jsonb_min", jsonb_order::keys)].map(Arc::new));
 
 /// max and min in a session, over DataFusion's (a NaN or an infinity in a group), and what the rule writes, by name: a
 /// cluster's members read a plan's functions so.
 pub fn register(ctx: &SessionContext) {
     [&*KEY, &GREATEST, &LEAST].into_iter().chain(&*JSONB).chain(jsonb_order::written()).for_each(|f| ctx.register_udf(f.as_ref().clone()));
-    [crate::extremes::max("max"), crate::extremes::min("min"), MAX.as_ref().clone(), MIN.as_ref().clone(), ONCE[0].as_ref().clone(), ONCE[1].as_ref().clone()].into_iter().for_each(|f| ctx.register_udaf(f));
+    let own = EXTREMES.iter().chain(&*JSONB_EXTREMES).chain(&*ONCE).map(|f| f.as_ref().clone());
+    [extremes::max("max"), extremes::min("min")].into_iter().chain(own).for_each(|f| ctx.register_udaf(f));
 }
 
 /// `sum(DISTINCT …)` and `avg(DISTINCT …)` of an interval (`interval_math::once`).
@@ -380,14 +383,15 @@ fn rewritten(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     expr_up(e, &mut |e| Ok(if wanted(&e, schema) { Transformed::yes(keyed_in(e, schema)?) } else { Transformed::no(e) }))
 }
 
-/// `max` or `min` of a value that has keys, under its own name (`MAX`).
+/// `max` or `min` of a value that has keys, under its own name (`EXTREMES`).
 fn extreme(name: &str, x: Option<&Expr>, schema: &DFSchema) -> Option<Arc<AggregateUDF>> {
-    let own = match name {
-        "max" => &MAX,
-        "min" => &MIN,
+    let at = match name {
+        "max" => 0,
+        "min" => 1,
         _ => return None,
     };
-    x?.get_type(schema).is_ok_and(|t| order_keys::keyed(&t)).then(|| (*own).clone())
+    let of = field(x?, schema)?;
+    keyed(&of).then(|| if jsonb_order::is(&of) { JSONB_EXTREMES[at].clone() } else { EXTREMES[at].clone() })
 }
 
 /// Whether a GROUP BY's key `g`, or one of a ROLLUP's, a CUBE's or a GROUPING SETS's, needs a key of ours to group by.
@@ -421,7 +425,7 @@ fn regrouped(a: Aggregate) -> Result<LogicalPlan> {
         })];
     }
     let shown = keys.iter().zip(&ours).enumerate().filter(|(_, (_, ours))| **ours).map(|(i, (g, _))| {
-        Expr::AggregateFunction(AggregateFunction::new_udf(MIN.clone(), vec![g.clone().unalias()], false, None, vec![], None)).alias(format!("__shown_{i}"))
+        Expr::AggregateFunction(AggregateFunction::new_udf(EXTREMES[1].clone(), vec![g.clone().unalias()], false, None, vec![], None)).alias(format!("__shown_{i}"))
     });
     let grouped = LogicalPlan::Aggregate(Aggregate::try_new(a.input, groups, a.aggr_expr.into_iter().chain(shown).collect())?);
     let columns: Vec<Expr> = grouped.schema().columns().into_iter().map(Expr::Column).collect();
