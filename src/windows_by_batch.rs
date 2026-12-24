@@ -11,7 +11,7 @@
 
 use crate::checked::window_flags;
 use crate::held::refusal;
-use crate::optimize::{any_exec, execs_up};
+use crate::optimize::execs_up;
 use crate::window_frames::{repeated, Frame, Framed, Ties};
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::compute::{interleave, partition};
@@ -21,7 +21,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecu
 use datafusion::common::utils::get_row_at_idx;
 use datafusion::common::{internal_err, DataFusionError, Result, ScalarValue, Statistics};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
-use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::WindowFrameBound;
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::window::{StandardWindowExpr, WindowExpr};
@@ -421,7 +421,7 @@ impl Run {
             let (r0, r1, len) = (base + from as u64, base + to as u64, to - from);
             let next = starts.peek().map_or(beyond, |&s| base + s as u64);
             let tie_end = ties.peek().map_or(tied, |&s| base + s as u64);
-            for (j, (slot, out)) in self.slots.iter_mut().zip(outs.iter_mut()).enumerate() {
+            for (slot, out) in self.slots.iter_mut().zip(outs.iter_mut()) {
                 match &slot.kind {
                     Kind::Number => out.ints.extend((r0 - self.group_at + 1) as i64..(r1 - self.group_at + 1) as i64),
                     Kind::Rank => out.ints.extend(repeat_n((self.tie_at - self.group_at + 1) as i64, len)),
@@ -534,12 +534,14 @@ fn columns(exprs: &[Arc<dyn PhysicalExpr>], batch: &RecordBatch) -> Result<Vec<A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optimize::any_exec;
     use datafusion::arrow::array::{Decimal128Array, Float64Array, Int32Array, Int64Array, ListArray, StringViewArray};
     use datafusion::arrow::datatypes::{Field, Int32Type, Schema};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::datasource::MemTable;
     use datafusion::execution::memory_pool::FairSpillPool;
     use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+    use datafusion::execution::SessionStateBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     /// Deterministic numbers: xorshift64, from a seed that is not 0.

@@ -16,7 +16,7 @@ use datafusion::common::{internal_err, Result, ScalarValue};
 use datafusion::logical_expr::{Accumulator, EmitTo, WindowFrameBound, WindowFrameUnits};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, SlidingAggregateWindowExpr, WindowExpr};
-use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
+use datafusion::physical_expr::PhysicalSortExpr;
 use std::collections::VecDeque;
 use std::iter::repeat_n;
 use std::sync::Arc;
