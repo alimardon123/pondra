@@ -329,6 +329,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that is worked out from the column. A key outside the values the column is known to hold goes up. A step that counts its rows (a
    LIMIT's) between the two stops the asking. A plan started again (a recursive query's next round) has other keys: its reset lets the
    bits go.
+   A scan of files is asked the same (`TableFileFormat::keeping`, ADR-109), never from above a filter that may fail on a row. The
+   filter it already had goes on ruling out by the files' statistics alone, and is asked of no row (`parquet::Skips`).
    `cargo test --lib kept_keys::`
 
 544. **A lookup of a join's keys never hides what a filter fails on, and a held number compares as its wide one does** (`unread.rs`,
