@@ -2135,6 +2135,24 @@ const LATE: Duration = Duration::from_millis(20); // or a commit's wait for its 
 const SLOW_COMMIT: Duration = Duration::from_secs(2); // a commit waiting this long is named (`Lake::commits`)
 const MANY_UNFOLDED: u64 = 32; // files of its log since the last one that make the catalog's checkpoint due a second on (`Catalog::checkpoint_due`)
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(60); // a leader's catalog's snapshot, a minute after the last at most (`Catalog::snapshot_due`)
+const SNAPSHOT_FILES: u64 = 32; // or at once, once this many of its log's files were put since the last one (`snapshot_due_at`)
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(3); // and never sooner than this after the last try: a snapshot took 3 s at least, however small
+
+/// A leader's catalog snapshot, as its last try left it: the commit and term of the last one written, when it was last tried, and
+/// how long to wait before the next try (`snapshot_due_at`).
+#[derive(Debug)]
+pub(crate) struct Snapshotted {
+    last: Option<(u64, u64)>,
+    tried: Instant,
+    wait: Duration,
+}
+
+/// Is a snapshot due at `now`, the catalog's log having `files` files since the last one? Not within `wait` of the last try; then
+/// once a minute has passed since it, or at once when `files` of the log are since the last (a reader lays them over it).
+fn snapshot_due_at(s: &Snapshotted, now: Instant, files: u64) -> bool {
+    let since = now.duration_since(s.tried);
+    since >= s.wait && (since >= SNAPSHOT_EVERY || files >= SNAPSHOT_FILES)
+}
 
 const RECENT: Duration = Duration::from_secs(30); // replayed to (re)connecting followers…
 const RECENT_BYTES: usize = 64 << 20; // …within this much memory (past it, a reconnecting
@@ -3020,14 +3038,8 @@ impl Lake {
     pub async fn leave(&self, term: Option<u64>) {
         let failed = |e: anyhow::Error| eprintln!("the catalog's snapshot at the stop: {e:#}");
         let taken = match term.filter(|_| !crate::memory_lake::in_memory(&self.url)) {
-            Some(n) => {
-                // (its loops may have committed until a moment ago, and a snapshot is taken only with every commit in the bucket:
-                // one that is written apart sees to that itself)
-                if !self.cat.kv.snapshot_apart() {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), self.cat.wait_durable(self.cat.committed())).await;
-                }
-                tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n, true)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None })
-            }
+            // (what its loops committed until a moment ago is in the log by the snapshot's own flush: `snapshot_taken`)
+            Some(n) => tokio::time::timeout(Duration::from_secs(10), self.cat.snapshot_taken(n, true)).await.unwrap_or(Ok(None)).unwrap_or_else(|e| { failed(e); None }),
             None => None,
         };
         let mut write = taken.map(|write| Box::pin(async move { if let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(10), write).await { failed(e) } }));
@@ -4063,7 +4075,7 @@ pub struct Catalog {
     pub left: Arc<crate::lake_lock::Left>, // leader: the writes whose asker went away before they were committed (`settled`)
     flushed: AtomicU64,             // leader: `order` at the last memtable flush
     flushed_at: Mutex<Instant>,     // leader: when the catalog last had nothing unflushed (`checkpoint`)
-    snapshotted: Mutex<(Option<(u64, u64)>, Instant)>, // leader: its last snapshot's commit and term, and when it was last tried (`snapshot`)
+    snapshotted: Mutex<Snapshotted>, // leader: its last snapshot, and when it was last tried (`snapshot_due`)
     along: Arc<Mutex<Option<(&'static str, Vec<u8>)>>>, // leader: a record the next write takes with it (`along`)
     writes: Option<mpsc::UnboundedSender<Write>>, // leader: writes waiting to commit, in order
     unstarted: Mutex<Option<mpsc::UnboundedReceiver<Write>>>, // (until `Lake::open` starts `commits`)
@@ -4733,7 +4745,7 @@ impl Catalog {
         let (feed, order, sent, left) = (broadcast::channel(4096).0, Arc::new(tokio::sync::Mutex::new(1)), Default::default(), Default::default());
         let (last_n, view, pruned, pins, streamed, gap, hold, mirror, flushed, committed, loud, rights) = Default::default();
         let (durable, acked, acks, pending, unstarted) = (watch::Sender::new(0), watch::Sender::new(()), Default::default(), Default::default(), Default::default());
-        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new((None, Instant::now())), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
+        Catalog { kv, order, sent, left, tasks: node.tasks.clone(), flushed, flushed_at: Mutex::new(Instant::now()), snapshotted: Mutex::new(Snapshotted { last: None, tried: Instant::now(), wait: SNAPSHOT_WAIT }), along: Default::default(), writes: None, unstarted, committed, durable, replicas: 1, auto: false, acks, acked, pending, feed, recent: Default::default(), last_n, overlay: Default::default(), view, pruned, pins, streamed, gap, hold, follows: false, mirror, loud, rights, rights_moved: watch::Sender::new(0), marks: crate::registry::get().find::<crate::records::Rights>(), metas: Arc::new(ParsedCell(Mutex::new(Parsed::new(PARSED_COUNT, PARSED_BYTES, |_, raw| raw)))), segs: Arc::new(ParsedCell(Mutex::new(Parsed::new(SEGMENTS_COUNT, SEGMENTS_BYTES, segment_charge)))), frozen: Default::default(), made_at: Default::default(), kept: Default::default(), whole: Default::default(), closing: Default::default(), staged: Default::default(), life, metrics: node.metrics.clone(), stages: Arc::new(Stages::new()), written: Default::default(), touched: Default::default() }
     }
 
     /// What the catalog's block caches hold, in bytes.
@@ -5659,9 +5671,9 @@ impl Catalog {
 
     /// Leader: the catalog as it stands, written to the bucket as one object (`kv::snapshot`) that a reader of one view (a
     /// `pondra sql` SELECT, with no node) opens the lake from in a few requests, with the log's changes after it laid over.
-    /// Only with nothing in flight, every write made committed and in the bucket (else the next try), and only when it changed since
-    /// this leader's last (`term`: its own). Whether one was written. The commit turn is held for a moment: the store's own
-    /// snapshot taken, and where its log ends; the read and the write come after (l1-wip/catalog-plan.md, piece 2).
+    /// Only when it changed since this leader's last (`term`: its own). Whether one was written. The commit turn is held for a
+    /// moment: the store's own snapshot taken; the flush and the read of the log after it come after, while writes go on
+    /// (ADR-111; l1-wip/catalog-plan.md, piece 2).
     pub async fn snapshot(&self, term: u64) -> Result<bool> {
         match self.snapshot_taken(term, false).await? {
             Some(write) => write.await.map(|()| true),
@@ -5671,36 +5683,55 @@ impl Catalog {
 
     /// `snapshot`, its object still to be written: by what this returns, None when there is nothing to write. `last`: this leader's
     /// loops have ended, so what one of them had on its way as it ended stops nothing where the store copies its state with the log
-    /// written out (`Kv::snapshot_apart`): it is in both, or in neither.
+    /// written out (`Kv::snapshot_apart`): it is in both, or in neither. Only a store that writes its log out apart needs nothing in
+    /// flight: the others copy their state and flush their log, and the snapshot holds what the flush wrote.
     pub async fn snapshot_taken(&self, term: u64, last: bool) -> Result<Option<impl std::future::Future<Output = Result<()>> + Send + '_>> {
         if !self.kv.is_writer() {
             return Ok(None);
         }
-        let (write, c) = {
+        let (write, tried) = {
             let id = self.order.lock().await;
             let (done, last) = (self.committed.load(Relaxed), last && self.kv.snapshot_apart());
             let c = if last { done } else { *id - 1 };
-            let quiet = last || (done >= c && *self.durable.borrow() >= c);
-            if !quiet || self.snapshotted.lock().unwrap().0 == Some((c, term)) {
+            let quiet = !self.kv.snapshot_apart() || last || (done >= c && *self.durable.borrow() >= c);
+            if !quiet {
                 return Ok(None);
             }
-            self.snapshotted.lock().unwrap().1 = Instant::now(); // (tried: a minute to the next, whatever comes of it)
-            match self.kv.snapshot(c, term).await.map_err(|e| self.fenced(e))? {
-                Some(write) => (write, c),
-                None => return Ok(None),
+            let held = self.snapshotted.lock().unwrap().last.filter(|&(held, t)| t == term && held >= c);
+            if held.is_some() {
+                self.snapshotted.lock().unwrap().tried = Instant::now(); // (nothing changed since: the next one a minute on)
+                return Ok(None);
+            }
+            let tried = Instant::now();
+            self.snapshotted.lock().unwrap().tried = tried; // (tried: `wait` to the next, whatever comes of it)
+            match self.kv.snapshot(c, term).await.map_err(|e| self.fenced(e)) {
+                Ok(Some(write)) => (write, tried),
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    self.snapshotted.lock().unwrap().wait = SNAPSHOT_EVERY;
+                    return Err(e);
+                }
             }
         };
         Ok(Some(async move {
-            write.await?;
-            self.snapshotted.lock().unwrap().0 = Some((c, term));
+            let held = match write.await {
+                Ok(held) => held,
+                Err(e) => {
+                    self.snapshotted.lock().unwrap().wait = SNAPSHOT_EVERY; // (a minute before the next try)
+                    return Err(self.fenced(e)); // (its flush may be the first to hear of a newer leader)
+                }
+            };
+            let mut s = self.snapshotted.lock().unwrap();
+            s.last = Some((held, term));
+            s.wait = SNAPSHOT_WAIT.max(tried.elapsed() * 5); // (a fifth of the time at most goes into snapshots)
             Ok(())
         }))
     }
 
-    /// Leader: `snapshot` when it is due, a minute after the last try (or the catalog's open) at most: once after a leader
-    /// starts (its open shut the last one out), then as the catalog changes. An idle catalog writes none.
+    /// Leader: `snapshot` when it is due (`snapshot_due_at`), which is looked at each second. An idle catalog writes none.
     pub async fn snapshot_due(&self, term: u64) -> Result<()> {
-        if self.snapshotted.lock().unwrap().1.elapsed() >= SNAPSHOT_EVERY {
+        let due = snapshot_due_at(&self.snapshotted.lock().unwrap(), Instant::now(), self.kv.unsnapshotted());
+        if due {
             self.snapshot(term).await?;
         }
         Ok(())
@@ -6422,6 +6453,21 @@ pub(crate) mod tests {
     use super::*;
     use object_store::local::LocalFileSystem;
     use pondra_platform::folders::Local;
+
+    /// A snapshot is due with 32 log files since the last try after 3 s, and with fewer a minute after it; never within the wait
+    /// (3 s, or a minute after an error), and a minute later only after an error.
+    #[test]
+    fn a_snapshot_is_due_by_its_files_after_its_wait_or_a_minute_after_its_try() {
+        let t = Instant::now();
+        let at = |wait: Duration| Snapshotted { last: None, tried: t, wait };
+        let (three, minute) = (Duration::from_secs(3), Duration::from_secs(60));
+        assert!(snapshot_due_at(&at(three), t + three, 32), "32 files after 3 s");
+        assert!(!snapshot_due_at(&at(three), t + three, 31), "31 are not enough before a minute");
+        assert!(snapshot_due_at(&at(three), t + minute, 0), "a minute after the last try, whatever the files");
+        assert!(!snapshot_due_at(&at(three), t + Duration::from_secs(2), 32), "within the wait, whatever the files");
+        assert!(!snapshot_due_at(&at(minute), t + Duration::from_secs(30), 32), "after an error: not within a minute");
+        assert!(snapshot_due_at(&at(minute), t + minute, 0), "after an error: a minute later");
+    }
 
     /// A lake's `inside` takes what is in the lake, and refuses what leaves its folder, escaped or not (`%2E%2E`, `..\`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

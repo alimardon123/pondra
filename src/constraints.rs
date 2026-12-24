@@ -260,13 +260,17 @@ pub(crate) async fn counted(lake: &Lake, sql: &str, at: u64) -> Result<u64> { Ok
 /// The count `counted` reads out of `found`: its first column, of the first row (0 with none).
 fn count_of(found: &[RecordBatch]) -> u64 { found.first().and_then(|b| b.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().map(|a| a.value(0) as u64)).unwrap_or(0) }
 
-/// `sql`'s rows as the node reads them as of `at` (`every_row`), with `batches` registered for it to read.
+/// `sql`'s rows as the node reads them as of `at` (`every_row`), with `batches` registered for it to read, in the node's time zone
+/// (`set::of_node`): a CHECK asks of the rows there what it asks of each one written later.
 async fn run(lake: &Lake, sql: &str, at: u64, batches: &[(String, RecordBatch)]) -> Result<Vec<RecordBatch>> {
-    let ctx = every_row(lake, sql, at).await?;
-    for (name, b) in batches {
-        ctx.register_batch(name, b.clone())?;
-    }
-    Ok(crate::engine::sql(&ctx, sql).await?.collect().await?)
+    crate::set::of_node(async {
+        let ctx = every_row(lake, sql, at).await?;
+        for (name, b) in batches {
+            ctx.register_batch(name, b.clone())?;
+        }
+        Ok(crate::engine::sql(&ctx, sql).await?.collect().await?)
+    })
+    .await
 }
 
 /// How many of `object`'s rows as of `at` break the key fact `c` (its columns as SQL names them: a table's entry gives
