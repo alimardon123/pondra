@@ -201,7 +201,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    own form, held narrow as the hot cache holds a file's (`hot::Piece`), in pieces that end where a segment ends (`Tail::hold`):
    a fold leaves the pieces past its mark (`Tail::within`), and past the room the oldest stay (`Tail::cut`). A big append's
    pieces, made on several cores, are all of its segments, and go together. A log that fits is read whole, once for every query,
-   or its next columns would decode it again; one that turns out not to fit is kept in the columns asked too (`Tail::narrow`). A segment's rows are kept whole or not at all, as they answer any columns. `node::tests::a_log_past_what_is_kept_is_read_in_the_columns_asked`, `query::tail_pieces`.
+   or its next columns would decode it again; one that turns out not to fit is kept in the columns asked too (`Tail::narrow`).
+   A segment's rows are kept whole or not at all, as they answer any columns.
+   `node::tests::a_log_past_what_is_kept_is_read_in_the_columns_asked`, `query::tail_pieces`.
 213. **A lookup's index of the log tail holds for one `tiered` mark and the key's types, and the row
    a hash names is checked** (`serve::Tail`): it is extended with only the segments after the last
    it holds, in order, a later row winning; when the table's `tiered` moves it is made again (the

@@ -221,11 +221,12 @@ struct Listed {
 }
 
 impl Listed {
-    /// The least memory its log rows of `table` take in `s`'s columns: a string or a list its place (16 bytes) alone.
-    fn bytes(&self, table: &str, s: &Schema) -> usize {
+    /// The least memory its log rows of `table` take in `s`'s columns, a string or a list its place (16 bytes) alone; or
+    /// `a_row` bytes each, where they were found to take more (`Tail::a_row`).
+    fn bytes(&self, table: &str, s: &Schema, a_row: usize) -> usize {
         let rows: u64 = self.segs.iter().filter_map(|(_, seg)| seg.parts.get(table)).flatten().map(|p| p.2).sum();
         let width = |f: &Arc<Field>| match f.data_type() { DataType::Boolean => 0, t => t.primitive_width().unwrap_or(16) };
-        rows as usize * s.fields().iter().map(width).sum::<usize>()
+        rows as usize * s.fields().iter().map(width).sum::<usize>().max(a_row)
     }
 }
 
@@ -305,7 +306,7 @@ async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys
 /// committed since. Each query had conformed every segment's rows again (its strings copied into
 /// views) and planned and run a batch a segment: hundreds of small ones while rows stream in,
 /// which made dashboards three times as costly while writes landed.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Tail {
     of: (u64, Form),         // the table's `tiered` mark, and the flags and fields it was read with
     through: u64,            // every segment up to here is in it
@@ -317,6 +318,7 @@ pub struct Tail {
     /// The rows of a tail read by column (`only`) that fill a batch or more, held small (`hot::Piece`), oldest first.
     pieces: Vec<Span>,
     bytes: usize,
+    a_row: usize, // what a row of the table was found to take whole, by a read that had no room for them (`narrow`); else 0
 }
 
 /// The rows of a tail read by column that fill a batch or more, held small (`hot::Piece`): those of the segments `first` to
@@ -445,6 +447,7 @@ impl Tail {
 
     /// A whole tail as a read of its columns `asked` alone has it (`s`, their schema), not held yet.
     fn narrow(&mut self, asked: &[usize], s: &SchemaRef) -> Result<()> {
+        self.a_row = self.bytes.div_ceil(self.rows.iter().map(|b| b.num_rows()).sum::<usize>().max(1));
         for b in &mut self.rows {
             *b = RecordBatch::try_new(s.clone(), asked.iter().map(|&i| b.column(i).clone()).collect())?;
         }
@@ -578,7 +581,7 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
     let (through, bytes) = kept.as_ref().map_or((meta.tiered, 0), |t| (t.through, t.bytes));
     if through < upto {
         let new = listed(lake, name, through, Some(upto), false).await?;
-        if bytes + new.bytes(name, &form) > most {
+        if bytes + new.bytes(name, &form, 0) > most {
             return Ok(None);
         }
         if let (Some(t), true) = (&kept, new.segs.is_empty()) {
@@ -599,8 +602,8 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
 /// (`Tail::hold`), so a read of the next commits takes the kept pieces of its own mark (`Tail::within`) and adds what is
 /// new. Fewer are read whole: once for every query, and the next only adds what is new. What their columns' widths say is a
 /// guess (a string's bytes are not in it), so rows read whole may be past that room: the columns asked are then kept as such a
-/// tail (`Tail::narrow`), and the next read goes on from it. They were not kept at all, and every query of a table with
-/// 1.4 to 1.7 million line items in the log read them again.
+/// tail (`Tail::narrow`), with what a row took, and the next read goes on from it. They were not kept at all, and every query
+/// of a table with 1.4 to 1.7 million line items in the log read them again.
 #[allow(clippy::too_many_arguments)]
 async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
     if upto.is_some_and(|u| u <= after) {
@@ -610,22 +613,20 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
         let (rows, bounds) = t.upto_bounded(u);
         (!rows.is_empty() || !t.pieces.is_empty()).then(|| (rows, bounds, t.clone()))
     };
-    let form = |s: &SchemaRef| -> Form { (keyed, sys, s.fields().clone()) };
-    let kept = |s: &SchemaRef, only: bool| {
-        let (tails, form) = (tails_of(lake), form(s));
-        let mut tails = tails.lock().unwrap();
-        let found = tails.get(table).and_then(|forms| forms.iter().find(|t| t.of.1 == form && match only {
-            true => t.of.0 <= after, // (read by column: a form of an older mark, its pieces of the segments since `after`)
-            false => t.of.0 == after,
-        }).cloned());
-        (found, tails.most())
-    };
     let narrow = asked.filter(|a| a.len() < s.fields().len()).map(|a| anyhow::Ok((a, Arc::new(s.project(a)?)))).transpose()?;
-    // (kept by column and not whole, a log goes on by column: whole, it had no room, whatever its columns' widths say)
-    let on = narrow.as_ref().filter(|(_, n)| kept(s, false).0.is_none() && kept(n, true).0.is_some_and(|t| t.through > after));
-    let (mut s, mut only) = on.map_or_else(|| (s.clone(), false), |(_, n)| (n.clone(), true));
+    let (mut s, mut only) = (s.clone(), false);
     loop {
-        let (found, most) = kept(&s, only);
+        let form = (keyed, sys, s.fields().clone());
+        let (found, a_row, most) = {
+            let tails = tails_of(lake);
+            let mut tails = tails.lock().unwrap();
+            let forms = tails.get(table).map_or(&[][..], |forms| forms);
+            let found = forms.iter().find(|t| t.of.1 == form && match only {
+                true => t.of.0 <= after, // (read by column: a form of an older mark, its pieces of the segments since `after`)
+                false => t.of.0 == after,
+            }).cloned();
+            (found, forms.iter().map(|t| t.a_row).max().unwrap_or(0), tails.most())
+        };
         let kept: Option<Arc<Tail>> = match (only, found) {
             (true, Some(t)) => t.within(after, upto).map(Arc::new),
             (_, found) => found,
@@ -635,9 +636,9 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
                 return Ok(of_it(t, u));
             }
         }
-        let mut t = kept.map_or_else(|| Tail { of: (after, form(&s)), through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 }, |t| t.as_ref().clone());
+        let mut t = kept.map_or_else(|| Tail { of: (after, form), through: after, a_row, ..Default::default() }, |t| t.as_ref().clone());
         let listed = listed(lake, table, t.through, upto, false).await?;
-        if let Some((_, n)) = narrow.as_ref().filter(|_| !only && t.bytes + listed.bytes(table, &s) > most) {
+        if let Some((_, n)) = narrow.as_ref().filter(|_| !only && t.bytes + listed.bytes(table, &s, a_row) > most) {
             (s, only) = (n.clone(), true);
             continue;
         }
@@ -3969,7 +3970,7 @@ mod tests {
         use std::sync::Arc;
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let batch = |v: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(v))]).unwrap();
-        let mut t = super::Tail { of: (3, Default::default()), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = super::Tail { of: (3, Default::default()), through: 9, ..Default::default() };
         // (segments 4, 6 and 9 with rows of it, 7 with none; 6's in two batches)
         t.add(vec![(4, vec![batch(vec![1, 2])]), (6, vec![batch(vec![3]), batch(vec![4, 5])]), (7, vec![]), (9, vec![batch(vec![6])])], &schema).unwrap();
         let values = |bs: Vec<RecordBatch>| bs.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<i64>>();
@@ -5163,7 +5164,7 @@ mod tests {
 
     /// A tail of form `name` at mark `of` through segment `through`, `bytes` long (the cache keeps only sizes here).
     fn tail(name: &str, of: u64, through: u64, bytes: usize) -> Arc<Tail> {
-        Arc::new(Tail { of: (of, form(name)), through, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes })
+        Arc::new(Tail { of: (of, form(name)), through, bytes, ..Default::default() })
     }
 
     type Cache = Tails;
@@ -5203,8 +5204,8 @@ mod tests {
         // (each map hashes with keys of its own, so some copy prints its entries the other way round)
         let b = (0..64).map(|_| json()).find(|b| format!("{b:?}") != format!("{a:?}")).expect("a copy that prints otherwise");
         let mut c = cache();
-        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, a)), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 100 }));
-        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, b.clone())), through: 9, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 100 }));
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, a)), through: 9, bytes: 100, ..Default::default() }));
+        keep(&mut c, "t", Arc::new(Tail { of: (5, (true, true, b.clone())), through: 9, bytes: 100, ..Default::default() }));
         assert_eq!(kept(&c), 1, "one form: the second read found the first's tail, and keeps none of its own");
         assert!(c.peek("t").unwrap()[0].of == (5, (true, true, b)), "found by the copy that prints otherwise");
     }
@@ -5293,7 +5294,7 @@ mod tests {
         // Two `Arc`s of one schema, as two segments' batches may carry them.
         let (first, second) = (fresh(), fresh());
         assert!(!Arc::ptr_eq(&first, &second));
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, ..Default::default() };
         t.add(vec![(1, vec![batch(&first, vec![1, 2])])], &first).unwrap();
         t.add(vec![(2, vec![batch(&second, vec![3])])], &fresh()).unwrap();
         assert_eq!(t.bounds.len(), t.rows.len());
@@ -5323,7 +5324,7 @@ mod tests {
             let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![from, from + 1])), Arc::new(StringArray::from(vec!["a", "b"])), Arc::new(Int64Array::from(vec![version, version]))];
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         };
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, ..Default::default() };
         t.add(vec![(1, vec![b(1, 5)]), (2, vec![b(3, 6)]), (3, vec![b(5, 7)])], &schema).unwrap();
         assert_eq!(t.bounds.len(), 3);
         assert!(t.bounds.iter().all(|slots| slots.iter().all(|slot| slot.get().is_none())), "nothing is worked out before a scan asks");
@@ -5346,7 +5347,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let v = |range: std::ops::Range<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(range)) as ArrayRef]).unwrap();
         // Two small batches that fill `TAIL_BATCH` together: `add` re-cuts them at 8,192, so segment 1 ends inside the first.
-        let mut t = Tail { of: (1, Default::default()), through: 0, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 };
+        let mut t = Tail { of: (1, Default::default()), through: 0, ..Default::default() };
         t.add(vec![(1, vec![v(0..5000)]), (2, vec![v(5000..10000)])], &schema).unwrap();
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.bounds.len(), 2);
@@ -5395,7 +5396,7 @@ mod tail_pieces {
 
     fn tail(pieces: Vec<Span>, through: u64) -> Tail {
         let bytes = pieces.iter().map(|p| p.rows.bytes()).sum();
-        Tail { of: (0, Default::default()), through, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces, bytes }
+        Tail { of: (0, Default::default()), through, pieces, bytes, ..Default::default() }
     }
 
     /// Pieces of segments 1-2, 3-5 and 6-8, through 8.
