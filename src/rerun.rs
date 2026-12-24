@@ -32,7 +32,7 @@ use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use datafusion::arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion, Transformed};
+use datafusion::common::tree_node::{TreeNodeRecursion, Transformed};
 use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::logical_expr::{Aggregate, Expr, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Volatility};
@@ -318,7 +318,7 @@ fn window_keys(plan: &LogicalPlan) -> Result<Vec<String>> {
     let w = window(plan).context("a window over all its rows, or windows that share no PARTITION BY column, look across every row")?;
     let (by, input) = partitioned(w).context("a window over all its rows, or windows that share no PARTITION BY column, look across every row")?;
     let mut scans = 0;
-    plan.apply_with_subqueries(|n| {
+    crate::optimize::steps_seen(plan, &mut |n| {
         scans += matches!(n, LogicalPlan::TableScan(_)) as usize;
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -354,7 +354,7 @@ fn peeled(plan: &LogicalPlan) -> &LogicalPlan {
 /// Whether an expression reads rows other than its own node's: a subquery, or an outer reference
 /// into one. A node with such an expression isn't key-local.
 fn reads_other_rows(e: &Expr) -> bool {
-    e.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(_, _)))).unwrap_or(true)
+    crate::optimize::any_in(e, &mut |e| matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::OuterReferenceColumn(_, _)))
 }
 
 /// The view's windows, under its projections, filters and aliases.
@@ -651,14 +651,12 @@ pub(crate) fn picks_by_system_columns(plan: &LogicalPlan) -> bool {
     };
     // (what is over the lowest key node reads a key's rows as they are, worked out again)
     k.low_by.iter().any(|e| reads(&k.low, e))
-        || k.low.exists(|p| {
-            Ok(match p {
-                LogicalPlan::Filter(f) => reads(&f.input, &f.predicate),
-                LogicalPlan::Unnest(u) => u.exec_columns.iter().any(|c| reads(&u.input, &Expr::Column(c.clone()))),
-                LogicalPlan::Join(j) => j.on.iter().any(|(l, r)| reads(&j.left, l) || reads(&j.right, r)) || j.filter.iter().any(is),
-                _ => false,
-            })
-        }).unwrap_or(true)
+        || crate::optimize::any_own_step(&k.low, &mut |p| match p {
+            LogicalPlan::Filter(f) => reads(&f.input, &f.predicate),
+            LogicalPlan::Unnest(u) => u.exec_columns.iter().any(|c| reads(&u.input, &Expr::Column(c.clone()))),
+            LogicalPlan::Join(j) => j.on.iter().any(|(l, r)| reads(&j.left, l) || reads(&j.right, r)) || j.filter.iter().any(is),
+            _ => false,
+        })
 }
 
 /// `e` with each column of `schema` replaced by what `f` gives its place; None if one has nothing.
@@ -965,7 +963,7 @@ fn on_leaf(p: &LogicalPlan, e: &Expr) -> Option<Expr> {
 /// LEFT JOIN's right, a RIGHT JOIN's left, either side of a FULL JOIN: `rules_of_change::null_side`'s rule). By the node,
 /// not its name: an alias may name another table.
 fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
-    let holds = |side: &LogicalPlan| side.exists(|n| Ok(std::ptr::eq(n, leaf))).unwrap_or(true);
+    let holds = |side: &LogicalPlan| crate::optimize::any_own_step(side, &mut |n| std::ptr::eq(n, leaf));
     let here = match p {
         LogicalPlan::Join(j) => match j.join_type {
             JoinType::Left => holds(j.right.as_ref()),
@@ -981,7 +979,7 @@ fn nulled(p: &LogicalPlan, leaf: &LogicalPlan) -> u32 {
 /// Is `p` table `of`'s own read: the lowest node that names it (`names`), its scan or the alias of the view `query::named`
 /// reads it through?
 fn lowest(p: &LogicalPlan, of: &TableReference) -> bool {
-    names(p, of) && !p.inputs().iter().any(|i| i.exists(|x| Ok(names(x, of))).unwrap_or(true))
+    names(p, of) && !p.inputs().iter().any(|i| crate::optimize::any_own_step(i, &mut |x| names(x, of)))
 }
 
 /// `plan` with its read of table `of` replaced by `f` of it, the nodes over it as they are: the lowest node that names the
@@ -1034,7 +1032,7 @@ fn aggregate(plan: &LogicalPlan) -> Option<&Aggregate> {
 /// The first function in `plan` whose answer may change with nothing else changing (`now()`,
 /// `random()`, a Python function not declared IMMUTABLE).
 fn changing(plan: &LogicalPlan) -> Option<String> {
-    first_changing(plan, |_| false)
+    first_changing(plan, &|_| false)
 }
 
 /// The first function in `plan` whose answer may change with nothing else changing (`changing`), in what decides which rows
@@ -1053,18 +1051,18 @@ pub(crate) fn deciding(plan: &LogicalPlan) -> Option<String> {
             _ => break,
         }
     }
-    first_changing(plan, |n| given.contains(&(n as *const LogicalPlan)))
+    first_changing(plan, &|n| given.contains(&(n as *const LogicalPlan)))
 }
 
 /// The walk `changing` and `deciding` share: the expressions of each node `skip` doesn't pass over.
-fn first_changing(plan: &LogicalPlan, skip: impl Fn(&LogicalPlan) -> bool) -> Option<String> {
+fn first_changing(plan: &LogicalPlan, skip: &dyn Fn(&LogicalPlan) -> bool) -> Option<String> {
     let mut found = None;
-    let _ = plan.apply_with_subqueries(|node| {
+    let _ = crate::optimize::steps_seen(plan, &mut |node| {
         if skip(node) {
             return Ok(TreeNodeRecursion::Continue);
         }
         for e in node.expressions() {
-            let _ = e.apply(|x| {
+            let _ = crate::optimize::expr_seen(&e, &mut |x| {
                 if let Expr::ScalarFunction(f) = x {
                     if f.func.signature().volatility != Volatility::Immutable {
                         found = Some(f.func.name().to_string());
@@ -1081,7 +1079,7 @@ fn first_changing(plan: &LogicalPlan, skip: impl Fn(&LogicalPlan) -> bool) -> Op
 
 /// Does `e` call no function that may answer otherwise with nothing else changing (`changing`'s kind: `now()`, `random()`)?
 fn steady(e: &Expr) -> bool {
-    !e.exists(|x| Ok(matches!(x, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable))).unwrap_or(true)
+    !crate::optimize::any_in(e, &mut |x| matches!(x, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable))
 }
 
 /// Does bound `e` only rise as time passes, its only time `now()` or `current_date` (`ages_out` folds it at a run's
@@ -1143,7 +1141,7 @@ fn bound_of(c: &Expr, input: &LogicalPlan, source: &TableReference, out: &mut Ve
 /// that isn't immutable anywhere else, an extension node, or no time bound.
 fn time_bounds(plan: &LogicalPlan, source: &TableReference) -> Option<Vec<(String, Expr)>> {
     let (mut bounds, mut whole) = (vec![], true);
-    let _ = plan.apply_with_subqueries(|node| {
+    let _ = crate::optimize::steps_seen(plan, &mut |node| {
         whole = match node {
             LogicalPlan::Extension(_) => false,
             LogicalPlan::Filter(f) => datafusion::logical_expr::utils::split_conjunction(&f.predicate).into_iter().all(|c| steady(c) || bound_of(c, &f.input, source, &mut bounds)),
@@ -3491,7 +3489,7 @@ async fn cuts_keys(lake: &Lake, v: &View, now: u64) -> Result<bool> {
     if v.rerun.as_ref().is_some_and(|r| !r.joins.is_empty()) {
         return Ok(over_joins(&plan));
     }
-    Ok(keyed(&plan).map_or(true, |k| k.low.exists(|p| Ok(matches!(p, LogicalPlan::Filter(_) | LogicalPlan::Unnest(_)))).unwrap_or(true)))
+    Ok(keyed(&plan).map_or(true, |k| crate::optimize::any_own_step(&k.low, &mut |p| matches!(p, LogicalPlan::Filter(_) | LogicalPlan::Unnest(_)))))
 }
 
 /// Where a RANGE frame reaches from a row's ORDER BY value, in the values' own order (G1e): below it, it, above it.
@@ -4448,9 +4446,8 @@ fn live(b: &RecordBatch) -> Result<RecordBatch> {
 
 /// Does `plan` read table `table`: a scan of it, or a view of it the plan inlined (DataFusion names it as the table)?
 pub(crate) fn scans(plan: &LogicalPlan, table: &str) -> bool {
-    use datafusion::common::tree_node::TreeNode;
     let of = crate::query::table_ref(table);
-    plan.exists(|p| Ok(names(p, &of))).unwrap_or(true)
+    crate::optimize::any_own_step(plan, &mut |p| names(p, &of))
 }
 
 /// Is `p` a scan of table `of`, or the alias of its plan inlined?
@@ -4508,6 +4505,7 @@ fn same(l: Expr, r: Expr) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::arrow::array::{Array, AsArray, Float64Array, Int64Array, StringArray, TimestampMicrosecondArray};
     use datafusion::arrow::datatypes::{Int64Type, TimeUnit, TimestampMicrosecondType};
 

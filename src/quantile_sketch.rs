@@ -2350,7 +2350,7 @@ mod tests {
         assert!(format!("{e:#}").contains("between 0.0 and 1.0"), "{e:#}");
         // (one argument: the optimizer rewrites DISTINCT to a GROUP BY over the distinct values, so this is the median of 1, 2, 9)
         assert_eq!(value(&ctx, "SELECT approx_median(DISTINCT x) FROM (VALUES (1.0), (1.0), (2.0), (9.0)) AS t(x)").await, ScalarValue::Float64(Some(2.0)));
-        let e = refusal(&ctx, "SELECT approx_percentile_cont(DISTINCT x, 0.5) FROM (VALUES (1.0), (2.0)) AS t(x)").await;
-        assert!(format!("{e:#}").contains("(DISTINCT) aggregations are not available"), "{e:#}");
+        // (two arguments: `distinct::Apart` gives the sketch each value once)
+        assert_eq!(value(&ctx, "SELECT approx_percentile_cont(DISTINCT x, 0.5) FROM (VALUES (1.0), (1.0), (2.0), (9.0)) AS t(x)").await, ScalarValue::Float64(Some(2.0)));
     }
 }

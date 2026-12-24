@@ -75,7 +75,7 @@ fn planned(state: &dyn Session, schema: &SchemaRef, sql: &str) -> Result<Expr> {
     let own = in_the_nodes_zone(session)?;
     let session = own.as_ref().unwrap_or(session);
     let df = DFSchema::try_from(schema.as_ref().clone())?;
-    let e = crate::row_filter::printed_expr(session, sql, &df)?; // (in a filter's dialect, never its reader's: 11-20 audit H2)
+    let e = session.create_logical_expr(sql, &df)?;
     let simplifier = ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::new(df.clone())).build());
     simplifier.simplify(simplifier.coerce(e, &df)?)
 }

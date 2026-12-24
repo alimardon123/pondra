@@ -27,7 +27,7 @@ use std::sync::{Arc, LazyLock};
 const COUNTING: &[&str] = &["sum", "avg", "count", "string_agg", "array_agg", "listagg", "group_concat"];
 
 /// A call of one of `COUNTING`.
-static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b({})\s*\(", COUNTING.join("|"))).expect("a regex"));
+static CALL: crate::text::Look = crate::text::Look::new(COUNTING, || Regex::new(&format!(r"(?i)\b({})\s*\(", COUNTING.join("|"))).expect("a regex"));
 
 /// The look that has the front read a text for `fan_out`: a call of one of `COUNTING` and a JOIN, or a comma between two
 /// FROM items. Its trigger is the aggregates' names, so the look is asked only of a text that names one.
@@ -37,7 +37,7 @@ pub(crate) fn look() -> crate::passes::Pass {
 
 /// Does `sql` join two things and call one of `COUNTING`? A comma between two items after a FROM counts as a join.
 fn joins(sql: &str) -> bool {
-    static JOINED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bjoin\b|\bfrom\s+[^;()]*?\w\s*,\s*\w").expect("a regex"));
+    static JOINED: crate::text::Look = crate::text::Look::new(&["join", ","], || Regex::new(r"(?i)\bjoin\b|\bfrom\s+[^;()]*?\w\s*,\s*\w").expect("a regex"));
     CALL.is_match(sql) && JOINED.is_match(sql)
 }
 

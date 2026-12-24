@@ -19,7 +19,7 @@ use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::compute::{cast, interleave};
 use datafusion::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{internal_datafusion_err, Result, Statistics};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileScanConfig;
@@ -110,7 +110,7 @@ fn late(p: &Arc<dyn ExecutionPlan>, config: &Arc<ConfigOptions>) -> Result<Optio
     }
     let mut keys: Vec<usize> = vec![];
     for e in sort.expr().iter() {
-        e.expr.apply(|n| {
+        crate::optimize::values_seen(&e.expr, &mut |n| {
             if let Some(i) = n.downcast_ref::<Column>().map(|c| of_scan(c.index())).filter(|i| !keys.contains(i)) {
                 keys.push(i);
             }

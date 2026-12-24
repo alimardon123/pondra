@@ -13,7 +13,7 @@ name: singlenode-bench
 # singlenode-<suite>. The data is public (ClickBench) or generated (TPC-H): no secrets.
 #
 # Weekly on main (Sundays); by hand (Actions → singlenode-bench → Run workflow: suite, sf,
-# partitions); and on a pull request labelled `bench` (train.yml starts it), which benchmarks that pull request's commit
+# partitions); and on a pull request labelled `bench` (label.yml starts it), which benchmarks that pull request's commit
 # with its build run's binary (or one built here, when that run isn't there).
 
 on:

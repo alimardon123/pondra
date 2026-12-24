@@ -23,7 +23,7 @@ const WANT: &str = "ALTER VIEW … ADD | DROP CONSTRAINT: a view takes PRIMARY K
 
 /// A name as SQL writes it: parts bare or in double quotes, joined by dots (one group).
 const NAME: &str = r#"((?:"(?:[^"]|"")*"|\w+)(?:\s*\.\s*(?:"(?:[^"]|"")*"|\w+))*)"#;
-static ALTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r#"(?is)^\s*ALTER\s+(MATERIALIZED\s+)?VIEW\s+(IF\s+EXISTS\s+)?{NAME}\s+((?:ADD|DROP)\b.*)$"#)).expect("a regex"));
+static ALTER: crate::text::Look = crate::text::Look::new(&["alter"], || Regex::new(&format!(r#"(?is)^\s*ALTER\s+(MATERIALIZED\s+)?VIEW\s+(IF\s+EXISTS\s+)?{NAME}\s+((?:ADD|DROP)\b.*)$"#)).expect("a regex"));
 static ADD_IF_NOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^ADD\s+CONSTRAINT\s+IF\s+NOT\s+EXISTS\s+").expect("a regex"));
 
 /// `ALTER [MATERIALIZED] VIEW v ADD | DROP CONSTRAINT`, which changes a view's facts and the parser doesn't take: None for any

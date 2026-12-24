@@ -518,7 +518,7 @@ pub enum Source {
 }
 
 /// The options `COPY INTO` takes: the reader's own (`read_*`'s names) and FORCE.
-const LOAD_KNOWN: &[&str] = &["format", "header", "delim", "sep", "delimiter", "quote", "escape", "comment", "new_line", "all_varchar", "compression", "force"];
+const LOAD_KNOWN: &[&str] = &["format", "header", "delim", "sep", "delimiter", "quote", "escape", "comment", "new_line", "all_varchar", "newlines_in_values", "compression", "force"];
 
 /// How long a file's load record is kept (a named job's mark, `store::retention_ms`), and so how old a file may be and
 /// still be loaded again without FORCE: a file last changed before this window is skipped, as its record may be gone.
@@ -636,13 +636,19 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(job_of(&load)), owner(), by);
         let out = match crate::log::placed_as(placed, insert).await {
             Ok(out) => out,
-            Err(e) => return Err(match refused_text(&e, &texts) {
-                Some(cell) => {
-                    let place = place_of(lake, &p.url, p.dialect, Some(cell), &by.scope).await;
-                    crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
-                }
-                None => refused_at(lake, &query, &p.url, p.dialect, &decimals, e, &by.scope).await,
-            }),
+            Err(e) => {
+                let dialect = match &p.shaped {
+                    Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, &by.scope).await, // (a value refused)
+                    _ => p.dialect,
+                };
+                return Err(match refused_text(&e, &texts) {
+                    Some(cell) => {
+                        let place = place_of(lake, &p.url, dialect, Some(cell), &by.scope).await;
+                        crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
+                    }
+                    None => refused_at(lake, &query, &p.url, dialect, &decimals, e, &by.scope).await,
+                });
+            }
         };
         if let Some(rows) = out["rows"].as_u64() {
             loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": rows}));
@@ -665,6 +671,7 @@ struct Piece {
     query: String,
     reader: Option<(String, BTreeMap<String, String>)>,
     dialect: Option<Dialect>, // (how the file's CSV reader splits it, when the cell scan can follow it)
+    shaped: Option<crate::ext_names::Spec>, // (a query's own CSV file, read as its shape shows: its dialect is `shown_dialect`'s, asked for only once a value is refused)
 }
 
 /// The source's files, as `(what to show, headerless CSV?, the files)`. A path's reader is its
@@ -683,6 +690,13 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
                 reader.insert("union_by_name".to_string(), "true".to_string());
             }
             reader.extend(options.iter().filter(|(k, _)| !matches!(k.as_str(), "format" | "force")).map(|(k, v)| (k.clone(), v.clone())));
+            if format == "csv" {
+                // (COPY INTO's own reading: a header and a comma unless given, so no file's shape is found behind its back)
+                reader.entry("header".to_string()).or_insert_with(|| "true".to_string());
+                if !["delim", "sep", "delimiter"].iter().any(|k| reader.contains_key(*k)) {
+                    reader.insert("delim".to_string(), ",".to_string());
+                }
+            }
             let dialect = (format == "csv").then(|| dialect_of(&reader)).flatten();
             let query_of = (format.clone(), reader.clone());
             (p.clone(), crate::ext_names::Spec { urls: vec![p], format, options: reader }, Some(query_of), dialect)
@@ -716,9 +730,17 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
         };
         let query = crate::routines::expand(lake, &query, scope).await?;
         let version = o.e_tag.clone().unwrap_or_else(|| format!("{}-{}", o.size, o.last_modified.timestamp_millis()));
-        pieces.push(Piece { url, version, modified: o.last_modified.timestamp_millis().max(0) as u64, query, reader: query_of.clone(), dialect });
+        let shaped = (query_of.is_none() && dialect.is_some()).then(|| crate::ext_names::Spec { urls: vec![url.clone()], ..spec.clone() });
+        pieces.push(Piece { url, version, modified: o.last_modified.timestamp_millis().max(0) as u64, query, reader: query_of.clone(), dialect, shaped });
     }
     Ok((shown, positional, pieces))
+}
+
+/// The dialect of `spec`'s one file, read as its options settle from the file's shape (`ext::meta`'s): None when no options are settled,
+/// or they name no dialect.
+async fn shown_dialect(lake: &Lake, spec: &crate::ext_names::Spec, scope: &crate::rights::Scope) -> Option<Dialect> {
+    let m = crate::ext::meta(lake, &crate::ext_names::name(spec), scope).await.ok()??;
+    dialect_of(&m.ext?.options)
 }
 
 /// `SELECT * FROM read_csv('file', header => true)`: one file, read as a table's reader reads it, with the columns `types`
