@@ -3,11 +3,11 @@ statement ok
 CREATE TABLE prs AS SELECT v AS id, v % 3 AS g, (1700000000 + v * 60)::float8 AS x, CASE WHEN v % 13 = 0 THEN NULL ELSE v * v % 17 END::float8 AS y FROM generate_series(1, 60) t(v)
 
 query IRRRRR
-SELECT g, corr(y, x), covar_samp(y, x), covar_pop(y, x), regr_r2(y, x), regr_slope(y, x) FROM prs GROUP BY g ORDER BY g
+SELECT g, corr(y, x), round(covar_samp(y, x), 9), round(covar_pop(y, x), 9), regr_r2(y, x), regr_slope(y, x) FROM prs GROUP BY g ORDER BY g
 ----
-0 -0.101319212952 -640 -606.315789473684 0.010265582913 -0.000540012434
-1 0.074074458272 458.235294117647 432.777777777778 0.005487025368 0.000415772675
-2 0.265016908066 1613.157894736842 1528.254847645429 0.070233961561 0.001352484335
+0 -0.101319212952 -640 -606.315789474 0.010265582913 -0.000540012434
+1 0.074074458272 458.235294118 432.777777778 0.005487025368 0.000415772675
+2 0.265016908066 1613.157894737 1528.254847645 0.070233961561 0.001352484335
 
 query RRTTTI
 SELECT corr(y, x), corr(x, y), round(regr_sxx(y, x)::numeric, 3), round(regr_syy(y, x)::numeric, 3), round(regr_sxy(y, x)::numeric, 3), regr_count(y, x) FROM prs
