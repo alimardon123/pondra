@@ -580,8 +580,8 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Memory, r#"how long a query waits for its turn. Past it, it is refused with SQLSTATE `53300`: try again, or ask another node"#),
     node("PONDRA_READ_TOKEN", Secret, No).flag("flight", "Access tokens (also PONDRA_READ_TOKEN, PONDRA_WRITE_TOKEN, \
         PONDRA_ADMIN_TOKEN): reading needs any, writing rows write or admin, tables/views/tasks admin. Give every node the same \
-        ones. None set: a node only this machine can reach (127.0.0.1) asks no one to sign in, and any other makes the lake's first user and \
-        prints its token.")
+        ones. None set, in a lake with no users: a node only this machine can reach (127.0.0.1) asks no one to sign in, and any other \
+        makes the lake's first user and prints its token once.")
         .on(Topic::Access, r#"the read token, when `--read-token` is not given. Reading needs any token"#),
     node("PONDRA_REJOIN_DRAIN_SECS", Secs, Is("10"))
         .on(Topic::Stopping, r#"how long a node that restarts to rejoin its cluster (after its leader is gone, or a newer one leads) waits for the requests it is running to answer, at most 15 s. A node that only follows a newer leader waits `PONDRA_FOLLOW_DRAIN_SECS` instead. `0`: it restarts at once"#),

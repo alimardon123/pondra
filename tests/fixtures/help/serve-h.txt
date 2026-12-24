@@ -59,7 +59,7 @@ Options:
       --flight <FLIGHT>
           Also speak Arrow Flight and Flight SQL here (e.g. 0.0.0.0:8815): ADBC, JDBC and pyarrow clients, Arrow in and out; a table's log as a columnar stream
       --read-token <READ_TOKEN>
-          Access tokens (also PONDRA_READ_TOKEN, PONDRA_WRITE_TOKEN, PONDRA_ADMIN_TOKEN): reading needs any, writing rows write or admin, tables/views/tasks admin. Give every node the same ones. None set: a node only this machine can reach (127.0.0.1) asks no one to sign in, and any other makes the lake's first user and prints its token
+          Access tokens (also PONDRA_READ_TOKEN, PONDRA_WRITE_TOKEN, PONDRA_ADMIN_TOKEN): reading needs any, writing rows write or admin, tables/views/tasks admin. Give every node the same ones. None set, in a lake with no users: a node only this machine can reach (127.0.0.1) asks no one to sign in, and any other makes the lake's first user and prints its token once
       --write-token <WRITE_TOKEN>
           The token that reads and writes rows (also PONDRA_WRITE_TOKEN)
       --admin-token <ADMIN_TOKEN>
