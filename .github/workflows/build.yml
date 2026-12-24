@@ -85,6 +85,7 @@ jobs:
       profile: ${{ steps.plan.outputs.profile }}
       measure: ${{ steps.plan.outputs.measure }}
       lto: ${{ steps.plan.outputs.lto }}
+      profiled: ${{ steps.plan.outputs.profiled }}
       packages: ${{ steps.plan.outputs.packages }}
       unit: ${{ steps.plan.outputs.unit }}
       crates: ${{ steps.plan.outputs.crates }}
@@ -177,7 +178,7 @@ jobs:
           if [ "$files" = ALL ] || grep -qE "$guides|^tools/docs_check\.py$|^\.github/workflows/build\.yml$" <<< "$files"; then agents=true; fi
           if [ "$files" != ALL ]; then files=$(grep -vE "$guides" <<< "$files" || true); fi
           has() { [ "$files" = ALL ] || grep -qE "$1" <<< "$files"; }
-          bin='^(src/|base/|platform/|catalog/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
+          bin='^(src/|base/|platform/|catalog/|capi/|launcher/|brand/|build\.rs$|tools/(startup_layout\.rs|zig-requirements\.txt|pgo/.*)$|Cargo\.(toml|lock)$)' # (the program and the library, their build scripts and linker; startup.yml's due paths)
           pkg='^(python/|js/|install\.(sh|ps1)$|tools/(package|smoke|package_check)\.py$|tools/(package_check\.mjs|try_packages\.sh|npm_publish\.sh|try_install\.ps1)$)' # (the packages, and what tries them)
           self='^(\.github/workflows/build\.yml|\.github/actions/crate-cache/.*|tools/(crates\.py|rustc_cache\.sh))$' # (the workflow, and its crate cache)
           release=false
@@ -225,9 +226,9 @@ jobs:
           # file, a build script or the dist profile. A new dependency that links a newer glibc symbol (invariant 48), or a
           # link the dist profile can't make, is then found before main, not on it)
           dist_profile() { git show "$1:Cargo.toml" 2>/dev/null | awk '/^\[/ { on = index($0, "[profile.dist") == 1 } on'; }
-          if [ "$profile" = release ] && { has '(^|/)build\.rs$|^Cargo\.lock$' || [ "$(dist_profile "$since")" != "$(dist_profile HEAD)" ]; }; then
+          if [ "$profile" = release ] && { has '(^|/)build\.rs$|^Cargo\.lock$|^tools/pgo/' || [ "$(dist_profile "$since")" != "$(dist_profile HEAD)" ]; }; then
             profile=dist
-            echo "linux-x64 in the dist profile, against glibc 2.17: this changes the lock file, a build script or the dist profile, which only that build tries." >> "$GITHUB_STEP_SUMMARY"
+            echo "linux-x64 in the dist profile, against glibc 2.17: this changes the lock file, a build script, the dist profile or its tuning, which only that build tries." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
           # (the release profile's program beside a dist linux-x64, `release-size`: a change's, a pull request's or a train
@@ -243,11 +244,17 @@ jobs:
             check) echo "The release profile's program is built beside it too (\`release-size\`), held to the release line (and kept, on a train)." >> "$GITHUB_STEP_SUMMARY" ;;
             keep) echo "The release profile's program is measured too (\`release-size\`): this commit's train kept none, and the release line follows main." >> "$GITHUB_STEP_SUMMARY" ;;
           esac
+          # (linux-x64's are built from a profile of the same code at work, ADR-110: a release's, and a change's to how that
+          # is made, which tries it all)
+          profiled=$release
+          if [ "$event" = pull_request ] && has '^tools/pgo/'; then profiled=true; fi
+          if [ "$profiled" = true ]; then echo "linux-x64 is built from a profile of itself at work (\`profile\`, about 45 minutes, before it)." >> "$GITHUB_STEP_SUMMARY"; fi
+          echo "profiled=$profiled" >> "$GITHUB_OUTPUT"
           # (a release's packages, a version commit's or a run started by hand, link with fat LTO, his pick 11-14: TPC-DS at
           # SF10 2.4% faster, TPC-H even, the library 6% smaller, but 38 minutes to build against thin's 24, so every other
           # build stays thin: single-node-wip/STATE.md)
           lto=thin
-          if [ "$release" = true ]; then lto=fat; echo "Fat LTO: a release's packages (a version commit, or a run started by hand)." >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ "$profiled" = true ]; then lto=fat; echo "Fat LTO: a release's packages (a version commit, or a run started by hand), or a change to their profile." >> "$GITHUB_STEP_SUMMARY"; fi
           echo "lto=$lto" >> "$GITHUB_OUTPUT"
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
           if [ "$FULL" = true ] && [ "$release" = false ]; then echo "macOS Intel is built on a version commit (the one a release tags) or a run started by hand." >> "$GITHUB_STEP_SUMMARY"; fi
@@ -469,10 +476,42 @@ jobs:
             web/pkg/pondra_web.js
             web/pkg/pondra_web_bg.wasm
 
+  # What linux-x64 is built from, for a release (ADR-110): the program built to count what runs, put to work by our own
+  # benches (tools/pgo/train.py), and its counts. A release whose profile fails is built without one, and says so.
+  profile:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.profiled == 'true' }}
+    name: linux-x64 profile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: ${{ needs.plan.outputs.event != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+          components: llvm-tools # (llvm-profdata, which merges the counts)
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+      - name: Build the program that counts # (every crate anew: main's cached ones don't count)
+        run: tools/pgo/build.sh count cargo build --profile dist --target x86_64-unknown-linux-gnu --workspace --bin pondra
+      - run: pip install -q -r tools/requirements.txt tpchgen-cli==4.0.0
+      - name: Put it to work
+        run: python tools/pgo/train.py target/x86_64-unknown-linux-gnu/dist/pondra pondra.profdata
+      - uses: actions/upload-artifact@v6
+        with:
+          name: linux-x64-profile
+          path: pondra.profdata
+          retention-days: 30
+
   # linux-x64 first, on its own: the suite and the tests after the build need its packages alone,
   # so they start once it is built, never waiting for the slowest platform.
   linux:
-    needs: plan
+    needs: [plan, profile]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.binary == 'true' }}
     name: ${{ matrix.platform }}
     permissions:
@@ -517,6 +556,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - uses: actions/download-artifact@v7 # (what the program is tuned by, ADR-110)
+        if: needs.plan.outputs.profiled == 'true' && matrix.platform == 'linux-x64'
+        continue-on-error: true # (none: built without it, below)
+        with:
+          name: linux-x64-profile
       - name: Build # (the program, the library and its launcher, into one folder: the packages carry the two, the archive the program)
         # (a dist build links the library first and the programs after it: each links the whole engine with LTO,
         # and the two at once lost linux-arm64's runner, 16 GB, on every main build from #131 on)
@@ -527,7 +571,7 @@ jobs:
           AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE: "16"
           # (only builds that ship pay for the startup layout, about 45 s more a link: tools/startup_layout.rs.
           # linux-x64's alone so far: zig's lld has linked it with the script, and arm64's hasn't been tried)
-          PONDRA_STARTUP_LAYOUT: ${{ needs.plan.outputs.event != 'pull_request' && matrix.platform == 'linux-x64' && '1' || '' }}
+          PONDRA_STARTUP_LAYOUT: ${{ (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true') && matrix.platform == 'linux-x64' && '1' || '' }}
           CARGO_PROFILE_DIST_LTO: ${{ needs.plan.outputs.lto }} # (fat for a release's packages, else thin: the plan's `lto`)
           # (the release build's root crate with rustc's parallel front end, through the crate cache's wrapper: 15.8 -> 13.9
           # min on 4 cores and the same program byte for byte, 12-19, tools/rustc_cache.sh. Not the dist builds, which ship:
@@ -543,6 +587,10 @@ jobs:
             export CARGO_PROFILE_DIST_LTO=thin
             "$@"
           }
+          profiled=
+          if [ "${{ matrix.platform }}" = linux-x64 ] && [ "${{ needs.plan.outputs.profiled }}" = true ]; then
+            if [ -f pondra.profdata ]; then profiled="tools/pgo/build.sh use pondra.profdata"; else echo "::warning::no profile: linux-x64's packages are built without one"; fi
+          fi
           if [ "${{ needs.plan.outputs.profile }}" = release ]; then
             # (without setup-python's PKG_CONFIG_PATH, as the host job that saves this cache builds: aws-lc-sys's build
             # script watches it, so with it set every run rebuilt aws-lc-sys and the 12 crates over it, 2.3 of the
@@ -553,8 +601,8 @@ jobs:
           elif [ -n "${{ matrix.zig }}" ]; then
             pip install -r tools/zig-requirements.txt
             # (zig's linker says, on every build, that it ignores the -Wl,-O1 rustc passes it: not a warning of ours)
-            RUSTFLAGS="-A linker_messages" dist cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace --lib
-            RUSTFLAGS="-A linker_messages" dist cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace
+            RUSTFLAGS="-A linker_messages" dist $profiled cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace --lib
+            RUSTFLAGS="-A linker_messages" dist $profiled cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace
           else
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace --lib
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace
@@ -584,7 +632,7 @@ jobs:
         if: matrix.platform == 'linux-x64'
         run: python tools/inprocess_check.py --bin "$BIN" --lib "$(dirname "$BIN")/libpondra_lib.so"
       - name: The startup layout held # (a stale tools/startup.txt, which startup.yml traces again each night the code changed, or a build without the script)
-        if: matrix.platform == 'linux-x64' && needs.plan.outputs.event != 'pull_request'
+        if: matrix.platform == 'linux-x64' && (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true')
         # (read from disk since #205, which drops the program and the library from the page cache first; before it, as
         # just built: the program 26.6 MB on a0eae4f, 29.1-29.8 on main from dcf17f1 to d514755 as the list aged, a build
         # without the layout about 95. The library, which the packages run, is reported until main has measured it)

@@ -5,6 +5,7 @@
 //! `PONDRA_STARTUP_LAYOUT` set, a Linux build puts the functions listed in `tools/startup.txt` (written by
 //! `tools/startup_order.py`) next to each other ahead of the rest, and keeps 16–20 MB. lld matches every
 //! section against every name, which makes the link about 45 s longer, so builds that nobody ships leave it out.
+//! `profiled` is a build from a profile (`tools/pgo/build.sh`), where any function may be marked as run often or cold.
 use std::{env, fs, path::PathBuf};
 
 /// The linker script for this build, from the list at `list`, or None when the layout isn't asked for or the
@@ -12,17 +13,22 @@ use std::{env, fs, path::PathBuf};
 pub fn script(list: &str) -> Option<PathBuf> {
     println!("cargo:rerun-if-env-changed=PONDRA_STARTUP_LAYOUT");
     // (an empty value is no value, as for every setting: CI gives it empty to pull requests)
-    if env::var("PONDRA_STARTUP_LAYOUT").unwrap_or_default().is_empty() || env::var("CARGO_CFG_TARGET_OS").ok()? != "linux" {
+    let asked = env::var("PONDRA_STARTUP_LAYOUT").unwrap_or_default();
+    if asked.is_empty() || env::var("CARGO_CFG_TARGET_OS").ok()? != "linux" {
         return None;
     }
+    let profiled = asked == "profiled";
     println!("cargo:rerun-if-changed={list}");
     let mut out = String::from("SECTIONS {\n  .text.startup : {\n    *(\n");
     for line in fs::read_to_string(list).expect(list).lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         // A function LLVM took for cold (`unlikely.` in the list) has its section under `.text.unlikely.`; it
         // may not be cold in the next build, so both. Both for every function made the link twice as long.
         let name = line.strip_prefix("unlikely.").unwrap_or(line);
-        if name != line {
+        if name != line || profiled {
             out += &format!("      .text.unlikely.{name}\n");
+        }
+        if profiled {
+            out += &format!("      .text.hot.{name}\n");
         }
         out += &format!("      .text.{name}\n");
     }
