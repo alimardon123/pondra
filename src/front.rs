@@ -330,11 +330,21 @@ pub struct Expanded {
     /// text pass, host statement or tree pass changed it; `Tree` where only tree passes did, on the input's own parse;
     /// `Lost` where text changed before the parse (`statement::ran`, `statement::spanned`).
     pub sent: Places,
+    /// The headings of its answer as its input wrote them, where the front wrote `tree`; None: `text`'s own (`headings`).
+    pub headings: Option<Arc<crate::headings::Headings>>,
 }
 
 impl Expanded {
+    /// What its answer's columns are headed by, from the statement as written.
+    pub fn headings(&self) -> Option<Arc<crate::headings::Headings>> {
+        match self.tree {
+            Some(_) => self.headings.clone(),
+            None => crate::headings::written(&self.text),
+        }
+    }
+
     /// A statement's text as it is, with no tree of the front's.
-    pub fn of_text(text: String) -> Expanded { Expanded { text, tree: None, sent: Places::Lost } }
+    pub fn of_text(text: String) -> Expanded { Expanded { text, tree: None, sent: Places::Lost, headings: None } }
 }
 
 /// The front, as text: `expand_front`'s.
@@ -384,7 +394,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let as_written = || {
         Ok(match crate::expander::named_apart(sql) {
             Some(apart) => Expanded::of_text(apart),
-            None => Expanded { text: sql.to_string(), tree: None, sent: Places::of(sql, input) }, // (the caller's own, unless a text pass or the host's statements changed it)
+            None => Expanded { text: sql.to_string(), tree: None, sent: Places::of(sql, input), headings: None }, // (the caller's own, unless a text pass or the host's statements changed it)
         })
     };
     let measure_views = Host::measure_views(host, sql).await?;
@@ -403,6 +413,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Err(e) if !crate::layout::worded(sql) && crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
         Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
+    let headings = crate::headings::Headings::of(&stmts); // (before a pass writes an item otherwise)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::refuses(sql);
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
@@ -449,7 +460,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     // another text (a view's, a macro's) its own text's, which `codes::checked` tells apart; a form a hook read from the
     // statement's tokens, DuckDB's FROM first with a WHERE among them, keeps the places of the tokens it kept)
     let sent = Places::of(sql, input).and(Places::Tree);
-    Ok(Expanded { text, tree, sent })
+    Ok(Expanded { text, tree, sent, headings })
 }
 
 #[cfg(test)]

@@ -14760,7 +14760,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             let tree = |sql: &str| Some(std::sync::Arc::new(crate::parsed::generic(sql)));
             let one = |b: Vec<datafusion::arrow::record_batch::RecordBatch>| b[0].column(0).as_primitive::<Int64Type>().value(0);
-            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: crate::codes::Places::Lost };
+            let front = Expanded { text: "SELECT 1 AS a".into(), tree: tree("SELECT 2 AS a"), sent: crate::codes::Places::Lost, headings: None };
             match (app.query_front(&front, &[], Some("0"), &node.scope).await, crate::parsed::checked()) {
                 (Err(e), true) => assert!(format!("{e:#}").contains("one parse"), "{e:#}"),
                 (r, checked) => assert_eq!((one(r.unwrap()), checked), (2, false), "planned from the tree"),
@@ -14769,7 +14769,7 @@ mod tests {
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
             crate::write::on_node(&app, crate::write::parse("INSERT INTO t VALUES (7)").unwrap(), None, &node).await.unwrap();
             let sql = "SELECT *, _row_id FROM t";
-            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: crate::codes::Places::Lost }, &[], Some("0"), &node.scope).await.unwrap();
+            let b = app.query_front(&Expanded { text: sql.into(), tree: tree(sql), sent: crate::codes::Places::Lost, headings: None }, &[], Some("0"), &node.scope).await.unwrap();
             let names: Vec<String> = b[0].schema().fields().iter().map(|f| f.name().clone()).collect();
             assert_eq!(names, ["a", "_row_id"], "`*` without the system columns, rewritten in the tree");
             // (in a statement's context, with no tree: its text parsed once and rewritten as a tree, an ASOF JOIN's too, which
@@ -14787,7 +14787,7 @@ mod tests {
                     assert!(printed != sql && crate::parsed::already(&printed).is_none(), "its print is no text's parse: {printed}");
                 }
                 // (the files door plans the ASOF query from its front's tree too: its answer is the same, and its print is no text's parse)
-                let asof_front = Expanded { text: asof.into(), tree: tree(asof), sent: crate::codes::Places::Lost };
+                let asof_front = Expanded { text: asof.into(), tree: tree(asof), sent: crate::codes::Places::Lost, headings: None };
                 let answer = crate::statement::query(&app, &asof_front, &crate::statement::How { spread: Some("0"), ..crate::statement::How::NONE }, true, &node.scope, crate::answer::Takes::Rows).await.unwrap();
                 let b = crate::statement::whole(answer).await.unwrap().rows;
                 assert_eq!(one(b), 40, "the files door: the latest quote at or before the trade");

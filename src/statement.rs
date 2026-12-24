@@ -1199,7 +1199,7 @@ async fn run_once(app: &App, how: &How<'_>, front: &crate::front::Expanded, para
         // (an answer in a format that streams may be sent to the door from its plan, `query::collect_or_send`; an
         // EXPLAIN's is collected)
         let _armed = takes.pieces().filter(|_| !crate::explain::asked(&front.text)).map(crate::query::arm);
-        crate::app::answering(async {
+        crate::app::answering(front.headings(), async {
             match files {
                 true => {
                     // (a file here: this node only; planned from its tree, rewritten as `query_front` rewrites it, but with
@@ -1889,7 +1889,7 @@ pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights:
 /// moves without a commit (the clock, the session's temporary tables or settings, whoever asks), or one cut or too big to keep.
 pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Scope) -> anyhow::Result<(bytes::Bytes, String)> {
     let run = || async {
-        let batches = crate::app::answering(app.query(sql, None, scope)).await?;
+        let batches = crate::app::answering(crate::headings::written(sql), app.query(sql, None, scope)).await?;
         let cut = batches.first().and_then(|b| crate::answer::cut_at(b.schema_ref())).map_or(String::new(), |n| format!(",\"cut\":{n}"));
         let rows = crate::answer::render(&batches, None, &|rows| crate::pages::keep(&app.lake, scope, rows))?;
         let keep = (cut.is_empty() && !big(&batches)).then(|| rows.clone());

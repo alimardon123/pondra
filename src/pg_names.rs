@@ -8,6 +8,8 @@
 //! way as the columns (a `*` inside a scalar subquery, a list that doesn't fit the schema), the answer
 //! keeps DataFusion's names.
 
+use std::sync::Arc;
+
 use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::sql::sqlparser::ast::{self, AccessExpr, Expr, ObjectName, Query, SelectItem, SetExpr, Statement, TrimWhereField};
 
@@ -201,35 +203,14 @@ fn last(n: &ObjectName) -> String { n.0.last().and_then(|p| p.as_ident()).map(id
 
 /// The names of `schema`'s columns by place, as Postgres names them. A `Named` item is one column with its
 /// own name. The columns a `Spread` covers keep the schema's names, since a table's columns are never
-/// renamed (DataFusion's `oid_1` is only ever on an item the query wrote). A `Spread` covers the columns
-/// the `Named` items leave. None when the places can't be known: a count that doesn't fit, or two runs of
-/// `Spread`s with a `Named` item between them.
+/// renamed (DataFusion's `oid_1` is only ever on an item the query wrote). None when the places can't be known (`headings::places`).
 pub fn named(schema: &Schema, items: &[Item]) -> Option<Vec<String>> {
-    let fields = schema.fields();
-    let fixed = items.iter().filter(|i| matches!(i, Item::Named(_))).count();
-    // (a run of spreads starts at a spread that is first or follows a named item)
-    let runs = items.windows(2).filter(|w| matches!(w, [Item::Named(_), Item::Spread])).count() + usize::from(matches!(items.first(), Some(Item::Spread)));
-    if runs > 1 {
-        return None;
-    }
-    let width = fields.len().checked_sub(fixed)?;
-    if runs == 0 && width != 0 {
-        return None;
-    }
-    let mut out: Vec<String> = vec![];
-    let mut spread_done = false;
-    for it in items {
-        match it {
-            Item::Named(name) => out.push(name.clone()),
-            Item::Spread if !spread_done => {
-                spread_done = true;
-                let at = out.len(); // (the named items before the run are one column each)
-                out.extend(fields[at..at + width].iter().map(|f| f.name().clone()));
-            }
-            Item::Spread => {}
-        }
-    }
-    Some(out)
+    let spreads: Vec<bool> = items.iter().map(|i| matches!(i, Item::Spread)).collect();
+    let name = |(f, place): (&Arc<Field>, Option<usize>)| match place.map(|i| &items[i]) {
+        Some(Item::Named(name)) => name.clone(),
+        _ => f.name().clone(),
+    };
+    Some(schema.fields().iter().zip(crate::headings::places(schema.fields().len(), &spreads)?).map(name).collect())
 }
 
 /// The name a column is sent under: its Postgres name when `pg_types::typed` gave it one, else its own.
