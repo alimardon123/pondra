@@ -5370,9 +5370,9 @@ impl VisitorMut for ReadAs<'_> {
 // ---------------------------------------------------------------- DESCRIBE
 
 /// DuckDB's `DESCRIBE t`, `DESCRIBE 'f.csv'` and `DESCRIBE SELECT …` (`DESC` too): a row per column, in order, with its name, its type as SQL
-/// names it and whether it takes a NULL, in DuckDB's six columns (`key`, `default` and `extra` NULL here). DataFusion's
-/// answer named Arrow's types (`Int32`, `Utf8View`) in three (scales1201/D1). Another form (`DESCRIBE SHARE s`, Spark's
-/// `DESCRIBE EXTENDED t`) is left to whoever reads it.
+/// names it, whether it takes a NULL, its key (`PRI`, `UNI`) and its DEFAULT, in DuckDB's six columns (`extra` NULL, as there).
+/// DataFusion's answer named Arrow's types (`Int32`, `Utf8View`) in three (scales1201/D1). Another form (`DESCRIBE SHARE s`,
+/// Spark's `DESCRIBE EXTENDED t`) is left to whoever reads it.
 pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
     let Some(from) = described(sql) else { return Ok(None) };
     let cols = described_columns(host, &from).await?;
@@ -5380,7 +5380,8 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
         return Ok(None);
     }
     let none = "CAST(NULL AS VARCHAR)";
-    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, '{}', {none}, {none}, {none})", quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
+    let said = |v: Option<&str>| v.map_or_else(|| none.to_string(), quote);
+    let rows = cols.iter().enumerate().map(|(i, c)| format!("({i}, {}, {}, '{}', {}, {}, {none})", quote(&c.name), quote(&c.sql_type), c.takes_null(), said(c.key), said(c.default.as_deref())));
     Ok(Some(format!(
         "SELECT column_name, column_type, \"null\", \"key\", \"default\", extra FROM (VALUES {}) AS __describe(n, column_name, column_type, \"null\", \"key\", \"default\", extra) ORDER BY n",
         rows.collect::<Vec<_>>().join(", ")
@@ -5405,25 +5406,39 @@ pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -
         [s, t] => (host.name(), s.to_string(), t.to_string()),
         _ => (host.name(), "public".to_string(), named.clone()),
     };
-    let rows = cols.iter().enumerate().map(|(i, (name, t, nullable))| format!("({i}, {}, {}, {}, {}, {}, '{}')", quote(&catalog), quote(&schema), quote(&table), quote(name), quote(t), if *nullable { "YES" } else { "NO" }));
+    let rows = cols.iter().enumerate().map(|(i, c)| format!("({i}, {}, {}, {}, {}, {}, '{}')", quote(&catalog), quote(&schema), quote(&table), quote(&c.name), quote(&c.sql_type), c.takes_null()));
     Ok(Some(format!(
         "SELECT table_catalog, table_schema, table_name, column_name, data_type, is_nullable FROM (VALUES {}) AS __columns(n, table_catalog, table_schema, table_name, column_name, data_type, is_nullable) ORDER BY n",
         rows.collect::<Vec<_>>().join(", ")
     )))
 }
 
+/// A column as DESCRIBE and SHOW COLUMNS say it.
+struct Described {
+    name: String,
+    sql_type: String,
+    nullable: bool,
+    key: Option<&'static str>,
+    default: Option<String>,
+}
+
+impl Described {
+    fn takes_null(&self) -> &'static str { if self.nullable { "YES" } else { "NO" } }
+}
+
 /// The columns DESCRIBE and SHOW COLUMNS name for `from` (a table's name, a quoted file name or a query in parentheses), in
-/// order, each its asker may read (`asks::showing`): its name, its one name (a table's column by the type it was declared as
-/// where its Arrow type doesn't say it, `Host::declared`, from the catalog; else `type_names::name`) and whether it takes a NULL.
-async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str) -> Result<Vec<(String, String, bool)>> {
+/// order, each its asker may read (`asks::showing`): its name, its type's one name (a table's column by the type it was declared as
+/// where its Arrow type doesn't say it, else `type_names::name`), whether it takes a NULL, its key and its DEFAULT. A table's
+/// say what it was declared with (`Host::declared`, from the catalog: a plan says every stored column may be NULL).
+async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str) -> Result<Vec<Described>> {
     let cols = crate::asks::shown(host, Ask::Columns(format!("SELECT * FROM {from} LIMIT 0"))).await?; // (the columns its asker may read: `asks::showing`)
-    let declared = match from.starts_with(['(', '\'']) {
+    let mut declared = match from.starts_with(['(', '\'']) {
         true => Default::default(),
         false => host.declared(&crate::text::object_of(from)).await,
     };
     Ok(cols.into_iter().map(|c| {
-        let t = declared.get(&c.name).cloned().unwrap_or(c.sql_type);
-        (c.name, t, c.nullable)
+        let d = declared.remove(&c.name).unwrap_or_default();
+        Described { name: c.name, sql_type: d.sql_type.unwrap_or(c.sql_type), nullable: c.nullable && !d.not_null, key: d.key, default: d.default }
     }).collect())
 }
 

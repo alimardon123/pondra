@@ -44,10 +44,14 @@ impl Asking {
             self.scope.whole()
                 || match attached.iter().find_map(|a| name.strip_prefix(a.as_str()).map(|v| (a, v))) {
                     Some((a, v)) => self.scope.sees_named(&format!("{a}{}", v.strip_prefix("public.").unwrap_or(v))), // (`l.public.v` is `l.v`)
-                    None => self.scope.sees(crate::rights::Object::Table(name)),
+                    None => self.scope.sees(crate::rights::Object::Table(name.strip_prefix("public.").unwrap_or(name))),
                 }
         }
     }
+
+    /// Whether the asker is told the columns `types::declared_of` and `types_of` give of `name`: its own temporary table's (which
+    /// takes a lake table's name), else a table's it may read (one it may not: its columns are told by no door).
+    fn told(&self, name: &str) -> bool { crate::temp::columns_of(name).is_some() || (self.sees())(name) }
 }
 
 impl Host for Asking {
@@ -127,15 +131,15 @@ impl Host for Asking {
 
     async fn enum_labels(&self, name: &str) -> Option<Vec<String>> { crate::types::labels(&self.lake, name).await }
 
-    async fn declared(&self, name: &str) -> HashMap<String, String> {
-        match (self.sees())(name) {
+    async fn declared(&self, name: &str) -> HashMap<String, crate::front::Declared> {
+        match self.told(name) {
             true => crate::types::declared_of(&self.lake, name).await,
-            false => HashMap::new(), // (a name the asker may not read: its columns are told by no door)
+            false => HashMap::new(),
         }
     }
 
     async fn types(&self, name: &str) -> HashMap<String, String> {
-        match (self.sees())(name) {
+        match self.told(name) {
             true => crate::types::types_of(&self.lake, name).await,
             false => HashMap::new(),
         }

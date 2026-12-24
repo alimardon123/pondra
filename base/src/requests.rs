@@ -94,12 +94,12 @@ impl Requests {
 
     /// Adds `bytes` to this statement's share of the SSD tier, if the share stays at most `most`: whether it did.
     pub fn admit(&self, bytes: u64, most: u64) -> bool {
-        self.root().admitted.fetch_update(Relaxed, Relaxed, |a| Some(a.saturating_add(bytes)).filter(|t| *t <= most)).is_ok()
+        self.root().admitted.try_update(Relaxed, Relaxed, |a| Some(a.saturating_add(bytes)).filter(|t| *t <= most)).is_ok()
     }
 
     /// Gives back `bytes` of this statement's share (a fetch that was not started after all).
     pub fn give_back(&self, bytes: u64) {
-        self.root().admitted.fetch_update(Relaxed, Relaxed, |a| Some(a.saturating_sub(bytes))).ok();
+        self.root().admitted.try_update(Relaxed, Relaxed, |a| Some(a.saturating_sub(bytes))).ok();
     }
 
     /// Which statement this is: the address of its outermost counter, the same for each query within it.

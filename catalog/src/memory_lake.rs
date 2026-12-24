@@ -330,7 +330,7 @@ impl Inner {
     /// `reserve` and `Reserved::grow`. Under the setting, everything this process spills must stay within it: the
     /// others' bytes (`ledger::others_hold`) and the lakes' (`on_disk` and `reserved`). Without it, the bytes in flight
     /// come off the disk's free room, which counts only what has landed. The check and the reservation are one
-    /// `fetch_update` on `reserved`, so writes racing for the last of the room can't both take it. The room and
+    /// `try_update` on `reserved`, so writes racing for the last of the room can't both take it. The room and
     /// `on_disk` are read after `reserved` (SeqCst): a landing is on disk before its reservation goes, so it is
     /// counted once, in one or the other, never in neither.
     fn claim(&self, disk: &Disk, bytes: u64) -> Result<(), String> {
@@ -345,7 +345,7 @@ impl Inner {
         };
         self.spilled
             .reserved
-            .fetch_update(SeqCst, SeqCst, |reserved| fits(reserved).then_some(reserved + bytes))
+            .try_update(SeqCst, SeqCst, |reserved| fits(reserved).then_some(reserved + bytes))
             .map(|_| ())
             .map_err(|_| match gb {
                 Some(gb) => format!("this process's spills may take {:.1} MB of disk and hold {} MB there", gb * 1024.0, (self.others() + self.spilled.total()) >> 20),

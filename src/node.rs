@@ -3219,6 +3219,27 @@ mod tests {
                 .iter().map(|(c, t)| (c.to_string(), t.to_string())).collect();
             assert_eq!(pairs(door("DESCRIBE held").await, 0, 1), want, "DESCRIBE");
             assert_eq!(pairs(door("SHOW COLUMNS FROM held").await, 3, 4), want, "SHOW COLUMNS");
+            // What a table was declared with is said too: its key and its NOT NULLs take no NULL, a UNIQUE column, a DEFAULT. (Every
+            // column was said to take one, with no key, before 0.90.) A materialized view's group may be NULL.
+            let whole = |b: Vec<datafusion::arrow::array::RecordBatch>| -> Vec<String> {
+                let shown = |b: &datafusion::arrow::array::RecordBatch, i: usize, c: usize| datafusion::arrow::util::display::array_value_to_string(b.column(c), i).unwrap();
+                b.iter().flat_map(|b| (0..b.num_rows()).map(move |i| [0, 2, 3, 4].map(|c| shown(b, i, c)).map(|t| if t.is_empty() { "-".to_string() } else { t }).join(" "))).collect()
+            };
+            const DECLARED: &str = "(id INT PRIMARY KEY, a VARCHAR(3) NOT NULL, b INT UNIQUE, c INT DEFAULT 5, d INT, e INT, UNIQUE (d, e))";
+            let want = ["id NO PRI -", "a NO - -", "b YES UNI -", "c YES - 5", "d YES - -", "e YES - -"];
+            run(&format!("CREATE TABLE keyed {DECLARED}")).await.unwrap();
+            run("CREATE MATERIALIZED VIEW by_plain AS SELECT plain, count(*) AS n FROM held GROUP BY plain").await.unwrap();
+            assert_eq!(whole(door("DESCRIBE keyed").await), want, "a table's");
+            assert_eq!(pairs(door("SHOW COLUMNS FROM keyed").await, 3, 5).iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["NO", "NO", "YES", "YES", "YES", "YES"]);
+            assert_eq!(whole(door("DESCRIBE by_plain").await)[0], "plain YES - -", "a view's group");
+            for sql in ["CREATE USER ann PASSWORD 'ann-password-1'", "GRANT SELECT ON keyed TO ann"] {
+                run(sql).await.unwrap();
+            }
+            let ann = crate::signin::again(&app, &crate::auth::Credential::Password { user: "ann".into(), password: "ann-password-1".into() }).await.unwrap();
+            for name in ["keyed", "public.keyed"] {
+                let front = crate::routines::expand_front(&app.lake, &format!("DESCRIBE {name}"), &ann.scope).await.unwrap();
+                assert_eq!(whole(app.query_front(&front, &[], Some("0"), &ann.scope).await.unwrap()), want, "{name}, to one who may read it");
+            }
             assert_eq!(pairs(door("SHOW COLUMNS IN held").await, 1, 2)[0], ("public".to_string(), "held".to_string()), "its schema and table");
             assert_eq!(pairs(door("DESCRIBE held_v").await, 0, 1), vec![("u".to_string(), "text".to_string()), ("v".to_string(), "text".to_string())], "a view: its query's types");
             let answer = door("SELECT u, v FROM held").await;
@@ -7702,6 +7723,48 @@ mod tests {
             let e = in_session(&app, "temps-2", "CREATE MATERIALIZED VIEW those AS SELECT id, name FROM customers").await.expect_err("a temporary table's");
             assert!(format!("{e:#}").contains("reads a temporary table"), "{e:#}");
             marks.abort();
+        }
+        .await
+    }
+
+    /// A view of each key's first row that is far behind takes the rows added in steps (`rerun::step`, 1,000 a step in tests), each a
+    /// commit: the rows are those one run gives, a REFRESH waits for the last step, and one with a row deleted since takes it all at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_rows_far_behind_are_taken_in_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let ran = |sql: String| {
+                let (app, node) = (&app, &node);
+                async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            ran("CREATE TABLE t (k BIGINT, v VARCHAR, at BIGINT)".into()).await;
+            ran("INSERT INTO t VALUES (0, 'v0', 0)".into()).await;
+            let first = "SELECT k, v, at FROM (SELECT *, row_number() OVER (PARTITION BY k ORDER BY at DESC) AS r FROM t) WHERE r = 1";
+            ran(format!("CREATE MATERIALIZED VIEW newest AS {first}")).await;
+            crate::jobs::start(&app, true, false, crate::jobs::Paces { quiet: std::time::Duration::from_secs(3600), round: None, every: None });
+            let v: crate::views::View = app.lake.cat.get(&crate::views::view_key("newest")).await.unwrap().unwrap();
+            assert_eq!(v.rerun.as_ref().unwrap().top, Some(true));
+            let id = crate::views::job_id("newest", &v).to_string();
+            for (from, deleted) in [(1, false), (3001, true)] {
+                ran("ALTER MATERIALIZED VIEW newest SUSPEND".into()).await;
+                for i in 0..10 {
+                    ran(format!("INSERT INTO t SELECT n * 7919 % 1700, 'v' || n, n FROM generate_series({0}, {0} + 299) g(n)", from + i * 300)).await;
+                }
+                if deleted {
+                    ran("DELETE FROM t WHERE at = 5000".into()).await;
+                }
+                let done = app.lake.visible();
+                crate::rerun::refresh_here(&app.lake, "newest").await.unwrap();
+                let commits = app.lake.segments_after(done).await.unwrap().iter().filter(|(_, s)| s.rows_of("newest") > 0).count();
+                assert_eq!(commits, if deleted { 1 } else { 3 }, "3,000 rows, {}", if deleted { "one deleted since" } else { "a step the 1,000 or more of four commits, and what is left" });
+                let marked: u64 = app.lake.cat.get(&crate::store::producer_key(&format!("rerun:{id}"))).await.unwrap().unwrap();
+                assert!(marked >= done, "a REFRESH waits for the last step: {marked} of {done}");
+                let all = |of: String| ran(format!("SELECT string_agg(concat_ws(' ', k, v, at), ',' ORDER BY k) FROM ({of}) x"));
+                assert_eq!(all("SELECT * FROM newest".into()).await, all(first.into()).await);
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
         }
         .await
     }
@@ -13992,7 +14055,7 @@ mod tests {
                 // (meanwhile, under the lock: the change's fold, as a round's; or a compaction of the files it read, as
                 // CHECKPOINT's)
                 match let_go {
-                    false => drop(crate::tier::tier_table(&lake, "k", *lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap()),
+                    false => drop(crate::tier::tier_table(&lake, "k", lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap()),
                     true => assert!(crate::tier::maintain(&lake, "k", std::slice::from_ref(&me), &me, true, None).await.unwrap()),
                 }
                 let before = entry().await;
@@ -18738,7 +18801,7 @@ mod tests {
                 w.put_sent(batch, crate::rules::LeftOut::None, "door-big".into(), seq as u64, None).await.map_err(anyhow::Error::from).unwrap().ack.await.unwrap();
                 node_write(&app, &node, "INSERT INTO big VALUES (-1, 'one'), (-2, NULL)", None).await.unwrap();
             }
-            let upto = *app.lake.hwm.borrow();
+            let upto = app.lake.visible();
             let slices: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", 0, upto).await.unwrap().try_collect().await.unwrap();
             let sizes: Vec<usize> = slices.iter().map(|b| b.num_rows()).collect();
             assert!(sizes.len() > 4 && sizes.iter().max() < Some(&400_000), "four commits, the big ones in slices: {sizes:?}");
@@ -18754,7 +18817,7 @@ mod tests {
             for i in 0..5 {
                 node_write(&app, &node, &format!("INSERT INTO big VALUES ({i}, 'few')"), None).await.unwrap();
             }
-            let few: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", upto, *app.lake.hwm.borrow()).await.unwrap().try_collect().await.unwrap();
+            let few: Vec<RecordBatch> = crate::query::tail_stream(&app.lake, "big", upto, app.lake.visible()).await.unwrap().try_collect().await.unwrap();
             let whole = crate::query::tail_of(&app.lake, "big", upto, None, false, true, false).await.unwrap();
             assert_eq!((few.len(), few[0].num_rows()), (1, 5));
             assert!(few[0] == datafusion::arrow::compute::concat_batches(&whole[0].schema(), &whole).unwrap(), "in the log's order");
@@ -20986,7 +21049,7 @@ mod tests {
             };
             let fold = async || {
                 let me = app.members.me().to_string();
-                crate::tier::tier_table(&app.lake, "t", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+                crate::tier::tier_table(&app.lake, "t", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
             };
             run("CREATE TABLE t (id BIGINT, nation BIGINT)").await;
             assert!(node.scope.nodes_own() && !crate::auth::Principal::token(crate::auth::Role::Admin).scope.nodes_own(), "whose own work a read is (`hot::Seen`)");
@@ -21029,7 +21092,7 @@ mod tests {
             }
             run("UPDATE a SET v = 0 WHERE id = 1").await;
             let me = app.members.me().to_string();
-            crate::tier::tier_table(&app.lake, "a", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            crate::tier::tier_table(&app.lake, "a", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
             assert!(seen[0].marks == seen[2].marks && seen[0].whose() != seen[2].whose(), "{:?}", seen.iter().map(|m| m.whose()).collect::<Vec<_>>());
             assert_eq!(entry().await.whose(), seen[2].whose());
             let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -23118,7 +23181,7 @@ mod tests {
             crate::write::create_table(&app.lake, "late", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
             run_sql(&app, &node, &wide("late", 500)).await.unwrap();
             let me = app.members.me().to_string();
-            crate::tier::tier_table(&app.lake, "late", *app.lake.hwm.borrow(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            crate::tier::tier_table(&app.lake, "late", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
             let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
             let [after] = of(&log, "late").try_into().unwrap();
             gone(&after).await;

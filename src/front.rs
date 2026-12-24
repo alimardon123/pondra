@@ -52,10 +52,10 @@ pub trait Host: Send + Sync {
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send;
     /// An enum type's labels, in order; None: no such type.
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send;
-    /// The types a table's columns were declared as where their Arrow types don't say them (`types::one_name`: `uuid`,
-    /// `character varying(3)`, an enum's name), by column, from the catalog: what DESCRIBE and SHOW COLUMNS name them by.
-    /// Empty for a view, a file, a name with no table or one its asker may not read, and where no catalog runs (a page).
-    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send {
+    /// What a table's columns were declared as, by column, from the catalog: what DESCRIBE and SHOW COLUMNS say of them that
+    /// a plan doesn't. Empty for a view, a file, a name with no table or one its asker may not read, and where no catalog
+    /// runs.
+    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, Declared>> + Send {
         let _ = name;
         async { HashMap::new() }
     }
@@ -120,6 +120,19 @@ pub enum Own {
     Go(String),
 }
 
+/// What a table's column was declared as (`Host::declared`).
+#[derive(Default)]
+pub struct Declared {
+    /// Its type's one name where its Arrow type doesn't say it (`types::one_name`: `uuid`, `character varying(3)`, an enum's).
+    pub sql_type: Option<String>,
+    /// It takes no NULL: declared NOT NULL, or a column of the table's PRIMARY KEY.
+    pub not_null: bool,
+    /// Its key as DuckDB's DESCRIBE writes one: `PRI` in the PRIMARY KEY, `UNI` where it is UNIQUE alone.
+    pub key: Option<&'static str>,
+    /// Its DEFAULT, as SQL (`information_schema`'s: an identity column has none but a SERIAL's).
+    pub default: Option<String>,
+}
+
 /// What a name is to the host, for the front's traces (`pg_trace`): a relation's columns by SQL name, each with the
 /// Postgres type it holds as text (none: its Arrow type says), or a stored view's query, with the lake it is in when
 /// that is another, attached one (its query names that lake's tables).
@@ -154,7 +167,7 @@ pub trait Front: Send + Sync {
     fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
-    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
+    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, Declared>>;
     fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
@@ -179,7 +192,7 @@ impl<H: Host + 'static> Front for H {
         })
     }
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> { Box::pin(Host::enum_labels(self, name)) }
-    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::declared(self, name)) }
+    fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, Declared>> { Box::pin(Host::declared(self, name)) }
     fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::types(self, name)) }
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>> { Box::pin(Host::ask(self, sql)) }
     fn collect(&self, frame: DataFrame) -> BoxFuture<'_, Result<Vec<RecordBatch>>> { Box::pin(Host::collect(self, frame)) }
@@ -205,7 +218,7 @@ impl<'x> Host for dyn Front + 'x {
         }
     }
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send { async move { Front::enum_labels(self, name).await } }
-    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::declared(self, name).await } }
+    fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, Declared>> + Send { async move { Front::declared(self, name).await } }
     fn types(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::types(self, name).await } }
     fn ask(&self, sql: &str) -> impl Future<Output = Result<DataFrame>> + Send { async move { Front::ask(self, sql).await } }
     fn collect(&self, frame: DataFrame) -> impl Future<Output = Result<Vec<RecordBatch>>> + Send { Front::collect(self, frame) }
