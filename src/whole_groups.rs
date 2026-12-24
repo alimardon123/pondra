@@ -1,7 +1,9 @@
 //! A GROUP BY groups by what it names. DataFusion's planner adds each column that a plain key tells (one of a table grouped by
 //! its PRIMARY KEY) to the GROUP BY, so that a SELECT may name it, and beside ROLLUP, CUBE or GROUPING SETS it adds it to every
 //! set: `GROUP BY id, ROLLUP (id, c)` never rolled `c` up, without a word (55.1, 12-22). Here the plain keys are written as
-//! one set of their own, `GROUPING SETS ((id)), ROLLUP (id, c)`, which means the same and has nothing added to it.
+//! one set of their own, `GROUPING SETS ((id)), ROLLUP (id, c)`, which means the same and has nothing added to it. And the
+//! planner reads a place, `GROUP BY 1`, only where it stands plain: inside a set each is written as the item it names; and it
+//! refuses a key of several columns, `ROLLUP ((a, b), c)`, which is written as the sets it stands for.
 
 use crate::text;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -9,11 +11,95 @@ use datafusion::common::{Column, Result};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{Aggregate, Expr as Planned, GroupingSet, LogicalPlan};
 use datafusion::sql::parser::Statement;
-use datafusion::sql::sqlparser::ast::{Expr, GroupByExpr, Select, VisitorMut};
+use datafusion::sql::sqlparser::ast::{Expr, GroupByExpr, Select, SelectItem, Value, VisitorMut};
 use std::ops::ControlFlow;
 
 /// Whether `sql` may have such a GROUP BY.
 pub fn wanted(sql: &str) -> bool { text::has_word_ci(sql, &["rollup", "cube", "grouping"]) }
+
+fn sets(e: &Expr) -> bool { matches!(e, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)) }
+
+/// Each place (`GROUP BY ROLLUP (1, 2)`) of `stmt`'s GROUP BYs with sets written as the item it names, refused where it names
+/// none, and each key of several columns as sets (`listed`).
+pub fn by_items(stmt: &mut Statement) -> Result<()> {
+    let mut at = stmt;
+    while let Statement::Explain(e) = at {
+        at = &mut e.statement;
+    }
+    let Statement::Statement(s) = at else { return Ok(()) };
+    match crate::walk::visit_mut(s.as_mut(), &mut Places) {
+        ControlFlow::Break(refused) => Err(crate::codes::for_datafusion(refused)),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+struct Places;
+
+impl VisitorMut for Places {
+    type Break = anyhow::Error;
+
+    fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
+        let GroupByExpr::Expressions(by, _) = &mut s.group_by else { return ControlFlow::Continue(()) };
+        if !by.iter().any(sets) {
+            return ControlFlow::Continue(());
+        }
+        let items = &s.projection;
+        let mut named: Vec<(usize, Expr)> = vec![]; // (each place read in a set, and its item)
+        for e in by.iter_mut() {
+            let (keys, in_sets): (Vec<&mut Expr>, bool) = match e {
+                Expr::Rollup(s) | Expr::Cube(s) | Expr::GroupingSets(s) => (s.iter_mut().flatten().collect(), true),
+                e => (vec![e], false),
+            };
+            for key in keys {
+                let Some(place) = place(key) else { continue };
+                // (behind a `*` no place can be told before the plan)
+                if items.iter().take(place.max(1)).any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))) {
+                    continue;
+                }
+                let Some(SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) = place.checked_sub(1).and_then(|i| items.get(i)) else {
+                    return ControlFlow::Break(crate::codes::coded("42P10", format!("GROUP BY position {place} is not in select list")));
+                };
+                // (told apart by nothing but their place, which the plan doesn't keep: each would be NULL where the other is)
+                if in_sets && named.iter().any(|(p, e)| *p != place && e == item) {
+                    return ControlFlow::Break(crate::codes::coded("0A000", format!("ROLLUP, CUBE or GROUPING SETS of {item} twice: group by it once, and SELECT it once")));
+                }
+                named.push((place, item.clone()));
+                *key = match item {
+                    Expr::Value(_) => Expr::Nested(Box::new(item.clone())), // (a value, no place)
+                    _ => item.clone(),
+                };
+            }
+        }
+        by.iter_mut().for_each(listed);
+        ControlFlow::Continue(())
+    }
+}
+
+/// A ROLLUP or CUBE with a key of several columns, `ROLLUP ((a, b), c)`, which the planner refuses, as the sets it stands for.
+/// (One of twelve keys at most, Postgres's own limit for a CUBE; a longer one stays, and is refused.)
+fn listed(by: &mut Expr) {
+    let (Expr::Rollup(keys) | Expr::Cube(keys)) = &*by else { return };
+    if keys.len() > 12 || keys.iter().all(|k| k.len() == 1) {
+        return;
+    }
+    let of = |keep: &dyn Fn(usize) -> bool| keys.iter().enumerate().filter(|(i, _)| keep(*i)).flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>();
+    *by = Expr::GroupingSets(match by {
+        Expr::Rollup(_) => (0..=keys.len()).rev().map(|n| of(&|i| i < n)).collect(),
+        _ => (0..1_u32 << keys.len()).rev().map(|set| of(&|i| set >> i & 1 == 1)).collect(),
+    });
+}
+
+/// The place a key is: `1`, `(1)`.
+fn place(key: &Expr) -> Option<usize> {
+    match key {
+        Expr::Nested(e) => place(e),
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => n.parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 /// A statement whose GROUP BYs are written so, and the columns that their sets name.
 pub struct Whole {
@@ -43,8 +129,7 @@ impl VisitorMut for InSets {
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
         let GroupByExpr::Expressions(by, _) = &mut s.group_by else { return ControlFlow::Continue(()) };
-        let sets = |e: &Expr| matches!(e, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_));
-        // (a position, `GROUP BY 1, ROLLUP (c)`, is read only where it stands plain)
+        // (a place behind a `*`, `GROUP BY 1, ROLLUP (c)`, is read only where it stands plain)
         if !by.iter().any(sets) || by.iter().all(sets) || by.iter().any(|e| matches!(e, Expr::Value(_))) {
             return ControlFlow::Continue(());
         }
@@ -102,6 +187,30 @@ fn added_to_each(a: &Aggregate, in_sets: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use datafusion::sql::parser::DFParser;
+
+    #[test]
+    fn a_place_in_a_set_is_the_item_it_names() {
+        for (sql, want) in [
+            ("SELECT a + 1 AS n, b, count(*) FROM t GROUP BY ROLLUP (1, 2)", Ok("GROUP BY ROLLUP (a + 1, b)")),
+            ("SELECT a, b, c, count(*) FROM t GROUP BY ROLLUP ((1, 2), c)", Ok("GROUP BY GROUPING SETS ((a, b, c), (a, b), ())")),
+            ("SELECT a, b, c, count(*) FROM t GROUP BY CUBE ((a, b), 3)", Ok("GROUP BY GROUPING SETS ((a, b, c), (c), (a, b), ())")),
+            ("SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS ((1), (2), ())", Ok("GROUP BY GROUPING SETS ((a), (b), ())")),
+            ("SELECT a, b, c, count(*) FROM t GROUP BY 1, ROLLUP (2, c)", Ok("GROUP BY a, ROLLUP (b, c)")),
+            ("SELECT 7, count(*) FROM t GROUP BY ROLLUP (1)", Ok("GROUP BY ROLLUP (((7)))")),
+            ("SELECT *, count(*) FROM t GROUP BY 1, ROLLUP (2)", Ok("GROUP BY 1, ROLLUP (2)")),
+            ("SELECT a, count(*) FROM t GROUP BY 1", Ok("GROUP BY 1")),
+            ("SELECT a FROM t GROUP BY ROLLUP (2)", Err("GROUP BY position 2 is not in select list")),
+            ("SELECT a FROM t GROUP BY 0, ROLLUP (1)", Err("GROUP BY position 0 is not in select list")),
+            ("SELECT a, a AS b FROM t GROUP BY ROLLUP (1, 2)", Err("ROLLUP, CUBE or GROUPING SETS of a twice")),
+        ] {
+            let mut stmt = DFParser::parse_sql(sql).unwrap().pop_front().unwrap();
+            let made = super::by_items(&mut stmt).map(|()| stmt.to_string());
+            match want {
+                Ok(by) => assert_eq!(made.unwrap().split_once(" GROUP").map(|(_, by)| format!("GROUP{by}")).as_deref(), Some(by), "{sql}"),
+                Err(why) => assert!(made.unwrap_err().to_string().contains(why), "{sql}"),
+            }
+        }
+    }
 
     #[test]
     fn plain_keys_beside_sets_are_a_set_of_their_own() {

@@ -397,6 +397,7 @@ pg_json_edit engine
 pg_json_make engine
 pg_json_sets engine
 headings engine
+beside_rows engine
 pg_names engine
 pg_text engine
 pg_trace engine
