@@ -4588,6 +4588,26 @@ mod tests {
         assert_eq!(sent(vec![vec![false, true], vec![true, false]]), (Some(Spread::Keyed), 1), "(k) and (v)");
     }
 
+    /// Each group's first row, over a table sliced by `k`'s ranges: where the rows are when `k` is among the group's columns.
+    #[test]
+    fn first_rows_stay_on_their_ranges_node() {
+        use crate::first_rows::FirstRowsExec;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::physical_plan::{empty::EmptyExec, expressions::Column, repartition::RepartitionExec};
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true), Field::new("v", DataType::Int64, true)]));
+        let col = |name: &str, i: usize| Arc::new(Column::new(name, i)) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
+        let sent = |by: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>| {
+            let share = Arc::new(ShareExec::new(Arc::new(EmptyExec::new(schema.clone()).with_partitions(2)), "p", 1000, Some("k".into()), None).unwrap());
+            let some = Arc::new(FirstRowsExec::by(share, by.clone(), false));
+            let hashed = Arc::new(RepartitionExec::try_new(some, Partitioning::Hash(by.clone(), 2)).unwrap());
+            let whole: Arc<dyn ExecutionPlan> = Arc::new(FirstRowsExec::by(hashed, by, true));
+            let mut sent = vec![];
+            (spread(&whole, &mut sent), sent.len())
+        };
+        assert_eq!(sent(vec![col("k", 0), col("v", 1)]), (Some(Spread::Ranged), 0), "(k, v): on k's node");
+        assert_eq!(sent(vec![col("v", 1)]), (Some(Spread::Keyed), 1), "(v): sent to v's node");
+    }
+
     /// A job's kept buckets are a cache on the node's line (step 11.6): what they hold in memory is counted, and giving back
     /// writes the biggest to disk first, freeing as much as it wrote; a bucket read now keeps its rows, a bucket kept for
     /// every member at once counts and is written once, and every bucket reads back the same rows after.

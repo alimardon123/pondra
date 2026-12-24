@@ -2290,6 +2290,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sanity, looked(Arc::new(crate::morsels::Morsels))); // (after the exchanges and the scans' ranges are in place)
     rules.insert(sanity + 1, looked(Arc::new(crate::true_orders::TrueOrders))); // (after the rules that make steps anew: a GROUP BY takes its rows by this)
     rules.push(Arc::new(crate::held::HeldValues)); // (after the exchanges: its pair goes around the aggregate, above them)
+    rules.push(Arc::new(crate::windows_by_batch::WindowsByBatch)); // (before the counting pair: its windows hold a few rows, and the pair is for DataFusion's)
     rules.push(Arc::new(crate::held::Windows)); // (last: nothing after it moves a window)
     rules.push(looked(Arc::new(crate::few_groups::FewGroups::default()))); // (after it: a partial aggregate's groups found with a table of its own while they're few, once nothing moves it)
     rules.push(looked(Arc::new(crate::nans::NanBounds))); // (every filter, a dynamic one too, is in its scan)
