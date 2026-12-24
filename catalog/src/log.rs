@@ -2527,7 +2527,8 @@ pub fn cut(part: Bytes) -> Result<Vec<Slice>> {
             return Ok(out); // (the end's marker, or the end)
         }
         let short = || anyhow!("a part of the log is cut short");
-        let message = root_as_message(part.get(header..body).ok_or_else(short)?)?;
+        // (its error is no `Error` in a page's build)
+        let message = root_as_message(part.get(header..body).ok_or_else(short)?).map_err(|e| anyhow!("a part of the log can't be read: {e}"))?;
         let end = body + usize::try_from(message.bodyLength())?;
         anyhow::ensure!(end <= part.len(), short());
         match (message.header_type(), message.header_as_record_batch()) {
