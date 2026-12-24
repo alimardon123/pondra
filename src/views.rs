@@ -2279,7 +2279,7 @@ async fn run_here(app: &crate::app::App, a: &Away) -> Result<Ran> {
     let Some(v) = lake.cat.get::<View>(&view_key(&a.view)).await?.filter(|v| identity(v) == a.of) else { return Ok(Ran::default()) };
     match (&a.run, &v.emit, &v.sessions) {
         (&Run::Emit { upto, done }, Some(e), _) => Ok(Ran { rows: emit(lake, log, &a.view, job_id(&a.view, &v), e, upto, done).await?, ..Default::default() }),
-        (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done).await.map(|(rows, reach)| Ran { rows, open: Some(reach), ..Default::default() }),
+        (&Run::Emit { upto, done }, _, Some(s)) => sessions(lake, log, &a.view, &v, s, upto, done, SESSION_ROWS).await.map(|(rows, reach)| Ran { rows, open: Some(reach), ..Default::default() }),
         (&Run::Rerun { done, now, due }, _, _) => {
             let changed = crate::rerun::worked(app, &a.view, &v, done, now, due, a.at).await?;
             Ok(Ran { rows: changed.as_ref().map_or(0, |c| c.rows), changed, ..Default::default() })
@@ -2448,49 +2448,69 @@ pub(crate) async fn append(lake: &Lake, log: &crate::log::Log, table: &str, src:
     Ok(log.append(table.to_string(), src, rows).await?)
 }
 
+/// About the most rows one step of a session view's run cuts into sessions. A run far behind (after a load, or a node's start) goes in
+/// steps, so its memory is bounded at any backlog, as a match view's is.
+const SESSION_ROWS: u64 = 4_000_000;
+
 /// The sessions of `view` the watermark `wm` (µs: `due`) has passed: each key's rows cut where a gap of
 /// `gap_secs` falls, over the rows that may still be in a session not yet emitted (from the
 /// earliest start of those still open), leaving out rows inside a session already emitted. The
-/// closed ones run through the view's SQL and are appended to its table, with the watermark as
-/// the producer's seq (`prev`: `done`), as windows are. The rows appended, and where its next
-/// run reads from (`open_key`).
-async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &Sessions, wm: i64, done: u64) -> Result<(usize, i64)> {
+/// closed ones run through the view's SQL and are appended to its table, with the time they were decided up to as
+/// the producer's seq (`prev`: `done`), as windows are. It goes in steps of about `most` new rows, each decided
+/// up to a time as a run is up to its watermark, back to back for as long as a match view's (`time_steps`). The rows appended,
+/// and where its next run reads from (`open_key`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, s: &Sessions, wm: i64, mut done: u64, most: u64) -> Result<(usize, i64)> {
     let job = job_id(view, v);
-    let producer = format!("emit:{job}");
-    let from: Option<i64> = lake.cat.get(&open_key(job)).await?;
+    let mut from: Option<i64> = lake.cat.get(&open_key(job)).await?;
     let (t, by, at) = (crate::text::quoted(&s.time), s.keys.iter().map(|k| crate::text::quoted(k)).collect::<Vec<_>>().join(", "), |us: i64| format!("to_timestamp_micros({us})"));
     let on = s.keys.iter().map(|k| format!("(e.{0} IS NOT DISTINCT FROM l.{0})", crate::text::quoted(k))).collect::<Vec<_>>().join(" AND ");
     let gap = format!("INTERVAL '{} seconds'", s.gap_secs);
-    let (recent, since) = from.map_or_else(Default::default, |f| (format!(" WHERE session_end > {}", at(f)), format!(" AND e.{t} >= {}", at(f))));
+    let (view_, source) = (crate::text::quoted(view), crate::text::quoted(&v.source));
     let src: TableMeta = lake.cat.get::<TableMeta>(&table_key(&v.source)).await?.context("a session view without its source")?.logical();
+    let time_type = src.schema()?.field_with_name(&s.time)?.data_type().clone();
     let (with, (_, node)) = (sessionized(&v.sql)?, own_work(lake));
     let read = columns_read(lake, &v.source, s, &extended(&src, &s.time)?, &with, &node).await?;
     let columns = read.fields()[..read.fields().len() - 2].iter().map(|f| format!("e.{}", crate::text::quoted(f.name()))).collect::<Vec<_>>().join(", "); // (the source's own)
-    let sql = format!(
-        "WITH _last AS (SELECT {by}, max(session_end) AS _end FROM {view_}{recent} GROUP BY {by}), \
-         _rows AS (SELECT {columns} FROM {source} e LEFT JOIN _last l ON {on} WHERE e.{t} <= {wm}{since} AND (l._end IS NULL OR e.{t} >= l._end)), \
-         _gaps AS (SELECT *, CASE WHEN lag({t}) OVER (PARTITION BY {by} ORDER BY {t}) > {t} - {gap} THEN 0 ELSE 1 END AS _new FROM _rows), \
-         _ids AS (SELECT *, sum(_new) OVER (PARTITION BY {by} ORDER BY {t} ROWS UNBOUNDED PRECEDING) AS _sid FROM _gaps) \
-         SELECT * EXCLUDE (_new, _sid), min({t}) OVER (PARTITION BY {by}, _sid) AS session_start, max({t}) OVER (PARTITION BY {by}, _sid) + {gap} AS session_end FROM _ids",
-        view_ = crate::text::quoted(view), source = crate::text::quoted(&v.source), wm = at(wm),
-    );
-    let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &node).await?, &sql).await?.collect().await?;
-    let (mut closed, mut open) = (vec![], wm);
-    for b in &rows {
-        let (start, end) = (micros(b, "session_start")?, micros(b, "session_end")?);
-        let keep: datafusion::arrow::array::BooleanArray = end.iter().map(|e| e.map(|e| e > done as i64 && e <= wm)).collect();
-        open = start.iter().zip(end.iter()).filter_map(|(s, e)| s.filter(|_| e.is_some_and(|e| e > wm))).fold(open, i64::min);
-        closed.push(datafusion::arrow::compute::filter_record_batch(b, &keep)?);
+    let mut seen = lake.hwm.subscribe();
+    let (mut n, mut points, began) = (0, vec![], crate::clock::Instant::now());
+    loop {
+        let whole = format!("SELECT {t} FROM {source}");
+        let table = session_for(lake, &whole, "", None, &node).await?.table(crate::query::table_ref(&v.source)).await?;
+        let upto = crate::time_steps::next_cut(&mut points, &table, &s.time, &time_type, done, wm, most).await?;
+        let (recent, since) = from.map_or_else(Default::default, |f| (format!(" WHERE session_end > {}", at(f)), format!(" AND e.{t} >= {}", at(f))));
+        let sql = format!(
+            "WITH _last AS (SELECT {by}, max(session_end) AS _end FROM {view_}{recent} GROUP BY {by}), \
+             _rows AS (SELECT {columns} FROM {source} e LEFT JOIN _last l ON {on} WHERE e.{t} <= {upto}{since} AND (l._end IS NULL OR e.{t} >= l._end)), \
+             _gaps AS (SELECT *, CASE WHEN lag({t}) OVER (PARTITION BY {by} ORDER BY {t}) > {t} - {gap} THEN 0 ELSE 1 END AS _new FROM _rows), \
+             _ids AS (SELECT *, sum(_new) OVER (PARTITION BY {by} ORDER BY {t} ROWS UNBOUNDED PRECEDING) AS _sid FROM _gaps) \
+             SELECT * EXCLUDE (_new, _sid), min({t}) OVER (PARTITION BY {by}, _sid) AS session_start, max({t}) OVER (PARTITION BY {by}, _sid) + {gap} AS session_end FROM _ids",
+            upto = at(upto),
+        );
+        let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &node).await?, &sql).await?.collect().await?;
+        let (mut closed, mut open) = (vec![], upto);
+        for b in rows {
+            let (start, end) = (micros(&b, "session_start")?, micros(&b, "session_end")?);
+            let keep: datafusion::arrow::array::BooleanArray = end.iter().map(|e| e.map(|e| e > done as i64 && e <= upto)).collect();
+            open = start.iter().zip(end.iter()).filter_map(|(s, e)| s.filter(|_| e.is_some_and(|e| e > upto))).fold(open, i64::min);
+            closed.push(datafusion::arrow::compute::filter_record_batch(&b, &keep)?);
+        }
+        let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, read.clone(), closed, &with, &node).await?, &with).await?.collect().await?;
+        n += out.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let ack = append(lake, log, view, crate::log::Src { producer: format!("emit:{job}"), seq: upto as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, out).await?;
+        // Read from a gap before the earliest open session: a row that comes later, behind the
+        // watermark, still belongs to a session that ends after it (its own, or an open one it reaches
+        // back to), as Flink's rule has it. From the open session's start, a new key's such row was
+        // never read, or read only when it beat the round that moved the bound. The leader writes it
+        // (`hand_out_away`): a member's catalog takes no writes.
+        let reach = open - s.gap_secs as i64 * 1_000_000;
+        if upto >= wm || ack.conflict || began.elapsed() >= crate::time_steps::STEPS_FOR {
+            return Ok((n, reach));
+        }
+        // (the next step reads the sessions this one emitted: a member sees them once its leader's commit is here)
+        tokio::time::timeout(std::time::Duration::from_secs(5), seen.wait_for(|h| *h >= ack.seg)).await.context("this node is behind the leader")??;
+        (from, done) = (Some(reach), upto as u64);
     }
-    let out = crate::engine::sql(&crate::query::over_ctx(lake, &v.source, read, closed, &with, &node).await?, &with).await?.collect().await?;
-    let n = out.iter().map(RecordBatch::num_rows).sum();
-    append(lake, log, view, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, out).await?;
-    // Read from a gap before the earliest open session: a row that comes later, behind the
-    // watermark, still belongs to a session that ends after it (its own, or an open one it reaches
-    // back to), as Flink's rule has it. From the open session's start, a new key's such row was
-    // never read, or read only when it beat the round that moved the bound. The leader writes it
-    // (`hand_out_away`): a member's catalog takes no writes.
-    Ok((n, open - s.gap_secs as i64 * 1_000_000))
 }
 
 /// Can what follows `table` take its rows' changes (UPDATE, DELETE, MERGE)? A view over the table
