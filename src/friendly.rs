@@ -6297,7 +6297,7 @@ mod tests {
         assert_eq!(call("sum_no_overflow(k)").unwrap(), "sum(k)");
         assert_eq!(call("group_concat(DISTINCT s, ';')").unwrap(), "string_agg(DISTINCT s, ';')");
         assert_eq!(call("listagg(s)").unwrap(), "string_agg(s, ',')");
-        assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("not a window's"));
+        assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("use the n greatest or least in a GROUP BY"));
         assert_eq!(call("arg_max(y, x) OVER (PARTITION BY k)").unwrap(), "first_value(CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN y END) OVER (PARTITION BY k ORDER BY CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN 0 END NULLS LAST, x DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)");
         assert!(call("arg_max(y, x) OVER (ORDER BY k)").unwrap_err().to_string().contains("use the window's form"));
         assert_eq!(call("max(x)").unwrap(), "max(x)");
