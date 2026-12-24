@@ -670,8 +670,9 @@ impl Node {
                     // found no such table until the leader's next checkpoint. Once it holds what its leader had: again.)
                     let _ = lake.caught_up().await;
                     ddl::sync(&lake, false).await?;
-                    if leaving {
-                        // (its lines each need a block of row ids, which the leader gives by a commit: asked for now, beside its statement)
+                    if leaving && (guest != Some(Guest::Reads) || crate::history::on()) {
+                        // (its lines and its rows need a block of row ids, which the leader gives by a commit: asked for now, beside its
+                        // statement; with no history a guest that reads has neither)
                         let (ids, to) = (lake.clone(), crate::log::To::leader(&lake, cluster.leader().addr.clone()));
                         here.tasks.spawn_node(crate::spawns::Vital::Stop, async move { let _ = crate::log::ids(&ids, &to, 0).await; });
                     }

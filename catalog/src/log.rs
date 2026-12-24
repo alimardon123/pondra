@@ -2473,8 +2473,6 @@ mod tests {
         Ok(())
     }
 
-    /// A program folds its lake's log into the store as it stops, once the log is long (`Catalog::checkpoint_last`): a lake that
-    /// only short programs use has no node to do it. A short log stays as it is.
     /// Rows that come while a block of row ids is asked for take theirs from that block, not from one of their own each. Where no
     /// block comes, each asks for itself and says why.
     #[tokio::test]
@@ -2537,6 +2535,8 @@ mod tests {
         Ok(())
     }
 
+    /// A program folds its lake's log into the store as it stops, once the log is long (`Catalog::checkpoint_last`): a lake that
+    /// only short programs use has no node to do it. A short log stays as it is.
     #[tokio::test]
     async fn a_short_program_folds_a_long_log_as_it_stops() -> Result<()> {
         use futures::StreamExt;

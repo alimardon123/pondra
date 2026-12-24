@@ -150,7 +150,8 @@ async fn from_nothing(files: Files, after: impl FnOnce(Files, u64) -> BoxFuture<
 
 /// The catalog as the newest snapshot holds it, with the store's log after its mark laid over it (`read`), as a reader that
 /// moves on by `ahead`, or by itself once it is polled (`log_reader::over`); None when `read` has none, and the caller opens the
-/// store. `listed` is the time before its first request: what the log's listing says is no older than that.
+/// store. `listed` is the time before its first request: what the log's listing says is no older than that. Its values stay slices of the
+/// snapshot's body, which lives as long as they do: for a statement's life that is less than a copy of each (`log_reader::copied`).
 pub async fn opened(store: &Store, folder: bool, cache_dir: Option<std::path::PathBuf>) -> Option<Arc<dyn Kv>> {
     let listed = Began::now();
     let (_, _, all, log) = read(store, slate::log_files(store, None), |files, mark| slate::log_after(store.clone(), files, mark, true), u64::MAX).await.ok()??;

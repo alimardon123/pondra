@@ -387,7 +387,7 @@ fn slow() -> Duration {
     *S.get_or_init(|| Duration::from_millis(crate::env::value("PONDRA_SLOW_MS")))
 }
 
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::env::get("PONDRA_HISTORY").map_or(true, |v| !v.eq_ignore_ascii_case("off")))
 }
