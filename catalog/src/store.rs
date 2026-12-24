@@ -6445,9 +6445,16 @@ pub(crate) mod tests {
         // (a bucket's catalog: a folder's log is as cheap to read as a snapshot, so none is due for it)
         let open = |view| crate::kv::leader(view, store.clone(), "memory://t", None, false, node.clone());
         let one = |k: &str| vec![(k.to_string(), b"1".to_vec())];
+        // (as a stop takes it: `Lake::leave`)
+        async fn taken(cat: &Catalog, term: u64) -> Result<bool> {
+            match cat.snapshot_taken(term, true).await? {
+                Some(write) => write.await.map(|()| true),
+                None => Ok(false),
+            }
+        }
         let first = Catalog::writer(open(None).await?, Instant::now(), &node).await?;
         first.commit(one("x/0"), &[]).await?;
-        assert!(first.snapshot(1).await?, "a snapshot, which a view needs");
+        assert!(taken(&first, 1).await?, "a snapshot, which a view needs");
         first.close().await?;
         let view = crate::kv::view(&store).await;
         assert!(view.is_some(), "the lake's view");
@@ -6457,14 +6464,13 @@ pub(crate) mod tests {
             log.into_iter().max_by(|a, b| a.location.cmp(&b.location)).unwrap().size
         };
         cat.commit(one("x/1"), &[]).await?;
-        cat.wait_durable(cat.committed()).await;
-        assert!(cat.snapshot(2).await?, "its own");
+        assert!(taken(&cat, 2).await?, "its own");
         cat.followed();
         cat.tend().await?;
         assert_eq!(last().await, 0, "the store's own file ends the log");
-        assert!(cat.snapshot(2).await?, "another, though nothing was committed");
+        assert!(taken(&cat, 2).await?, "another, though nothing was committed");
         assert!(last().await > 0, "a commit ends the log");
-        assert!(!cat.snapshot(2).await?, "and no third");
+        assert!(!taken(&cat, 2).await?, "and no third");
         cat.close().await?;
         assert_eq!(crate::kv::view(&store).await.map(|v| v.last()), cat.log_end(), "the next goes on from there");
         Ok(())
