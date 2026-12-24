@@ -2939,6 +2939,13 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
             Split => None,
         },
         "AggregateExec" => everywhere(p, exchanges), // (a final aggregate over all rows)
+        // (each group's first row, in a GROUP BY's two steps: `first_rows`)
+        "FirstRowsExec" if has("FirstRowsExec: some ") => one,
+        "FirstRowsExec" => match one? {
+            Keyed | Whole => one,
+            Ranged => by_range(p.children()[0], &group_keys(p), exchanges).then_some(Ranged),
+            Split => None,
+        },
         "HashJoinExec" if kids[..] == [Ranged, Ranged] && meets(p, exchanges) => Some(Ranged), // (collected or partitioned alike)
         "HashJoinExec" if has("mode=Partitioned,") => keys_sent(p, exchanges).and_then(|_| join(&line, kids[0], kids[1], true)).or_else(|| {
             // A side read whole on every node where each node must hold only its own keys (the
@@ -3133,7 +3140,7 @@ fn ranged(p: &Arc<dyn ExecutionPlan>, i: usize, sent: &[Exchange]) -> bool {
             (JoinSide::Right, _) => ranged(j.right(), c.index, sent),
         });
     }
-    matches!(p.name(), "CoalesceBatchesExec" | "CooperativeExec" | "RepartitionExec" | "CoalescePartitionsExec" | "SortExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" | "SortPreservingMergeExec" | "CountsExec") && ranged(p.children()[0], i, sent)
+    matches!(p.name(), "CoalesceBatchesExec" | "CooperativeExec" | "RepartitionExec" | "CoalescePartitionsExec" | "SortExec" | "FirstRowsExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" | "SortPreservingMergeExec" | "CountsExec") && ranged(p.children()[0], i, sent)
 }
 
 /// Whether hash repartition `p` would send every row to the node it is on already: its keys, in order, are the keys
@@ -3220,7 +3227,7 @@ fn hashed_from(p: &Arc<dyn ExecutionPlan>, i: usize, sent: &[Exchange]) -> Optio
             _ => None,
         };
     }
-    let through = matches!(p.name(), "CoalesceBatchesExec" | "CooperativeExec" | "RepartitionExec" | "CoalescePartitionsExec" | "SortExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" | "SortPreservingMergeExec");
+    let through = matches!(p.name(), "CoalesceBatchesExec" | "CooperativeExec" | "RepartitionExec" | "CoalescePartitionsExec" | "SortExec" | "FirstRowsExec" | "LeanExec" | "HeldValuesExec" | "HeldValuesInExec" | "SortPreservingMergeExec");
     through.then(|| hashed_from(p.children()[0], i, sent)).flatten()
 }
 
@@ -3252,7 +3259,9 @@ fn hash_keys(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn datafusion::physical_pla
 fn one_set(p: &Arc<dyn ExecutionPlan>) -> bool { p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>().is_some_and(|a| a.group_expr().is_single()) }
 
 fn group_keys(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>> {
-    let Some(a) = p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>() else { return vec![] };
+    let Some(a) = p.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>() else {
+        return p.downcast_ref::<crate::first_rows::FirstRowsExec>().map_or(vec![], |f| f.keys().to_vec());
+    };
     a.group_expr().expr().iter().map(|(e, _)| e.clone()).collect()
 }
 
@@ -3374,7 +3383,7 @@ fn shape(p: &Arc<dyn ExecutionPlan>) -> String {
     }
     let what = match p.name() {
         "RepartitionExec" => p.output_partitioning().to_string(),
-        "AggregateExec" | "HashJoinExec" | "AsOfJoinExec" | "CountsExec" | "SortMergeJoinExec" | "SortExec" | "SortExec(TopK)" | "BoundedWindowAggExec" => displayable(p.as_ref()).one_line().to_string(),
+        "AggregateExec" | "HashJoinExec" | "AsOfJoinExec" | "CountsExec" | "SortMergeJoinExec" | "SortExec" | "SortExec(TopK)" | "BoundedWindowAggExec" | "FirstRowsExec" => displayable(p.as_ref()).one_line().to_string(),
         name => name.to_string(),
     };
     // (an aggregate's partial state crosses the nodes in its own layout, which a release may change while its plan's line

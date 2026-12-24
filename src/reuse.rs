@@ -504,6 +504,7 @@ fn unheld(plan: &Arc<dyn ExecutionPlan>, build: &Arc<dyn ExecutionPlan>) -> Resu
 fn grouped(p: &Arc<dyn ExecutionPlan>) -> bool {
     match p.downcast_ref::<AggregateExec>() {
         Some(a) => !a.group_expr().expr().is_empty() && !matches!(a.mode(), AggregateMode::Partial),
+        None if p.downcast_ref::<crate::first_rows::FirstRowsExec>().is_some_and(|f| f.whole()) => true,
         None => passes(p) && p.children().first().is_some_and(|c| grouped(c)),
     }
 }
@@ -525,7 +526,7 @@ fn whole(p: &Arc<dyn ExecutionPlan>) -> bool {
 /// Does `p` group at its top, through what keeps the groups' rows as they are (a window over them adds a column)?
 fn groups_at_top(p: &Arc<dyn ExecutionPlan>) -> bool {
     match p.name() {
-        "AggregateExec" => true,
+        "AggregateExec" | "FirstRowsExec" => true,
         "ProjectionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "RepartitionExec" | "SortExec" | "SortPreservingMergeExec" | "FilterExec"
         | "BoundedWindowAggExec" | "WindowAggExec" => {
             p.children().first().is_some_and(|c| groups_at_top(c))

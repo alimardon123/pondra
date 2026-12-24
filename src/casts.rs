@@ -771,6 +771,9 @@ pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
         return pondra_base::nested::rebuilt(a, &leaf_texts_type(a.data_type()), &|c, _| leaf_texts(c));
     }
     let f = ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?;
+    if let Some(moments) = crate::moment_text::of(a, |i| leaf(a.as_ref(), &f, i))? {
+        return Ok(moments);
+    }
     let mut out = StringBuilder::with_capacity(a.len(), a.len() * 24);
     for i in 0..a.len() {
         if a.is_null(i) {
@@ -784,6 +787,10 @@ pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     }
     Ok(Arc::new(out.finish()))
 }
+
+/// Row `i`'s text as `leaf` writes it alone.
+#[cfg(test)]
+pub(crate) fn leaf_at(a: &ArrayRef, i: usize) -> Result<String> { leaf(a.as_ref(), &ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?, i) }
 
 /// The type of `leaf_texts` of a column of `t`: text, or a list of texts.
 fn leaf_texts_type(t: &DataType) -> DataType {

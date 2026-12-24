@@ -3844,8 +3844,9 @@ pub(crate) async fn readers_refuse(lake: &Lake, name: &str, m: &TableMeta, colum
 /// Do the rows there already read as `sql_type`, so that the column's entry alone changes and no row is written (`Retype`)? True
 /// where the stored type is the column's own or widens (`widens`), and no other check of the rows is needed: false for an enum;
 /// a type the lake checks as it is written (uuid, JSON, JSONB, one `column_types::stored` knows) when the column doesn't hold
-/// that very type; a moment that loses digits past the second (`Narrowed::Places`: rounded, so the rows are written again); and a
-/// column a partition, a spec or a whole-table rule reads.
+/// that very type; a moment that loses digits past the second (`Narrowed::Places`: rounded, so the rows are written again); a
+/// column a partition, a spec or a whole-table rule reads; and a REAL a CHECK reads (`c <= 0.1` holds a REAL 0.1, not that value
+/// as a DOUBLE).
 pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type: &str) -> Result<bool> {
     let Some(stored) = m.stored(column).map(str::to_string) else { return Ok(false) };
     let (planned, held, enumerated) = crate::write::column_type(lake, sql_type).await?;
@@ -3858,11 +3859,13 @@ pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type:
         return Ok(false);
     }
     let partition = m.partition.iter().chain(m.specs.values()).filter_map(|p| crate::partition::Spec::parse(p).ok()).any(|s| s.columns().iter().any(|c| *c == stored));
-    let whole = m.expect.iter().any(|e| crate::rules::alter::check_reads(&e.check, column) && crate::rules::whole::is_whole(e));
-    if partition || whole {
+    let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, crate::answer::dtype(&planned)?);
+    let real = old != new && matches!(old, datafusion::arrow::datatypes::DataType::Float32);
+    let reads = |check: &str| crate::rules::alter::check_reads(check, column);
+    let checked = m.expect.iter().any(|e| reads(&e.check) && crate::rules::whole::is_whole(e)) || real && m.checks.iter().any(|(_, check)| reads(check));
+    if partition || checked {
         return Ok(false);
     }
-    let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, crate::answer::dtype(&planned)?);
     Ok(old == new || widens(&old, &new))
 }
 

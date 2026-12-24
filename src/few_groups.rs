@@ -30,6 +30,7 @@ use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::GroupsAccumulatorAdapter;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::aggregates::{aggregate_expressions, evaluate_group_by, AggregateExec, AggregateMode};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -370,10 +371,19 @@ fn column(kind: Kind, t: &DataType, words: &[u128]) -> Result<ArrayRef> {
     })
 }
 
-/// The input left once a run hands on: DataFusion's partial aggregate reads it as its child.
-struct Rest {
+/// The input left once a run hands on: a step of DataFusion's (a partial aggregate, `first_rows`' sort) reads it as its child.
+pub(crate) struct Rest {
     rows: Mutex<Option<SendableRecordBatchStream>>,
     properties: Arc<PlanProperties>,
+}
+
+impl Rest {
+    /// `rows` as a plan of one partition.
+    pub(crate) fn over(rows: SendableRecordBatchStream) -> Arc<dyn ExecutionPlan> {
+        let same = datafusion::physical_expr::EquivalenceProperties::new(rows.schema());
+        let properties = PlanProperties::new(same, datafusion::physical_plan::Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
+        Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: Arc::new(properties) })
+    }
 }
 
 impl std::fmt::Debug for Rest {

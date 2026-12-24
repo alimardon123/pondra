@@ -974,3 +974,24 @@ SELECT count(*) FROM told
 
 statement ok
 DROP TABLE told
+
+# A REAL's values may not be the DOUBLEs a CHECK names, so it runs again where the type widens: the ALTER is refused, or the rows pass.
+statement ok
+CREATE TABLE near (k INT PRIMARY KEY, c REAL CHECK (c <= 0.1), d REAL CHECK (d < 5))
+
+statement ok
+INSERT INTO near VALUES (1, 0.1, 0.1)
+
+statement error 23514
+ALTER TABLE near ALTER COLUMN c TYPE DOUBLE PRECISION
+
+statement ok
+ALTER TABLE near ALTER COLUMN d TYPE DOUBLE PRECISION
+
+query IRR
+SELECT * FROM near WHERE c <= 0.1
+----
+1 0.1 0.10000000149
+
+statement ok
+DROP TABLE near
