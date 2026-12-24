@@ -2571,6 +2571,27 @@ struct Refused {
     said: bool,
 }
 
+/// A log segment's rows of one table (`Lake::logged`).
+pub enum Logged {
+    Held(Rows),        // (decoded: the node keeps them for its queries)
+    Parts(Vec<Bytes>), // (the log's own bytes, a part each)
+}
+
+impl Logged {
+    /// The rows a slice at a time, each decoded as it is asked for (`log::part_slices`), of `only`'s columns when given.
+    pub fn slices<'a>(self, only: Option<&'a Schema>) -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send + 'a> {
+        match self {
+            Logged::Held(rows) => Box::new((0..rows.len()).map(move |i| Ok(rows[i].clone()))),
+            Logged::Parts(parts) => Box::new(parts.into_iter().flat_map(move |part| -> Box<dyn Iterator<Item = Result<RecordBatch>> + Send> {
+                match crate::log::part_slices(part, only) {
+                    Ok(slices) => Box::new(slices),
+                    Err(e) => Box::new(std::iter::once(Err(e))),
+                }
+            })),
+        }
+    }
+}
+
 pub struct Lake {
     pub url: String, // absolute local dir or "s3://bucket/prefix" (gs://, az://, abfss:// too; memory://id in this process)
     pub store: Store,
@@ -3761,22 +3782,26 @@ impl Lake {
 
     pub async fn segment_rows(&self, n: u64, seg: &Segment, table: &str) -> Result<Rows> { self.segment_columns(n, seg, table, None).await }
 
-    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
-    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
-    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
+    /// A segment's rows of `table` as this node has them at hand: decoded, or as the log keeps them.
+    pub async fn logged(&self, n: u64, seg: &Segment, table: &str) -> Result<Logged> {
         if let Some(rows) = self.tail.lock().unwrap().rows.get(table).and_then(|t| t.get(&n)) {
-            return Ok(rows.clone());
+            return Ok(Logged::Held(rows.clone()));
         }
-        let Some(parts) = seg.parts.get(table) else { return Ok(Rows::default()) };
+        let Some(parts) = seg.parts.get(table) else { return Ok(Logged::Held(Rows::default())) };
         let bytes = match seg.path.is_empty() {
             true => self.cat.inline(&data_key(n)).await?,
             false => self.object(&seg.path).await?,
         };
-        let mut rows = vec![];
-        for &(off, len, _) in parts {
-            rows.extend(crate::log::decode_part(&bytes[off as usize..(off + len) as usize], only)?); // (fresh row ids: one number in the log)
-        }
-        let rows: Rows = Arc::new(rows);
+        Ok(Logged::Parts(parts.iter().map(|&(off, len, _)| bytes.slice(off as usize..(off + len) as usize)).collect())) // (fresh row ids: one number in the log)
+    }
+
+    /// `segment_rows`, of `only`'s columns when given: the others' bytes are passed over. This node keeps a segment's rows
+    /// whole or not at all: rows it keeps answer whichever columns are asked, and rows read in part aren't kept here.
+    pub async fn segment_columns(&self, n: u64, seg: &Segment, table: &str, only: Option<&Schema>) -> Result<Rows> {
+        let rows: Rows = match self.logged(n, seg, table).await? {
+            Logged::Held(rows) => return Ok(rows),
+            parts => Arc::new(parts.slices(only).collect::<Result<_>>()?),
+        };
         if only.is_some() {
             return Ok(rows);
         }

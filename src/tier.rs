@@ -21,7 +21,7 @@ use std::sync::Arc;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::basic::{Compression, ZstdLevel};
 use datafusion::parquet::file::properties::WriterProperties;
-use futures::StreamExt;
+use futures::{stream::BoxStream, StreamExt};
 use std::collections::BTreeMap;
 
 pub use crate::log::{backlog, waiting};
@@ -1299,6 +1299,10 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
     let past = keeps_past(&meta) && crate::format::of(&lake.cat).await?.format >= crate::format::HISTORY;
     let mut gone = vec![]; // (the versions a keyed table's fold or merge lets go, while its past is kept: its history)
     let (batches, ord) = match kind {
+        Kind::Fold { after, upto, rows } if as_they_lie(&meta) => {
+            caught_up(lake, &table, after, upto, rows).await?;
+            return logged_file(lake, lake, &table, &meta, after, upto).await;
+        }
         Kind::Fold { after, upto, rows } if meta.key.is_empty() => {
             caught_up(lake, &table, after, upto, rows).await?;
             let rows = crate::query::tail_of(lake, &table, after, Some(upto), false, true, false).await?;
@@ -1521,11 +1525,26 @@ async fn write_parts(lake: &Lake, table: &str, meta: &TableMeta, batches: Vec<Re
 /// system columns; a keyed table's one row per key, delete markers kept.
 pub async fn fold_into(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, after: u64, upto: u64, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
     let meta = crate::sys::with_sys(meta);
+    if as_they_lie(&meta) {
+        return logged_file(from, to, table, &meta, after, upto).await;
+    }
     let (keys, batches) = match meta.key.is_empty() {
         true => (file_keys(&meta), in_order(&meta, crate::query::tail_of(from, table, after, Some(upto), false, true, false).await?).await?),
         false => (file_keys(&meta), latest(from, table, &{ let mut entry = meta.clone(); entry.files = vec![]; entry.tiered = after; entry }, upto, true, scope).await?),
     };
     write_parts(to, table, &meta, batches, keys, upto, false).await
+}
+
+/// Do a table's files keep its rows as they lie in the log: an append table's, in no order of its own and one partition?
+fn as_they_lie(meta: &TableMeta) -> bool { meta.key.is_empty() && meta.cluster.is_empty() && meta.partition.is_none() }
+
+/// The rows of `from`'s log (after, upto] as a file of `to`'s, for a table whose files keep them `as_they_lie`: written as they
+/// are read (`query::tail_stream`), so a fold holds a slice of its rows and not the four million it may take (`FOLD_ROWS`).
+async fn logged_file(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, after: u64, upto: u64) -> Result<Vec<DataFile>> {
+    let rows = crate::query::tail_stream(from, table, after, upto).await?;
+    let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
+    let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), &[], &Default::default()).await?;
+    Ok(files.into_iter().map(|f| DataFile { ord: upto, spec: meta.spec, ..f }).collect())
 }
 
 /// The columns a table's files are cut and filtered by: its key, else its cluster columns, so each file gets small row
@@ -2306,6 +2325,9 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T>
 /// out at 63.8, and were merged.
 pub(crate) const FILE_BYTES: usize = 128 << 20;
 
+/// Rows that are encoded where they came, not on a blocking thread (`write_until`).
+const FEW: usize = 1024;
+
 /// A streamed file's bytes go to its object as they are encoded from this much on (`Encoding::send`); a smaller file is
 /// one put.
 const SEND_FROM: usize = 16 << 20;
@@ -2460,15 +2482,22 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// partition's (invariant 26).
 pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    write_until(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default()).await
+    write_rows(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default()).await
 }
 
-/// `write_stream`, ended (`Stopped`) at the next batch once `stop` is set: with no put under way, so every file it put is
-/// in its `Putting` and goes with it (a put dropped half way may still land: a store's blocking write runs to its end).
-async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
-    if let Some(spec) = partition {
-        return write_parts_of(lake, table, meta, stream, max_rows.min(1_000_000), keys, spec, stop).await;
+/// `write_stream` of a table as `meta` has it, ended as `write_until` is.
+#[allow(clippy::too_many_arguments)]
+async fn write_rows(lake: &Lake, table: &str, meta: Option<&TableMeta>, rows: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>, stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
+    match partition {
+        Some(spec) => write_parts_of(lake, table, meta, rows, max_rows.min(1_000_000), keys, spec, stop).await,
+        None => write_until(lake, table, meta, rows, (max_rows, FILE_BYTES), keys, stop).await,
     }
+}
+
+/// The rows as files, each cut at so many rows or encoded bytes (`cut`), ended (`Stopped`) at the next batch once `stop` is
+/// set: with no put under way, so every file it put is in its `Putting` and goes with it (a put dropped half way may still
+/// land: a store's blocking write runs to its end).
+async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut stream: BoxStream<'_, datafusion::error::Result<RecordBatch>>, cut: (usize, usize), keys: &[String], stop: &std::sync::atomic::AtomicBool) -> Result<Vec<DataFile>> {
     let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
@@ -2490,7 +2519,7 @@ async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut str
         let next = next.transpose()?;
         if let Some(mut file) = written {
             file.send(lake, table, meta).await?;
-            match file.rows >= max_rows || file.bytes() >= FILE_BYTES {
+            match file.rows >= cut.0 || file.bytes() >= cut.1 {
                 true => files.add([file.put(lake, table, meta).await?]),
                 false => open = Some(file),
             }
@@ -2510,7 +2539,13 @@ async fn write_until(lake: &Lake, table: &str, meta: Option<&TableMeta>, mut str
                 Encoding::new(meta, &b, keys, hot)?
             }
         };
-        writing = Some(blocking(move || file.write(&b).map(|_| file)));
+        // (a few rows, as each commit of a stream has, are encoded here: handing them to a thread costs as much)
+        writing = Some(async move {
+            match b.num_rows() < FEW {
+                true => file.write(&b).map(|_| file),
+                false => blocking(move || file.write(&b).map(|_| file)).await,
+            }
+        });
     }
     if let Some(file) = open {
         files.add([file.put(lake, table, meta).await?]);
@@ -2540,7 +2575,7 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
     }
     let writes = streams.into_iter().map(move |rows| {
         async move {
-            let wrote = write_until(lake, table, meta, rows, max_rows, keys, partition, stop).await;
+            let wrote = write_rows(lake, table, meta, rows, max_rows, keys, partition, stop).await;
             match wrote {
                 Ok(wrote) => Ok(files.add(wrote)),
                 Err(e) => {
