@@ -1051,7 +1051,11 @@ mod duck {
                     let text = s.value(i);
                     let pattern = (!p.is_null(i)).then(|| p.value(i)); // (None: DuckDB's splits keep the whole string)
                     let cut = match (self.how, pattern) {
-                        (How::Text, _) => split_text(text, pattern),
+                        (How::Text, pattern) => {
+                            split_text(text, pattern, |piece| out.values().append_value(piece));
+                            out.append(true);
+                            continue;
+                        }
                         (_, None) => vec![text],
                         (_, Some(pattern)) => {
                             let re = match compiled.take() {
@@ -1118,13 +1122,15 @@ mod duck {
     }
 
     /// `s` cut at each `sep`, as DuckDB's string_split cuts it: whole when `sep` is NULL, a character each when it is empty
-    /// (an empty `s` is one empty piece), else at each occurrence of `sep`.
-    pub(super) fn split_text<'a>(s: &'a str, sep: Option<&str>) -> Vec<&'a str> {
-        match sep {
-            None => vec![s],
-            Some("") if s.is_empty() => vec![s],
-            Some("") => s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]).collect(),
-            Some(sep) => s.split(sep).collect(),
+    /// (an empty `s` is one empty piece), else at each occurrence of `sep`. `to` takes the pieces.
+    fn split_text(s: &str, sep: Option<&str>, mut to: impl FnMut(&str)) {
+        let mut letters = sep.unwrap_or_default().chars();
+        match (sep, letters.next(), letters.next()) {
+            (None, ..) => to(s),
+            (Some(_), None, _) if s.is_empty() => to(s),
+            (Some(_), None, _) => s.char_indices().for_each(|(i, c)| to(&s[i..i + c.len_utf8()])),
+            (_, Some(one), None) => s.split(one).for_each(to), // (one letter is searched for by its byte, several by a search that sets up for each text)
+            (Some(sep), ..) => s.split(sep).for_each(to),
         }
     }
 

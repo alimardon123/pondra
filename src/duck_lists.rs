@@ -59,7 +59,6 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(named(datafusion::functions_nested::resize::array_resize_udf(), Kind::Resized, "array_resize", vec!["list_resize".into()]));
     ctx.register_udf(wrapped(datafusion::functions_nested::cardinality::cardinality_udf().as_ref().clone(), Kind::Int));
     ctx.register_udf(wrapped(datafusion::functions_nested::length::array_length_udf().as_ref().clone(), Kind::Big));
-    ctx.register_udf(made());
     ctx.register_udf(element());
     ctx.register_udf(slice());
     ctx.register_udf(concat());
@@ -77,16 +76,15 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
 fn holds() -> ScalarUDF { named(datafusion::functions_nested::array_has::array_has_all_udf(), Kind::Holds, "pondra_holds", vec![]) }
 
 /// A list of a row's values, `[a, b]`: `make_array`, and DuckDB's `array_value`.
-fn made() -> ScalarUDF { named(datafusion::functions_nested::make_array::make_array_udf(), Kind::Made, "make_array", vec!["make_list".into(), "array_value".into()]) }
+pub(crate) fn made() -> ScalarUDF { named(datafusion::functions_nested::make_array::make_array_udf(), Kind::Made, "make_array", vec!["make_list".into(), "array_value".into()]) }
 
 fn concat() -> ScalarUDF { wrapped(datafusion::functions_nested::concat::array_concat_udf().as_ref().clone(), Kind::Cat) }
 
-/// What `[a, b]` makes, and what `@>`, `<@`, `&&` and `||` mean where a side is a list: this module's functions, and Postgres's
-/// `array_append` and `array_prepend`. DataFusion's planner calls its own by their code, not by the names a session has: `'{1}' @> NULL` was true,
+/// What `@>`, `<@`, `&&` and `||` mean where a side is a list: this module's functions, and Postgres's `array_append` and
+/// `array_prepend`. DataFusion's planner calls its own by their code, not by the names a session has: `'{1}' @> NULL` was true,
 /// `&&` and `ARRAY[1, 2] || 3.5` were refused.
 #[derive(Debug)]
 pub struct Operators {
-    made: ScalarUDF,
     holds: ScalarUDF,
     shares: ScalarUDF,
     append: ScalarUDF,
@@ -97,12 +95,10 @@ pub struct Operators {
 pub fn operators() -> Operators {
     let of = |name| pondra_base::pg_arrays::functions().into_iter().find(|f| f.name() == name).expect("a function of pg_arrays");
     let shares = named(datafusion::functions_nested::array_has::array_has_any_udf(), Kind::HasAny, "array_has_any", vec!["list_has_any".into()]);
-    Operators { made: made(), holds: holds(), shares, append: of("array_append"), prepend: of("array_prepend"), concat: concat() }
+    Operators { holds: holds(), shares, append: of("array_append"), prepend: of("array_prepend"), concat: concat() }
 }
 
 impl ExprPlanner for Operators {
-    fn plan_array_literal(&self, items: Vec<Expr>, _: &DFSchema) -> Result<PlannerResult<Vec<Expr>>> { Ok(PlannerResult::Planned(self.made.call(items))) }
-
     fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
         use datafusion::sql::sqlparser::ast::BinaryOperator as B;
         if !matches!(e.op, B::AtArrow | B::ArrowAt | B::PGOverlap | B::StringConcat) {
