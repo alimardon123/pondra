@@ -196,12 +196,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    was (`doubles_that_are_decimals_are_held_as_counts`). The statistics count the wide
    bytes (`hot::Sizes::more`): the planner's sides are what a query holds. `narrow::tests::a_batch_held_narrow_is_read_as_it_was`
    (i64's and u64's ends, a decimal's distance of 2^64), `hot::tests::statistics_count_from_the_held_sizes_what_the_listed_batches_hold`.
-534. **Log rows read in some of their columns are never kept as the table's rows** (`query::tail_bounded`, `Lake::segment_columns`).
+534. **Log rows read in some of their columns are never kept as the table's rows** (`query::tail_bounded`, `Lake::segments_rows`).
    A log past what a node keeps whole (`TAILS`, 256 MB) is read in the columns the scan asks for, and kept under those columns'
    own form, held narrow as the hot cache holds a file's (`hot::Piece`), in pieces that end where a segment ends (`Tail::hold`):
-   a fold leaves the pieces past its mark (`Tail::within`), and past the room the oldest stay (`Tail::cut`). A log that fits is
-   read whole, once for every query, or its next columns would decode it again. A segment's rows are kept whole or not at all,
-   as they answer any columns. `node::tests::a_log_past_what_is_kept_is_read_in_the_columns_asked`, `query::tail_pieces`.
+   a fold leaves the pieces past its mark (`Tail::within`), and past the room the oldest stay (`Tail::cut`). A big append's
+   pieces, made on several cores, are all of its segments, and go together. A log that fits is read whole, once for every query,
+   or its next columns would decode it again; one that turns out not to fit is kept in the columns asked too (`Tail::narrow`). A segment's rows are kept whole or not at all, as they answer any columns. `node::tests::a_log_past_what_is_kept_is_read_in_the_columns_asked`, `query::tail_pieces`.
 213. **A lookup's index of the log tail holds for one `tiered` mark and the key's types, and the row
    a hash names is checked** (`serve::Tail`): it is extended with only the segments after the last
    it holds, in order, a later row winning; when the table's `tiered` moves it is made again (the

@@ -443,6 +443,18 @@ impl Tail {
         Ok(())
     }
 
+    /// A whole tail as a read of its columns `asked` alone has it (`s`, their schema), not held yet.
+    fn narrow(&mut self, asked: &[usize], s: &SchemaRef) -> Result<()> {
+        for b in &mut self.rows {
+            *b = RecordBatch::try_new(s.clone(), asked.iter().map(|&i| b.column(i).clone()).collect())?;
+        }
+        self.bounds = self.bounds.iter().map(|b| asked.iter().map(|&i| b[i].clone()).collect()).collect();
+        self.ranges = Default::default();
+        self.of.1 .2 = s.fields().clone();
+        self.bytes = self.rows.iter().map(|b| b.get_array_memory_size()).sum();
+        Ok(())
+    }
+
     /// As much of a tail read by column as a read of (`after`, `upto`] can use: its pieces of segments after `after` and up
     /// to `upto`. None where a piece holds segments on both sides of `after` (a fold stopped inside it). Its rows go when a
     /// piece is newer than the read, or rows were filed since `after`: the read takes them again from its `through`.
@@ -585,7 +597,10 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
 /// alone: each of a table's small changes during a load, joined to three million line items still in the log for four of
 /// their sixteen columns, had unpacked every column of them, 0.9 s and 650 MB of its 1.3 s. Such a tail is held as pieces
 /// (`Tail::hold`), so a read of the next commits takes the kept pieces of its own mark (`Tail::within`) and adds what is
-/// new. Fewer are read whole: once for every query, and the next only adds what is new.
+/// new. Fewer are read whole: once for every query, and the next only adds what is new. What their columns' widths say is a
+/// guess (a string's bytes are not in it), so rows read whole may be past that room: the columns asked are then kept as such a
+/// tail (`Tail::narrow`), and the next read goes on from it. They were not kept at all, and every query of a table with
+/// 1.4 to 1.7 million line items in the log read them again.
 #[allow(clippy::too_many_arguments)]
 async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
     if upto.is_some_and(|u| u <= after) {
@@ -595,18 +610,22 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
         let (rows, bounds) = t.upto_bounded(u);
         (!rows.is_empty() || !t.pieces.is_empty()).then(|| (rows, bounds, t.clone()))
     };
-    let (mut s, mut only) = (s.clone(), false);
+    let form = |s: &SchemaRef| -> Form { (keyed, sys, s.fields().clone()) };
+    let kept = |s: &SchemaRef, only: bool| {
+        let (tails, form) = (tails_of(lake), form(s));
+        let mut tails = tails.lock().unwrap();
+        let found = tails.get(table).and_then(|forms| forms.iter().find(|t| t.of.1 == form && match only {
+            true => t.of.0 <= after, // (read by column: a form of an older mark, its pieces of the segments since `after`)
+            false => t.of.0 == after,
+        }).cloned());
+        (found, tails.most())
+    };
+    let narrow = asked.filter(|a| a.len() < s.fields().len()).map(|a| anyhow::Ok((a, Arc::new(s.project(a)?)))).transpose()?;
+    // (kept by column and not whole, a log goes on by column: whole, it had no room, whatever its columns' widths say)
+    let on = narrow.as_ref().filter(|(_, n)| kept(s, false).0.is_none() && kept(n, true).0.is_some_and(|t| t.through > after));
+    let (mut s, mut only) = on.map_or_else(|| (s.clone(), false), |(_, n)| (n.clone(), true));
     loop {
-        let form = (keyed, sys, s.fields().clone());
-        let (found, most) = {
-            let tails = tails_of(lake);
-            let mut tails = tails.lock().unwrap();
-            let found = tails.get(table).and_then(|forms| forms.iter().find(|t| t.of.1 == form && match only {
-                true => t.of.0 <= after, // (read by column: a form of an older mark, its pieces of the segments since `after`)
-                false => t.of.0 == after,
-            }).cloned());
-            (found, tails.most())
-        };
+        let (found, most) = kept(&s, only);
         let kept: Option<Arc<Tail>> = match (only, found) {
             (true, Some(t)) => t.within(after, upto).map(Arc::new),
             (_, found) => found,
@@ -616,14 +635,18 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
                 return Ok(of_it(t, u));
             }
         }
-        let mut t = kept.map_or_else(|| Tail { of: (after, form), through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 }, |t| t.as_ref().clone());
+        let mut t = kept.map_or_else(|| Tail { of: (after, form(&s)), through: after, rows: vec![], bounds: vec![], ranges: Default::default(), ends: vec![], pieces: vec![], bytes: 0 }, |t| t.as_ref().clone());
         let listed = listed(lake, table, t.through, upto, false).await?;
-        if let Some(asked) = asked.filter(|a| !only && a.len() < s.fields().len() && t.bytes + listed.bytes(table, &s) > most) {
-            (s, only) = (Arc::new(s.project(asked)?), true);
+        if let Some((_, n)) = narrow.as_ref().filter(|_| !only && t.bytes + listed.bytes(table, &s) > most) {
+            (s, only) = (n.clone(), true);
             continue;
         }
         t.add(segments_read(lake, table, &listed, keyed, sys, false, false, only.then_some(&s)).await?, &s)?;
         t.through = t.through.max(listed.seen);
+        if let Some((asked, n)) = narrow.as_ref().filter(|_| !only && t.bytes > most) {
+            t.narrow(asked, n)?;
+            (s, only) = (n.clone(), true);
+        }
         if only {
             t.hold(&s, lake.partitions()).await?;
         }
