@@ -67,6 +67,9 @@ impl Top {
         Some((win.input.as_ref().clone(), shown.collect::<Option<_>>()?))
     }
 
+    /// Whether what `rows` gives has each key once: its one first row, no other tied with it.
+    pub fn one_a_key(&self) -> bool { self.commit.is_some() || self.n == 1 && self.rank == Rank::Row }
+
     /// Each key's first n of `input` (rows `beneath` gives), as the view's columns `schema` (its query's) shows them.
     pub fn rows(&self, schema: &SchemaRef, input: &[RecordBatch], shown: &[Option<usize>]) -> Result<RecordBatch> {
         let newest;
