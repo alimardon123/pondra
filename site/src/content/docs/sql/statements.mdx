@@ -29,7 +29,7 @@ Columns take these types. A list is written `type[]`, such as `REAL[]` for an em
 | `REAL` | `FLOAT4`, `FLOAT(1)` to `FLOAT(24)` | 32-bit floating point |
 | `DOUBLE` | `FLOAT8`, `FLOAT(25)` to `FLOAT(53)`, `DOUBLE PRECISION` | 64-bit floating point; a text past a type's range (`'1e400'::DOUBLE`) is refused (`22003`), as Postgres refuses it |
 | `FLOAT` | | a `DOUBLE`, 8 bytes, as in Postgres; `FLOAT(1)` to `FLOAT(24)` is a `REAL`. (DuckDB's `FLOAT` is 4 bytes: its `REAL` is written `REAL` here) |
-| `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
+| `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count. A sum, a difference or a product past 38 digits is refused (`22003`) |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters; a `CHAR(n)` column is a `VARCHAR(n)` with no blanks added |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |

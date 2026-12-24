@@ -3,14 +3,15 @@
 //! other side is decides, by Postgres's rules (`meant`); a value of type text is never read so (`x::text`, a text column),
 //! but in COALESCE and its kind, whose types alone are seen (`register`).
 //!
-//! A comparison with a number, a date or a time is DataFusion's own, with an INET's `column_sql::Compared`'s, and with a bytea's
-//! `pg_bytea::beside`'s.
+//! A comparison with a number, a date or a time is DataFusion's own, but with a DECIMAL where the text writes more digits after
+//! the point than it has (`finer`); with an INET's it is `column_sql::Compared`'s, and with a bytea's `pg_bytea::beside`'s.
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::{cast, ColumnarValue, Documentation, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{cast, ColumnarValue, Documentation, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::sql::sqlparser::ast::BinaryOperator;
 use crate::column_types::own;
@@ -54,7 +55,7 @@ fn meant(op: &BinaryOperator, text: &str, t: &DataType, text_first: bool) -> Opt
         B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq => match t {
             DataType::Boolean | DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => as_type(t),
             DataType::Interval(_) | DataType::Duration(_) => span(),
-            _ => None,
+            t => finer(text, t),
         },
         // (`tags @> '{a,b}'`, `ids || '{3,4}'`, `tags || '{c}'`; beside a list of texts `||` adds any other text itself, which
         // Postgres refuses as no list)
@@ -86,6 +87,15 @@ fn number(text: &str, t: &DataType) -> Option<Expr> {
         }
     }
     Some(cast(Expr::Literal(ScalarValue::from(text), None), t.clone()))
+}
+
+/// `text` beside a DECIMAL of type `t` that has fewer digits after the point than it writes: its own number, which `t`'s
+/// scale would round (`n = '1.005'` is no row's of a NUMERIC(10, 2), and was 1.01's). None where `t` holds it.
+fn finer(text: &str, t: &DataType) -> Option<Expr> {
+    let (DataType::Decimal32(_, scale) | DataType::Decimal64(_, scale) | DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale)) = t else { return None };
+    let ScalarValue::Decimal128(Some(v), digits, own) = decimal(text.trim())? else { return None };
+    let more = u32::try_from(own - scale).ok().filter(|more| *more > 0)?;
+    (v % 10i128.checked_pow(more)? != 0).then(|| Expr::Literal(ScalarValue::Decimal128(Some(v), digits, own), None))
 }
 
 /// `-12.50` as DECIMAL(4, 2); None for any other text, or more than 38 digits.
@@ -126,6 +136,9 @@ fn listed(e: &Expr) -> bool {
         Expr::InList(l) => l.list.iter().any(|e| quoted(e).is_some()),
         Expr::Between(b) => quoted(&b.low).is_some() || quoted(&b.high).is_some(),
         Expr::Case(c) => c.when_then_expr.iter().flat_map(|(w, t)| [w, t]).chain(&c.else_expr).any(|e| quoted(e).is_some()),
+        // (no planner of an operator's sees these)
+        Expr::BinaryExpr(b) => matches!(b.op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) && [&b.left, &b.right].into_iter().any(|e| quoted(e).is_some()),
+        Expr::ScalarFunction(f) => (ALIKE.contains(&f.func.name()) || of_a_list(f)) && f.args.iter().any(|e| quoted(e).is_some()),
         _ => false,
     }
 }
@@ -134,9 +147,14 @@ fn read(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if !listed(&e) {
         return Ok(Transformed::no(e));
     }
+    if let Some(f) = as_call(&mut e).filter(|f| of_a_list(f)) {
+        let any = finer_items(&mut f.args, schema);
+        return Ok(Transformed::new_transformed(e, any));
+    }
     let mut any = false;
     for group in alike(&mut e) {
-        let Some(t) = group.iter().filter(|e| quoted(e).is_none()).find_map(|e| e.get_type(schema).ok().filter(|t| !t.is_null())) else { continue };
+        let types: Vec<DataType> = group.iter().filter(|e| quoted(e).is_none()).filter_map(|e| e.get_type(schema).ok().filter(|t| !t.is_null())).collect();
+        let Some(t) = crate::untyped::peers_type(types.iter().cloned()).or(types.into_iter().next()) else { continue };
         for e in group {
             if let Some(value) = quoted(e).and_then(|text| meant(&BinaryOperator::Eq, text, &t, false)) {
                 *e = value;
@@ -144,7 +162,43 @@ fn read(mut e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
             }
         }
     }
-    Ok(if any { Transformed::yes(e) } else { Transformed::no(e) })
+    // (NULLIF's answer is of its first value's type, whose digits after the point a finer number beside it would change)
+    let first = as_call(&mut e).filter(|f| any && f.func.name() == "nullif").and_then(|f| f.args.first()?.get_type(schema).ok()).filter(|t| t.is_decimal());
+    if let Some(t) = first {
+        e = cast(e, t);
+    }
+    Ok(Transformed::new_transformed(e, any))
+}
+
+fn as_call(e: &mut Expr) -> Option<&mut ScalarFunction> { if let Expr::ScalarFunction(f) = e { Some(f) } else { None } }
+
+/// `x op ANY(list)` and `x op ALL(list)` (`any_of`), whose arguments are x, the list and the operator.
+fn of_a_list(f: &ScalarFunction) -> bool { matches!(f.func.name(), "pondra_any" | "pondra_all") }
+
+/// `n = ANY('{1.005,2}')` and `'1.005' = ANY(ns)`: a quoted number beside DECIMALs is the number it writes, as one under `=` is
+/// (`finer`). Whether one was.
+fn finer_items(args: &mut [Expr], schema: &DFSchema) -> bool {
+    let [x, list, ..] = args else { return false };
+    let of = |e: &Expr| e.get_type(schema).ok().map(|t| crate::united::items(&t).map_or(t.clone(), |f| f.data_type().clone()));
+    let finer = match (quoted(x), quoted(list)) {
+        (Some(text), None) => of(list).and_then(|t| finer(text, &t)).map(|v| (true, v)),
+        (None, Some(text)) => of(x).and_then(|t| Some((false, cast(list.clone(), DataType::new_list(finest(text, &t)?, true))))),
+        _ => None,
+    };
+    match finer {
+        Some((true, v)) => *x = v,
+        Some((false, v)) => *list = v,
+        None => return false,
+    }
+    true
+}
+
+/// The DECIMAL that holds each number a list's text writes and those of type `t`, where one writes more digits after the point
+/// than `t` has.
+fn finest(text: &str, t: &DataType) -> Option<DataType> {
+    let items = crate::casts::list_literal(text).ok()?;
+    let more = items.iter().flatten().filter_map(|item| finer(item, t)?.get_type(&DFSchema::empty()).ok());
+    more.fold(None, |held: Option<DataType>, one| crate::united::united(&[held.unwrap_or(t.clone()), one]))
 }
 
 /// The functions whose arguments are of one type with each other: `register`'s. (`ARRAY[a, b]` is a call of `make_array`.)
@@ -223,7 +277,11 @@ mod tests {
         assert_eq!(type_of(B::Multiply, &DataType::Int64, false), Some(DataType::Int64));
         assert_eq!(type_of(B::Multiply, &DataType::Decimal128(9, 1), false), Some(DataType::Decimal128(3, 2)), "its own digits");
         assert_eq!(type_of(B::Eq, &DataType::Int64, false), None, "DataFusion's");
+        assert_eq!(type_of(B::Eq, &DataType::Decimal128(9, 1), false), None, "1.5 is one of them");
+        assert_eq!(type_of(B::Eq, &DataType::Decimal128(9, 0), false), Some(DataType::Decimal128(3, 2)), "no scale rounds it");
         assert_eq!(type_of(B::Divide, &span.clone().unwrap(), true), None);
+        assert_eq!(finest("{1.005, 2, NULL}", &DataType::Decimal128(8, 2)), Some(DataType::Decimal128(9, 3)));
+        assert_eq!(finest("{1.500, 2}", &DataType::Decimal128(8, 1)), None, "as they are");
         assert_eq!(decimal("-0.05"), Some(ScalarValue::Decimal128(Some(-5), 3, 2)));
         assert_eq!((decimal("1e5"), decimal(""), decimal(".")), (None, None, None));
     }
