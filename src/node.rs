@@ -2153,7 +2153,7 @@ mod tests {
             run("INSERT INTO k VALUES (2, 30)").await;
             let two = "SELECT v FROM k WHERE id = 2";
             let p2 = crate::serve::point(&app.lake, two, &scope).await.unwrap().expect("a point query");
-            assert_eq!(p2.key, vec![vec![crate::serve::Said::Is("2".to_string())]]);
+            assert_eq!(p2.asked.key, vec![vec![crate::serve::Said::Is("2".to_string())]]);
             assert!(!app.lake.state::<crate::serve::PointPlans>().unwrap().holds(two), "served by its form, not planned");
             assert!(run(two).await.0.windows(2).any(|w| w == b"30"), "the lookup returns its row");
             assert!(run("SELECT v FROM k WHERE id = 3").await.0.windows(2).all(|w| w != b"30" && w != b"20"), "no row for a key not there");
@@ -2168,7 +2168,7 @@ mod tests {
             run("CREATE TABLE r (a BIGINT, b BIGINT, v BIGINT, PRIMARY KEY (a, b))").await;
             let same = |a: Option<&crate::serve::Point>, b: Option<&crate::serve::Point>| match (a, b) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.table == b.table && a.names == b.names && a.shown == b.shown && a.key == b.key,
+                (Some(a), Some(b)) => a.table == b.table && a.names == b.names && a.shown == b.shown && a.asked == b.asked,
                 _ => false,
             };
             for (first, second, by_form) in [
@@ -2189,6 +2189,10 @@ mod tests {
                 ("SELECT q.* FROM q WHERE q.id IN (5) LIMIT 1 OFFSET 0", "SELECT q.* FROM q WHERE q.id IN (6) LIMIT 1 OFFSET 0", true),
                 ("SELECT v FROM q WHERE id = 6 LIMIT 1", "SELECT v FROM q WHERE id = 6 LIMIT 2", false),
                 ("SELECT v FROM q WHERE id = CAST('5' AS SMALLINT)", "SELECT v FROM q WHERE id = CAST('6' AS SMALLINT)", false),
+                // (more asked of the row: a value of another column from its own literal too)
+                ("SELECT id FROM q WHERE id = 5 AND v = 7", "SELECT id FROM q WHERE id = 7 AND v = 9", true),
+                ("SELECT id FROM q WHERE v IS NULL AND id = 5", "SELECT id FROM q WHERE v IS NULL AND id = 6", true),
+                ("SELECT id FROM q WHERE id = 5 AND v IS NOT NULL", "SELECT id FROM q WHERE id = 5 AND v IS NULL", false),
             ] {
                 let one = crate::serve::point(&app.lake, first, &scope).await.unwrap();
                 assert!(one.is_some(), "{first}: a point query");
@@ -2208,7 +2212,7 @@ mod tests {
                 let (app, scope) = (&app, &scope);
                 async move {
                     let p = crate::serve::point(&app.lake, sql, scope).await.unwrap()?;
-                    Some(p.keys(&serde_json::from_value(params).unwrap())?.into_iter().map(|k| k.text.join("/")).collect::<Vec<_>>().join(" "))
+                    Some(p.sought(&serde_json::from_value(params).unwrap())?.keys.into_iter().map(|k| k.text.join("/")).collect::<Vec<_>>().join(" "))
                 }
             };
             for (sql, params, want) in [
@@ -2236,14 +2240,27 @@ mod tests {
             ] {
                 assert_eq!(asked(sql, params.clone()).await.as_deref(), want, "{sql} {}", params.to_string().get(..40).unwrap_or(&params.to_string()));
             }
-            let list = "SELECT v FROM r WHERE a = $1 AND b = ANY($2)";
+            for (sql, params) in [
+                ("SELECT v FROM q WHERE id = $1 AND v = $1", serde_json::json!({"1": 1})),
+                ("SELECT v FROM q WHERE id = 1 AND v = 1.5", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND v = NULL", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND v > 1", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND v", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND (v = 1 OR v IS NULL)", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND w IS NULL", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND _deleted IS NULL", serde_json::json!({})),
+                ("SELECT v FROM q WHERE v = 1", serde_json::json!({})),
+            ] {
+                assert_eq!(asked(sql, params).await, None, "{sql}: SQL's to answer");
+            }
+            let list = "SELECT v FROM r WHERE a = $1 AND b = ANY($2) AND v = $3";
             let p = crate::serve::point(&app.lake, list, &scope).await.unwrap().expect("a point query");
-            assert_eq!(p.parameters(list), vec![datafusion::arrow::datatypes::DataType::Int64, datafusion::arrow::datatypes::DataType::new_list(datafusion::arrow::datatypes::DataType::Int64, true)]);
+            assert_eq!(p.parameters(list), vec![datafusion::arrow::datatypes::DataType::Int64, datafusion::arrow::datatypes::DataType::new_list(datafusion::arrow::datatypes::DataType::Int64, true), datafusion::arrow::datatypes::DataType::Int64]);
             // A prepared one's values are looked at each time it is sent: a page that leaves the row out, a value its cast changes.
             let prepared = "SELECT q.v FROM q WHERE q.id = $1::INTEGER LIMIT $2 OFFSET $3";
             let p = crate::serve::point(&app.lake, prepared, &scope).await.unwrap().expect("a point query");
             assert_eq!(p.parameters(prepared), vec![datafusion::arrow::datatypes::DataType::Int64; 3]);
-            let key = |id: serde_json::Value, limit: serde_json::Value, offset: serde_json::Value| p.keys(&[("1".to_string(), id), ("2".to_string(), limit), ("3".to_string(), offset)].into()).is_some();
+            let key = |id: serde_json::Value, limit: serde_json::Value, offset: serde_json::Value| p.sought(&[("1".to_string(), id), ("2".to_string(), limit), ("3".to_string(), offset)].into()).is_some();
             assert!(key(5.into(), 1.into(), 0.into()) && key("5".into(), "21".into(), "0".into()));
             for (id, limit, offset) in [(5.into(), 0.into(), 0.into()), (5.into(), 1.into(), 1.into()), (5.into(), serde_json::Value::Null, 0.into()), (5.into(), (-1).into(), 0.into()), (3_000_000_000i64.into(), 1.into(), 0.into()), (serde_json::Value::Null, 1.into(), 0.into())] {
                 assert!(!key(serde_json::Value::clone(&id), serde_json::Value::clone(&limit), serde_json::Value::clone(&offset)), "SQL's to answer: {id} {limit} {offset}");
@@ -2324,6 +2341,33 @@ mod tests {
             }
             let rows = run_sql(&app, &node, "SELECT id, CAST(wall AS VARCHAR) AS wall FROM ev_wall ORDER BY id").await.unwrap();
             assert_eq!(rows, "1 2024-01-01 22:45:00\n2 2024-01-01 23:30:00");
+            marks.abort();
+        }
+        .await;
+    }
+
+    /// ADD CHECK asks of the rows already there what a write asks of each new one: in the node's time zone, whatever zone the session
+    /// that adds it is in, in a transaction and out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_check_looks_at_old_rows_in_the_time_zone_new_ones_are_checked_in() {
+        async {
+            let (app, marks) = lake_app().await;
+            let run = async |sql: &str| in_session(&app, "in-karachi", sql).await;
+            for sql in ["SET TIME ZONE 'Asia/Karachi'", "CREATE TABLE ev (id BIGINT PRIMARY KEY, tz TIMESTAMPTZ, day DATE)", "INSERT INTO ev VALUES (1, '2024-01-01 22:30:00+00', '2024-01-01')"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); // (the first of January in UTC, the second there)
+            }
+            for (around, add) in [(None, "ALTER TABLE ev ADD CONSTRAINT utc CHECK (tz::DATE = day)"), (Some("COMMIT"), "ALTER TABLE ev ADD CONSTRAINT utc2 CHECK (tz::DATE = day)")] {
+                if around.is_some() {
+                    run("BEGIN").await.unwrap();
+                }
+                run(add).await.unwrap_or_else(|e| panic!("{add}: {e:#}"));
+                if let Some(end) = around {
+                    run(end).await.unwrap_or_else(|e| panic!("{add}, {end}: {e:#}"));
+                }
+            }
+            run("INSERT INTO ev VALUES (2, '2024-01-01 22:30:00+00', '2024-01-01')").await.unwrap();
+            assert_eq!(crate::codes::of(&run("INSERT INTO ev VALUES (3, '2024-01-01 22:30:00+00', '2024-01-02')").await.unwrap_err()), "23514");
+            assert_eq!(crate::codes::of(&run("ALTER TABLE ev ADD CONSTRAINT there CHECK (tz::DATE = day + 1)").await.unwrap_err()), "23514");
             marks.abort();
         }
         .await;
@@ -15401,13 +15445,17 @@ mod tests {
             let (blind, sees) = (user(&[("update", None), ("delete", None)]), user(&[("select", None), ("update", None), ("delete", None)]));
             let some = user(&[("select", None), ("update", None), ("delete", Some("c > 1"))]);
             let meta = app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap();
-            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change("t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).map(|(key, set)| (key, set.is_some()));
+            let unplanned = |sql: &str, who: &crate::auth::Principal| crate::txn::point_change("t", &meta, &crate::write::parse(sql).unwrap(), &who.scope).map(|c| (c.keys.concat(), c.set.is_some()));
             let (update, delete) = ("UPDATE t SET c = 9 WHERE id = 1", "DELETE FROM t WHERE id = 1");
             for who in [&node, &sees] {
                 assert_eq!((unplanned(update, who), unplanned(delete, who)), (Some((vec!["1".to_string()], true)), Some((vec!["1".to_string()], false))));
             }
-            for (who, sql) in [(&blind, update), (&blind, delete), (&some, update), (&some, delete), (&node, "DELETE FROM t WHERE id IN (1, 2)"), (&node, "DELETE FROM t"), (&node, "UPDATE t SET id = 5 WHERE id = 1")] {
+            for (who, sql) in [(&blind, update), (&blind, delete), (&some, update), (&some, delete), (&node, "DELETE FROM t WHERE id > 1"), (&node, "DELETE FROM t"), (&node, "UPDATE t SET id = 5 WHERE id = 1")] {
                 assert_eq!(unplanned(sql, who), None, "{sql}");
+            }
+            for sql in ["DELETE FROM t WHERE id IN (2, 1)", "UPDATE t SET c = c + 1 WHERE c IN (1, 2) AND id IN (1, 2)"] {
+                assert_eq!(unplanned(sql, &sees).map(|(keys, _)| keys), Some(vec!["1".to_string(), "2".to_string()]), "{sql}: a few keys'");
+                assert_eq!(unplanned(sql, &blind), None, "{sql}");
             }
             for sql in [update, delete] {
                 let e = run_sql(&app, &blind, sql).await.unwrap_err();
@@ -15468,7 +15516,7 @@ mod tests {
     }
 
     /// One row read and changed by its key takes the short way however an application's library names the table and its columns, in a
-    /// schema or not (`serve::point`, `txn::point_change`, `txn::locked_key`), and its SET is worked out from the row alone (`txn::change_one`): Django's,
+    /// schema or not (`serve::point`, `txn::point_change`, `txn::locked_key`), and its SET is worked out from the row alone (`txn::change_keys`): Django's,
     /// Rails's, Hibernate's, SQLAlchemy's and Prisma's spellings went through a plan, at a twentieth of the speed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn one_keys_row_is_found_unplanned_however_its_table_is_named() {
@@ -15481,7 +15529,7 @@ mod tests {
             for (table, sql) in [("kv", "SELECT \"public\".\"kv\".\"id\" FROM \"public\".\"kv\" WHERE (\"public\".\"kv\".\"id\" = 1 AND 1=1) LIMIT 1 OFFSET 0"), ("kv", "SELECT kv.* FROM public.kv WHERE kv.id = 1"), ("kv", "SELECT c FROM kv WHERE public.kv.id = 1"),
                                  ("shop.kv", "SELECT kv.id, shop.kv.c FROM shop.kv WHERE shop.kv.id = 1"), ("shop.kv", "select k1_0.c from shop.kv k1_0 where k1_0.id=1")] {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
-                assert_eq!((p.table.as_str(), p.keys(&Default::default()).map(|k| k[0].text.clone())), (table, Some(vec!["1".to_string()])), "{sql}");
+                assert_eq!((p.table.as_str(), p.sought(&Default::default()).map(|s| s.keys[0].text.clone())), (table, Some(vec!["1".to_string()])), "{sql}");
             }
             // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, under the name SQL gives it)
             for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("Int64(1)", "SELECT 1 FROM kv WHERE id = 1")] {
@@ -15493,7 +15541,7 @@ mod tests {
             for sql in ["SELECT * FROM kv WHERE id = 1 FOR UPDATE", "SELECT kv.id, kv.c FROM kv WHERE kv.id = 1 FOR UPDATE NOWAIT", "SELECT \"kv\".* FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1 FOR UPDATE"] {
                 let stmts = crate::parsed::once(sql).unwrap();
                 let datafusion::sql::sqlparser::ast::Statement::Query(q) = &stmts[0] else { panic!("{sql}: a query") };
-                let (p, key) = in_named(&app, "s", crate::txn::locked_key(&app.lake, crate::txn::locking_one(q).as_deref(), "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
+                let (p, key, _) = in_named(&app, "s", crate::txn::locked_key(&app.lake, crate::txn::locking_one(q).as_deref(), "kv", &node.scope)).await.unwrap().unwrap_or_else(|| panic!("{sql}: one key's"));
                 assert_eq!((p.table.as_str(), key), ("kv", vec!["1".to_string()]), "{sql}");
             }
             in_session(&app, "s", "ROLLBACK").await.unwrap();
@@ -15502,8 +15550,8 @@ mod tests {
                                       ("kv", 13, "UPDATE kv SET c = CASE WHEN now() > TIMESTAMPTZ '2020-01-01 00:00:00+00' THEN 13 END WHERE id = 1")] {
                 let meta = app.lake.cat.meta(&crate::store::table_key(table)).await.unwrap().unwrap();
                 let stmt = crate::write::parse(sql).unwrap();
-                let (key, set) = crate::txn::point_change(table, &meta, &stmt, &node.scope).unwrap_or_else(|| panic!("{sql}: one key's"));
-                let (_, new) = crate::txn::change_one(&app.lake, table, &meta, &key, None, set, None).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out from its row"));
+                let change = crate::txn::point_change(table, &meta, &stmt, &node.scope).unwrap_or_else(|| panic!("{sql}: one key's"));
+                let (_, new) = crate::txn::change_keys(&app.lake, table, &meta, &change, None, None).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out from its row"));
                 assert_eq!(datafusion::arrow::util::display::array_value_to_string(new[0].column_by_name("c").unwrap(), 0).unwrap(), now.to_string(), "{sql}");
             }
             marks.abort();
@@ -19910,7 +19958,7 @@ mod tests {
     async fn a_statement_of_one_key_reads_the_table_as_it_is_once_its_lock_is_granted() {
         async {
             let (app, marks) = lake_app_from(1_000_000).await;
-            let (of_one, all) = ("SELECT * FROM t WHERE id = 1 FOR UPDATE", "SELECT * FROM t");
+            let (of_one, all) = ("SELECT * FROM t WHERE id = 1 FOR UPDATE", "SELECT * FROM t ORDER BY id");
             for ((holds, waits, answers, left), kept) in [
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", of_one, "1 10", "1 10"),
                 ("UPDATE t SET v = v + 1 WHERE id = 1", of_one, "1 11", "1 11"),
@@ -19918,6 +19966,19 @@ mod tests {
                 ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "16", "1 16"),
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "DELETE FROM t WHERE id = 1 RETURNING v", "10", ""),
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "INSERT INTO t VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v RETURNING v", "13", "1 13"),
+                // (more asked of the row: it is looked at again once the lock is granted, and one that meets it no more is left alone)
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "UPDATE t SET v = v + 5 WHERE id = 1 AND v = 10 RETURNING v", "15", "1 15"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id = 1 AND v = 10 RETURNING v", "", "1 11"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "DELETE FROM t WHERE v = 10 AND id = 1 RETURNING v", "", "1 11"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "SELECT * FROM t WHERE id = 1 AND v = 10 FOR UPDATE", "", "1 11"),
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "SELECT * FROM t WHERE id = 1 AND v IS NOT NULL FOR UPDATE", "1 11", "1 11"),
+                // (and a few keys', one of them held)
+                ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id IN (1, 2) AND v IS NOT NULL RETURNING v", "16", "1 16"),
+                ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "DELETE FROM t WHERE id IN (0, 1) RETURNING v", "10", ""),
+                // (a row that comes in meanwhile is none of the statement's, nor waited for, as in Postgres)
+                ("INSERT INTO t VALUES (2, 10)", "UPDATE t SET v = v + 5 WHERE id = 2 RETURNING v", "", "1 10\n2 10"),
+                ("INSERT INTO t VALUES (2, 10)", "UPDATE t SET v = v + 5 WHERE id IN (1, 2) RETURNING v", "15", "1 15\n2 10"),
+                ("INSERT INTO t VALUES (2, 10)", "DELETE FROM t WHERE id IN (1, 2) RETURNING v", "10", "2 10"),
                 ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", of_one, "1 10 7", "1 10 7"),
                 ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 15 7"),
             ]
@@ -22729,6 +22790,34 @@ mod tests {
         }
         .await
         .unwrap();
+    }
+
+    /// A branch of some schemas holds no FOREIGN KEY whose parent it leaves behind, as every row that names one would be refused: that
+    /// key is a fact there, looked at by no write, and the answer says so. One whose parent it takes, or that is the table's own, stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_of_some_schemas_enforces_no_key_whose_parent_it_leaves() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE SCHEMA sales", "CREATE TABLE people (id INT PRIMARY KEY)", "CREATE TABLE sales.shops (id INT PRIMARY KEY)",
+                        "CREATE TABLE sales.orders (id INT PRIMARY KEY, who INT CONSTRAINT by_whom REFERENCES people, shop INT CONSTRAINT in_shop REFERENCES sales.shops, of INT CONSTRAINT part_of REFERENCES sales.orders)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (schemas, data, held) in [(vec![], true, vec!["by_whom", "in_shop", "part_of"]), (vec!["sales".to_string()], true, vec!["in_shop", "part_of"]), (vec!["sales".to_string()], false, vec!["in_shop", "part_of"])] {
+                let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+                let make = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas, data, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let made = crate::branch::make(&branch, make, &crate::rights::Scope::everything()).await.unwrap();
+                let orders = branch.cat.meta(&crate::store::table_key("sales.orders")).await.unwrap().expect("its table");
+                assert_eq!(orders.links().map(|c| c.name.as_str()).collect::<Vec<_>>(), held);
+                assert_eq!((orders.constraints.len(), orders.constraints.iter().filter(|c| c.enforced).count()), (3, held.len()), "the other is kept as a fact");
+                let said = (held.len() == 2).then_some("sales.orders's constraint by_whom is NOT ENFORCED in the branch, which doesn't take the table it references");
+                assert_eq!(made["notice"].as_str(), said);
+            }
+            marks.abort();
+        }
+        .await
     }
 
     /// A branch of a lake holding a kept table is refused, naming the table; so is CLONE of one.
