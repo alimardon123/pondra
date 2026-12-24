@@ -358,10 +358,11 @@ pub(crate) fn to_bytes(e: &Expr) -> bool {
 }
 
 /// Whether a quoted text with a `\` stands in `e` where a bytea may meet it (`beside`): any other text is the same bytes
-/// read either way.
+/// read either way, but beside `||`, whose answer is bytes where both sides are.
 pub(crate) fn may_meet(e: &Expr) -> bool {
     let escaped = |e: &Expr| matches!(e, Expr::Literal(v, _) if v.try_as_str().flatten().is_some_and(|s| s.contains('\\')));
     match e {
+        Expr::BinaryExpr(b) if b.op == Operator::StringConcat => [&b.left, &b.right].into_iter().any(|e| matches!(e.as_ref(), Expr::Literal(v, _) if is_text(&v.data_type()))),
         Expr::BinaryExpr(b) => meets(b.op) && (escaped(&b.left) || escaped(&b.right)),
         Expr::InList(l) => escaped(&l.expr) || l.list.iter().any(escaped),
         Expr::Between(b) => escaped(&b.low) || escaped(&b.high),

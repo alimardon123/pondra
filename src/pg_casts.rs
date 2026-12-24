@@ -533,6 +533,18 @@ pub(crate) fn types_pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "pg_casts.names_a_type", order: 80, words, marks: vec![&["[]"], &["||"], &["'"], &["::"]], literals: true, run: crate::passes::Run::Wants(names_a_type) }
 }
 
+/// `uuid '…'`, `jsonb '…'`, Postgres's typed constant, as the cast it is, `'…'::uuid`, which the passes after `from_calls`, whose walk
+/// asks this, read: DataFusion has no type for sqlparser's typed string of one. Whether `e` was one.
+pub(crate) fn typed_constant(e: &mut ast::Expr) -> bool {
+    let ast::Expr::TypedString(t) = e else { return false };
+    if held_cast(&t.data_type).is_none() {
+        return false;
+    }
+    let expr = Box::new(ast::Expr::Value(t.value.clone()));
+    *e = ast::Expr::Cast { kind: ast::CastKind::DoubleColon, expr, data_type: t.data_type.clone(), array: false, format: None };
+    true
+}
+
 /// The front's pass for `placed` (`passes.rs`): triggered by a `$`.
 pub(crate) fn placed_pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "pg_casts.placed", order: 79, words: vec![], marks: vec![&["$"]], literals: true, run: crate::passes::Run::Wants(placed) }
@@ -617,6 +629,11 @@ fn names_a_type_with(sql: &str, first_looks: bool) -> bool {
         (32..=38).contains(&len) && uuid_shaped(&rest[..len]) && std::str::from_utf8(&rest[..len]).is_ok_and(|text| !is_uuid(text))
     });
     if odd_uuid {
+        return true;
+    }
+    // (`uuid '…'`, `jsonb '…'`: the cast `typed_constant` writes)
+    static CONSTANT: crate::text::Look = crate::text::Look::new(&["uuid", "json"], || regex::Regex::new(r"(?i)\b(?:uuid|jsonb?)\s*(?:e?'|\$)").expect("a regex"));
+    if CONSTANT.is_match(code) {
         return true;
     }
     static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"(?i)(?:::|\bas)\s*"?([a-z_][a-z0-9_]*)"?\s*(?:[.]\s*"?([a-z_][a-z0-9_]*))?|\b(?:enum_(?:range|first|last)|pg_typeof)\s*\("#));
