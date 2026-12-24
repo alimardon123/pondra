@@ -1,0 +1,293 @@
+# A table filled beside the old one and given its name, in one transaction, as a refresh or a rebuild is written by hand: the rows,
+# keys, UNIQUEs and indexes of a table made there follow its RENAME (the answers are Postgres 16's, checked; `swap_` names).
+
+statement ok
+CREATE TABLE swap_t (id BIGINT PRIMARY KEY, v TEXT)
+
+statement ok
+INSERT INTO swap_t VALUES (1, 'old'), (2, 'old')
+
+statement ok
+CREATE TABLE swap_plain (id BIGINT, v TEXT)
+
+statement ok
+INSERT INTO swap_plain VALUES (1, 'old')
+
+# With a key, a UNIQUE and an index: rolled back first.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE swap_new (id BIGINT PRIMARY KEY, v TEXT, u BIGINT UNIQUE)
+
+statement ok
+INSERT INTO swap_new SELECT id, 'new', id * 10 FROM swap_t
+
+statement ok
+CREATE INDEX swap_new_v ON swap_new (v)
+
+statement ok
+DROP TABLE swap_t
+
+statement ok
+ALTER TABLE swap_new RENAME TO swap_t
+
+query ITI
+SELECT id, v, u FROM swap_t ORDER BY id
+----
+1 new 10
+2 new 20
+
+statement ok
+ROLLBACK
+
+query IT
+SELECT * FROM swap_t ORDER BY id
+----
+1 old
+2 old
+
+statement error 42P01
+SELECT * FROM swap_new
+
+# Then committed, with writes and refusals after the rename, and a savepoint before it.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE swap_new (id BIGINT PRIMARY KEY, v TEXT, u BIGINT UNIQUE)
+
+statement ok
+INSERT INTO swap_new SELECT id, 'new', id * 10 FROM swap_t
+
+statement ok
+CREATE INDEX swap_new_v ON swap_new (v)
+
+statement ok
+SAVEPOINT s
+
+statement ok
+DROP TABLE swap_t
+
+statement ok
+ALTER TABLE swap_new RENAME TO swap_t
+
+statement ok
+INSERT INTO swap_t VALUES (3, 'lost', 30)
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+query IT
+SELECT id, v FROM swap_t ORDER BY id
+----
+1 old
+2 old
+
+query II
+SELECT count(*), sum(u) FROM swap_new
+----
+2 30
+
+statement ok
+INSERT INTO swap_t VALUES (7, 'to the old one')
+
+statement ok
+DROP TABLE swap_t
+
+statement ok
+ALTER TABLE swap_new RENAME TO swap_t
+
+statement ok
+INSERT INTO swap_t VALUES (3, 'after', 30)
+
+statement ok
+UPDATE swap_t SET v = 'changed' WHERE id = 1
+
+statement ok
+DELETE FROM swap_t WHERE id = 2
+
+statement ok
+SAVEPOINT s2
+
+statement error 23505
+INSERT INTO swap_t VALUES (3, 'its key is there', 90)
+
+statement ok
+ROLLBACK TO SAVEPOINT s2
+
+statement error 23505
+INSERT INTO swap_t VALUES (9, 'its u is there', 10)
+
+statement ok
+ROLLBACK TO SAVEPOINT s2
+
+statement ok
+INSERT INTO swap_t VALUES (2, 'again', 20)
+
+statement ok
+COMMIT
+
+query ITI
+SELECT id, v, u FROM swap_t ORDER BY id
+----
+1 changed 10
+2 again 20
+3 after 30
+
+statement error 23505
+INSERT INTO swap_t VALUES (3, 'its key is there', 90)
+
+statement error 23505
+INSERT INTO swap_t VALUES (9, 'its u is there', 10)
+
+query I
+SELECT count(*) FROM pg_catalog.pg_class WHERE relname IN ('swap_new', 'swap_t')
+----
+1
+
+query TT
+SELECT tablename, indexname FROM pg_catalog.pg_indexes WHERE indexname = 'swap_new_v'
+----
+swap_t swap_new_v
+
+# Without a key: made plain, renamed twice.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE swap_a (id BIGINT, v TEXT)
+
+statement ok
+INSERT INTO swap_a VALUES (1, 'a'), (2, 'b')
+
+statement ok
+ALTER TABLE swap_a RENAME TO swap_b
+
+statement ok
+UPDATE swap_b SET v = 'c' WHERE id = 2
+
+statement ok
+DROP TABLE swap_plain
+
+statement ok
+ALTER TABLE swap_b RENAME TO swap_plain
+
+# The first name is free again, for another table.
+statement ok
+CREATE TABLE swap_a (id BIGINT PRIMARY KEY)
+
+statement ok
+INSERT INTO swap_a VALUES (5)
+
+statement ok
+SAVEPOINT s
+
+statement error 42P07
+ALTER TABLE swap_a RENAME TO swap_plain
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+COMMIT
+
+query IT
+SELECT * FROM swap_plain ORDER BY id
+----
+1 a
+2 c
+
+query I
+SELECT * FROM swap_a
+----
+5
+
+statement error 42P01
+SELECT * FROM swap_b
+
+# A key made with another key under the name of one there, then taken back: the old table's own key counts again.
+statement ok
+CREATE TABLE swap_k (id BIGINT PRIMARY KEY, w BIGINT)
+
+statement ok
+INSERT INTO swap_k VALUES (1, 1)
+
+statement ok
+BEGIN
+
+statement ok
+SAVEPOINT s
+
+statement ok
+DROP TABLE swap_k
+
+statement ok
+CREATE TABLE swap_k (code TEXT PRIMARY KEY)
+
+statement ok
+INSERT INTO swap_k VALUES ('x')
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+INSERT INTO swap_k VALUES (2, 2)
+
+statement error 23505
+INSERT INTO swap_k VALUES (1, 9)
+
+statement ok
+ROLLBACK
+
+# A table that names the one renamed follows it.
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE swap_p (id BIGINT PRIMARY KEY)
+
+statement ok
+CREATE TABLE swap_c (id BIGINT PRIMARY KEY, p BIGINT REFERENCES swap_p (id))
+
+statement ok
+INSERT INTO swap_p VALUES (1)
+
+statement ok
+INSERT INTO swap_c VALUES (1, 1)
+
+statement ok
+ALTER TABLE swap_p RENAME TO swap_q
+
+statement ok
+INSERT INTO swap_q VALUES (2)
+
+statement ok
+INSERT INTO swap_c VALUES (2, 2)
+
+statement ok
+SAVEPOINT s
+
+statement error 23503
+INSERT INTO swap_c VALUES (3, 3)
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement error 23503
+DELETE FROM swap_q WHERE id = 1
+
+statement ok
+ROLLBACK TO SAVEPOINT s
+
+statement ok
+COMMIT
+
+query II
+SELECT c.id, q.id FROM swap_c c JOIN swap_q q ON q.id = c.p ORDER BY 1
+----
+1 1
+2 2
+
+statement error 23503
+INSERT INTO swap_c VALUES (3, 3)

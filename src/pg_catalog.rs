@@ -737,8 +737,8 @@ fn table_columns(l: &TableMeta, read: &mut HashMap<String, DataType>) -> Vec<(St
     }).collect()
 }
 
-/// The columns whose type their Arrow type doesn't say: a uuid, JSON, JSONB, INET, FILE or VARCHAR(n) column (`types.rs`), as
-/// Postgres types them. Enum columns are the lake's own (`lakes`).
+/// The columns whose type their Arrow type doesn't say: a uuid, JSON, JSONB, INET, FILE, VARCHAR(n) or moment (`TIMESTAMP(p)`,
+/// `TIMESTAMPTZ(p)`, `TIME(p)`: its digits as its typmod) column (`types.rs`), as Postgres types them. Enum columns are the lake's own (`lakes`).
 fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ {
     l.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.held.as_deref()?))).filter_map(|(c, t)| match t {
         "uuid" => Some((c, (UUID, -1))),
@@ -746,7 +746,12 @@ fn held_types(l: &TableMeta) -> impl Iterator<Item = (String, (u32, i32))> + '_ 
         "jsonb" => Some((c, (JSONB, -1))),
         "inet" => Some((c, (crate::type_names::INET, -1))),
         "file" => Some((c, (JSONB, -1))), // (a FILE is a jsonb at the Postgres door: `pg::field_type`)
-        t => crate::rules::typed::length(t).map(|n| (c, (1043, n as i32 + 4))),
+        t => match (crate::type_names::places(t), crate::rules::typed::length(t)) {
+            (Some(("timestamp", p)), _) => Some((c, (1114, p as i32))),
+            (Some(("timestamptz", p)), _) => Some((c, (1184, p as i32))),
+            (Some((_, p)), _) => Some((c, (1083, p as i32))),
+            (None, n) => n.map(|n| (c, (1043, n as i32 + 4))),
+        },
     })
 }
 
@@ -1362,6 +1367,9 @@ const PUBLIC_ACL: &[&str] = &["pg_database_owner=UC/pg_database_owner", "=U/pg_d
 /// client, so nothing in a dump needs pgvector where it is restored.
 const VECTOR_EXTENSION: u32 = 14_000;
 
+/// `plpgsql`'s oid, beside `VECTOR_EXTENSION`'s: a Rails schema dump writes `enable_extension "plpgsql"` for its row.
+const PLPGSQL_EXTENSION: u32 = 13_999;
+
 /// The roles `pg_roles` lists, as (oid, name, superuser, login): the session's user first, which may be no user of the
 /// lake's (a token's, such as `admin`), then the lake's other users and roles the caller may see, and `DATABASE_OWNER`.
 fn role_rows(l: &Lakes) -> Vec<(u32, String, bool, bool)> {
@@ -1674,8 +1682,13 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         out.push((KEYWORDS, table(&[("word", TEXT), ("catcode", TEXT), ("barelabel", BOOL), ("catdesc", TEXT), ("baredesc", TEXT)],
             words.into_iter().map(|(w, c, label)| vec![s(w), s(c), b(label), class(c), bare(label)]).collect())?));
     }
-    add!("pg_extension", &[("oid", OID), ("extname", TEXT), ("extowner", OID), ("extnamespace", OID), ("extrelocatable", BOOL), ("extversion", TEXT), ("extconfig", list(OID)), ("extcondition", list(TEXT))],
-        vec![vec![o(VECTOR_EXTENSION), s("vector"), o(owner), o(2200), b(true), s(env!("CARGO_PKG_VERSION")), n(), n()]]);
+    // (pgcrypto and uuid-ossp are not listed: a dump would write an `enable_extension` for each, and their functions are there all the same)
+    let listed = [("plpgsql", PLPGSQL_EXTENSION, 11, false), ("vector", VECTOR_EXTENSION, 2200, true)];
+    let extensions = listed.into_iter().filter_map(|(name, id, schema, moves)| Some(vec![o(id), s(name), o(owner), o(schema), b(moves), s(crate::built_in_already::get(name)?.version), n(), n()]));
+    add!("pg_extension", &[("oid", OID), ("extname", TEXT), ("extowner", OID), ("extnamespace", OID), ("extrelocatable", BOOL), ("extversion", TEXT), ("extconfig", list(OID)), ("extcondition", list(TEXT))], extensions.collect());
+    // (the built-in extensions, from their one list: the installed version is the default, as nothing is installed from a file here)
+    add!("pg_available_extensions", &[("name", TEXT), ("default_version", TEXT), ("installed_version", TEXT), ("comment", TEXT)],
+        crate::built_in_already::EXTENSIONS.iter().map(|e| vec![s(e.name), s(e.version), s(e.version), s(e.comment)]).collect());
     // Present, and empty: nothing in Pondra is one of these.
     for (name, cols) in [
         ("pg_shdescription", vec![("objoid", OID), ("classoid", OID), ("description", TEXT)]),
@@ -1702,7 +1715,6 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("pg_conversion", vec![("oid", OID), ("conname", TEXT), ("connamespace", OID), ("conowner", OID), ("conforencoding", INT4), ("contoencoding", INT4), ("conproc", TEXT), ("condefault", BOOL)]),
         ("pg_foreign_data_wrapper", vec![("oid", OID), ("fdwname", TEXT), ("fdwowner", OID), ("fdwhandler", OID), ("fdwvalidator", OID), ("fdwacl", list(TEXT)), ("fdwoptions", list(TEXT))]),
         ("pg_foreign_server", vec![("oid", OID), ("srvname", TEXT), ("srvowner", OID), ("srvfdw", OID), ("srvtype", TEXT), ("srvversion", TEXT), ("srvacl", list(TEXT)), ("srvoptions", list(TEXT))]),
-        ("pg_available_extensions", vec![("name", TEXT), ("default_version", TEXT), ("installed_version", TEXT), ("comment", TEXT)]),
         // (the built-in operators and text search configurations of Postgres are not listed: psql's `\do` and `\dF` show none)
         ("pg_operator", vec![("oid", OID), ("oprname", TEXT), ("oprnamespace", OID), ("oprowner", OID), ("oprkind", TEXT), ("oprcanmerge", BOOL), ("oprcanhash", BOOL), ("oprleft", OID), ("oprright", OID),
             ("oprresult", OID), ("oprcom", OID), ("oprnegate", OID), ("oprcode", TEXT), ("oprrest", TEXT), ("oprjoin", TEXT)]),
@@ -1835,7 +1847,8 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
                     DataType::Decimal128(p, s_) | DataType::Decimal256(p, s_) => (Some(*p as i32), Some(*s_ as i32), Some(10)),
                     _ => (None, None, None),
                 };
-                let datetime = if matches!(typ, 1082) { Some(0) } else if matches!(typ, 1083 | 1114 | 1184) { Some(6) } else { None };
+                // (a moment's digits: its typmod, or 6 for the plain type, which holds a moment's six digits)
+                let datetime = if matches!(typ, 1082) { Some(0) } else if matches!(typ, 1083 | 1114 | 1184) { Some(if typmod >= 0 { typmod } else { 6 }) } else { None };
                 let (udt_schema, udt) = match enumed {
                     Some(e) => (e.schema.as_str(), e.name.as_str()),
                     None => ("pg_catalog", udt.as_str()),
@@ -2662,8 +2675,6 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         "pg_ts_config_is_visible", "pg_ts_dict_is_visible", "pg_ts_parser_is_visible", "pg_ts_template_is_visible"] {
         ctx.register_udf(udf(name, to_bool, move |_, n| Ok(yes(n))));
     }
-    // (no session holds an advisory lock, as none can be taken yet (`kept.rs`), so a pool's reset lets go of none)
-    ctx.register_udf(udf("pg_advisory_unlock_all", to_text, |_, n| Ok(texts_out((0..n.max(1)).map(|_| Some(String::new()))))));
     for name in ["pg_is_in_recovery", "pg_is_other_temp_schema"] {
         ctx.register_udf(udf(name, to_bool, move |_, n| Ok(Arc::new(datafusion::arrow::array::BooleanArray::from(vec![false; n.max(1)])))));
     }

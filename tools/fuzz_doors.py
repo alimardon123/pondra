@@ -198,7 +198,7 @@ FUNCS = ["abs", "length", "upper", "substr", "round", "coalesce", "nullif", "to_
          "row_number", "lag", "array_agg", "approx_distinct", "concat", "trim", "cast", "to_char", "pondra.start", "files", "read_csv",
          "read_parquet", "range", "secrets", "ai_complete", "file_read"]
 TYPES = ["INT", "BIGINT", "DOUBLE", "DECIMAL(38, 10)", "DECIMAL(3, 2)", "VARCHAR", "DATE", "TIMESTAMP", "TIMESTAMPTZ", "BOOLEAN", "BYTEA",
-         "INT[]", "INTERVAL", "TIME", "JSON", "UUID", "SMALLINT", "TINYINT", "FLOAT"]
+         "INT[]", "INTERVAL", "TIME", "JSON", "UUID", "SMALLINT", "TINYINT", "FLOAT", "REAL"]
 
 
 def expr(d=0):

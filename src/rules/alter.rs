@@ -111,6 +111,14 @@ pub fn check_renamed(condition: &str, from: &str, to: &str) -> String {
     crate::text::print(&e)
 }
 
+/// A CHECK's condition by the stored names of its columns (`columns`: SQL's name and the stored one), marked, as no column of SQL's
+/// is named: two entries of a table hold one condition where it comes out the same, whatever each calls its columns.
+pub fn check_by_stored<'a>(condition: &str, columns: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let Some(mut e) = condition_of(condition) else { return condition.to_string() };
+    columns.for_each(|(name, stored)| rename_column_in(&mut e, name, &format!("\u{1}{stored}")));
+    crate::text::print(&e)
+}
+
 /// Whether a CHECK's condition reads the column `column`: a drop of the column takes the check with it, as in Postgres.
 pub fn check_reads(condition: &str, column: &str) -> bool { condition_of(condition).is_some_and(|e| names_column(&e, column)) }
 

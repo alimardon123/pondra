@@ -22,13 +22,13 @@ The column types are:
 | Kind | Types |
 |---|---|
 | Whole numbers | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` |
-| Decimals | `FLOAT` (or `REAL`), `DOUBLE`, `DECIMAL(10, 2)` |
+| Decimals | `REAL`, `DOUBLE` (or `FLOAT`), `DECIMAL(10, 2)` |
 | Text | `VARCHAR` (or `TEXT`, `STRING`) |
 | True and false | `BOOLEAN` |
 | Dates and times | `DATE`, `TIME`, `TIMESTAMP` (a wall-clock time), `TIMESTAMPTZ` (an instant, shown in UTC) |
 | Bytes | `BYTEA` (or `BINARY`, `VARBINARY`, `BLOB`) |
 | JSON text | `JSON` (or `VARIANT`), read with `json_get` and `->` |
-| Lists | `FLOAT[]`, `INT[]`, `VARCHAR[]` (a list of one type; `FLOAT[]` holds embeddings) |
+| Lists | `DOUBLE[]`, `INT[]`, `VARCHAR[]` (a list of one type; `REAL[]` holds embeddings) |
 
 `CREATE TABLE IF NOT EXISTS` does nothing when the table is already there with the same columns. To
 make a table from a query, use `CREATE TABLE … AS SELECT`; the columns are the query's:
@@ -345,7 +345,7 @@ ALTER TABLE events SET (publish = delta);
 
 Some changes aren't possible, and the error says what to do instead:
 
-- A column's type can only widen: a smaller integer to a bigger one, `FLOAT` to `DOUBLE`, a `DECIMAL`
+- A column's type can only widen: a smaller integer to a bigger one, `REAL` to `DOUBLE`, a `DECIMAL`
   to more digits.
 - `partition_by` can't change, because each file holds one partition.
 - `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused while the table has rows, which would have no value for it. With a

@@ -67,7 +67,7 @@ pub(crate) async fn supervise(options: Options, state: Arc<Mutex<State>>, runnin
 /// from inside a stop (`store::fatal`'s fenced checkpoint, unwinding with `Restarting`) is the close when a close was
 /// asked, and otherwise a restart in place, as exec ran the program again from anywhere: `supervising` again, on the
 /// options it was given (a move it was making is not made). Any other panic is a failure of the node.
-async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, mut told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) -> Ended {
+async fn supervised(mut options: Options, state: Arc<Mutex<State>>, running: Slot, mut told: super::Told, first: std::sync::mpsc::Sender<Result<(), String>>) -> Ended {
     let mut first = Some(first);
     let set = |s: State| *state.lock().unwrap_or_else(PoisonError::into_inner) = s;
     loop {
@@ -76,6 +76,7 @@ async fn supervised(options: Options, state: Arc<Mutex<State>>, running: Slot, m
             Ok(ended) => return ended,
             Err(p) => p,
         };
+        options.late = false; // (a node started again in place claims its term as it starts: the start it was sent back from was its first, ADR-105)
         running.lock().unwrap_or_else(PoisonError::into_inner).take(); // (no request reaches a node that stopped)
         let ending = Ending::of(closing, &state.lock().unwrap_or_else(PoisonError::into_inner));
         let why = match (p.downcast::<Restarting>(), ending) {
@@ -154,6 +155,7 @@ async fn supervising(mut options: Options, state: Arc<Mutex<State>>, running: Sl
             Some((h, _)) => Options { handover: Some(h.clone()), ..options.clone() },
             None => options.clone(),
         };
+        options.late = false; // (only this start may leave a lake the others lead to them: the next starts claim as they start, ADR-105)
         let start = AssertUnwindSafe(Node::open_in(o, held.clone())).catch_unwind();
         let why = tokio::select! {
             started = start => {

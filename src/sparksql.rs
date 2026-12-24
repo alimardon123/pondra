@@ -500,6 +500,15 @@ impl VisitorMut for Turn<'_> {
         ControlFlow::Continue(())
     }
     fn post_visit_statement(&mut self, s: &mut ast::Statement) -> ControlFlow<Self::Break> {
+        match s {
+            ast::Statement::CreateTable(c) => c.columns.iter_mut().for_each(|col| real(&mut col.data_type)),
+            ast::Statement::AlterTable(a) => a.operations.iter_mut().for_each(|op| match op {
+                ast::AlterTableOperation::AddColumn { column_def, .. } => real(&mut column_def.data_type),
+                ast::AlterTableOperation::AlterColumn { op: ast::AlterColumnOperation::SetDataType { data_type, .. }, .. } => real(data_type),
+                _ => {}
+            }),
+            _ => {}
+        }
         self.as_written -= u32::from(matches!(s, ast::Statement::Merge(_)));
         ControlFlow::Continue(())
     }
@@ -600,6 +609,10 @@ impl VisitorMut for Turn<'_> {
     /// Spark's meaning of an expression, its parts turned already (`turn`); in a session zone, what reads it first
     /// (`zones::before`), and an answer of wall-clock time as its instant after (`zones::after`).
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<Self::Break> {
+        // (before anything below can return: a cast's type is REAL whatever else the expression is)
+        if let Expr::Cast { data_type, .. } = e {
+            real(data_type);
+        }
         let mut instant = None;
         // (Spark's examples run in UTC: a session with no zone reads these calls in it, and reads text as an instant there as
         // any zone does, an offset it names kept (12-09 audit H2); an instant's wall-clock time in UTC is itself, so nothing walls it)
@@ -1048,9 +1061,28 @@ fn widen_values(body: &mut SetExpr) {
 
 /// Spark's casts named by their type (`int(x)`, `float(x)`: its `castAlias` functions), each type as Pondra names it.
 const CASTS: &[(&str, &str)] = &[
-    ("boolean", "BOOLEAN"), ("tinyint", "TINYINT"), ("smallint", "SMALLINT"), ("int", "INT"), ("bigint", "BIGINT"), ("float", "FLOAT"), ("double", "DOUBLE"),
+    ("boolean", "BOOLEAN"), ("tinyint", "TINYINT"), ("smallint", "SMALLINT"), ("int", "INT"), ("bigint", "BIGINT"), ("float", "REAL"), ("double", "DOUBLE"),
     ("decimal", "DECIMAL(10, 0)"), ("date", "DATE"), ("timestamp", "TIMESTAMP"), ("binary", "BYTEA"), ("string", "VARCHAR"),
 ];
+
+/// Spark's FLOAT is 4 bytes, a REAL, where Pondra's FLOAT is 8 (Postgres's): a type as Spark writes it, and the types inside
+/// it (an array's item, a struct's field, a map's key and value), turned to REAL.
+fn real(t: &mut DataType) {
+    use ast::ArrayElemTypeDef::{AngleBracket, Parenthesis, SquareBracket};
+    if matches!(t, DataType::Float(_)) {
+        *t = DataType::Real;
+        return;
+    }
+    match t {
+        DataType::Array(AngleBracket(item) | SquareBracket(item, _) | Parenthesis(item)) => real(item),
+        DataType::Struct(fields, _) => fields.iter_mut().for_each(|f| real(&mut f.field_type)),
+        DataType::Map(k, v) => {
+            real(k);
+            real(v);
+        }
+        _ => {}
+    }
+}
 
 /// `int(x)` as Spark reads it: a cast, to a whole number with the fraction cut toward zero first, as Spark's cast does.
 fn cast_as(name: &str, x: &str) -> Option<String> {
@@ -1653,9 +1685,9 @@ mod tests {
             assert!(q(sql).contains("pondra_truncate((a) / (2))"), "{sql}: {}", q(sql)); // (`(a DIV 2) * 3`, `1 + (a DIV 2)`)
         }
         assert_eq!(q("SELECT int(a) AS i, FLOAT('NaN') AS f, string(a / 2) AS s, decimal(a) AS d, my.int(a) AS m, int(a, b) AS n FROM t"), // (a type's name, called: a cast)
-            "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS FLOAT) AS f, CAST(spark_cast_text(spark_divide(a, 2)) AS STRING) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
+            "SELECT CAST(pondra_truncate(a) AS INT) AS i, CAST('NaN' AS REAL) AS f, CAST(spark_cast_text(spark_divide(a, 2)) AS STRING) AS s, CAST(a AS DECIMAL(10,0)) AS d, my.int(a) AS m, int(a, b) AS n FROM t");
         // (a DECIMAL and a DOUBLE Spark gives one type widen to a DOUBLE: a VALUES column, an array's, a map's keys or values, if's)
-        assert_eq!(q("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL), (-1.5) AS t(v)"), "SELECT * FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST('NAN' AS FLOAT)), (NULL), (CAST(-1.5 AS DOUBLE))) AS t (v)");
+        assert_eq!(q("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL), (-1.5) AS t(v)"), "SELECT * FROM (VALUES (CAST(0.0 AS DOUBLE)), (CAST('NAN' AS REAL)), (NULL), (CAST(-1.5 AS DOUBLE))) AS t (v)");
         assert_eq!(q("VALUES (0.5, 1), (PI() / 4, 2.5)"), "VALUES (CAST(0.5 AS DOUBLE), 1), (spark_divide(PI(), 4), 2.5)");
         assert_eq!(q("SELECT array(0.5, 1e300) AS a, map(1, 0.5, 2.5, double(1)) AS m, if(c, 0.5, 1 / 2) AS i, array(1, 0.5) AS w FROM t"),
             "SELECT array(CAST(0.5 AS DOUBLE), CAST('1e300' AS DOUBLE)) AS a, map(1, CAST(0.5 AS DOUBLE), 2.5, CAST(1 AS DOUBLE)) AS m, if(c, CAST(0.5 AS DOUBLE), spark_divide(1, 2)) AS i, array(1, 0.5) AS w FROM t");
@@ -1722,12 +1754,30 @@ mod tests {
         assert_eq!(q("SELECT X'0a' AS h"), "SELECT X'0a' AS h");
     }
 
+    /// Spark's FLOAT is a REAL wherever it is written: in a cast, nested in one, as a header's cast, and in a table's columns.
+    #[test]
+    fn float_is_a_real_in_spark() {
+        let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
+        for sql in [
+            "SELECT CAST(a AS ARRAY<FLOAT>) AS x, CAST(a AS STRUCT<a: FLOAT>) AS y, CAST(a AS MAP<STRING, FLOAT>) AS z FROM t",
+            "SELECT TRY_CAST(a AS FLOAT) AS w FROM t",
+            "CREATE TABLE t (a FLOAT, b ARRAY<FLOAT>, c STRUCT<d: FLOAT>)",
+            "ALTER TABLE t ADD COLUMN c FLOAT",
+            "ALTER TABLE t ALTER COLUMN c TYPE FLOAT",
+        ] {
+            let out = q(sql);
+            assert!(out.contains("REAL") && !out.contains("FLOAT"), "{sql}: {out}");
+        }
+        // (the header is Spark's text, as it was written: the cast itself is a REAL)
+        assert_eq!(q("SELECT CAST(1.5 AS FLOAT) FROM t"), r#"SELECT CAST(1.5 AS REAL) AS "CAST(1.5 AS FLOAT)" FROM t"#);
+    }
+
     /// Spark's number suffixes, where the letters touch the number, are casts (`0.5d` a DOUBLE, `1Y` a TINYINT, `1.5BD` a
     /// DECIMAL); `SELECT 1 d` is the column d.
     #[test]
     fn number_suffixes_are_casts() {
         let q = |s: &str| super::statements(s).unwrap().iter().map(|s| s.to_string()).collect::<String>();
-        assert_eq!(q("SELECT 0.5d AS a, 1F AS b, 1.5BD AS c, 2D AS e FROM t"), "SELECT CAST(0.5 AS DOUBLE) AS a, CAST(1 AS FLOAT) AS b, CAST(1.5 AS DECIMAL(2,1)) AS c, CAST(2 AS DOUBLE) AS e FROM t");
+        assert_eq!(q("SELECT 0.5d AS a, 1F AS b, 1.5BD AS c, 2D AS e FROM t"), "SELECT CAST(0.5 AS DOUBLE) AS a, CAST(1 AS REAL) AS b, CAST(1.5 AS DECIMAL(2,1)) AS c, CAST(2 AS DOUBLE) AS e FROM t");
         assert_eq!(q("SELECT 1Y AS y, 1S AS s FROM t"), "SELECT CAST(1 AS TINYINT) AS y, CAST(1 AS SMALLINT) AS s FROM t");
         assert_eq!(q("SELECT 1L AS l FROM t"), "SELECT CAST(1 AS BIGINT) AS l FROM t");
         // (a minus over a suffixed number folds into the cast of the negative: Spark's `-128Y` is TINYINT -128, not an overflow)

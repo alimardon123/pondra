@@ -844,7 +844,7 @@ mod format {
         let old = Lake::open(b, true, false, crate::node_state::NodeState::unhosted()).await?;
         assert!(made(&new) && !made(&old));
         // (a fixed-size list's size: kept in the lake made here before its format is committed, not in the other)
-        assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "FLOAT[3] keeps its size in the lake made here at once");
+        assert_eq!((fixed(&new).await?, fixed(&old).await?), (true, false), "REAL[3] keeps its size in the lake made here at once");
         alone(&new).await?;
         alone(&old).await?;
         assert_eq!((of(&new.cat).await?.format, of(&old.cat).await?.format), (ZONES, 5), "the lake made here moves on, the other stays");
@@ -1467,7 +1467,17 @@ mod log {
             f(&mut m);
             m
         };
-        let kinds = [plain.clone(), with(|m| m.checks.push(("c".into(), "a > 0".into()))), with(|m| m.checks.push(("c".into(), "a > 1".into()))), with(|m| m.set_not_null("a", true))];
+        // (a VARCHAR(n) column's length counts in what a row is held to, and a NOT NULL `a` never hashes as a VARCHAR `a`)
+        let kinds = [
+            plain.clone(),
+            with(|m| m.checks.push(("c".into(), "a > 0".into()))),
+            with(|m| m.checks.push(("c".into(), "a > 1".into()))),
+            with(|m| m.set_not_null("a", true)),
+            with(|m| m.hold_column("a", Some("varchar(3)".into()))),
+            with(|m| m.hold_column("a", Some("varchar(2)".into()))),
+        ];
+        assert_eq!(plain.held_to(), 0, "no CHECK, NOT NULL or length: held to nothing");
+        assert!(kinds[4].held_to() != kinds[3].held_to() && kinds[4].held_to() != kinds[5].held_to(), "a length is told apart");
         let mut s = Seq::start(&lake, 0).await?;
         for (i, now) in kinds.iter().enumerate() {
             lake.cat.commit(vec![(table_key("t"), json(now))], &[]).await?;

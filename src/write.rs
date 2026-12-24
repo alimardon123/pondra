@@ -272,7 +272,12 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             bail!("{c}: an enum column holds text (a column of the table, of type VARCHAR)");
         }
         let holds = |t: &str| crate::column_types::stored(t).map_or_else(|| "Utf8".to_string(), |s| crate::answer::type_name(&s)); // (INET: its bytes)
-        if let Some((c, t)) = sql_types.iter().find(|(c, t)| !crate::rules::typed::held(t) || !columns.iter().any(|(n, ty)| n == *c && *ty == holds(t))) {
+        // (a moment's column is planned as its plain type)
+        let moment = |t: &str, ty: &str| crate::type_names::places(t).is_some_and(|(word, _)| crate::answer::dtype(ty).is_ok_and(|ty| crate::type_names::moment(&ty) == Some(word)));
+        if let Some((c, t)) = sql_types.iter().find(|(c, t)| !crate::rules::typed::held(t) || !columns.iter().any(|(n, ty)| n == *c && (moment(t, ty) || *ty == holds(t)))) {
+            if crate::type_names::places(t).is_some() {
+                bail!("{c} {t}: a TIMESTAMP(p), TIMESTAMPTZ(p) or TIME(p) column is a column of the table of its plain type, and its values are rounded to p digits");
+            }
             bail!("{c} {t}: a uuid, JSON or VARCHAR(n) column holds text, an INET its address and a FILE its parts (a column of the table, of type {})", holds(t));
         }
         for (c, expr) in &defaults {
@@ -1324,7 +1329,7 @@ fn added(table: &ast::ObjectName, c: &ast::ColumnDef, if_not_exists: bool, place
         ast::ColumnOption::Default(e) if !is_null(e) => Some(crate::text::print(e)),
         _ => None,
     });
-    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, id: String::new() }), identity, if_not_exists)
+    Stmt::AddFilled(object(table), Box::new(crate::ddl::Filled { column, sql_type, not_null, default, place, ..Default::default() }), identity, if_not_exists)
 }
 
 /// The type an ADD COLUMN passes on: a type the lake checks (uuid, JSON, VARCHAR(n)) keeps its own
@@ -1460,7 +1465,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         (None, None) => declared().await?,
     };
     let fields = crate::zones::kept(fields, crate::set::clock().as_deref()); // (its TIMESTAMPTZs in UTC, whatever zone its maker's session is in)
-    let fixed = crate::format::fixed(from).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
+    let fixed = crate::format::fixed(from).await?; // (REAL[3] keeps its size where the lake records it: format 8)
     let mut columns: Vec<(String, String)> = match &registered {
         Some(r) => r.columns.clone(),
         None => fields.iter().map(|f| (f.name().clone(), crate::answer::fixed_name(f.data_type(), fixed))).collect(),
@@ -1851,12 +1856,17 @@ fn alter_spec<'a>(lake: &'a Lake, table: &'a str, stmt: &'a Stmt) -> futures::fu
     Box::pin(alter_spec_body(lake, table, stmt))
 }
 
+/// A table's definition as `create_table` takes it: what an ALTER starts from, whatever its rows are.
+fn spec_of(m: &TableMeta) -> Value {
+    let ttl = m.ttl.as_ref().map(|(c, s)| format!("{c}:{s}"));
+    j!({"columns": m.to_columns(), "key": m.key, "merge": m.merge, "publish": m.publish, "cluster_by": m.cluster, "ttl": ttl, "partition_by": m.partition, "order_by": m.order, "not_null": crate::objects::not_null_columns(m), "defaults": crate::objects::column_defaults(m), "properties": m.properties, "checks": m.checks, "retention": m.retention_secs.map(|s| format!("{s} seconds")), "file_format": (!m.file_format.is_empty()).then_some(&m.file_format)})
+}
+
 /// `alter_spec`'s body, as its box polls it.
 async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option<String>> {
     let table = table.to_string();
     let m: TableMeta = (*lake.table_meta(&table).await?).clone().logical(); // (as SQL names it)
-    let ttl = m.ttl.as_ref().map(|(c, s)| format!("{c}:{s}"));
-    let mut spec = j!({"columns": m.to_columns(), "key": m.key, "merge": m.merge, "publish": m.publish, "cluster_by": m.cluster, "ttl": ttl, "partition_by": m.partition, "order_by": m.order, "not_null": crate::objects::not_null_columns(&m), "defaults": crate::objects::column_defaults(&m), "properties": m.properties, "checks": m.checks, "retention": m.retention_secs.map(|s| format!("{s} seconds")), "file_format": (!m.file_format.is_empty()).then_some(&m.file_format)});
+    let mut spec = spec_of(&m);
     match stmt {
         Stmt::AddColumn(_, column, sql_type, if_not_exists, place) => {
             if m.columns().any(|(c, _)| c == column) {
@@ -1924,7 +1934,7 @@ async fn alter_spec_body(lake: &Lake, table: &str, stmt: &Stmt) -> Result<Option
 /// they are held (a uuid, a VARCHAR(n), an INET: `rules::create::sql_type`), or the enum it takes its labels from.
 async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<String>, Option<crate::types::Enum>)> {
     use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    let ctx = SessionContext::new_with_config(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
+    let ctx = crate::column_sql::reads_types(crate::optimize::config(datafusion::prelude::SessionConfig::new())); // (TIMESTAMPTZ in UTC)
     let declared = Parser::new(&GenericDialect {}).try_with_sql(sql_type).and_then(|mut p| p.parse_data_type());
     let enumerated = match &declared {
         Ok(t) => crate::types::of(lake, t).await?,
@@ -1934,8 +1944,13 @@ async fn column_type(lake: &Lake, sql_type: &str) -> Result<(String, Option<Stri
         Ok(t) => crate::rules::create::sql_type(t)?,
         Err(_) => None,
     };
-    let fixed = crate::format::fixed(lake).await?; // (FLOAT[3] keeps its size where the lake records it: format 8)
-    let sql_type = if enumerated.is_some() || held.is_some() { "VARCHAR" } else { sql_type }; // (an enum, a uuid or a VARCHAR(n) column holds text)
+    let fixed = crate::format::fixed(lake).await?; // (REAL[3] keeps its size where the lake records it: format 8)
+    let plain = held.as_deref().and_then(crate::rules::create::plain_moment).map(|t| t.to_string()); // (a moment's column: its plain type, rounded to its places)
+    let sql_type = match &plain {
+        Some(t) => t.as_str(),
+        None if enumerated.is_some() || held.is_some() => "VARCHAR", // (an enum, a uuid or a VARCHAR(n) column holds text)
+        None => sql_type,
+    };
     ctx.sql(&format!("CREATE TABLE t (c {sql_type})")).await?;
     let planned = match held.as_deref().and_then(crate::column_types::stored) {
         Some(s) => crate::answer::type_name(&s), // (INET: its bytes)
@@ -2608,7 +2623,7 @@ pub struct Written {
 pub struct Checked {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     applied: Vec<String>,
-    /// The CHECKs and NOT NULLs (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
+    /// The CHECKs, NOT NULLs and VARCHAR lengths (`log::Part::held`): None from a node from before 12-22, whose rows aren't refused for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     held: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2799,7 +2814,7 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
         left_out.extend(gone);
         let kept = df.join(orphan_df.clone(), JoinType::LeftAnti, &left, &right, None)?.execute_stream().await?;
         // (the rewritten file keeps what the writer doesn't set and the file had: its spec, and its place in the table's order)
-        let written = crate::tier::write_streams_as(lake, table, Some(meta.as_ref()), [kept], 4_000_000, &meta.key, meta.partition.as_deref()).await?;
+        let written = crate::tier::write_streams_as(lake, table, Some(meta.as_ref()), [kept], 4_000_000, crate::tier::file_keys(&meta), meta.partition.as_deref()).await?;
         let replaced: Vec<DataFile> = written.into_iter().map(|nf| DataFile { spec: f.spec, ord: f.ord, whole: f.whole, until: f.until, ..nf }).collect();
         let kept_files = replaced.len();
         w.files.splice(i..i + 1, replaced);
@@ -2995,7 +3010,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
             (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
         }
     };
-    let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, m.key.clone())).unwrap_or_default(); // (a keyed table's: a view's filling written by every node, `views::spread`)
+    let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, crate::tier::file_keys(m).to_vec())).unwrap_or_default(); // (a keyed table's, or a clustered one's: a view's filling written by every node, `views::spread`)
     let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
     let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
     let zone = zone_of(ctx);
@@ -4464,10 +4479,13 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
         crate::users::across_write(&app.lake, &other, &attached_as(&stmt), &table, &stmt, &by.scope).await?; // (that lake's own sign-in)
         let there = |e| crate::codes::there(e, &attached_as(&stmt));
         let req = Box::pin(prepare(lake, &other, &table, Some(&crate::auth::catalog_name(&stmt.table())), &stmt, &job, files, &by.scope, Some(&by.author()))).await.map_err(there)?;
-        let mark = req.as_ref().and_then(|r| request_mark(r, &job));
+        let mark = match &req {
+            Some(r) => request_mark(&other, r, &job).await,
+            None => None,
+        };
         let out = deliver(&other.url, req, &job, false, &lake.node).await.map_err(there);
         if out.is_ok() {
-            seen_there(&other, mark).await;
+            seen_mark(&other, mark).await;
         }
         return match &stmt {
             Stmt::Create(c) => raced(c.if_not_exists, &object(&c.name), out),
@@ -5311,23 +5329,52 @@ async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, f
     let Some(req) = prepare(lake, &target, &table, named.as_deref(), &stmt, statement_job, files, scope, author).await? else {
         return Ok(j!({"duplicate": true})); // (a retry: the write it asks is recorded already)
     };
-    let mark = request_mark(&req, statement_job);
+    let mark = request_mark(&target, &req, statement_job).await;
     // (the process's job, not the statement's: a run started over again keeps it, and gives each statement its part again)
     let mut out = deliver(&target.url, Some(req), job(), true, &lake.node).await?;
     crate::seq::told(&mut out, named.as_deref().and_then(|n| n.split('.').next()));
-    seen_there(&target, mark).await;
+    seen_mark(&target, mark).await;
     Ok(out)
 }
 
-/// The catalog key a request leaves for the statement after it to wait for (`seen_there`): the job's files, the flush's or
-/// change's `sql:{job}`, the table it made, or a DDL's `ddl:{job}:{op}` (`once_mark`). None for a request that leaves no key.
-fn request_mark(req: &Request, job: &str) -> Option<String> {
-    match req {
-        Request::Files(f) => Some(producer_key(&format!("job:{}", f.job))),
-        Request::Flush(_) | Request::Change(..) => Some(producer_key(&format!("sql:{job}"))),
-        Request::Table(name, _) => Some(table_key(name)),
-        Request::Ddl(d, job, _) => once_mark(job.as_deref(), d).map(|p| producer_key(&p)),
-        _ => None,
+/// What a request leaves in its lake's catalog for the statement after it to wait for (`seen_mark`).
+enum Mark {
+    /// A key that is there once the request is in.
+    Key(String),
+    /// A table that was there before (ADD COLUMN, SET (…)), by its entry's key: defined another way than it was.
+    Changed(String, Value),
+}
+
+/// The mark `req`, about to be sent to `lake`'s leader, leaves: the job's files, the flush's or change's `sql:{job}`, the table
+/// it made or changed, or a DDL's `ddl:{job}:{op}` (`once_mark`). None for a request that leaves none.
+async fn request_mark(lake: &Lake, req: &Request, job: &str) -> Option<Mark> {
+    let key = match req {
+        Request::Files(f) => producer_key(&format!("job:{}", f.job)),
+        Request::Flush(_) | Request::Change(..) => producer_key(&format!("sql:{job}")),
+        Request::Table(name, _) => match lake.cat.meta(&table_key(name)).await {
+            Ok(Some(m)) => return Some(Mark::Changed(table_key(name), spec_of(&m))),
+            _ => table_key(name),
+        },
+        Request::Ddl(d, job, _) => producer_key(&once_mark(job.as_deref(), d)?),
+        _ => return None,
+    };
+    Some(Mark::Key(key))
+}
+
+/// `seen_there`, for the mark of a request that is in. (A changed table is waited for a second at most: a change to what it was
+/// already leaves it as it was.)
+async fn seen_mark(lake: &Lake, mark: Option<Mark>) {
+    match mark {
+        Some(Mark::Key(key)) => seen_from(lake, &key, 0).await,
+        Some(Mark::Changed(key, was)) => {
+            let deadline = crate::clock::Instant::now() + std::time::Duration::from_secs(1);
+            while lake.cat.meta(&key).await.is_ok_and(|m| m.is_some_and(|m| spec_of(&m) == was)) && crate::clock::Instant::now() < deadline {
+                let _ = lake.cat.look().await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _ = lake.refresh().await;
+        }
+        None => {}
     }
 }
 

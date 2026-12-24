@@ -178,6 +178,7 @@ pub struct Session {
     pub zone: Option<String>,                                       // their time zone, where it isn't the node's own (`set::zone`), worked out so too
     pub prepared: HashMap<String, String>,                          // PREPARE name AS …: its text
     pub variables: std::collections::BTreeMap<String, crate::vars::Var>, // DECLARE $name …, $name = … (`vars.rs`)
+    pub advisory: crate::advisory::Held, // its advisory locks, each let go of as it drops
     pub moved: Vec<crate::seq::Moved>,                              // the sequences its nextval moved, each with the last value it gave (`currval`), the last moved last (`lastval()`); before them those its setval alone set
     used: Option<Instant>,
     version: u64, // changes so far (`live.rs` watches them)
@@ -305,6 +306,12 @@ impl Sessions {
         self.all.lock().unwrap().get(session).and_then(f)
     }
 
+    /// `f` with the session's advisory locks; None where it isn't kept (never makes one).
+    pub fn advisory<T>(&self, session: &str, f: impl FnOnce(&mut crate::advisory::Held) -> T) -> Option<T> { self.all.lock().unwrap().get_mut(session).map(|x| f(&mut x.advisory)) }
+
+    /// `f` with every session's advisory locks.
+    pub fn advisories(&self, f: impl FnMut(&mut crate::advisory::Held)) { self.all.lock().unwrap().values_mut().map(|x| &mut x.advisory).for_each(f) }
+
     /// Changes a session's settings by `f`, the one place they change (`set::change`, and a transaction's end, `txn::Sets`):
     /// what follows from them is worked out here (`Session::pinned`, `Session::zone`), and the session's door told that they
     /// did (`txn::changed`). It makes no session.
@@ -355,7 +362,7 @@ impl Sessions {
     /// nodes keeps to this one while it does: `POST /sql` says so (`x-pondra-session: held`).
     pub fn holds(&self, session: &str) -> bool {
         let kept = self.all.lock().unwrap().get(session).is_some_and(|x| {
-            !(x.tables.is_empty() && x.views.is_empty() && x.routines.is_empty() && x.secrets.is_empty() && x.settings.is_empty() && x.prepared.is_empty() && x.variables.is_empty())
+            !(x.tables.is_empty() && x.views.is_empty() && x.routines.is_empty() && x.secrets.is_empty() && x.settings.is_empty() && x.prepared.is_empty() && x.variables.is_empty() && x.advisory.is_empty())
         });
         kept || crate::txn::held(self, session) || self.keepers().iter().any(|k| k.holds(session))
     }
@@ -433,8 +440,12 @@ fn idle() -> Duration {
 /// handle: once the lake's are gone (it stopped), this stops too.
 async fn reap(at: std::sync::Weak<Sessions>) {
     loop {
-        tokio::time::sleep(idle().min(Duration::from_secs(60))).await;
+        // (a third of a lease at most: the advisory locks held here are renewed by it, as a transaction's are, `txn::upkeep`)
+        tokio::time::sleep(idle().min(Duration::from_secs(60)).min((crate::locks::lease() / 3).max(Duration::from_millis(10)))).await;
         let Some(at) = at.upgrade() else { return };
+        let mut places = vec![];
+        at.advisories(|x| places.extend(x.places())); // (gathered under the lock, renewed outside it)
+        crate::locks::renew_places(places);
         if at.end_idle() {
             return;
         }

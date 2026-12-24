@@ -477,7 +477,7 @@ fn literal_bytes(a: &ArrayRef) -> DfResult<BinaryArray> {
 /// A bytea function's first argument as binary: binary as it is, text as its UTF-8 bytes (a column's or an
 /// expression's text, as DataFusion's `encode` reads it; a string literal there was made a bytea where SQL came in,
 /// friendly.rs), and anything else refused 42883 as Postgres refuses it.
-fn bytes_arg(name: &str, a: &ArrayRef) -> DfResult<BinaryArray> {
+pub(crate) fn bytes_arg(name: &str, a: &ArrayRef) -> DfResult<BinaryArray> {
     let a = unpacked(a)?;
     match a.data_type() {
         DataType::Null => Ok(BinaryArray::new_null(a.len())),
@@ -519,7 +519,7 @@ fn as_refusal(b: Bad) -> DataFusionError {
 }
 
 /// The bytes of a row, None where it is NULL.
-fn value(a: &BinaryArray, i: usize) -> Option<&[u8]> {
+pub(crate) fn value(a: &BinaryArray, i: usize) -> Option<&[u8]> {
     (!a.is_null(i)).then(|| a.value(i))
 }
 
@@ -527,7 +527,7 @@ fn int32s(answers: impl IntoIterator<Item = Option<i32>>) -> ArrayRef {
     Arc::new(Int32Array::from_iter(answers))
 }
 
-fn binaries(answers: impl IntoIterator<Item = Option<Vec<u8>>>) -> ArrayRef {
+pub(crate) fn binaries(answers: impl IntoIterator<Item = Option<Vec<u8>>>) -> ArrayRef {
     Arc::new(BinaryArray::from_iter(answers))
 }
 

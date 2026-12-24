@@ -39,7 +39,8 @@ pub fn fits_as_written(meta: &TableMeta) -> bool {
 /// type, an enum, CHECKs, expectations, FOREIGN KEYs checked on writes), in words a user reads. None when the table has none
 /// of them. Shared with `iceberg_own::prepare`, which refuses an engine's data files for the same reason.
 pub fn values_unchecked(meta: &TableMeta) -> Option<String> {
-    if let Some(c) = meta.list().columns.iter().find(|c| c.held.as_deref().is_some_and(crate::rules::typed::held)) {
+    let as_stored = |h: &str| crate::type_names::places(h).is_some() && crate::type_names::rounded_to(h).is_none(); // (a TIMESTAMP(6): its storage says it all)
+    if let Some(c) = meta.list().columns.iter().find(|c| c.held.as_deref().is_some_and(|h| crate::rules::typed::held(h) && !as_stored(h))) {
         return Some(format!("its column {} is of type {}", c.name, c.held.as_deref().unwrap_or_default()));
     }
     if let Some(c) = meta.list().columns.iter().find(|c| c.labels.is_some()) {

@@ -20,20 +20,22 @@ and a door's answer must equal HTTP's. `pondra.statements` lists each example in
 
 ## Types
 
-Columns take these types. A list is written `type[]`, such as `FLOAT[]` for an embedding.
+Columns take these types. A list is written `type[]`, such as `REAL[]` for an embedding.
 
 | Type | Also written | Holds |
 |---|---|---|
 | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` | `INT1`, `SHORT`, `LONG` | 8, 16, 32 and 64-bit integers |
 | `TINYINT UNSIGNED`, …, `BIGINT UNSIGNED` | `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT` | integers of no sign |
-| `REAL`, `DOUBLE` | `FLOAT`, `FLOAT(24)` and below; `FLOAT(25)` to `FLOAT(53)` | 32 and 64-bit floating point; a text past a type's range (`'1e400'::DOUBLE`) is refused (`22003`), as Postgres refuses it |
+| `REAL` | `FLOAT4`, `FLOAT(1)` to `FLOAT(24)` | 32-bit floating point |
+| `DOUBLE` | `FLOAT8`, `FLOAT(25)` to `FLOAT(53)`, `DOUBLE PRECISION` | 64-bit floating point; a text past a type's range (`'1e400'::DOUBLE`) is refused (`22003`), as Postgres refuses it |
+| `FLOAT` | | a `DOUBLE`, 8 bytes, as in Postgres; `FLOAT(1)` to `FLOAT(24)` is a `REAL`. (DuckDB's `FLOAT` is 4 bytes: its `REAL` is written `REAL` here) |
 | `DECIMAL(p, s)` | `NUMERIC(p, s)` | exact numbers of `p` digits (at most 38), `s` of them decimals; `0.07` in SQL is a decimal. With no `(p, s)` it is `DECIMAL(38, 10)`: a value of more decimals is rounded to 10, so name the scale where they count |
 | `VARCHAR` | `TEXT`, `STRING`, `BPCHAR` | text |
 | `VARCHAR(n)` | `CHARACTER VARYING(n)`, `NVARCHAR(n)` | text of at most `n` characters; a `CHAR(n)` column is a `VARCHAR(n)` with no blanks added |
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |
 | `INET` | | one IPv4 or IPv6 address, with no network's mask: `'10.0.0.1'`, `'2001:db8::1'`. Every IPv4 address sorts before every IPv6 one, and `ip::text` is the address alone, as in DuckDB (Postgres adds `/32`) |
 | `BOOLEAN` | `LOGICAL` | true or false |
-| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does; a column of one keeps the microseconds it is given |
+| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does. A column of `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` or `TIME(p)`, p 0 to 6, holds that many digits: each value is rounded to them as it is written (a `TIME` never to 24:00:00), and `information_schema` and `SHOW CREATE TABLE` say `p`. `ALTER TABLE t ALTER COLUMN c TYPE TIMESTAMP(3)` is taken once no row has more digits (`22008` says how many have, and the `UPDATE` that rounds them). A cast to `TIME(p)` rounds too. A `CREATE TABLE … AS` or a materialized view keeps the plain type, not the places |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |
 | `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes |
 | `JSON` | `VARIANT` | JSON text, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)) |
@@ -74,9 +76,10 @@ query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the ins
 
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
-22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A `CHAR(n)` column is a `VARCHAR(n)` with no blanks added, so it refuses a longer text the same way. A length only grows: `ALTER TABLE t ALTER COLUMN c TYPE
-VARCHAR(m)` takes an `m` at least `n`, or `TEXT`, which drops it; a `TEXT` column never takes one, since
-its rows were never checked against it. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
+22001 at every door (spaces at its end past `n` are taken, and cut to `n`, as Postgres stores them). A `CHAR(n)` column is a `VARCHAR(n)` with no blanks added, so it refuses a longer text the same way. A longer length is taken at once: `ALTER TABLE t ALTER COLUMN c TYPE
+VARCHAR(m)` with an `m` above `n`, or `TEXT`, which drops it. A shorter length, or a first one on a `TEXT` column, is taken once
+its rows there fit it: a row longer than `m` refuses the ALTER with 22001, names how many rows are longer, and leaves the column as it
+was (`UPDATE t SET c = left(c, m) WHERE length(c) > m` first). A row longer only by its last spaces counts too here, though Postgres takes those. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
 on bytes as they do on text. A `CAST` to bytes takes `BYTEA` only.
 
 ### Enum types
@@ -339,7 +342,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
 | `1.005::DOUBLE::NUMERIC(10, 2)`, `1.1::REAL::NUMERIC` | `1.01`: a DOUBLE takes the number of its first 15 digits, a REAL of its first 6 | `1.00`: the binary value is multiplied by the scale, so `1.1` is `1.1000000238` | `1.01`, `1.1`: the number the float's text shows, as Postgres has it; every digit it shows is kept, past 15 or 6 |
 | `DESCRIBE t`'s `column_type` | refused (psql's `\d t` says `integer`, `text`) | `INTEGER`, `VARCHAR` | `integer`, `text`: every door names a column's type by one name, Postgres's (`SHOW COLUMNS`, `SHOW ALL TABLES`, `pondra.parts`, `SUMMARIZE`, `SHOW CREATE`, an answer's header, the errors that name a type); `information_schema.columns` says it in Postgres's own words there (`numeric` with its precision and scale in columns of their own, `ARRAY`), at every door |
-| `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did |
+| `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did; a `REAL` is `'REAL'`, since a `FLOAT` here is a `DOUBLE` |
 | A JSONB in a key (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`), `{"a": 1.0}` | reads back `1.0`; `{"a": 1.0}` and `{"a": 1}` are one key | refused (it has no `JSONB`) | kept with its numbers' last zeros cut, as `{"a": 1}`, so equal keys are one key, as in Postgres. A column that is no key keeps its zeros |
 | A CSV file's first line `,name,city` over `0,Bob,Paris`, as pandas and R write their row numbers | reads no file by its name | a row; the columns are `column0`, `column1`, … | a header: `column0`, `name`, `city` |
 | A CSV file's first line `1.5,x` over whole numbers | reads no file by its name | a header | a row: `1.5` is a number too |
@@ -479,6 +482,7 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Drop a constraint | `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name`. A key is not dropped in place (`0A000`): `CREATE TABLE u AS SELECT * FROM t` makes a table without one |
 | Change the layout | `ALTER TABLE t CLUSTER BY (user)`, `ALTER TABLE t TTL ts + INTERVAL '2 hours'`, `ALTER TABLE t SEQUENCE BY ts` |
 | Change options | `ALTER TABLE t SET (publish = delta, retention = '7 days')` |
+| Give an owner | `ALTER TABLE t OWNER TO role`, and `ALTER VIEW`, `ALTER SCHEMA` and the other kinds that have an owner: a notice that Pondra keeps no owners, and the statement changes nothing (what a role may do is what `GRANT` gave it), as a dump's `ALTER … OWNER TO` needs |
 | Empty | `TRUNCATE [TABLE [IF EXISTS]] t [, t2 …] [RESTART IDENTITY] [CASCADE]` (several: all of them or none, in one commit). `CASCADE` empties the tables that reference one of them by a `FOREIGN KEY` too; without it, a table an enforced `FOREIGN KEY` names is refused (`0A000`, as in Postgres), and the rows of one said `NOT ENFORCED` stay. `RESTART IDENTITY` starts the ids again in a commit after the rows' (in a transaction: for its own rows at once, for everyone's once it commits) |
 | Drop | `DROP TABLE [IF EXISTS] t [, t2 …] [CASCADE] [PURGE]` (several: all of them or none, in one commit). `CASCADE` takes the views that read any of them too |
 | Bring back what was dropped | `UNDROP TABLE t`, `UNDROP VIEW v`, `UNDROP FUNCTION f`, … (`pondra.dropped` lists each) |
@@ -622,6 +626,10 @@ as long as the table is big, where one with no rows takes the column at once. A 
 refuses the `ALTER` (`40001`: run it again). While `t` is in a share, or a materialized view or a task
 follows it, the statement is refused (`0A000`): add the column with its type alone, `UPDATE` it, then
 `SET DEFAULT` and `SET NOT NULL`.
+
+Between `BEGIN` and `COMMIT` the column and its values are the transaction's, and `ROLLBACK` undoes both, so a
+migration that fails halfway leaves nothing. A write to `t` before the `COMMIT` refuses it (`40001`). A table of more
+than a million rows is written again at once instead, as above, and a notice says so.
 
 ### Sequences and identity columns
 
@@ -827,7 +835,7 @@ one script's (statements sent together over HTTP).
 | Prepare | `PREPARE p [(type, …)] AS statement`, with `$1`, `$2`, … where the values go |
 | Run | `EXECUTE p [(value, …)]` |
 | Forget | `DEALLOCATE [PREPARE] p`, `DEALLOCATE ALL` |
-| Start again | `DISCARD ALL`: the settings, prepared statements, variables, temporary tables, views and functions, sequences' `currval` and `lastval`, and cursors go (refused in a transaction, `25001`) |
+| Start again | `DISCARD ALL`: the settings, prepared statements, variables, temporary tables, views and functions, sequences' `currval` and `lastval`, advisory locks (a transaction's stay to its end), and cursors go (refused in a transaction, `25001`) |
 | Drop a part | `DISCARD TEMP` (the temporary tables, views and functions), `DISCARD SEQUENCES` (each sequence's `currval`, and `lastval`), `DISCARD PLANS` (accepted: each statement is planned as it runs) |
 
 - A `datafusion.*` name is one of [DataFusion's options](https://datafusion.apache.org/user-guide/configs.html)
@@ -1203,6 +1211,7 @@ SELECT taxed(100) AS t;
 | Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
 | Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …', secrets = 'name, …', files = 'place, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach, `secrets` the lake's secrets it reads, `files` the places it reads files from |
 | List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
+| Postgres's built-in extensions | `CREATE EXTENSION [IF NOT EXISTS] name`, `DROP EXTENSION [IF EXISTS] name`, `ALTER EXTENSION name UPDATE`, `COMMENT ON EXTENSION name IS …` of `plpgsql`, `pgcrypto`, `uuid-ossp` or `vector`: a notice, with nothing to install, as their functions are built in. Another name is refused (`42704`) |
 
 `COPY table TO …` is short for `COPY (SELECT * FROM table) TO …`. A URL needs a secret whose `SCOPE`
 covers it (a user's query, one it has `USAGE` on), and only an admin may write files. A path on a
@@ -1664,13 +1673,13 @@ follow this table, as the node lists them.
 | a change to a table a window, session, join or min/max view follows | refused, with the view's name, because such a view cannot take a row back |
 | `UNIQUE NULLS NOT DISTINCT` | a parser error: `Expected: ',' or ')' after column definition, found: NULLS` |
 | `DEFERRABLE` on a `UNIQUE`, a `PRIMARY KEY` or a key said `NOT ENFORCED`; a column list after `ON DELETE SET NULL` or `SET DEFAULT` (`ON DELETE SET NULL (a)`) or after `ON UPDATE` `SET NULL` or `SET DEFAULT` | refused (`0A000`), by name: leave it out. Only a `FOREIGN KEY` that Pondra enforces can wait for `COMMIT`, and a key's action sets every column of the key |
-| `POST /append`, `COPY … FROM STDIN`, Kafka, Flight or another engine's commit into a table with a `UNIQUE` | refused, by name: only SQL's writes are checked on the leader |
+| another engine's commit into a table with a `UNIQUE` | refused, by name: its files are not checked on the leader, as every other door's rows are |
 | `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE`; `CREATE INDEX … USING hnsw \| ivfflat \| bm25` | refused by name ([Indexes](#indexes): a unique index on columns is a `UNIQUE` constraint; any other index is kept, nothing is built) |
 | `SAVEPOINT` or `RELEASE` outside a transaction | refused (`25P01`): `SAVEPOINT can only be used in transaction blocks` |
 | `ROLLBACK TO` an unknown savepoint | refused (`3B001`) and the transaction fails until its `ROLLBACK` |
 | `SERIALIZABLE`, in `BEGIN`, `SET TRANSACTION` or a session's default | refused (`0A000`): REPEATABLE READ is snapshot isolation, which allows write skew |
 | `SKIP LOCKED` | refused (`0A000`): a locked row is waited for, or write `NOWAIT`, which refuses it at once (`55P03`) |
-| `CREATE`, `ALTER`, `DROP` inside `BEGIN` … `COMMIT` on a table the transaction has written, or under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. A plain `CREATE TABLE` is the transaction's until `COMMIT`, as in Postgres; other DDL runs at once, as its own commit, with a notice, and `ROLLBACK` doesn't undo it |
+| Inside `BEGIN` … `COMMIT`: `ADD COLUMN` with a `DEFAULT` (of a table of more than a million rows), `ADD PRIMARY KEY` and `RENAME TO` on a table that was there and the transaction has written, and any DDL under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. A migration's other statements are the transaction's until `COMMIT`, as in Postgres: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, a column added, renamed, dropped or given a wider type, `SET NOT NULL`, and a `CHECK`, `UNIQUE` or `FOREIGN KEY` added or dropped. The rest (views, grants, sequences) runs at once, as its own commit, with a notice, and `ROLLBACK` doesn't undo it |
 | `INSERT OR ABORT` | refused: `Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …` |
 | `CREATE TEMPORARY SEQUENCE` | refused: `isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` |
 | `CREATE SEQUENCE … OWNED BY t.c` | refused: `an identity column owns its sequence (GENERATED BY DEFAULT AS IDENTITY)`. `ALTER SEQUENCE s OWNED BY t.c`, a Postgres dump's, is taken, and a notice says what differs: `s` is kept when `t` is dropped |

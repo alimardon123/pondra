@@ -322,13 +322,15 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    good: the entry's id of its last such column is one of the ids a write's rows are held to (`TableMeta::rule_ids`), and one shaped
    under another is sent again or refused (40001), another engine's commit too (`adopt::Commit::filled`). The column goes into
    the entry alone only where the table has no row with its appends held (`defaults::unwritten`), at a transaction's COMMIT too.
-   A table with rows is written again, as for `ADD PRIMARY KEY`, and none of them is lost: a row that came since the copy's
+   A transaction gives the rows there the value itself, in an UPDATE of its own (`txn::filled_kept`), and its COMMIT is refused
+   where a row came, changed or went since the commit it read them as of (`ddl::Filled::read`).
+   By itself, a table with rows is written again, as for `ADD PRIMARY KEY`, and none of them is lost: a row that came since the copy's
    commit refuses the replace though the log let its segment go (`replace::written_since`), and so does another table in its place
    (`Rewrite::of`); each run copies under a job of its
    own, so a statement sent again finds no set of its first run's "written already", in a table that is gone (`replace::run_of`);
    and the rows read are the lake's, not a session's temporary table's of the name (`temp::aside`).
    `cargo test --lib an_added_columns_value`, `a_part_checked_against_other_rules_is_stale`, `a_row_written_during_a_long_copy`,
-   `an_alter_sent_again_after_its_copy`, `a_table_replaced_while_it_was_copied`, `a_table_made_again_keeps_its_own_rows`, `tests/forms/add_column.slt`
+   `an_alter_sent_again_after_its_copy`, `a_table_replaced_while_it_was_copied`, `a_table_made_again_keeps_its_own_rows`, `tests/forms/add_column.slt`, `tests/forms/fill_in_transaction.slt`
 518. **A script sent again under its job repeats nothing** (`write::run_once`, ADR-088). Every statement of a job its client named
    (`store::client_named`) leaves a mark and is asked for it before it is planned: one that changed no row, or made or altered a
    table, a mark of its own after it (`leave_mark`), since the statements after it may have written what it would now take; a
@@ -353,7 +355,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    commit it took its name in (`held`): swapped away and back while a change read, it is the same table, and the rows may be the
    other's. A transaction's rows as well (`txn::Read`). `cargo test --lib rows_go_into_no_table_that_took_its_name`.
 553. **Rows say every check they passed, and a check that says it holds, holds** (`TableMeta::against`, `Part::held`,
-   `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs and NOT NULLs. The leader
+   `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs, NOT NULLs and VARCHAR(n) lengths
+   (`held_to`, a length as `name\x01varchar(n)`). The leader
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
    it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
    `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.
@@ -375,6 +378,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `cargo test --lib two_writes_of_one_new_key_one_is_refused`, `a_keyed_write_met_by_rows_after_its_look_is_not_written`,
    `a_locked_keyed_write_is_met_only_by_an_unlocked_row`, `a_big_insert_beside_others_never_waits_for_the_lakes_lock`,
    `a_write_landed_alone`, `a_flush_landed_alone_passes_its_hold_and_waits_for_a_pause`.
-564. **What a deferred FOREIGN KEY owes is worked out at COMMIT from the rows the transaction kept, for every DEFERRABLE key, whatever SET CONSTRAINTS said** (`links::again`, `LetGo::check`, `txn::waits`): the transaction keeps only which keys wait (`Txn::waits`), never what they owe, and a statement asks nothing of a key that waits (`Host::waits`). So a savepoint, a retry or a row moved since can't lose a check.
+564. **What a deferred FOREIGN KEY owes is worked out at COMMIT from the rows the transaction kept, for every DEFERRABLE key, whatever SET CONSTRAINTS said** (`links::again`, `LetGo::check`, `txn::waits`): the transaction keeps only which keys wait (`Txn::waits`), never what they owe, and a statement asks nothing of a key that waits (`Host::waits`). A transaction that switched keys off (`txn::switched_off`: DISABLE TRIGGER ALL, `session_replication_role = replica`) says so in its COMMIT (`Commit::unasked`), whose leader asks every enforced key of its rows, so none is left broken either. So a savepoint, a retry or a row moved since can't lose a check.
    `cargo test --lib a_deferred_key_is_checked_at_commit`, `what_a_deferred_key_owes_outlives_savepoints_and_races`,
    `set_constraints_immediate_looks_at_what_waits`.
