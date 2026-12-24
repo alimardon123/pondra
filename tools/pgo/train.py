@@ -4,9 +4,10 @@
   train.py COUNTING_PROGRAM OUT.profdata [--only hot,every] [--logs DIR]
 
 COUNTING_PROGRAM is built with `-Cprofile-generate` (tools/pgo/build.sh count). The jobs are the repository's own benches
-and checks, with no list of queries kept here: TPC-H hot and from files, TPC-DS, short statements, transactions, views
-kept and streams, every function on every type (every.py), and each statement of the SQL forms. Three run at a time, as
-counts don't mind the company. A process writes its counts as it ends, so the harness's nodes are stopped here where a
+and checks, with no list of queries kept here: TPC-H from memory, from files, with too little memory and across three nodes,
+TPC-DS, shuffles that spill or meet a hot key, short statements, transactions, streams, a kept view, files merged under a
+writer, every function on every type (every.py), and each statement of the SQL forms. Three run at a time, as counts
+don't mind the company. A process writes its counts as it ends, so the harness's nodes are stopped here where a
 bench would kill them. Any job that fails fails the training: a profile that lacks one would make what it covers slower.
 """
 import argparse, os, runpy, shutil, subprocess, sys, tempfile, threading, time
@@ -17,14 +18,20 @@ TOOLS = os.path.dirname(HERE)
 # Three lines of work, about as long as each other: (name, tool, arguments), `{data}` a folder of this run's own. Ports are each its own.
 LINES = [
     [("hot", "bench/ab_compare.py", "--a {bin} --b {bin} --data {data}/tpch --port 21400 --rounds 2 --max-rounds 2 --min-effect 9 --out {data}/hot.json"),
-     ("nexmark", "bench/nexmark.py", "--engines pondra --events 1000000"),
-     ("every", "pgo/every.py", "--port 23300")],
-    [("cold", "bench/ab_compare.py", "--a {bin} --b {bin} --data {data}/tpch --port 25600 --rounds 2 --max-rounds 2 --min-effect 9 --hot-gb 0 --load ctas --out {data}/cold.json"),
-     ("tpcds", "tpcds_check.py", "run --hot --data {data}/tpcds --port 22600")],
+     ("every", "pgo/every.py", "--port 23300"),
+     ("spread", "spread_tpch.py", "--data {data}/tpch --queries {tools}/bench/tpch-queries --port 24100"),
+     ("shuffles", "shuffle_spill.py", "--rows 2000000 --port 24300")],
+    # (from files, no column held; the second node with too little memory for a big join, sort or group, which spill)
+    [("cold", "bench/ab_compare.py", "--a {bin} --b {bin} --data {data}/tpch --port 25600 --rounds 2 --max-rounds 2 --min-effect 9 --hot-gb 0 --load ctas"
+      " --b-env PONDRA_MEMORY_GB=0.3 --out {data}/cold.json"),
+     ("tpcds", "tpcds_check.py", "run --hot --data {data}/tpcds --port 22600"),
+     ("skew", "skew_check.py", "--port 24500")],
     [("short", "bench/statement_overhead.py", "--rounds 1 --port 20790"),
      ("pgbench", "bench/pgbench.py", "--secs 8 --port 28800"),
+     ("nexmark", "bench/nexmark.py", "--engines pondra --events 1000000"),
      ("kept", "bench/ivm_batches.py", "--sf 1 --batches 1000 --first 990 --data {data}/parts --engines pondra --modes kept"),
-     ("forms", "forms_check.py", "--form server --port 29500")],
+     ("upkeep", "harness.py", "all --only upkeep --port 26600"),
+     ("forms", "forms_check.py", "--form server,cluster --port 29500")],
 ]
 
 
@@ -66,7 +73,7 @@ def main():
     def work(line):
         for name, tool, args in line:
             if name in only:
-                run(name, sys.executable, os.path.abspath(__file__), "bench", tool, *args.format(bin=binary, data=data).split())
+                run(name, sys.executable, os.path.abspath(__file__), "bench", tool, *args.format(bin=binary, data=data, tools=TOOLS).split())
 
     if only & {"hot", "cold"} and not os.path.exists(f"{data}/tpch/lineitem.parquet"):
         run("make-tpch", shutil.which("tpchgen-cli") or os.path.join(os.path.dirname(sys.executable), "tpchgen-cli"), "parquet", "-s", "1", "--output-dir", f"{data}/tpch")

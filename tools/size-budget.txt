@@ -117,3 +117,7 @@ linux-x64 195200000 73000000
 # 48215361274, is 380,902,160 and 112,377,696: 8.1 MB (2.2%) and 1.9 MB (1.8%) past 0d2d63f3, so every pull request on it
 # failed here. This floor is that plus 2%, until a car keeps the artifact again and the line follows main.
 linux-x64-release 388600000 114700000
+# A release's program for Linux x64, built from a profile of itself at work (ADR-110), beside its line above. Not room to
+# grow into: 138.8 MB on 12-24 where the same code without a profile was 160.9, so a program over this one was not
+# matched by its profile (build.yml says it for a release, and fails a change to tools/pgo/).
+linux-x64-profiled 152000000 62000000

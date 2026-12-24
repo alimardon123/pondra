@@ -247,7 +247,7 @@ jobs:
           # (linux-x64's are built from a profile of the same code at work, ADR-110: a release's, and a change's to how that
           # is made, which tries it all)
           profiled=$release
-          if [ "$event" = pull_request ] && has '^tools/pgo/'; then profiled=true; fi
+          if [ "$event" = pull_request ] && [ "$files" != ALL ] && has '^tools/pgo/'; then profiled=true; fi
           if [ "$profiled" = true ]; then echo "linux-x64 is built from a profile of itself at work (\`profile\`, about 45 minutes, before it)." >> "$GITHUB_STEP_SUMMARY"; fi
           echo "profiled=$profiled" >> "$GITHUB_OUTPUT"
           # (a release's packages, a version commit's or a run started by hand, link with fat LTO, his pick 11-14: TPC-DS at
@@ -623,7 +623,13 @@ jobs:
         # (a pull request builds the release profile, unless it touches what makes the dist one: it is held to that
         # profile's own budget, so a pull request that adds bytes fails itself, not main after it)
         if: matrix.platform == 'linux-x64'
-        run: python tools/size_check.py --bin "$BIN" --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release --main main-size.json --out size.txt' || '' }}
+        run: |
+          python tools/size_check.py --bin "$BIN" --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release --main main-size.json --out size.txt' || '' }}
+          # (and the profile told: a program it matched is a seventh smaller. One it didn't, its names from another compiler
+          # or flag, would ship as if built without it: a release says so, a change to the profile fails)
+          if [ "${{ needs.plan.outputs.profiled }}" = true ] && [ -f pondra.profdata ]; then
+            python tools/size_check.py --bin "$BIN" --platform linux-x64-profiled || { echo "::warning::the profile matched little of the program"; [ "${{ needs.plan.outputs.event }}" != pull_request ]; }
+          fi
       - uses: actions/upload-artifact@v6 # (this build's size, for the runs after it once main is here: a car's, never a pull request's)
         if: ${{ !cancelled() && matrix.platform == 'linux-x64' && needs.plan.outputs.profile == 'release' && github.event_name != 'pull_request' }}
         with:
