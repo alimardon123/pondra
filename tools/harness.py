@@ -25548,6 +25548,8 @@ def colnames():
         ("SELECT a AS foo FROM t", ["foo"]),
         ("SELECT a, a FROM t", ["a", "a"]),
         ("SELECT *, a FROM t", ["a", "b", "c", "x", "ts", "arr", "a"]),
+        ("SELECT unnest(arr) FROM t", ["unnest"]),
+        ("SELECT unnest(arr), a + 1, * FROM t", ["unnest", "?column?", "a", "b", "c", "x", "ts", "arr"]),
         ("SELECT a FROM t UNION SELECT b FROM t", ["a"]),
         ("SELECT x IS NULL FROM t", ["?column?"]),
         ("SELECT coalesce(a, 1) FROM t", ["coalesce"]),
