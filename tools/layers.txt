@@ -286,6 +286,7 @@ oom engine
 checked engine
 first_rows engine
 packed_sort engine
+range_join engine
 window_frames engine
 first_values engine
 windows_by_batch engine

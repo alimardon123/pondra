@@ -1,0 +1,149 @@
+# Joins by a range: the held side's rows are looked up by it (src/range_join.rs). The answers are Postgres 16's; it refuses the FULL JOIN, whose answer is the one of the query after it.
+statement ok
+CREATE TABLE spans (id INT, room TEXT, start TIMESTAMP, stop TIMESTAMP)
+
+statement ok
+INSERT INTO spans SELECT i, 'r' || i % 4, TIMESTAMP '2024-05-01 08:00:00' + i * INTERVAL '37 minutes', CASE WHEN i % 9 = 0 THEN NULL ELSE TIMESTAMP '2024-05-01 08:00:00' + i * INTERVAL '37 minutes' + (i % 5) * INTERVAL '20 minutes' END FROM generate_series(1, 60) t(i)
+
+statement ok
+CREATE TABLE moments (n INT, at TIMESTAMP, v NUMERIC(6, 2))
+
+statement ok
+INSERT INTO moments SELECT i, CASE WHEN i % 50 = 0 THEN NULL ELSE TIMESTAMP '2024-05-01 07:00:00' + i * INTERVAL '7 minutes' END, i % 40 - 1.5 FROM generate_series(1, 400) t(i)
+
+query IITT
+SELECT s.id, count(*), min(m.at), max(m.at) FROM spans s JOIN moments m ON m.at BETWEEN s.start AND s.stop WHERE s.id < 12 GROUP BY s.id ORDER BY s.id
+----
+1 3 2024-05-01T08:38:00 2024-05-01T08:52:00
+2 5 2024-05-01T09:20:00 2024-05-01T09:48:00
+3 9 2024-05-01T09:55:00 2024-05-01T10:51:00
+4 12 2024-05-01T10:30:00 2024-05-01T11:47:00
+5 1 2024-05-01T11:05:00 2024-05-01T11:05:00
+6 3 2024-05-01T11:47:00 2024-05-01T12:01:00
+7 5 2024-05-01T12:22:00 2024-05-01T12:57:00
+8 9 2024-05-01T12:57:00 2024-05-01T13:53:00
+11 3 2024-05-01T14:49:00 2024-05-01T15:03:00
+
+query IIIT
+SELECT count(*), count(m.n), sum(s.id), sum(m.v) FROM spans s LEFT JOIN moments m ON m.at >= s.start AND m.at < s.stop
+----
+316 299 9745 5241.5
+
+query IIT
+SELECT count(*), count(s.id), sum(m.v) FROM spans s RIGHT JOIN moments m ON m.at >= s.start AND m.at < s.stop
+----
+438 299 7710
+
+query III
+SELECT count(*), sum(a.id), sum(b.id) FROM spans a JOIN spans b ON a.start < b.stop AND b.start < a.stop AND a.id < b.id
+----
+36 1090 1134
+
+query II
+SELECT a.id, b.id FROM spans a JOIN spans b ON a.start < b.stop AND b.start < a.stop AND a.id < b.id WHERE a.room = 'r1' ORDER BY a.id, b.id
+----
+13 14
+29 30
+29 31
+33 34
+37 38
+49 50
+49 51
+57 58
+
+query I
+SELECT s.id FROM spans s WHERE NOT EXISTS (SELECT 1 FROM moments m WHERE m.at BETWEEN s.start AND s.stop) ORDER BY s.id
+----
+9
+10
+15
+18
+20
+25
+27
+30
+35
+36
+45
+50
+54
+55
+60
+
+query III
+SELECT count(*), min(m.n), max(m.n) FROM moments m WHERE EXISTS (SELECT 1 FROM spans s WHERE m.at BETWEEN s.start AND s.stop)
+----
+263 14 331
+
+query III
+SELECT count(*), min(m.n), max(m.n) FROM moments m WHERE NOT EXISTS (SELECT 1 FROM spans s WHERE m.at BETWEEN s.start AND s.stop)
+----
+137 1 400
+
+query II
+SELECT s.id, (SELECT count(*) FROM moments m WHERE m.at < s.start AND m.v > 30) AS before FROM spans s WHERE s.id % 10 = 0 ORDER BY s.id
+----
+10 8
+20 19
+30 32
+40 40
+50 49
+60 64
+
+query IT
+SELECT s.id, s.id % 20 = 1 OR EXISTS (SELECT 1 FROM moments m WHERE m.at > s.start AND m.at < s.stop) AS met FROM spans s WHERE s.id % 3 = 0 ORDER BY s.id
+----
+3 true
+6 true
+9 false
+12 true
+15 false
+18 false
+21 true
+24 true
+27 false
+30 false
+33 true
+36 false
+39 true
+42 true
+45 false
+48 true
+51 true
+54 false
+57 true
+60 false
+
+query II
+SELECT count(*), sum(m.n) FROM moments m JOIN spans s ON m.v < s.id AND m.v + 3 >= s.id
+----
+1170 234390
+
+query II
+SELECT m.n, count(*) FROM moments m JOIN spans s ON s.start > m.at + INTERVAL '30 hours' AND s.room <> 'r2' WHERE m.n % 20 = 7 GROUP BY m.n ORDER BY m.n
+----
+7 9
+27 6
+47 4
+67 1
+
+query I
+SELECT count(*) FROM moments m JOIN spans s ON m.v / s.id > 1 AND s.id < m.n AND s.start < m.at
+----
+5689
+
+query III
+SELECT count(*), count(s.id), count(m.n) FROM spans s FULL JOIN moments m ON m.at > s.start AND m.at <= s.stop AND m.v > 3
+----
+446 276 427
+
+query III
+SELECT count(*), count(i), count(n) FROM (SELECT s.id AS i, m.n FROM spans s LEFT JOIN moments m ON m.at > s.start AND m.at <= s.stop AND m.v > 3 UNION ALL SELECT NULL, m.n FROM moments m WHERE NOT EXISTS (SELECT 1 FROM spans s WHERE m.at > s.start AND m.at <= s.stop AND m.v > 3)) q
+----
+446 276 427
+
+statement ok
+DROP TABLE spans
+
+statement ok
+DROP TABLE moments
