@@ -13,9 +13,11 @@
 //! held and the rest: it spills.
 
 use crate::optimize::execs_up;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use datafusion::arrow::array::{make_array, Array, ArrayData, ArrayRef, AsArray, BooleanBufferBuilder, RecordBatch};
+use datafusion::arrow::buffer::{Buffer, NullBuffer};
 use datafusion::arrow::compute::interleave_record_batch;
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, Decimal128Type, Schema, SchemaRef};
+use datafusion::arrow::error::ArrowError;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Result, Statistics};
@@ -57,7 +59,7 @@ impl PhysicalOptimizerRule for PackedSorts {
 /// Whether `sort` puts all its rows in order, by keys whose values `places` tells.
 fn packs(sort: &SortExec) -> bool {
     let schema = sort.input().schema();
-    sort.fetch().is_none() && !schema.fields().is_empty() && sort.expr().iter().all(|k| k.expr.data_type(&schema).is_ok_and(|t| kind(&t).is_some()))
+    sort.fetch().is_none() && !schema.fields().is_empty() && sort.expr().iter().all(|k| k.expr.data_type(&schema).is_ok_and(|t| places(&t).is_some()))
 }
 
 /// The memory a sort that spills starts with, at least.
@@ -227,7 +229,8 @@ struct Lent {
 impl Lent {
     /// Its rows go out: the merge of what it spilled takes little. (A batch read back may be larger than the one before it.)
     fn sorted(&self) {
-        let (used, mut of) = (self.used.reserved(), self.of.lock().unwrap());
+        let mut of = self.of.lock().unwrap();
+        let used = self.used.reserved();
         of.1 = of.1.min(used + used / 2 + LEAST / 8);
         of.0.resize(used.max(of.1));
     }
@@ -278,10 +281,10 @@ fn with_its_own(ctx: &TaskContext, own: Arc<dyn MemoryPool>, bytes: usize) -> Re
 
 /// Adds each value's place in its type's order to the numbers given, whatever is at a NULL's; false where one's takes more
 /// than 64 bits.
-type Places = fn(&ArrayRef, &mut Vec<u64>) -> bool;
+pub(crate) type Places = fn(&ArrayRef, &mut Vec<u64>) -> bool;
 
 /// How `t`'s values are told as numbers that compare as arrow compares them, if they are.
-fn kind(t: &DataType) -> Option<Places> {
+pub(crate) fn places(t: &DataType) -> Option<Places> {
     /// (read by their bytes: a DATE's are a whole number's, a TIMESTAMP's too)
     fn of<T: ArrowNativeType>(a: &ArrayRef, out: &mut Vec<u64>, place: impl Fn(T) -> u64) -> bool {
         out.extend(a.to_data().buffer::<T>(0)[..a.len()].iter().map(|v| place(*v)));
@@ -312,6 +315,30 @@ fn kind(t: &DataType) -> Option<Places> {
         },
         _ => return None,
     })
+}
+
+/// The values of type `t`, not a BOOLEAN, that `places` tells these of: its other way round.
+pub(crate) fn placed(t: &DataType, places: impl Iterator<Item = Option<u64>>) -> Result<ArrayRef, ArrowError> {
+    let (mut valid, mut values) = (BooleanBufferBuilder::new(0), Vec::<i64>::new());
+    for place in places {
+        valid.append(place.is_some());
+        let v = (place.unwrap_or(1 << 63) ^ (1 << 63)) as i64;
+        values.push(match t {
+            _ if t.is_unsigned_integer() => place.unwrap_or(0) as i64,
+            DataType::Float32 => (v as i32 ^ ((v as i32 >> 31) as u32 >> 1) as i32).into(),
+            DataType::Float64 => v ^ ((v >> 63) as u64 >> 1) as i64,
+            _ => v,
+        });
+    }
+    let bytes = match t.primitive_width() {
+        Some(1) => Buffer::from_vec(values.iter().map(|v| *v as i8).collect()),
+        Some(2) => Buffer::from_vec(values.iter().map(|v| *v as i16).collect()),
+        Some(4) => Buffer::from_vec(values.iter().map(|v| *v as i32).collect()),
+        Some(16) => Buffer::from_vec(values.iter().map(|v| i128::from(*v)).collect()),
+        _ => Buffer::from_vec(values),
+    };
+    let nulls = NullBuffer::new(valid.finish());
+    Ok(make_array(ArrayData::builder(t.clone()).len(nulls.len()).add_buffer(bytes).nulls(Some(nulls)).build()?))
 }
 
 /// One key: how its values' places are told, and what has been met of them.
@@ -384,7 +411,7 @@ struct Held {
 impl Held {
     fn new(by: &LexOrdering, schema: &Schema) -> Result<Self> {
         let by = by.iter().map(|k| {
-            let Some(places) = kind(&k.expr.data_type(schema)?) else { return datafusion::common::internal_err!("a key whose values have no places: {k}") };
+            let Some(places) = places(&k.expr.data_type(schema)?) else { return datafusion::common::internal_err!("a key whose values have no places: {k}") };
             Ok(Key { of: k.clone(), places, least: u64::MAX, most: 0, nulls: false })
         });
         Ok(Held { by: by.collect::<Result<_>>()?, batches: vec![], keys: vec![], rows: 0, most: 0, bytes: 0, places: vec![] })
@@ -689,6 +716,10 @@ mod tests {
         let ctx = SessionContext::new().task_ctx();
         let mut s: u64 = 0x2545_f491_4f6c_dd1d;
         for t in types {
+            let (keys, mut told) = (keys_of(&t, 500, &mut 0x9e37_79b9_7f4a_7c15), vec![]);
+            assert!(places(&t).unwrap()(&keys, &mut told));
+            let given = |(i, place)| keys.is_valid(i).then_some(place);
+            assert!(t == DataType::Boolean || placed(&t, told.into_iter().enumerate().map(given)).unwrap() == keys, "{t}: a place's value");
             let input = source(uneven(vec![("k", keys_of(&t, 5000, &mut s)), ("s", three(5000, &mut s))], &SIZES));
             for (descending, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
                 let by = [("k", opts(descending, nulls_first)), ("s", opts(!descending, !nulls_first))];

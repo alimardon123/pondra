@@ -78,3 +78,81 @@ CREATE MATERIALIZED VIEW win_sessions AS SELECT count(*) AS n FROM win_places GR
 
 statement error 42703 No field named window_start.*EMIT FINAL
 CREATE MATERIALIZED VIEW win_hops AS SELECT window_start, count(*) AS n FROM win_places GROUP BY HOP(at, INTERVAL '1 minute', INTERVAL '5 minutes')
+
+# Running aggregates over sorted rows, answered a batch at a time (windows_by_batch.rs).
+statement ok
+CREATE TABLE runs (id INT, g INT, t INT, i INT, f DOUBLE PRECISION, d NUMERIC(10,2), s TEXT, b BOOLEAN)
+
+statement ok
+INSERT INTO runs SELECT n, n % 700, (n * 7919) % 40, CASE WHEN n % 11 = 0 THEN NULL ELSE n % 97 END, (n % 13) / 4.0, (n % 1000) / 100.0, CASE WHEN n % 5 = 0 THEN NULL ELSE 'text ' || (n * 31) % 1000 END, n % 3 = 0 FROM generate_series(1, 9000) t(n)
+
+# a running aggregate over a row's peers: many small groups
+query TTTRTTII
+SELECT sum(a), sum(b), sum(c), sum(e::float8), round(sum(h), 6), max(j), min(k), count(l) FROM (SELECT sum(i) OVER w a, count(*) OVER w b, count(s) OVER w c, sum(f) OVER w e, avg(d) OVER w h, max(s) OVER w j, min(i) OVER w k, bool_or(b) OVER w l FROM runs WINDOW w AS (PARTITION BY g ORDER BY t)) q
+----
+3792033 87000 69600 130479 45360.769231 text 999 0 9000
+
+query IIITT
+SELECT id, sum(i) OVER (PARTITION BY g ORDER BY t), count(*) OVER (PARTITION BY g ORDER BY t), max(s) OVER (PARTITION BY g ORDER BY t DESC, id), round(avg(i) OVER (PARTITION BY g ORDER BY id), 4) FROM runs WHERE g = 7 ORDER BY id
+----
+7 542 13 text 217 7
+707 216 6 text 917 17.5
+1407 542 13 text 617 28
+2107 216 6 text 917 38.5
+2807 542 13 text 617 49
+3507 216 6 text 917 43.3333
+4207 542 13 text 617 42.2857
+4907 216 6 text 917 44.125
+5607 542 13 text 817 47.8889
+6307 216 6 text 917 43.3
+7007 542 13 text 817 43.3
+7707 216 6 text 917 43.3636
+8407 542 13 text 817 45.1667
+
+# row by row, and beside a row number
+query TTTI
+SELECT sum(a), sum(b), sum(n), max(m) FROM (SELECT sum(i) OVER w a, sum(d) OVER w b, row_number() OVER w n, max(i) OVER w m FROM runs WINDOW w AS (PARTITION BY g ORDER BY t, id ROWS UNBOUNDED PRECEDING)) q
+----
+2718001 309142 62400 96
+
+# ties that run through many batches
+query IIIII
+SELECT t, min(a), max(a), min(n), max(n) FROM (SELECT t, sum(i) OVER (ORDER BY t) a, count(*) OVER (ORDER BY t) n FROM runs) q WHERE t < 6 GROUP BY t ORDER BY t
+----
+0 9890 9890 225 225
+1 19647 19647 450 450
+2 29585 29585 675 675
+3 39317 39317 900 900
+4 49187 49187 1125 1125
+5 58924 58924 1350 1350
+
+query TIIII
+SELECT b, min(a), max(a), min(k), max(k) FROM (SELECT b, sum(id) OVER (ORDER BY b) a, dense_rank() OVER (ORDER BY b) k FROM runs) q GROUP BY b ORDER BY b
+----
+false 27000000 27000000 1 1
+true 40504500 40504500 2 2
+
+# NULLs in the order are peers
+query IT
+SELECT count(*), sum(a) FROM (SELECT count(*) OVER (PARTITION BY g % 7 ORDER BY i NULLS FIRST) a FROM runs) q
+----
+9000 5882915
+
+# a FILTER, a frame that slides and one that ends elsewhere
+query TTT
+SELECT sum(a), sum(b), sum(c) FROM (SELECT sum(i) FILTER (WHERE b) OVER (PARTITION BY g ORDER BY t, id) a, sum(i) OVER (PARTITION BY g ORDER BY t, id ROWS 2 PRECEDING) b, sum(i) OVER (PARTITION BY g ORDER BY t, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) c FROM runs) q
+----
+906735 1085226 3079944
+
+# over a groups' total
+query IIT
+SELECT g, sum(i), sum(sum(i)) OVER (ORDER BY g) FROM runs WHERE g < 5 GROUP BY g ORDER BY g
+----
+0 534 534
+1 520 1054
+2 566 1620
+3 515 2135
+4 536 2671
+
+statement ok
+DROP TABLE runs

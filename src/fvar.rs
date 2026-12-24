@@ -9,9 +9,11 @@
 //! would cancel them. A group whose values are all one value answers 0, as before. Values of 2⁴⁸⁰ or more are summed
 //! scaled by 2⁻⁶⁰⁰, exactly, so their squares don't overflow. An average is the sum over the count, divided in
 //! double-double. Integers of 32 bits or fewer are taken as they are (`with_wholes`), and their sums are integers,
-//! exact and as quick as a plain sum, in the same state columns (`Wholes`). DISTINCT, and windows whose frames slide
-//! (they take values back out, in their ORDER BY's order), stay DataFusion's own.
+//! exact and as quick as a plain sum, in the same state columns (`Wholes`). DISTINCT stays DataFusion's own. A window whose
+//! frame's first row moves never takes a value back out of its sums (`Frame`; an average's is `fsum::Frame`): a large one would
+//! leave its rounding behind.
 use crate::fsum::{add, add_partial, error_of};
+use crate::slides::{Halves, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{
@@ -156,9 +158,8 @@ impl AggregateUDFImpl for Steady {
         if whole(&args) { Ok(wholes(self.of)) } else { Ok(Box::new(Many::new(self.of))) }
     }
 
-    // (a frame that slides takes values back out: DataFusion's, in its ORDER BY's order)
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        as_double(args, |a| self.inner.create_sliding_accumulator(a))
+        as_double(args, |a| if a.is_distinct { self.inner.create_sliding_accumulator(a) } else { Ok(Box::new(Frame::new(self.of))) })
     }
 
     fn reverse_expr(&self) -> ReversedUDAF { self.inner.inner().reverse_expr() }
@@ -296,7 +297,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 }
 
 /// (s + e) / n, in double-double: s / n, and the remainder's part.
-fn quotient(s: f64, e: f64, n: f64) -> f64 {
+pub(crate) fn quotient(s: f64, e: f64, n: f64) -> f64 {
     let q = s / n;
     if !q.is_finite() {
         return q;
@@ -397,6 +398,39 @@ impl Accumulator for One {
     fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.m.answer(self.of))) }
 
     fn size(&self) -> usize { size_of::<Self>() }
+}
+
+impl Tally for Moments {
+    type Row = f64;
+    fn put(&mut self, x: f64) { Moments::put(self, x, true) }
+    fn merge(&mut self, o: &Moments) { Moments::merge(self, o) }
+}
+
+/// Those of a window's frame whose first row moves (`Halves`).
+#[derive(Debug)]
+struct Frame {
+    of: Of,
+    rows: Halves<Moments>,
+}
+
+impl Frame {
+    fn new(of: Of) -> Frame { Frame { of, rows: Halves::default() } }
+}
+
+impl Accumulator for Frame {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for x in values[0].as_primitive::<Float64Type>() {
+            self.rows.put(x);
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.rows.leave(values[0].len()) }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.rows.all().answer(self.of))) }
+    fn supports_retract_batch(&self) -> bool { true }
+    fn size(&self) -> usize { size_of::<Self>() + self.rows.size() }
+    fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
+    fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
 }
 
 /// Each group's (GROUP BY).
@@ -1275,6 +1309,29 @@ mod tests {
         let mut early = m(&[3e200, 1.0]);
         early.merge(&m(&[1e200]));
         assert_eq!(late.answer(var), early.answer(var));
+    }
+
+    /// A frame that moves by one row or by many answers as its own rows do, bit for bit, though a value of 1e9 passed through it.
+    #[test]
+    fn a_moving_frame_keeps_nothing_of_what_left() {
+        let mut xs: Vec<Option<f64>> = values(300, 0.0, 11).into_iter().map(Some).collect();
+        (xs[20], xs[21], xs[150]) = (Some(1e9), None, Some(1e300));
+        xs[160..180].fill(Some(0.1));
+        for of in [Of::Var { sample: true, root: false }, Of::Var { sample: false, root: true }] {
+            for (wide, step) in [(2, 1), (7, 3), (100, 1), (5, 5)] {
+                let (mut frame, mut from, mut to) = (Frame::new(of), 0, 0);
+                let part = |from: usize, to: usize| -> Vec<ArrayRef> { vec![Arc::new(Float64Array::from(xs[from..to].to_vec()))] };
+                while to < xs.len() {
+                    let (next, start) = ((to + step).min(xs.len()), (to + step).min(xs.len()).saturating_sub(wide));
+                    frame.update_batch(&part(to, next)).unwrap();
+                    frame.retract_batch(&part(from, start)).unwrap();
+                    (from, to) = (start, next);
+                    let mut one = One::new(of);
+                    one.update_batch(&part(from, to)).unwrap();
+                    assert_eq!(frame.evaluate().unwrap(), one.evaluate().unwrap(), "{of:?} over {from}..{to}");
+                }
+            }
+        }
     }
 
     /// Whole numbers (an INTEGER column's) summed as integers: any order and any parts give the same bits, a
