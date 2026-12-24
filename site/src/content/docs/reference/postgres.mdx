@@ -135,7 +135,9 @@ Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send
 | `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` | a transaction: its statements one commit. `DEFERRABLE` is taken, and changes nothing; `PREPARE TRANSACTION` is refused (`0A000`) |
 | `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | savepoints, as Postgres has them. The connection stays in its transaction, so psycopg's nested `conn.transaction()` works. See [Transactions](/pondra/guides/change-rows/#savepoints) |
 | `LOCK TABLE t` | taken in a transaction: another session's `LOCK TABLE t` waits until it ends, and its reads and writes don't. `ACCESS SHARE`, `ROW SHARE` and `ROW EXCLUSIVE MODE` hold nothing. See [Lock table](/pondra/guides/change-rows/#lock-table) |
+| `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, `pg_advisory_unlock_all`, and the `_xact_` forms | a lock on a number, held by the session or its transaction, over every node. See [Advisory locks](/pondra/guides/change-rows/#advisory-locks) |
 | `SET CONSTRAINTS ALL \| name, … IMMEDIATE \| DEFERRED` | As in Postgres, for the `DEFERRABLE` `FOREIGN KEY`s: `DEFERRED` has them wait for `COMMIT`, `IMMEDIATE` looks at once at what waits (`23503`). A name that isn't `DEFERRABLE` is refused with `DEFERRED` (`42809`) |
+| `ALTER TABLE t DISABLE \| ENABLE TRIGGER ALL`, `SET session_replication_role = replica` | In a transaction, its statements ask the table's `FOREIGN KEY`s nothing and run no `ON DELETE` or `ON UPDATE` action, so rows go in in any order, as Rails loads its fixtures and `pg_restore --disable-triggers --single-transaction` its rows. `COMMIT` then looks at every row (`23503`), where Postgres never does. Outside a transaction nothing is switched off, which a warning says |
 | `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown, one of your own with a dot (`my.tenant`) too, and a name no setting has refused (`42704`). `SET LOCAL` lasts until its transaction ends, and a `SET` is undone by a `ROLLBACK` |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | the connection's prepared statements (`DEALLOCATE name` and `DEALLOCATE ALL` drop the statements the protocol prepared too, as Postgres's) |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | cursors: a query's rows a part at a time. See [Cursors](#cursors) |
@@ -284,6 +286,11 @@ A `COPY … FROM STDIN` commits each 32 MB of its data as it arrives. One of up 
 whole or not at all, as in Postgres. A longer one that is refused partway (a value that doesn't
 fit, a row your grant doesn't let you write) keeps the rows before that chunk, and the error's
 detail says how many.
+
+In a transaction, a `COPY`'s rows are the transaction's: nobody else sees them before `COMMIT`, and `ROLLBACK`
+drops them. They wait in memory, so a `COPY` past a quarter of the node's memory for queries is refused (`53200`):
+run one that long outside a transaction. Into a table that merges its rows by key, a `COPY` runs at once,
+and a notice says so.
 
 The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you attached is refused:
 `INSERT INTO` it instead. A column you leave out takes its default. `COPY … TO 'url'` (with a quoted URL, not
@@ -483,7 +490,7 @@ error's detail (`Key (id)=(1) already exists.`).
 | `42P07` | a table or view of that name exists |
 | `22012`, `22003`, `22P02` | division by zero, a number out of range, a value that doesn't cast |
 | `53200`, `53300` | out of memory (an answer bigger than the node's memory for queries too; a `DECLARE` past `PONDRA_CURSORS_MB`); too many queries waiting at once |
-| `0A000` | not supported: `SERIALIZABLE`, `SKIP LOCKED`, a `SCROLL` cursor, advisory locks (`pg_advisory_lock` and the rest) and `LISTEN`/`NOTIFY` (both planned for 1.1, and each refusal says what to use until then), and the other refusals named in the guides |
+| `0A000` | not supported: `SERIALIZABLE`, `SKIP LOCKED`, a `SCROLL` cursor, shared advisory locks (`pg_advisory_lock_shared` and its kin) and `LISTEN`/`NOTIFY` (both planned for 1.1, and each refusal says what to use until then), and the other refusals named in the guides |
 | `58030`, `53100` | the machine's or the bucket's own fault: the disk read-only or full, a file the OS won't let the node write, the bucket not answering. Never read as a refusal (`42501`, `25006`) from the OS's words: send it again once the fault has passed |
 | `XX000` | anything else |
 

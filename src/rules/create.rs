@@ -456,11 +456,45 @@ pub fn identity_sequence(table: &str, column: &str) -> String {
 
 // ---------------------------------------------------------------- types (`types.rs`)
 
+/// The held moment a SQL type names, as its word and its digits past the second (`type_names::places`): TIMESTAMP(p), TIMESTAMP(p)
+/// WITH TIME ZONE (TIMESTAMPTZ(p)), TIME(p), MySQL's DATETIME(p), Databricks' TIMESTAMP_NTZ(p) and DuckDB's TIMESTAMP_S and
+/// TIMESTAMP_MS (0 and 3 digits). None for one of more than 6 digits (`TIMESTAMP(9)` is nanoseconds) and for any other type.
+pub fn places_of(t: &ast::DataType) -> Option<(&'static str, u32)> {
+    use ast::{DataType as D, TimezoneInfo as Z};
+    let (word, p): (&'static str, u64) = match t {
+        D::Timestamp(Some(p), Z::WithTimeZone | Z::Tz) => ("timestamptz", *p),
+        D::Timestamp(Some(p), Z::None | Z::WithoutTimeZone) => ("timestamp", *p),
+        D::Time(Some(p), Z::None | Z::WithoutTimeZone) => ("time", *p),
+        D::Datetime(Some(p)) | D::TimestampNtz(Some(p)) => ("timestamp", *p),
+        D::Custom(name, args) if args.is_empty() => match crate::friendly::duckdbs(&name.to_string())? {
+            D::Timestamp(Some(p), Z::None) => ("timestamp", p),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (p <= 6).then_some((word, p as u32))
+}
+
+/// The plain type a held moment is stored as (`TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`, `TIME`): its column is that type in
+/// DataFusion, and its values are rounded to the held places (`rules::typed`). None for a held type that isn't a moment.
+pub fn plain_moment(held: &str) -> Option<ast::DataType> {
+    use ast::{DataType as D, TimezoneInfo as Z};
+    Some(match crate::type_names::places(held)?.0 {
+        "timestamptz" => D::Timestamp(None, Z::WithTimeZone),
+        "timestamp" => D::Timestamp(None, Z::None),
+        _ => D::Time(None, Z::None),
+    })
+}
+
 /// A column's declared type, if it is one the lake checks that isn't an enum: `uuid`, `json`, `jsonb`, a column type's
-/// name (`inet`, held as its own storage: `column_types::stored`), or `varchar(n)` for a length (`VARCHAR(n)`, `CHARACTER VARYING(n)`, `NVARCHAR(n)`). An array of uuids is
+/// name (`inet`, held as its own storage: `column_types::stored`), `varchar(n)` for a length (`VARCHAR(n)`, `CHARACTER VARYING(n)`,
+/// `NVARCHAR(n)`), or a moment's places (`timestamp(3)`, `timestamptz(2)`, `time(2)`: `places_of`). An array of uuids is
 /// refused by name (a list's items aren't checked yet).
 pub fn sql_type(t: &ast::DataType) -> Result<Option<String>> {
     use ast::{ArrayElemTypeDef as A, DataType as D};
+    if let Some((word, p)) = places_of(t) {
+        return Ok(Some(format!("{word}({p})")));
+    }
     if let Some(n) = crate::text::length_of(t, false)? {
         return Ok(Some(format!("varchar({n})")));
     }

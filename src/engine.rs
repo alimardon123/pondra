@@ -301,6 +301,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             let sets = r.section_mut::<Functions>();
             sets.lake("files", crate::files::register); // files('…'), file_read(path)
             sets.session("sequences", crate::seq::register); // nextval, currval, lastval, setval: `currval` and `lastval` are the connection's
+            sets.session("advisory_locks", crate::advisory::register); // pg_advisory_lock and its kin: the session's
             sets.lake("secrets", crate::ext::register_secrets); // secrets()
         }
         #[cfg(feature = "lake")] // (what a lake does as it opens: `store::OpenHooks`)
@@ -1261,13 +1262,13 @@ mod tests {
     async fn a_lakes_sessions_have_its_functions() -> anyhow::Result<()> {
         let sets = crate::registry::get().section::<Functions>();
         let tier = |t: &str| sets.names().filter(|(_, n)| *n == t).map(|(s, _)| s).collect::<Vec<_>>();
-        assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["sequences"]));
+        assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["sequences", "advisory_locks"]));
         assert_eq!(tier("mentioned"), ["flight", "python", "installed"], "the functions a lake's users make, only where a statement names them");
         let url = format!("memory://lake-functions-{}", uuid::Uuid::new_v4().simple());
         let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
         use datafusion::execution::FunctionRegistry;
         let (ctx, bare) = (lake.session(), session(SessionConfig::new(), Arc::new(RuntimeEnv::default())));
-        for f in ["nextval", "currval", "lastval", "setval", "file_read"] {
+        for f in ["nextval", "currval", "lastval", "setval", "file_read", "pg_advisory_lock"] {
             assert!(ctx.udf(f).is_ok() && bare.udf(f).is_err(), "{f}");
         }
         for f in ["files", "secrets", "extensions"] {
@@ -1285,7 +1286,7 @@ mod tests {
     #[test]
     fn a_session_has_every_function_set_in_order() {
         let sets: Vec<_> = crate::registry::get().section::<Functions>().names().filter(|(_, tier)| *tier == "process").map(|(set, _)| set).collect();
-        assert_eq!(sets, ["spark", "engine", "postgres", "match_recognize", "ai"]);
+        assert_eq!(sets, ["spark", "engine", "postgres", "pgcrypto", "match_recognize", "ai"]);
         let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         use datafusion::execution::FunctionRegistry;
         for f in ["pmod", "pondra_json_text", "quote_ident", "gen_random_uuid", "ai_embed"] {

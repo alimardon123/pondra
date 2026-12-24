@@ -3200,7 +3200,7 @@ def clients():
     checks["inbox write"] = '"committed":true' in first.stdout and '"duplicate":true' in again.stdout and reader.lookup("users", 5)["name"] == "eve"
     # vector search: an embedding column, nearest by cosine distance (SQL, and a Postgres array parameter);
     # DELETE on a keyed table created without a `_deleted` column
-    admin.sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, title VARCHAR, emb FLOAT[])")
+    admin.sql("CREATE TABLE docs (id BIGINT PRIMARY KEY, title VARCHAR, emb REAL[])")
     writer.sql("INSERT INTO docs VALUES (1, 'cats', [1.0, 0.0, 0.0]), (2, 'dogs', [0.9, 0.1, 0.0]), (3, 'cars', [0.0, 0.0, 1.0])")
     writer.sql("DELETE FROM docs WHERE id = 1")
     near = "SELECT id FROM docs ORDER BY cosine_distance(emb, {}) LIMIT 2"
@@ -21448,11 +21448,50 @@ def begin():
             c.execute("COMMIT")
             ident = {r[0]: r[1] for r in o.execute(f"SELECT id, v FROM {i_}").fetchall()}
             keyed = (*keyed, ident)
+            # (into a table with a UNIQUE: its values are checked by the COPY, a savepoint takes a refusal back, and a value whose
+            # row the COPY replaces is free, in the same COPY and after it)
+            u_, w_ = f"tru_{door}_{tag}", f"trw_{door}_{tag}"
+            q(f"CREATE TABLE {u_} (id INT PRIMARY KEY, code TEXT UNIQUE)", hp); q(f"CREATE TABLE {w_} (code TEXT UNIQUE)", hp)
+            q(f"INSERT INTO {u_} VALUES (1, 'a'), (2, 'b')", hp)
+            codes = lambda conn: {r[0]: r[1] for r in conn.execute(f"SELECT id, code FROM {u_}").fetchall()}
+
+            def sent(table, *rows):
+                try:
+                    with c.cursor().copy(f"COPY {table} FROM STDIN") as cp:
+                        for row in rows:
+                            cp.write_row(row)
+                    return "copied"
+                except psycopg.Error as e:
+                    return e.sqlstate
+            heard, said = len(notes), []
+            c.execute("BEGIN")
+            c.execute("SAVEPOINT s")
+            said.append(sent(u_, (3, "a")))  # (row 1 holds it)
+            c.execute("ROLLBACK TO s")
+            said.append(sent(u_, (3, "c"), (1, "d")))  # (row 1 gives 'a' up)
+            c.execute(f"INSERT INTO {u_} VALUES (4, 'a')")
+            c.execute("SAVEPOINT s")
+            said.append(sent(u_, (5, "d")))  # (the transaction's own row 1 holds it now)
+            c.execute("ROLLBACK TO s")
+            said.append(sent(u_, (3, "d"), (1, "c")))  # (the two change places)
+            u_seen = (codes(c), codes(o))
+            c.execute("COMMIT")
+            u_after = codes(o)
+            c.execute("BEGIN")
+            said.append(sent(u_, (2, "z")))
+            said.append(sent(w_, ("x",)))
+            c.execute("ROLLBACK")
+            c.execute("BEGIN")
+            said.append(sent(w_, ("x",), ("x",)))
+            c.execute("ROLLBACK")
+            unique = (said, u_seen, u_after, codes(o), o.execute(f"SELECT count(*) FROM {w_}").fetchone()[0], any("ran at once" in m for m in notes[heard:]))
         t4[door] = {"mid": mid, "undone": undone, "truncated": truncated, "typo": typo, "alone": alone, "during": during, "rolled": rolled,
-                    "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed}
+                    "copied": copied, "quiet": kept_quiet, "bad": bad, "after": after_bad, "word": word, "left": left, "keyed": keyed, "unique": unique}
     want = {"mid": ((0, 0), (2, 1)), "undone": (2, 1), "truncated": (0, 0), "typo": ("42P01", (2, 1)), "alone": (0, 0), "during": (3, 0), "rolled": 0,
             "copied": [7, 9], "quiet": True, "bad": "22P02", "after": "25P02", "word": "ROLLBACK", "left": 0,
-            "keyed": (({1: 1, 2: 20, 3: 33}, {1: 10, 2: 20}), {1: 10, 2: 20}, {1: None, 2: 22, 4: 5}, {1: None, 4: 41, 7: 7}, False, {1: 70, 5: 50, 6: 60})}
+            "keyed": (({1: 1, 2: 20, 3: 33}, {1: 10, 2: 20}), {1: 10, 2: 20}, {1: None, 2: 22, 4: 5}, {1: None, 4: 41, 7: 7}, False, {1: 70, 5: 50, 6: 60}),
+            "unique": (["23505", "copied", "23505", "copied", "copied", "copied", "23505"], ({1: "c", 2: "b", 3: "d", 4: "a"}, {1: "a", 2: "b"}),
+                       {1: "c", 2: "b", 3: "d", 4: "a"}, {1: "c", 2: "b", 3: "d", 4: "a"}, 0, False)}
     info["t4"] = t4
     checks["TRUNCATE of two tables in a transaction (leader and follower): both empty to it, untouched to another session until COMMIT, ROLLBACK undoes both; out of one, both emptied, and one naming no table (42P01) empties none"] = \
         all({k: t4[d][k] for k in ("mid", "undone", "truncated", "typo", "alone")} == {k: want[k] for k in ("mid", "undone", "truncated", "typo", "alone")} for d in ("leader", "follower"))
@@ -21462,6 +21501,8 @@ def begin():
         all({k: t4[d][k] for k in ("bad", "after", "word", "left")} == {k: want[k] for k in ("bad", "after", "word", "left")} for d in ("leader", "follower"))
     checks["… a COPY into a keyed table in a transaction is kept until COMMIT as an upsert (T7, no notice): seen there and not elsewhere, undone by ROLLBACK, a key given twice keeping its last row, a column it doesn't give taking its DEFAULT, later statements changing its rows (a key it gave then deleted is gone, and free for an INSERT), an ALWAYS identity key given as COPY gives it"] = \
         all(t4[d]["keyed"] == want["keyed"] for d in ("leader", "follower"))
+    checks["… a COPY into a table with a UNIQUE in a transaction is kept until COMMIT too (no notice), and undone by ROLLBACK: a value there or in the COPY twice is refused (23505) by the COPY, which a savepoint takes back; one whose row it replaces is free"] = \
+        all(t4[d]["unique"] == want["unique"] for d in ("leader", "follower"))
     # (step 10, T2) DROP TABLE in a transaction is its own until COMMIT: it reads no such table (42P01) and lists none, another
     # session reads it as it was; a CREATE TABLE of the name then is its own new table, which COMMIT puts in its place in one
     # commit. ROLLBACK, and ROLLBACK TO a savepoint before it, forget the drop (a keyed table's kept UPDATE back with it).
@@ -22184,7 +22225,7 @@ def begin():
     # write: its statements read it, nobody else does, and COMMIT writes its rows to the hidden table, then names it, so a
     # migration's seed rows and dbt's first incremental run land with the table or not at all. No notice. Its rows there
     # through the log (a CREATE TABLE … AS VALUES) are read by a key's UPDATE and the key check. An ALTER after the write
-    # names it at once first, with a notice, as before T9, and is then kept (T3a).
+    # is kept with it (ADR-104 §7).
     t9 = {}
     for port, door in ((pga, "leader"), (pgb, "follower")):
         d, t = f"host=127.0.0.1 port={port} user=u dbname=lake", lambda n: f"{n}9_{door}_{tag}"
@@ -22234,10 +22275,10 @@ def begin():
     info["t9"] = t9
     want9 = {"seeded": (([(1, "a"), (2, "b")], "42P01"), [(1, "a"), (2, "b")], True), "rolled": ("42P01", True),
              "changed": (([(1, "z"), (3, "w")], "42P01"), [(1, "z"), (3, "w")]), "keyed": ("23505", [(1, 11), (2, 20), (3, 30)], [(1, 11), (2, 20), (3, 30)]),
-             "altered": (True, [(1,)])}
+             "altered": (False, "42P01")}
     checks["A write to a table the transaction's CREATE TABLE made is the transaction's (T9, leader and follower): its statements read it, others read no table until COMMIT, then the table with its rows; ROLLBACK leaves neither; an UPDATE, DELETE and INSERT of a CREATE TABLE … AS's rows; a key's UPDATE and the key check read its rows in the log; no notice"] = \
         all({k: t9[dd][k] for k in ("seeded", "rolled", "changed", "keyed")} == {k: want9[k] for k in ("seeded", "rolled", "changed", "keyed")} for dd in ("leader", "follower"))
-    checks["… an ALTER after the write names it at once first, with a notice, and is then kept; ROLLBACK undoes the rows and the ALTER, the table stays as its CREATE made it"] = \
+    checks["… an ALTER after the write is kept with it, so nothing runs at once and ROLLBACK leaves no table"] = \
         all(t9[dd]["altered"] == want9["altered"] for dd in ("leader", "follower"))
     # ... so `pgbench -i` loads as it does on Postgres: BEGIN, TRUNCATE of its four tables, a COPY … WITH (FREEZE on) of
     # each, COMMIT (at scale 1: 100,000 accounts), then ALTER TABLE … ADD PRIMARY KEY of three of them, filled (`p`, T5: each
@@ -23230,7 +23271,7 @@ def waits():
     skip_out = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
     checks["SKIP LOCKED is refused by name (0A000), in a transaction and outside one"] = skip_in == "0A000" and skip_out == "0A000"
 
-    # Advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
+    # Shared advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
     # by name (0A000, with the feature's words in the message), in a transaction of its own and outside one.
     def refused_in_txn(stmt):
         """`stmt` in a transaction of its own: its SQLSTATE and message, as `failure` gives them."""
@@ -23240,11 +23281,11 @@ def waits():
         finally:
             c2.execute("ROLLBACK")
     refusals = {
-        "advisory locks": [refused_in_txn("SELECT pg_advisory_lock(1)"), refused_in_txn("SELECT pg_try_advisory_xact_lock(1)"), failure(c2, "SELECT pg_advisory_lock(1)")],
+        "shared advisory locks": [refused_in_txn("SELECT pg_advisory_lock_shared(1)"), refused_in_txn("SELECT pg_try_advisory_xact_lock_shared(1)"), failure(c2, "SELECT pg_advisory_lock_shared(1)")],
         "LISTEN and NOTIFY": [refused_in_txn("LISTEN jobs"), refused_in_txn("NOTIFY jobs, 'x'"), failure(c2, "LISTEN jobs")],
     }
-    info["advisory locks and LISTEN refusals"] = refusals
-    checks["advisory locks and LISTEN/NOTIFY are refused by name (0A000, the feature's words in the message), in a transaction and outside one"] = all(
+    info["shared advisory locks and LISTEN refusals"] = refusals
+    checks["shared advisory locks and LISTEN/NOTIFY are refused by name (0A000, the feature's words in the message), in a transaction and outside one"] = all(
         sqlstate == "0A000" and name in message for name, got in refusals.items() for sqlstate, message in got)
 
     before20 = bal(20)
@@ -24873,7 +24914,7 @@ def ddlgaps():
         cv == {"s": "abc", "s2": "q", "z": "zz"}
 
     # VARCHAR(n): a longer value refused at every door (22001), as Postgres refuses it, but for
-    # trailing spaces, cut to the length as Postgres stores them; kept by SHOW CREATE and ADD COLUMN; its length only grows
+    # trailing spaces, cut to the length as Postgres stores them; kept by SHOW CREATE and ADD COLUMN; a shorter length once its rows fit
     def posted(path, body, kind):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         c.request("POST", path, body, {"content-type": kind})
@@ -24913,18 +24954,20 @@ def ddlgaps():
     q("ALTER TABLE vn ALTER COLUMN code TYPE TEXT")
     q("INSERT INTO vn (id, name, code) VALUES (5, 'longer', 'abcdef')")
     q("CREATE TABLE vt (s TEXT)")
+    q("INSERT INTO vt VALUES ('abcdefg')")  # (a row longer than the length a TEXT column is shortened to: 22001, the column stays TEXT)
     narrow = [err("ALTER TABLE vn ALTER COLUMN name TYPE VARCHAR(3)")[:2], err("ALTER TABLE vt ALTER COLUMN s TYPE VARCHAR(5)")[:2],
               err("CREATE TABLE v0 (s VARCHAR(0))")[:2]]
     grown = q("SHOW CREATE TABLE vn")[0]["definition"]
     info["varchar(n)"] = [made, long, narrow, grown, described, cut]
     checks["VARCHAR(n): a longer value refused (22001) by INSERT, Postgres, UPDATE, MERGE, COPY, an append and an added column; "
-           "trailing spaces cut to the length by each; the Postgres door sends its length; SHOW CREATE keeps it; its length grows, or goes, and never narrows or comes to text there (42804)"] = \
+           "trailing spaces cut to the length by each; the Postgres door sends its length; SHOW CREATE keeps it; its length grows, or goes; a shorter one, or a first one, is taken once "
+           "its rows fit it, and refused with 22001 while one doesn't (the column keeps its length)"] = \
         "varchar(5)" in made and "varchar(3)" in made and \
         described == [("name", 1043, 5), ("code", 1043, 3), ("up", 25, None), ("id", 23, None)] and \
         cut == [(1, "a  "), (2, "b  "), (3, "c  "), (4, "d  "), (5, "e  "), (6, "f  ")] and \
         all(v in ((400, "22001"), "22001") for v in long.values()) and \
         q("SELECT id, name, code FROM vn ORDER BY id") == [{"id": 1, "name": "héllo", "code": "ab "}, {"id": 2, "name": "ab   "}, {"id": 5, "name": "longer", "code": "abcdef"}] and \
-        narrow[:2] == [(400, "42804")] * 2 and narrow[2] == (400, "22023") and "varchar(10)" in grown and "varchar(3)" not in grown and "varchar(2)" in grown
+        narrow[:2] == [(400, "22001")] * 2 and narrow[2] == (400, "22023") and "varchar(10)" in grown and "varchar(3)" not in grown and "varchar(2)" in grown
 
     # A table's definition refused says why with a code, never as a fault of the node (500); a body
     # that isn't JSON too
@@ -33512,6 +33555,7 @@ def sparksql():
         # Casts to an integer: Spark's cut the fraction toward zero, Pondra's SQL rounds it (invariant 293).
         "spark cast": q("SELECT * FROM spark_sql('SELECT CAST(2.7 AS INT) AS a, CAST(-2.7 AS BIGINT) AS b, CAST(9007199254740993 AS BIGINT) AS c, 7 DIV 2 AS d')"),
         "plain cast": q("SELECT CAST(2.7 AS INT) AS a, CAST(-2.7 AS BIGINT) AS b"),
+        "spark float": q("SELECT arrow_typeof(a) AS t FROM spark_sql('SELECT CAST(0.1 AS FLOAT) AS a')"),
         "frame cast": tried(lambda: [(r["i"], r["b"]) for r in sorted(rows(spark.createDataFrame([{"x": 2.7}, {"x": -2.7}]).select("x", F.col("x").cast("int").alias("i"),
             F.col("x").cast("bigint").alias("b"))), key=lambda r: r["x"])]),
     }
@@ -33626,6 +33670,9 @@ def sparksql():
     checks["a cast to an integer cuts the fraction toward zero in Spark's dialect (spark_sql, a session's SET, the frames' cast; 2.7 is 2, -2.7 is -2), and rounds in Pondra's SQL (3, -3)"] = \
         [(str(r["c"]), r["d"]) for r in got["spark cast"]] == [("9007199254740993", 3)] and [(r["a"], r["b"]) for r in got["spark cast"]] == [(2, -2)] \
         and got["plain cast"] == [{"a": 3, "b": -3}] and got["dialect cast"] == [{"a": 2, "b": -2}] and got["frame cast"] == [(-2, -2), (2, 2)]
+    # Spark's FLOAT is 4 bytes, a REAL (Float32), where Pondra's own FLOAT is 8 (Postgres's): a cast in spark.sql keeps Spark's digits.
+    checks["Spark's FLOAT in spark.sql is a Float32 (4 bytes), and Pondra's FLOAT beside it a Float64"] = got["spark float"] == [{"t": "Float32"}] \
+        and q("SELECT arrow_typeof(CAST(0.1 AS FLOAT)) AS t") == [{"t": "Float64"}]
     # (Spark's types of numbers: `0.5` a DECIMAL, `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column,
     # array, map or if a DOUBLE, as Spark widens the two; DataFusion's widening to the decimal would fail on NaN)
     got["widened"] = tried(lambda: ([r["v"] for r in rows(spark.sql("SELECT * FROM VALUES (0.0), (FLOAT('NAN')), (NULL) AS t(v)"))],
@@ -34560,7 +34607,7 @@ def pooled():
     protocol's), temporary tables, views and functions, and sequences' currval, and its $variables beside, and each goes. DISCARD ALL in a transaction is
     refused (25001). DISCARD TEMP, SEQUENCES and PLANS each drop their part and keep the rest, and RESET ALL the
     settings. psycopg's own prepared statements are made again after DISCARD ALL. A session over HTTP is reset the
-    same. What a session can't hold yet (a role other than its sign-in's, LISTEN, an advisory lock) is still refused:
+    same. What a session can't hold yet (a role other than its sign-in's, LISTEN, a shared advisory lock) is still refused:
     each goes into DISCARD ALL once it is. asyncpg's pool resets a connection with a query of its own, which runs whole. A
     setting the connection's startup gave is what each reset goes back to."""
     import psycopg
@@ -34633,7 +34680,7 @@ def pooled():
             c.execute(how)
             mine += [c.execute("SELECT %s::int + 1 AS a", (1,), prepare=True).fetchall() for _ in range(2)]
         not_yet = {}
-        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_lock(1)"):
+        for s in ("SET ROLE pondra_other", "SET SESSION AUTHORIZATION pondra_other", "LISTEN pooled", "SELECT pg_advisory_lock_shared(1)"):
             try:
                 c.execute(s)
                 not_yet[s] = "run"
@@ -34655,7 +34702,14 @@ def pooled():
     said("SET language = 'spark'")
     said("DISCARD ALL")
     http = [said("SHOW language"), said("SELECT 7 / 2 AS h"), _raises_text(lambda: q("DISCARD ALL"))]
-    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, resets=resets, http=http)
+    # An advisory lock is its session's: a connection takes one, a pool's DISCARD ALL lets it go, and another connection's try is then true.
+    with psycopg.connect(f"host=127.0.0.1 port={A.port + 12} user=pondra dbname=pondra", autocommit=True) as taker, \
+            psycopg.connect(f"host=127.0.0.1 port={A.port + 12} user=pondra dbname=pondra", autocommit=True) as other:
+        taker.execute("SELECT pg_advisory_lock(41)")
+        was = other.execute("SELECT pg_try_advisory_lock(41)").fetchone()[0]
+        taker.execute("DISCARD ALL")
+        advisory = {"held by the other connection": was, "after DISCARD ALL": other.execute("SELECT pg_try_advisory_lock(41)").fetchone()[0]}
+    info.update(before=before, after=after, in_txn=in_txn, temp_in_txn=temp_in_txn, parsed=parsed, mine=mine, not_yet=not_yet, resets=resets, http=http, advisory=advisory)
     refused = lambda v: isinstance(v, str)
     but = lambda d, *parts: {k: v for k, v in d.items() if k not in parts}
     checks["each part a connection holds is there before a reset: a setting, the language, a prepared statement, a temporary table, view and function, a cursor WITH HOLD, a variable, a sequence's currval"] = \
@@ -34678,7 +34732,9 @@ def pooled():
     checks["psycopg's statements prepared on the protocol answer the same across DISCARD ALL and DEALLOCATE ALL"] = mine == [[(2,)]] * 6
     checks["a session over HTTP is reset the same; without one, DISCARD ALL says it is a session's"] = \
         http[:2] == [[{"language": "pondra"}], [{"h": 3}]] and "is a session" in http[2]
-    checks["what a session can't hold yet is refused (each goes into DISCARD ALL once it is): SET ROLE, SET SESSION AUTHORIZATION, LISTEN, advisory locks"] = \
+    checks["an advisory lock is its session's: DISCARD ALL lets it go, and another connection's try is then true"] = \
+        advisory == {"held by the other connection": False, "after DISCARD ALL": True}
+    checks["what a session can't hold yet is refused (each goes into DISCARD ALL once it is): SET ROLE, SET SESSION AUTHORIZATION, LISTEN, shared advisory locks"] = \
         all(v != "run" for v in not_yet.values())
     checks["asyncpg's reset and DISCARD ALL go back to what the startup gave, and libpq is told of each setting as it changes"] = \
         all(v == [["Asia/Tokyo", "pool"], ["Europe/Rome", "mine"], ["Asia/Tokyo", "pool"], "off"] for v in resets.values())
@@ -40415,7 +40471,7 @@ def publishing():
         # A list column (an embedding) reads with its values in every reader: its elements carry a field id in the files, the
         # Iceberg schema's element-id (`tier::field_ids`), which DuckDB's iceberg_scan matches them by (NULLs before).
         import open_check
-        q("CREATE TABLE embs (id BIGINT, e FLOAT[])")
+        q("CREATE TABLE embs (id BIGINT, e REAL[])")
         q("INSERT INTO embs VALUES (1, [1.0, 2.0]), (2, [3.0, 4.5, 6.0])")
         q("CHECKPOINT")
         want_embs = [[1, [1.0, 2.0]], [2, [3.0, 4.5, 6.0]]]

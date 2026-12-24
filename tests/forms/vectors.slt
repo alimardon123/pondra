@@ -1,9 +1,9 @@
-# VECTOR(n), pgvector's type, is DuckDB's FLOAT[n]: one type of n dimensions, FixedSizeList(Float32, n), shown as VECTOR(n)
+# VECTOR(n), pgvector's type, is REAL[n]: one type of n dimensions, FixedSizeList(Float32, n), shown as VECTOR(n)
 # (and another fixed-size list as T[n]); a list of another length is refused in pgvector's words (22000), as is a size it
 # doesn't take (22023). A lake keeps the size from format 8 (`format::FIXED`), where a new lake starts; Iceberg and Delta
 # keep it as a list (`answer::list_item`).
 statement ok
-CREATE TABLE emb (id INT, v VECTOR(3), f FLOAT[2], d DOUBLE[2])
+CREATE TABLE emb (id INT, v VECTOR(3), f REAL[2], d DOUBLE[2])
 
 statement ok
 INSERT INTO emb VALUES (1, [1, 2, 3], [0.5, 1.5], [1, 2]), (2, [4, 5, 6], [2, 3], [3, 4])
@@ -65,16 +65,16 @@ INSERT INTO emb VALUES (4, '[1,2', NULL, NULL)
 statement ok
 DROP TABLE emb
 
-# DuckDB's names give DuckDB's answers (12-07): a FLOAT for two FLOAT vectors and a DOUBLE where either is one, NaN for a
+# DuckDB's names give DuckDB's answers (12-07): a REAL for two REAL vectors and a DOUBLE where either is one, NaN for a
 # cosine of a vector of zeros and NULL for two empty ones. Ours (cosine_similarity, l2_distance …) stay a DOUBLE, NULL
 # for a vector of zeros.
 query TTT
-SELECT typeof(list_cosine_similarity([1, 0]::FLOAT[], [1, 1]::FLOAT[])), typeof(array_distance([1, 2]::FLOAT[2], [4, 6]::DOUBLE[2])), typeof(cosine_similarity([1, 0]::FLOAT[], [1, 1]::FLOAT[]))
+SELECT typeof(list_cosine_similarity([1, 0]::REAL[], [1, 1]::REAL[])), typeof(array_distance([1, 2]::REAL[2], [4, 6]::DOUBLE[2])), typeof(cosine_similarity([1, 0]::REAL[], [1, 1]::REAL[]))
 ----
-FLOAT DOUBLE DOUBLE
+REAL DOUBLE DOUBLE
 
 query RRRR
-SELECT array_distance([1, 2]::FLOAT[2], [4, 6]::FLOAT[2]), list_inner_product([1, 2]::FLOAT[], [3, 4]::FLOAT[]), list_negative_inner_product([1, 2]::FLOAT[], [3, 4]::FLOAT[]), list_cosine_distance([1, 2, 3]::DOUBLE[], [1, 2, 3]::DOUBLE[])
+SELECT array_distance([1, 2]::REAL[2], [4, 6]::REAL[2]), list_inner_product([1, 2]::REAL[], [3, 4]::REAL[]), list_negative_inner_product([1, 2]::REAL[], [3, 4]::REAL[]), list_cosine_distance([1, 2, 3]::DOUBLE[], [1, 2, 3]::DOUBLE[])
 ----
 5 11 -11 0
 

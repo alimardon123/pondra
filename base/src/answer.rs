@@ -1601,7 +1601,7 @@ pub fn cast_name(d: &DataType) -> String {
         D::Decimal32(p, s) | D::Decimal64(p, s) => format!("DECIMAL({p}, {s})"),
         D::Decimal128(p, s) | D::Decimal256(p, s) => format!("DECIMAL({p}, {s})"),
         D::Interval(_) | D::Duration(_) => "INTERVAL".into(),
-        D::FixedSizeList(f, n) if *f.data_type() == D::Float32 => format!("VECTOR({n})"), // (FLOAT[n]: one spelling, pgvector's)
+        D::FixedSizeList(f, n) if *f.data_type() == D::Float32 => format!("VECTOR({n})"), // (REAL[n]: one spelling, pgvector's)
         D::FixedSizeList(f, n) => format!("{}[{n}]", cast_name(f.data_type())),
         D::List(f) | D::LargeList(f) | D::ListView(f) | D::LargeListView(f) => format!("{}[]", cast_name(f.data_type())),
         D::Dictionary(_, v) => cast_name(v),
@@ -1621,7 +1621,7 @@ pub fn cast_name(d: &DataType) -> String {
 /// An Arrow type's text (as the lake records it, `type_name`) as `cast_name` spells it; a text that isn't one stays as it is.
 pub fn cast_named(t: &str) -> String { dtype(t).map_or_else(|_| t.to_string(), |d| cast_name(&d)) }
 
-/// `type_name`, a fixed-size list of a type that isn't a list kept as one when `fixed` (`FLOAT[3]`, `VECTOR(3)`:
+/// `type_name`, a fixed-size list of a type that isn't a list kept as one when `fixed` (`REAL[3]`, `VECTOR(3)`:
 /// `FixedSizeList(3 x Float32)`, as Arrow writes and reads it): a lake at format 8 records it so (`format::FIXED`), a node
 /// from before reading it as a list. Else, and below, a list.
 pub fn fixed_name(t: &DataType, fixed: bool) -> String {

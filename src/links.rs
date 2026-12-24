@@ -242,6 +242,14 @@ async fn first(ctx: &SessionContext, sql: &str) -> Result<Option<String>> {
 /// marks it, so the look for it (`again`) doesn't refuse rows for a key that is going.
 pub(crate) fn mark(child: &str, id: &str) -> String { format!("{child}:{id}") }
 
+/// A key's `mark` once its child `name` is called `to`.
+pub(crate) fn marked_as(key: String, name: &str, to: &str) -> String {
+    match key.rsplit_once(':') {
+        Some((child, id)) if child == name => mark(to, id),
+        _ => key,
+    }
+}
+
 /// The child's rows (as `meta` keeps them, `table` its rules) that a write takes away or replaces, by what tells them: an append
 /// table's `_row_id`, a keyed one's key. (A new row of a table with a SEQUENCE BY may lose to the one there: that one counts still.)
 fn taken(meta: &TableMeta, table: &Table, old: &[RecordBatch], new: &[RecordBatch]) -> Result<RecordBatch> {
@@ -383,6 +391,10 @@ impl LetGo {
 
     pub(crate) fn is_empty(&self) -> bool { self.keys.is_empty() }
 
+    /// No action may have run for what it takes away, as the keys were switched off (`txn::switched_off`): a row that still names it is
+    /// refused as under a key without one (23503), and not told to run again.
+    pub(crate) fn none_ran(&mut self) { self.keys.iter_mut().for_each(|(.., acts)| *acts = false); }
+
     /// The tables it takes a key away from (`Flush::lets_go`), and those it looks in.
     pub(crate) fn parents(&self) -> Vec<String> { self.keys.iter().map(|(p, ..)| p.clone()).collect::<BTreeSet<_>>().into_iter().collect() }
     pub(crate) fn children(&self) -> Vec<String> { self.keys.iter().map(|(_, k, ..)| k.child.clone()).collect::<BTreeSet<_>>().into_iter().collect() }
@@ -430,6 +442,9 @@ pub(crate) async fn after(lake: &Lake, name: &str, stored: &TableMeta, old: &[Re
     if old.iter().all(|b| b.num_rows() == 0) {
         return Ok(()); // (an INSERT takes no key away)
     }
+    if crate::txn::switched_off(name) {
+        return Ok(()); // (its COMMIT looks, `Commit::unasked`: a RESTRICT waits too, as Postgres asks it no more than the others)
+    }
     let mut let_go = LetGo::of(lake, [(name.to_string(), as_kept(stored, old, new)?)].into(), &[], &Default::default()).await?;
     // (a key that waits for COMMIT isn't asked now, but for its RESTRICT, which never waits, as in Postgres)
     if let_go.keys.iter().any(|(_, k, ..)| crate::txn::waits(&k.mark(), k.link.held.defer)) {
@@ -460,7 +475,7 @@ pub(crate) async fn acts(lake: &Lake, stmt: &Stmt) -> Result<bool> {
 
 /// `acts`, of the rows a statement of a transaction changed: is there an action to run for them?
 pub(crate) async fn acting(lake: &Lake, name: &str, stored: &Arc<TableMeta>, old: &[RecordBatch], new: &[RecordBatch]) -> Result<bool> {
-    if old.iter().all(|b| b.num_rows() == 0) {
+    if old.iter().all(|b| b.num_rows() == 0) || crate::txn::switched_off(name) {
         return Ok(false);
     }
     let (old, new) = as_kept(stored, old, new)?; // (SEQUENCE BY: an UPDATE to an earlier one changes nothing in the table)
@@ -493,6 +508,9 @@ pub(crate) async fn follow(app: &crate::app::App, name: &str, stored: &Arc<Table
         for (parent, p, old, new) in std::mem::take(&mut level) {
             if p.kept_for.is_none() && !crate::txn::names(&parent) {
                 continue; // (no key names it: its keys' entries aren't read)
+            }
+            if crate::txn::switched_off(&parent) {
+                continue; // (an action goes no further than a table whose keys are off: its COMMIT looks at the rows that still name these)
             }
             let (old, new) = as_kept(&p, &old, &new)?;
             let (t, (stay, gone)) = (p.rules()?, parted(&old, &new)?);
@@ -574,8 +592,9 @@ pub(crate) async fn looked(lake: &Lake, rows: Vec<(&str, &[RecordBatch], &[Recor
 }
 
 /// SET CONSTRAINTS … IMMEDIATE: what this session's transaction owes the keys `chosen` picks, asked now of the rows it keeps, as a
-/// statement would have asked it: its new rows' parents, then the rows that name what it took away. 23503 as at a statement.
-pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record::Defer) -> bool + Sync)) -> Result<()> {
+/// statement would have asked it: its new rows' parents, then the rows that name what it took away. 23503 as at a statement. `ran`:
+/// its statements ran the keys' actions.
+pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record::Defer) -> bool + Sync), ran: bool) -> Result<()> {
     let mut own = Own::new();
     for (name, old, new) in crate::txn::kept_rows() {
         let Some(m) = entry(lake, &name).await?.filter(|m| m.kept_for.is_some() || holds(m) || crate::txn::names(&name)) else { continue };
@@ -586,8 +605,24 @@ pub(crate) async fn now(lake: &Lake, chosen: &(dyn Fn(&str, crate::table_record:
     again(lake, &own, &|child, l| chosen(&mark(child, &l.rule.id), l.held.defer)).await?;
     let mut let_go = LetGo::of(lake, own, &[], &Default::default()).await?;
     let_go.keys.retain(|(_, k, ..)| chosen(&k.mark(), k.link.held.defer));
-    let_go.ran = let_go.parents().into_iter().collect(); // (each statement ran its actions)
+    match ran {
+        true => let_go.ran = let_go.parents().into_iter().collect(), // (each statement ran its actions)
+        false => let_go.none_ran(),
+    }
     let_go.check(lake, crate::txn::snapshot().unwrap_or_else(|| lake.visible()), &Default::default()).await
+}
+
+/// Is `body` the DO block Rails sends once its fixtures are in (`check_all_foreign_keys_valid!`, on by default in a new application)?
+/// It marks every FOREIGN KEY unproven in Postgres's catalog and has each proved again, as Postgres never asked the rows put in while
+/// triggers were off. Here a row in the lake has been asked, whatever was switched off, so what is left to ask is what this
+/// transaction keeps (`now`). Read as that one block and nothing else: PL/pgSQL isn't run here.
+pub(crate) fn rails_asks(body: &str) -> bool {
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let inner = body.strip_prefix("declare r record; begin for r in ( select format( '").and_then(|b| b.strip_suffix(") loop execute (r.constraint_check); end loop; end;"));
+    inner.is_some_and(|b| {
+        let proves = b.starts_with("update pg_constraint set convalidated=false where ") || b.starts_with("update pg_catalog.pg_constraint set convalidated=false where ");
+        proves && b.contains(" validate constraint ") && b.trim_end().ends_with("as constraint_check from information_schema.table_constraints where constraint_type = 'foreign key'")
+    })
 }
 
 /// Of a change's new rows, those whose key `on` it gave them: the inserted ones, and those whose old version (its `_row_id`'s, in `old`)
@@ -751,38 +786,45 @@ pub(crate) async fn keyed(lake: &Lake, keys: &mut [Made], renames: &[(&str, &str
     Ok(())
 }
 
-/// One side of a key, as a SELECT of `k0, k1, …` (the key's values): the rows of `name` now (`now`, the lake's entry, None for a
-/// table made here) that the commit leaves (`then` says the key's columns `cols`, SQL names in `then`; `own` the rows it takes away
-/// and puts), with `gone` anti-joined on the key. A column `now` hasn't (one the commit added) is NULL with `full`, else no row there
-/// names anything. None: the side has no row that names a value. Its batches (`__pondra_gone_{tag}`, `__pondra_new_{tag}`) are returned to register.
-fn side_of(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
+/// The rows of `name` in the lake now (`now`, its entry, None for a table made here) that the commit leaves, as a SELECT of `k0, k1, …`,
+/// the columns `cols` (SQL names in `then`, the entry the commit writes): without those it takes away (`own`'s old ones, anti-joined). A
+/// column `now` hasn't, one the commit added, is a NULL of its type with `full`; else no row there is of use: None, as for no table.
+/// The batch it reads (`__pondra_gone_{tag}`) is returned to register.
+pub(crate) fn there(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
     let table = then.rules()?;
     let stored = cols.iter().map(|c| then.stored(c).map(str::to_string).with_context(|| format!("no column {c}"))).collect::<Result<Vec<String>>>()?;
-    let (mut parts, mut batches) = (vec![], vec![]);
-    if let Some(now) = now {
-        let sel: Option<Vec<String>> = stored.iter().enumerate().map(|(i, s)| match now.live().any(|(x, _, _)| x == s.as_str()) {
-            true => Some(format!("t.{} AS k{i}", quoted(now.name_of(s)))),
-            false => full.then(|| format!("NULL AS k{i}")),
-        }).collect();
-        if let Some(sel) = sel {
-            // (the rows the commit takes away, by the key they had: what tells them is `then`'s, as `own` has them)
-            let gone = own.map(|(old, new)| taken(then, &table, old, new)).transpose()?.filter(|b| b.num_rows() > 0);
-            let key = match now.key.is_empty() {
-                true => vec![crate::text::ROW_ID.to_string()],
-                false => now.sql_key(),
-            };
-            let anti = match gone {
-                Some(g) => {
-                    let on = g.schema().fields().iter().zip(&key).map(|(f, k)| format!("o.{} = t.{}", quoted(f.name()), quoted(k))).collect::<Vec<_>>().join(" AND ");
-                    batches.push((format!("__pondra_gone_{tag}"), g));
-                    format!(" LEFT ANTI JOIN __pondra_gone_{tag} AS o ON {on}")
-                }
-                None => String::new(),
-            };
-            parts.push(format!("SELECT {} FROM {} AS t{anti}", sel.join(", "), crate::text::sql_name(name)));
+    let Some(now) = now else { return Ok(None) };
+    let sel: Option<Vec<String>> = stored.iter().enumerate().map(|(i, s)| match now.live().any(|(x, _, _)| x == s.as_str()) {
+        true => Some(format!("t.{} AS k{i}", quoted(now.name_of(s)))),
+        false => full.then(|| format!("arrow_cast(NULL, '{}') AS k{i}", then.col(s).map_or("", |c| c.sql_type()))), // (typed: a CHECK may call a function of it)
+    }).collect();
+    let Some(sel) = sel else { return Ok(None) };
+    // (the rows the commit takes away, by the key they had: what tells them is `then`'s, as `own` has them)
+    let gone = own.map(|(old, new)| taken(then, &table, old, new)).transpose()?.filter(|b| b.num_rows() > 0);
+    let key = match now.key.is_empty() {
+        true => vec![crate::text::ROW_ID.to_string()],
+        false => now.sql_key(),
+    };
+    let (anti, batches) = match gone {
+        Some(g) => {
+            let on = g.schema().fields().iter().zip(&key).map(|(f, k)| format!("o.{} = t.{}", quoted(f.name()), quoted(k))).collect::<Vec<_>>().join(" AND ");
+            (format!(" LEFT ANTI JOIN __pondra_gone_{tag} AS o ON {on}"), vec![(format!("__pondra_gone_{tag}"), g)])
         }
+        None => (String::new(), vec![]),
+    };
+    Ok(Some((format!("SELECT {} FROM {} AS t{anti}", sel.join(", "), crate::text::sql_name(name)), batches)))
+}
+
+/// One side of a key once the commit is in: the rows it leaves (`there`), then those it puts there (`own`'s new ones), as one SELECT of
+/// `k0, k1, …`, the key's values. None: the side has no row that names a value. Its batches (`__pondra_gone_{tag}`, `__pondra_new_{tag}`) are returned to register.
+pub(crate) fn side_of(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, cols: &[String], full: bool, own: Option<&(Vec<RecordBatch>, Vec<RecordBatch>)>, tag: &str) -> Result<Option<(String, Vec<(String, RecordBatch)>)>> {
+    let (mut parts, mut batches) = (vec![], vec![]);
+    if let Some((sql, b)) = there(name, now, then, cols, full, own, tag)? {
+        parts.push(sql);
+        batches.extend(b);
     }
     if let Some((_, new)) = own {
+        let table = then.rules()?;
         let rows = columns_of(&table, cols, new)?;
         if rows.num_rows() > 0 {
             let sel = cols.iter().enumerate().map(|(i, c)| format!("{} AS k{i}", quoted(c))).collect::<Vec<_>>().join(", ");

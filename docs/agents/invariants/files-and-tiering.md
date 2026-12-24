@@ -199,3 +199,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 556. **The SSD tier holds no file a loss of power may have cut short** (`cache::Disk::open`, `Machine::boot`): none is synced, as
    the bucket has them all. At the first open after another start of the machine the files of the last two minutes before it are
    let go, an empty one at any, and a read past a file's end forgets it. `cargo test -p pondra-catalog files_written_just_before`.
+543. **A bulk write keeps the clusters' order** (`tier::in_runs`, `hilbert::ordered`, ADR-103): whichever statement writes them, the
+   rows of a table with cluster columns go into its files in sorted runs, nulls last, a partitioned table's part by part. A run ends
+   where memory does, and is never refused for want of it. `a_bulk_writes_files_are_in_the_clusters_order`,
+   `a_run_ends_where_memory_does`.
