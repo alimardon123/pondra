@@ -20,4 +20,7 @@ case $how in
   *) echo "build.sh count COMMAND… | use PROFILE COMMAND…" >&2 && exit 2 ;;
 esac
 export CARGO_PROFILE_DIST_LTO=off
+# (what cargo-zigbuild, which links a release, sets for a target that is this machine too: Cargo then hashes a build script
+# as the machine's own, and with it the names of every crate over one. Said for both, so any two of our builds agree)
+export CARGO_TARGET_APPLIES_TO_HOST=false CARGO_UNSTABLE_TARGET_APPLIES_TO_HOST=true __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS=nightly
 exec "$@"

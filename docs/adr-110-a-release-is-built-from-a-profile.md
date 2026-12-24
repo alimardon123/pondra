@@ -23,7 +23,8 @@ small.
 
 Counts are kept by a function's name, and a name holds a hash of the crate's version, its target and Cargo's profile. So the
 profile is made in the release's own run, from the same commit. Cargo's LTO setting is in the hash too, and LTO is off in a program
-that counts, so `tools/pgo/rustc.sh` asks for LTO where Cargo can't see it.
+that counts, so `tools/pgo/rustc.sh` asks for LTO where Cargo can't see it. And cargo-zigbuild, which links a release, has Cargo
+hash build scripts another way than a plain `cargo build` does, so `tools/pgo/build.sh` says that for both.
 
 A release takes about 45 minutes longer. Every other build is as it was: a pull request, a merge and main have no profile. A pull
 request that changes `tools/pgo/` makes one, so that the whole of it is tried before main has it. When the job fails in a release,
