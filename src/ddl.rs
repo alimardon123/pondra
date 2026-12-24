@@ -3845,8 +3845,8 @@ pub(crate) async fn readers_refuse(lake: &Lake, name: &str, m: &TableMeta, colum
 /// where the stored type is the column's own or widens (`widens`), and no other check of the rows is needed: false for an enum;
 /// a type the lake checks as it is written (uuid, JSON, JSONB, one `column_types::stored` knows) when the column doesn't hold
 /// that very type; a moment that loses digits past the second (`Narrowed::Places`: rounded, so the rows are written again); a
-/// column a partition, a spec or a whole-table rule reads; and a REAL a CHECK reads (`c <= 0.1` holds a REAL 0.1, not that value
-/// as a DOUBLE).
+/// column a partition, a spec or a whole-table rule reads; and a REAL a CHECK reads (`c::text` and `c * c` are others of the same
+/// value as a DOUBLE).
 pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type: &str) -> Result<bool> {
     let Some(stored) = m.stored(column).map(str::to_string) else { return Ok(false) };
     let (planned, held, enumerated) = crate::write::column_type(lake, sql_type).await?;
