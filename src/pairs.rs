@@ -160,7 +160,13 @@ impl Tally for Pairs {
         let slope = || (xx != 0.0).then(|| xy / xx);
         match of {
             _ if n == 0.0 => None,
-            Of::Corr => (xx != 0.0 && yy != 0.0).then(|| (xy / xx.sqrt() / yy.sqrt()).clamp(-1.0, 1.0)),
+            // (one root, as Postgres takes it: 1 for (1, 2), (2, 3), (3, 4), where two roots leave 0.9999999999999998; two where the
+            // product is past a DOUBLE)
+            Of::Corr => (xx != 0.0 && yy != 0.0).then(|| {
+                let both = xx * yy;
+                let root = if both.is_normal() { both.sqrt() } else { xx.sqrt() * yy.sqrt() };
+                (xy / root).clamp(-1.0, 1.0)
+            }),
             Of::CovarSamp => (n > 1.0).then(|| xy / (n - 1.0)),
             Of::CovarPop => Some(xy / n),
             Of::Slope => slope(),
@@ -295,6 +301,17 @@ mod tests {
                     assert!(match (got, want) { (Some(a), Some(b)) => near(a, b), (a, b) => a == b }, "{of:?} over {width} rows at {to}: {got:?}, {want:?}");
                 }
             }
+        }
+    }
+
+    /// Pairs on one line are correlated by exactly 1, also where the product of their squares is past a DOUBLE or below one.
+    #[test]
+    fn a_line_is_one() {
+        for scale in [1.0, 1e-80, 1e80] {
+            let mut p = Pairs::default();
+            (0..3).for_each(|i| p.put((f64::from(i) * scale, f64::from(i + 1) * scale)));
+            assert_eq!(p.answer(Of::Corr).map(|c| (c * 1e15).round() / 1e15), Some(1.0));
+            assert!(scale != 1.0 || p.answer(Of::Corr) == Some(1.0));
         }
     }
 
