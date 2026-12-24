@@ -29,7 +29,7 @@ use datafusion::physical_expr::{Distribution, OrderingRequirements, PhysicalExpr
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coop::make_cooperative;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, Time};
+use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput, Time};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
 use datafusion::physical_plan::{ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, InputOrderMode, PlanProperties, StatisticsArgs};
@@ -479,9 +479,8 @@ impl Run {
                 let_go(&mut slot.entries, (i128::from(end) - i128::from(*shift)).max(0) as u64, end)?;
             }
         }
-        self.baseline.record_output(n);
         self.reserve()?;
-        Ok(RecordBatch::try_new(self.schema.clone(), cols)?)
+        Ok(RecordBatch::try_new(self.schema.clone(), cols)?.record_output(&self.baseline))
     }
 
     /// Sets the reservation to what the queue, the lags' arrays and the frames hold; where the pool refuses it, the statement is out of memory.
