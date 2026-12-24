@@ -674,6 +674,12 @@ struct Kept {
 fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
 
 impl Kept {
+    /// Does it keep nothing?
+    fn is_empty(&self) -> bool {
+        let Kept { made, dropped, dropped_by, altered, renamed, indexes, own, fed, restarted } = self;
+        made.is_empty() && dropped.is_empty() && dropped_by.is_none() && altered.is_empty() && renamed.is_empty() && indexes.is_empty() && own.is_empty() && fed.is_empty() && restarted.is_empty()
+    }
+
     /// The lake's name now for the table this transaction calls `name`: a hidden one, for a table it made. It stays while the
     /// transaction renames the table, so what is kept for COMMIT names tables by it.
     fn lake_name(&self, name: &str) -> String { self.renamed.iter().find(|r| r.to == name).map_or_else(|| name.to_string(), |r| r.from.clone()) }
@@ -1810,8 +1816,14 @@ pub async fn renamed_first(app: &crate::app::App, name: &str) -> Result<Option<S
 
 /// What this session's statement reads from here on holds what ran at once in the middle of it, as each statement's snapshot holds what was
 /// committed before it (`gate`). REPEATABLE READ keeps its own.
-fn caught_up(lake: &Lake) {
+pub(crate) fn caught_up(lake: &Lake) {
     with_txn(|t| if t.level == Level::Committed { t.snapshot = t.snapshot.max(lake.visible()) });
+}
+
+/// Does this session's statement read what anyone's reads: no transaction is open, or a READ COMMITTED one that has changed nothing?
+/// Its answer may then be one remembered, or be remembered, made as of now (`caught_up`, `App::remembered`).
+pub(crate) fn reads_as_anyone() -> bool {
+    with_txn(|t| t.level == Level::Committed && t.tables.is_empty() && t.by.is_none() && t.kept.is_empty()).unwrap_or_else(|| !open())
 }
 
 /// Did this session's transaction rename a table that was there before it to `name`?

@@ -278,9 +278,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `statement::query`): the Postgres port asks phase 5 with `Takes::KeptRows`, so its answer is kept as
    HTTP's Arrow answer and either door's is the other's. The same statement as bound, at the same versions
    of what it reads (`KeptBy`: its tables' (`Catalog::seen`), or else the catalog's), gets the same answer,
-   and identical statements asking at once share one run. Never inside a transaction, never for what may
-   answer otherwise (`remembers`' list), never under MAX_ROWS; a user granted some tables has its answers
-   kept under its grants' key (`Scope::key`). An answer over 1 MB is its caller's alone. `harness.py
+   and identical statements asking at once share one run. Inside a transaction only a READ COMMITTED one's that
+   has changed nothing (`txn::reads_as_anyone`), whose run reads as of the version its answer is kept by, not as of
+   when its statement began (`txn::caught_up`): `a_transaction_that_only_reads_takes_and_leaves_remembered_answers`,
+   `an_answer_a_transaction_leaves_misses_no_commit`. Never for what may answer otherwise (`remembers`' list), never
+   under MAX_ROWS; a user granted some tables has its answers kept under its grants' key (`Scope::key`). An answer over 1 MB is its caller's alone. `harness.py
    remembered`: one run for five asks from two connections, one run for HTTP's Arrow and the port, a commit
    to another table (no run), a transaction's own write, now() and temporary tables, a setting, parameters
    in text and binary, a user's grants.
@@ -365,3 +367,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the old one's. What isn't sure is a plan's: a column not held, a row filter, a cap on rows, a transaction that wrote the table
    or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
    what it did. `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
+584. **A join by key answers as of one commit** (`serve::joined`, ADR-122): a row found by its key, a list of keys or a parent, with
+   the row each JOIN or LEFT JOIN finds by the joined table's whole key, is looked up a table at a time with no plan, each table as
+   it is by then. So the catalog's version is read before the plan is taken, and the answer counts only where none of its tables
+   changed since (`Catalog::seen`, `Catalog::still`); else it is looked up once more, then planned.
+   `a_join_by_key_reads_its_tables_as_of_one_commit`, `a_join_by_key_answers_what_the_plan_answers`, `tests/forms/join_by_key.slt`.

@@ -53,6 +53,9 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// A join's answer (`serve::joined`): its columns' types, their names as its schema has them, and their places.
+    pub fn of(types: Vec<Option<Ty>>, names: Vec<String>, places: Places) -> Shape { Shape { types, names: Some(names.into_iter().map(pg_names::Item::Named).collect()), places } }
+
     /// A key lookup's (`serve::Point::shape`): its columns have no names of their own.
     pub fn unnamed(types: Vec<Option<Ty>>, places: Places) -> Shape { Shape { types, names: None, places } }
 
