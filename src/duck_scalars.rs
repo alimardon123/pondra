@@ -1,11 +1,11 @@
 //! DuckDB's scalar functions whose names Pondra's SQL had another way (`register`): `list_sum` (`array_sum`), a list's
-//! items summed as `sum` sums them (a BIGINT for integers and booleans, a DECIMAL(38, s) for decimals, a DOUBLE for
+//! items summed in their order to `sum`'s type (a BIGINT for integers and booleans, a DECIMAL(38, s) for decimals, a DOUBLE for
 //! floats; DataFusion's was always a DOUBLE), and `url_encode` and `url_decode`, percent-encoding as DuckDB writes it
 //! (`%20` for a space; Spark's, which writes `+`, is `spark_url_encode` in Spark's door).
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, StringArray};
-use datafusion::arrow::compute::{cast, kernels::aggregate};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, Float64Type, Int64Type};
-use datafusion::common::{exec_err, DataFusionError, Result, ScalarValue};
+use datafusion::arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, AsArray, ListArray, PrimitiveArray, StringArray};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Field, Float64Type, Int64Type};
+use datafusion::common::{exec_err, DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use pondra_base::columnar;
 use std::sync::Arc;
@@ -42,9 +42,12 @@ impl ScalarUDFImpl for ListSum {
             let item = item_of(lists.data_type()).unwrap_or(DataType::Null);
             let lists = cast(&lists, &DataType::List(Arc::new(Field::new_list_field(item, true))))?; // (a LargeList's, a FixedSizeList's)
             let lists = lists.as_list::<i32>();
-            let sums = (0..lists.len()).map(|i| if lists.is_null(i) { ScalarValue::try_from(&to) } else { sum_of(&lists.value(i), &to) }).collect::<Result<Vec<_>>>()?;
-            let out = if sums.is_empty() { new_empty_array(&to) } else { ScalarValue::iter_to_array(sums)? };
-            Ok(out)
+            match to {
+                DataType::Int64 => sums::<Int64Type>(lists, &to),
+                DataType::Float64 => sums::<Float64Type>(lists, &to),
+                DataType::Decimal128(..) => sums::<Decimal128Type>(lists, &to),
+                t => exec_err!("list_sum doesn't sum {t}"),
+            }
         })
     }
 }
@@ -68,16 +71,33 @@ fn summed(item: &DataType) -> Option<DataType> {
     }
 }
 
-/// One list's items summed, as `to`: NULL where none is a value.
-fn sum_of(items: &ArrayRef, to: &DataType) -> Result<ScalarValue> {
-    let items = cast(items, to)?;
-    let past = |e: datafusion::arrow::error::ArrowError| refused("22003", format!("list_sum: the sum is past a {to} ({e})"));
-    Ok(match to {
-        DataType::Int64 => ScalarValue::Int64(aggregate::sum_checked(items.as_primitive::<Int64Type>()).map_err(past)?),
-        DataType::Float64 => ScalarValue::Float64(aggregate::sum(items.as_primitive::<Float64Type>())),
-        DataType::Decimal128(p, s) => ScalarValue::Decimal128(aggregate::sum_checked(items.as_primitive::<Decimal128Type>()).map_err(past)?, *p, *s),
-        t => return exec_err!("list_sum doesn't sum {t}"),
-    })
+/// Each list's items summed in their order, as `to` (`T`'s): NULL for a NULL list, and where no item is a value.
+fn sums<T: ArrowPrimitiveType>(lists: &ListArray, to: &DataType) -> Result<ArrayRef> {
+    let ends = lists.value_offsets();
+    let from = ends[0] as usize;
+    let given = lists.values().slice(from, ends[lists.len()] as usize - from);
+    let items = cast(&given, to)?; // (all the lists' at once)
+    let items = items.as_primitive::<T>();
+    let past = || refused("22003", format!("list_sum: the sum is past a {to}"));
+    let mut out = PrimitiveArray::<T>::builder(lists.len()).with_data_type(to.clone());
+    for (row, ends) in ends.windows(2).enumerate() {
+        let mut sum = None;
+        if lists.is_valid(row) {
+            for i in ends[0] as usize - from..ends[1] as usize - from {
+                match items.is_valid(i) {
+                    true => sum = Some(sum.unwrap_or(T::Native::ZERO).add_checked(items.value(i)).map_err(|_| past())?),
+                    false if given.is_valid(i) => return Err(past()), // (an item past `to` itself: a UBIGINT's)
+                    false => {}
+                }
+            }
+        }
+        out.append_option(sum);
+    }
+    let sums: ArrayRef = Arc::new(out.finish());
+    if !crate::checked::digits_fit(&ColumnarValue::Array(Arc::clone(&sums))) {
+        return Err(past());
+    }
+    Ok(sums)
 }
 
 fn refused(code: &'static str, why: String) -> DataFusionError { crate::codes::for_datafusion(crate::codes::coded(code, why)) }
