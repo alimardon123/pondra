@@ -189,7 +189,7 @@ impl PhysicalOptimizerRule for ListsInOrder {
         execs_up(plan, &mut |p| {
             let one = match (in_two_steps(&p), of_sorted_rows(&p)) {
                 (Some((first, rows, exchange)), _) => in_one_step(first, rows, exchange)?,
-                (_, Some((first, rows))) => Some(plain(first, first.mode(), rows)?),
+                (_, Some((first, rows))) => Some(over_sorted(first, first.mode(), rows)?),
                 _ => None,
             };
             Ok(match one {
@@ -279,12 +279,12 @@ fn in_one_step(first: &AggregateExec, rows: Arc<dyn ExecutionPlan>, exchange: &R
     let Some(order) = first_order(first).and_then(|by| LexOrdering::new(keys.iter().cloned().map(PhysicalSortExpr::new_default).chain(by))) else { return Ok(None) };
     let by_group = RepartitionExec::try_new(rows, Partitioning::Hash(keys, exchange.partitioning().partition_count()))?;
     let sorted = SortExec::new(order, Arc::new(by_group)).with_preserve_partitioning(true);
-    Ok(Some(plain(first, &AggregateMode::SinglePartitioned, Arc::new(sorted))?))
+    Ok(Some(over_sorted(first, &AggregateMode::SinglePartitioned, Arc::new(sorted))?))
 }
 
 /// The aggregation of `step` in one step over `rows`, which come in the order of its first list: that one, and those that say
 /// the same, take them as they come, and a list that says another sorts its own.
-fn plain(step: &AggregateExec, mode: &AggregateMode, rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+fn over_sorted(step: &AggregateExec, mode: &AggregateMode, rows: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = step.input_schema();
     let by: Vec<PhysicalSortExpr> = first_order(step).into_iter().flatten().collect();
     let made = |a: &Arc<AggregateFunctionExpr>| -> Result<Arc<AggregateFunctionExpr>> {

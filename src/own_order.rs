@@ -169,6 +169,7 @@ impl GroupsAccumulator for Groups {
     fn size(&self) -> usize { size_of::<Self>() + self.held.size() + self.inner.size() }
     fn state(&mut self, _: EmitTo) -> Result<Vec<ArrayRef>> { in_one_step() }
     fn merge_batch(&mut self, _: &[ArrayRef], _: &[usize], _: usize) -> Result<()> { in_one_step() }
+    fn convert_to_state(&self, _: &[ArrayRef], _: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> { in_one_step() }
 }
 
 fn in_one_step<T>() -> Result<T> { internal_err!("an aggregate that sorts its own rows runs in one step") }
