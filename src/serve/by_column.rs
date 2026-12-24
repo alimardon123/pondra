@@ -65,11 +65,26 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
 /// Does it pay to look for the rows of `meta`'s table that meet `checks` before a plan reads them (`worked`)? A plan shares a big table among the
 /// cores, and is right for many rows: so where few are looked through, and, by how many values each column asked holds, few are found.
 pub(crate) fn few(meta: &TableMeta, checks: &[Check]) -> bool {
+    use pondra_catalog::sketch::{distinct, estimate};
     const THROUGH: u64 = 1 << 20;
-    let rows: u64 = meta.files.iter().map(|f| f.rows).sum();
-    let held = |c: &str| meta.sketch.get(c).and_then(|s| pondra_catalog::sketch::estimate(s)).map(|n| n.max(1) as f64);
-    let share = |c: &Check| match c { Check::Any(c, values) => held(c).map(|n| (values.len() as f64 / n).min(1.0)), _ => None };
-    rows <= THROUGH && rows as f64 * checks.iter().filter_map(share).product::<f64>() <= MOST as f64 / 2.0
+    if meta.files.len() > FILES {
+        return false;
+    }
+    let sketched: Vec<Option<u64>> = checks.iter().map(|c| meta.sketch.get(c.column()).and_then(|s| estimate(s))).collect();
+    let (mut through, mut found) = (0, 0.0);
+    for f in meta.files.iter().filter(|f| may_hold(f, checks)) {
+        // (the share of its rows that hold a value asked for: all of them where nothing tells)
+        let share = |(c, sketched): (&Check, &Option<u64>)| match c {
+            Check::Any(c, values) => {
+                let range = f.range(c, values.data_type());
+                distinct(*sketched, range.as_ref().map(|(least, most)| (least, most)), f.rows).map_or(1.0, |n| (values.len() as f64 / n as f64).min(1.0))
+            }
+            _ => 1.0,
+        };
+        through += f.rows;
+        found += f.rows as f64 * checks.iter().zip(&sketched).map(share).product::<f64>();
+    }
+    through <= THROUGH && found <= MOST as f64 / 2.0
 }
 
 /// What makes of a table's rows found those that a transaction reads (`rows`).
@@ -389,6 +404,31 @@ mod tests {
         assert!(may_hold(&file("77", "77"), &[customer(77)]), "a range's own end is within it");
         assert!(may_hold(&file("x", "y"), &[customer(77)]), "a range that doesn't read as the column's type is asked");
         assert!(may_hold(&file("1", "5"), &[Check::Null("customer".into(), true)]), "a NULL test rules nothing out");
+    }
+
+    /// A statement is worked out over the rows found where few are to be expected: by the values each file's range could hold, column by
+    /// column, and not where nothing tells how many rows a value has.
+    #[test]
+    fn few_rows_are_expected_by_what_each_files_ranges_could_hold() {
+        let file = |rows: u64, least: i64| {
+            let stats = [("customer", (least, least + 9_999)), ("day", (1, 10))].map(|(c, (lo, hi))| (c.to_string(), (lo.to_string(), hi.to_string())));
+            DataFile { path: "f".into(), rows, stats: stats.into_iter().collect(), ..Default::default() }
+        };
+        let meta = |files: Vec<DataFile>| {
+            let mut meta = TableMeta::default();
+            meta.files = files;
+            meta
+        };
+        let is = |c: &str, v: i64| Check::Any(c.into(), Arc::new(Int64Array::from(vec![v])));
+        let one = meta(vec![file(300_000, 1)]);
+        assert!(few(&one, &[customer(77)]), "30 rows a customer");
+        assert!(!few(&one, &[is("day", 3)]), "30,000 rows a day");
+        assert!(few(&one, &[is("day", 3), customer(77)]));
+        assert!(!few(&one, &[is("name", 3)]), "nothing tells how many rows a name has");
+        assert!(few(&meta(vec![file(500, 1)]), &[is("name", 3)]), "a table of few rows gives few");
+        assert!(!few(&meta(vec![file(2 << 20, 1)]), &[customer(77)]), "too many rows to look through one after another");
+        assert!(few(&meta(vec![file(1 << 20, 1), file(1 << 20, 10_001)]), &[customer(77)]), "a file that holds no such customer isn't looked through");
+        assert!(!few(&meta(vec![file(1, 1); FILES + 1]), &[customer(77)]), "more files than a look takes");
     }
 
     /// Values of another type than the range's are compared as nothing: `within` says yes.
