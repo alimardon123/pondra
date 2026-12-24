@@ -2346,7 +2346,7 @@ mod tests {
                 ("SELECT v FROM q WHERE id = $1 AND v = $1", serde_json::json!({"1": 1})),
                 ("SELECT v FROM q WHERE id = 1 AND v = 1.5", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND v = NULL", serde_json::json!({})),
-                ("SELECT v FROM q WHERE id = 1 AND v > 1", serde_json::json!({})),
+                ("SELECT v FROM q WHERE id = 1 AND v > 1.5", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND v", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND (v = 1 OR v IS NULL)", serde_json::json!({})),
                 ("SELECT v FROM q WHERE id = 1 AND w IS NULL", serde_json::json!({})),
