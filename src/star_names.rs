@@ -36,9 +36,10 @@ fn said(refused: &DataFusionError) -> Option<Said> {
 }
 
 /// Names apart what `refused`, the planner's words for `stmt`, says is one of a `*`'s columns too. Whether any was; the next refusal
-/// may say another. An error where the statement reads such a name.
+/// may say another. An error where the statement reads such a name. (A MATCH_RECOGNIZE's measure named as a column of its input is
+/// refused in words of its own: `pattern::reworded`.)
 pub(crate) fn apart(stmt: &mut Statement, refused: &DataFusionError) -> Result<bool> {
-    let Some(said) = said(refused) else { return Ok(false) };
+    let Some(said) = said(refused).filter(|_| !stmt.to_string().contains("pondra_match")) else { return Ok(false) };
     // (a list with the star's column beside the item is one that gives the name twice)
     let mut told = stmt.clone();
     if !each(&mut told, &said, |s, at, _| s.projection.push(SelectItem::UnnamedExpr(Expr::Identifier(named(&s.projection[at]).expect("a name").clone())))) {

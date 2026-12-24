@@ -80,3 +80,27 @@ SELECT t FROM (SELECT *, upper(t) AS t FROM sn) s
 
 statement ok
 DROP TABLE sn
+
+# A key of the ORDER BY that is an item of the list beside a `*` with its name
+statement ok
+CREATE TABLE sm(a INT, b INT, t TEXT)
+
+statement ok
+INSERT INTO sm VALUES (1, NULL, 'y'), (2, 3, 'x')
+
+query TIIT
+SELECT upper(t) AS t, * FROM sm ORDER BY upper(t)
+----
+X 2 3 x
+Y 1 NULL y
+
+query IIIIT
+SELECT sm.a AS b, coalesce(sm.b, 0) AS a, sm.* FROM sm ORDER BY sm.a DESC
+----
+2 3 2 3 x
+1 0 1 NULL y
+
+query IIIT
+SELECT -a AS a, * FROM sm ORDER BY -a, sm.a LIMIT 1
+----
+-2 2 3 x
