@@ -96,8 +96,9 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 - A local release build is incremental, so its stack frames are bigger than CI's: run the whole suite with
   `RUST_MIN_STACK=268435456 PONDRA_SIM_SEEDS=8`, as `sim.yml` does.
 - The sim (`src/sim/`): `PONDRA_SIM_SEED` runs one seed alone, `PONDRA_SIM_SEEDS` and `PONDRA_SIM_FROM` a run of
-  them; CI runs 8 a pull request and 2,000 a night (`sim.yml`, `tools/sim_seeds.py`: a failure keeps its seed and
-  output). A seed that fails on CI may not fail alone: read its output before changing code.
+  them; CI runs 8 a pull request and up to 2,000 a night (`sim.yml`, `tools/sim_seeds.py`: a failure keeps its seed and
+  output). A seed that fails on CI may not fail alone: read its output before changing code. A scenario that starts
+  clusters anew for each of many ways deals them over the seeds (`dealt`): its time is every pull request's.
 
 ## Invariants, by topic
 
