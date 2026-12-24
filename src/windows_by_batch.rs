@@ -350,7 +350,8 @@ struct Run {
 impl Run {
     /// Takes in a batch of rows: where its groups and ties start, and its functions' `x` arrays.
     fn take(&mut self, batch: RecordBatch) -> Result<()> {
-        let _timer = self.elapsed.timer();
+        let elapsed = self.elapsed.clone();
+        let _timer = elapsed.timer();
         let n = batch.num_rows();
         if n == 0 {
             return Ok(());
@@ -408,7 +409,8 @@ impl Run {
     /// `p`'s answer: its columns, then one per function. The rows are answered in runs: each from a tie's start (or the batch's
     /// first row) to the next tie's. A run is in one group, which starts where the last group start was and ends at `next`.
     fn answer(&mut self, p: Pending) -> Result<RecordBatch> {
-        let _timer = self.elapsed.timer();
+        let elapsed = self.elapsed.clone();
+        let _timer = elapsed.timer();
         let (n, base) = (p.batch.num_rows(), p.at);
         let end = base + n as u64;
         self.queued -= p.bytes;
