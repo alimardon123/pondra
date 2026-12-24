@@ -1,6 +1,6 @@
 //! DuckDB's struct, map and array names that DataFusion has under others, or not at all: `struct_extract` and `struct_extract_at`,
 //! `struct_keys`, `struct_values`, `struct_concat`, `struct_update`, `struct_contains` (`struct_has`) and `struct_position`
-//! (`struct_indexof`), `map_contains`, `map_extract_value` and `map_extract` (`element_at`), `array_value` (DataFusion's `make_array`, under DuckDB's name),
+//! (`struct_indexof`), `map_contains`, `map_extract_value` and `map_extract` (`element_at`),
 //! `list_zip` and `array_zip` (a wrapper over DataFusion's `arrays_zip` with DuckDB's NULL lists and `truncate` flag) and
 //! `array_cross_product`. A NULL in gives a NULL out, except that a NULL list zips as an empty one.
 use datafusion::arrow::array::{make_array, make_comparator, new_null_array, Array, ArrayRef, AsArray, BooleanArray, Float64Builder, Int64Array, ListArray, ListBuilder, StringBuilder, StructArray, UInt32Array};
