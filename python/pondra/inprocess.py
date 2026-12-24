@@ -226,8 +226,7 @@ def connect(target=None, token=None, python=True, port=None, **settings):
     however long it takes (there is no socket to time out), and Ctrl-C stops it, its work on the node too."""
     lake = ":memory:" if target is None else target
     if "://" not in lake and lake != ":memory:":
-        os.makedirs(lake, exist_ok=True)
-        lake = os.path.abspath(lake)
+        lake = os.path.abspath(lake)  # (its node makes the folder, its user's alone)
     here = _LIB is None or _LIB_PID == os.getpid()  # (a fork's child can't use the library its parent loaded: its nodes go beside it)
     if here and _HELD and lake != ":memory:" and _HELD["lake"] == lake:  # (the same lake again: another connection, as DuckDB gives)
         return _connection(token)

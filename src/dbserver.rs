@@ -338,7 +338,7 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
     let folder = match folder.contains("://") {
         true => folder.trim_end_matches('/').to_string(), // (a bucket's prefix)
         false => {
-            std::fs::create_dir_all(&folder)?;
+            crate::folders::make(&folder)?;
             std::fs::canonicalize(&folder)?.to_string_lossy().trim_start_matches(r"\\?\").to_string() // (Windows verbatim prefix)
         }
     };
