@@ -613,3 +613,75 @@ DROP TABLE big_j
 
 statement ok
 DROP TABLE short_b
+
+# The greatest and the least of a JSONB are what its own order has at its ends (neither Postgres nor DuckDB has a max of one;
+# ORDER BY j DESC LIMIT 1 says the same), in one answer, a group, a moving frame and a kept view.
+statement ok
+CREATE TABLE ends (g INT, i INT, j JSONB)
+
+statement ok
+CREATE MATERIALIZED VIEW ends_v AS SELECT g, max(j) AS m, min(j) AS n FROM ends GROUP BY g
+
+statement ok
+INSERT INTO ends VALUES (1, 1, '9'), (1, 2, '10'), (1, 3, NULL), (2, 4, '{"a": 1}'), (2, 5, '[1, 2]'), (2, 6, '"z"'), (3, 7, NULL)
+
+query TT
+SELECT max(j), min(j) FROM ends
+----
+{"a": 1} "z"
+
+query ITTT
+SELECT g, max(j), min(j), max(j) FILTER (WHERE i < 2) FROM ends GROUP BY g ORDER BY g
+----
+1 10 9 9
+2 {"a": 1} "z" NULL
+3 NULL NULL NULL
+
+query IT
+SELECT i, max(j) OVER (ORDER BY i ROWS 1 PRECEDING) FROM ends WHERE g = 1 ORDER BY i
+----
+1 9
+2 10
+3 10
+
+query I
+SELECT g FROM ends GROUP BY g HAVING max(j) > '9' ORDER BY max(j) DESC
+----
+2
+1
+
+query T
+SELECT array_agg(i ORDER BY m) FROM (SELECT i, mode(j) AS m FROM ends WHERE g < 3 AND j IS NOT NULL GROUP BY i) t
+----
+[6, 1, 2, 5, 4]
+
+query T
+SELECT array_agg(i ORDER BY m) FROM (SELECT i, greatest(j, '9.5') AS m FROM ends WHERE g < 3 AND j IS NOT NULL AND i <> 6) t
+----
+[1, 2, 5, 4]
+
+statement ok
+INSERT INTO ends VALUES (1, 8, '11'), (1, 9, '2'), (3, 10, 'null')
+
+query ITT
+SELECT g, m, n FROM ends_v ORDER BY g
+----
+1 11 2
+2 {"a": 1} "z"
+3 null null
+
+statement ok
+DELETE FROM ends WHERE i IN (8, 5)
+
+query ITT
+SELECT g, m, n FROM ends_v ORDER BY g
+----
+1 10 2
+2 {"a": 1} "z"
+3 null null
+
+statement ok
+DROP MATERIALIZED VIEW ends_v
+
+statement ok
+DROP TABLE ends

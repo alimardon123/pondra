@@ -1,0 +1,177 @@
+# A bytea cast to text, or joined to one, is Postgres's text of it: `\x` and its hex, which reads back as the same bytes. The
+# cast took the bytes for UTF-8, so `sha256(x)::text` was refused, `'\x06'::bytea::text` was a control character, and the text
+# of the four bytes `\x41` read back as one. Each answer is Postgres 16's, and DuckDB 2.0's where it has no other.
+query TTTT
+SELECT 'abc'::bytea::text, '\x06'::bytea::text, ''::bytea::text, NULL::bytea::text
+----
+\x616263 \x06 \x NULL
+
+query T
+SELECT sha256('abc'::bytea)::text
+----
+\xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+
+query BB
+SELECT '\x5c783431'::bytea::text::bytea = '\x5c783431'::bytea, '\x00ff'::bytea::text::bytea = '\x00ff'::bytea
+----
+true true
+
+query TTT
+SELECT CAST(b AS VARCHAR), TRY_CAST(b AS VARCHAR), CAST(b AS VARCHAR(4)) FROM (VALUES ('\x0102'::bytea)) v(b)
+----
+\x0102 \x0102 \x01
+
+# beside a text it is that text; a quoted text beside it is bytes, as Postgres reads it, and two byteas joined are one
+query TTTT
+SELECT t || b, b || t, concat('x', b), concat_ws(',', b, 'y') FROM (VALUES ('\x01'::bytea, 'a'::text)) v(b, t)
+----
+a\x01 \x01a x\x01 \x01,y
+
+query TTTT
+SELECT ('x' || b)::text, (b || 'x')::text, (b || b)::text, (b || '\x00ff')::text FROM (VALUES ('\x01'::bytea)) v(b)
+----
+\x7801 \x0178 \x0101 \x0100ff
+
+query TTT
+SELECT format('%s', b), quote_literal(b), array_to_string(ARRAY[b, b], ',') FROM (VALUES ('\x01'::bytea)) v(b)
+----
+\x01 E'\\x01' \x01,\x01
+
+# string_agg of byteas joins bytes; of their texts, texts
+query TT
+SELECT string_agg(b, ',' ORDER BY b)::text, string_agg(b::text, ',' ORDER BY b) FROM (VALUES ('\x01'::bytea), ('\x02')) v(b)
+----
+\x012c02 \x01,\x02
+
+# (a quoted separator beside bytes is bytes too)
+query T
+SELECT string_agg(b, '\x00' ORDER BY b)::text FROM (VALUES ('\x01'::bytea), ('\x02')) v(b)
+----
+\x010002
+
+# in a VALUES, whose column is of the type its rows have; in a DEFAULT, and in an INSERT of one row
+query T
+SELECT b::text FROM (VALUES ('x' || '\x01'::bytea), ('abc'), (NULL)) v(b)
+----
+\x7801
+\x616263
+NULL
+
+statement ok
+CREATE TABLE byd (i INT, s TEXT DEFAULT '\x6162'::bytea::text, b BYTEA DEFAULT 'x' || '\x01'::bytea)
+
+statement ok
+INSERT INTO byd (i) VALUES (1)
+
+statement ok
+INSERT INTO byd VALUES (2, '\x5c783431'::bytea::text, '\x02'::bytea || 'y')
+
+query ITT
+SELECT i, s, b::text FROM byd ORDER BY i
+----
+1 \x6162 \x7801
+2 \x5c783431 \x0279
+
+statement ok
+DROP TABLE byd
+
+# the text the bytes hold
+query TT
+SELECT convert_from('\x616263'::bytea, 'UTF8'), decode('abc'::bytea)
+----
+abc abc
+
+# a column of them, in the log and in files
+statement ok
+CREATE TABLE byt (id INT, b BYTEA)
+
+statement ok
+INSERT INTO byt VALUES (1, '\xc3bc'), (2, 'ab'), (3, NULL)
+
+query IT
+SELECT id, b::text FROM byt ORDER BY id
+----
+1 \xc3bc
+2 \x6162
+3 NULL
+
+query I
+SELECT id FROM byt WHERE b::text = '\x6162'
+----
+2
+
+# Spark reads the bytes as text, in a cast and beside a text; two of them joined are bytes. Its `||` is its `concat`, which writes
+# a timestamp as its cast does (it wrote `T` between the day and the time)
+query TTTT
+SELECT * FROM spark_sql('SELECT ''a'' || b AS x, concat(b, ''z'') AS y, upper(CAST(b AS STRING)) AS z, hex(b || b) AS h FROM byt WHERE id = 2')
+----
+aab abz AB 61626162
+
+query TT
+SELECT * FROM spark_sql('SELECT ''at '' || TIMESTAMP ''2024-01-02 03:04:05.5'' || ''!'' AS x, concat(TIMESTAMP ''2024-01-02 03:04:05'', 1.0D) AS y')
+----
+at 2024-01-02 03:04:05.5! 2024-01-02 03:04:051.0
+
+# (bytes that make a character only together, a byte that makes none, a number beside bytes, a NULL beside an array)
+query TTTT
+SELECT * FROM spark_sql('SELECT X''C3'' || X''A9'' || ''x'' AS a, hex(X''ff'' || ''x'') AS b, X''6162'' || 1 AS c, array(1) || NULL AS d')
+----
+éx EFBFBD78 ab1 NULL
+
+query TT
+SELECT * FROM spark_sql('SELECT CAST(array(X''6162'', X''63'') AS STRING) AS a, CAST(array(TIMESTAMP ''2024-01-02 03:04:05.25'') AS STRING) AS b')
+----
+[ab, c] [2024-01-02 03:04:05.25]
+
+query TT
+SELECT * FROM spark_sql('SELECT lcase(X''4142'') AS x, btrim(X''202061'') AS y')
+----
+ab a
+
+query T
+SELECT * FROM spark_sql('SELECT CAST(b AS STRING) AS s FROM byt WHERE id = 1')
+----
+ü
+
+statement ok
+DROP TABLE byt
+
+# An upsert of one row, an UPDATE by key and a CHECK, which work their expressions out a row at a time, write the same text
+statement ok
+CREATE TABLE byk (id INT PRIMARY KEY, b BYTEA, s TEXT, t TIME, CHECK (b || s <> '\x63q'))
+
+statement ok
+INSERT INTO byk VALUES (1, '\x63', 'a', '01:02:03')
+
+statement ok
+INSERT INTO byk VALUES (1, '\xff', 'q', '04:05:06') ON CONFLICT (id) DO UPDATE SET s = excluded.b || excluded.s
+
+query T
+SELECT s FROM byk
+----
+\xffq
+
+statement ok
+UPDATE byk SET s = b || 'z' || s WHERE id = 1
+
+statement error 23514
+UPDATE byk SET s = 'q' WHERE id = 1
+
+statement error 23514
+INSERT INTO byk VALUES (2, '\x63', 'q', '04:05:06')
+
+query T
+SELECT s FROM byk
+----
+\x637a\xffq
+
+statement ok
+UPDATE byk SET s = 'at ' || t WHERE id = 1
+
+query T
+SELECT s FROM byk
+----
+at 01:02:03
+
+statement ok
+DROP TABLE byk

@@ -59,7 +59,7 @@ worth retrying is `503`, and only a real fault is `500`.
 | `500` | a fault of the node's own (`XX000`, `58…`) | the message as text |
 | `501` | a feature not yet supported (`0A000`) | what isn't supported, and what to do |
 | `502` | a folder of lakes can't reach a running database's node | the reason |
-| `503` | the node is stopping, or it leads but can't reach its bucket; a query while it catches up (`57P03`), past its time (`57014`) or out of memory (`53200`); `/ready` while it catches up | the reason; `Retry-After: 1` when the node is stopping or cut off |
+| `503` | the node is stopping (`57P01`), or it leads but can't reach its bucket (`57P03`); a query while it catches up (`57P03`), past its time (`57014`) or out of memory (`53200`); `/ready` while it catches up | the reason; `Retry-After: 1` when the node is stopping, cut off or catching up |
 
 An error from a statement also carries Postgres's code for it in the header `x-pondra-sqlstate`, so
 a client can tell a syntax error from a missing table or a conflict without reading the words. The

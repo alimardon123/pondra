@@ -12162,7 +12162,7 @@ def found():
     q("CREATE TABLE kept_files (s VARCHAR, b BYTEA)")
     q("INSERT INTO kept_files VALUES (up('x'), file_read('photos/a.txt')), ('y', NULL)")
     seen["nested"] = [q("SELECT rev(up(s)) AS a FROM words ORDER BY a"), q("SELECT rev(up(rev(s))) AS a FROM words ORDER BY a"), q("SELECT s FROM words WHERE rev(up(s)) = 'BA'"),
-                      q("SELECT rev(up(s)) AS a, count(*) AS n FROM words GROUP BY rev(up(s)) ORDER BY a"), q("SELECT up(CAST(file_read('photos/a.txt') AS VARCHAR)) AS a"),
+                      q("SELECT rev(up(s)) AS a, count(*) AS n FROM words GROUP BY rev(up(s)) ORDER BY a"), q("SELECT up(decode(file_read('photos/a.txt'))) AS a"),
                       q("SELECT s, byte_length(b) AS n FROM kept_files ORDER BY s")]
     as_("a", "CREATE FUNCTION up(s VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$\n    return s.upper()\n$$")
     seen["no python"] = _raises_text(lambda: as_("r", "SELECT up('a') AS a"))
@@ -34067,7 +34067,7 @@ def sparksql():
         "try": [r[0] for r in spark.sql("SELECT try_aes_decrypt(aes_encrypt('x', 'abcdefghijklmnop'), '0000111122223333') AS t").collect()],
         "short key": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'short') AS t").collect()),
         "ecb iv": _raises_text(lambda: spark.sql("SELECT aes_encrypt('x', 'abcdefghijklmnop', 'ECB', 'PKCS', unhex('00000000000000000000000000000000')) AS t").collect()),
-        "Pondra's SQL": q("SELECT CAST(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop') AS VARCHAR) AS t"),
+        "Pondra's SQL": q("SELECT convert_from(spark_aes_decrypt(spark_aes_encrypt('ok', 'abcdefghijklmnop'), 'abcdefghijklmnop'), 'UTF8') AS t"),
     })
     ae = got["aes"]
     checks["Spark's aes_encrypt writes Spark's bytes (the docstring's GCM, with an AAD and without), each mode decrypts what it encrypts under each key length, an empty IV is random, try_aes_decrypt is NULL under a wrong key, a short key and an ECB IV are errors; Pondra's SQL has spark_aes_encrypt and spark_aes_decrypt"] = \
@@ -39401,6 +39401,21 @@ def matches_random():
            f"matches) equal the oracle after each of the 10 commits, {rand_ok} of {10 * len(rand_views)} view-commits, with MATCH_NUMBER() "
            f"counting on with no gap"] = len(rand_views) >= 15 and rand_ok == 10 * len(rand_views)
     checks["every view of the 10 commits is listed in pondra.flows by its name"] = set(names) <= listed
+
+    # JSONB in a pattern, a row a commit: 10 comes after 9, and the rows of 1 and 1.0 are one partition, whose held row is found by either
+    pairs = ("SELECT * FROM pairs MATCH_RECOGNIZE (PARTITION BY g ORDER BY ts MEASURES A.i AS s, B.i AS e PATTERN (A B) "
+             "DEFINE B AS B.doc->'n' > A.doc->'n')")
+    q("CREATE TABLE pairs (g JSONB, i INT, ts TIMESTAMP, doc JSONB)")
+    q(f"CREATE MATERIALIZED VIEW ef_pairs WITH (lateness = '0 seconds') AS {pairs} EMIT FINAL")
+    for i, (g, n) in enumerate([("1", 9), ("1.0", 10), ("1.0", 3), ("1", 20)], 1):
+        q(f"INSERT INTO pairs VALUES ('{g}', {i}, TIMESTAMP '2026-10-01 00:0{i}:00', '{{\"n\": {n}}}')")
+        time.sleep(1.5)
+    read, until = "SELECT s, e FROM {} ORDER BY s", time.time() + 30
+    while len(q(read.format("ef_pairs"))) < 2 and time.time() < until:
+        time.sleep(0.2)
+    got = {name: [(r["s"], r["e"]) for r in q(read.format(of))] for name, of in (("view", "ef_pairs"), ("query", f"({pairs})"))}
+    info["JSONB in a pattern"] = got
+    checks["a view of a pattern over JSONB finds its query's matches: numbers by value, 1 and 1.0 one partition"] = got == {"view": [(1, 2), (3, 4)], "query": [(1, 2), (3, 4)]}
     checks["no run wrote an error to the node's stderr (`emission of <view>`)"] = not runs_err
     info["stderr: run errors"] = runs_err[:5]
     node.kill()

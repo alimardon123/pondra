@@ -687,6 +687,21 @@ fn bare(x: &Expr) -> Expr {
     }
 }
 
+/// `left || right` as Spark's `concat` of both, or of every part of a chain in one call, as its optimizer combines them: each part
+/// is copied once.
+fn concat(left: Expr, right: Expr) -> Expr {
+    const NAME: &str = "spark_concat";
+    match left {
+        Expr::Function(mut f) if crate::text::object(&f.name) == NAME && matches!(f.args, FunctionArguments::List(_)) => {
+            if let FunctionArguments::List(l) = &mut f.args {
+                l.args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(right)));
+            }
+            Expr::Function(f)
+        }
+        left => crate::text::function(NAME, vec![left, right]),
+    }
+}
+
 /// One expression, its parts turned already: Spark's meaning as Pondra's SQL (None: as it is).
 fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result<Option<Expr>> {
     let spark = |name: &str| names.get(name).cloned();
@@ -725,6 +740,9 @@ fn turn(e: &mut Expr, names: &HashMap<String, String>, last_win: bool) -> Result
             };
             Some(crate::text::function(f, vec![bare(left), bare(right)]))
         }
+        // (Spark's `||` is its `concat`: of two bytes bytes, of a text and bytes the text they hold, where Pondra's `||` reads a
+        // quoted text beside bytes as bytes and writes bytes beside a text as `\x` and their hex)
+        Expr::BinaryOp { left, op: BinaryOperator::StringConcat, right } => Some(concat(bare(left), bare(right))),
         // (Spark's shifts are its functions, `shiftleft(a, b)` as written out: the name Spark's own map gives it)
         Expr::BinaryOp { left, op: op @ (BinaryOperator::PGBitwiseShiftLeft | BinaryOperator::PGBitwiseShiftRight), right } => {
             let f = if *op == BinaryOperator::PGBitwiseShiftLeft { "shiftleft" } else { "shiftright" };
@@ -1858,6 +1876,8 @@ mod tests {
         assert!(json.contains(r#"AS "from_json({""time"":""26/08/2015""})""#), "{json}");
         assert!(q("SELECT nvl(x, 1) FROM t").contains("coalesce(x, 1)"), "{}", q("SELECT nvl(x, 1) FROM t"));
         assert!(q("SELECT CAST(s AS STRING) AS t FROM t2").contains("CAST(spark_cast_text(s) AS STRING) AS t"), "{}", q("SELECT CAST(s AS STRING) AS t FROM t2"));
+        // (`||` is `concat`, a chain of them one call)
+        assert_eq!(q("SELECT a || '-' || (b || c) || concat(d, 'x') AS t FROM t2"), "SELECT spark_concat(a, '-', spark_concat(b, c), spark_concat(d, 'x')) AS t FROM t2");
         // (TRY_ kept; a cast of a column with no alias is named the column, as Spark names it)
         assert_eq!(q("SELECT TRY_CAST(b AS STRING), CAST(t2.s AS STRING) FROM t2"), r#"SELECT TRY_CAST(spark_cast_text(b) AS STRING) AS "b", CAST(spark_cast_text(t2.s) AS STRING) AS "s" FROM t2"#);
         let typed = q("SELECT typeof(1) AS a, try_add(2147483647, 1) AS b FROM t");
