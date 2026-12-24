@@ -316,7 +316,7 @@ fn of_columns(e: &Expr) -> bool {
     }).is_break()
 }
 
-fn called(f: &datafusion::sql::sqlparser::ast::Function, name: &str) -> bool { f.name.0.len() == 1 && f.name.0[0].as_ident().is_some_and(|i| i.value.eq_ignore_ascii_case(name)) }
+pub(crate) fn called(f: &datafusion::sql::sqlparser::ast::Function, name: &str) -> bool { f.name.0.len() == 1 && f.name.0[0].as_ident().is_some_and(|i| i.value.eq_ignore_ascii_case(name)) }
 
 /// The name of the column that `e` is, or of the field of one, or of the measure (`MEASURE(revenue)`); a cast of it has its name.
 fn column(e: &Expr) -> Option<String> {
