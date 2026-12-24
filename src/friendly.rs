@@ -3939,7 +3939,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                 | ("max_by" | "arg_max" | "argmax" | "min_by" | "arg_min" | "argmin" | "arg_max_nulls_last" | "arg_min_nulls_last", 2 | 3)
                 | ("arg_max_null" | "arg_min_null", 2) => {
                     let many = a.len() == 3 || matches!(n.as_str(), "max" | "min");
-                    let window = if many { "the n greatest or least are an aggregate's, not a window's" } else { "first_value(a) OVER (… ORDER BY b DESC) is the window's form" };
+                    let hint = if many { "use the n greatest or least in a GROUP BY, and join them to the rows" } else { "use the window's form, first_value(a) OVER (… ORDER BY b DESC)" };
                     // (over a whole partition it is the first of the partition by the same order)
                     let whole = match &f.over {
                         None => None,
@@ -3947,7 +3947,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                             [] => String::new(),
                             by => format!("PARTITION BY {}", by.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
                         }),
-                        Some(_) => return Err(crate::codes::coded("0A000", format!("{n}(…) OVER (…): {window}"))),
+                        Some(_) => return Err(crate::codes::coded("0A000", format!("{n}(…) OVER (…): {hint}"))),
                     };
                     let once = matches!(&f.args, FunctionArguments::List(l) if l.duplicate_treatment == Some(DuplicateTreatment::Distinct));
                     ensure!(!once || a.len() == 2, "{n}(DISTINCT …, n): take the distinct rows in a subquery");
@@ -6299,7 +6299,7 @@ mod tests {
         assert_eq!(call("listagg(s)").unwrap(), "string_agg(s, ',')");
         assert!(call("max(x, 2) OVER ()").unwrap_err().to_string().contains("not a window's"));
         assert_eq!(call("arg_max(y, x) OVER (PARTITION BY k)").unwrap(), "first_value(CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN y END) OVER (PARTITION BY k ORDER BY CASE WHEN (x) IS NOT NULL AND (y) IS NOT NULL THEN 0 END NULLS LAST, x DESC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)");
-        assert!(call("arg_max(y, x) OVER (ORDER BY k)").unwrap_err().to_string().contains("is the window's form"));
+        assert!(call("arg_max(y, x) OVER (ORDER BY k)").unwrap_err().to_string().contains("use the window's form"));
         assert_eq!(call("max(x)").unwrap(), "max(x)");
         assert_eq!(call("first(id ORDER BY id)").unwrap(), "first_value(id ORDER BY id)");
         assert_eq!(call("last(x) OVER (ORDER BY id)").unwrap(), "last_value(x) OVER (ORDER BY id)");

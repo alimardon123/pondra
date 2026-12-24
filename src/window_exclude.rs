@@ -61,7 +61,7 @@ pub struct Excluded;
 
 /// Whether an expression is a window call `Excluded` changes (its look, and its skip).
 fn marks(e: &Expr) -> bool {
-    matches!(e, Expr::WindowFunction(w) if marked(w) || crate::slides::moves(w))
+    matches!(e, Expr::WindowFunction(w) if marked(w) || crate::slides::bare(w))
 }
 
 impl Looks for Excluded {
@@ -82,7 +82,7 @@ impl AnalyzerRule for Excluded {
             let t = named_exprs(plan, &mut |e| {
                 expr_up(e, &mut |e| match e {
                     Expr::WindowFunction(w) if marked(&w) => Ok(Transformed::yes(Expr::WindowFunction(Box::new(excluding(*w)?)))),
-                    Expr::WindowFunction(w) if crate::slides::moves(&w) => Ok(Transformed::yes(Expr::WindowFunction(Box::new(crate::slides::sliding(*w))))),
+                    Expr::WindowFunction(w) if crate::slides::bare(&w) => Ok(Transformed::yes(Expr::WindowFunction(Box::new(crate::slides::sliding(*w))))),
                     e => Ok(Transformed::no(e)),
                 })
             })?;

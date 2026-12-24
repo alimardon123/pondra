@@ -1,6 +1,7 @@
 //! An aggregate over a frame whose first row moves (`bool_or(x) OVER (ORDER BY t ROWS 2 PRECEDING)`), for the aggregates that can't
 //! take a row back out: bool_or, bit_and, string_agg, any_value, product, approx_distinct and more. DataFusion refuses the frame
-//! there; Postgres and DuckDB answer it.
+//! there; Postgres and DuckDB answer it. And for those that take one out by rounded sums (corr, covar_samp, regr_slope): what a
+//! large value leaves behind stays in every later answer, a correlation of 2 or a variance below 0.
 //!
 //! `Folded` keeps the frame in two halves. The later rows are folded into one state as they arrive. When the first half runs out,
 //! the rows of the second become it: they are folded from the last to the first, and a state is kept at a row in every so many, over
@@ -14,7 +15,7 @@ use datafusion::common::{internal_err, Result, ScalarValue};
 use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::function::{AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ReversedUDAF, SetMonotonicity, Signature, WindowFrameBound, WindowFunctionDefinition};
+use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ReversedUDAF, GroupsAccumulator, SetMonotonicity, Signature, WindowFunctionDefinition};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use std::sync::Arc;
 
@@ -25,12 +26,13 @@ const TAKE_BACK: [&str; 5] = ["avg", "count", "max", "min", "sum"];
 /// the same key the other way), and lets these too: the list, or the text, came out backwards.
 const IN_TURN: [&str; 2] = ["array_agg", "string_agg"];
 
-/// Whether `w` is an aggregate over a frame whose first row moves, or one that goes by its rows' order, not made a `Slides` yet.
-pub(crate) fn moves(w: &WindowFunction) -> bool {
-    let WindowFunctionDefinition::AggregateUDF(f) = &w.fun else { return false };
-    let stays = matches!(&w.params.window_frame.start_bound, WindowFrameBound::Preceding(n) if n.is_null()) && !IN_TURN.contains(&f.name());
-    !stays && !TAKE_BACK.contains(&f.name()) && !f.inner().is::<Slides>()
+/// Whether `w` is an aggregate not made a `Slides` yet. A frame whose first row stays moves too where the window runs backwards.
+pub(crate) fn bare(w: &WindowFunction) -> bool {
+    matches!(&w.fun, WindowFunctionDefinition::AggregateUDF(f) if !TAKE_BACK.contains(&f.name()) && !f.inner().is::<Slides>())
 }
+
+/// Whether DataFusion takes an aggregate's row back out by rounded sums. (var and stddev have a frame of their own, `fvar`.)
+fn drifts(name: &str) -> bool { name == "corr" || name.starts_with("covar") || name.starts_with("regr_") && name != "regr_count" }
 
 /// `w` with its aggregate made a `Slides`.
 pub(crate) fn sliding(mut w: WindowFunction) -> WindowFunction {
@@ -49,7 +51,7 @@ impl AggregateUDFImpl for Slides {
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let fold = Fold::of(&self.0, &args);
         let own = self.0.create_sliding_accumulator(args)?;
-        if own.supports_retract_batch() {
+        if own.supports_retract_batch() && !drifts(self.name()) {
             return Ok(own);
         }
         Ok(Box::new(Folded { fold, first: vec![], at: 0, kept: vec![], later: vec![], state: None }))
@@ -79,6 +81,8 @@ impl AggregateUDFImpl for Slides {
     fn supports_null_handling_clause(&self) -> bool { self.0.supports_null_handling_clause() }
     fn supports_within_group_clause(&self) -> bool { self.0.supports_within_group_clause() }
     fn set_monotonicity(&self, t: &DataType) -> SetMonotonicity { self.0.inner().set_monotonicity(t) }
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool { self.0.groups_accumulator_supported(args) }
+    fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> { self.0.create_groups_accumulator(args) }
 }
 
 /// What makes an aggregate's accumulator, as often as one is needed.

@@ -143,7 +143,7 @@ SELECT id, array_agg(x) OVER (PARTITION BY g ORDER BY id), string_agg(s, '') OVE
 5 [5, 4, 3] s1s3s5 s5 s1s3s5 5
 6 [10, 9, 8] s2s4s6 s6 s2s4s6 6
 
-statement error 0A000 is the window's form
+statement error 0A000 use the window's form
 SELECT arg_max(s, x) OVER (ORDER BY id) FROM mf
 
 statement ok
