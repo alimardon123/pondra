@@ -846,13 +846,16 @@ fn renamed(body: &mut ast::SetExpr, names: &[ast::Ident]) -> bool {
 }
 
 /// A partition clause as `partition_by` writes it: `ts`, `day(ts)`. Spark's and Iceberg's
-/// `days(ts)`, BigQuery's `DATE(ts)` and `TIMESTAMP_TRUNC(ts, DAY)`, and `date_trunc('day', ts)`
+/// `days(ts)`, BigQuery's `DATE(ts)` and `TIMESTAMP_TRUNC(ts, DAY)`, `ts::DATE` and `date_trunc('day', ts)`
 /// are the same partitions.
 pub fn partition_text(e: &ast::Expr) -> String {
     let column = |e: &ast::Expr| match e {
         ast::Expr::Identifier(i) => crate::objects::ident(&ident(i)), // (SQL's name, quoted where it needs: `partition::field` reads it back)
         e => crate::text::print(e),
     };
+    if let ast::Expr::Cast { expr, data_type: ast::DataType::Date, .. } = e {
+        return format!("day({})", column(expr)); // (`ts::DATE`, and `DATE(ts)` as the front has made it)
+    }
     let ast::Expr::Function(f) = e else { return column(e) };
     let ast::FunctionArguments::List(l) = &f.args else { return crate::text::print(e) };
     let args: Vec<&ast::Expr> = l.args.iter().filter_map(|a| match a {
@@ -863,7 +866,9 @@ pub fn partition_text(e: &ast::Expr) -> String {
     let (unit, col) = match (name.as_str(), &args[..]) {
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a @ ast::Expr::Value(_), b]) => (option_text(a), *b),
         ("date_trunc" | "timestamp_trunc" | "datetime_trunc", [a, b]) => (crate::text::print(*b), *a),
-        ("bucket" | "truncate", [n, c]) => return format!("{name}({}, {})", crate::text::print(*n), column(c)),
+        ("bucket", [n, c]) => return format!("bucket({}, {})", crate::text::print(*n), column(c)),
+        // (`trunc`: what the front makes of a call of `truncate`, MySQL's name for it: `dialect_fns::call`)
+        ("truncate" | "trunc", [n, c]) => return format!("truncate({}, {})", crate::text::print(*n), column(c)),
         (_, [a]) => (name.clone(), *a),
         _ => return crate::text::print(e),
     };

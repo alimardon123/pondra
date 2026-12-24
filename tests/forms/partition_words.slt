@@ -1,0 +1,26 @@
+# A table's partition as Iceberg, Spark and BigQuery write it. `truncate` and `DATE` are also functions Pondra writes another way
+# (`trunc`, a cast), and in a partition they stay what they are there.
+statement ok
+CREATE TABLE pw (id INT, name TEXT, at TIMESTAMP) PARTITION BY (truncate(10, id), DATE(at))
+
+statement ok
+INSERT INTO pw VALUES (1, 'ann', '2026-01-01 10:00:00'), (12, 'bob', '2026-01-02 10:00:00')
+
+query IT
+SELECT id, name FROM pw WHERE id >= 10
+----
+12 bob
+
+statement ok
+ALTER TABLE pw SET (partition_by = (truncate(2, name), at::DATE))
+
+statement ok
+CREATE TABLE pw_made PARTITION BY (truncate(100, id)) AS SELECT * FROM pw
+
+query I
+SELECT count(*) FROM pw_made
+----
+2
+
+statement error PARTITION BY: .*: not upper\(name\)
+CREATE TABLE pw_other (name TEXT) PARTITION BY (upper(name))

@@ -399,6 +399,8 @@ mod tests {
         // (several fields, with Iceberg's bucket and truncate, as one spec)
         assert_eq!(with("CREATE TABLE t (id BIGINT, ts TIMESTAMP) PARTITION BY (days(ts), bucket(16, id))"), "CREATE TABLE t (id BIGINT, ts TIMESTAMP) WITH (partition_by = 'day(ts), bucket(16, id)')");
         assert_eq!(with("CREATE TABLE t (id BIGINT, s TEXT) PARTITIONED BY (truncate(4, s))"), "CREATE TABLE t (id BIGINT, s TEXT) WITH (partition_by = 'truncate(4, s)')");
+        // (a call of `truncate` and of `DATE`, as the front hands them on)
+        assert_eq!(with("CREATE TABLE t (id BIGINT, ts TIMESTAMP) PARTITION BY (trunc(10, id), ts::DATE)"), "CREATE TABLE t (id BIGINT, ts TIMESTAMP) WITH (partition_by = 'truncate(10, id), day(ts)')");
         assert_eq!(with("CREATE TABLE t CLUSTER BY a, b AS SELECT 1 AS a, 2 AS b"), "CREATE TABLE t WITH (cluster_by = 'a, b') AS SELECT 1 AS a, 2 AS b");
         assert_eq!(with("ALTER TABLE s TTL seen + INTERVAL 2 HOUR"), "ALTER TABLE s SET (ttl = 'seen:7200')");
         assert_eq!(with("ALTER TABLE s SEQUENCE BY seen;"), "ALTER TABLE s SET (order_by = 'seen')");
