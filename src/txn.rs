@@ -4553,20 +4553,18 @@ async fn changing(l: &Locks<'_>, rules: &Arc<crate::rules::Table>, stmt: &Stmt, 
 }
 
 /// An UPDATE or a DELETE of the rows of one key, or of a few, from the serving path (ADR-036 §6), without planning: the keys' rows as
-/// of the read point that meet what else it asks, and their new versions (`change_keys`). None: SQL works it out. A key no row holds is
-/// locked by an UPDATE that asks for nothing else, and not by a DELETE; one whose row doesn't meet it is locked by neither, as in
-/// Postgres.
+/// of the read point that meet what else it asks, and their new versions (`change_keys`). None: SQL works it out. As in Postgres, only
+/// a row it would change is locked, not a key no row holds; and a pass after a lock was waited for looks again at the first pass's
+/// rows and at no other, so every lock is taken at once, in the keys' order.
 async fn point(l: &Locks<'_>, c: &PointChange<'_>, snapshot: u64) -> Result<Option<Changed>> {
     let (lake, name) = (&l.app.lake, l.name);
+    let first = &std::sync::OnceLock::<PointChange>::new(); // (`c`, of the first pass's rows alone)
     let (rows, at, keys) = passes(l, snapshot, |at| async move {
         let Some(meta) = entry_now(l).await? else { return Ok((None, vec![])) };
-        let rows = or_sql(l, change_keys(lake, name, &meta, c, Some(at), None).await)?;
-        let locked = match &rows {
-            Some(_) if c.set.is_some() && c.checks.is_empty() => c.keys.clone(),
-            Some((old, _)) => old.iter().map(|b| keys_of(b, &meta.key)).collect::<Result<Vec<_>>>()?.concat(),
-            None => vec![],
-        };
-        Ok((rows, locked))
+        let Some((old, new)) = or_sql(l, change_keys(lake, name, &meta, first.get().unwrap_or(c), Some(at), None).await)? else { return Ok((None, vec![])) };
+        let locked = old.iter().map(|b| keys_of(b, &meta.key)).collect::<Result<Vec<_>>>()?.concat();
+        first.get_or_init(|| PointChange { keys: locked.clone(), ..c.clone() });
+        Ok((Some((old, new)), locked))
     })
     .await?;
     Ok(rows.map(|(old, new)| (old, new, at, keys)))
@@ -7584,6 +7582,7 @@ pub(crate) fn point_table(name: &str, stored: &TableMeta) -> bool {
 }
 
 /// An UPDATE or a DELETE of a keyed table's rows of one key, or of a few, that is worked out without planning (`change_keys`).
+#[derive(Clone)]
 pub(crate) struct PointChange<'a> {
     /// The keys, as text (`key_text`), each once.
     pub keys: Vec<Vec<String>>,

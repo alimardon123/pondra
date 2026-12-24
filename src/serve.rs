@@ -196,7 +196,7 @@ pub enum Said {
 impl Said {
     /// Its values for column `c`, added to `out`, a parameter's taken from `params` (a request's, by name). None when SQL answers
     /// it: a parameter with no value there (a session's variable, say), one SQL reads otherwise than the same text written in its
-    /// place (NULL, an expression but a whole-number constant, a number for a text column: `asked_of`), or one its cast changes or refuses.
+    /// place (NULL, an expression but a whole-number constant, a number for a text column, a text for a boolean one: `asked_of`), or one its cast changes or refuses.
     fn values(&self, meta: &TableMeta, c: &str, params: &HashMap<String, serde_json::Value>, out: &mut Vec<String>) -> Option<()> {
         use serde_json::Value;
         let (sent, cast) = match self {
@@ -206,7 +206,7 @@ impl Said {
         };
         for v in sent {
             let v = match v {
-                Value::String(s) => s.clone(),
+                Value::String(s) if !boolean(meta, c) => s.clone(),
                 Value::Number(n) if number(meta, c) => n.to_string(),
                 Value::Bool(b) if boolean(meta, c) => b.to_string(),
                 _ => return None,
@@ -259,6 +259,7 @@ pub struct Sought {
 }
 
 /// What a row of the key found is to meet (`meeting`): column by column, as `Asks`.
+#[derive(Clone)]
 pub enum Check { Null(String, bool), Any(String, ArrayRef) }
 
 impl Asked {
@@ -877,7 +878,7 @@ impl Cast {
 }
 
 /// Is column `c` one of text, as it is stored? And of booleans, of whole numbers, of any numbers?
-fn text(meta: &TableMeta, c: &str) -> bool { meta.columns().any(|(n, t)| n == c && t.contains("Utf8")) }
+fn text(meta: &TableMeta, c: &str) -> bool { meta.columns().any(|(n, t)| n == c && matches!(t, "Utf8" | "LargeUtf8" | "Utf8View")) }
 
 fn boolean(meta: &TableMeta, c: &str) -> bool { meta.columns().any(|(n, t)| n == c && t == "Boolean") }
 
@@ -895,7 +896,7 @@ fn compared(meta: &TableMeta, c: &str) -> bool {
 
 /// What `filter` asks of the relation called `from` (`column`): `<key> = <value> [AND …]`, each of `meta`'s key columns once, in the
 /// spellings applications' libraries give it (`"t"."id" = 5`, `(id = 5 AND 1=1)`, `id IN (5)`), or any of a list of values (`id IN (5, 6)`,
-/// `id = ANY($1)`); and of its other columns that they hold no value, or one, or so an equal one (`deleted_at IS NULL`, `version = 3`,
+/// `id = ANY($1)`); and of its other columns that they hold no value, or any, or one it names (`deleted_at IS NULL`, `version = 3`,
 /// `NOT archived`). None: any other condition.
 fn asked_of(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlparser::ast::Expr) -> Option<Asked> {
     use datafusion::sql::sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value};
@@ -1752,7 +1753,7 @@ mod tests {
         assert!(full - empty >= 100_000 * 24, "its keys' slots: {full}");
         assert!(full - empty <= 100_000 * 24 * 3, "not wildly more: {full}");
 
-        let meta = Arc::new(TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]));
+        let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]); entry.key = vec!["b".into()]; Arc::new(entry) };
         let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], Asked { key: vec![vec![Said::Is(b.into())]], rest: vec![], cast: false }).unwrap();
         assert_eq!(p(&"x".repeat(1000)).bytes() - p("").bytes(), 1000, "its key's text");
         assert!(p("").bytes() < 1024, "its table's columns aren't its own");

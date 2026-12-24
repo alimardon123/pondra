@@ -2346,6 +2346,33 @@ mod tests {
         .await;
     }
 
+    /// ADD CHECK asks of the rows already there what a write asks of each new one: in the node's time zone, whatever zone the session
+    /// that adds it is in, in a transaction and out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_added_check_looks_at_old_rows_in_the_time_zone_new_ones_are_checked_in() {
+        async {
+            let (app, marks) = lake_app().await;
+            let run = async |sql: &str| in_session(&app, "in-karachi", sql).await;
+            for sql in ["SET TIME ZONE 'Asia/Karachi'", "CREATE TABLE ev (id BIGINT PRIMARY KEY, tz TIMESTAMPTZ, day DATE)", "INSERT INTO ev VALUES (1, '2024-01-01 22:30:00+00', '2024-01-01')"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")); // (the first of January in UTC, the second there)
+            }
+            for (around, add) in [(None, "ALTER TABLE ev ADD CONSTRAINT utc CHECK (tz::DATE = day)"), (Some("COMMIT"), "ALTER TABLE ev ADD CONSTRAINT utc2 CHECK (tz::DATE = day)")] {
+                if around.is_some() {
+                    run("BEGIN").await.unwrap();
+                }
+                run(add).await.unwrap_or_else(|e| panic!("{add}: {e:#}"));
+                if let Some(end) = around {
+                    run(end).await.unwrap_or_else(|e| panic!("{add}, {end}: {e:#}"));
+                }
+            }
+            run("INSERT INTO ev VALUES (2, '2024-01-01 22:30:00+00', '2024-01-01')").await.unwrap();
+            assert_eq!(crate::codes::of(&run("INSERT INTO ev VALUES (3, '2024-01-01 22:30:00+00', '2024-01-02')").await.unwrap_err()), "23514");
+            assert_eq!(crate::codes::of(&run("ALTER TABLE ev ADD CONSTRAINT there CHECK (tz::DATE = day + 1)").await.unwrap_err()), "23514");
+            marks.abort();
+        }
+        .await;
+    }
+
     /// What a lake keeps doesn't say what time zone its maker's session was in: a table's column types, a view's rows (worked
     /// out in the node's zone, a rollup's of it among them), and the rows a grant's filter shows, whoever reads them. A query
     /// in that session reads its own clock, so none is answered from a view of the node's (invariant 507).
@@ -19538,7 +19565,7 @@ mod tests {
     async fn a_statement_of_one_key_reads_the_table_as_it_is_once_its_lock_is_granted() {
         async {
             let (app, marks) = lake_app_from(1_000_000).await;
-            let (of_one, all) = ("SELECT * FROM t WHERE id = 1 FOR UPDATE", "SELECT * FROM t");
+            let (of_one, all) = ("SELECT * FROM t WHERE id = 1 FOR UPDATE", "SELECT * FROM t ORDER BY id");
             for ((holds, waits, answers, left), kept) in [
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", of_one, "1 10", "1 10"),
                 ("UPDATE t SET v = v + 1 WHERE id = 1", of_one, "1 11", "1 11"),
@@ -19555,6 +19582,10 @@ mod tests {
                 // (and a few keys', one of them held)
                 ("UPDATE t SET v = v + 1 WHERE id = 1", "UPDATE t SET v = v + 5 WHERE id IN (1, 2) AND v IS NOT NULL RETURNING v", "16", "1 16"),
                 ("SELECT 1 FROM t WHERE id = 1 FOR UPDATE", "DELETE FROM t WHERE id IN (0, 1) RETURNING v", "10", ""),
+                // (a row that comes in meanwhile is none of the statement's, nor waited for, as in Postgres)
+                ("INSERT INTO t VALUES (2, 10)", "UPDATE t SET v = v + 5 WHERE id = 2 RETURNING v", "", "1 10\n2 10"),
+                ("INSERT INTO t VALUES (2, 10)", "UPDATE t SET v = v + 5 WHERE id IN (1, 2) RETURNING v", "15", "1 15\n2 10"),
+                ("INSERT INTO t VALUES (2, 10)", "DELETE FROM t WHERE id IN (1, 2) RETURNING v", "10", "2 10"),
                 ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", of_one, "1 10 7", "1 10 7"),
                 ("ALTER TABLE t ADD COLUMN w BIGINT DEFAULT 7", "UPDATE t SET v = v + 5 WHERE id = 1 RETURNING v", "15", "1 15 7"),
             ]
@@ -22366,6 +22397,33 @@ mod tests {
         }
         .await
         .unwrap();
+    }
+
+    /// A branch of some schemas holds no FOREIGN KEY whose parent it leaves behind, as every row that names one would be refused: that
+    /// key is NOT ENFORCED there, and the answer says so. One whose parent it takes, or that is the table's own, stays enforced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_of_some_schemas_enforces_no_key_whose_parent_it_leaves() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE SCHEMA sales", "CREATE TABLE people (id INT PRIMARY KEY)", "CREATE TABLE sales.shops (id INT PRIMARY KEY)",
+                        "CREATE TABLE sales.orders (id INT PRIMARY KEY, who INT CONSTRAINT by_whom REFERENCES people, shop INT CONSTRAINT in_shop REFERENCES sales.shops, of INT CONSTRAINT part_of REFERENCES sales.orders)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (schemas, data, held) in [(vec![], true, vec!["by_whom", "in_shop", "part_of"]), (vec!["sales".to_string()], true, vec!["in_shop", "part_of"]), (vec!["sales".to_string()], false, vec!["in_shop", "part_of"])] {
+                let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
+                let make = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas, data, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let made = crate::branch::make(&branch, make, &crate::rights::Scope::everything()).await.unwrap();
+                let orders = branch.cat.meta(&crate::store::table_key("sales.orders")).await.unwrap().expect("its table");
+                assert_eq!(orders.links().filter(|c| c.enforced).map(|c| c.name.as_str()).collect::<Vec<_>>(), held);
+                let said = (held.len() == 2).then_some("sales.orders's constraint by_whom is NOT ENFORCED in the branch, which doesn't take the table it references");
+                assert_eq!(made["notice"].as_str(), said);
+            }
+            marks.abort();
+        }
+        .await
     }
 
     /// A branch of a lake holding a kept table is refused, naming the table; so is CLONE of one.

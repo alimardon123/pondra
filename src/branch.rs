@@ -351,8 +351,9 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     };
     let attached = crate::ddl::apply(lake, Ddl::Attach { name: name.into(), dir, read_only: false, endpoint: None }, &crate::auth::Principal::node()).await?;
     let mut out = j!({"database": name, "cloned": of.from, "tables": made["tables"], "dir": attached["dir"]});
-    if let Some(n) = gone {
-        out["notice"] = n.into();
+    let notes: Vec<&str> = gone.as_deref().into_iter().chain(made["notice"].as_str()).collect();
+    if !notes.is_empty() {
+        out["notice"] = notes.join("; ").into();
     }
     Ok(out)
 }
@@ -768,7 +769,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         };
         Some(crate::rules::whole::tables_of(&rules)) // (one that won't read fails below)
     }).flatten().collect();
-    let (mut tables, mut tiered, mut marks) = (0, end, BTreeMap::new());
+    let (mut tables, mut tiered, mut marks, mut loose) = (0, end, BTreeMap::new(), vec![]);
     for (k, v) in &snap {
         let (prefix, name) = k.split_once('/').map_or((k.as_str(), ""), |(p, n)| (p, n));
         match prefix {
@@ -789,6 +790,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                         meta.past_from = (!crate::tier::upsert(&meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
                     }
                 }
+                // (a key whose parent's schema isn't taken finds none of its rows here)
+                let apart = crate::links::unheld(&mut meta, |c| c.references.as_ref().is_some_and(|(parent, _)| !wanted(parent)));
+                loose.extend(apart.into_iter().map(|c| format!("{name}'s constraint {c} is NOT ENFORCED in the branch, which doesn't take the table it references")));
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
                 tiered = tiered.min(meta.tiered);
@@ -878,7 +882,11 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     lake.cat.start_after(commit).await;
     lake.cat.commit(puts, &[]).await?;
     load(lake).await?;
-    Ok(j!({"branch": lake.url, "of": m.base, "tables": tables}))
+    let mut out = j!({"branch": lake.url, "of": m.base, "tables": tables});
+    if !loose.is_empty() {
+        out["notice"] = loose.join("; ").into();
+    }
+    Ok(out)
 }
 
 /// A digest of the records that hold what a user defined: those under a kind's prefix (`objects::all_kinds`) or a comment's
