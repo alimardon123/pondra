@@ -17,6 +17,7 @@ use crate::members::Members;
 
 #[cfg(feature = "doors")] mod run;
 #[cfg(feature = "doors")] pub(crate) mod kept;
+#[cfg(feature = "doors")] pub(crate) mod late;
 #[cfg(feature = "doors")] pub use run::{Node, Options};
 #[cfg(feature = "doors")] pub use kept::State;
 #[cfg(feature = "doors")] pub(crate) use run::{request, Held, Ports};
@@ -458,8 +459,10 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     // Followers keep the leader's changes that aren't in the bucket yet (replicated acks);
     // a new leader first commits what they hold from the previous one.
     lake.node.trace("warming");
+    // (a node that starts late has no term to recover for until it claims one: `late::lead` does this, as the claim's first step)
+    let late = lake.cat.late().is_some();
     let recovered = match (leader, &replica) {
-        (true, Some(own)) => {
+        (true, Some(own)) if !late => {
             // (the members are asked with the nodes' key: one that just restarted holds an
             // unsigned call until it has caught up, and it catches up from this leader)
             if crate::calls::node_key(&lake.node).is_none() {
@@ -494,8 +497,8 @@ pub async fn start_app(lake: Arc<crate::store::Lake>, members: Arc<dyn crate::me
     lake.node.trace("followers' changes recovered");
     let lock = Arc::new(crate::lake_lock::LakeLock::of(&lake)); // (the lake's: everything that rewrites table metadata)
     let pace = (s.tier_secs > 0.0).then(|| log::Pace { rows: s.backlog, lock: lock.clone() }); // rows waiting to be tiered
-    if leader && lives {
-        lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them)
+    if leader && lives && !late {
+        lake.cat.keep_records().await?; // (its catalog hooks' records made whole, then kept by every write: a guest's statement reads past them; `late::lead` for a late node)
         lake.node.trace("the catalog's records kept");
     }
     let seq = if leader { Some(log::Sequencer::start(lake.clone(), pace).await?) } else { None };
@@ -1030,13 +1033,13 @@ mod tests {
         crate::terms::step_down(&store, first.n, &before.claims, None).await;
         drop(before); // (the process that led it ended)
         let start = reads();
-        let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap();
-        assert_eq!(again.leader.n, 2, "the next term, claimed");
+        let (again, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, false, after.clone()).await.unwrap();
+        assert_eq!(again.leader().n, 2, "the next term, claimed");
         // (then, beside its claim, where the log of the term before ended: `kv::claimed`, no round trip more)
         assert!(reads() - start > 2, "the term's record and its mark, and `left` beside the claim: {}", reads() - start);
         let start = reads();
-        let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
-        assert_eq!(back.leader.n, 2, "its own term, taken back");
+        let (back, _) = crate::cluster::Cluster::join(&store, "memory://r", addr, false, true, false, false, false, after.clone()).await.unwrap(); // (its lock held here: an exec's restart)
+        assert_eq!(back.leader().n, 2, "its own term, taken back");
         assert!(reads() - start > 2, "and `left` asked: {}", reads() - start);
     }
 
@@ -8292,6 +8295,50 @@ mod tests {
             assert_eq!(run_sql(&app, &node, "SELECT sum(id) AS n FROM t -- after a fold").await.unwrap(), "220573506", "the rows before the fold and after it");
             assert_eq!(run_sql(&app, &node, "SELECT count(*) AS n FROM t a JOIN t b ON a.id = b.id -- after a fold").await.unwrap(), "21004", "a self join by column after a fold");
         }
+        .await
+    }
+
+    /// The `v` values of one of a table's files, read on its own in one partition: nulls as None, in the file's order.
+    async fn values_of(lake: &crate::store::Lake, meta: &crate::store::TableMeta, f: &crate::store::DataFile) -> Vec<Option<i64>> {
+        use datafusion::arrow::array::{Array, Int64Array};
+        let (ctx, schema) = (lake.session_with(1), meta.schema().unwrap());
+        let batches = crate::query::files_once(lake, &ctx, &[f], meta, &schema).await.unwrap().collect().await.unwrap();
+        batches.iter().flat_map(|b| {
+            let v = b.column_by_name("v").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+            (0..v.len()).map(|i| v.is_valid(i).then(|| v.value(i))).collect::<Vec<_>>()
+        }).collect()
+    }
+
+    /// A bulk write into a table clustered by `v` writes each file in `v`'s order, nulls last, whichever statement wrote it:
+    /// CREATE TABLE … AS, INSERT … SELECT and a partitioned table's rows (`write_streams_as`).
+    /// The rows out are the rows in: the same count and sums as the source. Shuffled input (`(value * 7919) % 365`) is written
+    /// as it comes without the sort, so each file's `v` runs through the whole range.
+    #[tokio::test]
+    async fn a_bulk_writes_files_are_in_the_clusters_order() {
+        crate::ext::scope(true, async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = "SELECT value AS id, CASE WHEN value % 50 = 0 THEN NULL ELSE (value * 7919) % 365 END AS v FROM range(0, 300000)";
+            run_sql(&app, &node, &format!("CREATE TABLE src AS {rows}")).await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ct WITH (cluster_by = 'v') AS SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE ins (id BIGINT, v BIGINT) WITH (cluster_by = 'v')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO ins SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE pt (id BIGINT, v BIGINT) WITH (cluster_by = 'v', partition_by = 'bucket(4, id)')").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO pt SELECT id, v FROM src").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE pct WITH (cluster_by = 'v', partition_by = 'bucket(4, id)') AS SELECT id, v FROM src").await.unwrap();
+            let want = run_sql(&app, &node, "SELECT count(*), sum(id), sum(v), count(v) FROM src").await.unwrap();
+            for name in ["ct", "ins", "pt", "pct"] {
+                assert_eq!(run_sql(&app, &node, &format!("SELECT count(*), sum(id), sum(v), count(v) FROM {name}")).await.unwrap(), want, "{name}: the rows in are the rows out");
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().expect("its entry");
+                assert!(!meta.files.is_empty(), "{name} has files");
+                for f in &meta.files {
+                    let v = values_of(&app.lake, &meta, f).await;
+                    assert!(v.windows(2).all(|w| (w[0].is_none(), w[0].unwrap_or(0)) <= (w[1].is_none(), w[1].unwrap_or(0))), "{name}: a file's v is in order, nulls last");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        })
         .await
     }
 
