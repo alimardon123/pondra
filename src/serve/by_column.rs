@@ -203,7 +203,7 @@ const LONGEST: u32 = 64;
 
 impl Rest {
     /// Is this asking one of those? It is counted then.
-    pub(super) fn asleep(&self) -> bool { self.left.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() }
+    pub(super) fn asleep(&self) -> bool { self.left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() }
 
     pub(super) fn sleep(&self) {
         let next = (self.last.load(Relaxed) * 2).clamp(1, LONGEST);

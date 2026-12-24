@@ -5,7 +5,7 @@
 ## Context
 
 After a row by its key and a parent's rows, the third thing an application asks a table is a row beside its parents': an order with its customer's name, `SELECT o.*, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 77`.
-An object mapper writes one for each page it draws. It was planned as any join is: MEASURED_BEFORE ms, nearly all of it planning, where Postgres takes 0.09 and our own two lookups 0.1 each.
+An object mapper writes one for each page it draws. It was planned as any join is: 4.4 ms, nearly all of it planning, where Postgres takes 0.09 and our own two lookups 0.1 each.
 
 ## Decision
 
@@ -30,6 +30,21 @@ a transaction that wrote one of the tables or repeats its snapshot.
 
 ## Consequences
 
-MEASURED_TABLE
+- One client on a 4-core machine, pgbench, 50,000 orders and 5,000 customers in files, ms a statement (two programs up at once, asked in turns; the second
+  measures up to 5% slower for the same work):
+
+  | Statement, prepared | Before | After |
+  |---|---|---|
+  | `o JOIN cu … WHERE o.id = :k` | 4.42 | 0.47 |
+  | `SELECT o.*, cu.name … LEFT JOIN … WHERE o.id = :k` | 4.60 | 0.61 |
+  | the customer and its region, two joins | 5.44 | 0.53 |
+  | a customer's last ten orders with its name | 5.39 | 0.56 |
+  | twenty orders by key, each with its customer | 5.14 | 0.64 |
+  | a condition on the customer (planned) | 4.65 | 4.47 |
+  | a sum by the customer's region (planned) | 5.58 | 5.60 |
+  | a third of the orders, sorted, five of them (given up, then planned) | 4.98 | 5.09 |
+  | one customer by key | 0.10 | 0.10 |
+
+- What is left over a key lookup's 0.1 ms is the statement's way through the front, which a key lookup skips (phase 0): it can move there later.
 
 - Tests: `a_join_by_key_answers_what_the_plan_answers`, `a_join_by_key_takes_what_it_can_answer`, `a_join_by_key_reads_its_tables_as_of_one_commit`, `tests/forms/join_by_key.slt` (Postgres 16's answers).

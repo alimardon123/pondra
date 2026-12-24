@@ -352,7 +352,7 @@ impl Ledger {
     /// Sets what the caches are counted as holding (`cached`) to `to` of it, and the root's by as much, so the root's is
     /// every node's together.
     fn cached_to(&self, to: impl Fn(usize) -> usize) {
-        let was = self.cached.fetch_update(Relaxed, Relaxed, |held| Some(to(held))).unwrap_or_else(|held| held);
+        let was = self.cached.try_update(Relaxed, Relaxed, |held| Some(to(held))).unwrap_or_else(|held| held);
         self.root.moved(&self.root.cached, was, to(was));
     }
 

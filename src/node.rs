@@ -3388,8 +3388,8 @@ mod tests {
             assert!(answered(&node.scope, vec![]).await, "a log within what is kept: the point again");
             // (a join by key reads its joined table as the statement reads it: a row filter, a grant it lacks, or a transaction that
             // wrote or repeats its snapshot is the plan's too)
-            run_sql(&app, &node, "CREATE TABLE jc (id BIGINT PRIMARY KEY, name VARCHAR)").await.unwrap();
-            run_sql(&app, &node, "INSERT INTO jc VALUES (77, 'seventy-seven'), (5, 'five')").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE jc (id BIGINT PRIMARY KEY, name VARCHAR, region BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO jc VALUES (77, 'seventy-seven', 1), (5, 'five', 1)").await.unwrap();
             let joined = "SELECT o.id, jc.name AS cn FROM o JOIN jc ON jc.id = o.customer WHERE o.customer = 77 ORDER BY o.id";
             let asked_join = |scope: &Scope| {
                 let (lake, scope) = (app.lake.clone(), scope.clone());
@@ -3403,8 +3403,18 @@ mod tests {
             assert!(!asked_join(&jc_filtered).await, "a row filter on the joined table: the plan");
             let jc_not_granted = Scope::granted(std::sync::Arc::new(Access::granted(vec![Grant { privilege: Privilege::Select, on: On::Table("o".into()), columns: vec![], rows: None }])));
             assert!(!asked_join(&jc_not_granted).await, "a joined table not granted: the plan");
+            // (a column a later join is by is read too, though the answer doesn't show it: the plan refuses who may not read it)
+            run_sql(&app, &node, "CREATE TABLE jr (id BIGINT PRIMARY KEY, name VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO jr VALUES (1, 'north')").await.unwrap();
+            let chain = "SELECT o.id, jr.name AS rn FROM o JOIN jc ON jc.id = o.customer JOIN jr ON jr.id = jc.region WHERE o.customer = 77 ORDER BY o.id";
+            for (columns, granted) in [(["id", "region"], true), (["id", "name"], false)] {
+                let select = |t: &str, columns: Vec<String>| Grant { privilege: Privilege::Select, on: On::Table(t.into()), columns, rows: None };
+                let scope = Scope::granted(std::sync::Arc::new(Access::granted(vec![select("o", vec![]), select("jr", vec![]), select("jc", columns.map(String::from).to_vec())])));
+                assert_eq!(crate::statement::unplanned(&app.lake, chain, &[], &scope).await.unwrap().is_some(), granted, "a reader of jc's {columns:?}: by the join");
+                assert_eq!(app.query(chain, Some("0"), &scope).await.is_ok(), granted, "a reader of jc's {columns:?}: planned");
+            }
             in_session(&app, "jw", "BEGIN").await.unwrap();
-            in_session(&app, "jw", "INSERT INTO jc VALUES (78, 'x')").await.unwrap();
+            in_session(&app, "jw", "INSERT INTO jc VALUES (78, 'x', 1)").await.unwrap();
             let wrote = crate::temp::SESSION.scope(inside("jw"), crate::statement::unplanned(&app.lake, joined, &[], &node.scope)).await.unwrap();
             assert!(wrote.is_none(), "a transaction that wrote the joined table: the plan");
             in_session(&app, "jw", "ROLLBACK").await.unwrap();

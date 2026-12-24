@@ -60,3 +60,37 @@ SELECT k, sum(v) FROM 'sums/*/*.csv' GROUP BY GROUPING SETS ((k), ()) ORDER BY k
 2 3
 3 4
 NULL 10
+
+# (each row is grouped once, by all the keys, and those groups by each set: invariant 579)
+statement ok
+CREATE TABLE sales AS SELECT CASE WHEN v % 7 = 0 THEN NULL ELSE v % 5 END AS a, 'key ' || v % 11 AS b, v * 7919 % 9001 AS c, CASE WHEN v % 13 = 0 THEN NULL ELSE v * 31 % 1000 END AS x,
+  CAST(v * 37 % 1001 AS DECIMAL(12, 2)) / 4 AS m FROM generate_series(1, 50000) s(v)
+
+query II
+WITH r AS (SELECT a, b, GROUPING(a) + 2 * GROUPING(b) AS g, count(*) AS n, sum(x) AS s, avg(m) AS v, min(b) AS l, sum(x) FILTER (WHERE c % 2 = 0) AS e FROM sales GROUP BY CUBE (a, b)),
+  u AS (SELECT a, b, 0 AS g, count(*) AS n, sum(x) AS s, avg(m) AS v, min(b) AS l, sum(x) FILTER (WHERE c % 2 = 0) AS e FROM sales GROUP BY a, b
+    UNION ALL SELECT NULL, b, 1, count(*), sum(x), avg(m), min(b), sum(x) FILTER (WHERE c % 2 = 0) FROM sales GROUP BY b
+    UNION ALL SELECT a, NULL, 2, count(*), sum(x), avg(m), min(b), sum(x) FILTER (WHERE c % 2 = 0) FROM sales GROUP BY a
+    UNION ALL SELECT NULL, NULL, 3, count(*), sum(x), avg(m), min(b), sum(x) FILTER (WHERE c % 2 = 0) FROM sales)
+SELECT (SELECT count(*) FROM r), (SELECT count(*) FROM (SELECT * FROM r EXCEPT ALL SELECT * FROM u) d)
+----
+84 0
+
+query IIIII
+SELECT count(*), sum(n), sum(s), max(s), count(DISTINCT g) FROM (SELECT c, a, GROUPING(c, a) AS g, count(*) AS n, sum(x) AS s FROM sales GROUP BY ROLLUP (c, a)) r
+----
+55433 150000 69165771 23055257 3
+
+query RIIR rowsort
+SELECT a, GROUPING(a), count(*), sum(m) FROM sales WHERE x < 20 GROUP BY ROLLUP (a)
+----
+0 0 157 20128.5
+1 0 158 20000
+2 0 157 18508.75
+3 0 158 19859
+4 0 161 20588.25
+NULL 0 132 16793
+NULL 1 923 115877.5
+
+statement ok
+DROP TABLE sales
