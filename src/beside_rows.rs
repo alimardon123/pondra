@@ -71,7 +71,7 @@ fn of_rows(items: Vec<SelectItem>) -> Query {
 }
 
 /// `keys`, each an item of `items` by its name, its place or its expression, as what `outer` has for that item. None where one is
-/// no item, or an `unnest` with no name: a struct's is as many columns as it has fields.
+/// no item, or behind an `unnest` with no name: a struct's is as many columns as it has fields.
 fn said_above<'a>(items: &[SelectItem], outer: &[SelectItem], keys: impl Iterator<Item = &'a mut Expr>) -> Option<()> {
     for key in keys {
         let named = |i: &SelectItem| matches!((&*key, i), (Expr::Identifier(n), SelectItem::ExprWithAlias { alias, .. }) if ident(n) == ident(alias));
@@ -83,7 +83,7 @@ fn said_above<'a>(items: &[SelectItem], outer: &[SelectItem], keys: impl Iterato
         // (`outer` has an item for each up to the first of those)
         match outer.get(at).filter(|_| !outer[..at].iter().any(|i| matches!(i, SelectItem::Wildcard(_))))? {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => *key = e.clone(),
-            _ => return None,
+            _ => *key = Expr::value(Value::Number((at + 1).to_string(), false)), // (that `unnest`, by its place)
         }
     }
     Some(())
@@ -106,7 +106,8 @@ fn split(q: &mut Query) -> bool {
             Some(_) => None,
             None => Some(()),
         };
-        if said_above(&s.projection, &outer, keys.iter_mut()).and(sorted).is_none() {
+        // (a place in a DISTINCT ON would be read as a number)
+        if said_above(&s.projection, &outer, keys.iter_mut()).and(sorted).is_none() || keys.iter().any(|k| matches!(k, Expr::Value(_))) {
             return false; // (refused, as it was)
         }
         q.order_by = None;
@@ -294,6 +295,10 @@ mod tests {
                 "SELECT a, __pondra_beside_1 AS t FROM (SELECT unnest(l) AS a, t AS __pondra_beside_1 FROM h) AS __pondra_beside UNION ALL SELECT 1, 'x' ORDER BY 1",
             ),
             (
+                "SELECT DISTINCT ON (x) x, unnest(l) FROM h ORDER BY x, unnest(l) DESC",
+                "SELECT DISTINCT ON (x) x, * EXCLUDE (x) FROM (SELECT x, unnest(l) FROM h) AS __pondra_beside ORDER BY x, 2 DESC",
+            ),
+            (
                 "SELECT DISTINCT ON (x::INT) x::INT, unnest(l) AS n FROM h ORDER BY 1 DESC, n LIMIT 3",
                 "SELECT DISTINCT ON (__pondra_beside_0) __pondra_beside_0 AS x, n FROM (SELECT x::INT AS __pondra_beside_0, unnest(l) AS n FROM h) AS __pondra_beside ORDER BY __pondra_beside_0 DESC, n LIMIT 3",
             ),
@@ -309,6 +314,7 @@ mod tests {
             // (a key that is no item, or behind an `unnest` with no name: refused as before)
             "SELECT DISTINCT ON (g) unnest(l) FROM h ORDER BY g",
             "SELECT DISTINCT ON (g) unnest(s), g FROM h",
+            "SELECT DISTINCT ON (unnest(l)) unnest(l) FROM h",
             "SELECT *, upper(t) AS t, unnest(l), x, h.* FROM h", // (two places for a `*`: refused as before)
         ] {
             assert_eq!(said(sql), crate::parsed::once(sql).unwrap()[0].to_string(), "{sql}");

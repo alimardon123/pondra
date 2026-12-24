@@ -171,3 +171,19 @@ SELECT a, n FROM (SELECT DISTINCT ON (a) a, unnest(l) AS n FROM don ORDER BY a, 
 
 statement ok
 DROP TABLE don
+
+# The same, sorted by the unnest's place.
+statement ok
+CREATE TABLE don (a INT, x DOUBLE PRECISION, l INT[])
+
+statement ok
+INSERT INTO don VALUES (1, 1.6, '{1,2}'), (1, 0.4, '{5}'), (2, 2.5, '{7,3}'), (3, NULL, '{}')
+
+query III
+SELECT DISTINCT ON (a) a, unnest(l), x::int FROM don ORDER BY a DESC, 2
+----
+2 3 2
+1 1 2
+
+statement ok
+DROP TABLE don
