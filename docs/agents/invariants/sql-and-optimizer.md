@@ -401,6 +401,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 589. **A join by a range gives the nested loop's rows** (`range_join.rs`). Where a nested loop's condition holds a comparison between
    the sides over numbers, moments or booleans, the held side is sorted by it and each row of the other side looks its rows up;
    what else the condition says is asked of the pairs left. The values are compared as `packed_sort::places` tells them (-0.0 is
-   0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 16
+   0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt

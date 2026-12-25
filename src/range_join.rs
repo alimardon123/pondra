@@ -17,6 +17,7 @@ use crate::order_keys::zeroed;
 use crate::packed_sort::places;
 use crate::undecided::may_fail;
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::kernels::cmp::lt_eq;
 use datafusion::arrow::compute::{and, concat_batches, filter, filter_record_batch, not, prep_null_mask_filter, take};
 use datafusion::arrow::datatypes::{Decimal128Type, SchemaRef};
@@ -262,36 +263,38 @@ impl std::fmt::Debug for Held {
 }
 
 impl Held {
-    /// `rows` in the order `by` asks for. None where a value takes more than 64 bits.
-    fn new(by: &By, rows: RecordBatch, partitions: usize, memory: MemoryReservation) -> Result<Option<Held>> {
+    /// `rows` in the order `by` asks for. None where a value takes more than 64 bits. A statement told to stop stops between its
+    /// parts, each a sort at most.
+    async fn new(by: &By, rows: RecordBatch, partitions: usize, memory: MemoryReservation) -> Result<Option<Held>> {
         let n = rows.num_rows();
-        // (its order, both values, and the places with a fifteenth more)
-        memory.try_grow(n * 30)?;
-        let told = |c: &Compared| -> Result<Option<(Vec<u64>, ArrayRef)>> {
+        memory.try_grow(n * 40)?; // (at most: the first value, the order and the places, and the second value's sort, 24 bytes a row)
+        let told = |c: &Compared| -> Result<Option<(Vec<u64>, Option<NullBuffer>)>> {
             let values = zeroed(&c.held.evaluate(&rows)?.into_array(n)?);
             let mut at = Vec::with_capacity(n);
-            Ok(places(values.data_type()).is_some_and(|tell| tell(&values, &mut at)).then_some((at, values)))
+            Ok(places(values.data_type()).is_some_and(|tell| tell(&values, &mut at)).then(|| (at, values.logical_nulls())))
         };
         let Some((first, a)) = told(&by.first[0])? else { return Ok(None) };
         let second = by.second.as_ref().map(told).transpose()?;
         let Some(second) = second.map_or(Some(None), |s| s.map(Some)) else { return Ok(None) };
-        let nulls = (a.logical_nulls(), second.as_ref().and_then(|(_, b)| b.logical_nulls()));
-        let valid = |i: usize| nulls.0.as_ref().is_none_or(|n| n.is_valid(i)) && nulls.1.as_ref().is_none_or(|n| n.is_valid(i));
-        let sorted = |of: &[u64], all: &mut dyn Iterator<Item = u32>| {
-            let mut all: Vec<(u64, u32)> = all.map(|i| (of[i as usize], i)).collect();
-            all.sort_unstable();
-            all
-        };
-        let all = sorted(&first, &mut (0..n as u32).filter(|&i| valid(i as usize)));
+        let nulls = NullBuffer::union(a.as_ref(), second.as_ref().and_then(|(_, b)| b.as_ref()));
+        tokio::task::yield_now().await;
+        let mut all: Vec<(u64, u32)> = first.iter().copied().zip(0..).filter(|&(_, i)| nulls.as_ref().is_none_or(|n| n.is_valid(i as usize))).collect();
+        drop(first);
+        all.sort_unstable();
+        tokio::task::yield_now().await;
         let (first, order): (Vec<u64>, Vec<u32>) = all.into_iter().unzip();
         let (mut values, mut tops) = (vec![], vec![]);
         let mut level = vec![1; order.len()];
         if let (Some(c), Some((at, _))) = (&by.second, second) {
-            let at: Vec<u64> = order.iter().map(|&i| at[i as usize]).collect();
-            for (place, (v, row)) in sorted(&at, &mut (0..at.len() as u32)).into_iter().enumerate() {
-                values.push(v);
-                level[row as usize] = if c.first() { at.len() - place } else { place + 1 } as u32;
+            let mut all: Vec<(u64, u32)> = order.iter().map(|&i| at[i as usize]).zip(0..).collect();
+            drop(at);
+            all.sort_unstable();
+            tokio::task::yield_now().await;
+            for (place, &(_, row)) in all.iter().enumerate() {
+                level[row as usize] = if c.first() { all.len() - place } else { place + 1 } as u32;
             }
+            values = all.into_iter().map(|(v, _)| v).collect();
+            values.shrink_to_fit(); // (made in the sorted pairs' own room, which is twice its own)
         }
         if by.second.is_some() || by.wanted() == Wanted::Once {
             while !level.is_empty() {
@@ -301,6 +304,7 @@ impl Held {
             }
         }
         let met = if by.kind.held() { vec![false; n] } else { vec![] };
+        memory.try_resize(n * 26)?; // (what stays: both values, the order, the places with a fifteenth more, and who is met)
         Ok(Some(Held { rows, order, first, second: values, tops, done: Mutex::new((partitions, met)), _memory: memory }))
     }
 
@@ -665,7 +669,7 @@ async fn way(plain: Arc<dyn ExecutionPlan>, by: Arc<By>, ctx: Arc<TaskContext>) 
     let side = nested_rows::read(plain.children()[0], &ctx).await?;
     if let Some(rows) = side.rows().filter(|rows| rows.num_rows() >= FEW) {
         let memory = MemoryConsumer::new("RangeJoinExec").register(ctx.memory_pool());
-        match Held::new(&by, rows, plain.output_partitioning().partition_count(), memory) {
+        match Held::new(&by, rows, plain.output_partitioning().partition_count(), memory).await {
             Ok(Some(held)) => return Ok(Way::Sorted(Arc::new(held), Arc::new(side))),
             Err(e) if !matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) => return Err(e),
             _ => {}
