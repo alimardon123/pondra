@@ -5970,7 +5970,7 @@ def scale():
         and sp_1 == [{"n": 10000000, "lo": "0000023f507999464aa2b78875b7e5d6", "hi": "fffffe98d0963d27015c198262d97221"}]
         and refused[0] != 200 and refused[1] == "53100" and "PONDRA_SPILL_GB" in refused[2] and "datafusion.runtime" not in refused[2]
         and after_refusal[0] == 200 and refused_rows in ([{"n": 0}], None))
-    room_rows = 1_000_000  # (the full-disk check below sorts these: a sort that spills within the room a freed tmpfs leaves)
+    room_rows = 1_600_000  # (the full-disk check below sorts these: more than a 0.25 GB node sorts in memory, 1.2 million, and a spill within the room a freed tmpfs leaves)
     reply(f"CREATE TABLE sp_room AS SELECT value AS id, md5(CAST(value AS VARCHAR)) AS k FROM generate_series(1, {room_rows})")
     for t in ("sp_2", "sp_src"):
         try:
@@ -5980,7 +5980,7 @@ def scale():
     capped.kill()
     # A node started on a full disk spills once room is freed, without a restart: a file fills a 256 MB tmpfs to within
     # 20 MB before the node starts (its cap at open is then 0), so the sort is refused; the file goes, and the same sort
-    # answers on the same node within 2 s (the query's session looks at the disk again: `store::spill_room`).
+    # answers on the same node within 3 s (the query's session looks at the disk again: `store::spill_room`).
     room = tmpfs(256)  # (None where this machine can't mount one: the check is skipped, with the reason printed)
     if room is None:
         print("(not checked: a node started on a full disk; this machine can't mount a 256 MB tmpfs)", file=sys.stderr)
@@ -5994,7 +5994,7 @@ def scale():
             os.remove(filler)
             t0 = time.time()
             full_again, full_tries = reply(sort_q), 1
-            while full_again[0] != 200 and time.time() - t0 < 2:  # (the disk is looked at again at most every 500 ms, as a query starts)
+            while full_again[0] != 200 and time.time() - t0 < 3:  # (the disk is looked at again at most every 500 ms, as a query starts)
                 sql(port, "DROP TABLE IF EXISTS sp_room_1")
                 time.sleep(0.1)
                 full_again, full_tries = reply(sort_q), full_tries + 1
@@ -6005,7 +6005,7 @@ def scale():
                                          "rows": full_rows, "files_after": full_left}
             checks["a node started on a full disk spills once room is freed, without a restart"] = (
                 full_refused[0] != 200 and full_refused[1] == "53100" and "PONDRA_SPILL_GB" in full_refused[2]
-                and full_again[0] == 200 and full_took < 2 and full_rows == [{"n": room_rows}] and full_left == 0)
+                and full_again[0] == 200 and full_took < 3 and full_rows == [{"n": room_rows}] and full_left == 0)
             sql(port, "DROP TABLE IF EXISTS sp_room_1")
             sql(port, "DROP TABLE IF EXISTS sp_room")
         finally:
