@@ -15158,12 +15158,12 @@ mod tests {
         async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            for sql in [r#"CREATE TABLE k ("Id" BIGINT PRIMARY KEY, v BIGINT) WITH (publish = 'delta')"#, "INSERT INTO k VALUES (1, 1), (2, 2)", "INSERT INTO k VALUES (1, 10)"] {
+            for sql in [r#"CREATE TABLE k ("Id" BIGINT PRIMARY KEY, v BIGINT) WITH (publish = 'delta')"#, "INSERT INTO k VALUES (1, 1), (2, 2)", r#"UPDATE k SET v = 10 WHERE "Id" = 1"#] {
                 node_write(&app, &node, sql, None).await.unwrap();
                 app.tier_all(0).await.unwrap();
             }
             let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("k")).await.unwrap().unwrap();
-            assert!(meta.files.iter().any(|f| !f.deletes.is_empty()), "the older file's row 1 is marked: {:?}", meta.files);
+            assert!(meta.files.iter().any(|f| !f.deletes.is_empty()), "the older file's row 1 is marked");
         }
         .await
     }

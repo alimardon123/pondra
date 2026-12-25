@@ -1415,7 +1415,7 @@ pub fn show(sql: &str) -> Option<String> {
     if crate::text::head(sql) != "show" {
         return None;
     }
-    if sql.trim().trim_end_matches(';').split_whitespace().skip(1).map(str::to_lowercase).eq([DIALECT]) {
+    if sql.trim().trim_end_matches(';').split_whitespace().skip(1).eq([DIALECT]) {
         return Some(format!("SELECT '{}' AS \"{DIALECT}\"", language()));
     }
     static SHOW: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)^\s*show\s+([a-z_][a-z0-9_]*)\s*;?\s*$").expect("a regex"));
