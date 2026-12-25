@@ -7,7 +7,7 @@ use datafusion::sql::sqlparser::ast::{self, Cte, JoinOperator, OrderBy, OrderByE
 /// isn't known here).
 pub(crate) type Col = (String, String);
 
-/// A walk's scopes: the CTEs in scope, innermost last, and what each select around this place shows, innermost last.
+/// What is in scope at the walk's place.
 pub(crate) struct State<S> {
     /// The CTEs in scope, innermost last.
     pub(crate) ctes: Vec<(String, Option<Vec<Col>>)>,
@@ -36,21 +36,19 @@ pub(crate) trait Scopes: crate::friendly::Names + Sized {
     fn cte(&mut self, alias: &TableAlias, cols: Option<Vec<Col>>);
     /// Notes that the walk wrote something.
     fn changed(&mut self);
-    /// Runs `walk` for one query: what it leaves in the walk's state, the walk keeps or drops.
+    /// Runs `walk`, one query's: what its user keeps for a query, it puts back here.
     fn within<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> T { walk(self) }
-    /// Called on each factor of a FROM before it is walked.
-    fn before(&mut self, _: &mut TableFactor) {}
+    /// Sees each item of a FROM before it is walked.
+    fn enter(&mut self, _: &mut TableFactor) {}
 
-
-    /// Every bare name in `node` that a join of a FROM in scope shares, written as its column; a subquery as a query of its
-    /// own (`query`).
+    /// Every name in `node`, as the walk's user reads it (`Names`), which walks a subquery as a query of its own (`query`).
     fn reads<N: ast::VisitMut>(&mut self, node: &mut N) {
         if crate::friendly::read_names(node, self) {
             self.changed();
         }
     }
 
-    /// Rewrites a query, and gives its columns (`names`).
+    /// Walks a query, and gives its columns.
     fn query(&mut self, q: &mut Query) -> Option<Vec<Col>> { self.query_of(q, None) }
 
     /// `query`; `itself`: the name a recursive CTE's own query reads it by.
@@ -121,7 +119,7 @@ pub(crate) trait Scopes: crate::friendly::Names + Sized {
     /// What one item of a FROM shows: a subquery's rows and a nested join's, and each other factor by `table`. `before` is what
     /// the items before it show, which a LATERAL reads.
     fn factor(&mut self, f: &mut TableFactor, before: &[Self::Shown]) -> Vec<Self::Shown> {
-        self.before(f);
+        self.enter(f);
         match f {
             TableFactor::Derived { lateral, subquery, alias, .. } => {
                 if *lateral {

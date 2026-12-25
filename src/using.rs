@@ -717,7 +717,7 @@ impl Scopes for Rewrite<'_> {
         out
     }
 
-    fn before(&mut self, f: &mut TableFactor) {
+    fn enter(&mut self, f: &mut TableFactor) {
         // (a join by names under a name of its own shows the one column alone, `j.k`: a subquery's `*`)
         if let TableFactor::NestedJoin { table_with_joins, alias: alias @ Some(_) } = f {
             if shares(table_with_joins) {
