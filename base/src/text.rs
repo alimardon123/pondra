@@ -586,7 +586,7 @@ const BESIDE: [&str; 4] = ["_ord", "_reset", "_dead_at", "_dead_in"];
 /// Refused where a table (`keyed`: one with a key) can't have a column of this name.
 pub fn column_free(column: &str, keyed: bool) -> Result<()> {
     ensure!(!NAMES.contains(&column) && column != "_old_version", crate::codes::coded("42701", format!("{} are system columns: every table has them (`SELECT _row_id, * FROM t`)", NAMES.join(", "))));
-    ensure!(!keyed || !BESIDE.contains(&column), crate::codes::coded("42701", format!("a table with a key can't have a column named {column}, which its reads use for themselves: name it something else")));
+    ensure!(!keyed || !BESIDE.contains(&column), crate::codes::coded("42P16", format!("a table with a key can't have a column named {column}, which its reads use for themselves: name it something else")));
     Ok(())
 }
 /// Iceberg v3's row lineage: a row's `_row_id` (as Pondra's own is named) and the sequence number of the commit that last

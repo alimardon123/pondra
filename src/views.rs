@@ -2540,7 +2540,7 @@ pub async fn can_follow(lake: &Lake, table: &str) -> Result<()> {
     let at = lake.cat.version(); // (before anything the answer is made from)
     let mut read = vec![table.to_string()];
     let (not, reworked) = follows(lake, table, true, true, &mut read).await?;
-    ensure!(not.is_empty(), coded("0A000", format!("{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "))));
+    ensure!(not.is_empty(), coded("2BP01", format!("{table}'s rows can't change while these follow it: {}. Drop them first, or change a copy of the table", not.join("; "))));
     marked(lake, &reworked).await?;
     if let Some(k) = kept {
         // (a view marked just now wrote its entry after `at`: the next answer is kept)
