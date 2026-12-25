@@ -21,10 +21,10 @@ time:
    ADR-081's reasons: every engine reads it, so a copy of the lake in a bucket (`BACKUP`) is still read by all of them. What the lake
    writes itself stays ZSTD.
 2. **A lake in a folder or a bucket packs every chunk in its own codec**, as ADR-078 says.
-3. **A load of fewer cuts than cores shares the cores left over**: each cut's chunks are packed, and its row groups read back, on that
-   many threads (`copy_one`'s `lanes`). The files are the same ones, not more and smaller, which a merge would write again. A load with
-   a cut a core runs as before, and holds no more. The chunks packed ahead are held until they are written, and counted: at most the
-   source's bytes once more.
+3. **A load of fewer cuts than cores shares them all**: each chunk of each cut is packed, and each row group read back, on whichever
+   core is free (`on_a_core`). The files are the same ones, not more and smaller, which a merge would write again. A load with a cut a
+   core runs as before, and holds no more. The chunks packed ahead are held until they are written, and counted: at most the source's
+   bytes once more.
 4. **The system columns of a kept file aren't read back**: the copy wrote them itself.
 
 ## What it takes

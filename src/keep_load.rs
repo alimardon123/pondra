@@ -31,6 +31,7 @@ use object_store_df::path::Path;
 use object_store_df::{ObjectMeta, ObjectStore, ObjectStoreExt as _};
 use std::ops::Range;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 /// Where a kept load's file is listed and read: for whoever asks, each file theirs to read (`ext::Asking`, the engine's).
 pub trait Source: Sync {
@@ -122,8 +123,8 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
     }).collect();
     // Then each cut is copied, `at_once` at a time, in order; fewer cuts than that share the cores left over (`copy_one`).
     let folder = meta.folder(table).to_string();
-    let lanes = at_once / jobs.len().clamp(1, at_once);
-    let files = futures::stream::iter(jobs.into_iter().zip(sys)).map(|(cut, sys)| copy_one(target, &folder, schema.clone(), cut, sys, lanes)).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
+    let cores = (jobs.len() < at_once.min(crate::env::cores())).then(|| Semaphore::new(at_once));
+    let files = futures::stream::iter(jobs.into_iter().zip(sys)).map(|(cut, sys)| copy_one(target, &folder, schema.clone(), cut, sys, cores.as_ref())).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
     let columns = meta.live().map(|(s, _, t)| Ok((s.to_string(), answer::dtype(t)?.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(Ok(Files::of(table, job, began, Written { columns, files, checked: crate::write::Checked::against(meta), of: Some(meta.itself(table)) })))
 }
@@ -165,9 +166,15 @@ struct Job {
     cut: Cut,
 }
 
-/// One cut read by range (never the whole file), its chunks packed and read back on `lanes` threads, and put as one of the table's
-/// files in `folder`.
-async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sys: Sys, lanes: usize) -> Result<DataFile> {
+/// `work` on a thread of its own, once one of `cores` is free: what a load's few cuts share.
+async fn on_a_core<T: Send + 'static>(cores: &Semaphore, work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let _core = cores.acquire().await?;
+    tier::blocking(work).await
+}
+
+/// One cut read by range (never the whole file), copied, read back, and put as one of the table's files in `folder`. With `cores`,
+/// its chunks are packed and its row groups read back each on any of them; else all on one thread, each chunk packed as it is written.
+async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sys: Sys, cores: Option<&Semaphore>) -> Result<DataFile> {
     let Job { store, location, md, cut } = job;
     // (its piece and the file kept of it, reserved while they are held, so the pool counts them as it admits other work:
     // 11-03 audit M11)
@@ -175,21 +182,20 @@ async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sy
     held.grow(2 * (cut.bytes.end - cut.bytes.start) as usize);
     let piece = store.get_range(&location, cut.bytes.clone()).await?;
     let (typed, packing) = (crate::format::typed(target).await?, Packing::of(target));
-    // (packed ahead on the cores no other cut takes, held until they are written; a load with a cut a core packs each as it writes it)
-    let packed = match lanes {
-        1 => None,
-        _ => {
-            held.grow((cut.bytes.end - cut.bytes.start) as usize);
-            let (reader, chunks) = (cut.reader(piece.clone()), cut.chunks(&md));
-            let packs = futures::stream::iter(chunks).map(|at| {
+    let packed = match cores {
+        None => None,
+        Some(cores) => {
+            held.grow((cut.bytes.end - cut.bytes.start) as usize); // (the chunks packed ahead, until they are written)
+            let reader = cut.reader(piece.clone());
+            let packs = cut.chunks(&md).into_iter().map(|at| {
                 let (md, reader) = (md.clone(), reader.clone());
-                tier::blocking(move || keep_parquet::pack(&md, at, &reader, packing))
+                on_a_core(cores, move || keep_parquet::pack(&md, at, &reader, packing))
             });
-            Some(packs.buffered(lanes).try_collect::<Vec<_>>().await?)
+            Some(futures::future::try_join_all(packs).await?)
         }
     };
     let kept = tier::blocking(move || keep_parquet::copy(&md, &schema, &cut, piece, Some(sys), packing, packed)).await?;
-    let (bytes, file) = entry(kept, typed, lanes).await?;
+    let (bytes, file) = entry(kept, typed, cores).await?;
     let path = format!("data/{folder}/{}.parquet", uuid::Uuid::new_v4());
     target.put(&path, bytes).await?;
     Ok(DataFile { path, ..file })
@@ -200,19 +206,22 @@ async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sy
 /// columns and the system columns, `Sketches` the first 32). Read back whole, decoded but not encoded, with no schema
 /// hint, so strings are Utf8 as a written file's are: every value is decoded (a string that isn't UTF-8 is refused), and
 /// what its footer and page index say of its rows is checked against them (`Claims`), since a reader skips rows by
-/// them. Any of that failing is an error, and the load is written as today. Its row groups are read on `lanes` threads, a run
-/// of them each: most of a small load's time is this, and a file of one or two cuts kept one or two cores busy.
-async fn entry(kept: Kept, typed: bool, lanes: usize) -> Result<(Bytes, DataFile)> {
+/// them. Any of that failing is an error, and the load is written as today. With `cores`, each row group is read on any of
+/// them: most of a small load's time is this, and a file of one or two cuts kept one or two cores busy.
+async fn entry(kept: Kept, typed: bool, cores: Option<&Semaphore>) -> Result<(Bytes, DataFile)> {
     let bytes = kept.bytes.clone();
     let md = tier::blocking(move || Ok(ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional))?)).await?;
     let (schema, groups) = (md.schema().clone(), md.metadata().num_row_groups());
-    let run = groups.div_ceil(lanes).max(1);
-    let runs = (0..groups).step_by(run).map(|g| {
+    let read = |of: Range<usize>| {
         let (bytes, md) = (kept.bytes.clone(), md.clone());
-        tier::blocking(move || read_back(bytes, md, g..groups.min(g + run)))
-    });
+        move || read_back(bytes, md, of)
+    };
+    let reads = match cores {
+        Some(cores) => futures::future::try_join_all((0..groups).map(|g| on_a_core(cores, read(g..g + 1)))).await?,
+        None => vec![tier::blocking(read(0..groups)).await?],
+    };
     let (mut seen, mut sketches, mut rows) = (Seen::new(schema.clone()), Sketches::new(&schema), 0u64);
-    for (s, k, n) in futures::future::try_join_all(runs).await? {
+    for (s, k, n) in reads {
         seen.merge(s)?;
         sketches.merge(k);
         rows += n;
@@ -610,16 +619,17 @@ mod tests {
         let want = (seen.ranges(&footer), seen.nulls(), sketches.done());
         let bytes = Bytes::from(std::mem::take(w.inner_mut()));
         let kept = || Kept { bytes: bytes.clone(), footer: footer.clone(), rows: 3000 };
-        for lanes in [1, 2, 8] {
-            let (_, typed) = entry(kept(), true, lanes).await.unwrap();
+        for cores in [None, Some(Semaphore::new(1)), Some(Semaphore::new(8))] {
+            let on = format!("on {:?} cores", cores.as_ref().map(Semaphore::available_permits));
+            let (_, typed) = entry(kept(), true, cores.as_ref()).await.unwrap();
             assert_eq!((&typed.stats, &typed.bounds), (&Default::default(), &crate::bounds::kept(&want.0, true).1), "typed ranges, in a lake of format 8");
-            let (_, got) = entry(kept(), false, lanes).await.unwrap();
+            let (_, got) = entry(kept(), false, cores.as_ref()).await.unwrap();
             assert_eq!(got.rows, 3000);
             assert_eq!(got.bytes, bytes.len() as u64);
             assert!(!got.sys, "a file of no system columns");
-            assert_eq!((got.stats, got.bounds), crate::bounds::kept(&want.0, false), "ranges on {lanes} threads");
-            assert_eq!(got.nulls.as_ref(), Some(&want.1), "NULLs on {lanes} threads");
-            assert_eq!(got.sketch, want.2, "sketches on {lanes} threads");
+            assert_eq!((got.stats, got.bounds), crate::bounds::kept(&want.0, false), "ranges {on}");
+            assert_eq!(got.nulls.as_ref(), Some(&want.1), "NULLs {on}");
+            assert_eq!(got.sketch, want.2, "sketches {on}");
         }
     }
 
