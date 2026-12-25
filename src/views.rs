@@ -2910,7 +2910,9 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
                 touched.push(view_rows(lake, v, meta, rows, false).await?);
             }
             let keys = concat_batches(&schema, &touched)?.project(&key_at)?;
-            (keys, view_rows(lake, v, meta, &crate::rerun::after_change(lake, v, &src, old, new, at, &node).await?, false).await?)
+            let rows = crate::rerun::after_change(lake, v, &src, old, new, at, &node).await?;
+            let rows = rows.iter().map(|b| crate::query::cast_as(b, &schema)).collect::<Result<Vec<_>>>()?;
+            (keys, concat_batches(&schema, &rows)?)
         }
         false => {
             let mut writes = vec![];
