@@ -2865,8 +2865,7 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
     use datafusion::prelude::ident;
     let ctx = lake.session();
     let orphan_df = ctx.read_batch(orphans)?;
-    // (`ident`, a name as it is stored: DataFusion's join by names reads each as SQL, `Id` as id)
-    let on: Vec<_> = c_stored.iter().enumerate().map(|(i, c)| ident(c.as_str()).eq(ident(format!("__o{i}")))).collect();
+    let on = crate::engine::alike(c_stored.iter().enumerate().map(|(i, c)| (c.clone(), format!("__o{i}"))));
     let own: Vec<_> = live.iter().map(|(s, _, _)| ident(*s)).collect();
     let mut left_out = vec![];
     let mut i = 0;
@@ -6378,12 +6377,12 @@ mod tests {
         assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
     }
 
-    /// `t (id, boss)` with one FOREIGN KEY `up` on `boss` to itself, checked as `on` says.
+    /// `t (id, "Boss")` with one FOREIGN KEY `up` on `"Boss"` to itself, checked as `on` says.
     async fn self_linked(lake: &Lake, on: crate::table_record::OnViolation) -> Result<()> {
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await?.context("no t")?;
         let references = Some(("t".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default() }];
+        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default() }];
         lake.cat.commit(vec![(key, json(&m))], &[]).await?;
         Ok(())
     }
@@ -6393,11 +6392,11 @@ mod tests {
     async fn two_shares(lake: &Lake, orphan: bool) -> Result<Written> {
         let ctx = lake.session();
         let children = match orphan {
-            true => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS boss UNION ALL SELECT CAST(3 AS BIGINT), CAST(9 AS BIGINT)",
-            false => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS boss",
+            true => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS \"Boss\" UNION ALL SELECT CAST(3 AS BIGINT), CAST(9 AS BIGINT)",
+            false => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS \"Boss\"",
         };
         let first = write_rows(lake, &ctx, "t", ctx.sql(children).await?, None).await?;
-        let second = write_rows(lake, &ctx, "t", ctx.sql("SELECT CAST(1 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS boss").await?, None).await?;
+        let second = write_rows(lake, &ctx, "t", ctx.sql("SELECT CAST(1 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS \"Boss\"").await?, None).await?;
         crate::spmd::gathered(lake, "t", vec![Ok(first), Ok(second)])
     }
 
@@ -6407,7 +6406,7 @@ mod tests {
     async fn a_bulk_writes_self_reference_is_settled_over_its_shares() {
         use crate::table_record::OnViolation;
         let lake = Lake::open(&format!("memory://settled-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["boss", "Int64"]]}"#).await.unwrap();
+        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["Boss", "Int64"]]}"#).await.unwrap();
         let rows = |w: &Written| w.files.iter().map(|f| f.rows).sum::<u64>();
 
         self_linked(&lake, OnViolation::Fail).await.unwrap();
@@ -6419,7 +6418,7 @@ mod tests {
         let mut w = two_shares(&lake, true).await.unwrap();
         let e = settled(&lake, "t", &mut w).await.err().expect("refused");
         assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
-        assert!(format!("{e:#}").contains("Key (boss)=(9) is not present in table \"t\""), "{e:#}");
+        assert!(format!("{e:#}").contains("Key (Boss)=(9) is not present in table \"t\""), "{e:#}");
         assert!(w.files.is_empty(), "the write's files are let go");
 
         self_linked(&lake, OnViolation::Keep).await.unwrap();
@@ -6463,14 +6462,14 @@ mod tests {
     async fn an_enforced_self_reference_says_as_of_when_it_read_its_parent() {
         use crate::table_record::OnViolation;
         let lake = Lake::open(&format!("memory://enforced-self-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["boss", "Int64"]]}"#).await.unwrap();
+        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["Boss", "Int64"]]}"#).await.unwrap();
         self_linked(&lake, OnViolation::Fail).await.unwrap();
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
         m.constraints[0].enforced = true;
         lake.cat.commit(vec![(key, json(&m))], &[]).await.unwrap();
         let seq = Sequencer::start(lake.clone(), None).await.unwrap();
-        let parent = write_files(&lake, &lake.session(), "t", "SELECT CAST(9 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS boss", "parent-9", None).await.unwrap().expect("files");
+        let parent = write_files(&lake, &lake.session(), "t", "SELECT CAST(9 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS \"Boss\"", "parent-9", None).await.unwrap().expect("files");
         record(&lake, parent, &seq).await.unwrap();
         let mut w = two_shares(&lake, true).await.unwrap();
         settled(&lake, "t", &mut w).await.unwrap();

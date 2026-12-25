@@ -658,6 +658,13 @@ struct Substr {
     signature: Signature,
 }
 
+/// A join's conditions, each column of the left side equal to the right's beside it, by their names as they are stored. (`col` and
+/// `DataFrame::join` read a name as SQL does, `Id` as id: a table's own column goes by `ident`.)
+#[cfg(feature = "lake")]
+pub(crate) fn alike(columns: impl Iterator<Item = (String, String)>) -> Vec<datafusion::prelude::Expr> {
+    columns.map(|(l, r)| datafusion::prelude::ident(l).eq(datafusion::prelude::ident(r))).collect()
+}
+
 pub(crate) fn bytes(t: &DataType) -> bool {
     matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_))
 }
