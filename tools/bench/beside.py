@@ -10,6 +10,7 @@ def ask(port, q, t=300):
     if r.status != 200: raise SystemExit(f"{port}: {q[:80]}: {b[:300]}")
     return b
 for d in dirs:
+    at = os.path.abspath(d).replace(os.sep, '/')
     tables = sorted(f[:-8] for f in os.listdir(d) if f.endswith(".parquet"))
     folder = d + "/queries" if os.path.isdir(d + "/queries") else os.path.join(here, "tpch-queries")
     queries = {f.split(".")[0]: open(f"{folder}/{f}").read().strip().rstrip(";") for f in sorted(os.listdir(folder)) if f.endswith(".sql") and f.split(".")[0] in (os.environ.get("ONLY") or f.split(".")[0]).split()}
@@ -21,7 +22,7 @@ for d in dirs:
             try: ask(port, "SELECT 1"); break
             except OSError: time.sleep(.1)
         t = time.time()
-        for x in tables: ask(port, f"CREATE TABLE {x} AS SELECT * FROM '{os.path.abspath(d).replace(os.sep, "/")}/{x}.parquet'")
+        for x in tables: ask(port, f"CREATE TABLE {x} AS SELECT * FROM '{at}/{x}.parquet'")
         print(f"{p}: {d} loaded in {time.time() - t:.1f} s", flush=True)
     skip = set()
     for r in range(rounds + 2): # (two that don't count: the columns load)
