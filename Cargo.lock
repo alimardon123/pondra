@@ -4350,6 +4350,7 @@ dependencies = [
  "flate2",
  "futures",
  "glob",
+ "hashbrown 0.17.1",
  "http",
  "http-body",
  "http-body-util",

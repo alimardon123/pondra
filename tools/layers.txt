@@ -274,6 +274,7 @@ advisory engine
 median engine
 morsels engine
 multiply engine
+one_set engine
 once engine
 one_row engine
 short_lists engine

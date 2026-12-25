@@ -86,6 +86,7 @@ mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
 mod multiply;
+mod one_set; // (counts of one column under several FILTERs share one set: `count_distinct_by`)
 mod divide;
 mod shifts; // (what stands in for a row lead and lag don't find, and a constant default's type)
 mod div;
