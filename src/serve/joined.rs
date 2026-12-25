@@ -1,8 +1,8 @@
 //! A row with its parents' columns, answered with no plan: `SELECT … FROM a [alias] (JOIN | INNER JOIN | LEFT [OUTER] JOIN) b [alias]
 //! ON <b's key = columns of a> WHERE <a's condition>`, or `FROM a, b WHERE <both>`, as an application's library sends for a row and
-//! its parent. A plan takes
-//! 4.5 ms to answer it, nearly all of it planning, where a lookup by key takes 0.1 ms: so `a`'s rows are found as a point's are (by
-//! key, or by another column: `by_column`), and each other table's row by key, one batched lookup a table (`found_many`).
+//! its parent. A plan takes 4.5 ms to answer it, nearly all of it planning, where a lookup by key takes 0.1 ms: so `a`'s rows are
+//! found as a point's are (by key, or by another column: `by_column`), and each other table's row by key, one batched lookup a
+//! table (`found_many`).
 //!
 //! It takes only what it can answer exactly as the plan would: a table joined by its key, each column of it equal to a column of a
 //! table before it or to a value; of the tables' other columns what a point asks of its rows (`Asked`); items and sorts of the columns
