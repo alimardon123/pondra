@@ -10,21 +10,18 @@ jobs:
   mac:
     name: macos-arm64 thin, with the profile
     runs-on: macos-latest
-    timeout-minutes: 340
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
-          targets: aarch64-apple-darwin
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - uses: actions/download-artifact@v7
         with:
-          name: profile
-          run-id: "51844640415"
+          name: try-mac-thin-true
+          run-id: "51850104216"
           github-token: ${{ github.token }}
+          path: new
       - uses: actions/download-artifact@v7
         with:
           name: pondra-macos-arm64
@@ -32,18 +29,8 @@ jobs:
           github-token: ${{ github.token }}
           path: main
       - run: |
-          sysctl hw.memsize hw.ncpu; mkdir fat; tar xzf main/pondra-macos-arm64.tar.gz -C fat; find fat -type f | xargs ls -l; ls -l *.profdata*
-      - name: Build
-        env:
-          CARGO_PROFILE_DIST_LTO: thin
-        run: |
-          date; tools/pgo/build.sh use aarch64-apple-darwin.profdata cargo build --profile dist --target aarch64-apple-darwin --workspace --bin pondra
-          date; sysctl vm.swapusage; ls -l target/aarch64-apple-darwin/dist/pondra
-      - uses: actions/upload-artifact@v6
-        with:
-          name: try-mac-thin-true
-          path: target/aarch64-apple-darwin/dist/pondra
+          sysctl hw.memsize hw.ncpu; mkdir fat; tar xzf main/pondra-macos-arm64.tar.gz -C fat; find fat -type f | xargs ls -l; chmod +x new/pondra; ls -l new
       - run: |
           pip install -q -r tools/requirements.txt tpchgen-cli==4.0.0
           tpchgen-cli parquet -s 1 --output-dir tpch > /dev/null
-          python tools/bench/beside.py 10 tpch $(find fat -name pondra -type f | head -1) target/aarch64-apple-darwin/dist/pondra
+          python tools/bench/beside.py 10 tpch $(find fat -name pondra -type f | head -1) new/pondra

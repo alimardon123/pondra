@@ -12,7 +12,7 @@ def ask(port, q, t=300):
 for d in dirs:
     tables = sorted(f[:-8] for f in os.listdir(d) if f.endswith(".parquet"))
     folder = d + "/queries" if os.path.isdir(d + "/queries") else os.path.join(here, "tpch-queries")
-    queries = {f.split(".")[0]: open(f"{folder}/{f}").read().strip().rstrip(";") for f in sorted(os.listdir(folder)) if f.endswith(".sql")}
+    queries = {f.split(".")[0]: open(f"{folder}/{f}").read().strip().rstrip(";") for f in sorted(os.listdir(folder)) if f.endswith(".sql") and f.split(".")[0] in (os.environ.get("ONLY") or f.split(".")[0]).split()}
     up, times, answers = [], {}, {}
     for i, p in enumerate(progs):
         tmp = tempfile.mkdtemp(); port = 21400 + 100 * i
@@ -33,7 +33,8 @@ for d in dirs:
                 except SystemExit as e: print(q, "skipped", str(e)[:150]); skip.add(q); break
                 if r > 1: times.setdefault((q, k), []).append((time.perf_counter() - t) * 1e3)
                 if r == 0: # (the values: a column's name may differ between versions, and a sum of doubles in its last digits)
-                    v = [[round(x, 4) if isinstance(x, float) else x for x in row.values()] for row in json.loads(a)]
+                    rows = json.loads(a) # (q15 ends with a DROP VIEW: one object)
+                    v = [[round(x, 4) if isinstance(x, float) else x for x in row.values()] for row in (rows if isinstance(rows, list) else [rows])]
                     if answers.setdefault(q, v) != v: print(q, "answers differ", [z for z in zip(answers[q], v) if z[0] != z[1]][:1])
     for k in range(1, len(progs)):
         R = {q: statistics.median(y / x for x, y in zip(times[q, 0], times[q, k])) for q in queries if q not in skip and (q, k) in times}
