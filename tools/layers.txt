@@ -178,6 +178,7 @@ radix engine
 duck_scalars engine
 duck_text engine
 eager engine
+page_first engine
 engine engine
 expander engine
 explain engine

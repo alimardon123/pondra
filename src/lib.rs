@@ -237,6 +237,7 @@ mod same_names;
 mod apart;
 mod late_rows;
 mod eager;
+mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)

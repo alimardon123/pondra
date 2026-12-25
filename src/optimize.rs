@@ -177,6 +177,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
+    rules.push(Arc::new(crate::page_first::PageFirst)); // (after the filters are down, and an outer join that a WHERE makes inner is one)
     rules.push(Arc::new(CheapFirst));
     rules.push(Arc::new(AsyncBelow)); // (last: after COUNT(DISTINCT) became a GROUP BY)
     rules
@@ -3971,6 +3972,11 @@ fn learned_share(table: &datafusion::common::TableReference, predicate: &Expr) -
 #[cfg(not(feature = "lake"))]
 fn learned_share(_: &datafusion::common::TableReference, _: &Expr) -> Option<f64> {
     None
+}
+
+/// Whether `plan` may give many more than `n` rows: as far as its shape and `size` say.
+pub(crate) fn longer(plan: &LogicalPlan, n: usize) -> bool {
+    plan.max_rows().is_none_or(|most| most > n) && size(plan).is_none_or(|s| s.rows / 4 > n as u64)
 }
 
 /// How big a join input is, as well as anything here can say: a table's own count from the
