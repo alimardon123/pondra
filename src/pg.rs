@@ -4726,6 +4726,8 @@ mod tests {
         assert_eq!(said("SELECT current_user"), ("SELECT 'ann' AS current_user".to_string(), true));
         let (insert, rewritten) = said("INSERT INTO t SELECT current_user");
         assert!(insert.contains("'ann'") && rewritten, "{insert}");
+        assert_eq!(said("SELECT a COLLATE nosuch FROM t"), ("SELECT a COLLATE nosuch FROM t".to_string(), false)); // (a COLLATE is read, or refused, where every door reads it: `collations.rs`)
+        assert!(said("SELECT current_user COLLATE nosuch").0.contains("COLLATE nosuch"));
         let (cast, rewritten) = said("SELECT 't'::regclass");
         assert!(cast.contains("pondra_regclass('t')") && rewritten, "{cast}");
         // (asyncpg's type lookup, known by its words, is answered by the lake's own walk, its parameter a list of oids)
