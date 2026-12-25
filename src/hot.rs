@@ -129,6 +129,21 @@ impl Column {
     /// Its `i`-th batch, as it is held.
     fn cell(&self, i: usize) -> Cell { Cell { array: self.arrays[i].clone(), of: self.of.clone(), from: self.from[i] } }
 
+    /// About its `i`-th batch's greatest value, or its least: its range's, or where it keeps none (floats and text) the greater
+    /// of its first and its last row's, or the lesser, which it is where the rows came in the column's order or against it.
+    /// (NULL: none known. None: a type a top-N's batches aren't put in order by.)
+    fn about(&self, i: usize, greatest: bool) -> Option<ScalarValue> {
+        if let Some(ranges) = &self.ranges {
+            return ScalarValue::try_from_array(&ranges[usize::from(greatest)], i).ok();
+        }
+        if !self.of.is_floating() && !self.of.is_string() {
+            return None;
+        }
+        let row = |r: usize| ScalarValue::try_from_array(&crate::narrow::wide(&self.arrays[i].slice(r, 1), &self.of, self.from[i]).ok()?, 0).ok();
+        let ends = self.arrays[i].len().checked_sub(1).into_iter().flat_map(|last| [row(0), row(last)]).flatten().filter(|v| !v.is_null());
+        ends.reduce(|a, b| if (b > a) == greatest { b } else { a }).or_else(|| ScalarValue::try_from(&self.of).ok())
+    }
+
     /// Whether a batch of it is held narrow.
     fn narrow(&self) -> bool { self.from.iter().any(|b| !matches!(b, crate::narrow::Base::Itself)) }
 
@@ -1729,13 +1744,14 @@ impl DataSource for HotSource {
         if self.fetch.is_some() {
             return Ok(Unsupported); // (a fetch keeps the first rows: reordered, it would keep others)
         }
-        let Some((key, desc)) = order.first().and_then(|o| Some((o.expr.downcast_ref::<datafusion::physical_expr::expressions::Column>()?.name().to_string(), o.options.descending))) else { return Ok(Unsupported) };
+        let key = |o: &datafusion::physical_expr::PhysicalSortExpr| Some((self.schema.index_of(o.expr.downcast_ref::<datafusion::physical_expr::expressions::Column>()?.name()).ok()?, o.options.descending));
+        let Some((key, desc)) = order.first().and_then(key) else { return Ok(Unsupported) };
         let mut parts = Vec::with_capacity(self.parts.len());
         for list in self.parts.iter() {
-            let Some(ends) = list.iter().map(|&(file, batch)| self.files[file as usize].ranges.get(&key).map(|r| datafusion::common::ScalarValue::try_from_array(&r[usize::from(desc)], batch as usize).ok())).collect::<Option<Vec<_>>>() else { return Ok(Unsupported) };
+            let Some(ends) = list.iter().map(|&(file, batch)| self.files[file as usize].columns.get(key)?.about(batch as usize, desc)).collect::<Option<Vec<_>>>() else { return Ok(Unsupported) };
             let mut order: Vec<usize> = (0..list.len()).collect();
-            // (by least value up, or greatest down; a batch of NULLs, or of no known range, last)
-            order.sort_by(|&a, &b| match (ends[a].as_ref().filter(|v| !v.is_null()), ends[b].as_ref().filter(|v| !v.is_null())) {
+            // (by least value up, or greatest down; a batch of NULLs last)
+            order.sort_by(|&a, &b| match ((!ends[a].is_null()).then_some(&ends[a]), (!ends[b].is_null()).then_some(&ends[b])) {
                 (Some(x), Some(y)) => (if desc { y.partial_cmp(x) } else { x.partial_cmp(y) }).unwrap_or(std::cmp::Ordering::Equal),
                 (x, y) => x.is_none().cmp(&y.is_none()),
             });
@@ -1785,7 +1801,8 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for TopFirst {
         use datafusion::common::tree_node::{Transformed, TransformedResult};
         crate::optimize::execs_down(plan, &mut |p| {
             let Some(sort) = p.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>().filter(|s| s.fetch().is_some()) else { return Ok(Transformed::no(p)) };
-            Ok(match top_first(sort.input(), sort.expr())? {
+            let order: Vec<_> = sort.expr().iter().map(|o| by_column(o, &sort.input().schema())).collect();
+            Ok(match top_first(sort.input(), &order)? {
                 Some(input) => Transformed::yes(replace_children_if_necessary(p.clone(), vec![input])?),
                 None => Transformed::no(p),
             })
@@ -1794,6 +1811,14 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for TopFirst {
     }
     fn name(&self) -> &str { "hot_top_first" }
     fn schema_check(&self) -> bool { true }
+}
+
+/// `o` by its column, where it goes by a float's key (`sql_order`): what is read first goes by the column as well, as the two
+/// differ in the places of two zeros and of a NaN with a sign.
+fn by_column(o: &datafusion::physical_expr::PhysicalSortExpr, schema: &Schema) -> datafusion::physical_expr::PhysicalSortExpr {
+    let key = o.expr.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().filter(|f| f.name() == "pondra_order_key");
+    let float = key.and_then(|f| f.args().first()).filter(|c| c.data_type(schema).is_ok_and(|t| t.is_floating()));
+    datafusion::physical_expr::PhysicalSortExpr { expr: Arc::clone(float.unwrap_or(&o.expr)), options: o.options }
 }
 
 /// `p` with the hot scan or the scan of files under it ordered for `order`, when only operators
@@ -2517,6 +2542,40 @@ pub(crate) mod tests {
 
         assert_eq!(source.partition_statistics(None).unwrap().num_rows, Precision::Exact(18));
         assert_eq!(source.partition_statistics(Some(1)).unwrap().num_rows, Precision::Exact(7));
+    }
+
+    /// A top-N reads a held column's batches best first where the column keeps no ranges, too: floats and text by their first
+    /// and last rows. Rows that lie from the least up were each a new best to `ORDER BY v DESC LIMIT 10`: 1 M rows took
+    /// 95-130 ms and 0.4-0.5 CPU-s, where a column in no order took 4 ms.
+    #[test]
+    fn a_top_n_reads_floats_and_text_best_first() {
+        use datafusion::arrow::array::{BooleanArray, Float64Array, StringViewArray};
+        use datafusion::arrow::compute::SortOptions;
+        use datafusion::physical_expr::{expressions::col, PhysicalSortExpr};
+        // Three batches of three rows, the least first, and one of NULLs between them.
+        let float = |v: [Option<f64>; 3]| Arc::new(Float64Array::from(v.to_vec())) as ArrayRef;
+        let floats = vec![float([Some(1.0), None, Some(1.5)]), float([None; 3]), float([Some(2.0), Some(9.0), None]), float([Some(3.0), Some(3.5), Some(f64::NAN)])];
+        let text = |v: [Option<&str>; 3]| Arc::new(StringViewArray::from(v.to_vec())) as ArrayRef;
+        let texts = vec![text([Some("a"), None, Some("b")]), text([None; 3]), text([Some("c"), Some("z"), None]), text([Some("d"), None, Some("a text of more than twelve bytes")])];
+        let flags = vec![Arc::new(BooleanArray::from(vec![true, false, true])) as ArrayRef; 4];
+        // (a batch's first and last rows say: 9.0 and "z" lie within theirs, so these go by 2.0 and "c")
+        for (name, arrays, up, down) in [("floats", floats, [0, 2, 3, 1], [3, 2, 0, 1]), ("text", texts, [0, 3, 2, 1], [3, 2, 0, 1])] {
+            let of = arrays[0].data_type().clone();
+            let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Boolean, false), Field::new("v", of.clone(), true)]));
+            let columns = vec![Arc::new(Column::new(&DataType::Boolean, flags.clone())), Arc::new(Column::new(&of, arrays))];
+            let held = Held { columns, rows: Arc::new(vec![3; 4]), ranges: Default::default() };
+            let source = HotSource::new(schema.clone(), vec![held], 1, Default::default(), Default::default());
+            let read = |column: &str, descending: bool| {
+                let order = PhysicalSortExpr { expr: col(column, &schema).unwrap(), options: SortOptions { descending, nulls_first: descending } };
+                match source.try_pushdown_sort(&[order]).unwrap() {
+                    datafusion::physical_plan::SortOrderPushdownResult::Inexact { inner } => Some(inner.downcast_ref::<HotSource>().unwrap().parts[0].iter().map(|&(_, batch)| batch).collect::<Vec<_>>()),
+                    _ => None,
+                }
+            };
+            assert_eq!(read("v", false), Some(up.to_vec()), "{name}, the least first");
+            assert_eq!(read("v", true), Some(down.to_vec()), "{name}, the greatest first");
+            assert_eq!(read("f", true), None, "a type no batches are put in order by stays as it is");
+        }
     }
 
     #[test]

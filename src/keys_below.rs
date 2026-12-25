@@ -617,7 +617,7 @@ impl PhysicalOptimizerRule for TypedNulls {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use datafusion::common::tree_node::TreeNode;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
@@ -627,7 +627,7 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     /// A session with Pondra's rules, as the engine has them, without the physical ones named.
-    fn session(without: &[&str]) -> SessionContext {
+    pub(crate) fn session(without: &[&str]) -> SessionContext {
         with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(4)), without)
     }
 

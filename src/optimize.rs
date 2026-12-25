@@ -2295,6 +2295,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::nans::NanBounds))); // (every filter, a dynamic one too, is in its scan)
     rules.push(Arc::new(crate::nested_rows::Rule)); // (the joins are where they will run)
     rules.push(Arc::new(crate::packed_sort::PackedSorts)); // (last of those that know a sort by its type)
+    rules.push(looked(Arc::new(crate::keys_once::KeysOnce))); // (after the exchanges and the joins' sides are settled: it reads what they hold)
     rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
@@ -2825,16 +2826,22 @@ fn partitioned(j: &HashJoinExec) -> Result<Arc<dyn ExecutionPlan>> {
     j.builder().with_partition_mode(datafusion::physical_plan::joins::PartitionMode::Partitioned).build_exec()
 }
 
-/// The rows DataFusion expects of `p`.
-pub(crate) fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+/// What DataFusion expects of `p`.
+pub(crate) fn statistics(p: &Arc<dyn ExecutionPlan>) -> Option<Arc<datafusion::common::Statistics>> {
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.num_rows.get_value().copied())
+    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok()
 }
 
+/// The rows DataFusion expects of `p`.
+pub(crate) fn rows(p: &Arc<dyn ExecutionPlan>) -> Option<usize> { statistics(p)?.num_rows.get_value().copied() }
+
 /// The bytes DataFusion expects of `p`.
-fn bytes(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
-    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    StatisticsContext::new().compute(p.as_ref(), &StatisticsArgs::new()).ok().and_then(|s| s.total_byte_size.get_value().copied())
+fn bytes(p: &Arc<dyn ExecutionPlan>) -> Option<usize> { statistics(p)?.total_byte_size.get_value().copied() }
+
+/// How many values the columns `keys` have together in rows of `of`, at most; None where one's aren't known.
+pub(crate) fn values(keys: &[Arc<dyn PhysicalExpr>], of: &datafusion::common::Statistics) -> Option<usize> {
+    let of = |k: &Arc<dyn PhysicalExpr>| of.column_statistics.get(k.downcast_ref::<PhysicalColumn>()?.index())?.distinct_count.get_value().copied();
+    keys.iter().try_fold(1usize, |n, k| Some(n.saturating_mul(of(k)?.max(1))))
 }
 
 /// A recursive query runs its recursive term again on every iteration, and a hash join in that term

@@ -173,8 +173,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    above. A fetch turns skipping off. A dynamic filter is looked at again as it moves, soon at
    first and then ever later (a top-N moves its bound after every batch, and each look costs about
    a batch). A top-N reads the batches in its first key's order (`TopFirst`, through filters,
-   projections and exchanges; DataFusion's own sort pushdown stops at a filter), never a scan with
-   a fetch, and its sort stays above: only the batches' order changes. The source never shows its
+   projections and exchanges; DataFusion's own sort pushdown stops at a filter), floats and text by their
+   batches' first and last rows, never a scan with a fetch, and its sort stays above: only the batches' order changes. The source never shows its
    predicate (`apply_expressions`): a join builds its dynamic filter only for a plan that shows it, and
    building them made TPC-H from memory a tenth slower. `harness.py hot`: a range of the time, a
    top-N either way (through a filter too) and a key skip batches, and NULL-sensitive filters over

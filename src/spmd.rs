@@ -3624,10 +3624,7 @@ pub(crate) fn worth_waiting(build: &Arc<dyn ExecutionPlan>, probe: &Arc<dyn Exec
 
 /// What `plan` is expected to put out, as DataFusion estimates it (computed down the plan: DataFusion 55's
 /// `partition_statistics` of a plan's top says nothing of its inputs).
-fn stats(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<datafusion::common::Statistics>> {
-    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).ok()
-}
+fn stats(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<datafusion::common::Statistics>> { crate::optimize::statistics(plan) }
 
 fn rows(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> { stats(plan)?.num_rows.get_value().copied() }
 
