@@ -128,6 +128,36 @@ SELECT {Key: C} FROM fo WHERE A = 1 UNION ALL SELECT {Key: C} FROM fo WHERE A = 
 {Key: 10}
 {Key: 20}
 
+# So does a field of a struct's type, whether or not a pass reads the statement.
+statement ok
+CREATE TABLE FS (S STRUCT(Name INT, "Of" STRUCT(Id INT)))
+
+statement ok
+INSERT INTO fs VALUES ({Name: 1, 'Of': {Id: 2}})
+
+query T
+SELECT S FROM FS
+----
+{Name: 1, Of: {Id: 2}}
+
+query TT
+SELECT S, MAX_BY(S, 1) FROM FS GROUP BY ALL
+----
+{Name: 1, Of: {Id: 2}}	{Name: 1, Of: {Id: 2}}
+
+query T
+SELECT ROW(C, A)::STRUCT(Cost INT, Id INT) FROM fo WHERE A = 1
+----
+{Cost: 10, Id: 1}
+
+# A pattern's names are names: CLASSIFIER() tells them in lower case, as they are read.
+query IT
+SELECT A, Cl FROM fo MATCH_RECOGNIZE (ORDER BY A MEASURES CLASSIFIER() AS Cl ALL ROWS PER MATCH PATTERN (Up+ B*) DEFINE Up AS Up.C > 0) AS M ORDER BY A
+----
+1 up
+2 up
+3 b
+
 # PIVOT and UNPIVOT.
 query III
 SELECT * FROM (SELECT A, LOC, C FROM fo) PIVOT (sum(C) FOR LOC IN ('x', 'y')) WHERE A < 3 ORDER BY A

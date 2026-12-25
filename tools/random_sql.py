@@ -25,8 +25,8 @@ position with a LIMIT, so their first rows are one bag whatever the ties. One qu
 (UNION, INTERSECT or EXCEPT, ALL or not), drawn apart from the rest so a seed's other queries stay as they were, and
 it has no ORDER BY. Now and then a boolean or a date is one a bare text gives (`untyped`). One in ten reads a table of its
 own (`Nested`: lists, structs, doubles with both zeros) by a join on those, a `min` beside a `max`, or a struct's field over a
-UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`). A disagreement
-is kept with its query and both answers.
+UNION ALL; one in twelve of the rest joins tables of its own by their columns' names (`Named`: USING, NATURAL); one in twenty of those left reads a child and its parent held by a FOREIGN KEY (`Linked`). One in four, none of
+`Nested`'s, is written to Pondra in random letters (`lettered`). A disagreement is kept with its query and both answers.
 """
 import argparse, datetime, decimal, io, json, os, random, re, sys, time
 
@@ -53,6 +53,12 @@ def render(sql, engine):
         sql = sql.replace(f" {DIV} ", " // ").replace(f"{ONLY} ", "").replace(ROW, "rowid")
         return re.sub(rf"(ASC|DESC) {NULLS}", lambda m: f"{m[1]} NULLS {'LAST' if m[1] == 'ASC' else 'FIRST'}", sql)
     return sql.replace(f" {DIV} ", " / ").replace(f" {NULLS}", "").replace(ONLY, "ONLY").replace(ROW, "_row_id")
+
+
+def lettered(sql, rnd):
+    """The query with each word out of quotes in letters drawn anew (`SeLeCt`): the same query, as Postgres and DuckDB read one."""
+    drawn = lambda w: w if w[0] in "'\"" else "".join(c.upper() if rnd.random() < 0.5 else c.lower() for c in w)
+    return re.sub(r"'(?:[^']|'')*'|\"[^\"]*\"|\w+", lambda m: drawn(m[0]), sql)
 
 
 class Gen:
@@ -369,7 +375,8 @@ def main():
     import duckdb
     harness.A = argparse.Namespace(s3=False, keep=False, port=A.port)
     sets = Sets(random.Random(f"sets {A.seed}"), random.Random(f"extra sets {A.seed}"))  # (its own draws: each seed's other queries are as they were)
-    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
+    letters = random.Random(f"letters {A.seed}")
+    stats = {"queries": 0, "sets": 0, "nested": 0, "named": 0, "linked": 0, "lettered": 0, "agree": 0, "both_refused": 0, "pondra_refused": 0, "duckdb_refused": 0, "partitions_checked": 0, "spread_checked": 0}
     for k in KNOWN:  # (each entry whole: an id, a matcher that compiles, its evidence, a real date)
         assert {"id", "match", "evidence", "expires"} <= k.keys() and k["evidence"], k
         re.compile(k["match"]), datetime.date.fromisoformat(k["expires"])
@@ -412,6 +419,9 @@ def main():
                     theirs = duck.execute(render(sql, "duckdb")).fetchall()
                 except Exception as e:
                     theirs = e
+                if kind != "nested" and letters.random() < 0.25:  # (not a struct's field, which is read as it was made)
+                    sql = lettered(render(sql, "pondra"), letters)
+                    stats["lettered"] += 1
                 try:
                     mine = pondra(A.port, sql)
                 except Exception as e:
