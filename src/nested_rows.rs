@@ -184,9 +184,11 @@ impl PartitionStream for Again {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::execution::memory_pool::FairSpillPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::physical_plan::{collect, displayable};
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use std::sync::Arc;
 
     async fn asked(ctx: &SessionContext, sql: &str) -> (String, String, usize) {
         let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
@@ -204,9 +206,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_join_goes_on_from_disk_with_the_same_rows() {
         let config = || SessionConfig::new().with_target_partitions(4).with_batch_size(1000);
-        let limited = RuntimeEnvBuilder::new().with_memory_limit(6 << 20, 1.0).build_arc().unwrap();
+        let limited = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(FairSpillPool::new(12 << 20))).build_arc().unwrap();
         let (free, tight) = (crate::engine::session(config(), Default::default()), crate::engine::session(config(), limited));
-        let held = "(SELECT id, t, row_number() OVER (PARTITION BY id % 50 ORDER BY id) AS n FROM (SELECT i AS id, 'x' || repeat('y', 100) || i AS t FROM generate_series(1, 60000) g(i)) a) l";
+        // (dealt out in turn below: an exchange, whose partitions are read once)
+        let held = "(SELECT i AS id, i / 50 AS n, repeat('y', 250) || i AS t FROM generate_series(1, 60000) g(i)) l";
         // (many rows by its estimate, so that it isn't the one held)
         let asks = "(SELECT i % 100 AS k, i FROM generate_series(1, 400000) g(i) WHERE i % 10000 < 1) r";
         let on = "l.id % 1000 < r.k + r.i / 10000 AND l.n > r.i / 100000";
