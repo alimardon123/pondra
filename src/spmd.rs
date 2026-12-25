@@ -3491,7 +3491,7 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
 /// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
 /// the step itself reads. And as there, last, no part of a join waits for one nobody reads (`OneReport`), and a scan looks a
-/// join's keys up before it hands its rows on (`KeysInScan::in_step`).
+/// join's keys up before it hands its rows on (`KeysInScan::in_step`), or finds its rows by them (`KeysFirst::in_step`).
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
@@ -3511,7 +3511,8 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
         }
     };
     let top = crate::one_report::OneReport.optimize(crate::keys_below::KeysUnused.optimize(top, &config)?, &config)?;
-    Ok(crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?)
+    let top = crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?;
+    Ok(crate::keys_first::KeysFirst::in_step().optimize(top, &config)?)
 }
 
 /// How long a probe step that waits for its join's build keys (`waits`) waits at most: past it, it runs as it would

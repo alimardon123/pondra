@@ -63,6 +63,21 @@ impl TableFileFormat for Parquet {
         let parquet = parquet.clone().with_pushdown_filters(true).with_reorder_filters(true);
         Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(parquet)).build()))
     }
+    fn left<'a>(&self, scan: &'a DataSourceExec, ctx: &'a TaskContext, by: &'a [String], kept: f64) -> BoxFuture<'a, Option<f64>> {
+        async move {
+            let (files, _) = scan.downcast_to_file_source::<ParquetSource>()?;
+            let largest = files.file_groups.iter().flat_map(|g| g.iter()).max_by_key(|f| f.object_meta.size)?;
+            let schema = files.file_source().table_schema().table_schema();
+            let read: Vec<&str> = match files.file_source().projection() {
+                Some(p) => p.column_indices().into_iter().map(|i| schema.field(i).name().as_str()).collect(),
+                None => schema.fields().iter().map(|f| f.name().as_str()).collect(),
+            };
+            let meta = paged(ctx, files, largest).await.ok()?; // (the read itself says what is wrong)
+            let by: Vec<&str> = by.iter().map(String::as_str).collect();
+            work_left(&meta, &by, Some(&read), kept)
+        }
+        .boxed()
+    }
     /// (DataFusion's reader takes a condition that reads a list when it asks something of a list or whether anything is NULL
     /// (`asks`), going by the table's schema. A file answers part of a condition first: with no column `extra`, `tags[1] > 5
     /// OR extra IS NOT NULL` is `tags[1] > 5` there, which it no longer takes, and leaves out without a word.)
@@ -171,24 +186,37 @@ impl BlockIndex for Footer {
 
     fn share_of(&self, by: &[&str], rows: usize) -> Option<f64> {
         let meta = self.1.get()?.metadata();
-        let (places, n) = (meta.offset_index()?, meta.file_metadata().num_rows() as f64);
-        let (mut some, mut all) = (0.0, 0.0);
-        for (i, c) in meta.file_metadata().schema_descr().columns().iter().enumerate() {
-            let name = c.path().parts()[0].as_str();
-            if crate::text::NAMES.contains(&name) {
-                continue; // (a system column's runs of one value cost next to nothing)
-            }
-            // (a value costs what about eight bytes do, however few it is packed in)
-            let cost = 8.0 * n + meta.row_groups().iter().map(|g| g.column(i).uncompressed_size()).sum::<i64>() as f64;
-            let pages: usize = places.iter().map(|g| g.get(i).map_or(0, |p| p.page_locations().len())).sum();
-            // (of `pages` pages, those that `rows` rows drawn evenly fall in)
-            some += cost * if by.contains(&name) { 1.0 } else { 1.0 - (-(rows as f64) / pages.max(1) as f64).exp() };
-            all += cost;
-        }
-        (all > 0.0).then(|| some / all)
+        work_left(meta, by, None, rows as f64 / meta.file_metadata().num_rows().max(1) as f64)
     }
 
     fn bytes(&self) -> usize { self.2.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+/// The work of unpacking a file's columns `read` (None: all) that is left where its rows are found by the columns `by` first and the
+/// share `kept` of them is kept, lying anywhere: `by` whole, and of the others the pages those rows fall in. None: it has no page index.
+fn work_left(meta: &ParquetMetaData, by: &[&str], read: Option<&[&str]>, kept: f64) -> Option<f64> {
+    let (places, n) = (meta.offset_index()?, meta.file_metadata().num_rows() as f64);
+    let (mut some, mut all) = (0.0, 0.0);
+    for (i, c) in meta.file_metadata().schema_descr().columns().iter().enumerate() {
+        let name = c.path().parts()[0].as_str();
+        if crate::text::NAMES.contains(&name) || !(by.contains(&name) || read.is_none_or(|r| r.contains(&name))) {
+            continue; // (a system column's runs of one value cost next to nothing)
+        }
+        // (a value costs what about eight bytes do, however few it is packed in)
+        let cost = 8.0 * n + meta.row_groups().iter().map(|g| g.column(i).uncompressed_size()).sum::<i64>() as f64;
+        let pages: usize = places.iter().map(|g| g.get(i).map_or(0, |p| p.page_locations().len())).sum();
+        // (of `pages` pages, those that so many rows drawn evenly fall in)
+        some += cost * if by.contains(&name) { 1.0 } else { 1.0 - (-(kept * n) / pages.max(1) as f64).exp() };
+        all += cost;
+    }
+    (all > 0.0).then(|| some / all)
+}
+
+/// A scan's file `file`'s footer with its page index, in the cache once read (scans read it from there).
+async fn paged(ctx: &TaskContext, files: &FileScanConfig, file: &PartitionedFile) -> datafusion::error::Result<Arc<ParquetMetaData>> {
+    let store = ctx.runtime_env().object_store(&files.object_store_url)?;
+    let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+    DFParquetMetadata::new(store.as_ref(), &file.object_meta).with_file_metadata_cache(Some(cache)).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await
 }
 
 /// The projection of `columns` (names) in a file's footer `meta`: their leaves, in the file's order of columns.
@@ -375,10 +403,7 @@ impl Take for Parquet {
 
     fn at(&self, ctx: Arc<TaskContext>, files: FileScanConfig, file: PartitionedFile, rows: Vec<usize>) -> BoxFuture<'static, datafusion::error::Result<Arc<dyn ExecutionPlan>>> {
         async move {
-            let store = ctx.runtime_env().object_store(&files.object_store_url)?;
-            let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
-            // (with its page index, so only the rows' pages are read: in the cache once read)
-            let meta = DFParquetMetadata::new(store.as_ref(), &file.object_meta).with_file_metadata_cache(Some(cache)).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await?;
+            let meta = paged(&ctx, &files, &file).await?; // (so only the rows' pages are read)
             let selection = RowSelection::from_consecutive_ranges(rows.iter().map(|r| *r..*r + 1), meta.file_metadata().num_rows() as usize);
             let mut file = file.with_extension(ParquetRowSelection::new(selection));
             file.range = None;

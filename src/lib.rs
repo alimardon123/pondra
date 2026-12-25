@@ -230,6 +230,7 @@ mod held;
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;
+mod keys_first;
 mod same_names;
 mod apart;
 mod late_rows;

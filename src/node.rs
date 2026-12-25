@@ -1075,6 +1075,21 @@ mod tests {
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
     async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_on(super::native(true)).await } // (a guest's node: `node::start_app` starts no loops)
 
+    /// Lets go of the columns `app`'s lake holds in memory, once those that a last query's reads started to load are in: the next read is of
+    /// the files.
+    async fn cold(app: &crate::app::App) {
+        let hot = crate::hot::of(&app.lake);
+        for _ in 0..2000 {
+            if hot.usage().2 == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(hot.usage().2, 0, "the last query's loads are done");
+        hot.trim(usize::MAX);
+        assert_eq!(hot.usage().0, 0, "no column is held");
+    }
+
     /// `lake_app`, on `node`.
     async fn lake_app_on(node: std::sync::Arc<crate::node_state::NodeState>) -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_as(node, 0).await }
 
@@ -15629,6 +15644,60 @@ mod tests {
         .await
     }
 
+    /// A join's few keys are looked up in the files of its other side before that side's other columns are unpacked
+    /// (`keys_first`), and its answer is that of the same join by a key no scan is told (`k + 0`): of each kind of join, a text
+    /// key, two keys, one of another width, NULLs and rows twice in the few, a table's log beside its files, a row deleted, a
+    /// condition that may fail on a row. With many keys, or no column but the key to unpack, the scan is read as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joins_few_keys_are_looked_up_in_the_files_first() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = |from: usize, to: usize| format!("SELECT value * 7919 % 200003 AS k, 'v' || (value * 7919 % 200003) AS v, CASE WHEN value % 2 = 0 THEN value::VARCHAR ELSE 'none' END AS u, md5(value::VARCHAR) || md5((value + 1)::VARCHAR) AS w FROM range({from}, {to})");
+            for sql in [
+                "CREATE TABLE wide (k BIGINT, v VARCHAR, u VARCHAR, w VARCHAR)".to_string(),
+                "CREATE TABLE keyed (k BIGINT PRIMARY KEY, v VARCHAR, u VARCHAR, w VARCHAR)".to_string(),
+                format!("INSERT INTO wide {}", rows(0, 200003)),
+                format!("INSERT INTO keyed {}", rows(0, 200003)),
+                "INSERT INTO wide VALUES (NULL, NULL, NULL, 'of no key')".to_string(),
+                "CREATE TABLE few (k INT, v VARCHAR, n BIGINT)".to_string(),
+                "INSERT INTO few VALUES (7919, 'v7919', 1), (7919, 'v7919', 2), (15838, 'v15838', 3), (300000, 'v300000', 4), (NULL, NULL, 5), (39595, 'v3', 6)".to_string(),
+                "CREATE TABLE many AS SELECT value AS k FROM range(0, 200000, 1000)".to_string(),
+                "CHECKPOINT".to_string(),
+                "DELETE FROM wide WHERE k = 15838 AND w LIKE '%a%'".to_string(),
+                "INSERT INTO wide VALUES (7919, 'v7919', '7', 'in the log')".to_string(),
+                "INSERT INTO keyed VALUES (7919, 'v7919', '7', 'in the log') ON CONFLICT (k) DO UPDATE SET w = excluded.w".to_string(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (sql, first) in [
+                ("SELECT w.*, f.n FROM few f JOIN {t} w ON w.k = f.k", true),
+                ("SELECT w.*, f.n FROM few f LEFT JOIN {t} w ON w.k = f.k", true),
+                ("SELECT * FROM {t} w WHERE w.k IN (SELECT k FROM few)", true),
+                ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k AND w.v = f.v", true),
+                ("SELECT w.w, w.u, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE w.w > '3'", true),
+                ("SELECT w.w, count(*) AS n FROM few f JOIN {t} w ON w.k = f.k GROUP BY w.w", true),
+                ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE 1000 / (w.k + 1) >= 0", false),
+                ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE w.u <> 'none' AND CAST(w.u AS BIGINT) > 10", false),
+                ("SELECT w.w, g.n FROM few f JOIN (SELECT * FROM {t} WHERE u <> 'none') w ON w.k = f.k JOIN few g ON CAST(w.u AS BIGINT) = g.k", true),
+                ("SELECT w.w FROM many m JOIN {t} w ON w.k = m.k", false),
+                ("SELECT w.k, f.n FROM few f JOIN {t} w ON w.k = f.k", false),
+                ("SELECT w.*, f.n FROM few f RIGHT JOIN {t} w ON w.k = f.k WHERE w.k < 9000", false),
+            ] {
+                for table in ["wide", "keyed"] {
+                    let sql = sql.replace("{t}", table);
+                    cold(&app).await;
+                    let told = tokio::time::timeout(std::time::Duration::from_secs(30), run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap_or_else(|_| panic!("hangs: {sql}")).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let left_out = told.match_indices("pushdown_rows_pruned=").any(|(i, m)| !told[i + m.len()..].starts_with('0'));
+                    assert_eq!(left_out, first, "{sql}: {told}");
+                    let sorted = async |sql: &str| { let mut lines: Vec<String> = run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).lines().map(String::from).collect(); lines.sort(); lines };
+                    assert_eq!(sorted(&sql).await, sorted(&sql.replace("w.k = ", "w.k + 0 = ").replace("w.k IN", "w.k + 0 IN")).await, "{sql}");
+                }
+            }
+        }
+        .await
+    }
+
     /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection
     /// between (`hot::TopFirst`), so the first file sets its bound and the rest are pruned as they open, by the ranges and
     /// the no-NULLs their entries keep: `DESC` puts NULLs first, so its bound is `at IS NULL OR at > b`. Before, going down
@@ -15658,18 +15727,7 @@ mod tests {
             };
             // (a lake held in memory loads a file's columns on its first read, `hot`: once the last query's loads are done,
             // they are let go of, so the next reads the table's files from the store, the path this is about)
-            let cold = || async {
-                let hot = crate::hot::of(&app.lake);
-                for _ in 0..2000 {
-                    if hot.usage().2 == 0 {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                assert_eq!(hot.usage().2, 0, "the last query's loads are done");
-                hot.trim(usize::MAX);
-                assert_eq!(hot.usage().0, 0, "no column is held");
-            };
+            let cold = || cold(&app);
             let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
             for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
                 let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
