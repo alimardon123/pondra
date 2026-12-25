@@ -1,0 +1,49 @@
+# COLLATE: "C" and its like are the order text has here; another name is refused, a language's too in an expression. Answers and
+# codes are Postgres 16's, but a language's (0A000 here).
+statement ok
+CREATE TABLE coll (a TEXT COLLATE "C", b TEXT COLLATE pg_catalog."default" NOT NULL)
+
+statement ok
+INSERT INTO coll VALUES ('b', 'x'), ('B', 'y'), ('a', 'z')
+
+query T
+SELECT a FROM coll ORDER BY a COLLATE "C"
+----
+B
+a
+b
+
+query TT
+SELECT a, max(b COLLATE "POSIX") FROM coll WHERE a COLLATE "C" < 'b' GROUP BY a ORDER BY 1
+----
+B y
+a z
+
+query T
+SELECT ('A' = 'a' COLLATE "C")::text
+----
+false
+
+statement ok
+CREATE TABLE coll_en (a TEXT COLLATE "en_US.utf8" PRIMARY KEY, b TEXT COLLATE "de-x-icu")
+
+statement ok
+DROP TABLE coll_en
+
+statement error 42704
+SELECT 'A' = 'a' COLLATE nosuch
+
+statement error 42704
+CREATE TABLE coll_ci (a TEXT COLLATE "ci" PRIMARY KEY)
+
+statement error 0A000
+SELECT a FROM coll ORDER BY a COLLATE "en_US"
+
+statement error 42704
+CREATE INDEX coll_i ON coll (b COLLATE nosuch)
+
+statement error 42704
+CREATE VIEW coll_v AS SELECT a COLLATE nosuch AS a FROM coll
+
+statement ok
+DROP TABLE coll
