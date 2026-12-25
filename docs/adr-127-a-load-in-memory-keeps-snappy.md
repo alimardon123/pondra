@@ -33,14 +33,18 @@ time:
 
 | Table | Into memory, before | After | Into a folder, before | After |
 |---|---:|---:|---:|---:|
-| lineitem (205 MB) | 1,167 ms | MEM1 | 1,225 ms | FOL1 |
-| orders (56 MB) | 591 ms | MEM2 | 658 ms | FOL2 |
-| partsupp (42 MB) | 503 ms | MEM3 | 650 ms | FOL3 |
-| customer (12 MB) | 176 ms | MEM4 | 170 ms | FOL4 |
-| part (6 MB) | 156 ms | MEM5 | 133 ms | FOL5 |
+| lineitem (205 MB) | 1,151 ms | 650 ms | 1,225 ms | 1,121 ms |
+| orders (56 MB) | 591 ms | 179 ms | 644 ms | 389 ms |
+| partsupp (42 MB) | 499 ms | 116 ms | 491 ms | 295 ms |
+| customer (12 MB) | 130 ms | 57 ms | 150 ms | 106 ms |
+| part (6 MB) | 120 ms | 51 ms | 126 ms | 81 ms |
+
+The CPU of a load into memory is about 0.55 of what it was (lineitem 4.1 to 2.4 s); into a folder it is the same.
 
 ## Consequences
 
 - A lake in memory holds more after such a load: 398 MB for the eight tables of SF1, not 305. TPC-H's 22 queries take the same (0.71 s
   both; their first run 1.36 s, not 1.51).
+- A load into a folder of a file under 32 MB a core takes more memory while it runs: 360 MB at its peak for orders, not 252, the
+  chunks packed ahead. A bigger file's load takes what it took.
 - Such a table has Snappy and ZSTD files side by side, as a page's does. A later merge of its files writes ZSTD.
