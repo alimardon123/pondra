@@ -11482,7 +11482,8 @@ mod tests {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            let run = |sql: String| async { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            let (app, node) = (&app, &node);
+            let run = |sql: String| async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
             for sql in ["CREATE TABLE k (a INT, b TEXT, v INT, PRIMARY KEY (a, b))", "CREATE TABLE o (id INT, a BIGINT, b TEXT)", "INSERT INTO k VALUES (1, 'x', 5), (2, 'y', 6)", "INSERT INTO o VALUES (1, 1, 'x'), (2, 1, 'y')", "CHECKPOINT"] {
                 run(sql.into()).await;
             }
