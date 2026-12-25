@@ -36905,7 +36905,7 @@ def cursors():
 
         # Grants: a user's DECLARE is checked against what it may read, as a query is (this makes the node
         # require a sign-in, so it comes last).
-        sql(A.port, "CREATE USER ann PASSWORD 'ann-password-1'; GRANT SELECT ON own TO ann")  # (one request: the node is open until its first user)
+        sql(A.port, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER; CREATE USER ann PASSWORD 'ann-password-1'; GRANT SELECT ON own TO ann")  # (one request: the node is open until its first user)
         with psycopg.connect(f"host=127.0.0.1 port={pg} user=ann password=ann-password-1 dbname=lake") as c:
             allowed = first_error(c, "DECLARE g CURSOR FOR SELECT id FROM own", "FETCH 1 FROM g")
             refused = first_error(c, "DECLARE g CURSOR FOR SELECT id FROM big")
