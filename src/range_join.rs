@@ -523,7 +523,12 @@ impl ExecutionPlan for RangeJoinExec {
 
     fn statistics_from_inputs(&self, input: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> { self.plain.statistics_from_inputs(input, args) }
 
-    fn metrics(&self) -> Option<MetricsSet> { Some(self.metrics.clone_inner()) }
+    fn metrics(&self) -> Option<MetricsSet> {
+        match self.held.known() {
+            Some(Way::Plain(way)) => way.join.metrics(),
+            _ => Some(self.metrics.clone_inner()),
+        }
+    }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         self.replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))

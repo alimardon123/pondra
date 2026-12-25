@@ -203,7 +203,7 @@ mod tests {
         let rows = collect(plan.clone(), ctx.task_ctx()).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         let mut spilled = 0;
         crate::optimize::any_exec(&plan, &mut |p| {
-            spilled += p.metrics().filter(|_| p.name() == "NestedLoopJoinExec").and_then(|m| m.spill_count()).unwrap_or(0);
+            spilled += p.metrics().filter(|_| matches!(p.name(), "NestedLoopJoinExec" | "RangeJoinExec")).and_then(|m| m.spill_count()).unwrap_or(0);
             false
         });
         let said = displayable(plan.as_ref()).indent(false).to_string();
@@ -220,25 +220,26 @@ mod tests {
         let held = "(SELECT i AS id, i / 50 AS n, repeat('y', 250) || i AS t FROM generate_series(1, 60000) g(i)) l";
         // (many rows by its estimate, so that it isn't the one held)
         let asks = "(SELECT i % 100 AS k, i FROM generate_series(1, 400000) g(i) WHERE i % 10000 < 1) r";
-        let on = "l.id % 1000 < r.k + r.i / 10000 AND l.n > r.i / 100000";
         let of = "count(*), sum(length(l.t)), sum(l.id), sum(l.n)";
         let mut went = 0;
-        for sql in [
-            format!("SELECT {of}, sum(r.i) FROM {held} JOIN {asks} ON {on}"),
-            format!("SELECT {of}, sum(r.i) FROM {held} LEFT JOIN {asks} ON {on}"),
-            format!("SELECT {of}, sum(r.i) FROM {held} RIGHT JOIN {asks} ON {on}"),
-            format!("SELECT {of}, sum(r.i) FROM {held} FULL JOIN {asks} ON {on}"),
-            format!("SELECT {of} FROM {held} WHERE EXISTS (SELECT 1 FROM {asks} WHERE {on})"),
-            format!("SELECT {of} FROM {held} WHERE NOT EXISTS (SELECT 1 FROM {asks} WHERE {on})"),
-            format!("SELECT {of} FROM {held} WHERE l.id % 7 = 1 OR EXISTS (SELECT 1 FROM {asks} WHERE {on})"),
-        ] {
-            let (want, _, spilled) = asked(&free, &sql).await;
-            assert_eq!(spilled, 0, "{sql}");
-            let (got, plan, spilled) = asked(&tight, &sql).await;
-            assert!(plan.contains("NestedLoopJoinExec"), "{sql}\n{plan}");
-            assert_eq!(got, want, "{sql}\n{plan}");
-            went += (spilled > 0) as usize;
+        for (join, on) in [("NestedLoopJoinExec", "(l.id % 1000 = r.k + r.i / 10000 OR l.id = r.i)"), ("RangeJoinExec", "l.id % 1000 < r.k + r.i / 10000 AND l.n > r.i / 100000")] {
+            for sql in [
+                format!("SELECT {of}, sum(r.i) FROM {held} JOIN {asks} ON {on}"),
+                format!("SELECT {of}, sum(r.i) FROM {held} LEFT JOIN {asks} ON {on}"),
+                format!("SELECT {of}, sum(r.i) FROM {held} RIGHT JOIN {asks} ON {on}"),
+                format!("SELECT {of}, sum(r.i) FROM {held} FULL JOIN {asks} ON {on}"),
+                format!("SELECT {of} FROM {held} WHERE EXISTS (SELECT 1 FROM {asks} WHERE {on})"),
+                format!("SELECT {of} FROM {held} WHERE NOT EXISTS (SELECT 1 FROM {asks} WHERE {on})"),
+                format!("SELECT {of} FROM {held} WHERE l.id % 7 = 1 OR EXISTS (SELECT 1 FROM {asks} WHERE {on})"),
+            ] {
+                let (want, _, spilled) = asked(&free, &sql).await;
+                assert_eq!(spilled, 0, "{sql}");
+                let (got, plan, spilled) = asked(&tight, &sql).await;
+                assert!(plan.contains(join), "{sql}\n{plan}");
+                assert_eq!(got, want, "{sql}\n{plan}");
+                went += (spilled > 0) as usize;
+            }
         }
-        assert!(went >= 5, "{went} went to disk");
+        assert!(went >= 10, "{went} went to disk");
     }
 }
