@@ -564,6 +564,16 @@ fn packs(values: &[i64], width: usize) -> bool {
     step < bits(apart.len().saturating_sub(1) as u64) || many && step < width
 }
 
+/// Are the numbers of a column that another writer wrote plain better bit-packed (`packs`)? By the first of `plain`, a page's
+/// numbers as Parquet holds them, each INT32 or INT64 (`physical`).
+pub fn packs_page(plain: &[u8], physical: Physical) -> bool {
+    match physical {
+        Physical::INT32 => packs(&plain.chunks_exact(4).take(LOOKED).map(|v| i32::from_le_bytes(v.try_into().unwrap()).into()).collect::<Vec<_>>(), 32),
+        Physical::INT64 => packs(&plain.chunks_exact(8).take(LOOKED).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>(), 64),
+        _ => false,
+    }
+}
+
 /// Writer options with the Parquet file's own types only: no Arrow schema in its footer, which would
 /// have other engines' Arrow read strings as views (`string_view`), which PyArrow can't yet take
 /// rows of — PyIceberg applying a position delete, say.
