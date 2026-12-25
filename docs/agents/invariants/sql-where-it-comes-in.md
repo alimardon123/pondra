@@ -155,3 +155,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    Kept as `dev.public` in the path, the database was lost at the first `SET search_path`, which every pg_dump file begins with, and the
    file's tables were made here. `path::tests::a_paths_schemas_are_the_sessions_databases`,
    `node::tests::a_session_stays_in_the_database_it_connected_to`; `harness.py use`: "a dump restored with dbname=other…".
+589. **A comment beside a statement changes no answer** (`text::uncommented`): what tells a statement of Pondra's own by its text
+   (the front, `write::parse`, `statement::plain_statement`, `routines::one`) reads it with spaces for the comments before it, so an
+   error's place stays, and without those after it; the logs, the history and an object's kept text have it as it was sent. dbt and
+   editors send one with each statement, and 35 kinds of statement answered otherwise. `harness.py found`: "a comment before and
+   after…"; `cargo test --lib a_comment_beside uncommented`.

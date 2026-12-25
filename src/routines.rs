@@ -1381,11 +1381,12 @@ pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<
     crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
 }
 
-async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
+async fn one_in(app: &App, sent: &str, who: Who, job: Option<String>) -> Result<Answer> {
+    let sql = &*crate::text::uncommented(sent); // (the logs and an object's text have it as `sent`)
     let by = who.by.clone(); // (its log lines' and history's: `audit::statement`)
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
-        let answer = crate::audit::statement(app, by.as_ref(), sql, Box::pin(crate::txn::command(app, word, sql, job.as_deref()))).await; // (on the heap: procedures call procedures deep)
+        let answer = crate::audit::statement(app, by.as_ref(), sent, Box::pin(crate::txn::command(app, word, sql, job.as_deref()))).await; // (on the heap: procedures call procedures deep)
         crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
         let (tag, warning) = answer?;
         warning.into_iter().for_each(|w| heard(crate::rules::txn::warning(w)));
@@ -1397,7 +1398,7 @@ async fn one_in(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<A
         crate::txn::apart(app).await?;
     }
     let shows = who.scope.shows_code(); // (a failed transaction's words, as its caller is told them)
-    guarded(app, by.as_ref(), shows, sql, Box::pin(one_or_locked(app, sql, who, job))).await // (on the heap: procedures call procedures deep)
+    guarded(app, by.as_ref(), shows, sent, Box::pin(one_or_locked(app, sql, who, job))).await // (on the heap: procedures call procedures deep)
 }
 
 /// Does `sql`, sent with other statements and no BEGIN, commit as it goes, or not run in a transaction at all, whatever it writes
@@ -1467,7 +1468,6 @@ pub(crate) fn one_of<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<Strin
 
 /// `one_of`'s body, as its box polls it.
 async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
-    let sql = &*crate::text::uncommented(sql);
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {

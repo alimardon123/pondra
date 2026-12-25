@@ -143,7 +143,7 @@ pub fn first_word(sql: &str) -> &str {
 
 /// `sql` with nothing around its statement: spaces where the comments before its first word stood, so each place in it is the
 /// one it was, and nothing where those after its last did. What reads a statement by its text reads this (the front, `write::parse`,
-/// `routines::one_of`), so a comment beside it, as dbt and other tools put there, changes no answer; the history and an object's
+/// `statement::plain_statement`, `routines::one`), so a comment beside it, as dbt and other tools put there, changes no answer; the history and an object's
 /// kept text have it as it was sent. (Only a text that ends as a comment may is walked to find where its code ends.)
 pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
     let (lead, mut s) = (sql.len() - first_word(sql).len(), sql.trim_end());
