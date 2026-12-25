@@ -14,7 +14,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 42. **A row inside a session already emitted is late** (`views::sessions`: the `_last` join, per
    key, against the view's own rows). Without it a late row re-emits its session, longer
    (`harness.py sessions` fails). The `w/{v}` bound is a lower bound: written after the append,
-   stale is only slower.
+   stale is only slower. A run whose append was a conflict (another one emitted first) moves none: its
+   sessions aren't in, and a bound past them would leave them behind (`a_session_views_overtaken_run_moves_no_bound`).
 45. **A view's or task's rows go into its table by position, cast** (`query::cast_as`): strings
    a query reads from files are views, the table holds plain ones. `with_schema` refused them, and
    a view that took a string from a table it joins failed every flush (`harness.py asof`'s

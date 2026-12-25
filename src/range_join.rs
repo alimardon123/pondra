@@ -8,19 +8,19 @@
 //! so that among those rows the ones it lets through are found without a look at the others (`Held::met`). What else the
 //! condition says is asked of the pairs left.
 //!
-//! The nested loop stays where few rows are held, which it compares quicker, and where the memory for them is refused: it knows
-//! how to go on from disk.
+//! The nested loop stays where few rows are held, which it compares quicker, and where the memory for them is refused: it goes
+//! on from disk (`nested_rows`, which reads the held side for both).
 
+use crate::nested_rows::{self, ForAll, Side};
 use crate::order_keys::zeroed;
 use crate::packed_sort::places;
 use crate::undecided::may_fail;
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
-use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, not, take};
+use datafusion::arrow::compute::{filter, filter_record_batch, not, take};
 use datafusion::arrow::datatypes::{Decimal128Type, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, JoinSide, JoinType, Result, Statistics};
-use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Operator;
@@ -29,11 +29,11 @@ use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::joins::utils::{build_join_schema, ColumnIndex, JoinFilter};
-use datafusion::physical_plan::joins::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};
+use datafusion::physical_plan::joins::NestedLoopJoinExec;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions, StatisticsArgs};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -83,15 +83,15 @@ struct By {
 pub(crate) struct RangeJoinExec {
     plain: Arc<dyn ExecutionPlan>, // the nested loop it stands for
     by: Arc<By>,
-    held: Arc<tokio::sync::OnceCell<Way>>,
+    held: ForAll<Way>,
     metrics: ExecutionPlanMetricsSet,
 }
 
 /// What a join runs as, known once the held side's rows are in.
 #[derive(Debug, Clone)]
 enum Way {
-    Sorted(Arc<Held>),
-    Plain(Arc<dyn ExecutionPlan>),
+    Sorted(Arc<Held>, Arc<Side>), // (the side counts the rows' memory)
+    Plain(nested_rows::Way),
 }
 
 impl RangeJoinExec {
@@ -367,6 +367,7 @@ impl By {
 struct Asking {
     by: Arc<By>,
     held: Arc<Held>,
+    _side: Arc<Side>,
     input: SendableRecordBatchStream,
     schema: SchemaRef,
     rows: usize, // (of a batch handed up)
@@ -533,17 +534,18 @@ impl ExecutionPlan for RangeJoinExec {
     }
 
     fn execute(&self, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let (plain, by, held, schema) = (self.plain.clone(), self.by.clone(), self.held.clone(), self.schema());
+        let (plain, by, schema) = (self.plain.clone(), self.by.clone(), self.schema());
+        let held = self.held.get(|| way(plain.clone(), by.clone(), ctx.clone()).boxed());
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let given = baseline.clone();
         let out = futures::stream::once(async move {
-            let held = match held.get_or_try_init(|| way(&plain, &by, &ctx)).await?.clone() {
+            let (held, side) = match held.await? {
                 Way::Plain(plain) => return plain.execute(partition, ctx),
-                Way::Sorted(held) => held,
+                Way::Sorted(held, side) => (held, side),
             };
             let input = plain.children()[1].execute(partition, ctx.clone())?;
             let met = if by.kind.held() { vec![false; held.rows.num_rows()] } else { vec![] };
-            let asking = Asking { by, held, input, schema: plain.schema(), rows: ctx.session_config().batch_size(), now: None, met, last: None, baseline };
+            let asking = Asking { by, held, _side: side, input, schema: plain.schema(), rows: ctx.session_config().batch_size(), now: None, met, last: None, baseline };
             let out = futures::stream::try_unfold(asking, |mut a| async move { Ok(a.next().await?.map(|b| (b, a))) });
             Ok(Box::pin(RecordBatchStreamAdapter::new(plain.schema(), out)) as SendableRecordBatchStream)
         })
@@ -554,35 +556,17 @@ impl ExecutionPlan for RangeJoinExec {
 }
 
 /// How the join runs, once its held side is read: sorted, or the nested loop where that is quicker or the memory is refused.
-async fn way(plain: &Arc<dyn ExecutionPlan>, by: &By, ctx: &Arc<TaskContext>) -> Result<Way> {
-    let (left, partitions) = (plain.children()[0], plain.output_partitioning().partition_count());
-    let memory = MemoryConsumer::new("RangeJoinExec").register(ctx.memory_pool());
-    let read = async {
-        let (mut input, mut batches) = (left.execute(0, ctx.clone())?, vec![]);
-        while let Some(batch) = input.next().await.transpose()? {
-            memory.try_grow(crate::answer::size(&batch))?;
-            batches.push(batch);
-        }
-        Ok::<_, DataFusionError>(batches)
-    };
-    // (the nested loop reads that side again, and goes on from disk)
-    let refused = |e: DataFusionError| if matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) { Ok(Way::Plain(plain.clone())) } else { Err(e) };
-    let batches = match read.await {
-        Ok(batches) => batches,
-        Err(e) => return refused(e),
-    };
-    if batches.iter().map(|b| b.num_rows()).sum::<usize>() >= FEW {
-        let rows = concat_batches(&left.schema(), &batches)?;
-        match Held::new(by, rows, partitions, memory) {
-            Ok(Some(held)) => return Ok(Way::Sorted(Arc::new(held))),
-            Ok(None) => {}
-            Err(e) => return refused(e),
+async fn way(plain: Arc<dyn ExecutionPlan>, by: Arc<By>, ctx: Arc<TaskContext>) -> Result<Way> {
+    let side = nested_rows::read(plain.children()[0], &ctx).await?;
+    if let Some(rows) = side.rows().filter(|rows| rows.num_rows() >= FEW) {
+        let memory = MemoryConsumer::new("RangeJoinExec").register(ctx.memory_pool());
+        match Held::new(&by, rows, plain.output_partitioning().partition_count(), memory) {
+            Ok(Some(held)) => return Ok(Way::Sorted(Arc::new(held), Arc::new(side))),
+            Err(e) if !matches!(e.find_root(), DataFusionError::ResourcesExhausted(_)) => return Err(e),
+            _ => {}
         }
     }
-    let join = plain.downcast_ref::<NestedLoopJoinExec>().expect("the join `Rule` found");
-    let held = MemorySourceConfig::try_new_exec(&[batches], left.schema(), None)?;
-    let join = NestedLoopJoinExecBuilder::new(held, join.right().clone(), *join.join_type()).with_filter(join.filter().cloned()).with_projection_ref(join.projection().clone());
-    Ok(Way::Plain(Arc::new(join.build()?)))
+    Ok(Way::Plain(nested_rows::Way::over(&plain, side)?))
 }
 
 #[cfg(test)]

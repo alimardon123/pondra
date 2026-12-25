@@ -95,7 +95,7 @@ except RuntimeError as e:
 ```
 
 ```text
-500: read-only node
+400: read-only node
 ```
 
 ## Big queries use every node
@@ -133,7 +133,7 @@ is written from one node.
 <Aside type="caution">
 A query that can't be split correctly runs on one node instead: `NOT IN` over a subquery on big
 data, a `LIMIT` inside such a subquery, and a window over all rows. A keyed table is read whole on
-every node, since a key's versions are spread over the files.
+every node, since a key's versions are spread over the files, and a query over keyed tables alone runs on one node.
 </Aside>
 
 ## Serverless, from any machine
@@ -245,9 +245,9 @@ kill $(cat cluster/node2.pid cluster/node3.pid cluster/reader.pid)
 
 <Aside type="caution">
 All commits of one lake go through one leader in one sequence. That work is only metadata, but past
-many thousands of commits a second the answer is several lakes, not more nodes. Clusters are tested
-as several processes on one machine and against a slow simulated bucket, not yet measured across
-real machines, so expect the numbers on your network to differ. There is no transaction across
+many thousands of commits a second the answer is several lakes, not more nodes. The biggest
+cluster measured is three machines in one data centre
+([Performance](/pondra/concepts/performance/#more-than-one-machine)). There is no transaction across
 lakes, and Kafka consumer-group membership lives in the leader's memory, so after a failover
 consumers rejoin.
 </Aside>

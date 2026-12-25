@@ -309,7 +309,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    projections, filters and aliases keeps its sort, and so do a LIMIT's rows; `array_agg`, `string_agg`, `first`, `row_number()
    OVER ()`, `lag`, a `DISTINCT ON` that say no order of their own are given the subquery's keys (`carried`: one it doesn't
    select under `__pondra_order_N`); every other sort is dropped, as before. A new aggregate that takes its rows in turn goes
-   in `IN_TURN`. A DISTINCT one that says no order gives its values from the least to the greatest, as Postgres's (`ordered_aggs::DistinctSorted`
+   in `IN_TURN`. A DISTINCT one that says no order gives its values from the least to the greatest, as Postgres's (`ordered_aggs::OverLists`
    sorts the list once it is made: an ORDER BY in the call would sort every row). `cargo test --lib kept_order::`,
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
 573. **A sort of numbers gives DataFusion's order to the bit** (`packed_sort.rs`). A row's keys (integers, floats, booleans, moments,
@@ -378,10 +378,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    each time it is asked (`random()`) has no first row and is left alone. The rule runs before the one that places sorts and
    exchanges, which puts a sort over the step where an order is asked for. `cargo test --lib first_rows::`,
    tests/forms/first_rows.slt
-572. **Lists in an order come from rows sorted by group** (`ordered_aggs::ListsInOrder`). A GROUP BY whose `array_agg`s and
-   `string_agg`s all ask for one order is one step over its groups' rows sorted by group and then by that order; any other
-   aggregate that heeds an order (`first_value`), a DISTINCT, or a second order keeps DataFusion's two steps.
-   `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt
+572. **Lists in an order come from rows sorted once** (`ordered_aggs::ListsInOrder`). An aggregation whose `array_agg`s and
+   `string_agg`s say an order is one step: under a GROUP BY over its groups' rows sorted by group and then by the first list's
+   order, with none over the partitions' sorted rows merged. A list that says another order holds its rows and sorts them when
+   their groups are done (`own_order`), so it has no state and must never run in two steps. A DISTINCT that says an order keeps
+   DataFusion's two steps. An item of such a list, `(array_agg(x ORDER BY y))[n]`, is its first or last row, or under a GROUP BY
+   the list's item (`OverLists`): DataFusion's `nth_value` can take rows in one order alone, and two of them were refused.
+   `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt, tests/forms/lists_in_order.slt
 579. **A ROLLUP's rows are looked up once while its groups are few** (`sets_once.rs`). A partial aggregate of grouping sets, one of
    which is of all the keys, finds its groups by all of them in `few_groups`' table, and puts each group up once for each set, with
    its states: rows as the partial aggregate's own, which the final one merges. (No second table of each set's groups: a
@@ -390,3 +393,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
    list, stay with DataFusion's.
    `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`
+588. **A nested loop join reads the side it holds once** (`nested_rows.rs`). Into memory, or to disk from the batch on whose memory
+   is refused; the join is given rows it may read again. From disk, a join that hands up held rows by whether they were met (LEFT,
+   FULL, EXISTS, NOT EXISTS, a mark) reads its other side as one partition: DataFusion's own way there hands each such row up
+   once for each partition of it.
+   `cargo test --lib nested_rows::`

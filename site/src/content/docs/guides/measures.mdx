@@ -444,9 +444,9 @@ Each row carries:
 - `_row_id` and `_version`: the row's id, and the commit that wrote it.
 
 ```text
-_measure  region  day         amount  _table  _row_id  _version
-revenue   north   2026-01-05  120.0   orders  17       4
-revenue   north   2026-01-05  35.5    orders  22       6
+_measure  day         region  status  amount  _table  _row_id  _version
+revenue   2026-01-05  north   paid    120.0   orders  17       4
+revenue   2026-01-05  north   paid    35.5    orders  22       6
 ```
 
 The values above are only an example. Aggregating the rows with the measure's own aggregate gives the number:
@@ -708,7 +708,7 @@ materialized view):
 | `SELECT status, region AT (ALL) FROM sales GROUP BY status, region` | `AT (…) follows a measure of sales, not region` | `AT` after `MEASURE(…)`: a plain column has one value per row already |
 | `SELECT region FROM sales WHERE MEASURE(revenue) AT (ALL) > 50 GROUP BY region` | `AT (…) gives a measure's value: use it in the SELECT list, HAVING or ORDER BY, not WHERE` | `HAVING MEASURE(revenue) AT (ALL) > 50` |
 | `SELECT region, MEASURE(revenue) AT (ALL city) FROM sales GROUP BY region` | `AT (ALL city): no dimension city in sales (its dimensions: day, region, status)` | One of the view's dimensions |
-| `SELECT region, MEASURE(revenue) FILTER (WHERE status = 'paid') AS paid FROM sales GROUP BY region` | `MEASURE(revenue) FILTER (WHERE …) isn't taken: a measure is read over its group's context, so write MEASURE(revenue) AT (SET d = v) for one value of a dimension the query doesn't group by …` | `MEASURE(revenue) AT (SET status = 'paid')` (while `status` isn't grouped), or a boolean dimension in the view and `AT (SET that = true)` |
+| `SELECT region, MEASURE(revenue) FILTER (WHERE status = 'paid') AS paid FROM sales GROUP BY region` | `measure(revenue) FILTER (WHERE …) isn't taken: a measure is read over its group's context, so write MEASURE(revenue) AT (SET d = v) for one value of a dimension the query doesn't group by …` | `MEASURE(revenue) AT (SET status = 'paid')` (while `status` isn't grouped), or a boolean dimension in the view and `AT (SET that = true)` |
 | `SELECT region, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS r FROM sales GROUP BY region` | `CURRENT day needs day in GROUP BY, or WHERE day = …: it is the group's value of day` | `GROUP BY region, day`, or a `WHERE day = …` that pins the day |
 | `SELECT region, balance FROM accounts GROUP BY region` (no time column) | `measure balance adds up over time as over_time = 'last' says, and accounts has no time column to say which time is last: ALTER VIEW accounts SET (time = 'day')` | Name the view's time column |
 | `SELECT region, revenue, tickets FROM sales JOIN support USING (region) GROUP BY region` (no fact on `support`) | `views with measures join on dimensions that link to one key: support.region has no link to regions.code, as sales.region has: ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED` | Add the fact the message names |
@@ -828,16 +828,16 @@ SHOW CREATE SCHEMA shop WITH (format = 'mermaid', level = 'logical');
 erDiagram
     customers {
         bigint id PK
-        varchar email UK
+        text email UK
     }
     orders {
         bigint id PK
         bigint customer_id FK
-        double amount
+        double_precision amount
     }
     sales {
         bigint customer_id
-        double revenue "measure sum(amount)"
+        double_precision revenue "measure sum(amount)"
     }
     orders }o..|| customers : "orders_customer_id_fkey"
 ```
@@ -877,8 +877,8 @@ datasets:
     data:
       sql: |-
         CREATE TABLE shop.customers (
-          id BIGINT,
-          email VARCHAR,
+          id bigint,
+          email text,
           CONSTRAINT customers_pkey PRIMARY KEY (id) NOT ENFORCED,
           CONSTRAINT customers_email_key UNIQUE (email) NOT ENFORCED
         );
@@ -904,9 +904,9 @@ datasets:
     data:
       sql: |-
         CREATE TABLE shop.orders (
-          id BIGINT,
-          customer_id BIGINT,
-          amount DOUBLE,
+          id bigint,
+          customer_id bigint,
+          amount double precision,
           CONSTRAINT orders_pkey PRIMARY KEY (id) NOT ENFORCED,
           CONSTRAINT orders_customer_id_fkey FOREIGN KEY (customer_id) REFERENCES shop.customers(id) NOT ENFORCED
         );

@@ -231,11 +231,12 @@ bob   1  2      2026-09-29T10:02:00  2026-09-29T10:02:30
 Bob's rows at 10:00:25 and 10:02:00 are more than 30 seconds apart, so they are two sessions. Cy's
 row moved the watermark to 10:04:55, which closed everything before it. A row that falls inside a
 session already kept is late, and is left out. A row behind the watermark whose session isn't over
-yet still counts.
+yet still counts. A session view made over rows already in the table starts from them, as a window
+view does.
 
 <Aside type="caution">
-A session view starts from the moment it is created; rows already in the table are not part of
-it.
+A row that comes after its session was kept is left out, and nothing counts it. Give `lateness` as long
+as your rows may be out of order.
 </Aside>
 
 <Aside type="note">
@@ -247,6 +248,7 @@ that gives one is refused, naming what to write instead, and a view made with th
 
 - There is one watermark per source table, not per partition or node. A source that goes quiet
   holds it: its last sessions wait for more rows (a window view's `idle` moves it on).
-- Top-N by event time, timers and `MATCH_RECOGNIZE` don't exist.
+- Top-N by event time and timers don't exist. For patterns in ordered rows, use
+  [`MATCH_RECOGNIZE`](/pondra/sql/row-patterns/).
 - A window view's late rows are counted (`pondra.flows`' `late_rows`), not kept apart; there's no
   side output for them. A session view leaves its late rows out without counting them yet.

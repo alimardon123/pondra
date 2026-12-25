@@ -7,7 +7,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 Pondra's SQL is [Apache DataFusion's](https://datafusion.apache.org/user-guide/sql/scalar_functions.html),
 so every function in DataFusion's lists works here: strings, math, dates, arrays, `regexp_*`,
-`window` functions and aggregates. This page lists what Pondra adds. For the functions you make
+`window` functions and aggregates. This page lists what Pondra adds, and
+[`pondra.functions`](/pondra/sql/system-tables/#functions) says what a function does, by its name. For the functions you make
 yourself, see [`CREATE FUNCTION`](/pondra/sql/statements/#functions-procedures-and-tasks).
 
 ## Spark's functions
@@ -29,10 +30,10 @@ Spark's names, by kind. Each one works under its own name:
 
 | Kind | Names |
 |---|---|
-| Strings and text | `char`, `format_string`, `ilike`, `like`, `is_valid_utf8`, `luhn_check`, `make_valid_utf8`, `parse_url`, `try_parse_url`, `quote`, `soundex`, `space`, `str_to_map`, `try_url_decode`, `url_decode`, `url_encode` |
+| Strings and text | `char`, `format_string`, `ilike`, `like`, `is_valid_utf8`, `luhn_check`, `make_valid_utf8`, `parse_url`, `try_parse_url`, `quote`, `soundex`, `space`, `str_to_map`, `try_url_decode` |
 | Encodings and hashes | `base64`, `unbase64`, `bin`, `hex`, `unhex`, `crc32`, `sha1`, `sha2`, `xxhash64` |
 | Numbers and bits | `bit_count`, `bit_get`, `bitwise_not`, `shiftleft`, `shiftright`, `shiftrightunsigned`, `expm1`, `hypot`, `mod`, `negative`, `pmod`, `rint`, `width_bucket` |
-| Dates and times | `add_months`, `date_add`, `date_diff`, `date_sub`, `from_utc_timestamp`, `to_utc_timestamp`, `hour`, `minute`, `second`, `last_day`, `make_dt_interval`, `make_interval`, `monthname`, `next_day`, `time_trunc`, `unix_date`, `unix_micros`, `unix_millis`, `unix_seconds`, `weekday` |
+| Dates and times | `add_months`, `date_add`, `date_diff`, `date_sub`, `from_utc_timestamp`, `to_utc_timestamp`, `hour`, `minute`, `second`, `last_day`, `make_dt_interval`, `make_interval`, `next_day`, `time_trunc`, `unix_date`, `unix_micros`, `unix_millis`, `unix_seconds` |
 | Casts | `spark_cast(n, 'timestamp')`: a number of seconds since 1970, as a timestamp |
 | Arrays and maps | `array`, `elt`, `if`, `map_from_arrays`, `map_from_entries`, `shuffle`, `size`, `slice` |
 | JSON | `json_tuple` |
@@ -43,9 +44,10 @@ Where DataFusion and Spark both have a name and answer differently, the plain na
 and Spark's is the name with `spark_` in front: `spark_abs`, `spark_array_contains`,
 `spark_array_repeat`, `spark_ascii`, `spark_atan2`, `spark_ceil`, `spark_concat`, `spark_concat_ws`,
 `spark_date_part`, `spark_date_trunc`, `spark_factorial`, `spark_floor`, `spark_length`, `spark_pow`,
-`spark_round`, `spark_substring` and `spark_trunc`. Spark's functions of a date's fields are there the same way, so
+`spark_round`, `spark_substring`, `spark_trunc`, `spark_url_decode` and `spark_url_encode`. Spark's functions of a date's fields are there the same way, so
 Pondra's SQL keeps their names free: `spark_year`, `spark_quarter`, `spark_month`, `spark_day`, `spark_dayofmonth`,
-`spark_dayofyear`, `spark_weekofyear` (ISO's week), `spark_dayofweek` (Sunday is 1) and `spark_dayname` (`Wed`), of a
+`spark_dayofyear`, `spark_weekofyear` (ISO's week), `spark_dayofweek` (Sunday is 1), `spark_weekday` (Monday is 0),
+`spark_dayname` (`Wed`) and `spark_monthname` (`Mar`), of a
 date, a timestamp or text of one; and so are `spark_mask`, `spark_to_binary`, `spark_try_to_binary`,
 `spark_try_element_at`, and `spark_startswith`, `spark_endswith` and `spark_contains`, which take bytes as well as text.
 Spark's `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_avg` are there too, as `spark_try_add`,
@@ -115,7 +117,7 @@ SELECT floor(2.5) AS pondra, spark_floor(2.5) AS spark, s.* FROM spark_sql('SELE
 
 ```text
 pondra  spark  f   s
-2.0     2      -3  SQL
+2       2      -3  SQL
 ```
 
 To make the plain names Spark's for a whole session, make Spark SQL its language. `SET language = 'spark'`
@@ -141,8 +143,7 @@ f  tail  sunday
 every door from one listing: the node's own under `pg_catalog`, as Postgres lists its built-ins (the aliases and
 Spark's names too), and the lake's SQL functions, macros and procedures in their schemas.
 `information_schema.parameters` holds their arguments, and `SHOW FUNCTIONS [LIKE 'pattern']` reads the two. Types
-are named as Postgres names them (`text`, `bigint`, `ARRAY`). Before step 8 the SQL door listed DataFusion's own
-under `public` with Arrow's names (`Utf8`), and left the lake's SQL functions out.
+are named as Postgres names them (`text`, `bigint`, `ARRAY`).
 
 ## JSON
 
@@ -521,8 +522,7 @@ indented
 <Aside type="caution">
 `||` on two `JSONB` documents merges them, as Postgres does: `doc || '{"seen": true}'` is `jsonb_concat(doc, '{"seen": true}')`.
 
-The planner doesn't yet know a column is `JSON` when it plans `-` and `#-`, so on a `JSON` column they
-answer a change where Postgres refuses it (`42883`). Keep the documents you change in a `JSONB` column.
+`-` and `#-` on a `JSON` column are refused (`42883`), as Postgres refuses them. Keep the documents you change in a `JSONB` column.
 </Aside>
 
 ## Vectors
@@ -773,6 +773,17 @@ B7    1,234,567.89  [1, 9, 5, 9]  1 day 03:00:00
 In a pattern's flags, `g` replaces every match, `i` ignores case, and `n` keeps `.` from matching a newline and lets `^`
 and `$` match at each line. A pattern can't look ahead or refer back (`(?=…)`, `\1` inside the pattern): it is refused.
 
+## Unique ids and hashes
+
+`gen_random_uuid()` (or `uuid()`) makes a random id, and `uuidv7()` one that sorts by when it was made.
+`uuid_extract_timestamp(id)` reads that time back. pgcrypto's `digest` and `hmac` answer without an extension:
+
+```sql
+SELECT gen_random_uuid() AS id, uuidv7() AS sorted_id;
+SELECT encode(digest('order 7', 'sha256'), 'hex') AS digest,
+       encode(hmac('order 7', 'my key', 'sha256'), 'hex') AS signature;
+```
+
 ## Dates and times
 
 DataFusion's `to_timestamp` turns text or a number into a time. It answers a `TIMESTAMP`, a wall-clock time
@@ -823,8 +834,8 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 | Function | Options |
 |---|---|
 | `read_parquet` | `hive_partitioning`, `union_by_name`, `columns`, `hive_types` |
-| `read_json` | `format` (`newline_delimited`, `array` or `unstructured`; default: found from the files), `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types` |
-| `read_csv` | `header` (default: found from the file, see below), `delim` (or `sep`, `delimiter`, default: found from the file), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
+| `read_json` | `format` (`newline_delimited`, `array` or `unstructured`; default: found from the files), `hive_partitioning`, `union_by_name`, `columns`, `hive_types`, `types`, `compression` |
+| `read_csv` | `header` (default: found from the file, see below), `delim` (or `sep`, `delimiter`, default: found from the file), `quote`, `escape`, `comment`, `new_line`, `all_varchar`, `newlines_in_values`, `compression`, `hive_partitioning`, `union_by_name`, `columns`, `types`, `hive_types` |
 | `read_delta` | `version` |
 | `read_iceberg` | `version`, `snapshot_from_id`, `snapshot_from_timestamp`, `allow_moved_paths` |
 
@@ -839,10 +850,11 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 - A CSV's options that aren't given are found from its first file, as DuckDB finds them: the delimiter (`,`, `|`, `;` or a tab, the
   one that reads the most columns), a `#` that starts comment lines, and whether the first line is a header. It is one when its cells
   don't fit the types of the lines below (`id,name` over `1,x`), or when every column is text; a file of `1,x` and `2,y` has none, and
-  its columns are `column0` and `column1`. Say `header => true` or `false` where the file can't show it. A column with a value like
+  its columns are `column0` and `column1`. Say `header => true` or `false` where the file can't show it. A header's
+  repeated name comes out as `a_1`. A column with a value like
   `01234` is text.
 - A JSON file's form is found from its start: `format` says it (`'array'` for one list of objects, `'unstructured'` for objects over
-  several lines).Names come out as `column0`, `column1`, …, a repeat as `a_1`. A CSV file's leading zeros (`01234`) are text.
+  several lines).
 - `new_line => '\r'` (`read_csv`) is only needed for files whose lines end in `\r`.
 - `all_varchar => true` (`read_csv`) reads every column as text, with no type inference.
 

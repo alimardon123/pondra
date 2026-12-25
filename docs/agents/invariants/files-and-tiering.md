@@ -204,7 +204,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    is read as it stands, sorted by key, and rows of one key come oldest file first; of each key the last row stays, and the others go to
    the table's history. A row is decided once the next one is known, across batches too. Keys compare as SQL compares them
    (`sql_order::order_key`), and a key after a greater one, or a key's rows not in their places' order, is an error (`OutOfOrder`): the
-   rows are sorted instead, so no file's order is trusted, only used. Both files are put once both are whole.
+   rows are sorted instead, so no file's order is trusted, only used; where the pool has no room for a batch of each file, too. The row
+   held between two batches is a copy of its own (a slice would hold all the text read so far). Both files are put once both are whole.
    `cargo test --lib by_key::`, `a_merge_of_sorted_files`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
    what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
