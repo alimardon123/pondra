@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, ListBuilder,
@@ -29,6 +30,9 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use crate::aggregate::groups_accumulator::accumulate::accumulate;
+
+/// How many of a group's values tell how many of them are new to a set they are merged into
+const SAMPLE: usize = 1024;
 
 pub struct PrimitiveDistinctCountGroupsAccumulator<T: ArrowPrimitiveType>
 where
@@ -173,7 +177,18 @@ where
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
             let start = offsets[row_idx] as usize;
             let end = offsets[row_idx + 1] as usize;
-            for &value in &inner_values[start..end] {
+            let run = &inner_values[start..end];
+            let before = self.seen.len();
+            for (i, &value) in run.iter().enumerate() {
+                if i == SAMPLE {
+                    // The values come in the iteration order of the set that `state` drained,
+                    // which hashes as this one does: they fill this set from its front to its
+                    // back. Make room for the ones that are new first, or the front is full
+                    // while the back is empty and every insertion probes through all of it. The
+                    // first values, which are any of them, tell how many are new.
+                    let new = self.seen.len() - before;
+                    self.seen.reserve((run.len() - SAMPLE) * new / SAMPLE);
+                }
                 if self.seen.insert((group_idx, value)) {
                     self.counts[group_idx] += 1;
                 }
@@ -298,6 +313,54 @@ mod tests {
         assert_eq!(
             result.as_any().downcast_ref::<Int64Array>().unwrap(),
             &Int64Array::from(vec![0, 0])
+        );
+        Ok(())
+    }
+
+    /// Partial sets' values come in the order of their slots, which is the order of the
+    /// slots of the set they are merged into: that must not crowd them at its front.
+    #[test]
+    fn states_in_their_sets_own_order_merge_as_fast_as_others() -> Result<()> {
+        // (each fills over half of 2^20 slots: the front of so many has no room for two)
+        const VALUES: i32 = 600_000;
+        let (mut own, mut mixed) = (vec![], vec![]);
+        for first in [0, VALUES] {
+            let values =
+                Arc::new(Int32Array::from_iter_values(first..first + VALUES)) as ArrayRef;
+            let mut partial = PrimitiveDistinctCountGroupsAccumulator::<Int32Type>::new();
+            partial.update_batch(
+                &[Arc::clone(&values)],
+                &vec![0; values.len()],
+                None,
+                1,
+            )?;
+            own.extend(partial.state(EmitTo::All)?);
+            let field = Arc::new(Field::new_list_field(Int32Type::DATA_TYPE, true));
+            let offsets = OffsetBuffer::from_lengths([values.len()]);
+            mixed
+                .push(Arc::new(ListArray::new(field, offsets, values, None)) as ArrayRef);
+        }
+
+        let least = |states: &[ArrayRef]| -> Result<_> {
+            let mut least = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let mut merged =
+                    PrimitiveDistinctCountGroupsAccumulator::<Int32Type>::new();
+                let start = std::time::Instant::now();
+                for state in states {
+                    merged.merge_batch(std::slice::from_ref(state), &[0], 1)?;
+                }
+                least = least.min(start.elapsed());
+                let counts = merged.evaluate(EmitTo::All)?;
+                let all = Int64Array::from(vec![2 * i64::from(VALUES)]);
+                assert_eq!(counts.as_ref(), &all as &dyn Array);
+            }
+            Ok(least)
+        };
+        let (own, mixed) = (least(&own)?, least(&mixed)?);
+        assert!(
+            own < mixed * 3 / 2,
+            "{own:?} in their own order, {mixed:?} in another"
         );
         Ok(())
     }
