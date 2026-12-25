@@ -391,10 +391,14 @@ impl Asking {
         let elapsed = self.baseline.elapsed_compute().clone();
         loop {
             if let Some(now) = self.now.take() {
-                let _timer = elapsed.timer();
-                if let Some(out) = self.ask(now)? {
-                    return Ok(Some(out));
+                let out = {
+                    let _timer = elapsed.timer();
+                    self.ask(now)?
+                };
+                if out.is_some() {
+                    return Ok(out);
                 }
+                tokio::task::yield_now().await; // (a statement told to stop stops here)
                 continue;
             }
             if let Some(last) = &mut self.last {
