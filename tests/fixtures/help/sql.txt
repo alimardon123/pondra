@@ -3,7 +3,7 @@ Run SQL straight against the lake, no server needed. Queries read the bucket (an
 Usage: pondra sql [OPTIONS] <QUERY>
 
 Arguments:
-  <QUERY>  
+  <QUERY>  The SQL to run
 
 Options:
       --lake <LAKE>      The lake: a folder, s3://bucket/prefix, or `:memory:` for one held in this process's memory for its statements (with none, `:memory:`: files are read as they are, and what is written is gone at the end) [alias: --dir]

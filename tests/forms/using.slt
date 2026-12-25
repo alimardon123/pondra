@@ -758,3 +758,63 @@ SELECT * FROM uf
 5 NULL NULL 500 r5
 NULL 30 ln NULL NULL
 NULL NULL NULL 400 rn
+
+# A join by names in a subquery: a `*` outside it gives each table's column of the key, and a DISTINCT of both is of both
+statement ok
+CREATE TABLE xh(a INT, b INT, t TEXT)
+
+statement ok
+INSERT INTO xh VALUES (1, 2, 'x'), (2, 3, 'y')
+
+statement ok
+CREATE TABLE xg(a INT, c INT, t TEXT)
+
+statement ok
+INSERT INTO xg VALUES (1, 5, 'p'), (2, 6, 'q')
+
+query IITIIT
+SELECT * FROM xh JOIN xg ON xh.a = xg.a WHERE xh.a IN (SELECT xh.a FROM xh JOIN xg USING (a)) ORDER BY 1
+----
+1 2 x 1 5 p
+2 3 y 2 6 q
+
+query IITIITI
+SELECT * FROM xh JOIN xg ON xh.a = xg.a JOIN (SELECT xh.a FROM xh NATURAL JOIN (SELECT a, c FROM xg) y) j ON j.a = xh.a ORDER BY 1
+----
+1 2 x 1 5 p 1
+2 3 y 2 6 q 2
+
+query IITIIT
+SELECT * FROM (SELECT xh.*, xg.* FROM xh JOIN xg USING (a)) q ORDER BY 1
+----
+1 2 x 1 5 p
+2 3 y 2 6 q
+
+query IITITI
+SELECT * FROM (SELECT *, xg.a AS n FROM xh JOIN xg USING (a)) q ORDER BY 1
+----
+1 2 x 5 p 1
+2 3 y 6 q 2
+
+query IITIIT
+SELECT DISTINCT xh.*, xg.* FROM xh JOIN xg USING (a) ORDER BY 1
+----
+1 2 x 1 5 p
+2 3 y 2 6 q
+
+query IIITIIT
+SELECT xh.a + 1 AS a, xh.*, xg.* FROM xh JOIN xg USING (a) ORDER BY xh.a DESC
+----
+3 2 3 y 2 6 q
+2 1 2 x 1 5 p
+
+query III
+SELECT DISTINCT xh.a, xg.a, count(*) OVER () FROM xh FULL JOIN xg USING (a) ORDER BY 1
+----
+1 1 2
+2 2 2
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT * FROM xh JOIN xg USING (a, t)) q
+----
+0
