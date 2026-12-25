@@ -109,10 +109,13 @@ impl Way {
 }
 
 /// The side a join holds, once read: in memory, counted until the join counts it, or on disk.
-#[derive(Debug)]
 pub(crate) enum Side {
     Memory(Mutex<Option<(RecordBatch, MemoryReservation)>>),
     Disk(Arc<dyn SpillFile>, SpillManager),
+}
+
+impl std::fmt::Debug for Side {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(if matches!(self, Side::Memory(_)) { "in memory" } else { "on disk" }) }
 }
 
 /// All rows of `side`'s one partition.
@@ -192,7 +195,8 @@ mod tests {
             spilled += p.metrics().filter(|_| p.name() == "NestedLoopJoinExec").and_then(|m| m.spill_count()).unwrap_or(0);
             false
         });
-        (pretty_format_batches(&rows).unwrap().to_string(), displayable(plan.as_ref()).indent(false).to_string(), spilled)
+        let said = displayable(plan.as_ref()).indent(false).to_string();
+        (pretty_format_batches(&rows).unwrap().to_string(), said, spilled)
     }
 
     /// Every kind of join gives the rows it gives in memory where the side it holds goes to disk, and that side's plan runs once.
