@@ -424,6 +424,11 @@ impl Joined {
     /// The tables it reads, one it joins to itself twice.
     pub fn tables(&self) -> impl Iterator<Item = &String> { std::iter::once(&self.first.table).chain(self.steps.iter().map(|s| &s.table)) }
 
+    /// Does it pay to look for its first table's rows before a plan reads them (`by_column::pays`)? By their whole key, it does.
+    pub(crate) fn pays(&self, values: &HashMap<String, serde_json::Value>) -> bool {
+        !self.first.by_column() || self.first.checks(values).is_some_and(|checks| by_column::pays(&self.rest, &self.first.meta, &checks))
+    }
+
     /// It, with its first table's condition `asked` in place of its own (`Plan::with`).
     pub fn with_asked(&self, asked: Asked) -> Joined { Joined { first: Point { asked, ..self.first.clone() }, ..self.clone() } }
 

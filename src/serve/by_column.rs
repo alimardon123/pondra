@@ -65,7 +65,7 @@ pub(crate) async fn rows(lake: &Lake, p: &Point, checks: &[Check], (skip, most):
 
 /// Does it pay to look for the rows of `meta`'s table that meet `checks` before a plan reads them (`worked`)? A plan shares a big table among the
 /// cores, and is right for many rows: so where few are looked through, and, by how many values each column asked holds, few are found.
-pub(crate) fn few(meta: &TableMeta, checks: &[Check]) -> bool {
+fn few(meta: &TableMeta, checks: &[Check]) -> bool {
     use pondra_catalog::sketch::{distinct, estimate};
     const THROUGH: u64 = 1 << 20;
     if meta.files.len() > FILES {
@@ -87,6 +87,14 @@ pub(crate) fn few(meta: &TableMeta, checks: &[Check]) -> bool {
         found += f.rows as f64 * checks.iter().zip(&sketched).enumerate().map(share).product::<f64>();
     }
     through <= THROUGH && found <= MOST as f64 / 2.0
+}
+
+/// `few`. A no lets the next askings of the statement's form go to a plan unasked, as a look that gave up does (`Rest`).
+pub(super) fn pays(rest: &Rest, meta: &TableMeta, checks: &[Check]) -> bool {
+    !rest.asleep() && (few(meta, checks) || {
+        rest.sleep();
+        false
+    })
 }
 
 /// The share of file `f`'s rows whose column `c`, of type `t`, is between the values that `checks` compare it with, were its values spread
@@ -479,6 +487,16 @@ mod tests {
         assert!(!few(&meta(vec![file(2 << 20, 1)]), &[customer(77)]), "too many rows to look through one after another");
         assert!(few(&meta(vec![file(1 << 20, 1), file(1 << 20, 10_001)]), &[customer(77)]), "a file that holds no such customer isn't looked through");
         assert!(!few(&meta(vec![file(1, 1); FILES + 1]), &[customer(77)]), "more files than a look takes");
+    }
+
+    /// Where a look doesn't pay, that is worked out once and the next askings of the statement's form go to a plan unasked: one, then two.
+    #[test]
+    fn a_look_that_does_not_pay_is_not_weighed_again_at_once() {
+        let (few, mut many) = (TableMeta::default(), TableMeta::default());
+        many.files = vec![DataFile { rows: 300_000, ..Default::default() }];
+        let (rest, checks) = (Rest::default(), [customer(77)]);
+        let asked = [&many, &few, &few, &many, &few, &few, &few].map(|t| pays(&rest, t, &checks));
+        assert_eq!(asked, [false, false, true, false, false, false, true]);
     }
 
     /// Values of another type than the range's are compared as nothing: `within` says yes.

@@ -13,7 +13,7 @@ dearest three lines of an order are what an application asks beside the rows the
    rows, as a view's is over a flush's (`fresh::run_in`), in a cache of its own on the lake's line: 512 texts and 32 MB at most.
 2. **It takes what its rows alone decide**: sums, counts, averages, least and greatest, DISTINCT, GROUP BY, HAVING, FILTER, CASE, casts, arithmetic and 24 functions named in the code. A function that isn't among them, a window, a subquery, a
    `*` beside a sum, a parameter outside the WHERE, and a session with settings or a time zone of its own are a plan's.
-3. **It looks only where few rows are to be expected** (`by_column::few`): a table of up to 1 million rows in files, of which the columns' sketches and the files' least and greatest values say that 1,000 or fewer hold the values asked for. A big table's sum is a plan's from the start, which shares it among the cores.
+3. **It looks only where few rows are to be expected** (`by_column::pays`): a table of up to 1 million rows in files, of which the columns' sketches and the files' least and greatest values say that 1,000 or fewer hold the values asked for. A big table's sum is a plan's from the start, which shares it among the cores.
 4. **A look passes over more.** Each batch of newer rows is asked by every column of the key, not its first alone, whether it may hold a key found; and where the WHERE names the key's own columns alone (a bill's lines by the first part of their key), what hides a row is among the rows
    found, so no other is looked through. A shop's deliveries, which read the oldest bill of each district while bills come in, were looking through every line written since the last file.
 5. **A transaction's lookup by key takes the values sent with it as they are**, as one outside a transaction does: it was read from a text with the values written in.
@@ -25,6 +25,18 @@ dearest three lines of an order are what an application asks beside the rows the
 
 ## Consequences
 
-NUMBERS
+- Measured on 4 cores (prepared statements at the Postgres port, a table of 300,000 rows in one file, two optimised builds in turns, 2026-12-25):
+
+  | Statement | before | now |
+  |---|---|---|
+  | a parent's `sum(amount)`, 10 rows | 2.8 ms | 0.47 ms |
+  | `GROUP BY` of a parent's rows, the three greatest sums | 4.1 ms | 0.67 ms |
+  | an expression over a parent's rows, sorted | 2.8 ms | 0.51 ms |
+  | an `UPDATE` of a parent's 10 rows | 4.3 ms | 2.0 ms |
+  | a lookup by key; a parent's rows; a row with its parent's columns | 0.102; 0.471; 0.473 ms | 0.105; 0.480; 0.494 ms (the second program measured is 3 to 5% slower, either way round) |
+  | a sum over 300 or 30,000 rows, or over all, asked again (CPU) | 0.259; 0.233; 0.219 ms | 0.268; 0.229; 0.226 ms |
+
+  A shop's mixed transactions (orders, payments, deliveries, stock counts; one client) go from 25 to 35 a second, and a delivery from 169 to 79 ms.
+- That a look doesn't pay is weighed once and kept for the statement's form (`by_column::pays`): weighing it each time made a sum over many rows, answered from memory, 5 to 8% slower.
 - Tests: `a_point_by_another_column_answers_what_the_plan_answers` (each against the planned one's, columns and types too, through the log, one file, several and files alone), `tests/forms/worked_out.slt` (Postgres 16's answers), and 150
   seconds a seed of random reads and changes, half of the reads worked out, a third of them in transactions, beside Postgres 16.

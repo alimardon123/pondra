@@ -744,14 +744,14 @@ pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &cra
 }
 
 /// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at. `few`: only where it
-/// pays to look for them first (`by_column::few`).
+/// pays to look for them first (`Point::pays`).
 async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &crate::engine::Params, few: bool) -> Result<Option<RecordBatch>> {
     if !p.by_column() {
         return Ok(None);
     }
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
-    if few && !crate::serve::by_column::few(&p.meta, &checks) {
+    if few && !p.pays(&checks) {
         return Ok(None);
     }
     let (upto, rows) = match read_point(lake, &p.table).await? {
@@ -775,7 +775,7 @@ enum Tried { Answer(Option<RecordBatch>), Changed }
 /// A row with its parents' columns (`serve::joined`). Its tables are looked up one after another, each as it is by then, so the
 /// answer counts only where none of them changed since `at`, the catalog's version before the plan was taken: they are then all as of
 /// one commit (invariant 584). In a transaction that may be a later one than its snapshot, which READ COMMITTED takes anew for each statement.
-/// `few`: only where it pays to look for the first table's rows first (`by_column::few`).
+/// `few`: only where it pays to look for the first table's rows first (`Joined::pays`).
 async fn joined(lake: &crate::store::Lake, j: &crate::serve::joined::Joined, params: &crate::engine::Params, at: u64, few: bool) -> Result<Tried> {
     for t in j.tables() {
         if read_point(lake, t).await?.is_none() {
@@ -788,7 +788,7 @@ async fn joined(lake: &crate::store::Lake, j: &crate::serve::joined::Joined, par
         return Ok(Tried::Answer(None));
     }
     let values = asked_values(params);
-    if few && j.first.by_column() && !j.first.checks(&values).is_some_and(|checks| crate::serve::by_column::few(&j.first.meta, &checks)) {
+    if few && !j.pays(&values) {
         return Ok(Tried::Answer(None));
     }
     let Some(rows) = j.rows(lake, &values, upto).await? else { return Ok(Tried::Answer(None)) };

@@ -604,6 +604,9 @@ impl Point {
     /// place is SQL's to say then (`set::any`).
     pub fn unsure(&self) -> bool { self.order.iter().any(|o| !o.said) }
 
+    /// Does it pay to look for the rows that meet `checks` before a plan reads them (`by_column::pays`)?
+    pub(crate) fn pays(&self, checks: &[Check]) -> bool { by_column::pays(&self.rest, &self.meta, checks) }
+
     /// Its LIMIT and OFFSET as `params` give them: how many rows it skips, and at most how many it returns (None: all). None
     /// for a number that is negative or not a number.
     pub fn cut(&self, params: &HashMap<String, serde_json::Value>) -> Option<(usize, Option<usize>)> {
