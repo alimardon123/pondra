@@ -1242,8 +1242,8 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
 }
 
 /// `sql` with each name it writes without quotes in lower case, as `ident` reads it, every other letter at its place. A key of a
-/// struct (`{Key: 1}`, `struct_pack(Key := 1)`), a field of its type (`STRUCT(Name INT)`), a path after a colon
-/// (`doc:Items[0].Name`) and a parameter (`$Day`) stay as written. None: it has no such name, or the tokenizer refuses it.
+/// struct (`{Key: 1}`, `struct_pack(Key := 1)`), a path after a colon (`doc:Items[0].Name`) and a parameter (`$Day`) stay as
+/// written. None: it has no such name, or the tokenizer refuses it.
 pub fn folded(sql: &str) -> Option<String> {
     // (looked for by hand first: a bulk INSERT's rows are never tokenized for this)
     let mut named = false;
@@ -1260,11 +1260,10 @@ pub fn folded(sql: &str) -> Option<String> {
             Token::Colon => path = !key && !slice(&solid, &open),
             Token::Period => {}
             Token::Word(w) => {
-                let inside = open.last().is_some_and(|(from, _)| i == from + 1 || at(i - 1) == Some(&Token::Comma)).then(|| open[open.len() - 1].0);
-                key = at(i + 1) == Some(&Token::Colon) && inside.is_some_and(|from| at(from) == Some(&Token::LBrace));
-                let field = inside.is_some_and(|from| from > 0 && at(from) == Some(&Token::LParen) && one_of(at(from - 1), &["struct"])) && matches!(at(i + 1), Some(Token::Word(_))) && !one_of(at(i + 1), EXPRESSED);
+                let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
+                key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
                 let lower = w.value.to_lowercase();
-                if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || field || at(i + 1) == Some(&Token::Assignment)) {
+                if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
                     edits.push((t.start, t.end, lower));
                 }
                 path &= matches!(at(i + 1), Some(Token::Period | Token::LBracket));
@@ -1280,11 +1279,6 @@ pub fn folded(sql: &str) -> Option<String> {
     }
     if edits.is_empty() { None } else { spliced(sql, edits) }
 }
-
-/// The words after a value in `struct(a AS b)`, Spark's function, where a type has a field's type.
-const EXPRESSED: &[&str] = &["as", "is", "in", "and", "or", "not", "like", "ilike", "rlike", "between", "similar", "collate", "at", "over", "div", "filter"];
-
-fn one_of(token: Option<&Token>, words: &[&str]) -> bool { matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && words.iter().any(|x| w.value.eq_ignore_ascii_case(x))) }
 
 /// Whether a colon in the innermost of `open` parts a slice's places, `a[1:N]`: brackets after a value.
 fn slice(solid: &[Solid], open: &[(usize, bool)]) -> bool {
@@ -1457,8 +1451,6 @@ mod tests {
             ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
             ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: val, 'K': val}, struct_pack(Key := val), doc:Customer.Name[id], val::int, $Day"),
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
-            ("CREATE TABLE T (S STRUCT(Name INT, In STRUCT(Of TEXT)), M MAP(TEXT, STRUCT(K INT)))", "create table t (s struct(Name int, In struct(Of text)), m map(text, struct(K int)))"),
-            ("SELECT X::STRUCT(Name INT), STRUCT(X AS Y, X IS NULL)", "select x::struct(Name int), struct(x as y, x is null)"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {
             assert_eq!(super::folded(sql).as_deref(), Some(want));

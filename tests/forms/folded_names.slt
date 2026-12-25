@@ -128,7 +128,7 @@ SELECT {Key: C} FROM fo WHERE A = 1 UNION ALL SELECT {Key: C} FROM fo WHERE A = 
 {Key: 10}
 {Key: 20}
 
-# So does a field of a struct's type, whether or not a pass reads the statement.
+# A field of a struct's type is a name: in lower case, whether or not a pass reads the statement.
 statement ok
 CREATE TABLE FS (S STRUCT(Name INT, "Of" STRUCT(Id INT)))
 
@@ -138,17 +138,17 @@ INSERT INTO fs VALUES ({Name: 1, 'Of': {Id: 2}})
 query T
 SELECT S FROM FS
 ----
-{Name: 1, Of: {Id: 2}}
+{name: 1, Of: {id: 2}}
 
 query TT
 SELECT S, MAX_BY(S, 1) FROM FS GROUP BY ALL
 ----
-{Name: 1, Of: {Id: 2}}	{Name: 1, Of: {Id: 2}}
+{name: 1, Of: {id: 2}}	{name: 1, Of: {id: 2}}
 
 query T
-SELECT ROW(C, A)::STRUCT(Cost INT, Id INT) FROM fo WHERE A = 1
+SELECT {'cost': C, 'id': A}::STRUCT(Cost BIGINT, Id INT) FROM fo WHERE A = 1
 ----
-{Cost: 10, Id: 1}
+{cost: 10, id: 1}
 
 # A pattern's names are names: CLASSIFIER() tells them in lower case, as they are read.
 query IT
