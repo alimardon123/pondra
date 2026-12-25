@@ -602,11 +602,11 @@ jobs:
           # they don't go through the wrapper)
           PONDRA_RUSTC_FLAGS: ${{ needs.plan.outputs.profile == 'release' && '-Zthreads=4' || '' }}
         run: |
-          # (GitHub's arm64 machines have 16 GB and no swap, as its x64 ones have: the library's fat link took it all, and the
-          # machine went with it, both times 0.90.0 was built. So it gets swap, and this step a limit that leaves the machine
-          # its own: past both, the link alone is killed, and `dist` below goes on with thin)
+          # (the library's fat link takes 31 GB on arm64, and GitHub's machine has 16, and 3 of swap: the link took it all, and the
+          # machine went with it, both times 0.90.0 was built. So it gets more swap, and this step a limit that leaves the
+          # machine its own: past both, the link alone is killed, and `dist` below goes on with thin)
           if [ "${{ matrix.platform }}" = linux-arm64 ] && [ "$CARGO_PROFILE_DIST_LTO" = fat ]; then
-            sudo sh -c 'fallocate -l 16G /swap.link; chmod 600 /swap.link; mkswap /swap.link; swapon /swap.link
+            sudo sh -c 'fallocate -l 24G /swap.link; chmod 600 /swap.link; mkswap /swap.link; swapon /swap.link
               mkdir /sys/fs/cgroup/link; echo 14G > /sys/fs/cgroup/link/memory.max; echo $1 > /sys/fs/cgroup/link/cgroup.procs' - $$
           fi
           # (a release ships rather than fails: one whose build from the profile fails is built without it, and one that fat LTO
