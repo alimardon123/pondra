@@ -8,6 +8,10 @@
 //! write it, and a join whose own key is such a column says so in an ON. An INNER or LEFT join's is a plain column, so its
 //! plan is the one `l.k` has: a filter on it reaches both scans. A name that isn't a join's is left as it is, with
 //! what it refuses; a key a side hasn't, or has twice, is refused in Postgres's words.
+//!
+//! Nor does DataFusion ask where such a join stands when it writes a `*` out, or a DISTINCT's list: of `l.k` and `r.k` it leaves
+//! one out, though the join is in a subquery and the two are two columns outside it (`SELECT * FROM l JOIN r ON l.k = r.k WHERE
+//! l.k IN (SELECT l.k FROM l JOIN r USING (k))` lost `l.k`). So beside either of those a join says its key in an ON (`over`).
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{
     self, BinaryOperator, Cte, Distinct, ExcludeSelectItem, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, OrderBy, OrderByExpr, OrderByKind, Query, ReplaceSelectElement, ReplaceSelectItem, Select,
@@ -109,6 +113,9 @@ async fn written(front: &(dyn Front + 'static), s: &mut Statement) -> Result<boo
 /// columns are known, by INNER and LEFT joins whose keys each side has once, under no `*` and no DISTINCT ON; and no name
 /// read alone, anywhere, is a key's.
 fn stands(s: &Statement, known: &Known) -> bool {
+    if over(s) {
+        return false;
+    }
     struct Keys<'k>(&'k Known, HashSet<String>);
     impl Keys<'_> {
         /// Whether the joins of `t` are such, their keys noted.
@@ -162,6 +169,19 @@ fn stands(s: &Statement, known: &Known) -> bool {
         .is_continue()
 }
 
+/// Whether `s` has a `*` over a FROM that joins nothing by names itself, or a DISTINCT.
+fn over(s: &Statement) -> bool {
+    struct Look;
+    impl Visitor for Look {
+        type Break = ();
+        fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<()> {
+            let star = s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) && !s.from.iter().any(|t| shares_in(t, false));
+            if star || matches!(s.distinct, Some(Distinct::Distinct)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        }
+    }
+    crate::walk::visit(s, &mut Look).is_break()
+}
+
 /// A column of a relation: its name ("" for an expression, which has none here), and its type's (`type_names`; "" where it
 /// isn't known here).
 type Col = (String, String);
@@ -190,7 +210,7 @@ struct Wrote {
 /// `s` with each name a join makes of two columns written as the column it is.
 fn rewrite(s: &Statement, told: &Told) -> (Statement, Wrote) {
     let mut s = s.clone();
-    let mut r = Rewrite { told, ctes: vec![], scopes: vec![], named: 0, made: false, wrote: Wrote::default() };
+    let mut r = Rewrite { told, ctes: vec![], scopes: vec![], named: 0, made: false, over: over(&s), keys: vec![], wrote: Wrote::default() };
     r.reads(&mut s);
     (s, r.wrote)
 }
@@ -219,8 +239,11 @@ pub(crate) fn whose(op: &JoinOperator) -> Whose {
 }
 
 /// Whether a join of `t`, or of one in parentheses in it, is by names.
-fn shares(t: &TableWithJoins) -> bool {
-    let nested = |f: &TableFactor| matches!(f, TableFactor::NestedJoin { table_with_joins, .. } if shares(table_with_joins));
+fn shares(t: &TableWithJoins) -> bool { shares_in(t, true) }
+
+/// `shares`, with the joins of an aliased `(… JOIN …) AS j` or without.
+fn shares_in(t: &TableWithJoins, aliased: bool) -> bool {
+    let nested = |f: &TableFactor| matches!(f, TableFactor::NestedJoin { table_with_joins, alias } if (aliased || alias.is_none()) && shares_in(table_with_joins, aliased));
     nested(&t.relation) || t.joins.iter().any(|j| by_names(&j.join_operator) || nested(&j.relation))
 }
 
@@ -554,6 +577,24 @@ fn spread(items: &mut Vec<SelectItem>, shown: &[Shown], aliased: &[String]) -> b
     unknown
 }
 
+/// Each join of `t` by names made one by the next of `keys`, in the order `Rewrite::joined` meets them.
+fn by_an_on(t: &mut TableWithJoins, keys: &mut dyn Iterator<Item = Option<Expr>>) {
+    let inside = |f: &mut TableFactor, keys: &mut dyn Iterator<Item = Option<Expr>>| {
+        if let TableFactor::NestedJoin { table_with_joins, alias: None } = f {
+            by_an_on(table_with_joins, keys);
+        }
+    };
+    inside(&mut t.relation, keys);
+    for j in &mut t.joins {
+        inside(&mut j.relation, keys);
+        if by_names(&j.join_operator) && !matches!(j.join_operator, JoinOperator::AsOf { .. }) {
+            if let (Some(on), Some(key)) = (constraint_mut(&mut j.join_operator), keys.next().flatten()) {
+                *on = JoinConstraint::On(key);
+            }
+        }
+    }
+}
+
 /// The rewrite's walk of one statement, a query at a time: what its FROM shows, then every name read over it.
 struct Rewrite<'k> {
     told: &'k Told,
@@ -565,6 +606,10 @@ struct Rewrite<'k> {
     named: usize,
     /// Whether a name was read, in this query, as more than one column's: a COALESCE, a CASE.
     made: bool,
+    /// Whether a join by names is to be one by an ON (`over`).
+    over: bool,
+    /// What each join by names of this query's FROM says so, in their order; none where its columns aren't known.
+    keys: Vec<Option<Expr>>,
     wrote: Wrote,
 }
 
@@ -658,10 +703,12 @@ impl Rewrite<'_> {
             from.iter_mut().for_each(|t| self.name(t));
         }
         let mut shown: Vec<Shown> = vec![];
+        let around = std::mem::take(&mut self.keys);
         for t in &mut from {
             let item = self.joined(t, &shown);
             shown.extend(item);
         }
+        let keys = std::mem::replace(&mut self.keys, around);
         if !s.lateral_views.is_empty() {
             shown.push(untold()); // (Hive's LATERAL VIEW adds columns of its own)
         }
@@ -679,6 +726,12 @@ impl Rewrite<'_> {
                 self.wrote.changed |= written.is_some();
                 written.unwrap_or_else(|| vec![item])
             }).collect();
+        }
+        // (a `*` that stays one takes the join's two columns for one)
+        if self.over && !keys.is_empty() && !items.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) {
+            let mut keys = keys.into_iter();
+            from.iter_mut().for_each(|t| by_an_on(t, &mut keys));
+            self.wrote.changed = true;
         }
         self.scopes.push(shown);
         for item in &mut items {
@@ -876,6 +929,10 @@ impl Rewrite<'_> {
         }
         let Some(on) = constraint_mut(op) else { return [apart, vec![untold()]].concat() };
         let natural = *on == JoinConstraint::Natural;
+        let at = self.keys.len();
+        if natural || matches!(on, JoinConstraint::Using(_)) {
+            self.keys.push(None);
+        }
         let keys: Option<Vec<String>> = match on {
             JoinConstraint::On(e) => {
                 self.scopes.push(apart.clone());
@@ -910,11 +967,16 @@ impl Rewrite<'_> {
         // NATURAL one names its keys, or none: the planner's is by the system columns too, `_row_id` among them, once a query
         // names one, and a cross join where there is no key, whichever side keeps its rows)
         let by_value = taken.iter().any(|(_, l, r)| l.shared || r.shared);
+        let equal = taken.iter().map(|(_, l, r)| binary(value(&l.of), BinaryOperator::Eq, value(&r.of)));
+        let equal = equal.reduce(|a, b| binary(a, BinaryOperator::And, b));
         if by_value || natural && taken.is_empty() {
-            let equal = taken.iter().map(|(_, l, r)| binary(value(&l.of), BinaryOperator::Eq, value(&r.of)));
-            *on = JoinConstraint::On(equal.reduce(|a, b| binary(a, BinaryOperator::And, b)).unwrap_or_else(|| Expr::value(ast::Value::Boolean(true))));
-        } else if natural {
-            *on = JoinConstraint::Using(taken.iter().map(|(k, ..)| ObjectName::from(vec![ident_for(k)])).collect());
+            *on = JoinConstraint::On(equal.unwrap_or_else(|| Expr::value(ast::Value::Boolean(true))));
+            self.keys.truncate(at);
+        } else if !taken.is_empty() {
+            if natural {
+                *on = JoinConstraint::Using(taken.iter().map(|(k, ..)| ObjectName::from(vec![ident_for(k)])).collect());
+            }
+            self.keys[at] = equal;
         }
         self.wrote.changed |= by_value || natural;
         if let Some(alone) = alone {
@@ -973,7 +1035,7 @@ mod tests {
         for (sql, stand) in [
             ("SELECT count(*), sum(x.b) FROM r x JOIN r y USING (k)", true),
             ("SELECT a, l.k FROM l LEFT JOIN r USING (k) JOIN d ON m = l.k WHERE r.k > 1 AND EXISTS (SELECT 1 FROM c WHERE c.k = l.k) ORDER BY b", true),
-            ("SELECT * FROM (SELECT l.k, a FROM l INNER JOIN r USING (k)) AS q WHERE a > 1", true),
+            ("SELECT a FROM (SELECT l.k, a FROM l INNER JOIN r USING (k)) AS q WHERE a > 1", true),
             // (a key read by its bare name, in a list, a condition, a subquery, an ORDER BY, or as a struct)
             ("SELECT k FROM l JOIN r USING (k)", false),
             ("SELECT a FROM l JOIN r USING (k) WHERE K = 1", false),
@@ -991,6 +1053,9 @@ mod tests {
             ("SELECT a FROM l JOIN r AS o(k, j) USING (k)", false),
             ("SELECT a FROM l JOIN (SELECT k FROM r) AS q USING (k)", false),
             ("SELECT a FROM l JOIN r USING (a)", false),
+            // (a `*` or a DISTINCT anywhere, which takes both keys for one)
+            ("SELECT * FROM (SELECT l.k, a FROM l INNER JOIN r USING (k)) AS q WHERE a > 1", false),
+            ("SELECT DISTINCT l.k, r.k FROM l INNER JOIN r USING (k)", false),
             // (a DISTINCT ON's bare name is written as the list has it)
             ("SELECT DISTINCT ON (k2) l.a AS k2 FROM l JOIN r USING (k) ORDER BY k2", false),
         ] {
@@ -1029,12 +1094,17 @@ mod tests {
             ("SELECT * FROM l NATURAL FULL JOIN r", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l FULL JOIN r USING(k)"),
             ("SELECT * EXCLUDE (k, a) REPLACE (b + k AS b) FROM l RIGHT JOIN r USING (k)", "SELECT l.* EXCLUDE (k, a), r.* EXCLUDE (k) REPLACE (b + r.k AS b) FROM l RIGHT JOIN r USING(k)"),
             ("SELECT * FROM l JOIN (SELECT k, b AS v FROM r) USING (k)", "SELECT l.k, l.* EXCLUDE (k), __pondra_from_1.* EXCLUDE (k) FROM l JOIN (SELECT k, b AS v FROM r) AS __pondra_from_1 USING(k)"),
-            ("SELECT j.k, * FROM (l FULL JOIN r USING (k)) AS j", "SELECT j.k, * FROM (SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l FULL JOIN r USING(k)) AS j"),
+            ("SELECT j.k, * FROM (l FULL JOIN r USING (k)) AS j", "SELECT j.k, * FROM (SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k) FROM l FULL JOIN r ON l.k = r.k) AS j"),
+            // (beside a `*` or a DISTINCT that would take the two for one, wherever the join stands: by its value. A `*` over the
+            // join itself is written out, and none that can't be is)
+            ("SELECT * FROM l, r WHERE l.k IN (SELECT l.k FROM l JOIN r USING (k) NATURAL JOIN c)", "SELECT * FROM l, r WHERE l.k IN (SELECT l.k FROM l JOIN r ON l.k = r.k JOIN c ON l.k = c.k)"),
+            ("SELECT DISTINCT l.*, r.* FROM l JOIN r USING (k)", "SELECT DISTINCT l.*, r.* FROM l JOIN r ON l.k = r.k"),
+            ("SELECT * FROM (SELECT *, r.k AS n FROM l LEFT JOIN (r JOIN c USING (k)) USING (k))", "SELECT * FROM (SELECT l.k, l.* EXCLUDE (k), r.* EXCLUDE (k), c.* EXCLUDE (k), r.k AS n FROM l LEFT JOIN (r JOIN c ON r.k = c.k) ON l.k = r.k)"),
             // (a relation's own column of the name beside the COALESCE, which DataFusion takes only by another name)
             ("SELECT l.*, k FROM l FULL JOIN r USING (k)", "SELECT l.a, l.k, l.x, COALESCE(l.k, r.k) AS \"k_1\" FROM l FULL JOIN r USING(k)"),
             ("SELECT * FROM l FULL JOIN r USING (k), big", "SELECT COALESCE(l.k, r.k) AS k, l.* EXCLUDE (k), r.* EXCLUDE (k), big.k AS \"k_1\", big.w FROM l FULL JOIN r USING(k), big"),
             // (a relation with the name twice can't be written out by it: it keeps its `*`, and the COALESCE takes the other name)
-            ("SELECT * FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING (k)) ON true", "SELECT q.*, COALESCE(r.k, big.k) AS k_2, r.* EXCLUDE (k), big.* EXCLUDE (k) FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING(k)) ON true"),
+            ("SELECT * FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big USING (k)) ON true", "SELECT q.*, COALESCE(r.k, big.k) AS k_2, r.* EXCLUDE (k), big.* EXCLUDE (k) FROM (SELECT * FROM l CROSS JOIN c) AS q JOIN (r FULL JOIN big ON r.k = big.k) ON true"),
             // (ORDER BY reads the answer's column first, and the FROM's inside an expression or by a DISTINCT ON)
             ("SELECT b AS k FROM l RIGHT JOIN r USING (k) ORDER BY k, k + 1", "SELECT b AS k FROM l RIGHT JOIN r USING(k) ORDER BY k, r.k + 1"),
             ("SELECT DISTINCT ON (k) k, b FROM l RIGHT JOIN r USING (k) ORDER BY k, b DESC", "SELECT DISTINCT ON (r.k) r.k, b FROM l RIGHT JOIN r USING(k) ORDER BY r.k, b DESC"),
@@ -1097,6 +1167,7 @@ mod tests {
             "MERGE INTO c USING (SELECT * FROM ({}) AS e) AS s ON c.k = s.k WHEN MATCHED THEN UPDATE SET m = s.b",
         ] {
             let (out, wrote) = written(&around.replace("{}", from), &told());
+            let read = if around.contains('*') { &read.replace("USING(k)", "ON l.k = r.k") } else { read }; // (`over`)
             assert_eq!(out.to_string(), crate::pg_trace::one(&around.replace("{}", read)).unwrap().to_string(), "{around}");
             assert!(!wrote.wanting && wrote.refused.is_none(), "{around}");
         }

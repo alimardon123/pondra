@@ -70,6 +70,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
           windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
