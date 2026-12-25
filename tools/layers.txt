@@ -314,6 +314,7 @@ replace engine
 request_body engine
 rerun engine
 returning engine
+nested_rows engine
 reuse engine
 named_once engine
 routines engine

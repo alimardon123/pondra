@@ -236,6 +236,7 @@ mod late_rows;
 mod eager;
 mod morsels;
 mod median;
+mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
 mod reuse;
 mod named_once;
 use pondra_catalog::bounds;
