@@ -285,7 +285,17 @@ pub fn text_held(stmts: &[Statement]) -> String {
 }
 
 /// A statement as SQL text: our copy of the parser (docs/adr-102) writes a tree so that it reads back as itself.
-pub fn sql(s: &Statement) -> String { s.to_string() }
+pub fn sql(s: &Statement) -> String {
+    use ast::{AlterTableOperation as Op, MySQLColumnPosition::After};
+    let Statement::AlterTable(t) = s else { return s.to_string() };
+    let mut t = t.clone();
+    for op in &mut t.operations {
+        if let Op::AddColumn { column_position: Some(After(c)), .. } | Op::ModifyColumn { column_position: Some(After(c)), .. } | Op::ChangeColumn { column_position: Some(After(c)), .. } = op {
+            *c = ast::Ident::new(c.to_string()); // (`AFTER "Total"`, which its own print writes without the quotes)
+        }
+    }
+    t.to_string()
+}
 
 /// A node as SQL text, as `sql` writes a statement.
 pub fn print(node: &impl Display) -> String { node.to_string() }
@@ -2015,6 +2025,14 @@ mod tests {
     #[test]
     fn print_of_a_quoted_cte_name_holding_a_backslash_quote_reads_back() {
         assert_reads_back(one(r#"WITH "w\""v" AS (SELECT 1) SELECT * FROM "w\""v""#).unwrap());
+    }
+
+    #[test]
+    fn print_of_the_column_a_new_one_is_put_after_reads_back() {
+        for sql in [r#"ALTER TABLE t ADD COLUMN a INT DEFAULT 1 AFTER "Total", ADD COLUMN b INT AFTER total"#, r#"ALTER TABLE t MODIFY COLUMN a INT AFTER "Total""#, r#"ALTER TABLE t CHANGE COLUMN a b INT AFTER "Total""#] {
+            let stmts = datafusion::sql::sqlparser::parser::Parser::parse_sql(&GenericDialect {}, sql).unwrap();
+            assert_eq!(super::sql(&stmts[0]), sql);
+        }
     }
 
     #[test]

@@ -183,6 +183,33 @@ SELECT DISTINCT -v AS v FROM sn ORDER BY -v
 -2
 -1
 
+query T
+SELECT DISTINCT upper(s) AS u FROM sn ORDER BY upper(s) DESC
+----
+C
+B
+A
+
+query TI
+SELECT DISTINCT upper(s), v % 2 FROM sn ORDER BY v % 2, (upper(s)) DESC LIMIT 2
+----
+A 0
+C 1
+
+query I
+SELECT max(q) FROM (SELECT DISTINCT v + 1, 0 AS q FROM sn ORDER BY v + 1 LIMIT 2) t
+----
+0
+
+query II
+SELECT DISTINCT v % 2 AS odd, count(*) AS n FROM sn GROUP BY v % 2 ORDER BY count(*) DESC, v % 2
+----
+1 2
+0 1
+
+statement error 42P10
+SELECT DISTINCT upper(s) AS u FROM sn ORDER BY v
+
 # (an alias the FROM has no column of, as DuckDB has it; Postgres refuses it)
 query I
 SELECT v AS q FROM sn ORDER BY q + 0
@@ -196,6 +223,34 @@ query I
 SELECT v AS id FROM sn ORDER BY sn.id LIMIT 50%
 ----
 2
+
+# (by a key the answer doesn't have)
+query I
+SELECT v FROM sn ORDER BY id DESC LIMIT 67%
+----
+3
+1
+
+query T
+SELECT s AS q FROM sn ORDER BY sn.id + 0, v LIMIT 34%
+----
+a
+
+query T
+SELECT a.s FROM sn a JOIN sn b ON a.id = b.id ORDER BY b.id LIMIT 34%
+----
+a
+
+query IIT
+SELECT * FROM sn ORDER BY -id LIMIT 34%
+----
+10 3 c
+
+query TI
+SELECT s, sum(v) FROM sn GROUP BY s ORDER BY sum(id) DESC LIMIT 67%
+----
+c 3
+b 1
 
 statement ok
 DROP TABLE sn
