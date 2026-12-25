@@ -781,12 +781,20 @@ async function opening(db, lake, { python, port }, settings) {
     lake = resolve(lake); // (its node makes the folder, its user's alone)
   }
   db.lake = lake; // (where the lake is: a folder, a bucket's URL, or ":memory:")
+  // (a setting as text, String(true) being "true"; a list, `attach: ["sales=/data/sales"]`, as it is)
+  const given = Object.fromEntries(Object.entries(settings).filter(([, v]) => v != null).map(([k, v]) => [k, Array.isArray(v) ? v.map(String) : String(v)]));
   if (!(held && lake !== ":memory:" && held.lake === lake)) {
     const addon = held ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
     // (a worker thread's connect() finds the library holding another thread's node: it says so, by name)
-    const node = addon && (await here(addon, lake, { python, port }, settings).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
-    if (!node) return beside(db, lake, { python, port, env: settingsEnv(settings) });
+    const node = addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
+    if (!node) {
+      const { attach = [], ...env } = given;
+      return beside(db, lake, { python, port, flags: [attach].flat().flatMap((a) => ["--attach", a]), env: settingsEnv(env) });
+    }
     held = node;
+  } else {
+    const others = Object.entries({ ...given, ...(port && { port }) }).filter(([k, v]) => String(held.settings[k]) !== String(v)).map(([k]) => k);
+    if (others.length) throw new Error(`${lake} is open in this process, with the settings of its first connect(): leave out ${others.join(", ")}, or close its connections first`);
   }
   const node = held;
   node.connections++;
@@ -807,12 +815,10 @@ async function opening(db, lake, { python, port }, settings) {
 
 /** A node on `lake` in this process (its first connect()). Its settings are fixed by the first node a process
  * opens: a later one may repeat them, never change one. */
-async function here(addon, lake, { python, port }, settings) {
+async function here(addon, lake, { python, port }, given) {
   port ??= await freePort();
   const owner = randomUUID().replaceAll("-", ""); // (with it, this process's SQL reads files here: invariant 61)
   const launcher = await binary().catch(() => null); // (only an ATTACH of a lake nobody leads needs it)
-  // (a setting as text, String(true) being "true"; a list, `attach: ["sales=/data/sales"]`, as it is)
-  const given = Object.fromEntries(Object.entries(settings).filter(([, v]) => v != null).map(([k, v]) => [k, Array.isArray(v) ? v.map(String) : String(v)]));
   const options = {
     ...given,
     lake, addr: `127.0.0.1:${port}`, owner, // (these win over a setting of the same name)
@@ -821,12 +827,12 @@ async function here(addon, lake, { python, port }, settings) {
   };
   const handle = await addon.open(JSON.stringify(options));
   // (every call goes to the node inside this process, no socket: its port is the console's, and Python's workers')
-  return { lake, url: `http://127.0.0.1:${port}`, owner, fetch: inProcess(addon, handle), close: closer(addon, handle), connections: 0 };
+  return { lake, url: `http://127.0.0.1:${port}`, owner, settings: { ...given, port }, fetch: inProcess(addon, handle), close: closer(addon, handle), connections: 0 };
 }
 
-/** Settings by name as the variables a node beside this process reads (`memory_gb` is PONDRA_MEMORY_GB). */
-const settingsEnv = (settings) =>
-  Object.fromEntries(Object.entries(settings).filter(([, v]) => v != null).map(([k, v]) => [`PONDRA_${k.toUpperCase()}`, Array.isArray(v) ? v.join(",") : String(v)]));
+/** Settings by name as the variables a node beside this process reads (`memory_gb` is PONDRA_MEMORY_GB), and their names,
+ * so that it refuses one that is no setting. */
+const settingsEnv = (given) => ({ ...Object.fromEntries(Object.entries(given).map(([k, v]) => [`PONDRA_${k.toUpperCase()}`, String(v)])), PONDRA_GIVEN: Object.keys(given).join(",") });
 
 /** Starts a node on `dir` — a folder, s3://bucket/prefix, or ":memory:" — in a process of its own, for `db`.
  * It stops when this process exits, or with `close()`; a folder's or a bucket's lake stays. Its SQL may read
@@ -861,7 +867,8 @@ async function beside(db, dir, { port, flags = [], timeout = 120, python = true,
     } catch {
       if (failed || node.exitCode !== null || Date.now() > until) {
         if (node.pid && node.exitCode === null) node.stdin.end(); // (still running: closing its input stops it, as close() does)
-        throw new Error(`the node didn't start; its log: ${log}`, failed ? { cause: failed } : undefined); // (a failed spawn, say; else the log says why)
+        const said = fs.readFileSync(log, "utf8").split("\n").findLast((line) => line.trim())?.trim().replace(/^Error: /, "");
+        throw new Error(`the node didn't start${said ? `: ${said}` : ""}; its log: ${log}`, failed ? { cause: failed } : undefined); // (a failed spawn, say; else the log says why)
       }
       continue;
     }

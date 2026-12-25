@@ -311,6 +311,7 @@ Do not set these. Pondra sets them for its own processes, and some are copies of
 | Variable | Meaning |
 |---|---|
 | `PONDRA_ACK` | set by `pondra serve`, from `--ack` (`auto` by default): when a write is acknowledged: `auto`, `durable` or `replicated`. Like `PONDRA_REPLICAS`, `serve` sets it from its flag: use the flag. A session may ask for durable acks alone: `SET ack = 'durable'` |
+| `PONDRA_GIVEN` | set by `pondra.connect("lake", …)` and `connect("lake", {…})` in JavaScript, for a node they start beside the program: the names of the settings it was given, so that a misspelt one is refused |
 | `PONDRA_LAUNCHER` | set by `pondra.connect()`, for the node it opens in the process: the `pondra` executable the node starts its helpers with (a `pondra lead` of a lake nobody leads). A library has no executable of its own to start again |
 | `PONDRA_NODE_KEY` | set by `pondra serve`, from the lake's own key, when this isn't set: the key nodes call each other with when no admin or other token is set. Every node of a lake has the same one |
 | `PONDRA_OWNER_KEY` | set by the shell, `pondra.connect("lake")`, and `connect("lake")` in JavaScript: a random key: the node answers only the program that started it (and tokens and signed-in users), and lets that program read files on this machine through it. Nobody else may |

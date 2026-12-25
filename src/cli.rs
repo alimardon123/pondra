@@ -488,6 +488,7 @@ fn mistyped(word: &str, c: &str) -> bool {
 
 async fn run() -> anyhow::Result<()> {
     crate::env::refuse_renamed()?; // (a setting's old name in the environment: said before anything reads one)
+    crate::env::refuse_unknown()?;
     let matches = command().try_get_matches().unwrap_or_else(|e| {
         // (a lake and a statement, as `duckdb file "SELECT 1"` takes them)
         let args: Vec<String> = std::env::args().skip(1).collect();

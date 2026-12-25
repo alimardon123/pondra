@@ -702,6 +702,8 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Access, r#"the token a program presents: `pondra run` (`--token`), a write made with `pondra sql`, and a node's calls to other nodes, which use it before the admin token"#),
     command("PONDRA_TRIES", Int, Is("0"))
         .on(Topic::SetByPondra, r#"set by `pondra sql`: how many times a write has started over after another node took the lake"#),
+    starter("PONDRA_GIVEN", Text, No)
+        .on(Topic::SetByPondra, r#"set by `pondra.connect("lake", …)` and `connect("lake", {…})` in JavaScript, for a node they start beside the program: the names of the settings it was given, so that a misspelt one is refused"#),
     starter("PONDRA_NODE_KEY", Secret, No)
         .on(Topic::SetByPondra, r#"set by `pondra serve`, from the lake's own key, when this isn't set: the key nodes call each other with when no admin or other token is set. Every node of a lake has the same one"#),
     starter("PONDRA_OWNER_KEY", Secret, No)
