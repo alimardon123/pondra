@@ -51,6 +51,10 @@ impl From<Refused> for anyhow::Error {
 #[cfg(feature = "doors")]
 pub const BODY: usize = 1 << 30;
 
+/// Weighs the Arrow a door is sent before it is unpacked.
+#[cfg(feature = "doors")]
+pub use crate::sent::Unpacked;
+
 /// A load's body, as it was sent: what `Writer::read_sent` makes the table's rows of.
 #[cfg(feature = "doors")]
 pub enum Sent {
@@ -704,7 +708,10 @@ impl Writer {
     #[cfg(feature = "doors")]
     pub fn read_sent(&self, sent: Sent) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
         let schema = &self.rules.schema; // (rows come under SQL's names; the log keeps stored ones: ADR-022)
-        let refused = |e: anyhow::Error| crate::codes::coded("22P02", format!("the rows can't be read as {}'s: {}", self.table, crate::codes::said(&e)));
+        let refused = |e: anyhow::Error| match crate::codes::of(&e) {
+            "54000" => e, // (more than there is room for: `sent::Unpacked`)
+            _ => crate::codes::coded("22P02", format!("the rows can't be read as {}'s: {}", self.table, crate::codes::said(&e))),
+        };
         Ok(match sent {
             Sent::Arrow(read) => {
                 let (given, batches) = read.map_err(refused)?;

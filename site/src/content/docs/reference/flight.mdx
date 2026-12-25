@@ -131,6 +131,9 @@ rows loaded. Its `mode` says what to do about the table:
 Use a new cursor for each ingest: ADBC keeps the target table on the cursor, and a
 later `execute` on it fails with `must set IngestTargetTable before bulk ingestion`.
 
+Compressed batches (LZ4 or ZSTD) are taken too. A batch that would take more than the node's memory for
+queries, once unpacked, is refused (`RESOURCE_EXHAUSTED`, `54000`): send smaller ones.
+
 ```python
 import pyarrow as pa
 
