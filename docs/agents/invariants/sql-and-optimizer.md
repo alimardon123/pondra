@@ -398,3 +398,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    FULL, EXISTS, NOT EXISTS, a mark) reads its other side as one partition: DataFusion's own way there hands each such row up
    once for each partition of it.
    `cargo test --lib nested_rows::`
+592. **A query over one table sent with it gives its rows in the table's order** (`slices.rs`, ADR-129): a caller puts the answer
+   beside its frame. Where the plan is nothing but projections, filters, limits and `unnest` over it, it is made with one partition, so
+   DataFusion adds no exchange, and its steps run over slices of the table, handed on in order (`SlicesExec`). Every step
+   listed there works on a partition alone and in order; one that doesn't must stay out. A table sent with a statement is registered
+   as one partition, and must stay so: writes, windows and `array_agg` over it go by that order.
+   `cargo test --lib slices::`, `inprocess_check.py` rows

@@ -402,8 +402,8 @@ def child_rows():
     def gone(ref):  # the seconds until the owner is freed (gc, polled for 5 s), or None
         return wait_until(lambda: gc.collect() >= 0 and ref() is None, 5)
 
-    def rows(t):  # (in any order: no ORDER BY, and the node reads several batches at once)
-        return sorted(map(repr, t.to_pylist()))
+    def rows(t):  # (in their order: a table sent with its statement gives its rows in the order it has them)
+        return list(map(repr, t.to_pylist()))
 
     base = pa.table({  # (a column of each type; the three rows are repeated for the long table)
         "i8": pa.array([-128, 0, 127], pa.int8()), "u8": pa.array([0, 1, 255], pa.uint8()), "i16": pa.array([-32768, 0, 32767], pa.int16()), "u16": pa.array([0, 1, 65535], pa.uint16()),
@@ -437,6 +437,12 @@ def child_rows():
             source = pa.Table.from_batches([t0]) if name == "batch" else pa.Table.from_pandas(t0) if name == "frame" else t0
             if not (inside.schema.equals(outside.schema) and rows(inside) == rows(outside) == rows(source)):
                 differ.append(f"{name} of {n} rows")
+    x, shuffled = np.arange(300_000), []  # (the statements whose rows came in another order than the table's)
+    for batches in (1, 7):
+        t0 = pa.Table.from_batches([pa.record_batch({"x": part}) for part in np.array_split(x, batches)])
+        for sql, right in (("SELECT x * 2 AS y FROM t0", x * 2), ("SELECT x AS y FROM t0 WHERE x % 3 <> 0", x[x % 3 != 0]),
+                           ("SELECT x + 1 AS y FROM t0 WHERE x >= 270000 LIMIT 9000 OFFSET 10", x[270_010:279_010] + 1)):
+            shuffled += [f"{sql} of {batches}" for db in (con, http) if not np.array_equal(db.sql(sql, t0=t0).to_arrow()["y"].to_numpy(), right)]
     SIMPLE = [("count and sum", "SELECT count(*) AS n, sum(x) AS s FROM t0"), ("SELECT *", "SELECT * FROM t0"),
               ("CREATE TABLE AS", "CREATE TABLE k{} AS SELECT * FROM t0"), ("INSERT", "INSERT INTO ins SELECT * FROM t0"),
               ("CREATE TEMP TABLE AS", "CREATE TEMP TABLE tt{} AS SELECT * FROM t0"), ("a failing statement", "SELECT nope FROM t0")]
@@ -508,7 +514,7 @@ def child_rows():
     except Exception as e:
         closed = [type(e).__name__, isinstance(e, RuntimeError), str(e)]
     del owner, t0
-    return {"differ": differ, "cases": cases, "sums": sums, "changed": changed, "closed": [closed, gone(ref)]}
+    return {"differ": differ, "shuffled": shuffled, "cases": cases, "sums": sums, "changed": changed, "closed": [closed, gone(ref)]}
 
 
 def child_tls():
@@ -713,6 +719,7 @@ def judge_calls(f):
 def judge_rows(f):
     right = lambda n: n * (n + 1) // 2
     yield not f["differ"], f"every type's rows, a slice, 20 batches, no rows, a RecordBatch and a pandas DataFrame, small and large: the table's own, and types and names, as over HTTP; differ: {f['differ'] or 'none'}"
+    yield not f["shuffled"], f"a sum, a filter and a LIMIT over a table of one batch and of seven, in process and over HTTP: in the table's order; not: {f['shuffled'] or 'none'}"
     kept = [f"{name} of {n} rows ({error or 'answered'})" for n, name, error, freed in f["cases"] if freed is None or ("nope" in (error or "")) != (name == "a failing statement")]
     yield not kept, f"nothing of the caller's memory kept after {len(f['cases'])} statements; kept, or answered wrongly: {kept or 'none'}"
     wrong = [label for label, n, rows, total in f["sums"] if (rows, total) != (n, right(n))]
