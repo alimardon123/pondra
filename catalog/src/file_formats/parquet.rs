@@ -452,10 +452,11 @@ impl TableWriter for Writer {
     }
 }
 
-/// A footer's statistics (`manifest::from_footer`, `manifest::sizes`).
+/// A footer's statistics (`manifest::from_footer`, `manifest::sizes`, `manifest::split_offsets`).
 impl FileStats for ParquetMetaData {
     fn range(&self, schema: &Schema, name: &str) -> Option<(ScalarValue, ScalarValue)> { crate::manifest::from_footer(self, schema, name) }
     fn sizes(&self) -> BTreeMap<String, u64> { crate::manifest::sizes(self) }
+    fn split_offsets(&self) -> Vec<u64> { crate::manifest::split_offsets(self) }
 }
 
 /// A row group at most, as the writer counts it (`writer`).

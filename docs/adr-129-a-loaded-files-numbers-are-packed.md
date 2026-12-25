@@ -1,0 +1,40 @@
+# ADR-129: a loaded file's plain numbers are packed on the way in
+
+**Date:** 2026-12-25 · **Status:** accepted, built · **Builds on:** ADR-097 (numbers are packed), ADR-127 (loads into memory)
+
+## Context
+
+`CREATE TABLE t AS FROM 'f.parquet'`, and an INSERT of a whole file, copy the file's pages and don't write its rows again: only the
+pages' codec changes. So the numbers stay as the file's writer held them. Most writers hold a number plain, eight bytes each, once a
+dictionary of them is full, and that is what ADR-097 found the slowest to read: ZSTD does its hardest work on them. A table written
+row by row got ADR-097's form, and the same table loaded from a file, the most common way a big one is made, did not.
+
+A quarter of all the CPU of TPC-H read from the files of such tables was ZSTD unpacking plain numbers.
+
+## Decision
+
+1. **A page of plain numbers is packed as its chunk is recompressed** (`keep_parquet::packed`): its values are written again as
+   distances (`DELTA_BINARY_PACKED`), and its levels, its rows and its statistics stay.
+2. **By ADR-097's rule, asked of the first such page of each chunk** (`file_formats::parquet::packs_page`): what a written file
+   would hold plain or in a dictionary stays plain here, and so does a page that would not get smaller.
+3. **Only where a page is opened anyway.** A chunk that comes in the lake's own codec is copied as it is, and so is a Snappy one in
+   a lake in memory and on a page (ADR-127, ADR-081).
+4. **A small file of many rows is read by every core** (`morsels::SmallFiles`). DataFusion cuts a scan among the cores from 1 MB of
+   files up, and one core reads less. TPC-DS's `customer_demographics`, 1.9 million rows, went from 2.7 MB to 0.7 with its keys packed,
+   and the queries over it took up to 1.4 times as long. So a scan of 131,072 rows or more is cut whatever its bytes, for as many
+   cores as its files have row groups. How many that is, the entry of a file under 1 MB says (`DataFile::split_offsets`, where each
+   starts), a written file's too: a file of one row group cut in four would have three cores wait for the fourth.
+
+## What it gives
+
+NUMBERS
+
+## What was weighed
+
+- *Handing the decoded columns to the writer.* A load decodes the numbers once already, for their statistics and filters. But a
+  page would no longer be the source's page: its rows, levels and place in the page index would all be made again.
+- *Leaving it to the first merge of the files.* A table loaded once and read for months is never merged.
+- *Opening the chunks that come in the lake's own codec.* Their load is a copy, and this would make it several times as long. Such
+  a table gets its packed numbers when its files are merged.
+- *A lower limit in bytes for every scan.* A small file of one row group, or of a few thousand rows, would be opened by four cores
+  for the work of one.

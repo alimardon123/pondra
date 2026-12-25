@@ -2528,9 +2528,9 @@ impl Encoding {
         let Encoding { w, rows, sys, mut seen, sketches, format, .. } = self;
         let done = crate::machine::own_work(w.bytes(), || w.finish())?; // (its statistics: the file's min and max, as its format kept them, without a second pass)
         let ((stats, bounds), nulls, sketch) = (crate::bounds::kept(&seen.ranges(done.stats.as_ref()), typed), Some(seen.nulls()), sketches.map(|s| s.done()).unwrap_or_default());
-        let (bytes, sizes) = (done.bytes.len() as u64, done.stats.sizes());
+        let (bytes, sizes, split_offsets) = (done.bytes.len() as u64, done.stats.sizes(), done.stats.split_offsets());
         let buf = done.bytes;
-        Ok((buf, DataFile { rows: rows as u64, bytes, stats, bounds, sizes, nulls, sketch, sys, format: crate::file_formats::recorded(format), ..Default::default() }))
+        Ok((buf, DataFile { rows: rows as u64, bytes, stats, bounds, sizes, nulls, sketch, sys, split_offsets, format: crate::file_formats::recorded(format), ..Default::default() }))
     }
 
     /// The file finished and put in the table's folder, and its hot columns held there (a table whose
