@@ -258,6 +258,9 @@ fn carried(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<Option<Be
     if matches!((asks, top), (Asks::Value, LogicalPlan::Aggregate(a)) if !one_group(a, true)) {
         return Ok(None); // (a value's GROUP BY is to be of the columns it is joined by)
     }
+    if asks == Asks::Value && !matches!(top, LogicalPlan::Aggregate(_)) && plan.max_rows().is_none_or(|n| n > 1) {
+        return Ok(None); // (one row by a table's key: `single` finds it, and DataFusion's own check refuses it)
+    }
     fn walk(p: &LogicalPlan, asks: Asks) -> Result<Option<Below>> {
         if open(p)?.is_empty() {
             return Ok(Some(Below { cols: BTreeSet::new(), plain: true, lone: false }));
