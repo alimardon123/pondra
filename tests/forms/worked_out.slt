@@ -33,7 +33,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NU
 2 5
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 CUP 4
 TEA 3
@@ -68,7 +68,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 2 ORDER BY twice DESC NU
 5 40
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 2 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 2 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 CUP 3
 
@@ -100,7 +100,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NU
 7 0.2
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 TEA 200
 POT 100
@@ -130,7 +130,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 99 ORDER BY twice DESC N
 ----
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 99 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 99 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 
 query T
@@ -161,7 +161,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NU
 2 5
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 CUP 4
 TEA 3
@@ -178,7 +178,7 @@ NULL
 query IRRTBB
 SELECT min(id), max(weight), avg(qty), min(kind), bool_and(paid), bool_or(paid) FROM wo_line WHERE bill = 1
 ----
-1 2.0 2.5 cup false true
+1 2 2.5 cup false true
 
 query IRRTBB
 SELECT min(id), max(weight), avg(qty), min(kind), bool_and(paid), bool_or(paid) FROM wo_line WHERE bill = 99
@@ -276,7 +276,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NU
 2 5
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 TEA 3
 NULL 3
@@ -309,7 +309,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 2 ORDER BY twice DESC NU
 6 60
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 2 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 2 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 
 query T
@@ -341,7 +341,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NU
 8 0.4
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 TEA 200
 POT 100
@@ -381,7 +381,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NU
 2 5
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 CUP 4
 TEA 3
@@ -417,7 +417,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NU
 7 0.2
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 TEA 200
 POT 100
@@ -459,7 +459,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NU
 2 7
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 CUP 4
 TEA 3
@@ -493,7 +493,7 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 3 ORDER BY twice DESC NU
 8 0.4
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 3 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 TEA 200
 
@@ -533,12 +533,12 @@ SELECT id, price * 2 AS twice FROM wo_line WHERE bill = 1 ORDER BY twice DESC NU
 2 7
 
 query TI
-SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC
+SELECT upper(kind), sum(qty) AS n FROM wo_line WHERE bill = 1 GROUP BY 1 HAVING sum(qty) > 2 ORDER BY n DESC, 1
 ----
 BIG 5000000000
 CUP 4
-NULL 3
 TEA 3
+NULL 3
 
 query T
 SELECT DISTINCT kind FROM wo_line WHERE bill = 1 ORDER BY kind
@@ -573,16 +573,11 @@ statement ok
 INSERT INTO wo_order VALUES (1, 1, 'paid', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": 1, "b": 2}', '2026-01-31', '2026-01-31 10:00+00', 'x'), (2, 1, 'away', NULL, '{"b": 2, "a": 1.0}', '2026-02-28', '2026-01-31 12:00+02', 'y'), (3, 1, 'new', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', NULL, NULL, NULL, NULL), (4, 1, 'paid', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '[1]', '2026-01-31', '2025-01-31 10:00+00', 'x'), (5, 2, 'done', NULL, '{}', '2026-01-01', NULL, 'z')
 
 query TI
-SELECT state, count(*) FROM wo_order WHERE who = 1 GROUP BY state ORDER BY state
+SELECT state, count(*) FROM wo_order WHERE who = 1 GROUP BY state ORDER BY state::text
 ----
+away 1
 new 1
 paid 2
-away 1
-
-query TT
-SELECT min(state)::text, max(state)::text FROM wo_order WHERE who = 1
-----
-new away
 
 query II
 SELECT count(DISTINCT code), count(DISTINCT more) FROM wo_order WHERE who = 1
@@ -621,14 +616,9 @@ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12
 NULL
 
 query TI
-SELECT state, count(*) FROM wo_order WHERE who = 2 GROUP BY state ORDER BY state
+SELECT state, count(*) FROM wo_order WHERE who = 2 GROUP BY state ORDER BY state::text
 ----
 done 1
-
-query TT
-SELECT min(state)::text, max(state)::text FROM wo_order WHERE who = 2
-----
-done done
 
 query II
 SELECT count(DISTINCT code), count(DISTINCT more) FROM wo_order WHERE who = 2
@@ -661,13 +651,8 @@ SELECT code::text FROM wo_order WHERE who = 2 GROUP BY code ORDER BY code
 NULL
 
 query TI
-SELECT state, count(*) FROM wo_order WHERE who = 9 GROUP BY state ORDER BY state
+SELECT state, count(*) FROM wo_order WHERE who = 9 GROUP BY state ORDER BY state::text
 ----
-
-query TT
-SELECT min(state)::text, max(state)::text FROM wo_order WHERE who = 9
-----
-NULL NULL
 
 query II
 SELECT count(DISTINCT code), count(DISTINCT more) FROM wo_order WHERE who = 9

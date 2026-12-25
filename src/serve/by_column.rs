@@ -228,36 +228,20 @@ const LOG: u64 = u64::MAX;
 /// A log's batch of fewer rows than this is looked through whole: its ranges take longer to work out.
 const SMALL: usize = 64;
 
-/// The most small batches of a log that are one part (`Part::of_log`): 8,192 rows of 32 a batch.
-const RUN: usize = 256;
-
 impl Part {
     fn place(f: &DataFile) -> (u64, usize) { (f.ord, 0) }
 
     fn file(f: &DataFile, held: Held) -> Part { Part { place: Part::place(f), ends: held.ends(), rows: Rows::File(held) } }
 
-    /// The log's batches, oldest first, each with its columns' ranges as they are kept: the columns of `read`. Small ones that follow each
-    /// other are one part: a part costs more than a row, and a table has a batch for each commit since its last fold.
-    fn of_log(log: &[(RecordBatch, Option<Lazy>)], read: &SchemaRef) -> Result<Vec<Part>> {
-        let Some((first, _)) = log.first() else { return Ok(vec![]) };
-        let at = read.fields().iter().map(|f| first.schema_ref().index_of(f.name())).collect::<std::result::Result<Vec<_>, _>>()?;
-        let small = |(rows, _): &(RecordBatch, Option<Lazy>)| rows.num_rows() < SMALL;
-        let mut parts = vec![];
-        for run in log.chunk_by(|a, b| small(a) && small(b)).flat_map(|run| run.chunks(RUN)) {
-            let place = (LOG, parts.len());
-            parts.push(match run {
-                [(rows, ends)] => {
-                    let of = |c: &usize| ends.as_ref().filter(|_| rows.num_rows() >= SMALL).and_then(|ends| bounds_of(rows, ends, *c));
-                    Part { place, ends: at.iter().map(of).collect(), rows: Rows::Log(rows.project(&at)?) }
-                }
-                _ => {
-                    let rows = run.iter().map(|(rows, _)| rows.project(&at)).collect::<std::result::Result<Vec<_>, _>>()?;
-                    Part { place, ends: vec![None; at.len()], rows: Rows::Log(concat_batches(rows[0].schema_ref(), &rows)?) }
-                }
-            });
-        }
-        Ok(parts)
+    /// The log's `i`-th batch `rows`, whose columns' ranges are kept in `ends`: the columns of `read`.
+    fn log(i: usize, rows: &RecordBatch, ends: Option<&Lazy>, read: &SchemaRef) -> Result<Part> {
+        let at = read.fields().iter().map(|f| rows.schema_ref().index_of(f.name())).collect::<std::result::Result<Vec<_>, _>>()?;
+        let of = |c: &usize| ends.filter(|_| rows.num_rows() >= SMALL).and_then(|ends| bounds_of(rows, ends, *c));
+        Ok(Part { place: (LOG, i), ends: at.iter().map(of).collect(), rows: Rows::Log(rows.project(&at)?) })
     }
+
+    /// The log's batches, oldest first, as its parts.
+    fn of_log(log: &[(RecordBatch, Option<Lazy>)], read: &SchemaRef) -> Result<Vec<Part>> { log.iter().enumerate().map(|(i, (rows, ends))| Part::log(i, rows, ends.as_ref(), read)).collect() }
 
     /// How many rows each of its batches has.
     fn sizes(&self) -> Vec<usize> {
@@ -486,20 +470,6 @@ mod tests {
         let (w, o): (Vec<i64>, Vec<i64>) = keys.unzip();
         let of = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
         (RecordBatch::try_from_iter([("w", of(w)), ("o", of(o))]).unwrap(), Some((0..2).map(|_| Default::default()).collect()))
-    }
-
-    /// The log's small batches that follow each other are looked through as one, where a key's later row still hides its earlier one: in the
-    /// same part, and in a part after it.
-    #[test]
-    fn a_logs_small_batches_are_one_part_whose_later_rows_hide_the_earlier() {
-        let log = [batch([(1, 5)].into_iter()), batch([(1, 5), (1, 6)].into_iter()), batch((0..100).map(|o| (2, o))), batch([(1, 6)].into_iter()), batch([(1, 7)].into_iter())];
-        let read = log[0].0.schema();
-        let parts = Part::of_log(&log, &read).unwrap();
-        assert_eq!(parts.iter().map(|p| (p.place.1, p.sizes())).collect::<Vec<_>>(), [(0, vec![3]), (1, vec![100]), (2, vec![2])]);
-        let (rows, _) = batch([(1, 5), (1, 5), (1, 6), (1, 6), (1, 7)].into_iter());
-        let places = [((LOG, 0), 0), ((LOG, 0), 1), ((LOG, 0), 2), ((LOG, 2), 0), ((LOG, 2), 1)];
-        let gone = hidden(&parts, &read, &rows, &places).unwrap().expect("few rows to look through");
-        assert_eq!(gone.iter().collect::<Vec<_>>(), [true, false, true, false, false]);
     }
 
     /// A newer part is looked through for a row's key only where the range of each of the key's columns may hold it: in a table whose key
