@@ -284,11 +284,11 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::dialect_stmts::skip_locked_pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
-        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: a made table's columns named, `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, a subquery AT (…))
-        for p in [crate::headings::tree_pass(), crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::sort_names::tree_pass(), crate::friendly::tree_pass(), crate::using::tree_pass(), crate::past_names::tree_pass()] {
+        let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: a made table's columns named, `pondra.diff`, inline meaning's place, the expander, DuckDB's forms, a query wrapped whole keeping its order, an item beside rows with a column's name, a subquery AT (…))
+        for p in [crate::collations::tree_pass(), crate::headings::tree_pass(), crate::diff::tree_pass(), crate::about::tree_pass(), crate::expander::tree_pass(), crate::meant::tree_pass(), crate::sort_names::tree_pass(), crate::friendly::tree_pass(), crate::using::tree_pass(), crate::beside_rows::tree_pass(), crate::past_names::tree_pass()] {
             trees.add(p);
         }
         r.section_mut::<crate::lists::Lists>().add(crate::lists::List { name: "functions", columns: FUNCTION_COLUMNS, rows: crate::lists::Rows::Built(functions) });
@@ -887,6 +887,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;
         }
+        if let (Ok(stmt), true) = (&mut stmt, crate::whole_groups::wanted(sql)) {
+            crate::whole_groups::by_items(stmt)?;
+        }
         Ok(stmt)
     };
     let stmt = whole(stmt)?;
@@ -920,10 +923,18 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
-            match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
-                Some(true) => Box::pin(state.statement_to_plan(stmt)).await,
+            let mut planned = match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
+                Some(true) => Box::pin(state.statement_to_plan(stmt.clone())).await,
                 _ => Err(refused),
+            };
+            // (or an item and a column a `*` gives, one name a refusal: `star_names`)
+            while let Err(refused) = &planned {
+                match crate::untyped::tree(&mut stmt).map(|s| crate::star_names::apart(s, refused)).transpose()? {
+                    Some(true) => planned = Box::pin(state.statement_to_plan(stmt.clone())).await,
+                    _ => break,
+                }
             }
+            planned
         }
         // (a column beside a GROUP BY that a table's key tells: planned once more with each table's key told)
         Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {

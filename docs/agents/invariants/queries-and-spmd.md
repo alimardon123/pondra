@@ -87,7 +87,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    catalog version and those of the attached lakes the query, or a view it reads, names (where the
    tables it reads aren't known: `KeptBy::At`; an attached lake's read is never known, so it is kept so). Keyed
    by this lake's alone, a query over an attached lake kept its answer after a write there or a
-   `DETACH` (`harness.py schemas`' `ATTACH` check failed on one node without it).
+   `DETACH` (`harness.py schemas`' `ATTACH` check failed on one node without it). The version is read before what the answer is
+   made from, a transaction's snapshot among it: read after, a commit between the two was in the version and not in the answer
+   (`an_answer_is_kept_under_no_newer_version_than_it_read`).
 59. **A changed table's `{t}$deleted` is read as of the query's snapshot** (`Pruned::at`), also in
    a slice of a spread query that reads none of the table's log (`upto` 0): its files hold rows
    changed since. Read as of the slice's `upto`, a spread query counted deleted rows and both
@@ -366,9 +368,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WHERE customer = 77`, with an ORDER BY of stored columns and a page, or its `count(*)`, is looked up in the held columns
    with no plan. A row counts only when no newer part of the table (a newer file, the log, a later row of the log) holds its
    key, whether that newer row meets the condition or not: a row moved to another customer, deleted or written again is gone from
-   the old one's. A transaction that wrote the table reads its own rows with them (585). What isn't sure is a plan's: a column not held, a
-   row filter, a cap on rows, a transaction that altered the table or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again costs
-   what it did. `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
+   the old one's. A transaction that wrote the table reads its own rows with them (585). What isn't sure is a plan's: files that took
+   rows, or let them go, after the commit it reads as of, a column not held, a row filter, a cap on rows, a transaction that altered the
+   table or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again
+   costs what it did. Its columns are headed as a plan's are, `COUNT(*)` and `1` by their own text (`an_answer_with_no_plan_is_headed_as_it_was_written`).
+   `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
 584. **A join by key answers as of one commit** (`serve::joined`, ADR-122): a row found by its key, a list of keys or a parent, with
    the row each JOIN, LEFT JOIN or table after a comma finds by its whole key, is looked up a table at a time with no plan, each
    table as it is by then. So the catalog's version is read before the plan is taken, and the answer counts only where none of its tables

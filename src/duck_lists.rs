@@ -20,6 +20,7 @@ use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, filter, interleave, is_not_null, take};
 use datafusion::arrow::datatypes::{i256, ArrowNativeType, DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 use datafusion::common::{exec_err, DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use crate::united::united;
@@ -163,7 +164,7 @@ impl HigherOrderUDFImpl for Transformed {
     }
 }
 
-fn element() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element) }
+pub(crate) fn element() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_element_udf().as_ref().clone(), Kind::Element) }
 
 fn slice() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_slice_udf().as_ref().clone(), Kind::Slice) }
 
@@ -171,7 +172,8 @@ fn slice() -> ScalarUDF { wrapped(datafusion::functions_nested::extract::array_s
 /// spells, as Postgres reads an untyped one (`a['2']`), and a place that isn't a literal of 4 bytes goes through `element` and
 /// `slice` here (`near`). And `array_agg(x)[2]` is DataFusion's `nth_value(x, 2)`, which keeps no list, but reads a literal
 /// place alone and takes no notice of a DISTINCT (`(array_agg(DISTINCT x ORDER BY x))[2]` was the second of all, 12-22): those
-/// are the list's items.
+/// are the list's items. `(array_agg(x ORDER BY y))[1]` is `first_value(x ORDER BY y)`, which holds one row a group, and `[-1]`
+/// the last (`end_of`).
 pub fn subscript(e: RawFieldAccessExpr) -> PlannerResult<RawFieldAccessExpr> {
     let RawFieldAccessExpr { expr, field_access } = e;
     let number = |k: Expr| crate::pg_regex::text_of(&k).and_then(|t| t.trim().parse::<i64>().ok()).map_or(k, lit);
@@ -190,9 +192,33 @@ pub fn subscript(e: RawFieldAccessExpr) -> PlannerResult<RawFieldAccessExpr> {
     };
     match field_access {
         GetFieldAccess::ListIndex { key } if !(is_near(&key) && nth(&key)) => PlannerResult::Planned(element().call(vec![expr, *key])),
+        GetFieldAccess::ListIndex { key } => match end_of(&expr, &key) {
+            Some(end) => PlannerResult::Planned(end),
+            None => PlannerResult::Original(RawFieldAccessExpr { expr, field_access: GetFieldAccess::ListIndex { key } }),
+        },
         GetFieldAccess::ListRange { start, stop, stride } if !(is_near(&start) && is_near(&stop)) => PlannerResult::Planned(slice().call(vec![expr, *start, *stop, *stride])),
         field_access => PlannerResult::Original(RawFieldAccessExpr { expr, field_access }),
     }
+}
+
+/// The first or the last item of a list that says its order, by the aggregate that keeps that row alone. It has the name of
+/// DataFusion's `nth_value`, by which a view made before 12-24 has its column.
+fn end_of(list: &Expr, place: &Expr) -> Option<Expr> {
+    let Expr::AggregateFunction(f) = list else { return None };
+    let Expr::Literal(at, _) = place else { return None };
+    let end = match at.cast_to(&DataType::Int64) {
+        Ok(ScalarValue::Int64(Some(1))) => crate::first_values::first(),
+        Ok(ScalarValue::Int64(Some(-1))) => crate::first_values::last(),
+        _ => return None,
+    };
+    if f.func.name() != "array_agg" || f.params.order_by.is_empty() {
+        return None;
+    }
+    let mut nth = f.clone();
+    nth.func = datafusion::functions_aggregate::nth_value::nth_value_udaf();
+    nth.params.args.push(place.clone());
+    let end = AggregateFunction { func: Arc::new(end), params: f.params.clone() };
+    Some(Expr::AggregateFunction(end).alias(Expr::AggregateFunction(nth).schema_name().to_string()))
 }
 
 /// `inner` under `name` alone, answering as it does.

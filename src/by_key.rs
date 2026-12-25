@@ -70,7 +70,7 @@ async fn next_parted(mut st: Parts) -> Result<Option<((RecordBatch, Option<Recor
             None => batch,
         };
         let n = cur.num_rows();
-        st.held = Some(cur.slice(n - 1, 1));
+        st.held = Some(crate::answer::compact(cur.slice(n - 1, 1))); // (its own text alone: a slice's views name every buffer read so far)
         if n > 1 {
             let parted = decide(&cur, &st.by, false)?;
             return Ok(Some((parted, st)));
@@ -391,6 +391,30 @@ mod tests {
         let stays = vec![true; rows.len()];
         let cols: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids)), Arc::new(UInt64Array::from(ords)), Arc::new(BooleanArray::from(stays))];
         RecordBatch::try_new(schema, cols).expect("the test's rows")
+    }
+
+    /// The row held for the next batch has its own text and no other row's: a slice of a view array names every buffer of the batch it is
+    /// cut from, and putting it before the next batch passed them on, so a table's whole text stayed in memory (the 12-24 audit's M5).
+    #[tokio::test]
+    async fn the_row_held_has_no_other_rows_text() -> Result<()> {
+        let batch = |first: i64| -> Result<RecordBatch> {
+            let keys = key_rows(&(first..first + 100).map(|k| (k, k as u64)).collect::<Vec<_>>());
+            let text: ArrayRef = Arc::new(datafusion::arrow::array::StringViewArray::from_iter_values((first..first + 100).map(|k| format!("{k:0>1000}"))));
+            let fields: Vec<_> = keys.schema().fields().iter().cloned().chain([Arc::new(Field::new("v", DataType::Utf8View, false))]).collect();
+            Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), keys.columns().iter().cloned().chain([text]).collect())?)
+        };
+        let batches = (0..20).map(|i| batch(i * 100)).collect::<Result<Vec<_>>>()?;
+        let by = Parting { key: vec!["id".into()], columns: vec!["id".into(), "v".into()], collapse: false, past: false };
+        let mut st = Parts { rows: stream_of(batches[0].schema(), batches), by, held: None, done: false };
+        let mut rows = 0;
+        while let Some(((stays, _), next)) = next_parted(st).await? {
+            st = next;
+            rows += stays.num_rows();
+            let held = st.held.as_ref().map_or(0, |h| h.get_array_memory_size());
+            assert!(held < 10_000, "after {rows} rows, the one held keeps {held} bytes");
+        }
+        assert_eq!(rows, 2_000);
+        Ok(())
     }
 
     /// `parted` tells of rows out of order: a key that comes again after a greater one, and a key's rows with a falling `_ord`,

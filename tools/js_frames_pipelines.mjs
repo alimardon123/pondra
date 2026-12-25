@@ -40,6 +40,7 @@ const PIPELINES = [
   ["join inner", (o, u) => o.join(u, { on: "user" })],
   ["join left", (o, u) => o.join(u, { on: "user", how: "left" })],
   ["join full", (o, u) => u.join(o.select("user", "id"), { on: "user", how: "full" })],
+  ["join outer", (o, u) => u.join(o.select("user", "id"), { on: "user", how: "outer" })],
   ["join semi / anti", (o, u) => concat([u.join(o.filter(col("qty").eq(9)), { on: "user", how: "semi" }), u.join(o, { on: "user", how: "anti" })])],
   ["join left_on/right_on, a clashing name", (o, u) => o.select("id", "user", "item").join(u.withColumns(col("tier").alias("item")), { leftOn: "user", rightOn: "user" })],
   ["join cross (small)", (o, u) => u.filter(col("tier").eq("gold")).select("user").join(u.filter(col("tier").eq("new")).select("user"), { how: "cross" })],

@@ -2938,6 +2938,18 @@ def serverless_guest(port):
     checks["k 100 one-off writes on a lake no node serves: none waits on the catalog (each under 5 s), the log stays within 64 segments, the rows all there"] = \
         failed == 0 and slowest < 5 and behind is not None and behind <= 66 and shown(out14, 40)
 
+    # l. a branch of that lake, made, refreshed and written by programs that lead its base: the branch's own leader, started for the
+    # moment, can't ask such a program for anything (it waited for it to end, as the program waited for it, for ever)
+    named = subprocess.run([BIN, "sql", "--dir", solo, "--format", "csv", "SELECT current_database() AS d"], capture_output=True, text=True, timeout=120).stdout.split()[-1]
+    LAKES.append(f"{solo}-dev")
+    solo_run(f"CREATE DATABASE solo_dev LOCATION '{solo}-dev' CLONE \"{named}\"")
+    solo_run("INSERT INTO k VALUES (1000, 'new')")
+    try:
+        rc15, out15 = solo_run("ALTER DATABASE solo_dev REFRESH; INSERT INTO solo_dev.public.k VALUES (1001, 'its own'); SELECT count(*) AS n FROM solo_dev.public.k")
+    except subprocess.TimeoutExpired:
+        rc15, out15 = "no end in 300 s", ""
+    checks["l a branch refreshed with no server by a program that leads its base, written and read in the same script"] = rc15 == 0 and shown(out15, 42)
+
     # h. `--dir :memory:`: a lake held in the process's memory for its statements, as DuckDB's `:memory:` is: they answer,
     # and nothing is written where it ran
     there = tempfile.mkdtemp(prefix="pondra-memory-")
@@ -16174,6 +16186,22 @@ def max_memory():
             twice = [f.result() for f in [ex.submit(as_, ann, SORT, timeout=60) for _ in range(2)]]
         info["sort_ann_twice"] = twice
         checks["ann runs the sort twice at once: both answer s 500000500000"] = twice == [[{"s": SUM}], [{"s": SUM}]]
+
+        # a nested loop join whose held side doesn't fit goes on from disk with the rows it gives in memory: a held row met in
+        # several parts of the other side was given once for each, and the side read twice said "partition not used yet"
+        as_(boss, "CREATE TABLE wide AS SELECT i, repeat('y', 150) || i AS t FROM generate_series(1, 150000) AS g(i)", timeout=60)
+        as_(boss, "GRANT SELECT ON wide TO ann, bob")
+        few = "(SELECT i / 25000 AS k FROM generate_series(1, 1000000) AS g(i) WHERE i % 25000 = 0) AS r"
+        on = "l.i % 1000 < r.k AND l.i % 7 <> r.k % 3"
+        made = "(SELECT i, repeat('y', 150) || i AS t FROM generate_series(1, 150000) AS g(i))"
+        nested = {f"{kind}{' of a series' if held is made else ''}": f"SELECT count(*) AS n, sum(length(l.t)) AS b FROM {held} AS l {rest}"
+                  for held in ("wide", made) for kind, rest in {
+                      "JOIN": f"JOIN {few} ON {on}", "LEFT JOIN": f"LEFT JOIN {few} ON {on}", "FULL JOIN": f"FULL JOIN {few} ON {on}",
+                      "EXISTS": f"WHERE EXISTS (SELECT 1 FROM {few} WHERE {on})", "NOT EXISTS": f"WHERE NOT EXISTS (SELECT 1 FROM {few} WHERE {on})",
+                      "OR EXISTS": f"WHERE l.i % 9 = 1 OR EXISTS (SELECT 1 FROM {few} WHERE {on})"}.items()}
+        info["nested loop joins, ann's and bob's"] = {k: (as_(ann, q, timeout=60), as_(bob, q, timeout=60)) for k, q in nested.items()}
+        checks["under 16 MB, a join by a condition with no equality gives ann the rows bob has without a cap: JOIN, LEFT, FULL, EXISTS, NOT EXISTS, OR EXISTS"] = \
+            all(a == b and isinstance(a, list) for a, b in info["nested loop joins, ann's and bob's"].values())
     except Exception as e:
         info["exceptions"].append(f"sort ann twice: {e}"[:300])
 
@@ -25548,6 +25576,8 @@ def colnames():
         ("SELECT a AS foo FROM t", ["foo"]),
         ("SELECT a, a FROM t", ["a", "a"]),
         ("SELECT *, a FROM t", ["a", "b", "c", "x", "ts", "arr", "a"]),
+        ("SELECT unnest(arr) FROM t", ["unnest"]),
+        ("SELECT unnest(arr), a + 1, * FROM t", ["unnest", "?column?", "a", "b", "c", "x", "ts", "arr"]),
         ("SELECT a FROM t UNION SELECT b FROM t", ["a"]),
         ("SELECT x IS NULL FROM t", ["?column?"]),
         ("SELECT coalesce(a, 1) FROM t", ["coalesce"]),

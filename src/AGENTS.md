@@ -59,7 +59,10 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           counts in the query memory: invariant 414);
           slides.rs (an aggregate that can't take a row back, over a frame whose first row moves);
           pairs.rs (corr, covar_samp, regr_slope and kin, over one too);
+          modes.rs (the most frequent value: each value counted once for its group);
+          own_order.rs (a list that sorts its own rows, beside one that has them in order);
           keys_below.rs (a join's keys cut the rows an aggregate under it groups: invariant 437);
+          nested_rows.rs (a nested loop join reads the side it holds once, into memory or to disk);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);
@@ -67,10 +70,14 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571);
           first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
+          collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
+          beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
           windows_whole.rs (window functions that read whole groups, MATCH_RECOGNIZE's and ntile, answered many groups at a time);
           window_frames.rs (where each row's frame starts and ends, and the aggregate over it);
+          decimal_text.rs (a column of DECIMALs written as text in one buffer);
           moment_text.rs (a column of dates, timestamps or times written as text in one buffer, for every door);
           sets_once.rs (a ROLLUP's few groups found once, by all its keys, and those grouped by each set: invariant 579);
           moment_format.rs (strftime's codes and to_char's templates read once: a column written and texts read a digit at a time);

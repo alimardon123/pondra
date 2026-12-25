@@ -36,8 +36,8 @@ connection Python code has inside a Pondra function or procedure. A `frame` is w
 and `db.read_*` return. See the [Python](/pondra/reference/python/) and
 [frames](/pondra/reference/frames/) references.
 
-**JavaScript** has no frames: SQL is its API. Read and write with the SQL names,
-`db.sql("SELECT * FROM read_parquet('…')")` and `db.sql("COPY … TO '…'")`.
+**JavaScript** has nodejs-polars' names: `db.readParquet`, `db.readCsv` and the rest, and a frame's `writeParquet`,
+`writeTable` and the rest ([frames](/pondra/reference/javascript/#frames)). SQL's names go through `db.sql`.
 
 ## What a name takes
 

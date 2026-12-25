@@ -163,6 +163,12 @@ tokio::task_local! {
     static ANSWERING: Option<Arc<crate::headings::Headings>>;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// What a test has happen once the version that an answer is to be kept under is read (`App::remembered`).
+    pub(crate) static MEANWHILE: Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+}
+
 /// `f`, a door's query whose rows it sends back: the one answer `MAX_ROWS` cuts (`App::run_query`). Any other query, one a
 /// write, a script's loop, a variable or a procedure reads, runs whole, wherever it runs (11-20 audit H1).
 /// Its columns go out under `headings`.
@@ -1242,8 +1248,14 @@ impl App {
         }
         (slot.0, slot.1) = (flight.0.load(std::sync::atomic::Ordering::Relaxed), None);
         let at = self.lake.cat.version(); // (read before what the run makes its answer from: `Catalog::seen` checks nothing newer)
-        crate::txn::caught_up(&self.lake); // (a transaction's statement reads as of then too, not as of when it began: others are given its answer)
         let version = self.version_for(query, scope).await; // (read after `covers`: this run reads at least this)
+        #[cfg(test)]
+        if let Ok(meanwhile) = MEANWHILE.try_with(|f| f()) {
+            meanwhile.await;
+        }
+        // (a transaction's statement reads as of now too, not as of when it began: others are given its answer. After the version, so what it
+        // is kept under is never newer than what it read)
+        crate::txn::caught_up(&self.lake);
         crate::query::mark("answer kept?");
         let said = crate::routines::said();
         let run = crate::query::reading(run());

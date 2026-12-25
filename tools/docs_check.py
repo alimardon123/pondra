@@ -362,6 +362,12 @@ GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cel
         ("Format", "Ending", "What it is"),
         lambda r: (code_span(r["name"]), code_span(r["ending"]), prose(r["about"])),
     ),
+    "functions:all": (
+        os.path.join(DOCS, "sql", "functions.mdx"),
+        "SELECT kind, CASE kind WHEN 'scalar' THEN upper(left(name, 1)) ELSE '' END AS letter, string_agg(DISTINCT name, '; ' ORDER BY name) AS names FROM pondra.functions WHERE refused IS NULL AND name NOT LIKE 'pondra\\_%' GROUP BY 1, 2 ORDER BY CASE kind WHEN 'scalar' THEN 0 WHEN 'aggregate' THEN 1 WHEN 'window' THEN 2 ELSE 3 END, letter",
+        ("Kind", "Functions"),
+        lambda r: (f"{r['kind']} {r['letter']}".strip(), ", ".join(code_span(n) for n in r["names"].split("; "))),
+    ),
     "about:options": (
         os.path.join(DOCS, "guides", "measures.mdx"),
         "SELECT option, holds, about, on, later FROM pondra.about_options ORDER BY later IS NOT NULL, option",
@@ -876,7 +882,7 @@ def main():
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--offset", type=int, default=0, help="move every port by this much (and the examples' too), to run beside another check")
     ap.add_argument("--write-glossary", action="store_true", help="write docs/glossary.md and the site's glossary from GET /kinds, and stop")
-    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (statements.mdx's refusals, observability.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
+    ap.add_argument("--write-tables", action="store_true", help="write the tables made from the lists (statements.mdx's refusals, functions.mdx's list, observability.mdx's metrics, the agent guide's, with its llms.txt and SKILL.md), and stop")
     ap.add_argument("--coverage", action="store_true", help="only check that the references name everything (also run with every page)")
     ap.add_argument("--links", action="store_true", help="only check that every link between pages lands on a page and a heading (also run with every page)")
     ap.add_argument("--agents", action="store_true", help="only check the agents' files: the paths they name, their line budgets, the CLAUDE.md beside each AGENTS.md, invariant numbers once (also run with every page)")
