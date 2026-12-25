@@ -40,14 +40,18 @@ enum Order {
 
 fn order(name: &str) -> Result<Order> {
     let low = name.to_ascii_lowercase();
-    if ["c", "posix", "default", "ucs_basic", "c.utf8", "c.utf-8", "pg_c_utf8", "binary"].contains(&low.as_str()) {
+    if ["c", "posix", "default", "ucs_basic", "c.utf8", "c.utf-8", "pg_c_utf8", "pg_unicode_fast", "binary"].contains(&low.as_str()) {
         return Ok(Order::Ours); // (DuckDB's BINARY too)
     }
-    // (`en_US`, `en-US.UTF-8`, `sr_RS@latin`; ICU's `en-x-icu`, and its root, `unicode`)
-    let of = low.split(['.', '@']).next().unwrap_or_default();
-    let mut parts = of.split(['_', '-']);
-    let language = parts.next().is_some_and(|l| (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase()));
-    if low == "unicode" || language && parts.next().is_some_and(|p| !p.is_empty() && p != "ci") {
+    // (the C library's: `en_US`, `sr_RS.utf8@latin`; and ICU's: `en-US-x-icu`, `unicode`. Just as Postgres writes them, so that a
+    // name of someone's own, `app_case_insensitive`, isn't a language's: a key would then take what it was to refuse)
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let (of, modifier) = name.split_once('@').unwrap_or((name, "latin"));
+    let (of, encoding) = of.split_once('.').unwrap_or((of, "utf8"));
+    let named = of.split_once('_').is_some_and(|(l, country)| {
+        (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase()) && country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase())
+    });
+    if name == "unicode" || name.strip_suffix("-x-icu").is_some_and(|l| !l.is_empty()) || named && encoding.chars().all(part) && modifier.chars().all(part) {
         return Ok(Order::Language);
     }
     if low.split('.').all(|p| ["nocase", "noaccent", "nfc"].contains(&p)) {
@@ -124,8 +128,8 @@ impl VisitorMut for Read {
     }
 }
 
-/// A collation's name without its schema (`pg_catalog."default"`), as it is written.
-fn last(name: &ObjectName) -> String { name.0.last().and_then(|p| p.as_ident()).map(|i| if i.quote_style.is_some() { ident(i) } else { i.value.clone() }).unwrap_or_default() }
+/// A collation's name without its schema (`pg_catalog."default"`).
+fn last(name: &ObjectName) -> String { name.0.last().and_then(|p| p.as_ident()).map(ident).unwrap_or_default() }
 
 #[cfg(test)]
 mod tests {
@@ -151,6 +155,8 @@ mod tests {
             ("SELECT 'A' = 'a' COLLATE nosuch", "42704"),
             ("CREATE TABLE t (a TEXT COLLATE \"ci\" PRIMARY KEY)", "42704"),
             ("CREATE TABLE t (a TEXT COLLATE \"Latin1_General_CI_AS\")", "42704"),
+            ("CREATE TABLE t (a TEXT COLLATE \"app_case_insensitive\" UNIQUE)", "42704"),
+            ("CREATE TABLE t (a TEXT COLLATE \"my_collation\", b TEXT COLLATE en_US)", "42704"),
             ("SELECT a FROM t ORDER BY a COLLATE \"en_US\"", "0A000"),
             ("SELECT a FROM t WHERE a COLLATE NOCASE.NOACCENT = 'x'", "0A000"),
         ] {
