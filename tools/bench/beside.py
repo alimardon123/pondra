@@ -21,7 +21,7 @@ for d in dirs:
             try: ask(port, "SELECT 1"); break
             except OSError: time.sleep(.1)
         t = time.time()
-        for x in tables: ask(port, f"CREATE TABLE {x} AS SELECT * FROM '{os.path.abspath(d)}/{x}.parquet'")
+        for x in tables: ask(port, f"CREATE TABLE {x} AS SELECT * FROM '{os.path.abspath(d).replace(os.sep, "/")}/{x}.parquet'")
         print(f"{p}: {d} loaded in {time.time() - t:.1f} s", flush=True)
     skip = set()
     for r in range(rounds + 2): # (two that don't count: the columns load)
