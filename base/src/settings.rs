@@ -416,7 +416,7 @@ pub const CORE: &[Setting] = &[
         `/watch/{t}?after=N` replays every change since N (upserts and deletes of keyed tables included). 0: only `--retain-secs`.").shows("0")
         .on(Topic::Housekeeping, r#"keep the log this many seconds as a change feed: `/watch/{table}?after=N` and Kafka consumers can replay every change since then. The same as `--changelog-secs`"#),
     node("PONDRA_CODEC", Text, No)
-        .on(Topic::Memory, r#"how data files are compressed: `zstd` (level 1: small files every engine reads), `lz4` (cheapest to decode; Trino and Athena don't read it), `snappy` or `none`"#)
+        .on(Topic::Memory, r#"how data files are compressed: `zstd` (level 1: small files every engine reads), `lz4` (cheapest to decode; Trino and Athena don't read it), `snappy` or `none`. A Snappy file loaded into a lake in memory stays Snappy"#)
         .says_default(r#"`zstd`"#),
     node("PONDRA_CONFIG_DIR", Path, No)
         .on(Topic::Memory, r#"where a node keeps what it keeps for its machine: the console's [settings](/pondra/start/console/#settings) (`console.json`) and the Python chosen in it (`python.txt`)"#)

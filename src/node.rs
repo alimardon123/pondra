@@ -1083,14 +1083,50 @@ mod tests {
     async fn lake_app_from(n: u64) -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_as(super::native(true), n).await }
 
     async fn lake_app_as(node: std::sync::Arc<crate::node_state::NodeState>, n: u64) -> (crate::app::App, tokio::task::JoinHandle<()>) {
-        let url = format!("memory://catalog-counts-{}", uuid::Uuid::new_v4().simple());
-        let (alone, marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+        lake_app_at(&format!("memory://catalog-counts-{}", uuid::Uuid::new_v4().simple()), node, n).await
+    }
+
+    /// `lake_app_as`, its lake at `url`: this process's memory, or a folder.
+    async fn lake_app_at(url: &str, node: std::sync::Arc<crate::node_state::NodeState>, n: u64) -> (crate::app::App, tokio::task::JoinHandle<()>) {
+        let (url, store, _) = crate::store::open_store(url, None).unwrap();
+        let (alone, marks) = crate::members::Alone::lead(&store, node.at(&url)).await.unwrap();
         let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
         if n > 0 {
             lake.cat.commit(vec![("n".into(), serde_json::to_vec(&n).unwrap())], &[]).await.unwrap();
         }
         let app = super::start_app(lake, alone, None, &super::Start::default()).await.unwrap();
         (app, marks)
+    }
+
+    /// A Snappy file loaded into a lake in memory stays Snappy there, not packed again for a bucket no one asks; a folder's is packed in
+    /// the lake's codec. The rows are the same.
+    #[tokio::test]
+    async fn a_lake_in_memory_keeps_a_snappy_file_as_it_is() {
+        crate::ext::scope(true, async {
+            use datafusion::parquet::{basic::Compression, file::metadata::ParquetMetaDataReader};
+            let dir = std::env::temp_dir().join(format!("pondra-snappy-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let node = crate::auth::Principal::node();
+            for (url, stays) in [(format!("memory://snappy-{}", uuid::Uuid::new_v4().simple()), true), (dir.join("lake").display().to_string(), false)] {
+                let (app, marks) = lake_app_at(&url, super::native(true), 0).await;
+                let file = dir.join("s.parquet");
+                if stays {
+                    let make = format!("COPY (SELECT i AS k, 'v' || i % 7 AS v FROM generate_series(1, 1000) AS s(i)) TO '{}' (COMPRESSION snappy)", file.display());
+                    run_sql(&app, &node, &make).await.unwrap();
+                }
+                run_sql(&app, &node, &format!("CREATE TABLE t AS FROM '{}'", file.display())).await.unwrap();
+                assert_eq!(run_sql(&app, &node, "SELECT count(*), sum(k), count(DISTINCT v) FROM t").await.unwrap(), "1000 500500 7", "{url}");
+                let meta = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+                let [kept] = &meta.files[..] else { panic!("one file") };
+                let md = ParquetMetaDataReader::new().parse_and_finish(&app.lake.object(&kept.path).await.unwrap()).unwrap();
+                // (its first columns are the source's chunks; the system columns after them are written here)
+                let codecs: Vec<bool> = (0..2).map(|c| md.row_group(0).column(c).compression() == Compression::SNAPPY).collect();
+                assert_eq!(codecs, [stays, stays], "{url}");
+                marks.abort();
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        })
+        .await
     }
 
     /// A COPY … TO a folder names its files under the folder and the partitions as they are: a value or a folder with characters a
@@ -2175,7 +2211,7 @@ mod tests {
                 let (app, sent) = (&app, &sent);
                 async move {
                     let (mut asked, mut held) = (0, 0);
-                    while sent.load(std::sync::atomic::Ordering::SeqCst) < 150 {
+                    while asked <= 20 || sent.load(std::sync::atomic::Ordering::SeqCst) < 150 {
                         if begin {
                             in_session(app, session, "BEGIN").await.unwrap();
                         }
