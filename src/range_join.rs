@@ -42,8 +42,8 @@ use std::sync::{Arc, Mutex};
 
 type Expr = Arc<dyn PhysicalExpr>;
 
-/// Fewer rows held than this are compared one by one, as DataFusion does.
-const FEW: usize = 16;
+/// Fewer rows held than this are compared one by one, as DataFusion does (level at about 20: a look costs what so many comparisons do).
+const FEW: usize = 24;
 
 /// How many held rows are put beside a whole batch in one turn.
 const TURN: usize = 256;
@@ -717,13 +717,13 @@ mod tests {
             ("e.at BETWEEN s.lo AND s.hi", 1),
             ("e.at > s.lo AND s.hi > e.at", 1),
             ("s.lo <= e.at AND s.hi >= e.at + 3 AND s.k <> e.k", 1),
-            ("s.lo + 20 > e.at", 40),
+            ("s.lo + 20 > e.at", 30),
             ("s.lo < e.at AND s.lo >= e.at - 9", 1),
             ("s.lo < e.at AND s.hi < e.k * 100 AND s.id > e.id", 1),
             ("s.lo > e.at + 5 AND s.hi <= e.at + 40 AND (s.k = e.k OR e.id % 3 = 0)", 1),
             // (most pairs are met: `beside`)
-            ("s.lo + 900 > e.at", 40),
-            ("s.lo - 900 < e.at AND s.hi + 900 > e.at AND s.k <> e.k", 40),
+            ("s.lo + 900 > e.at", 30),
+            ("s.lo - 900 < e.at AND s.hi + 900 > e.at AND s.k <> e.k", 30),
             ("s.lo + 900 > e.at AND (s.id + e.id) % 100 = 7", 20),
         ] {
             // (a range that meets many: fewer rows ask)
@@ -751,7 +751,7 @@ mod tests {
             }
         }
         // (a part that fails on pairs which the comparison doesn't let through, asked of whole batches)
-        let of = "SELECT s.id, e.id FROM s JOIN (SELECT * FROM e WHERE id % 40 = 0) e ON s.lo > e.at - 1000";
+        let of = "SELECT s.id, e.id FROM s JOIN (SELECT * FROM e WHERE id % 30 = 0) e ON s.lo > e.at - 1000";
         let (plan, rows) = asked(&ours, &format!("{of} AND 5000 / (s.lo - e.at + 1000) < 9")).await;
         assert!(plan.contains("RangeJoinExec: by=["), "{plan}");
         assert!(rows == asked(&plain, &format!("{of} AND CASE WHEN s.lo <> e.at - 1000 THEN 5000 / (s.lo - e.at + 1000) END < 9")).await.1);
