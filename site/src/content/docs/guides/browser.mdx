@@ -85,13 +85,15 @@ column uses (`2BP01`). A kept page keeps its types.
 view). A column added takes a `NOT NULL`, a `DEFAULT` and an identity, as on a node, and no `CHECK` or `UNIQUE`: add those
 after it. A rename takes the table's rules along (its key, its
 `UNIQUE` and its `CHECK`s read the column by its new name), and a dropped column takes its `UNIQUE` and `CHECK`s with
-it. A column of a table that a view reads isn't renamed or dropped until the view is. `TRUNCATE t` empties a table.
+it. A column that a view reads isn't dropped until the view is, and one that a materialized view
+reads isn't renamed either. A column's type and default change, and constraints are added, as on a node. `TRUNCATE t` empties a table.
 
 Transactions work as on a node: `BEGIN` … `COMMIT` keeps the writes between them, `ROLLBACK` undoes them, and
 `SAVEPOINT`, `ROLLBACK TO` and `RELEASE` work within one. A statement that fails fails its transaction: the ones after
-it are refused (`25P02`) until `ROLLBACK`. `BEGIN READ ONLY` refuses writes (`25006`). DDL runs at once and `ROLLBACK`
-doesn't undo it, as on a node, and the answer says so in `x-pondra-notices`. A kept page keeps a transaction's tables
-when it commits.
+it are refused (`25P02`) until `ROLLBACK`. `BEGIN READ ONLY` refuses writes (`25006`). `ROLLBACK`
+undoes DDL too, as on a node. A kept page keeps a transaction's tables when it commits. A transaction, or a variable
+that `DECLARE` makes, needs a session: send the same `x-pondra-session` header with each request, an id of 8 to 128
+letters, digits, `-` or `_`.
 
 ## Files people give it
 
@@ -123,7 +125,8 @@ for (const { file, why } of page.unread()) console.warn(`left out ${file}: ${why
 ```
 
 - A folder belongs to one page at a time. Another tab, or another page in this tab, that asks for the same
-  folder is refused until `page.free()` is called or the tab closes or reloads. Give another page another folder.
+  folder is refused until `page.free()` is called or the tab closes or reloads. A module holds one page at a time, so a
+  second page in this tab goes in a Worker, with another folder.
 - A kept file the page couldn't read is left as it is, and `page.unread()` names it and says why. The page opens
   with the tables it could read. A write to the left-out table is refused (`55000`) while its file is there.
   Clearing the site's data in the browser removes it.
@@ -245,9 +248,6 @@ const page = new Page();
 ## What a page doesn't do yet
 
 <Aside>
-A page refuses these with `0A000`: `DECLARE`, `MERGE` and
-`INSERT … ON CONFLICT`, a table's past (`AT (VERSION => …)`), SQL functions and sequences, and the
-`ALTER TABLE` forms beyond the ones above (a column's type or default, constraints). Users and grants, tasks, shares,
-secrets, backups, attached lakes and `COPY` are a node's, and a page refuses them the same way,
-saying where to do each.
+These are a node's, and a page refuses them by name: `CREATE SECRET`, functions and procedures in Python, `INSTALL`,
+`ATTACH`, `CREATE DATABASE`, backups, `COPY … TO` a file and `COPY … FROM` (use `COPY INTO` for a file the page was given).
 </Aside>

@@ -50,7 +50,9 @@ docker run -d --name pondra --restart unless-stopped --memory 8g \
 ```
 
 The console and the HTTP API are now at `http://localhost:8080`, and `curl localhost:8080/stats` says
-whether the node is up. The image runs as user 65532, not as root, and its default command is
+whether the node is up. A node in a container listens on the network, so with no token set it makes the lake's
+first user, `pondra`, and prints its token once: `docker logs pondra` shows it, and
+`docker exec pondra pondra token --dir /data/lake` makes another. The image runs as user 65532, not as root, and its default command is
 `serve lake --addr 0.0.0.0:8080`. Because the working folder is `/data`, that lake is `/data/lake`.
 
 Everything a node keeps is under `/data`, so one volume holds all of it:
@@ -92,9 +94,9 @@ The `-e NAME` flags pass the tokens and the secrets key from your shell. See
 [security](/pondra/guides/security/) for what they are.
 
 <Aside type="caution">
-A node with no tokens lets everyone do everything, and `-p 8080:8080` publishes the port on every
-network interface of the host. While you try it out, publish to this machine only
-(`-p 127.0.0.1:8080:8080`), or set the tokens.
+A node asks everyone to sign in, but `-p 8080:8080` publishes the port on every network interface of the
+host, and tokens cross it in the clear without [TLS](/pondra/guides/security/#tls). While you try it out,
+publish to this machine only (`-p 127.0.0.1:8080:8080`).
 </Aside>
 
 ### A lake in a bucket
@@ -179,12 +181,14 @@ PONDRA_READ_TOKEN=…
 ```
 
 <Aside type="caution">
-With no tokens set, anyone who can reach the host's ports can read and write the lake, and Compose
-publishes them on every interface. Set the tokens before you share the machine.
+With no tokens set, the node that leads first makes the lake's first user, `pondra`, and prints its token once in
+its log (`docker compose -f deploy/compose/compose.yaml logs | grep pt_`). For a lake on the shared volume,
+`docker compose -f deploy/compose/compose.yaml exec node1 pondra token --dir /data/lake` makes another.
+Compose publishes the ports on every interface of the host.
 </Aside>
 
-Stop the node that leads and watch another take over. Each node's `GET /stats` says its `role`, its
-`term` and who the `leader` is:
+Stop the node that leads and watch another take over. Each node's `GET /stats` says its `role` and
+its `term`, and to a caller who signs in, who the `leader` is:
 
 ```bash norun
 curl -s localhost:8080/stats
@@ -257,8 +261,8 @@ resources:
   limits: {memory: 8Gi}
 ```
 
-Give the nodes a memory limit in production (`resources.limits.memory`): a node uses a third of its limit
-for queries.
+Give the nodes a memory limit in production (`resources.limits.memory`): a node's queries and
+caches share 72% of its limit.
 
 ### Tokens and the key
 
@@ -405,8 +409,8 @@ kubectl port-forward svc/pondra 8080
 curl -s localhost:8080/stats
 ```
 
-`helm test` asks every node for its `/stats` and fails unless they agree on one leader. `/stats` shows
-who leads and who is in the cluster. With `podMonitor.enabled`, the Prometheus Operator scrapes every
+`helm test` asks every node for its `/stats` and fails unless they agree on one leader. `/stats` says
+the node's role, and with a token (`-H "Authorization: Bearer …"`) who leads and who is in the cluster. With `podMonitor.enabled`, the Prometheus Operator scrapes every
 pod's `GET /metrics` (every `podMonitor.interval`, `30s` by default) with the read token.
 
 ### More values
@@ -511,7 +515,7 @@ pondra server uninstall [--name NAME]
 </Tabs>
 
 On Linux and macOS, `sudo` has a `PATH` and an environment of its own. If it can't find `pondra`, run
-`sudo "$(command -v pondra)" service install …`, and keep your variables with `sudo -E`:
+`sudo "$(command -v pondra)" server install …`, and keep your variables with `sudo -E`:
 
 ```bash norun
 export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1

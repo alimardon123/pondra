@@ -25,6 +25,7 @@ checked here.
 |---|---|
 | `CommandStatementQuery` | runs a query. A write statement sent this way (as a DB-API `execute` does) answers one row: `rows`, the number of rows it wrote. It runs in the connection's transaction, or at once with autocommit on (see [Transactions](#transactions)). A `CALL` runs at once too, and its ticket answers what the procedure returned |
 | `CommandStatementUpdate` | runs a write statement (`CREATE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`) and answers with the row count. Needs the `write` role |
+| `CommandPreparedStatementQuery`, `CommandPreparedStatementUpdate` | run a prepared statement with the values bound to its `$1`, `$2`, … ([below](#bound-values)) |
 | `CommandStatementIngest` | bulk load: Arrow batches into a table, in one of four [modes](#bulk-ingest). A table that does not exist is created from the batches' schema, which needs the `admin` role. `db_schema_name` picks the schema |
 | `CommandGetCatalogs` | one catalog: the lake's name |
 | `CommandGetDbSchemas` | the lake's schemas |
@@ -38,8 +39,8 @@ for a `CHECK`, `ABORTED` for a conflict…), with Postgres's code in its metadat
 `x-pondra-position`: where it stood in the statement as sent, counting characters from 1, as
 Postgres's position does.
 
-Flight SQL's other commands are not implemented: prepared statements (so bound parameters too), keys,
-savepoints, and cancelling a query. Each answers `Unimplemented`. Put values in the SQL text instead.
+Flight SQL's other commands are not implemented: keys, savepoints, and cancelling a query. Each answers
+`Unimplemented`.
 A statement's writes and queries follow the same [roles](/pondra/reference/http/#roles) as HTTP.
 
 ```python
@@ -63,6 +64,23 @@ with conn.cursor() as cur:
 ```
 
 A write's answer is one row, `rows`, so `fetchall()` gives `[(2,)]`. `cur.rowcount` stays `-1`.
+
+### Bound values
+
+Write a value as `$1`, `$2` and so on (`?` isn't taken), and pass the values beside the SQL:
+
+```python
+with conn.cursor() as cur:
+    cur.execute("SELECT action, amount FROM events WHERE user_id = $1", parameters=[2])
+    print(cur.fetchall())
+```
+
+```text
+[('buy', 9.5)]
+```
+
+A query takes one row of values. A write runs once for each row, up to 10,000 rows. Values of more than
+1 MB are refused (`54000`). A statement prepared in a transaction ends with it (`25P01`).
 
 ### Transactions
 
@@ -112,6 +130,9 @@ rows loaded. Its `mode` says what to do about the table:
 
 Use a new cursor for each ingest: ADBC keeps the target table on the cursor, and a
 later `execute` on it fails with `must set IngestTargetTable before bulk ingestion`.
+
+Compressed batches (LZ4 or ZSTD) are taken too. A batch that would take more than the node's memory for
+queries, once unpacked, is refused (`RESOURCE_EXHAUSTED`, `54000`): send smaller ones.
 
 ```python
 import pyarrow as pa
@@ -188,7 +209,7 @@ it is committed:
 | `seg` | the log position (segment) it was committed at. `0` for a duplicate |
 | `duplicate` | true if this producer had already committed that sequence number, so nothing was written |
 | `conflict` | true if the batch was refused as out of order. The server retries these itself, so you see `false` |
-| `row`, `ms` | the batch's first row in the segment, and the commit's time in milliseconds |
+| `row`, `ms` | the batch's first row in the segment, and `0`: a time is a reservation's, over HTTP |
 
 Read one ack for each batch you wrote. To retry, send the same descriptor with the same batches.
 
@@ -331,9 +352,9 @@ print(info.schema.names, info.endpoints[0].ticket.ticket)
 
 ## Calls it doesn't take
 
-`GetSchema`, `PollFlightInfo` and `DoExchange` answer `Unimplemented`. `DoAction` takes two actions,
-`BeginTransaction` and `EndTransaction` ([above](#transactions)); any other action answers `Unimplemented`,
-naming it. For a schema, call `GetFlightInfo` with a `{"sql": …}` or `{"table": …}` command, as above.
+`GetSchema`, `PollFlightInfo` and `DoExchange` answer `Unimplemented`. `DoAction` takes four actions,
+`BeginTransaction` and `EndTransaction` ([above](#transactions)), and `CreatePreparedStatement` and
+`ClosePreparedStatement` ([bound values](#bound-values)); any other action answers `Unimplemented`, naming it. For a schema, call `GetFlightInfo` with a `{"sql": …}` or `{"table": …}` command, as above.
 
 ## Tokens
 
@@ -351,9 +372,9 @@ a token, as it does for [HTTP](/pondra/reference/http/#roles), or a
 A call with no token fails as unauthenticated (`sign in: …`), and one with too few rights as
 unauthorized (`this needs more rights than this token's or user's`). A handshake with a name and
 password or token the server does not know fails with `wrong user name or password`. A write
-statement over Flight SQL from a token that may not write fails with `this token may not write`, and
-`DROP TABLE` or other DDL from a `write` token fails with `this token may not change the lake's
-tables, views, schemas, routines or users (an admin token, or a superuser, does)`.
+statement over Flight SQL from a token that may not write fails with `this token may not write: it needs a write
+token, or a user granted a write`, and `DROP TABLE` or other DDL from a `write` token fails with `this token may
+not change the lake's tables, views, schemas, routines or users: it needs an admin token, or a superuser`.
 
 ```python norun
 import os

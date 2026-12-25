@@ -16,7 +16,8 @@ are taken from this machine only, unless `PONDRA_TLS=optional`. See [TLS](/pondr
 
 ## Roles
 
-A node started without tokens is open. With `--read-token`, `--write-token` and `--admin-token`
+A node started without tokens is open, when it listens on its own machine only (`127.0.0.1`, the default). One that listens beyond it
+makes an admin user, `pondra`, prints that user's token once, and asks everyone to sign in. With `--read-token`, `--write-token` and `--admin-token`
 (or the `PONDRA_*_TOKEN` variables), a request carries `Authorization: Bearer <token>`, and the
 token's role decides what it may do. A role covers the ones before it: admin, then write, then
 read. A user who signs in with `POST /login` gets a token of their own, sent the same way. The
@@ -48,14 +49,15 @@ worth retrying is `503`, and only a real fault is `500`.
 | `204` | a change with no answer: `PUT /console/settings`, an Iceberg table's commit or drop, a rename | empty |
 | `304` | a console file that hasn't changed, when `If-None-Match` names its `ETag` | empty |
 | `400` | a request the route can't use: a bad statement or value, a constraint it breaks, a folder of lakes' bad name, a Delta Sharing feature not yet offered | text, or an Iceberg or Delta Sharing error object |
-| `401` | no token, a wrong token, or a wrong user name or password. A `POST /login` with a wrong password is `401` too | `sign in: a token, or a user's name and password`, `wrong token, or user name and password`, `wrong user name or password` |
+| `401` | no token, a wrong token, or a wrong user name or password. A `POST /login` with a wrong password is `401` too | `sign in: a token, or a user's name and password`, `wrong token`, `wrong user name or password` |
 | `403` | the token or user has too few rights for the route or the statement (`42501`). Also a plain request from another machine when the node takes TLS, and a browser page from another site on a node with no tokens | `this needs more rights than this token's or user's`, or the reason |
 | `404` | no such file, version, namespace, table, column, function, type, schema or database; an unknown path; a folder's database that can't be started | the name, and the reason |
 | `409` | something that is already there (a table, a duplicate key); a transaction that must be retried (`40001`); `PUT /files/{path}` with no `If-Match` to a path that exists; an Iceberg commit against a table that changed meanwhile (`CommitFailedException`) | the reason |
 | `410` | `GET /sql/pages/{id}` for an answer no longer kept | `this answer's rows are no longer kept here: run it again` |
 | `412` | `PUT /files/{path}` with an `If-Match` the file has moved past | the path and the change |
+| `415` | a JSON body sent without `Content-Type: application/json`, such as `POST /plan`'s | what the route expects |
 | `422` | a JSON body that lacks a field the route needs, such as `POST /plan` without `files` | the field, as the JSON reader names it |
-| `429` | a user's quota of queries at once, or a query that waited too long for one of the node's turns (`53300`) | the reason |
+| `429` | a user's quota of queries at once, or a query that waited too long for one of the node's turns (`53300`); a `POST /login` after ten wrong passwords in a minute | the reason; `Retry-After` for the sign-in |
 | `500` | a fault of the node's own (`XX000`, `58…`) | the message as text |
 | `501` | a feature not yet supported (`0A000`) | what isn't supported, and what to do |
 | `502` | a folder of lakes can't reach a running database's node | the reason |
@@ -139,8 +141,8 @@ with all their digits (`"1.50"`), inside a list, a struct or a map too, and so d
 An interval, and a difference of two timestamps, is Postgres's text (`1 day 02:00:00`) in every JSON
 and CSV answer.
 
-An answer of more rows than that is kept on the node a while, and `pages` is its id (else `null`).
-`GET /sql/pages/{id}?from=10000&rows=10000` answers more of its rows, in the same form: the same rows
+The answer is kept on the node a while, and `pages` is its id (`null` when the answer is too big to keep).
+`GET /sql/pages/{id}?from=10000&rows=10000` answers more of its rows when it has more than that, in the same form: the same rows
 in the same order, without running the query again. The node keeps such answers within
 `PONDRA_PAGES_MB` (256) in all, for 20 minutes after each was last read; one no longer kept answers
 `410`, and the query can be run again (`LIMIT … OFFSET …`). The id is random: only whoever was sent
@@ -216,7 +218,7 @@ Kafka producer that isn't idempotent. The answer is:
 | `seg` | the log segment that holds the rows |
 | `duplicate` | true if this `seq` was already applied, so nothing was written |
 | `conflict` | true if `prev` didn't match: read again and retry |
-| `refused` | true if a table with a `UNIQUE` constraint refused the rows: a duplicate value |
+| `refused` | true if the leader refused the rows and nothing was written. A duplicate value of a `UNIQUE` is an error instead: `409`, with `23505` |
 | `gone` | true if the table was renamed or dropped as the rows came: nothing was written |
 | `row` | where the rows start among the table's rows in `seg` |
 | `ms` | the commit time, for a reservation |
@@ -258,7 +260,7 @@ and `cluster_by` (lists), `partition_by`, `ttl` and `order_by` (strings). See
 `POST /views/{name}?lateness=10%20seconds` takes the view's query as its body, and any of the
 options of [`CREATE MATERIALIZED VIEW`](/pondra/sql/table-options/#materialized-views) as query
 parameters. A query that ends `EMIT FINAL` keeps each window or session once, when it is over. The
-answer is `{"view": name, "materialized": true}`.
+answer is `{"view": name, "materialized": true, "notice": …}`, where `notice` says how the view is kept.
 
 `POST /tasks/{name}` takes JSON: `source` and `target` (table names), `sql` (the query over the
 source), `key` (the target's primary key, to make it an upsert table), `shards` (default 1) and
@@ -274,7 +276,7 @@ curl -s -X POST http://localhost:8080/tasks/per_user -d '{"source": "events", "t
 ```text
 {"table":"points","publish":[]}
 {"table":"ticks","publish":[]}
-{"view":"spend","materialized":true}
+{"view":"spend","materialized":true,"notice":"how spend is kept: each hour group once it is over (EMIT FINAL): once the newest ts is past it, rows up to 1 minute late counted; EXPLAIN CREATE MATERIALIZED VIEW shows how each step is kept"}
 {"task":"per_user"}
 ```
 
@@ -324,10 +326,10 @@ curl -s --max-time 2 http://localhost:8080/live -H 'content-type: application/js
 {"user":"bo","amount":7}
 {"user":"cy","amount":3}
 {"user":"di","amount":4}
-{"_after":7}
-{"at":8,"rows":[{"n":4}]}
-{"id":"one","at":8,"rows":[{"one":1}]}
-{"id":"n","at":8,"rows":[{"n":4}]}
+{"_after":10}
+{"at":11,"rows":[{"n":4}]}
+{"id":"one","at":11,"rows":[{"one":1}]}
+{"id":"n","at":11,"rows":[{"n":4}]}
 ```
 
 On a shared connection, each line names its query by `id`, and lines of different queries can come
@@ -457,14 +459,14 @@ project answers `500`, with the reason.
 | `GET /stats` | none | health and position, as JSON |
 | `GET /healthz` | none | `ok` (200) while the process runs: a liveness check |
 | `GET /ready` | none | `ready` (200) when the node serves; `503` with the reason while it stops (`stopping`), while it catches up with its leader after a start (`catching up with the leader`), or when it can't reach its bucket (`can't reach the bucket: another node leads`): a readiness check |
-| `POST /login` | none | `{"user", "password"}`: a session for the user, answered `{"token": "ps_…", "until": ms, "user": name}`, to send as `Authorization: Bearer …` until it ends (`PONDRA_SESSION_HOURS`); `401` for a wrong password |
-| `GET /whoami` | none | who the request signs in as: `{"user", "role", "superuser", "open"}`; `role` is `admin`, `write`, `read` or `none` |
+| `POST /login` | none | `{"user", "password"}`: a session for the user, answered `{"token": "ps_…", "until": ms, "user": name}`, to send as `Authorization: Bearer …` until it ends (`PONDRA_SESSION_HOURS`); `401` for a wrong password, and `429` with `Retry-After` after ten wrong ones in a minute |
+| `GET /whoami` | none | who the request signs in as: `{"user", "slug", "role", "superuser", "open"}`; `role` is `admin`, `write`, `read` or `none` |
 | `GET /sso` | none | the lake's identity providers, for a sign-in page's buttons: `{"providers": [{"name", "label", "issuer"}]}` (nothing secret). A provider's token signs in as `Authorization: Bearer …`, or as Basic's password |
 | `GET /sso/{provider}/start?to=…` | none | a browser's sign-in through a provider: `302` to its sign-in page, with the flow in a cookie signed with the lake's key (ten minutes). `to` is a path of this node's (the console's page), or `http://127.0.0.1:PORT/` with `challenge` (S256 of a verifier, RFC 7636) for `pondra login`; anything else is `400` |
 | `GET /sso/callback` | none | where the provider sends the browser back: the code exchanged, the ID token checked, and a `302` to `to`, with `#pondra_session=…&pondra_user=…&pondra_until=…` (or `#pondra_error=…`) for a page, `?code=pc_…` (or `?error=…`) for the command line. The provider is told this address as the redirect URI: add it there |
 | `POST /sso/token` | none | `{"code", "verifier"}`: the command line's code, within a minute and with the verifier whose challenge started it, for `{"token", "until", "user"}`, as `POST /login` answers |
 | `GET /.well-known/oauth-protected-resource` | none | what an MCP client reads to sign in (RFC 9728): the resource and the providers' issuers as its `authorization_servers`; `404` while the lake has no identity provider |
-| `GET /objects` | read | the lake's objects, and the lakes attached to it, as `{"objects": [...], "files": ...}`. Each object has `catalog`, `schema`, `name` and `kind` (`table`, `view`, `materialized view`, or `files` for [a view of files](/pondra/sql/statements/)); a table adds its `rows`, `bytes`, `files`, `key`, `partition`, `cluster`, `publish`, `not_null` and `defaults`, a view its `sql`. `files` says where the lake's own files are, for `read_csv('…')`. What the console's catalog shows |
+| `GET /objects` | read | the lake's objects, and the lakes attached to it, as `{"objects": [...], "files": ...}`. Each object has `catalog`, `schema`, `name` and `kind` (`table`, `view`, `materialized view`, or `files` for [a view of files](/pondra/sql/statements/)); a table adds its `rows`, `bytes`, `files`, `key`, `partition`, `cluster`, `publish`, `not_null`, `defaults`, `ttl`, `merge` and `order_by`, a view its `sql`. `files` says where the lake's own files are, for `read_csv('…')`. What the console's catalog shows |
 | `GET /kinds` | read | every kind of object, part, pattern and format, one row each, as [`pondra.kinds`](/pondra/sql/system-tables/#every-object) lists them: `[{"kind", "is", "family", "inside", "statements", "privileges", "on_clone", "in_project", "undrop", "secret", "lists", "about", "also"}]`; a column that doesn't apply is `null`. The [glossary](/pondra/sql/glossary/) says what each one is |
 | `GET /export` | read | the project files that describe this database: a map of path to text, `pondra.toml` and an `objects/` file for each object. `?database=NAME` exports an attached database as this node sees it (`pondra diff` reads it that way) |
 | `GET /metrics` | read | Prometheus metrics, as text. A lake's tables are its totals (`pondra_tables`, `pondra_table_files`, `pondra_table_rows`, `pondra_table_bytes`, `pondra_table_entry_bytes`, `pondra_table_deleted_rows`), so a lake of thousands of tables is still a few lines |
@@ -474,7 +476,7 @@ project answers `500`, with the reason.
 | `GET /sessions/{id}/python` | admin | the session's Python (a console page's cells): `{"running", "busy", "variables": [{"name", "type", "size", "look"}], "python": {"python", "version"}}` |
 | `POST /sessions/{id}/python` | admin | interrupt its running cell: it ends with `KeyboardInterrupt` and the variables stay (`{"done": "interrupted"}`); on Windows Python restarts instead (`"restarted"`) |
 | `DELETE /sessions/{id}/python` | admin | restart it: its variables go, its temporary tables stay (`{"restarted": true}`) |
-| `GET /python` | admin | the Python workers run with: `{"python", "version"}`; with `?all=1`, also `pythons`: each Python this machine has, tried (`path`, `version`, `pondra`, `pyarrow`, `ok`, `error`) |
+| `GET /python` | admin | the Python workers run with: `{"python", "given", "worker"}`; with `?all=1`, also `pythons`: each Python this machine has, tried (`path`, `version`, `pondra`, `pyarrow`, `ok`, `error`) |
 | `PUT /python` | admin, from this machine | `{"path": "…"}`: run workers with that Python from now on (it must have `pondra` and `pyarrow`), and next time too. Workers running now finish with the Python they have. Refused from another machine |
 | `POST /python/format` | admin | `{"code": "…"}`: Python code formatted by the node's Python, as ruff (or black, if it has no ruff) formats it: `{"code": "…"}`. The code is only read, never run |
 | `GET /` | none | [the console](/pondra/start/console/): a web page, with no data in it until you use it |
@@ -488,7 +490,7 @@ project answers `500`, with the reason.
 lake's, see [upgrades](/pondra/guides/upgrades/#which-releases-can-open-a-lake)) and `keys` (how the
 lake's own keys are kept: `sealed` by the master key, `clear`, or `none` until the lake makes them). On the leader it also has
 `untiered_rows`, `commits`, `commit_ms_p50`, `commit_ms_p95` and `releases` (each live node's
-release, by address).
+release, by address). On a node with tokens, a request with no token gets no `lake`, `leader`, `nodes` or `releases`.
 
 ```bash
 curl -s http://localhost:8080/stats
@@ -570,5 +572,6 @@ every node can read a newer format.
 
 <Aside type="caution">
 A request body is limited to 1 GiB. The body of an append or an insert must fit in memory on
-the node that takes it, so send big loads in batches.
+the node that takes it, so send big loads in batches. A compressed Arrow body that would unpack to more
+than the node's memory for queries is refused with 413.
 </Aside>

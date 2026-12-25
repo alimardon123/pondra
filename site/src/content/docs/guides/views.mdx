@@ -69,7 +69,7 @@ bob   1  2
 
 A view without `GROUP BY` (a filter, a projection, a join) appends its rows to its own table. A
 view with `GROUP BY` keeps one running row per group, and any number of nodes add to it at once.
-A view of a filter or a projection also follows an `UPDATE` or `DELETE` of its table: a row that
+A view of a filter, a projection or a join also follows an `UPDATE` or `DELETE` of its tables: a row that
 changes is changed in the view, and a row that no longer matches leaves it (see
 [Change rows](/pondra/guides/change-rows/#views-follow)).
 
@@ -77,7 +77,7 @@ A grouped view takes the aggregates you would write by hand: `count`, `sum`, `av
 `stddev` and `variance` (and their `stddev_samp`, `stddev_pop`, `var_samp` and `var_pop` forms), `bool_and` and `bool_or`,
 `approx_distinct` (and its sketches, `hll_accumulate` and `hll_combine`), `approx_percentile_cont` and
 `approx_median` (and their sketches, `approx_percentile_accumulate` and `approx_percentile_combine`), any
-expression over them, `HAVING`, and `ORDER BY … LIMIT`. Its table keeps running totals as rows arrive (sums,
+expression over them, `HAVING`, and `ORDER BY … LIMIT`. `SELECT DISTINCT` is kept as a `GROUP BY` of its columns. Its table keeps running totals as rows arrive (sums,
 counts, a distinct count's or a percentile's sketch, and for an average or a variance the same running state the query itself
 keeps), and each read works the answers out from them, so they are as current as the rows and
 answer to the last digit as the query would:
@@ -188,8 +188,8 @@ again from it, or a top N whole. `pondra.flows` says so in its `reason`.
 ### Anything else: run whole
 
 Every other query is a materialized view too: a top N (`ORDER BY … LIMIT`) after an `UPDATE` or `DELETE`, a window over every row,
-`DISTINCT`, a `UNION`, a `WITH RECURSIVE`, a subquery over its own table, a median across a join that moves with every commit, a filter on `now()`, or a table's changes
-(`changes(t)`) or its past (`t AT (…)`). A subquery over another table (`IN`, `EXISTS`, a scalar subquery) or a join of another materialized view runs whole too. Its query
+a `UNION`, a `RIGHT` or `FULL` join, a `WITH RECURSIVE`, a subquery over its own table, a median across a join that moves with every commit, a filter on `now()`, or a table's changes
+(`changes(t)`) or its past (`t AT (…)`). A view with no `GROUP BY` whose subquery reads another table (`IN`, `EXISTS`, a scalar subquery), or a join of another materialized view (unless that view is kept row by row and comes first in the join), runs whole too. Its query
 runs whole again after a commit changes a table it reads, at most so often that its runs take a
 tenth of the time (a query of 50 ms is current within half a second; one of 10 s, within 100 s),
 and once those tables have been still for a second it runs then, as long as its runs take at most
@@ -239,12 +239,11 @@ shows only what moved. `pondra.flows` says how each view is kept (`refresh`: `in
 `SHOW CREATE` gives it without the option.
 
 <Aside type="caution">
-A view kept from each write's rows, not run again, can't take a row back if it is a window, session
-or stream join, or a view without `GROUP BY` of a join. An `UPDATE` or `DELETE` that changes
+A view kept from each write's rows, not run again, can't take a row back if it is a window, a session,
+a stream join or a pattern view. An `UPDATE` or `DELETE` that changes
 rows of its source is refused while it exists. A `GROUP BY` view works out again the groups a change
-touches, in the change's own commit, and so does a `GROUP BY` view of a join when a table it joins is
-written (an `INSERT` into that table then runs on the leader, as a change does). Rows a joined table
-gets from a topic or a bulk load don't change the groups already kept. One that matches no row answers `0`, and a `MERGE` that
+touches, in the change's own commit, and a view of a join works out again what a write to any table it joins
+touches (an `INSERT` into a table joined to the first then runs on the leader, as a change does). One that matches no row answers `0`, and a `MERGE` that
 only inserts is followed as an `INSERT`. `DROP MATERIALIZED VIEW name` first, or change a copy of the table.
 A view that runs its query again follows any change. To change a view's query,
 `CREATE OR REPLACE MATERIALIZED VIEW` makes it again from the rows already there. Its new query is

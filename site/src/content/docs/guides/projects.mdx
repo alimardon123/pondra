@@ -72,7 +72,8 @@ A caller may say what the apply is (`kind`), its `tag`, its CI `run`, its `chang
 ## Sign in to a server
 
 `pondra login` keeps a token for each server that `pondra.toml` names, for every command after it.
-With no URL it signs in to each of them and asks for a token. `--user` signs in as a user with its
+With no URL it signs in to each of them. It asks for a token, or opens the browser where the server has
+[single sign-on](/pondra/guides/single-sign-on/). `--user` signs in as a user with its
 password instead (`PONDRA_PASSWORD`, or asked for).
 
 ```bash norun
@@ -136,7 +137,7 @@ pondra plan --url http://127.0.0.1:8080
 
 ```text
 local: after apply 1
-  ~ table      sales.orders  ADD COLUMN channel VARCHAR
+  ~ table      sales.orders  ADD COLUMN channel text
   ~ view       sales.big     replaced
 ```
 
@@ -156,7 +157,7 @@ pondra apply --url http://127.0.0.1:8080
 
 ```text
 local: apply 2
-  ~ table      sales.orders  ADD COLUMN channel VARCHAR
+  ~ table      sales.orders  ADD COLUMN channel text
   ~ view       sales.big     replaced
   ✓ tests      2 passed
   console: http://127.0.0.1:8080/
@@ -180,8 +181,9 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
 
 ## What an apply changes
 
-- **A table changes in place** only by columns added at the end, types widened and its options. A
-  column renamed, dropped or moved is refused with the migration to write
+- **A table changes in place** only by columns added at the end, columns put in another order, types
+  widened (while no view reads the column and no materialized view the table) and its options. A column renamed or dropped, or a type changed otherwise,
+  is refused with the migration to write
   (`ALTER TABLE … RENAME COLUMN …`): a declaration can't tell a rename from a drop and an add, and an
   apply never loses data unasked. The plan names the views that read the table: the migration drops
   them first, and the apply makes them again after it.
@@ -190,7 +192,9 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
   at the end (`ALTER TYPE … ADD VALUE`), since files keep the labels they were written with. An index is
   made again: nothing is built for it.
 - **Anything else that changed is replaced.** A materialized view is made again from the rows already
-  there, with the materialized views that follow it: all of them, or none if one can't be made. If the
+  there: the old one answers until the new one is filled, then one commit swaps them (one fed by a topic, or
+  published for other engines, is dropped first). One that other materialized views follow is made again with
+  them: all of them, or none if one can't be made. If the
   server stops in the middle, apply again. A view that follows it, a comment or a share made by hand, which
   no file of the project says, has to be made again then.
 - **Drift shows.** An object an apply made and someone changed by hand is listed, and the apply puts it
@@ -200,8 +204,7 @@ A database keeps the environment its first apply names (`env`, or `dev` for a br
 - **Each object has one owner.** An apply changes only what its own project made; another project's
   objects, and objects people made by hand, are left alone. An object the project no longer declares is
   kept unless you apply with `--prune`.
-- **Not yet:** a materialized view rebuilt beside the old one and swapped in, and Python files in
-  `objects/`.
+- **Not yet:** Python files in `objects/`.
 
 ## Changes made in the database
 
@@ -308,21 +311,22 @@ permission denied: table sales.orders is project shop's, and prod is protected: 
 
 On a protected database, `DROP COLUMN` and `RENAME COLUMN` are also refused (`2BP01`) while
 `pondra.history` holds statements that read the column and went well, in the days it keeps
-(`PONDRA_HISTORY_DAYS`, 7). The refusal names who ran them and how many. A view, materialized view or
+(`PONDRA_HISTORY_DAYS`, 7). The refusal says how many users ran how many, and the query that names them. A view, materialized view or
 task that reads the column refuses it on every database, as before. A `deprecated` tag on the column or
 its table that holds a date lets the change through once that date has passed, so its readers are told
 first (each query that reads a deprecated table is told so):
 
 ```sql norun
 ALTER TABLE sales.orders DROP COLUMN country;
--- ERROR 2BP01: country of sales.orders was read in the last 7 days by bi_reader (412 statements) and etl (31):
---   tell them first, ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = 'YYYY-MM-DD', and change it once that day has passed
+-- ERROR 2BP01: country of sales.orders was read in the last 7 days by 2 users (443 statements):
+--   tell them first, ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = 'YYYY-MM-DD', and change it once that day has passed;
+--   who read it: SELECT "user", count(*) FROM pondra.history WHERE array_has(columns, 'sales.orders.country') GROUP BY 1 (a superuser sees every user's)
 ALTER TABLE sales.orders ALTER COLUMN country SET TAG deprecated = '2027-01-31';
 ```
 
 A branch of the database (`CREATE DATABASE dev CLONE prod`) is not protected: there the same readers
-come back as a notice and the change goes ahead, so a project sees them before its apply. A column's
-type only ever widens, which every reader still reads, so `ALTER COLUMN … TYPE` is never held back.
+come back as a notice and the change goes ahead, so a project sees them before its apply. `ALTER COLUMN … TYPE`
+is never held back, with a `USING` neither, so tell a column's readers yourself before a type they would notice.
 
 A user granted APPLY can apply to the database without being an admin, so a CI account needs no admin
 token. APPLY is granted on the database alone, not on a schema or a table:
