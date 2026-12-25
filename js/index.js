@@ -259,6 +259,9 @@ export class Pondra {
    * from the first request (see `trustCa`). `fetch`: a function used in place of the global fetch
    * (Bun's TLS, undici's Agent, Deno's client); it brings its own TLS, so `ca` doesn't apply to it. */
   constructor(url = "http://127.0.0.1:8080", { token, user, password, onNotice = (n) => console.log(n), retrySecs = 60, ca, fetch: fetcher } = {}) {
+    // (what signs in is never printed: a console and JSON.stringify show an object's enumerable fields, and a frame holds
+    // its connection)
+    for (const secret of ["token", "basic", "owner", "session"]) Object.defineProperty(this, secret, { writable: true, value: undefined });
     this.urls = (Array.isArray(url) ? url : url.split(",")).map((u) => u.trim().replace(/\/$/, "")).filter(Boolean);
     this.url = this.urls[0];
     this.retrySecs = retrySecs;
@@ -279,6 +282,9 @@ export class Pondra {
     this.named = 0;
     this.session = randomUUID(); // this connection's temporary tables and views, on the node until close()
   }
+
+  /** What `console.log` shows of it in Node and Bun: its address, not its insides. */
+  [Symbol.for("nodejs.util.inspect.custom")]() { return `<pondra Pondra ${this.url}>`; }
 
   /** One HTTP request (what the methods below are made of). A node that is gone, or turns it away
    * unrun, hands it to the next of `urls`; one that may have run it does so only if `again` (it
