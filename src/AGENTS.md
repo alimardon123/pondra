@@ -70,7 +70,8 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           first_rows.rs (each group's first row held before the sort that a `row_number() … = 1` reads: invariant 571);
           first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
-          range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
+          collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
+           range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);

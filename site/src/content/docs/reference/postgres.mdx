@@ -157,6 +157,10 @@ them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-
 `DateStyle` is `ISO, MDY`: a date's text is read month first, `03/04/2024` as 4 March. A `SET` or a connection that asks for another order is refused (`0A000`); `to_date('03/04/2024', 'DD/MM/YYYY')` reads such a text.
 Text is UTF-8: a client that would ask for another encoding, as `psql` does in a LATIN1 or WIN1252 locale, connects with `PGCLIENTENCODING=UTF8`, or `client_encoding=UTF8` in its connection string.
 
+Text is compared and ordered by its characters' numbers, as Postgres's collation `"C"` does. `COLLATE "C"`, `"POSIX"` and
+`"default"` say so and are taken; a language's collation (`"en_US.utf8"`) on a column is taken with a notice, so a dump restores,
+and in an expression it is refused (0A000). To compare without case, write `lower(x)`.
+
 ```bash
 psql "postgresql://admin@localhost:5432/lake" -c "SHOW TABLES" -c "DESCRIBE orders"
 ```
