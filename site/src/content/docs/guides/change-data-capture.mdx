@@ -6,7 +6,7 @@ description: Keep a Pondra table equal to a Postgres table with Debezium Server 
 import { Aside } from '@astrojs/starlight/components';
 
 To keep a Pondra table equal to a Postgres table, run [Debezium Server](https://debezium.io/documentation/reference/stable/operations/debezium-server.html)
-with its Kafka sink pointed at a node's [Kafka port](/guides/kafka/). Debezium reads Postgres's logical replication and
+with its Kafka sink pointed at a node's [Kafka port](/pondra/guides/kafka/). Debezium reads Postgres's logical replication and
 sends each change as a change event; the node turns each one into an upsert or a delete on a table with the same
 primary key. There is no Kafka cluster in between, and no code to write.
 
@@ -127,8 +127,8 @@ SELECT count(*) FROM shop.orders;
   one, and is applied that way.
 - **A transaction's changes** arrive as one change each, in order. Readers can see a transaction's first changes
   before its last.
-- **Types:** a `jsonb` and a `uuid` column are text in Pondra, as its own tables keep them, so `ref` reads
-  `'a0ee…'` and `note` reads its JSON text. `timestamptz` is UTC.
+- **Types:** a `jsonb` column takes each document as Postgres's does (compared by its value), and a `uuid` column
+  refuses text that isn't one. A `timestamptz` is read in the session's time zone, UTC unless it sets another.
 - **TRUNCATE isn't carried.** Debezium leaves it out by default (`skipped.operations=t`), and Pondra doesn't apply one
   it is sent. After a `TRUNCATE` on the source, run the same `TRUNCATE`
   on the Pondra table. The changes after it arrive and are applied as before.

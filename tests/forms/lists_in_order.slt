@@ -1,0 +1,114 @@
+# Lists, joined texts and items of lists that say several orders in one SELECT (Postgres 16's answers).
+statement ok
+CREATE TABLE lio (g INT, v INT, s TEXT, j JSONB, ts TIMESTAMP, d DOUBLE PRECISION)
+
+statement ok
+INSERT INTO lio VALUES (1, 10, 'c', '{"a":1}', '2024-01-03', 1.5), (1, 20, 'a', '2', '2024-01-01', -0.5), (1, 30, 'b', '1.0', '2024-01-02', 0.0), (2, 5, 'z', '"x"', NULL, 'NaN'), (2, 6, 'y', NULL, '2023-01-01', '-Infinity'), (3, 1, NULL, 'null', '2020-02-29', NULL)
+
+query III
+SELECT g, (array_agg(v ORDER BY v))[2], (array_agg(v ORDER BY s))[2] FROM lio GROUP BY g ORDER BY g
+----
+1 20 30
+2 6 5
+3 NULL NULL
+
+query ITTT
+SELECT g, (array_agg(s ORDER BY v DESC))[1], (array_agg(s ORDER BY ts))[1], (array_agg(ts ORDER BY v))[1] FROM lio GROUP BY g ORDER BY g
+----
+1 b a 2024-01-03T00:00:00
+2 y y NULL
+3 NULL NULL 2020-02-29T00:00:00
+
+query III
+SELECT (array_agg(v ORDER BY v DESC))[2], (array_agg(v ORDER BY s))[3], (array_agg(v ORDER BY ts))[2] FROM lio
+----
+20 10 6
+
+query ITTT
+SELECT g, array_agg(v ORDER BY v DESC), array_agg(v ORDER BY s), string_agg(s, '-' ORDER BY ts) FROM lio GROUP BY g ORDER BY g
+----
+1 [30, 20, 10] [20, 30, 10] a-b-c
+2 [6, 5] [6, 5] y-z
+3 [1] [1] NULL
+
+query TTTII
+SELECT array_agg(v ORDER BY v DESC), array_agg(v ORDER BY s), string_agg(s, '-' ORDER BY ts), count(*), sum(v) FROM lio
+----
+[30, 20, 10, 6, 5, 1] [20, 30, 10, 6, 5, 1] y-a-b-c-z 6 72
+
+query ITT
+SELECT g, (array_agg(j ORDER BY v))[1]::text, (array_agg(j ORDER BY v DESC))[2]::text FROM lio GROUP BY g ORDER BY g
+----
+1 {"a": 1} 2
+2 "x" "x"
+3 null NULL
+
+query IRI
+SELECT g, (array_agg(d ORDER BY v))[2], (array_agg(v ORDER BY d, v))[2] FROM lio GROUP BY g ORDER BY g
+----
+1 -0.5 30
+2 -Infinity 5
+3 NULL NULL
+
+query III
+SELECT g, (array_agg(v ORDER BY v) FILTER (WHERE v > 10))[1], (array_agg(v ORDER BY s) FILTER (WHERE v < 25))[2] FROM lio GROUP BY g ORDER BY g
+----
+1 20 10
+2 NULL 5
+3 NULL NULL
+
+query TTT
+SELECT array_agg(v ORDER BY v) FILTER (WHERE v > 100), string_agg(s, ',' ORDER BY v) FILTER (WHERE v > 5), (array_agg(s ORDER BY v))[1] FROM lio
+----
+NULL y,c,a,b NULL
+
+query III
+SELECT g, (array_agg(DISTINCT v ORDER BY v))[2], (array_agg(v ORDER BY s))[2] FROM lio GROUP BY g ORDER BY g
+----
+1 20 30
+2 6 5
+3 NULL NULL
+
+query II
+SELECT g, (array_agg(v ORDER BY v))[2] + (array_agg(v ORDER BY s DESC))[1] AS n FROM lio GROUP BY g HAVING (array_agg(v ORDER BY v))[1] < 10 ORDER BY (array_agg(v ORDER BY s))[1]
+----
+3 NULL
+2 11
+
+query TIII
+SELECT s IS NULL AS n, g, (array_agg(v ORDER BY v DESC))[2], (array_agg(v ORDER BY s))[2] FROM lio GROUP BY ROLLUP (s IS NULL, g) ORDER BY 1, 2
+----
+false 1 20 30
+false 2 5 5
+false NULL 20 30
+true 3 NULL NULL
+true NULL NULL NULL
+NULL NULL 20 30
+
+query TT
+SELECT array_agg(v ORDER BY v), array_agg(v ORDER BY s) FROM lio WHERE g > 9
+----
+NULL NULL
+
+query TTT
+SELECT g, array_agg(v ORDER BY s), array_agg(v ORDER BY v DESC) FROM lio WHERE g > 9 GROUP BY g
+----
+
+query II
+SELECT mode() WITHIN GROUP (ORDER BY v % 4 DESC), mode() WITHIN GROUP (ORDER BY v % 4) FROM lio
+----
+2 2
+
+query ITT
+SELECT g, mode() WITHIN GROUP (ORDER BY s DESC), mode() WITHIN GROUP (ORDER BY s) FROM lio GROUP BY g ORDER BY g
+----
+1 c a
+2 z y
+3 NULL NULL
+
+query ITT
+SELECT g, string_agg(s, ',' ORDER BY v), string_agg(DISTINCT s, ',' ORDER BY s DESC) FROM lio GROUP BY g ORDER BY g
+----
+1 c,a,b c,b,a
+2 z,y z,y
+3 NULL NULL

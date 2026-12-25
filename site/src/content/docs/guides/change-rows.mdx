@@ -221,7 +221,7 @@ except Exception as e:
 ```
 
 ```text
-500: MERGE command cannot affect row a second time: ensure that not more than one source row matches any one target row
+400: MERGE command cannot affect row a second time: ensure that not more than one source row matches any one target row
 ```
 
 ## System columns
@@ -360,8 +360,8 @@ SELECT _change_type, sku, qty FROM changes(shelf) ORDER BY _version, _change_typ
 
 ```text
 _change_type      sku  qty
-insert            tea  1
 insert            jam  2
+insert            tea  1
 update_preimage   jam  2
 update_postimage  jam  20
 delete            tea  1
@@ -685,12 +685,11 @@ run it again.
 
 `ALTER TABLE`'s column changes belong to the transaction as well: `ADD COLUMN`, `RENAME COLUMN`,
 `DROP COLUMN`, a type that widens (`ALTER COLUMN … TYPE`), a move (`ALTER COLUMN … FIRST | AFTER`), and
-`SET DEFAULT`, `DROP DEFAULT` and `DROP NOT NULL`. That holds whether the transaction made the table or not,
+`SET DEFAULT`, `DROP DEFAULT`, `SET NOT NULL` and `DROP NOT NULL`. That holds whether the transaction made the table or not,
 and even after it wrote to it. Its statements see each change at once: rows it wrote before hold `NULL` in
 a new column, go by a column's new name and type, and lose a dropped column, so one added again under its
-name is `NULL` in them, as on Postgres. Its inserts take a new default. (An `ADD COLUMN` with a `NOT NULL` or a
-`DEFAULT` belongs to it on a table with no rows; on one with rows, and with an identity, it runs at once and
-`ROLLBACK` doesn't undo it.) Other sessions see the table as it
+name is `NULL` in them, as on Postgres. A new column's `DEFAULT` is in every row, and its inserts take a new default. (An
+`ADD COLUMN` with an identity runs at once, and `ROLLBACK` doesn't undo it.) Other sessions see the table as it
 was until `COMMIT`, which writes the change with the transaction's rows. So a migration's step and the rows
 it writes land together, or not at all:
 
@@ -727,14 +726,15 @@ transaction's. Other sessions' writes to it meanwhile land, and are renamed with
 drops or renames it, or takes its new name, first, the `COMMIT` is refused with `40001`.
 
 A `CREATE TABLE` of a table that publishes (to Delta or Iceberg) runs at once.
-A non-unique `CREATE INDEX` in a transaction is the transaction's until `COMMIT`, as a `CREATE TABLE` is: `COMMIT` writes it
+A `CREATE INDEX` in a transaction is the transaction's until `COMMIT`, as a `CREATE TABLE` is: `COMMIT` writes it
 with the rest, in one commit, and `ROLLBACK` leaves none. Its name is fixed when it runs (Postgres's `{table}_{columns}_idx`,
 then `1`, `2`… if none is written and one is taken), and `COMMIT` is refused with `42P07` if another session took the name
 meanwhile. Other sessions see it from `COMMIT`, and so do the transaction's own catalog listings (`pg_indexes`,
 `SHOW CREATE INDEX`), which Postgres shows inside the transaction.
+A constraint added or dropped (`CHECK`, `UNIQUE`, `FOREIGN KEY`) and a `CREATE UNIQUE INDEX` are the transaction's until `COMMIT` too.
 The rest of DDL isn't part of a transaction yet: `CREATE OR REPLACE TABLE`, `CREATE TABLE … LIKE` or
-`CLONE`, `SET NOT NULL`, the `ALTER`s of the table itself
-(keys, options, and constraints but for a `FOREIGN KEY`, which is the transaction's until `COMMIT`), a view's rename, `CREATE UNIQUE INDEX`, `ALTER INDEX` and `DROP INDEX`, views and the rest each
+`CLONE`, a column's type that doesn't widen, the `ALTER`s of the table itself
+(`ADD PRIMARY KEY` and options), a view's rename, `ALTER INDEX` and `DROP INDEX`, views and the rest each
 run at once as a commit of their own, and `ROLLBACK` doesn't undo them.
 The client gets a notice that says so:
 
@@ -840,7 +840,8 @@ by the leader. Keep one session on one node. Behind a load balancer, pin the cli
   the file (once 100,000 changed rows wait, or a tenth of the table; every few seconds for a table that
   publishes Delta or Iceberg). Queries never see old versions. Delta and Iceberg readers see a change
   after that purge.
-- Kafka consumers of a table see an `UPDATE`'s new rows but not its deletes.
+- Kafka consumers of an append table see an `UPDATE`'s new rows but not a `DELETE`. A keyed table's deletes
+  reach them as tombstones.
 - A statement that changes tables in two lakes is two commits, not one transaction.
 - Tables made before version 0.19 have rows without ids. Their keyed tables change as before; change an
   older append table after `CREATE TABLE t2 AS SELECT * FROM t`.

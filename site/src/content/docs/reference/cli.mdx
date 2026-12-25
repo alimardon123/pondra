@@ -91,6 +91,7 @@ lakes in `data` as databases: see [A folder of lakes](#a-folder-of-lakes).
 | holds a lake (it has a `catalog/` folder) | serves that lake |
 | has subfolders that hold lakes | serves each as a database named after its folder |
 | is new or empty | makes a new lake there, and serves it |
+| `:memory:` | serves a lake held in the node's memory, gone when it stops |
 | `pondra://host:port` (a lake whose store its node serves with `--serve-store`) | serves that lake through the node that holds it. Nothing is made here, and that node leads the lake |
 
 Two guards keep a mistyped path from making a lake where you did not mean to:
@@ -154,7 +155,8 @@ The HTTP API, `/mcp` and the Iceberg REST catalog are on `--addr`.
 Give every node the same tokens. With none set, a node on this machine only (127.0.0.1) has no
 checks, and a node that listens beyond it (`--addr`, `--pg`, `--kafka` or `--flight` on another
 address) is never open: its leader makes the lake's first user, `pondra`, before it serves anyone,
-and prints its token once on standard error. `pondra token` makes another. A flag beats its environment
+and prints its token once on standard error. `pondra token` makes another. [A folder of lakes](#a-folder-of-lakes)
+on the network is refused until a token is set. A lake served with tokens once asks for a sign-in from then on, on a node started without them too. A flag beats its environment
 variable. See [HTTP](/pondra/reference/http/#roles) for what each role may do. Prefer the
 environment: a flag shows in the process list.
 
@@ -195,9 +197,9 @@ each database's node, on this machine only, doesn't.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--memory-gb GB` | 72% of the machine's, the caches giving way to queries | memory for queries and every cache together (also `PONDRA_MEMORY_GB`), except a cache given a budget of its own (`PONDRA_HOT_GB`, `PONDRA_MEMORY_CACHE_MB`, `PONDRA_PAGES_MB`). A query that needs more takes it from the caches first; a sort, join or aggregation that needs more still spills to the temp directory |
+| `--memory-gb GB` | 72% of the machine's, the caches giving way to queries | memory for queries and every cache together (also `PONDRA_MEMORY_GB`), except a cache given a budget of its own (`PONDRA_HOT_GB`, `PONDRA_MEMORY_CACHE_MB`, `PONDRA_PAGES_MB`, `PONDRA_FILES_CACHE_MB`, `PONDRA_FUNCTION_CACHE_MB`). A query that needs more takes it from the caches first; a sort, join or aggregation that needs more still spills to the temp directory |
 | `--cache-dir DIR` | `<temp dir>/pondra-cache-<uid>` (0700) | for a lake on object storage: where the node keeps its local SSD copy of recent objects |
-| `--cache-gb GB` | `20`, or a quarter of the free disk if that is less | the size of that SSD tier. `0` turns it off |
+| `--cache-gb GB` | with `--cache-dir`, the disk's room, up to 80% of the disk, given back to spills as they grow; without it, a quarter of the free disk, 20 GB at most | the size of that SSD tier. Set, it caps it. `0` turns it off |
 
 ### Other lakes
 
@@ -222,20 +224,20 @@ used and stopped when idle (`PONDRA_DATABASE_IDLE_SECS`, 600). See
 [Many databases](/pondra/guides/server/).
 
 ```bash norun
-pondra serve data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
+pondra serve data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 --admin-token "$TOKEN"
 ```
 
 These options apply to each database's node: `--pg`, `--flight`, the tokens (`--read-token`, `--write-token`,
 `--admin-token`), the TLS files (to the server's own doors), `--python`, `--reader` (every database
 read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, `--replicas`,
 `--fsync`, `--publish`, `--flush-ms`, `--task-ms`, `--retain-secs`, `--changelog-secs` and
-`--backlog`. Each database is a process of its own, so a value such as `--memory-gb` is for each
+`--backlog`. Each database runs as a node of its own, so a value such as `--memory-gb` is for each
 database's node, not for all of them together.
 
 A Flight call picks its database by its `database` header (gRPC metadata), as a Postgres client
 does by name; a call with none gets the default database. A Kafka client picks it by its sign-in.
 
-`--attach`, `--advertise` and `--attach-found` are refused, and the message names the flag: they
+`--attach`, `--advertise`, `--attach-found`, `--serve-store` and `--idle-exit` are refused, and the message names the flag: they
 belong to one lake. Serve such a lake on its own:
 
 ```bash norun
@@ -276,8 +278,8 @@ pondra sql --lake shell-lake "INSERT INTO orders VALUES (3, 1.0)"
 ```
 
 <Aside type="caution">
-`pondra sql --dir NEW "SELECT 1"` on a folder that is not a lake yet fails with `failed to find
-latest transactional object (e.g. manifest) version`. Make the lake first with the shell, or with
+`pondra sql --dir NEW "SELECT 1"` on a folder that is not a lake yet fails with `… holds no lake yet:
+start one there`. Make the lake first with the shell, or with
 any statement that creates a table.
 </Aside>
 

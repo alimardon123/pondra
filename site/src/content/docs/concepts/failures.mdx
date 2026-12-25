@@ -52,7 +52,7 @@ and nothing of an open transaction was applied. See [Python](/pondra/reference/p
 | **Only the leader cut off from the bucket** | go on, on the other nodes | another node leads and takes them | another node took writes 25 s after the cut |
 | **The lake's disk full** (a lake on local disk) | go on | wait, then all go in when there is room | 31,352 reads answered while it was full; the first ack 0.8 s after there was room |
 | **The nodes' cache disk full** (a lake on a bucket) | go on | go on | 289 acks a second, the longest wait 0.1 s; a spread query answered as on one node |
-| **A database's node killed** under [`pondra serve --lakes`](/pondra/guides/server/) | the server starts it again | the server starts it again | writes again 0.5 s after |
+| **A [`pondra serve --lakes`](/pondra/guides/server/) server killed** and started again | wait until it is back, then go on | wait until it is back, then go on | writes again 0.3 s after the restart |
 | **`pondra sql` killed mid-INSERT** | — | none of its rows or all of them, never part | none applied in four kills; the next INSERT 0.1 s later (0.3 s on the bucket) |
 
 Through every one of them, no acknowledged write was lost or applied twice, and every node gave the

@@ -49,9 +49,8 @@ runs and the console lists both.
 
 ## How it works
 
-The process that serves the folder holds no lake itself. Each database runs as a node of its own, a
-`pondra serve` on that lake, which the process starts as a child process the first time a connection
-or a request names it. The process passes that database's traffic through to its node:
+The process that serves the folder holds no lake itself. Each database runs as a node of its own,
+inside that process, which starts it the first time a connection or a request names it. The process passes that database's traffic through to its node:
 
 - Postgres connections by the database in their startup message;
 - Kafka connections by the database their sign-in names ([Kafka](#kafka));
@@ -140,7 +139,8 @@ DROP DATABASE hr;
 
 - `CREATE DATABASE hr` makes the lake `data/hr` and serves it. `POST /databases` with
   `{"name": "hr"}` does the same over HTTP, and the console's **+** does it too.
-- `DROP DATABASE hr` stops its node and deletes its folder, as Postgres drops a database's files. It
+- `DROP DATABASE hr` stops its node and keeps its folder for 7 days, in which `UNDROP DATABASE hr` brings
+  it back; then the folder is deleted. `DROP DATABASE hr PURGE` deletes it at once. It
   needs an admin token, and you run it from another database, as in Postgres. `DROP DATABASE IF
   EXISTS` is quiet about one that isn't there. On a node that serves one lake, there is no folder
   of lakes to drop it from, so it says to use `DETACH` instead.
@@ -206,7 +206,8 @@ pondra serve --lakes s3://bucket/data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432 --ad
 ```
 
 Each lake under the prefix (`s3://bucket/data/sales`, …) is a database, `CREATE DATABASE hr` makes
-`s3://bucket/data/hr`, and `DROP DATABASE` deletes that prefix's objects. The server lists the
+`s3://bucket/data/hr`, and `DROP DATABASE` keeps that prefix's objects for 7 days before it
+deletes them. The server lists the
 prefix to find its databases, a few requests each time it is asked (`/databases`, the console, a
 connection that names a database it hasn't started). On R2 or S3 that takes a moment, so name
 the folder with `--lakes` rather than have it looked at, and keep the prefix for lakes. The server
@@ -232,16 +233,17 @@ The options of `pondra serve` that matter for a folder of lakes.
 | `--python` | Python for functions, procedures and the console's Python cells, as `pondra serve --python` |
 | Every other option | Applies to each database's node: `--reader` (every database read-only), `--tier-secs`, `--memory-gb`, `--cache-dir`, `--cache-gb`, `--ack`, `--replicas`, `--fsync`, `--publish`, `--flush-ms`, `--task-ms`, `--retain-secs`, `--changelog-secs` and `--backlog` |
 
-Each database is a process of its own, so an option such as `--memory-gb` is for each database's
+Each database runs as a node of its own, so an option such as `--memory-gb` is for each database's
 node, not for all of them together.
 
 `PONDRA_DATABASE_IDLE_SECS` sets how long an unused database runs (600 seconds by default).
 
 <Aside type="caution" title="What a folder of lakes doesn't do yet">
-- **Flags for one lake.** A folder of lakes refuses `--attach`, `--advertise` and `--attach-found`,
-  each with a message that names the flag: they belong to one lake. Serve such a lake on its own:
+- **Flags for one lake.** A folder of lakes refuses `--attach`, `--advertise`, `--attach-found`, `--serve-store` and
+  `--idle-exit`, each with a message that names the flag: they belong to one lake. Serve such a lake on its own:
   `pondra serve data/sales --attach …`.
-- **Per-database settings and users made once.** `ALTER DATABASE sales SET …` is planned, and so are
-  users made once for every database. Today each database has users of its own, and the tokens are
+- **Session settings per database and users made once.** `ALTER DATABASE sales SET (…)` takes the default
+  formats of new tables, `protected` and `binding`, not a session's settings such as the time zone. Users made
+  once for every database are planned. Today each database has users of its own, and the tokens are
   the same for every database.
 </Aside>
