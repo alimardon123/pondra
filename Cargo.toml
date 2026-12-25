@@ -242,11 +242,11 @@ unsafe-libyaml = { opt-level = "s" }
 # (ADR-099), and a parsed statement's text reads back as the same statement (ADR-102). docs/agents/raise-datafusion.md says how
 # to raise one. The commit is whole, and on a branch of its own: what Cargo fetches for it is these crates alone.
 [patch.crates-io]
-arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
-arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
-crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
-datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
-datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
-datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
-datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
-sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "997359d9c324e18d6cd1809ab95985fba408cf25" }
+arrow-array = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
+arrow-schema = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
+crc-fast = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
+datafusion-common = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
+datafusion-expr = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
+datafusion-functions-aggregate-common = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
+datafusion-sql = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
+sqlparser = { git = "https://github.com/alimardon123/pondra", rev = "3cb9ef7626d7823d26b47a76af365b67dc0b4eac" }
