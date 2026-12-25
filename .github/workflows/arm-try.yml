@@ -1,0 +1,110 @@
+# A try only, never merged: an arm64 release link with and without swap (claude/l7-arm-link).
+name: arm-try
+on:
+  push:
+    branches:
+    - claude/l7-arm-try
+permissions:
+  contents: read
+jobs:
+  link:
+    name: arm64 fat link, swap ${{ matrix.swap }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        swap:
+        - 16G
+        - 1M
+        platform:
+        - linux-arm64
+        os:
+        - ubuntu-24.04-arm
+        target:
+        - aarch64-unknown-linux-gnu
+        zig:
+        - aarch64-unknown-linux-gnu.2.17
+    defaults:
+      run:
+        shell: bash
+    env:
+      BIN: target/${{ matrix.target }}/dist/pondra
+    steps:
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+      with:
+        targets: ${{ matrix.target }}
+        toolchain: stable
+    - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      with:
+        cache-on-failure: true
+        save-if: false
+        shared-key: ${{ 'dist' == 'release' && 'unit' || 'build' }}
+    - uses: actions/setup-python@v6
+      with:
+        cache: pip
+        cache-dependency-path: tools/requirements.txt
+        python-version: '3.11'
+    - uses: actions/setup-node@v5
+      with:
+        node-version: 22
+    - env:
+        AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE: '16'
+        CARGO_PROFILE_DIST_LTO: fat
+        PONDRA_RUSTC_FLAGS: ${{ 'dist' == 'release' && '-Zthreads=4' || '' }}
+        PONDRA_STARTUP_LAYOUT: ${{ ('push' != 'pull_request' || 'true' == 'true') && matrix.platform == 'linux-x64' && '1' || '' }}
+      name: Build
+      run: |
+        uname -a; free -m; swapon --show; df -h /; cat /sys/fs/cgroup/cgroup.subtree_control
+        (set +x; while sleep 20; do echo "watch $(date +%T) $(free -m | awk '/^Mem/{printf "used %s avail %s ",$3,$7} /^Swap/{printf "swap %s/%s ",$3,$2}') link $(cat /sys/fs/cgroup/link/memory.peak /sys/fs/cgroup/link/memory.swap.current 2>/dev/null | tr '\n' ' ') $(ps -eo rss,comm --sort=-rss | sed -n 2p | tr -s ' ')"; done) &
+        watch=$!
+        # (GitHub's arm64 machines have 16 GB and no swap, as its x64 ones have: the library's fat link took it all, and the
+        # machine went with it, both times 0.90.0 was built. So it gets swap, and this step a limit that leaves the machine
+        # its own: past both, the link alone is killed, and `dist` below goes on with thin)
+        if [ "${{ matrix.platform }}" = linux-arm64 ] && [ "$CARGO_PROFILE_DIST_LTO" = fat ]; then
+          sudo sh -c 'fallocate -l ${{ matrix.swap }} /swap.link; chmod 600 /swap.link; mkswap /swap.link; swapon /swap.link
+            mkdir /sys/fs/cgroup/link; echo 14G > /sys/fs/cgroup/link/memory.max; echo $1 > /sys/fs/cgroup/link/cgroup.procs' - $$
+        fi
+        # (a release ships rather than fails: one whose build from the profile fails is built without it, and one that fat LTO
+        # doesn't fit, by memory or time, with thin from then on; the run says so)
+        dist() {
+          $profiled "$@" && return
+          if [ -n "$profiled" ]; then
+            [ "push" != pull_request ] || return 1 # (it tries the profile)
+            echo "::warning::the build from the profile failed on ${{ matrix.platform }}: its packages are built without one"
+            profiled=
+            "$@" && return
+          fi
+          [ "$CARGO_PROFILE_DIST_LTO" = fat ] || return 1
+          echo "::warning::fat LTO failed on ${{ matrix.platform }}: its packages are built with thin LTO"
+          export CARGO_PROFILE_DIST_LTO=thin
+          "$@"
+        }
+        profiled=
+        if [ "${{ matrix.platform }}" = linux-x64 ] && [ "${{ 'true' }}" = true ]; then
+          if [ -f pondra.profdata ]; then profiled="tools/pgo/build.sh use pondra.profdata"; else echo "::warning::no profile: linux-x64's packages are built without one"; fi
+        fi
+        if [ "dist" = release ]; then
+          # (without setup-python's PKG_CONFIG_PATH, as the host job that saves this cache builds: aws-lc-sys's build
+          # script watches it, so with it set every run rebuilt aws-lc-sys and the 12 crates over it, 2.3 of the
+          # build's 13.8 minutes, before the crate itself could start: run 40287278434)
+          # (and without the dist profile's LTO setting, which this build doesn't read: sccache counts a crate's CARGO_*
+          # variables, and main's `host` job, whose crate cache this build takes, has none)
+          env -u PKG_CONFIG_PATH -u CARGO_PROFILE_DIST_LTO cargo build --release --workspace # (for this runner's glibc: a pull request's packages are tried here, never published)
+        elif [ -n "${{ matrix.zig }}" ]; then
+          pip install -r tools/zig-requirements.txt
+          # (zig's linker says, on every build, that it ignores the -Wl,-O1 rustc passes it: not a warning of ours)
+          RUSTFLAGS="-A linker_messages" dist cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace --lib
+          RUSTFLAGS="-A linker_messages" dist cargo zigbuild --profile dist --target ${{ matrix.zig }} --workspace
+        else
+          dist cargo build --profile dist --target ${{ matrix.target }} --workspace --lib
+          dist cargo build --profile dist --target ${{ matrix.target }} --workspace
+        fi
+
+        kill $watch || true
+        df -h /; free -m; grep -H . /sys/fs/cgroup/link/memory.peak /sys/fs/cgroup/link/memory.swap.peak /sys/fs/cgroup/link/memory.events; grep -E 'pswp|oom_kill' /proc/vmstat; ls -l target/aarch64-unknown-linux-gnu/dist/ | grep pondra
+    - run: python tools/smoke.py "$BIN"
+    - run: python tools/package.py --bin "$BIN" --platform ${{ matrix.platform }} --npm-main --out dist
+    - if: matrix.platform != 'linux-x64'
+      run: bash tools/try_packages.sh ${{ matrix.platform }}
