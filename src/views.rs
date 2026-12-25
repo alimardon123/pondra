@@ -3927,7 +3927,7 @@ pub async fn join_all(app: &crate::app::App) -> Result<()> {
 /// pairs and the progress (`join:{id}`) commit together: none lost, none twice.
 async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join) -> Result<crate::runs::Did> {
     use crate::text::VERSION;
-    use datafusion::prelude::{col, lit};
+    use datafusion::prelude::{ident, lit};
     let producer = format!("join:{}", job_id(view, v));
     let done: u64 = lake.cat.get(&producer_key(&producer)).await?.unwrap_or(0);
     let now = lake.visible();
@@ -3954,7 +3954,7 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
         if let Some((c, (lo, hi))) = bound {
             let dt = df.schema().field_with_unqualified_name(&c)?.data_type().clone();
             let at = |us: i64| datafusion::common::ScalarValue::TimestampMicrosecond(Some(us), None).cast_to(&dt);
-            *df = df.clone().filter(col(c.as_str()).gt_eq(lit(at(lo)?)).and(col(c.as_str()).lt_eq(lit(at(hi)?))))?;
+            *df = df.clone().filter(ident(c.as_str()).gt_eq(lit(at(lo)?)).and(ident(c.as_str()).lt_eq(lit(at(hi)?))))?;
         }
     }
     let mut out = vec![];
