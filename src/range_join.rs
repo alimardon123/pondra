@@ -18,7 +18,7 @@ use crate::packed_sort::places;
 use crate::undecided::may_fail;
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use datafusion::arrow::buffer::BooleanBuffer;
-use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, not, prep_null_mask_filter, take};
+use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, not, take};
 use datafusion::arrow::datatypes::{Decimal128Type, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
@@ -512,7 +512,8 @@ impl Asking {
                 Some(rest) => {
                     // (asked of pairs that the comparisons don't let through as well: a part that may fail there waits for them, `undecided`)
                     let through = self.through(rest, &UInt32Array::from_value(row, n), &now.batch, None)?;
-                    BooleanArray::new(&met & prep_null_mask_filter(&through).values(), None)
+                    let met = &met & through.values();
+                    BooleanArray::new(through.nulls().map_or_else(|| met.clone(), |valid| &met & valid.inner()), None)
                 }
                 None => BooleanArray::new(met, None),
             };
