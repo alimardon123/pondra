@@ -440,9 +440,8 @@ jobs:
       actions: read # (main's module as CI last measured it: tools/web_wasm_line.py reads the runs' wasm-bytes)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: ./.github/actions/rust
         with:
-          toolchain: stable
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -512,9 +511,8 @@ jobs:
     continue-on-error: ${{ needs.plan.outputs.event != 'pull_request' }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: ./.github/actions/rust
         with:
-          toolchain: stable
           targets: x86_64-unknown-linux-gnu
           components: llvm-tools # (llvm-profdata, which merges the counts)
       - uses: actions/setup-python@v6
@@ -550,9 +548,8 @@ jobs:
       BIN: ${{ needs.plan.outputs.profile == 'release' && 'target/release/pondra' || format('target/{0}/dist/pondra{1}', matrix.target, matrix.exe) }}
     steps: &build # (every platform's, `build` below too)
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: ./.github/actions/rust
         with:
-          toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -785,9 +782,7 @@ jobs:
       actions: read # (tools/size_line.py reads the cars' size-linux-x64-release)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit # (the release profile's dependencies, which a pull request's linux-x64 reads too)
@@ -839,9 +834,7 @@ jobs:
       PONDRA_RUSTC_FLAGS: -Zthreads=4 -Ccodegen-units=256 -Clto=off # (built to be run here, not to be measured or shipped: tools/rustc_cache.sh)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit
@@ -873,9 +866,7 @@ jobs:
       PONDRA_RUSTC_FLAGS: -Zthreads=4 -Ccodegen-units=256 -Clto=off # (built to be run here, not to be measured or shipped: tools/rustc_cache.sh)
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit
@@ -922,9 +913,7 @@ jobs:
       PONDRA_RUSTC_FLAGS: -Zthreads=4${{ needs.plan.outputs.event != 'push' && ' -Ccodegen-units=256 -Clto=off' || '' }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: unit # (the release profile's dependencies, main's: the host's job saves them)
