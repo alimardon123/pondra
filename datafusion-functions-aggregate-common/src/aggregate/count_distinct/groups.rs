@@ -32,7 +32,7 @@ use std::sync::Arc;
 use crate::aggregate::groups_accumulator::accumulate::accumulate;
 
 /// How many of a group's values tell how many of them are new to a set they are merged into
-const SAMPLE: usize = 1024;
+const SAMPLE: usize = 128;
 
 pub struct PrimitiveDistinctCountGroupsAccumulator<T: ArrowPrimitiveType>
 where
@@ -51,6 +51,19 @@ where
             seen: HashSet::default(),
             counts: Vec::new(),
         }
+    }
+
+    /// Makes room for those of a group's values that are new. They come in the iteration order of
+    /// the set that `state` drained, which hashes as this one does: they fill this set from its
+    /// front to its back. Without room made first the front is full while the back is empty, and
+    /// every insertion probes through all of it. The first values, which are any of them, tell how
+    /// many are new. (Apart from the loop that inserts them, which small groups run as they did.)
+    #[cold]
+    #[inline(never)]
+    fn make_room(&mut self, group_idx: usize, values: &[T::Native]) {
+        let known = |&&value: &&T::Native| self.seen.contains(&(group_idx, value));
+        let new = SAMPLE - values[..SAMPLE].iter().filter(known).count();
+        self.seen.reserve(values.len() * new / SAMPLE);
     }
 }
 
@@ -178,17 +191,10 @@ where
             let start = offsets[row_idx] as usize;
             let end = offsets[row_idx + 1] as usize;
             let run = &inner_values[start..end];
-            let before = self.seen.len();
-            for (i, &value) in run.iter().enumerate() {
-                if i == SAMPLE {
-                    // The values come in the iteration order of the set that `state` drained,
-                    // which hashes as this one does: they fill this set from its front to its
-                    // back. Make room for the ones that are new first, or the front is full
-                    // while the back is empty and every insertion probes through all of it. The
-                    // first values, which are any of them, tell how many are new.
-                    let new = self.seen.len() - before;
-                    self.seen.reserve((run.len() - SAMPLE) * new / SAMPLE);
-                }
+            if run.len() > 8 * SAMPLE {
+                self.make_room(group_idx, run);
+            }
+            for &value in run {
                 if self.seen.insert((group_idx, value)) {
                     self.counts[group_idx] += 1;
                 }
