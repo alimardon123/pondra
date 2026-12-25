@@ -329,7 +329,7 @@ impl crate::lifecycle::Lifecycle for PageLife {
     fn owns_process(&self) -> bool { true } // (the page's worker is its own: no host shares it)
     fn program(&self) -> anyhow::Result<PathBuf> { anyhow::bail!("a page has no pondra program to start") }
     fn lead_elsewhere<'a>(&'a self, dir: &'a str, _: &'a crate::reaches::Reaches) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move { anyhow::bail!("a page leads its own lake only, not {dir}") })
+        Box::pin(async move { Err(crate::codes::coded("0A000", format!("a page leads its own lake only, not {dir}: ask a node for it, or give it a page of its own"))) })
     }
 }
 

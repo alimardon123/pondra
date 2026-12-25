@@ -123,6 +123,10 @@ impl Ports {
 
 /// `addr` bound, non-blocking: tokio's `from_std` panics on a blocking socket, and each start's clone is made from it.
 fn listening(addr: &str) -> std::io::Result<std::net::TcpListener> {
+    // (`8080` and `:8080` are ports alone, which some servers read as this machine's and others as every network's)
+    if let Ok(port) = addr.trim_start_matches(':').parse::<u16>() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("an address is host:port: 127.0.0.1:{port} for this machine alone, 0.0.0.0:{port} for any network")));
+    }
     let l = std::net::TcpListener::bind(addr)?;
     l.set_nonblocking(true)?;
     Ok(l)
@@ -437,6 +441,10 @@ impl Node {
         crate::origins::check()?; // (a page's origins that aren't origins stop the node here, before it joins or serves: `origins.rs`)
         crate::set::node_language_refused()?; // (a lean build's node set to Spark SQL stops here, by name: 12-10 audit H4)
         let owner = start.auth.owner_key().map(str::to_string); // (what `ask` signs with)
+        // (a guest that only reads finds its lake there or says so: it leaves no folder at a mistyped path)
+        if guest == Some(Guest::Reads) && store::place(&dir)? == store::Place::Folder && !std::path::Path::new(&dir).exists() {
+            return Err(store::no_lake(&dir));
+        }
         let store = store::counted(store::open_store(&dir, Some(&here.reaches))?.1, &here.metrics); // (its terms, marks and members' requests the node's: `Counted`)
         let tr = |what: &str| here.trace(what); // (timed from this start: `NodeState::trace`)
         let addr = advertise.unwrap_or_else(|| listen.clone()); // (how others reach it: its cluster name)
@@ -652,7 +660,7 @@ impl Node {
                 if !lives {
                     crate::users::node_key_in_hand(&lake).await; // (a guest's calls to its leader are signed with the nodes' key, which it waits for, 10 s at most)
                 }
-                cluster::catch_up(lake.clone(), store.clone(), cluster.leader().clone()); // (answers wait until this node holds what the leader had; a view that replays the WAL has it)
+                cluster::catch_up(lake.clone(), store.clone(), cluster.leader().clone(), lives); // (answers wait until this node holds what the leader had; a view that replays the WAL has it)
             }
             let down = Arc::new(std::sync::atomic::AtomicBool::new(false)); // (is the leader's commit stream down: the mirror says, a reader's watch reads)
             if lives {

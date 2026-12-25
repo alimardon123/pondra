@@ -12372,6 +12372,15 @@ def found():
         empty.returncode == 1 and "holds no lake yet" in empty.stderr and made.returncode == 0 and more.returncode == 0 \
         and "| 3 | 6 |" in cli("fresh", "SELECT count(*) AS n, sum(a) AS s FROM t").stdout \
         and wrong.returncode == 1 and "nope" in wrong.stderr and not any("backtrace" in e.lower() for e in (empty.stderr, wrong.stderr))
+    # What a newcomer types first: a read of a lake that isn't there leaves no folder; a notice is said once; a port alone, and a
+    # statement after the shell's lake, are told what to type.
+    notice = cli("fresh", "CREATE INDEX by_a ON t (a)")
+    port_alone = [subprocess.run([BIN, "serve", os.path.join(work, "unmade"), "--addr", a], capture_output=True, text=True, timeout=60) for a in ("8080", ":8080")]
+    duck = subprocess.run([BIN, os.path.join(work, "fresh"), "SELECT 1"], capture_output=True, text=True, timeout=60)
+    seen["cli first words"] = [notice.stdout + notice.stderr, [p.stderr[-300:] for p in port_alone], duck.stderr[-300:]]
+    checks["pondra sql: a read of no lake makes no folder, a notice said once; --addr 8080 and pondra LAKE \"SELECT 1\" say what to type"] = \
+        not os.path.exists(os.path.join(work, "empty")) and (notice.stdout + notice.stderr).count("is kept as an object") == 1 \
+        and all(p.returncode == 1 and "127.0.0.1:8080" in p.stderr for p in port_alone) and duck.returncode == 2 and "pondra sql --lake" in duck.stderr
     # `pondra sql` refuses a row without a NOT NULL column, as a node does (it writes to the log
     # itself), and fills a DEFAULT.
     cli("fresh", "CREATE TABLE needs (id BIGINT, email VARCHAR NOT NULL, plan VARCHAR DEFAULT 'free')")
