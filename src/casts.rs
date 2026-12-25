@@ -776,6 +776,9 @@ pub fn leaf_texts(a: &ArrayRef) -> Result<ArrayRef> {
     if items(a.data_type()).is_some() {
         return pondra_base::nested::rebuilt(a, &leaf_texts_type(a.data_type()), &|c, _| leaf_texts(c));
     }
+    if let Some(decimals) = crate::decimal_text::of(a)? {
+        return Ok(decimals);
+    }
     let f = ArrayFormatter::try_new(a.as_ref(), &FormatOptions::default())?;
     if let Some(moments) = crate::moment_text::of(a, |i| leaf(a.as_ref(), &f, i))? {
         return Ok(moments);
@@ -1071,10 +1074,11 @@ pub(crate) fn leaf_written(t: &DataType) -> bool {
     interval(t) || matches!(t, DataType::FixedSizeBinary(INET_BYTES) | DataType::Date32 | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_) | DataType::Float16 | DataType::Float32 | DataType::Float64)
 }
 
-/// Whether a query's own cast of a `t` to text, or a text joined to one, takes `leaf_texts`' text: a type `leaf_written` says, or a
-/// bytea (`sha256(x)::text` is `\x` and its hex, Postgres's text, which reads back as the same bytes; DuckDB writes the printable ones as
-/// characters). Bytes an INSERT gives a TEXT column stay the text they hold, in UTF-8, as a file's column of them does.
-pub(crate) fn said(t: &DataType) -> bool { leaf_written(t) || crate::engine::bytes(t) }
+/// Whether a query's own cast of a `t` to text, or a text joined to one, takes `leaf_texts`' text: a type `leaf_written` says, a
+/// DECIMAL (`decimal_text`: Arrow's text, sooner), or a bytea (`sha256(x)::text` is `\x` and its hex, Postgres's text, which reads
+/// back as the same bytes; DuckDB writes the printable ones as characters). Bytes an INSERT gives a TEXT column stay the text they
+/// hold, in UTF-8, as a file's column of them does.
+pub(crate) fn said(t: &DataType) -> bool { leaf_written(t) || crate::engine::bytes(t) || matches!(t, DataType::Decimal128(_, 0..)) }
 
 /// Whether `t` is an interval, or the time between two instants (`ts - ts`), which Postgres calls one.
 fn interval(t: &DataType) -> bool { matches!(t, DataType::Interval(_) | DataType::Duration(_)) }

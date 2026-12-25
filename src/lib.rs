@@ -101,6 +101,7 @@ use pondra_base::dialect;
 use pondra_base::passes;
 mod past_names;
 mod change_feed;
+mod decimal_text; // (a column of DECIMALs written as text at once)
 mod diff;
 mod redirect;
 mod diff_steps;
