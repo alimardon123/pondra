@@ -2789,7 +2789,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_hasnt_signed_in_may_send_only_so_much() {
         let mut wire = Wire::open().await;
-        wire.sql("CREATE USER ann PASSWORD 'ann-password-1'").await;
+        wire.sql("CREATE USER ann PASSWORD 'ann-password-1' SUPERUSER").await;
         let mut ann = wire.beside("ann").await;
         ann.send(&[query(&" ".repeat(300_000))]).await;
         assert_eq!(ann.heard('Z').await, "FATAL 08P01, end");
@@ -2839,7 +2839,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_whose_turn_panics_is_answered_as_an_error() {
         let mut wire = Wire::open().await;
-        wire.sql("CREATE USER ann PASSWORD 'ann-password-1'").await;
+        wire.sql("CREATE USER ann PASSWORD 'ann-password-1' SUPERUSER").await;
         let mut ann = wire.beside("ann").await;
         ann.send(&[('p', vec![])]).await;
         assert_eq!(ann.heard('Z').await, "FATAL XX000, end");

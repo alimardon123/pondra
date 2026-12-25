@@ -4446,10 +4446,17 @@ async fn leave_mark(app: &crate::app::App, lake: &Arc<Lake>, there: bool, table:
     Ok(())
 }
 
+/// The error of a statement that couldn't be read, `why`: the code its words tell, and a syntax error where they tell none, never an
+/// internal one.
+fn misread(why: String) -> anyhow::Error {
+    let e = anyhow::Error::msg(why);
+    if crate::codes::of(&e) == "XX000" { crate::codes::coded("42601", format!("{e}")) } else { e }
+}
+
 /// `run_listed`'s statement itself, whether it was sent before or not.
 async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     if let Stmt::Invalid(why) = stmt {
-        bail!(why);
+        return Err(misread(why));
     }
     if let Stmt::Refused(code, why) = stmt {
         return Err(crate::codes::coded(code, why));
@@ -4517,6 +4524,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     };
     crate::constraints::may_reference_in(lake, &stmt, &by.scope).await?; // (a FOREIGN KEY's maker reads all of its parent: 12-08 audit M1)
     if let Stmt::Ddl(ddls) = stmt {
+        crate::users::may_lock(app, &ddls, by).await?;
         return Box::pin(ddl_listed(app, ddls, &job, named, files, by)).await;
     }
     if inbox {
