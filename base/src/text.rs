@@ -147,10 +147,11 @@ pub fn first_word(sql: &str) -> &str {
 /// kept text have it as it was sent. (Only a text that ends as a comment may is walked to find where its code ends.)
 pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
     let (lead, mut s) = (sql.len() - first_word(sql).len(), sql.trim_end());
-    if lead == sql.len() {
-        return sql.into(); // (no statement in it)
+    let (leads, trails) = (!sql[..lead].trim_start().is_empty(), s.ends_with("*/") || s.rsplit('\n').next().is_some_and(|line| line.contains("--")));
+    if lead == sql.len() || (leads || trails) && sql.contains("/*!") {
+        return sql.into(); // (no statement in it, or MySQL's `/*! … */`, whose words are code: refused by name, `hint`)
     }
-    if s.ends_with("*/") || s.rsplit('\n').next().is_some_and(|line| line.contains("--")) {
+    if trails {
         let mut end = lead;
         stretches(s, |stretch, r| match stretch {
             Stretch::Quoted => end = r.end,
@@ -159,9 +160,9 @@ pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
         });
         s = &s[..end];
     }
-    match sql[..lead].trim_start().is_empty() {
-        true => s.into(),
-        false => sql[..lead].chars().map(|c| if c == '\n' { c } else { ' ' }).chain(s[lead..].chars()).collect::<String>().into(),
+    match leads {
+        false => s.into(),
+        true => sql[..lead].chars().map(|c| if c == '\n' { c } else { ' ' }).chain(s[lead..].chars()).collect::<String>().into(),
     }
 }
 
@@ -1660,6 +1661,8 @@ mod tests {
             ("SELECT '--'", "SELECT '--'"),
             ("DO $$ -- in\n$$ /* out */", "DO $$ -- in\n$$"),
             ("-- only this", "-- only this"),
+            ("SELECT 1 /*! ; DROP TABLE t */", "SELECT 1 /*! ; DROP TABLE t */"),
+            ("/*!40101 SET NAMES utf8 */;", "/*!40101 SET NAMES utf8 */;"),
             ("", ""),
         ] {
             assert_eq!(uncommented(sent), read, "{sent}");
