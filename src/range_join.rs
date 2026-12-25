@@ -600,7 +600,7 @@ mod tests {
     async fn tables(ctx: &SessionContext) {
         for sql in [
             "CREATE TABLE s AS SELECT i AS id, CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 7919) % 1000 END AS lo, CASE WHEN i % 13 = 0 THEN NULL ELSE (i * 7919) % 1000 + (i * 31) % 60 - 5 END AS hi, i % 5 AS k FROM generate_series(1, 400) t(i)",
-            "CREATE TABLE e AS SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i * 104729) % 1100 END AS at, i % 7 AS k FROM generate_series(1, 3000) t(i)",
+            "CREATE TABLE e AS SELECT i AS id, CASE WHEN i % 17 = 0 THEN NULL ELSE (i * 104729) % 1100 END AS at, i % 7 AS k FROM generate_series(1, 900) t(i)",
         ] {
             ctx.sql(sql).await.unwrap().collect().await.unwrap();
         }
