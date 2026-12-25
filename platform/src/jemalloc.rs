@@ -2,9 +2,49 @@
 //! `hosted.rs`): its thread counters and purge for the memory watch (`oom.rs`), and its statistics on `/metrics`
 //! (`metrics::allocator`). jemalloc is the node's allocator on Linux with glibc (`main.rs`), its options built in
 //! (`.cargo/config.toml`).
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::ffi::{c_void, CStr};
 use std::ptr::null_mut;
+
+/// The process's allocator (`main.rs`, `capi/`): jemalloc, but a zeroed block from 16 KB up is cleared here. jemalloc has the kernel
+/// do it, a page at a time as each is touched, and gives the pages of a block used before back first. That is dear where a page is read
+/// before it is written, as a join's table of keys is filled: the read maps the kernel's one page of zeros, and the write takes a page
+/// of its own and stops every core that runs the process, to forget the first (a third of TPC-H q21's time read from files, 12-25).
+pub struct Cleared<A>(pub A);
+
+/// From here up a block is whole pages of its own in jemalloc. (It clears a smaller one itself.)
+const PAGES: usize = 16 << 10;
+
+// SAFETY: every call goes to `A` as it came; a big zeroed block is one of `A`'s, written whole before anyone sees it.
+unsafe impl<A: GlobalAlloc> GlobalAlloc for Cleared<A> {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        self.0.alloc(layout)
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if layout.size() < PAGES {
+            return self.0.alloc_zeroed(layout);
+        }
+        let block = self.0.alloc(layout);
+        if !block.is_null() {
+            block.write_bytes(0, layout.size());
+        }
+        block
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        self.0.dealloc(block, layout)
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        self.0.realloc(block, layout, size)
+    }
+}
 
 // The request's memory (`oom::Meter`). Each thread of jemalloc keeps two counters, the bytes it has allocated and the
 // bytes it has freed (`thread.allocatedp`, `thread.deallocatedp`: no stats build needed).
@@ -111,6 +151,30 @@ fn write<T>(name: &CStr, mut value: T) -> bool {
 mod tests {
     use super::*;
     use crate::machine::own_work;
+
+    /// A big zeroed block's pages are there once the block is: reading and then writing one asks the kernel for nothing. (Of the system's
+    /// allocator, which leaves the clearing to the kernel as jemalloc does.)
+    #[test]
+    fn a_big_zeroed_block_has_its_pages() {
+        let faults = || {
+            let mut used = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+            // SAFETY: `getrusage` fills the struct it is given.
+            unsafe { libc::getrusage(libc::RUSAGE_THREAD, used.as_mut_ptr()); used.assume_init().ru_minflt }
+        };
+        let (cleared, layout) = (Cleared(std::alloc::System), Layout::from_size_align(64 << 20, 8).unwrap());
+        // SAFETY: the block is freed as it was made, and every access is inside it.
+        unsafe {
+            let block = cleared.alloc_zeroed(layout);
+            let before = faults();
+            for at in (0..layout.size()).step_by(4096) {
+                assert_eq!(block.add(at).read_volatile(), 0);
+                block.add(at).write_volatile(1);
+            }
+            let asked = faults() - before;
+            cleared.dealloc(block, layout);
+            assert!(asked < 100, "{asked} page faults for a block that was cleared");
+        }
+    }
 
     /// The steps of a load, on any thread, ask one of the node's own arenas, no query's; each thread is back in its own arena after the
     /// step, one that panics too; and a small step stays where it is.
