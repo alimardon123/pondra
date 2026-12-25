@@ -13,11 +13,15 @@ dearest three lines of an order are what an application asks beside the rows the
    rows, as a view's is over a flush's (`fresh::run_in`), in a cache of its own on the lake's line: 512 texts and 32 MB at most.
 2. **It takes what its rows alone decide**: sums, counts, averages, least and greatest, DISTINCT, GROUP BY, HAVING, FILTER, CASE, casts, arithmetic and 24 functions named in the code. A function that isn't among them, a window, a subquery, a
    `*` beside a sum, a parameter outside the WHERE, and a session with settings or a time zone of its own are a plan's.
-3. **It looks only where few rows are to be expected** (`by_column::few`): a table of up to 1 million rows in files, of which the columns' sketches say that 1,000 or fewer hold the values asked for. A big table's sum is a plan's from the start, which shares it among the cores.
+3. **It looks only where few rows are to be expected** (`by_column::few`): a table of up to 1 million rows in files, of which the columns' sketches and the files' least and greatest values say that 1,000 or fewer hold the values asked for. A big table's sum is a plan's from the start, which shares it among the cores.
 4. **A look passes over more.** Each batch of newer rows is asked by every column of the key, not its first alone, whether it may hold a key found; and where the WHERE names the key's own columns alone (a bill's lines by the first part of their key), what hides a row is among the rows
    found, so no other is looked through. A shop's deliveries, which read the oldest bill of each district while bills come in, were looking through every line written since the last file.
 5. **A transaction's lookup by key takes the values sent with it as they are**, as one outside a transaction does: it was read from a text with the values written in.
-6. **What goes wrong is the plan's to say.** An error in the rest gives up the answer, and the whole statement is planned, so a refusal reads as it always did.
+6. **The rows may be of several tables joined by key** (`serve::joined`): an order's total by its products' prices, or how many products of the last twenty orders are low in stock. The ON of an inner join is asked as the WHERE is, so the tables are read in the order in which each one's key is known,
+   a table whose key the WHERE begins to name first. A joined table's key may be told by a value as well as by a column (`s.shop = 1 AND s.item = l.item`), and its rows checked by values. What else is asked of the rows joined (`l.sent > s.since`, an OR) stays the WHERE of the rest, which runs over
+   the joined rows as one table's; the columns two tables both have are called after theirs there.
+7. **Between two values, few rows are expected by the share of a file's range that they take** (`by_column::between`), a column's two ends together.
+8. **What goes wrong is the plan's to say.** An error in the rest gives up the answer, and the whole statement is planned, so a refusal reads as it always did.
 
 ## Consequences
 
