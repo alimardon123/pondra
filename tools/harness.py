@@ -11547,6 +11547,7 @@ def history():
         for f in range(6):  # (a bulk INSERT is a file of its own: something to deal out)
             q(f"INSERT INTO t SELECT value, 'v' || value FROM range({f * 10000}, {(f + 1) * 10000})")
         q("SELECT count(*) AS n FROM t -- h-http", headers={"x-pondra-session": "tab-0001"})
+        q("CREATE TABLE IF NOT EXISTS t (k BIGINT) -- h-ddl")
         with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pg:
             pg.execute("SELECT k FROM t WHERE k < 3 -- h-pg").fetchall()
         try:
@@ -11559,6 +11560,7 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        checks["a write's text, with the comment after it"] = [r["statement"] for r in until("h-ddl")] == ["CREATE TABLE IF NOT EXISTS t (k BIGINT) -- h-ddl"]
         # the columns each query named (step 12, Q4: who reads a column), as table.column; count(*) names none, a failed one none
         checks["a query's columns, as table.column: count(*) names none, a failed statement none"] = \
             [r.get("columns") for r in pgr] == [["t.k"]] and h.get("columns") == [] and [r.get("columns") for r in failed] == [None]
@@ -12202,6 +12204,19 @@ def found():
     checks["FROM-first with WHERE and ORDER BY; a comment before CREATE FUNCTION"] = \
         q("FROM orders WHERE region = 'eu' ORDER BY id") == [{"id": 1, "region": "eu", "amount": 99}, {"id": 4, "region": "eu", "amount": 40}] \
         and q("SELECT twice(21) AS n") == [{"n": 42}]
+    # A comment beside a statement changes no answer, though Pondra reads some by their text: over HTTP, and the Postgres port's two protocols.
+    both = lambda s: f'/* {{"app": "dbt"}} */ -- one\n{s} -- two'
+    q(both("CREATE TABLE beside (k BIGINT PRIMARY KEY, seen TIMESTAMP MERGE max, n BIGINT MERGE sum) TTL seen + INTERVAL '1 day'"))
+    asked = ["SHOW TABLES", "SHOW DATABASES", "SHOW EXTENSIONS", "SHOW measure_checks", "SHOW CREATE TABLE beside", "DESCRIBE beside", "SUMMARIZE beside",
+             "DO LANGUAGE sql $$ SELECT 1 AS one $$", "SELECT 1 AS one", "RETURN 7", "IF 1 > 0 -- yes\nTHEN SELECT 5 AS five; END IF"]
+    with psycopg.connect(f"host=127.0.0.1 port={pgport} dbname=pondra user=u", autocommit=True) as c:
+        def told(s, p): # (a DO has a tag and no rows, as in Postgres)
+            a = c.execute(s, prepare=p)
+            return a.statusmessage, a.description and a.fetchall()
+        other = [(s, how) for s in asked for how, ask in {"http": q, "postgres": lambda s: told(s, False), "postgres, prepared": lambda s: told(s, True)}.items()
+                 if ask(both(s)) != ask(s)]
+    checks[f"a comment before and after a statement of Pondra's own changes no answer at any door: {other or 'none does'}"] = \
+        not other and q(both("CHECKPOINT"))["checkpoint"] is True
     # An INSERT's rows FROM first, with or without its columns named, and a UNION's side: the rows, never a row of NULLs.
     q("CREATE TABLE ff (id BIGINT, region VARCHAR)")
     q("INSERT INTO ff FROM (SELECT 7 AS id, 'us' AS region)")
