@@ -233,7 +233,7 @@ CASES = [
     ("mysql", "SELECT CONCAT_WS(' ', name, CONCAT('<', email, '>')) AS contact, SUBSTRING_INDEX(email, '@', -1) AS domain, LPAD(id, 6, '0') AS code FROM customers"),
     ("mysql", "SELECT name FROM customers WHERE REGEXP_LIKE(name, '^[A-Z]') AND CHAR_LENGTH(name) > 5"),
     # mysql: tables and rows
-    ("mysql", "CREATE TABLE IF NOT EXISTS t_case_401 (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, order_id INT NOT NULL, note VARCHAR(255) DEFAULT NULL, flag TINYINT(1) DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY idx_order (order_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='test'", ("0A000", "a table's options go in WITH")),
+    ("mysql", "CREATE TABLE IF NOT EXISTS t_case_401 (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, order_id INT NOT NULL, note VARCHAR(255) DEFAULT NULL, flag TINYINT(1) DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY idx_order (order_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='test'", ("0A000", "set it in the UPDATE")),
     ("mysql", "CREATE TABLE t_case_402 (id INT PRIMARY KEY, customer_id INT, CONSTRAINT fk_cust FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE) ENGINE=InnoDB"),
     ("mysql", "CREATE TEMPORARY TABLE t_case_403 AS SELECT customer_id, COUNT(*) AS n FROM orders GROUP BY customer_id"),
     ("mysql", "INSERT INTO t_case_401 (order_id, note) VALUES (1, 'gift'), (2, NULL)"),
