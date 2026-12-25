@@ -1216,17 +1216,23 @@ pub struct Request {
     pub params: HashMap<String, Value>,
     pub views: HashMap<String, String>, // (a client's frames, by name: `FROM name` is the query)
     pub tables: Vec<(String, Vec<RecordBatch>)>,
+    /// `tables` lie in the memory of the program this node is in (`answer::Handed`), which may change or free it once it is answered:
+    /// a statement that may keep rows past its end reads a copy (`statement::ran_body`).
+    pub handed: bool,
 }
 
 impl Request {
     /// The body as it came: SQL; JSON (`{"sql": …, "params": {…}}`); or, with tables of its own,
     /// `application/vnd.pondra.request` (`request_body`: the JSON, whose `"tables"` name the Arrow IPC
     /// streams after it, in order). A body that can't be read is the caller's mistake (22P02), not the node's.
-    pub fn read(kind: &str, body: &[u8]) -> Result<Request> {
-        Self::parse(kind, body).map_err(|e| crate::codes::coded("22P02", format!("the request's body can't be read: {e:#}")))
+    pub fn read(kind: &str, body: &[u8]) -> Result<Request> { Self::read_with(kind, body, &[]) }
+
+    /// `read`, of a request whose JSON names tables that came beside it (`answer::Handed::tables`), not after it.
+    pub fn read_with(kind: &str, body: &[u8], handed: &[Vec<RecordBatch>]) -> Result<Request> {
+        Self::parse(kind, body, handed).map_err(|e| crate::codes::coded("22P02", format!("the request's body can't be read: {e:#}")))
     }
 
-    fn parse(kind: &str, body: &[u8]) -> Result<Request> {
+    fn parse(kind: &str, body: &[u8], handed: &[Vec<RecordBatch>]) -> Result<Request> {
         #[derive(Deserialize)]
         struct Head {
             sql: String,
@@ -1250,14 +1256,12 @@ impl Request {
             head.params.iter_mut().for_each(|(k, v)| if let Some(t) = sent.params.get(k) { keep_digits(v, t.get()) });
         }
         // (each name is one stream, in order: a name with no stream is a body that was cut short)
-        if head.tables.len() > streams.len() {
+        if head.tables.len() > streams.len() + handed.len() {
             return Err(anyhow::anyhow!("the request ends too soon"));
         }
-        let mut tables = vec![];
-        for (name, stream) in head.tables.into_iter().zip(streams) {
-            tables.push((name, crate::query::read_ipc(stream)?));
-        }
-        Ok(Request { sql: head.sql, params: head.params, views: head.views.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(), tables })
+        let rows = streams.into_iter().map(crate::answer::read_table).chain(handed.iter().map(|rows| Ok(rows.clone())));
+        let tables = head.tables.into_iter().zip(rows).map(|(name, rows)| Ok((name, rows?))).collect::<Result<_>>()?;
+        Ok(Request { sql: head.sql, params: head.params, views: head.views.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(), tables, handed: !handed.is_empty() })
     }
 }
 

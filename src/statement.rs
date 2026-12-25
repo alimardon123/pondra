@@ -215,8 +215,13 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // A script sent without a session is one of its own while it runs: its SET, PREPARE, BEGIN
     // and temporary tables last to its end.
     let own = (temp::current().is_none() && routines::split(&req.sql).len() > 1).then(|| temp::Owned::script(&app.lake, who.name())).flatten();
-    let tables = Arc::new(req.tables);
-    let script = crate::query::SENT.scope(tables, routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
+    // (rows in the memory of the program this node is in are read where they lie by a plain read alone. Anything else may keep
+    // some past its end, in a temporary table, a cursor, a transaction or a typed answer's later pages: it reads a copy)
+    let tables = match req.handed && (takes.names_types() || !reads_only(&req.sql)) {
+        true => req.tables.into_iter().map(|(name, rows)| Ok((name, rows.iter().map(crate::answer::owned).collect::<Result<_>>()?))).collect::<Result<_>>()?,
+        false => req.tables,
+    };
+    let script = crate::query::SENT.scope(Arc::new(tables), routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
     let out = match &own {
         Some(s) => temp::SESSION.scope(Some(s.named()), script).await,
         None => script.await,
@@ -1832,7 +1837,7 @@ pub(crate) async fn scoped<F: std::future::Future>(session: Option<crate::temp::
 
 /// One `/sql` request (its query, its headers, its body), for `role`, planned for `by`, the principal its door signed in, with every
 /// step a `/sql` takes around `statement::run` (the session, the owner's files, …): server.rs's `sql`, moved.
-pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth::Principal, headers: http::HeaderMap, body: Bytes) -> Said {
+pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth::Principal, headers: http::HeaderMap, body: Bytes, handed: Option<Arc<crate::answer::Handed>>) -> Said {
     let files = owner(&app.lake, &app.auth, &headers); // (the program that started this node: its files, and URLs no secret covers)
     let node = app.lake.node.clone(); // (its rest, run on after the answer is handed over, is still in flight: `panics::work`)
     let session = match crate::temp::of(&app.lake, &headers, &by.name) { // (its temporary tables: `temp.rs`)
@@ -1848,7 +1853,7 @@ pub async fn sql(app: App, p: SqlParams, role: crate::auth::Role, by: crate::aut
     let vars = crate::auth::lent_vars(&app.lake, crate::auth::Credential::of_headers(&headers).token()); // (Python code a run lent a connection to: the run's variables)
     // (the answer's memory is counted here until its body is sent: `query::collect`, `answer`; the statement boxed where
     // it is made: its future is big, and each scope it went into would move it, on the stack: CALL 16 deep overflowed it)
-    let go = crate::query::HELD.scope(Default::default(), scoped(named, vars.clone(), crate::ext::scope(files, crate::pg_catalog::speaking(postgres, Box::pin(sql_as(app, p, role, by, headers, body))))));
+    let go = crate::query::HELD.scope(Default::default(), scoped(named, vars.clone(), crate::ext::scope(files, crate::pg_catalog::speaking(postgres, Box::pin(sql_as(app, p, role, by, headers, body, handed))))));
     // (`guard` gave this request its principal and its apply flag, outside this handler: a request whose answer is
     // handed over runs on after it, and its history and audit still need who asked: the rest runs aside as its caller,
     // `auth::caller`)
@@ -1907,9 +1912,9 @@ pub(crate) async fn handed_then_failed(plan: Arc<dyn datafusion::physical_plan::
 }
 
 /// `sql`'s statement, as HTTP asks it: its text as its content type says (`routines::Request`), how it asks (`How`), and who.
-async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth::Principal, headers: http::HeaderMap, body: Bytes) -> anyhow::Result<Option<crate::answer::Answer>> {
+async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth::Principal, headers: http::HeaderMap, body: Bytes, handed: Option<Arc<crate::answer::Handed>>) -> anyhow::Result<Option<crate::answer::Answer>> {
     let kind = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let req = crate::routines::Request::read(kind, &body)?;
+    let req = routines::Request::read_with(kind, &body, handed.as_ref().map_or(&[], |h| &h.tables))?;
     // (a node that starts late claims its term before a statement that may write, or reads the whole lake: `leads_first`)
     if let Some(late) = app.lake.cat.late() {
         if leads_first(&req.sql) {
@@ -1922,7 +1927,11 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
     let who = Who { depth, ..Who::signed(by, role, owner(&app.lake, &app.auth, &headers)) };
     let trace = headers.get("traceparent").and_then(|v| v.to_str().ok());
     let how = How { job: p.job.as_deref(), spread: p.spread.as_deref(), after: p.after, stale: p.stale_ms.map(Duration::from_millis), read: None, placed: false, types: false, trace };
-    crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows }).await
+    let run = crate::statement::run(&app, req, how, who, Takes::Format { format: p.format.as_deref(), rows: p.rows });
+    match handed.and_then(|h| h.pieces) {
+        Some(piece) => crate::query::HANDED_AS.scope(piece, run).await,
+        None => run.await,
+    }
 }
 
 /// A read a door asks again and again (`/live`): its text in the session's language (as `run` reads it), its parameters

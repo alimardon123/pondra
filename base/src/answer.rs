@@ -103,7 +103,7 @@ pub fn piece_rows(b: &RecordBatch) -> Vec<RecordBatch> {
     if rows <= 1 {
         return vec![b.clone()];
     }
-    let per_row = (b.get_array_memory_size() / rows).max(1);
+    let per_row = (size(b) / rows).max(1);
     let step = (PIECE / per_row).max(1);
     (0..rows).step_by(step).map(|at| b.slice(at, step.min(rows - at))).collect()
 }
@@ -135,15 +135,19 @@ pub fn values_size(c: &ArrayRef) -> usize {
 
 /// Batches as the pieces a door sends them in: small ones next to each other as one, up to about `PIECE` (a plan's batches
 /// are 8,192 rows, so a narrow answer would otherwise be a message every 100 KB), and big ones cut (`piece_rows`).
-pub fn pieces(batches: impl IntoIterator<Item = RecordBatch>) -> Vec<RecordBatch> {
-    let (mut out, mut run, mut size) = (vec![], vec![], 0);
+pub fn pieces(batches: impl IntoIterator<Item = RecordBatch>) -> Vec<RecordBatch> { pieces_to(PIECE, batches) }
+
+/// `pieces`, small batches put together up to about `most` alone: where a piece isn't written but handed over (ADR-128), joining
+/// costs a copy, and a piece about 50 µs, so batches of half a megabyte or more go as they are.
+pub fn pieces_to(most: usize, batches: impl IntoIterator<Item = RecordBatch>) -> Vec<RecordBatch> {
+    let (mut out, mut run, mut held) = (vec![], vec![], 0);
     for b in batches {
-        let s = b.get_array_memory_size();
-        if size + s > PIECE {
+        let s = size(&b);
+        if held + s > most {
             out.extend(together(std::mem::take(&mut run)));
-            size = 0;
+            held = 0;
         }
-        size += s;
+        held += s;
         run.push(b);
     }
     out.extend(together(run));
@@ -1386,6 +1390,53 @@ pub fn ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     Ok(w.into_inner()?)
 }
 
+/// `b` in memory of its own, none of it shared with the arrays it came from.
+pub fn owned(b: &RecordBatch) -> Result<RecordBatch> {
+    let columns = b.columns().iter().map(|c| {
+        // (a dictionary's values and a view's strings are shared by the copy below: these go through Arrow's own stream)
+        if sent_type(c.data_type()) != *c.data_type() {
+            let alone = RecordBatch::try_from_iter([("c", c.clone())])?;
+            let back = read_ipc(&ipc(&[alone])?)?;
+            return Ok(back.first().expect("the batch written").column(0).clone());
+        }
+        let data = c.to_data();
+        let mut copy = datafusion::arrow::array::MutableArrayData::new(vec![&data], false, data.len());
+        copy.try_extend(0, 0, data.len())?;
+        Ok(datafusion::arrow::array::make_array(copy.freeze()))
+    });
+    let options = datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+    Ok(RecordBatch::try_new_with_options(b.schema(), columns.collect::<Result<Vec<_>>>()?, &options)?)
+}
+
+/// What a request from the program a node is in brings beside its bytes (`library::Opened::ask`, `capi/src/handed.rs`, ADR-128).
+#[derive(Default)]
+pub struct Handed {
+    /// The rows of each table its JSON names (`"tables"`), in order, in the program's own memory.
+    pub tables: Vec<Vec<RecordBatch>>,
+    /// Its Arrow answer's batches are handed back as this writes each, where the answer goes in pieces (`HANDED`); none: it is an
+    /// Arrow stream, as HTTP's.
+    pub pieces: Option<fn(RecordBatch) -> Result<bytes::Bytes>>,
+}
+
+/// The content type of an answer whose body's pieces are batches, each the addresses of an `ArrowArray` and its `ArrowSchema`
+/// (`handed::piece`). No request names it: it is given only to one that came with `Handed::pieces`.
+pub const HANDED: &str = "application/vnd.pondra.arrow-c";
+
+/// `rows`, or one batch of none where there is no batch: a table sent with no rows keeps `schema`'s columns.
+pub fn with_columns(mut rows: Vec<RecordBatch>, schema: SchemaRef) -> Vec<RecordBatch> {
+    if rows.is_empty() {
+        rows.push(RecordBatch::new_empty(schema));
+    }
+    rows
+}
+
+/// A table sent as an Arrow IPC stream, its columns kept when it has no rows (`with_columns`).
+pub fn read_table(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
+    let mut stream = datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
+    let rows = stream.by_ref().collect::<Result<Vec<_>, _>>()?;
+    Ok(with_columns(rows, stream.schema()))
+}
+
 /// An Arrow IPC stream's batches (none for no bytes).
 pub fn read_ipc(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
     if bytes.is_empty() {
@@ -2221,6 +2272,12 @@ mod tests {
         assert_eq!(concat_batches(&big.schema(), &cut).unwrap().num_rows(), 400_010);
         let apart = pieces([sample(10), sample(10).project(&[0]).unwrap()]);
         assert_eq!(apart.len(), 2, "batches of two schemas stay apart");
+        let handed = pieces_to(PIECE / 8, small.iter().cloned().chain([big.clone()]));
+        assert!(handed.len() > together.len() + cut.len() - 1 && handed.iter().all(|b| size(b) <= PIECE + PIECE / 8), "{} pieces", handed.len());
+        // (a batch read out of a bigger one is weighed by its own rows, not by the buffers it shares: a table asked for whole
+        // went in pieces of 200 rows)
+        let read = pieces((0..400_000).step_by(8_192).map(|at| big.slice(at, 8_192.min(400_000 - at))));
+        assert!(read.len() <= cut.len() + 1, "{} pieces, where the batch itself makes {}", read.len(), cut.len());
     }
 
     /// 12-22 hunt F1: a string view's slice size is its 16 bytes, whatever it points to: a shuffle's bucket of 8,192
@@ -2455,5 +2512,50 @@ mod tests {
         assert_eq!(s.column(0).data_type(), &storable_type(&original_type));
         assert_ne!(s.column(0).data_type(), &original_type);
         assert_eq!(cast(s.column(0), &original_type).unwrap().to_data(), b.column(0).to_data());
+    }
+
+    /// A copy names none of the memory it was made from, at any depth and in any layout (a dictionary's values, a view's strings),
+    /// and is the same batch: its types, NULLs and rows, a slice's too.
+    #[test]
+    fn a_copy_shares_no_memory_with_what_it_was_made_from() {
+        use datafusion::arrow::array::{Array, ArrayData, DictionaryArray, ListArray, StructArray};
+        use datafusion::arrow::datatypes::Int32Type;
+        fn starts(d: &ArrayData) -> Vec<usize> {
+            let own = d.buffers().iter().chain(d.nulls().map(|n| n.buffer())).filter(|b| !b.is_empty()).map(|b| b.as_ptr() as usize);
+            own.chain(d.child_data().iter().flat_map(starts)).collect()
+        }
+        let long = "a string too long to be in its view";
+        let words: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::from_iter([Some("p"), None, Some("q"), Some("p")]));
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([Some(vec![Some(1), None]), None, Some(vec![]), Some(vec![Some(4)])]);
+        let b = RecordBatch::try_from_iter([
+            ("n", Arc::new(Int64Array::from(vec![Some(1), None, Some(3), Some(4)])) as ArrayRef),
+            ("flag", Arc::new(BooleanArray::from(vec![Some(true), None, Some(false), Some(true)]))),
+            ("text", Arc::new(StringArray::from(vec![Some("a"), None, Some(long), Some("")]))),
+            ("view", Arc::new(StringViewArray::from(vec![Some("a"), None, Some(long), Some("")]))),
+            ("list", Arc::new(lists)),
+            ("row", Arc::new(StructArray::from(vec![(Arc::new(Field::new("word", words.data_type().clone(), true)), words.clone())]))),
+            ("word", words),
+        ])
+        .unwrap();
+        for b in [b.clone(), b.slice(1, 2), b.slice(4, 0), b.project(&[]).unwrap()] {
+            let copy = owned(&b).unwrap();
+            assert_eq!((copy.schema(), copy.num_rows()), (b.schema(), b.num_rows()));
+            for (one, other) in copy.columns().iter().zip(b.columns()) {
+                assert_eq!(one, other);
+                let theirs = starts(&other.to_data());
+                assert!(starts(&one.to_data()).iter().all(|at| !theirs.contains(at)), "{}", other.data_type());
+            }
+        }
+    }
+
+    /// A table sent with no rows is one of its columns, not of none.
+    #[test]
+    fn a_table_of_no_rows_keeps_its_columns() {
+        let b = RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)]).unwrap();
+        let mut none = vec![];
+        datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut none, &b.schema()).unwrap().finish().unwrap();
+        let read = read_table(&none).unwrap();
+        assert_eq!(read.iter().map(|b| (b.schema(), b.num_rows())).collect::<Vec<_>>(), [(b.schema(), 0)]);
+        assert_eq!(read_table(&ipc(&[b.clone()]).unwrap()).unwrap(), [b]);
     }
 }

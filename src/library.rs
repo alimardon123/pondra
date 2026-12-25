@@ -22,6 +22,7 @@ use futures::FutureExt;
 use tokio::sync::mpsc;
 
 pub use crate::node::State;
+pub use datafusion::arrow; // (a host's rows are this Arrow's: `capi/src/handed.rs`)
 
 /// A node in this process, kept by its supervisor across restarts until it is closed.
 pub struct Opened {
@@ -208,7 +209,8 @@ impl Opened {
     /// (invariants 21, 61). Its work runs on the library's runtime, never on the caller's thread (a host's
     /// thread may have a small stack, invariant 195, and no runtime). While the node starts, restarts or has
     /// failed, the answer is 503 57P03 with the reason, which clients ask again on.
-    pub fn ask(&self, method: &str, path: &str, headers: &[(String, String)], body: Vec<u8>) -> anyhow::Result<Asked> {
+    /// `handed`: what it brings beside its bytes (`answer::Handed`).
+    pub fn ask(&self, method: &str, path: &str, headers: &[(String, String)], body: Vec<u8>, handed: Option<crate::answer::Handed>) -> anyhow::Result<Asked> {
         let router = self.running.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|r| r.router.clone());
         let Some(router) = router else {
             let why = match self.state() {
@@ -219,7 +221,10 @@ impl Opened {
             let headers = vec![("x-pondra-sqlstate".into(), "57P03".into()), ("content-type".into(), "text/plain; charset=utf-8".into())];
             return Ok(futures::future::ready(Ok(Answer { status: 503, headers, body: Body::whole(why.into()) })).boxed());
         };
-        let req = crate::node::request(method, path, headers, body, self.owner.as_deref())?;
+        let mut req = crate::node::request(method, path, headers, body, self.owner.as_deref())?;
+        if let Some(handed) = handed {
+            req.extensions_mut().insert(std::sync::Arc::new(handed));
+        }
         let (head, headed) = futures::channel::oneshot::channel();
         let (pieces, body) = mpsc::channel(2);
         runtime().spawn(answer(router, req, head, pieces));

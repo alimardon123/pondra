@@ -1129,7 +1129,7 @@ mod tests {
                 if held {
                     h.insert(crate::statement::WAS_HELD, "1".parse().unwrap());
                 }
-                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, by.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, by.clone(), h, bytes::Bytes::from_static(sql.as_bytes()), None)
             };
             run("CREATE TABLE a (x BIGINT)", None, false).await.reply.map_err(|e| format!("{e:#}")).unwrap();
             let begun = run("BEGIN", Some("held-lost-1"), false).await;
