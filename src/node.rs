@@ -4467,6 +4467,47 @@ mod tests {
         .await
     }
 
+    /// Groups worked out again after a change of a few rows (`rerun::after_change`, `after_writes`) come from their rows as they
+    /// stream through the view's query: neither the groups' rows nor the changed table's are held, which may be most of a big
+    /// table (one changed row of 6 million took 0.8 s and held a seventh of them, every column).
+    #[tokio::test]
+    async fn a_changed_rows_groups_are_worked_out_from_a_stream_of_their_rows() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            for sql in [
+                "CREATE TABLE t (g BIGINT, v BIGINT, w VARCHAR)",
+                "INSERT INTO t SELECT n % 2, n, repeat(md5(n::VARCHAR), 4) FROM generate_series(1, 100000) s(n)",
+                "CREATE TABLE names (g BIGINT, who VARCHAR)",
+                "INSERT INTO names VALUES (0, 'even'), (1, 'odd')",
+                "CREATE MATERIALIZED VIEW sums AS SELECT g, sum(v) AS s, max(w) AS w, count(*) AS n FROM t GROUP BY g",
+                "CREATE MATERIALIZED VIEW joined AS SELECT who, sum(v) AS s, max(w) AS w, count(*) AS n FROM t JOIN names ON t.g = names.g GROUP BY who",
+            ] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let rows = async |sql: &str| {
+                let b = app.query(sql, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                datafusion::arrow::util::pretty::pretty_format_batches(&b).unwrap().to_string()
+            };
+            for sql in ["DELETE FROM t WHERE v = 77", "UPDATE t SET v = 5000000 WHERE v = 78", "UPDATE names SET who = 'uneven' WHERE g = 1"] {
+                let (done, held) = crate::query::peaked(&lake.rt.memory_pool, run_sql(&app, &node, sql)).await;
+                done.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                assert!(held < 4 << 20, "{sql}: {held} bytes held of a table of 14 MB");
+                assert_eq!(rows("SELECT g, s, w, n FROM sums ORDER BY g").await, rows("SELECT g, sum(v) AS s, max(w) AS w, count(*) AS n FROM t GROUP BY g ORDER BY g").await, "after {sql}");
+                let query = "SELECT who, sum(v) AS s, max(w) AS w, count(*) AS n FROM t JOIN names ON t.g = names.g GROUP BY who ORDER BY who";
+                assert_eq!(rows("SELECT who, s, w, n FROM joined ORDER BY who").await, rows(query).await, "after {sql}");
+            }
+            let view = lake.cat.get::<crate::views::View>(&crate::views::view_key("sums")).await.unwrap().unwrap();
+            let src = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            let old = app.query(&format!("SELECT *, {} FROM t WHERE v = 99", crate::text::ROW_ID), Some("0"), &node.scope).await.unwrap();
+            let now = crate::rerun::after_change(&lake, &view, &src, &old, &[], lake.visible(), &node.scope).await.unwrap();
+            assert_eq!(now.iter().map(|b| b.num_rows()).sum::<usize>(), 1, "the group's row, not its 50,000 rows");
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
     /// An append to a table a GROUP BY view inner-joins (or the kept side of an outer join) adds its rows' partial rows, as its
     /// source's appends do: no group is worked out again (`rules_of_change::appends_alone`). Views of sums and counts, of a
     /// max and min, of two joined tables, a rollup of the max view, and a LEFT JOIN each hold their query after every write
