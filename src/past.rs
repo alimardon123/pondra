@@ -101,7 +101,7 @@ pub async fn table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option<u
         return Err(unmade(t, v, ms));
     }
     let rows = rows_then(lake, ctx, &local, &meta, &kept, &at, upto, sys, scope).await?;
-    Ok((named, crate::query::named(ctx, rows.into_view(), &meta, false)?, attached))
+    Ok((named, crate::query::named(rows.into_view(), &meta, false)?, attached))
 }
 
 /// An own table's past (I9f, `CREATE TABLE … USING iceberg`): its format's, read from the metadata its entry names now, whose snapshots are its
@@ -133,7 +133,7 @@ async fn own_then(lake: &Lake, ctx: &SessionContext, t: &str, local: &str, meta:
         }
         Err(e) => return Err(e.context(format!("{t} AT (…)"))),
     };
-    crate::query::named(ctx, crate::query::table_view_once(lake, ctx, local, entry, None, scope).await?, meta, false)
+    crate::query::named(crate::query::table_view_once(lake, ctx, local, entry, None, scope).await?, meta, false)
 }
 
 /// `name` as a REPEATABLE READ transaction's snapshot, commit `n`, reads it once its files have rows of a commit after `n`

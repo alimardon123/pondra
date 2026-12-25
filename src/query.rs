@@ -1079,7 +1079,7 @@ fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
 /// names, through the projection: min/max pruning works as before.) A keyed table's `_deleted`
 /// is left out too, unless the query names it (`deleted`): reads leave deleted rows out anyway,
 /// so `SELECT *` shows the table's own columns.
-pub fn named(ctx: &SessionContext, provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
+pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
     let hide = !deleted && !meta.key.is_empty() && meta.columns().any(|(c, _)| c == "_deleted");
     // (a view that finishes its answers reads under its query's names already: `finish.rs`, and a
     // view's table is never renamed or dropped a column of)
@@ -1087,14 +1087,15 @@ pub fn named(ctx: &SessionContext, provider: Arc<dyn TableProvider>, meta: &Tabl
     if (!meta.mapped() && !hide && !meta.moved() && !relabeled) || meta.finish.is_some() {
         return Ok(Arc::new(Table(provider, None)));
     }
-    let df = ctx.read_table(provider)?;
+    // (planned by itself, not as a frame of a session: each holds a copy of the session's whole state, for every table a statement names)
+    let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(datafusion::logical_expr::UNNAMED_TABLE, datafusion::datasource::provider_as_source(provider), None)?.build()?;
     let shown = |c: &str| !meta.is_dropped(c) && !(hide && c == "_deleted");
     let sql_type = |c: &str| relabeled.then(|| meta.col(c)?.sql_type.as_deref()).flatten().and_then(|t| crate::answer::dtype(t).ok());
-    let df = crate::answer::renamed(df, |c| meta.name_of(c).to_string(), shown, sql_type)?;
-    let df = if meta.moved() { crate::answer::reordered(df, &meta.sql_order())? } else { df }; // (a column moved: SQL's order)
+    let plan = crate::answer::renamed(plan, |c| meta.name_of(c).to_string(), shown, sql_type)?;
+    let plan = if meta.moved() { crate::answer::reordered(plan, &meta.sql_order())? } else { plan }; // (a column moved: SQL's order)
     // (its key as SQL names it, which each row it reads has alone)
-    let key = (meta.merge.is_empty() && !meta.key.is_empty()).then(|| meta.key.iter().map(|k| df.schema().index_of_column_by_name(None, meta.name_of(k))).collect::<Option<Vec<_>>>()).flatten();
-    Ok(Arc::new(Table(df.into_view(), key)))
+    let key = (meta.merge.is_empty() && !meta.key.is_empty()).then(|| meta.key.iter().map(|k| plan.schema().index_of_column_by_name(None, meta.name_of(k))).collect::<Option<Vec<_>>>()).flatten();
+    Ok(Arc::new(Table(Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)), key)))
 }
 
 /// `name` as `scope` may read it (the session's: `session_for`): as it is for a token or a superuser; for a user
@@ -3093,7 +3094,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                 } else {
                     table_read(lake, &ctx, stored, &meta, true, upto, held, scope).await?
                 };
-                let mut t = named(&ctx, target_view, &meta, target_deleted)?;
+                let mut t = named(target_view, &meta, target_deleted)?;
                 if touched {
                     t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, true)?;
                 }
@@ -3115,7 +3116,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                     v => v?,
                 }
             };
-            let mut t = named(&ctx, view, &meta, deleted)?;
+            let mut t = named(view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
             }
@@ -3149,7 +3150,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         };
         let meta = if lineage { crate::scan::with_lineage(meta) } else { meta };
         let view = table_view_once(lake, &ctx, &name, meta.clone(), upto, scope).await?;
-        ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(&ctx, view, &meta, false)?)?; // (another engine's names for its columns)
+        ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(view, &meta, false)?)?; // (another engine's names for its columns)
     }
     let past_read = !past.is_empty();
     let feed_read = !feed.is_empty();
@@ -3212,7 +3213,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                     v => v?,
                 }
             };
-            let view = named(&ctx, view, &meta, deleted)?;
+            let view = named(view, &meta, deleted)?;
             let Some(view) = across(scope, &qualified, view, listing, &locked, &asked) else { continue };
             let (s, t) = split(name);
             if old && s == PUBLIC {
@@ -3309,14 +3310,14 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             system.register_table(name.into(), table)?;
         }
         let runs = match lake.cat.meta(&crate::store::table_key(crate::runs::TABLE)).await? {
-            Some(meta) => named(&ctx, table_view(lake, &ctx, crate::runs::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
+            Some(meta) => named(table_view(lake, &ctx, crate::runs::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
             None => crate::runs::no_runs()?,
         };
         system.register_table("runs".into(), crate::runs::visible(lake, &ctx, runs, scope).await?)?;
         if crate::audit::check(&text, scope)? {
             // (a superuser's only: `audit.rs`)
             let audit = match lake.cat.meta(&crate::store::table_key(crate::audit::TABLE)).await? {
-                Some(meta) => named(&ctx, table_view(lake, &ctx, crate::audit::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
+                Some(meta) => named(table_view(lake, &ctx, crate::audit::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?,
                 None => crate::audit::empty()?,
             };
             system.register_table("audit".into(), audit)?;
@@ -3327,7 +3328,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             // and the edges from what they read to what they wrote, with the catalog's and the measures': `lineage.rs`)
             let kept = lake.cat.meta(&crate::store::table_key(crate::history::TABLE)).await?;
             let history = match &kept {
-                Some(meta) => named(&ctx, table_view(lake, &ctx, crate::history::TABLE, meta, named_sys, upto, scope).await?, meta, false)?,
+                Some(meta) => named(table_view(lake, &ctx, crate::history::TABLE, meta, named_sys, upto, scope).await?, meta, false)?,
                 None => crate::history::empty()?,
             };
             let history = crate::history::visible(&ctx, history, scope);
@@ -3351,7 +3352,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         let mut monitored = None; // (the monitors' rows as this query reads them: `pondra.health` reads the key facts' counts)
         if metrics || anomalies {
             let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await? {
-                Some(meta) => Some(named(&ctx, table_view(lake, &ctx, crate::monitors::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?),
+                Some(meta) => Some(named(table_view(lake, &ctx, crate::monitors::TABLE, &meta, named_sys, upto, scope).await?, &meta, false)?),
                 None => None,
             };
             if metrics {

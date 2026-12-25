@@ -120,7 +120,7 @@ mod tests {
             ("SELECT c.name, o.id AS n FROM o LEFT JOIN c ON c.id = o.c WHERE o.shop = 1 ORDER BY n LIMIT 5 OFFSET 30", 35, 2),
             ("SELECT c.name, o.id FROM c RIGHT JOIN o ON c.id = o.c ORDER BY o.day DESC, o.id LIMIT 7", 7, 2),
             ("SELECT o.id, c.name, t.town FROM o LEFT JOIN c ON c.id = o.c LEFT JOIN t ON t.id = c.town ORDER BY o.day, o.id DESC LIMIT 9", 9, 3),
-            ("SELECT o.id, g.tag FROM o LEFT JOIN tag g ON g.c = o.c ORDER BY o.id DESC LIMIT 11", 11, 2), // (some meet several)
+            ("SELECT o.id FROM o LEFT JOIN tag g ON g.c = o.c ORDER BY o.id DESC LIMIT 11", 11, 2), // (some meet several)
             ("SELECT q.k, q.name FROM (SELECT o.id AS k, c.name FROM o LEFT JOIN c ON c.id = o.c AND c.town > 3) AS q ORDER BY q.k LIMIT 6", 6, 2),
             ("SELECT o.c, o.id FROM o LEFT JOIN c ON c.id = o.c ORDER BY o.c NULLS FIRST, o.id LIMIT 8", 8, 2),
             // (a key of the other side, one worked out, a join that drops rows, a side of no more rows, a long page)
