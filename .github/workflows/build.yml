@@ -247,8 +247,8 @@ jobs:
             check) echo "The release profile's program is built beside it too (\`release-size\`), held to the release line (and kept, on a train)." >> "$GITHUB_STEP_SUMMARY" ;;
             keep) echo "The release profile's program is measured too (\`release-size\`): this commit's train kept none, and the release line follows main." >> "$GITHUB_STEP_SUMMARY" ;;
           esac
-          # (linux-x64's are built from a profile of the same code at work, ADR-110: a release's, and a change's to how that
-          # is made, which tries it all)
+          # (built from a profile of the same code at work, ADR-110: a release's, and a change's to how that is made, which
+          # tries it all)
           profiled=$release
           if [ "$tuning" = true ]; then profiled=true; fi
           if [ "$profiled" = true ]; then echo "Every platform is built from a profile of the program at work (\`profile\`, about 45 minutes, before them)." >> "$GITHUB_STEP_SUMMARY"; fi
@@ -648,6 +648,11 @@ jobs:
         uses: ./.github/actions/crate-cache/save
         with:
           key: ${{ steps.crates.outputs.key }}
+      # (the profile told: a program it matched is a seventh smaller. One it didn't, its names from another compiler or flag,
+      # would ship as if built without it: a release says so, a change to the profile fails)
+      - name: The profile matched the program # (tools/size-budget.txt, a line a platform)
+        if: needs.plan.outputs.profiled == 'true' && needs.profile.result == 'success'
+        run: python tools/size_check.py --bin "$BIN" --platform ${{ matrix.platform }}-profiled || { echo "::warning::the profile matched little of ${{ matrix.platform }}'s program"; [ "${{ needs.plan.outputs.event }}" != pull_request ]; }
       - run: python tools/smoke.py "$BIN" # (on this OS: the shell, SQL, and memory read without /proc)
       # Signed before it is packaged, so every package holds the signed binary: with the certificates' secrets
       # (ADR-041 §8), a step that says so and does nothing until they are set (signed binaries come after 1.0)
@@ -688,7 +693,7 @@ jobs:
   # linux-x64's packages, tried as a user gets them, and its program held to its size and its start: beside the suites, which
   # need the build alone. (As steps of linux-x64's job they took 100 of its 776 s, and everything after it waited, 12-24.)
   tried:
-    needs: [plan, profile, linux]
+    needs: [plan, linux]
     if: ${{ !cancelled() && needs.linux.result == 'success' }}
     name: linux-x64's packages, tried
     runs-on: ubuntu-24.04
@@ -725,11 +730,6 @@ jobs:
         # profile's own budget, so a pull request that adds bytes fails itself, not main after it)
         run: |
           python tools/size_check.py --bin bin/pondra --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release --main main-size.json --out size.txt' || '' }}
-          # (and the profile told: a program it matched is a seventh smaller. One it didn't, its names from another compiler
-          # or flag, would ship as if built without it: a release says so, a change to the profile fails)
-          if [ "${{ needs.plan.outputs.profiled }}" = true ] && [ "${{ needs.profile.result }}" = success ]; then
-            python tools/size_check.py --bin bin/pondra --platform linux-x64-profiled || { echo "::warning::the profile matched little of the program"; [ "${{ needs.plan.outputs.event }}" != pull_request ]; }
-          fi
       - uses: actions/upload-artifact@v6 # (this build's size, for the runs after it once main is here: a car's, never a pull request's)
         if: ${{ !cancelled() && needs.plan.outputs.profile == 'release' && github.event_name != 'pull_request' }}
         with:
@@ -760,7 +760,7 @@ jobs:
 
   # The other platforms (`plan` says which when), with the same steps.
   build:
-    needs: plan
+    needs: [plan, profile]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.full == 'true' }}
     name: ${{ matrix.platform }}
     strategy:
