@@ -1734,7 +1734,7 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         made_from(lake, &name, "replace", &[]).await?;
     }
     crate::facts::measures_checked(lake, &sql).await?; // (a view with measures: its shape, and each join onto a key: ADR-065 §3)
-    let df = view_planned(lake, &sql, if external { "reading its files" } else { "the view's query" }, scope).await?;
+    let df = crate::star_names::made(view_planned(lake, &sql, if external { "reading its files" } else { "the view's query" }, scope)).await?;
     crate::friendly::planned_twice(df.schema().fields().iter().map(|f| f.name().as_str()))?; // (its columns: one of each name)
     let facts = crate::facts::settled(lake, &name, &sql, df.schema(), facts, replace).await?; // (its key facts: `facts.rs`)
     let (authored, unkept) = match text {

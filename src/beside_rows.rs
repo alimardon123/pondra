@@ -203,6 +203,17 @@ fn read(item: &SelectItem) -> Read {
     read
 }
 
+/// Is `e` an `unnest(x, recursive := true)`, as the front writes it (`friendly::expression`)?
+fn every_level(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) => every_level(e),
+        Expr::Function(Function { args: FunctionArguments::List(l), .. }) if makes_rows(e) => {
+            matches!(l.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(f)))] if called(f, "pondra_unnest_deep"))
+        }
+        _ => false,
+    }
+}
+
 fn makes_rows(e: &Expr) -> bool { matches!(e, Expr::Function(f) if called(f, "unnest")) }
 
 /// What `e` casts, where it is a cast.
@@ -247,6 +258,7 @@ fn parted(items: &[SelectItem], on: bool) -> Option<(Vec<SelectItem>, Vec<Select
                 }
                 continue;
             }
+            SelectItem::ExprWithAlias { expr, .. } if every_level(expr) => return None, // (a struct's fields, or a list's items)
             SelectItem::ExprWithAlias { expr, alias } if (read[i].rows || !named_as_a_column(expr, alias, &read)) && new(alias, &rest) => {
                 inner.push(item.clone());
                 outer.push(SelectItem::UnnamedExpr(Expr::Identifier(alias.clone())));
@@ -343,6 +355,7 @@ mod tests {
             "SELECT unnest(string_to_array(t, ',')) AS x, 1::INT, 'a'::TEXT FROM h",
             "SELECT upper(t) AS t, x::INT FROM h",
             "SELECT DISTINCT unnest(l), x AS x, h.t AS t FROM h ORDER BY x + 1",
+            "SELECT unnest(pondra_unnest_deep(s)) AS \"unnest(s, recursive := true)\", x::INT, * FROM h", // (its fields have no place beside the `*`)
             "SELECT (SELECT unnest(l) LIMIT 1), x::INT FROM h",
             // (a key that is no item, or behind an `unnest` with no name: refused as before)
             "SELECT DISTINCT ON (g) unnest(l) FROM h ORDER BY g",

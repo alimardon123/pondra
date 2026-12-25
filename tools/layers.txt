@@ -96,6 +96,7 @@ packed_rows catalog
 sketch catalog
 store catalog
 stamps catalog
+collations engine
 column_types catalog
 file_formats catalog
 frozen catalog
@@ -122,6 +123,7 @@ pushed engine
 sifted engine
 outer_rows engine
 mixed engine
+star_names engine
 steady engine
 audit engine
 auth engine
@@ -291,6 +293,7 @@ first_values engine
 windows_by_batch engine
 windows_whole engine
 moment_format engine
+decimal_text engine
 moment_text engine
 decimal_sums engine
 undecided engine
@@ -314,6 +317,7 @@ replace engine
 request_body engine
 rerun engine
 returning engine
+nested_rows engine
 reuse engine
 named_once engine
 routines engine
