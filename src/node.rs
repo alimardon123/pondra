@@ -2211,7 +2211,7 @@ mod tests {
                 let (app, sent) = (&app, &sent);
                 async move {
                     let (mut asked, mut held) = (0, 0);
-                    while sent.load(std::sync::atomic::Ordering::SeqCst) < 150 {
+                    while asked <= 20 || sent.load(std::sync::atomic::Ordering::SeqCst) < 150 {
                         if begin {
                             in_session(app, session, "BEGIN").await.unwrap();
                         }
