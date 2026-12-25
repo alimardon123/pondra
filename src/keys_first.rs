@@ -13,7 +13,8 @@
 //! planning, gives such a scan both ways of being read. Which one it is, is found as it begins (`Finds`): the build side is
 //! read by then, so the rows it has are known (`Counted`), with the key's distinct values the share of the scan's rows they
 //! stand for, and the pages of the scan's largest file say what is left to unpack of its columns when that share is kept
-//! (`TableFileFormat::left`). At up to `LEFT` of the work it is read by its keys first.
+//! (`TableFileFormat::worth`, which tries the keys on some rows too, for a few keys may have many). At up to `LEFT` of the work it is
+//! read by its keys first.
 //!
 //! Most scans begin once the build side is read, for a join asks its other side for nothing before. One that is read ahead
 //! (`EarlyProbes`) waits for it only where the build side reads next to nothing (`SOON`): it would have read a megabyte.
@@ -23,7 +24,7 @@
 //! what keeps that row from it. The plan's text is as it was (`shown`). A plan run again from the start, as a recursive
 //! query's step is each round, is read as it was.
 use crate::file_formats::TableFileFormat;
-use crate::optimize::{any_exec, any_value, rows};
+use crate::optimize::{any_exec, rows};
 use crate::shown::{Runs, ShownExec};
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
@@ -36,14 +37,15 @@ use datafusion::physical_expr::expressions::{CastExpr, Column, DynamicFilterPhys
 use datafusion::physical_expr::split_conjunction;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::async_func::AsyncFuncExec;
+use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, SendableRecordBatchStream};
 use futures::channel::oneshot;
-use futures::future::{FutureExt, Shared};
+use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::{StreamExt, TryStreamExt};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 
 /// The most that may be left of a read's work for finding its rows by their keys first to be quicker: at up to this it took
@@ -69,12 +71,11 @@ struct Asks {
 }
 
 /// A join a scan goes by.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Few {
     filter: Arc<DynamicFilterPhysicalExpr>,
     told: Told,
-    columns: Vec<String>, // its key's, in the scan's files
-    distinct: usize,      // the values the scan's rows have of it
+    distinct: usize, // the values the scan's rows have of its key
     soon: bool,
 }
 
@@ -85,23 +86,29 @@ struct Finds {
     first: Arc<dyn ExecutionPlan>,
     format: &'static dyn TableFileFormat,
     by: Vec<Few>,
-    found: tokio::sync::OnceCell<bool>, // (its partitions are read one way: they share the files)
+    /// Which of them, as it is being found. Its partitions are read one way, for they share the files; any of them takes the
+    /// finding further, for one that began it may never be asked again.
+    found: OnceLock<Shared<BoxFuture<'static, bool>>>,
 }
 
 impl Finds {
     /// Whether the rows to keep are few enough.
-    async fn few(&self, ctx: &TaskContext) -> bool {
-        let Some(scan) = self.scan.downcast_ref::<DataSourceExec>() else { return false };
-        for few in &self.by {
-            // (one that isn't read yet, and won't be soon, isn't waited for)
-            let told = if few.soon { Some(few.told.clone().await) } else { few.told.clone().now_or_never() };
-            let Some(Ok(keys)) = told.filter(|t| t.as_ref().is_ok_and(|&n| n > 0 && n.saturating_mul(APART) <= few.distinct)) else { continue };
-            crate::join_filters::complete(&few.filter).await; // (the join says its keys right after it has read them)
-            if self.format.left(scan, ctx, &few.columns, keys as f64 / few.distinct as f64).await.is_some_and(|left| left <= LEFT) {
-                return true;
+    fn few(&self, ctx: Arc<TaskContext>) -> BoxFuture<'static, bool> {
+        let (first, format, by) = (self.first.clone(), self.format, self.by.clone());
+        async move {
+            let Some(first) = first.downcast_ref::<DataSourceExec>() else { return false };
+            for few in by {
+                // (one that isn't read yet, and won't be soon, isn't waited for)
+                let told = if few.soon { Some(few.told.await) } else { few.told.now_or_never() };
+                let Some(Ok(keys)) = told.filter(|t| t.as_ref().is_ok_and(|&n| n > 0 && n.saturating_mul(APART) <= few.distinct)) else { continue };
+                crate::join_filters::complete(&few.filter).await; // (the join says its keys right after it has read them)
+                if format.worth(first, &ctx, keys as f64 / few.distinct as f64, LEFT).await {
+                    return true;
+                }
             }
+            false
         }
-        false
+        .boxed()
     }
 }
 
@@ -116,13 +123,13 @@ impl Runs for First {
     fn execute(&self, scan: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let finds = self.0.clone();
         let read = async move {
-            let few = *finds.found.get_or_init(|| finds.few(&ctx)).await;
+            let few = finds.found.get_or_init(|| finds.few(ctx.clone()).shared()).clone().await;
             (if few { &finds.first } else { &finds.scan }).execute(partition, ctx)
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(scan.schema(), futures::stream::once(read).try_flatten())))
     }
 
-    fn metrics(&self) -> Option<MetricsSet> { (if self.0.found.get() == Some(&true) { &self.0.first } else { &self.0.scan }).metrics() }
+    fn metrics(&self) -> Option<MetricsSet> { (if self.0.found.get().and_then(|f| f.peek()) == Some(&true) { &self.0.first } else { &self.0.scan }).metrics() }
 }
 
 /// A join's build side, its rows counted as the join reads them.
@@ -223,10 +230,12 @@ fn told(j: &HashJoinExec) -> Option<Arc<DynamicFilterPhysicalExpr>> {
     j.dynamic_expressions_produced().into_iter().find_map(|e| Arc::downcast(e as Arc<dyn std::any::Any + Send + Sync>).ok())
 }
 
-/// The rows `plan`'s own scans read, where all of them say.
+/// The rows `plan`'s own scans read, where all of them say and they tell what it takes: a pair of each two rows, or a call that is
+/// waited for, does not go by them.
 fn read(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     match &plan.children()[..] {
         [] => rows(plan),
+        _ if plan.is::<CrossJoinExec>() || plan.is::<NestedLoopJoinExec>() || plan.is::<AsyncFuncExec>() => None,
         inputs => inputs.iter().try_fold(0usize, |n, c| Some(n.saturating_add(read(c)?))),
     }
 }
@@ -250,20 +259,19 @@ fn finds(plan: &Arc<dyn ExecutionPlan>, joins: &mut [Asks]) -> Option<Finds> {
     for (keys, join) in told {
         let distinct = keys.children().into_iter().filter_map(|k| stats.column_statistics.get(column(k, schema)?)?.distinct_count.get_value().copied()).max();
         let Some(distinct) = distinct.filter(|&d| d >= APART) else { continue };
-        let mut columns = vec![];
-        any_value(keys, &mut |e| {
-            columns.extend(e.downcast_ref::<Column>().map(|c| c.name().to_string()));
-            false
-        });
-        let join = &mut joins[join];
-        join.used = true;
-        let soon = join.reads.is_some_and(|n| n.saturating_mul(SOON) <= all);
-        by.push(Few { filter: join.filter.clone(), told: join.told.clone(), columns, distinct, soon });
+        let soon = joins[join].reads.is_some_and(|n| n.saturating_mul(SOON) <= all);
+        by.push((join, distinct, soon));
     }
     if by.is_empty() {
         return None;
     }
     let (format, first) = crate::file_formats::all().find_map(|f| Some((f, f.filtering(scan)?)))?;
+    let by = by.into_iter().map(|(join, distinct, soon)| {
+        let join = &mut joins[join];
+        join.used = true;
+        Few { filter: join.filter.clone(), told: join.told.clone(), distinct, soon }
+    });
+    let by = by.collect();
     Some(Finds { scan: plan.clone(), first, format, by, found: Default::default() })
 }
 
@@ -282,4 +290,31 @@ fn column(key: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<usize> {
         _ => key,
     };
     key.downcast_ref::<Column>().map(|c| c.index())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::array::RecordBatch;
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_expr::expressions::lit;
+
+    /// A partition that began to find how the scan is read, and is asked for no more (`reuse` keeps such a one aside), holds up no other.
+    #[tokio::test]
+    async fn a_partition_left_waiting_holds_up_no_other() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let scan: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(&[vec![RecordBatch::new_empty(schema.clone())], vec![]], schema, None).unwrap();
+        let (tells, told) = oneshot::channel();
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)));
+        let by = vec![Few { filter: filter.clone(), told: told.shared(), distinct: 1 << 20, soon: true }];
+        let format = crate::file_formats::all().next().unwrap();
+        let first = First(Arc::new(Finds { scan: scan.clone(), first: scan.clone(), format, by, found: Default::default() }));
+        let mut left = first.execute(&scan, 0, Default::default()).unwrap();
+        assert!(left.next().now_or_never().is_none(), "it waits for the keys");
+        filter.mark_complete();
+        tells.send(5).unwrap();
+        let other = first.execute(&scan, 1, Default::default()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), other.collect::<Vec<_>>()).await.expect("held up by the one left waiting");
+    }
 }

@@ -34,7 +34,7 @@ impl TableFileFormat for TemplateFormat {
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> { PARQUET.select(file, rows) }
     fn take(&self) -> Option<&dyn Take> { PARQUET.take() }
     fn filtering(&self, scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { PARQUET.filtering(scan) }
-    fn left<'a>(&self, scan: &'a DataSourceExec, ctx: &'a TaskContext, by: &'a [String], kept: f64) -> BoxFuture<'a, Option<f64>> { PARQUET.left(scan, ctx, by, kept) }
+    fn worth<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, kept: f64, most: f64) -> BoxFuture<'a, bool> { PARQUET.worth(scan, ctx, kept, most) }
     fn applies(&self, filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool { PARQUET.applies(filter, schema) }
     fn blocks(&self) -> Option<&dyn Blocks> { PARQUET.blocks() }
     fn columns(&self) -> Option<&dyn Columns> { PARQUET.columns() }

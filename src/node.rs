@@ -15647,7 +15647,8 @@ mod tests {
     /// A join's few keys are looked up in the files of its other side before that side's other columns are unpacked
     /// (`keys_first`), and its answer is that of the same join by a key no scan is told (`k + 0`): of each kind of join, a text
     /// key, two keys, one of another width, NULLs and rows twice in the few, a table's log beside its files, a row deleted, a
-    /// condition that may fail on a row. With many keys, or no column but the key to unpack, the scan is read as it was.
+    /// condition that may fail on a row. With many keys, a key that has many of the rows, or no column but the key to unpack, the scan is
+    /// read as it was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_joins_few_keys_are_looked_up_in_the_files_first() {
         async {
@@ -15663,6 +15664,8 @@ mod tests {
                 "CREATE TABLE few (k INT, v VARCHAR, n BIGINT)".to_string(),
                 "INSERT INTO few VALUES (7919, 'v7919', 1), (7919, 'v7919', 2), (15838, 'v15838', 3), (300000, 'v300000', 4), (NULL, NULL, 5), (39595, 'v3', 6)".to_string(),
                 "CREATE TABLE many AS SELECT value AS k FROM range(0, 200000, 1000)".to_string(),
+                "CREATE TABLE uneven AS SELECT * REPLACE (CASE WHEN random() < 0.4 THEN 1 ELSE k END AS k) FROM wide".to_string(),
+                "CREATE TABLE much AS SELECT 1 AS k, 7 AS n".to_string(),
                 "CHECKPOINT".to_string(),
                 "DELETE FROM wide WHERE k = 15838 AND w LIKE '%a%'".to_string(),
                 "INSERT INTO wide VALUES (7919, 'v7919', '7', 'in the log')".to_string(),
@@ -15671,6 +15674,10 @@ mod tests {
                 run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             for (sql, first) in [
+                ("SELECT w.w, m.n FROM much m JOIN uneven w ON w.k = m.k", false),
+                ("SELECT w.w, f.n FROM few f JOIN uneven w ON w.k = f.k", true),
+                ("SELECT w.w FROM few f JOIN {t} w ON w.k = f.k WHERE w.u <> 'x' AND w.v <> 'x' AND w.w <> 'x'", true),
+                ("SELECT w.w FROM few f JOIN {t} w ON w.w = f.v WHERE w.k > 0 AND w.u <> 'x' AND w.v <> 'x'", false),
                 ("SELECT w.*, f.n FROM few f JOIN {t} w ON w.k = f.k", true),
                 ("SELECT w.*, f.n FROM few f LEFT JOIN {t} w ON w.k = f.k", true),
                 ("SELECT * FROM {t} w WHERE w.k IN (SELECT k FROM few)", true),

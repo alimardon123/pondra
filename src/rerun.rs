@@ -3840,7 +3840,7 @@ impl Touched {
     pub(crate) async fn first_by_key(&self, lake: &Lake, table: &TableMeta, keys: &[String]) -> Result<bool> {
         use crate::keys_first::{APART, LEFT};
         let rows: u64 = table.files.iter().map(|f| f.rows).sum();
-        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| (self.keys * APART) as u64 <= rows) else { return Ok(false) };
+        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| self.keys as u64 * APART as u64 <= rows) else { return Ok(false) };
         let here = (self.keys as u64 * largest.rows).div_ceil(rows.max(1)) as usize;
         let by: Vec<&str> = keys.iter().map(String::as_str).collect();
         Ok(crate::serve::share_of(lake, largest, &by, here).await?.is_some_and(|s| s <= LEFT))

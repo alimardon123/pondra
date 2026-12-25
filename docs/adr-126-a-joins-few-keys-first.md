@@ -23,14 +23,19 @@ query's time. ADR-109 tried the keys on every such scan, and was parked for the 
    build side, so how many rows that has is known, not guessed. Over the key's distinct values, which the catalog keeps, that is the share of the scan's
    rows that stay.
 2. **The files say what it saves.** The page index of the scan's largest file says how many pages each column is in. The share of the rows that stay says how many of
-   those pages hold one (`TableFileFormat::left`). The key is unpacked whole. Where what is left is at most 0.45 of the work, the scan is read by its keys
-   first; else as before. A scan that reads the key alone, or whose rows are narrow, is read as before.
-3. **It is the join's own filter.** No row the join would keep is left out, and the join still looks up each row it gets. So any type of key does, and two
+   those pages hold one (`TableFileFormat::worth`). The key is unpacked whole, and so are the columns of the scan's other conditions that are smaller, for
+   the reader takes those first. Where what is left is at most 0.45 of the work, the scan is read by its keys first; else as before. A scan that
+   reads the key alone, or whose rows are narrow, is read as before.
+3. **A few keys may have many rows** (one product with a third of the sales), and once a scan has begun there is no way back. So the filter is tried on
+   32,768 rows in the middle of that file first, which reads a page or a few of the key, about a millisecond. The larger of the two shares counts. Keys that
+   are many in other files alone are missed; those lie together, and rows that lie together cost no more to unpack than whole pages.
+4. **It is the join's own filter.** No row the join would keep is left out, and the join still looks up each row it gets. So any type of key does, and two
    keys do. A condition or a key that may fail on some row (a division, a cast of a text) keeps the scan as it was: a condition below the join may be what
    keeps that row from it.
-4. **Waiting is only for a build side that is read at once.** Most scans begin when the build side is in. One that a join reads ahead (its other side groups, sorts,
-   or is a table with a primary key) waits only where the build side reads less than 1/64 of the scan's rows: a megabyte of work ahead was all there was to lose.
-5. **A key a table holds once says so.** The files of one round of a table with a primary key hold each key once, so its scan tells as many
+5. **Waiting is only for a build side that is read at once.** Most scans begin when the build side is in. One that a join reads ahead (its other side groups, sorts,
+   or is a table with a primary key) waits only where the build side reads less than 1/64 of the scan's rows, and holds no join of each row with each and no
+   call that is waited for (`ai_complete`): with those its rows don't tell its time.
+6. **A key a table holds once says so.** The files of one round of a table with a primary key hold each key once, so its scan tells as many
    distinct values as rows. Their files keep no sketch of it.
 
 DataFusion's own wait for a join's keys (`wait_complete`) looks, and then listens. Keys that come between the two are never heard of: 451 of 20,000 tries with

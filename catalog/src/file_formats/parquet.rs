@@ -9,7 +9,7 @@ use datafusion::parquet::file::statistics::Statistics;
 use futures::TryStreamExt;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetRowSelection};
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::parquet::file::metadata::PageIndexPolicy;
@@ -22,6 +22,8 @@ use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::Arc;
 use anyhow::Result;
@@ -63,20 +65,8 @@ impl TableFileFormat for Parquet {
         let parquet = parquet.clone().with_pushdown_filters(true).with_reorder_filters(true);
         Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(parquet)).build()))
     }
-    fn left<'a>(&self, scan: &'a DataSourceExec, ctx: &'a TaskContext, by: &'a [String], kept: f64) -> BoxFuture<'a, Option<f64>> {
-        async move {
-            let (files, _) = scan.downcast_to_file_source::<ParquetSource>()?;
-            let largest = files.file_groups.iter().flat_map(|g| g.iter()).max_by_key(|f| f.object_meta.size)?;
-            let schema = files.file_source().table_schema().table_schema();
-            let read: Vec<&str> = match files.file_source().projection() {
-                Some(p) => p.column_indices().into_iter().map(|i| schema.field(i).name().as_str()).collect(),
-                None => schema.fields().iter().map(|f| f.name().as_str()).collect(),
-            };
-            let meta = paged(ctx, files, largest).await.ok()?; // (the read itself says what is wrong)
-            let by: Vec<&str> = by.iter().map(String::as_str).collect();
-            work_left(&meta, &by, Some(&read), kept)
-        }
-        .boxed()
+    fn worth<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, kept: f64, most: f64) -> BoxFuture<'a, bool> {
+        async move { worth(scan, ctx, kept, most).await.unwrap_or(false) }.boxed()
     }
     /// (DataFusion's reader takes a condition that reads a list when it asks something of a list or whether anything is NULL
     /// (`asks`), going by the table's schema. A file answers part of a condition first: with no column `extra`, `tags[1] > 5
@@ -210,6 +200,63 @@ fn work_left(meta: &ParquetMetaData, by: &[&str], read: Option<&[&str]>, kept: f
         all += cost;
     }
     (all > 0.0).then(|| some / all)
+}
+
+/// The rows of a file a filter is tried on. (A page or a few of its columns: a millisecond.)
+const TRIED: usize = 1 << 15;
+
+/// `Parquet::worth`. None: the file has no page index, or can't be read (the read itself says what is wrong).
+async fn worth(scan: &DataSourceExec, ctx: &Arc<TaskContext>, kept: f64, most: f64) -> Option<bool> {
+    let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
+    let largest = files.file_groups.iter().flat_map(|g| g.iter()).max_by_key(|f| f.object_meta.size)?;
+    let schema = parquet.table_schema().table_schema();
+    let names = |at: Vec<usize>| at.into_iter().map(|i| schema.field(i).name().as_str()).collect::<Vec<_>>();
+    let read = names(parquet.projection().map_or_else(|| (0..schema.fields().len()).collect(), |p| p.column_indices()));
+    let meta = paged(ctx, files, largest).await.ok()?;
+    // Its conditions are worked out one after another, those of the smallest columns first (`build_row_filter`): the columns of
+    // each that comes before the keys' are unpacked whole, as theirs are.
+    let filter = parquet.filter()?;
+    let conditions = split_conjunction(&filter).into_iter().map(|c| {
+        let columns = names(collect_columns(c).iter().map(|c| c.index()).collect());
+        let leaves = meta.file_metadata().schema_descr().columns().iter().enumerate().filter(|(_, l)| columns.contains(&l.path().parts()[0].as_str())).map(|(i, _)| i);
+        (leaves.flat_map(|i| meta.row_groups().iter().map(move |g| g.column(i).compressed_size())).sum::<i64>(), columns, c.is::<DynamicFilterPhysicalExpr>())
+    });
+    let conditions: Vec<_> = conditions.collect();
+    let keys = conditions.iter().filter(|(.., told)| *told).map(|(size, ..)| *size).max()?;
+    let by: Vec<&str> = conditions.into_iter().filter(|(size, ..)| *size <= keys).flat_map(|(_, columns, _)| columns).collect();
+    let left = |kept| Some(work_left(&meta, &by, Some(&read), kept)? <= most);
+    if !left(kept)? {
+        return Some(false);
+    }
+    let rows = meta.file_metadata().num_rows() as usize;
+    let share = keeps(files, parquet, ctx, largest.clone(), rows).await.ok()?;
+    left(kept.max(share))
+}
+
+/// The share of the rows that `parquet`'s filter keeps of `TRIED` in the middle of `file`, one of `files`, of `rows` rows. (A filter by few keys
+/// may still keep many: one product may have a third of the sales.)
+async fn keeps(files: &FileScanConfig, parquet: &ParquetSource, ctx: &Arc<TaskContext>, file: PartitionedFile, rows: usize) -> datafusion::error::Result<f64> {
+    let (from, n) = (rows.saturating_sub(TRIED) / 2, rows.min(TRIED));
+    // (a source of its own, for `parquet`'s clones count into its metrics)
+    let mut source = ParquetSource::new(parquet.table_schema().clone()).with_table_parquet_options(parquet.table_parquet_options().clone());
+    if let Some(p) = parquet.filter() {
+        source = source.with_predicate(p);
+    }
+    let only = RowSelection::from_consecutive_ranges(std::iter::once(from..from + n), rows);
+    let found = chosen(files.clone(), file, only).with_source(Arc::new(source)).with_projection_indices(Some(vec![]))?.build();
+    let mut found = DataSourceExec::from_data_source(found).execute(0, ctx.clone())?;
+    let mut kept = 0;
+    while let Some(b) = found.try_next().await? {
+        kept += b.num_rows();
+    }
+    Ok(kept as f64 / n.max(1) as f64)
+}
+
+/// `files` with the rows `only` of `file` alone.
+fn chosen(files: FileScanConfig, file: PartitionedFile, only: RowSelection) -> FileScanConfigBuilder {
+    let mut file = file.with_extension(ParquetRowSelection::new(only));
+    file.range = None;
+    FileScanConfigBuilder::from(files).with_file_groups(vec![FileGroup::new(vec![file])])
 }
 
 /// A scan's file `file`'s footer with its page index, in the cache once read (scans read it from there).
@@ -405,9 +452,7 @@ impl Take for Parquet {
         async move {
             let meta = paged(&ctx, &files, &file).await?; // (so only the rows' pages are read)
             let selection = RowSelection::from_consecutive_ranges(rows.iter().map(|r| *r..*r + 1), meta.file_metadata().num_rows() as usize);
-            let mut file = file.with_extension(ParquetRowSelection::new(selection));
-            file.range = None;
-            Ok(DataSourceExec::from_data_source(FileScanConfigBuilder::from(files).with_file_groups(vec![FileGroup::new(vec![file])]).build()) as Arc<dyn ExecutionPlan>)
+            Ok(DataSourceExec::from_data_source(chosen(files, file, selection).build()) as Arc<dyn ExecutionPlan>)
         }
         .boxed()
     }
