@@ -686,7 +686,7 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
 /// value (`AS $$ SELECT x * 2 $$`), or a scalar subquery (`AS $$ SELECT max(v) FROM t WHERE k =
 /// x $$`).
 pub(crate) fn scalar_body(body: &str) -> Result<Expr> {
-    let text = query_text(body);
+    let text = &*crate::folded::body(query_text(body));
     if !is_query(text) {
         return parse_expr(text);
     }
@@ -1256,7 +1256,7 @@ impl VisitorMut for Expander<'_> {
         if let TableFactor::Table { name, alias, args: None, .. } = t {
             let Some(sql) = self.views.get(&object(name)) else { return ControlFlow::Continue(()) };
             static NONE: std::sync::LazyLock<HashMap<String, String>> = std::sync::LazyLock::new(HashMap::new);
-            let mut q = match parse_query(sql) {
+            let mut q = match parse_query(&crate::folded::body(sql)) {
                 Ok(q) => q,
                 Err(e) => return ControlFlow::Break(e.context(format!("{name}"))),
             };
@@ -1283,7 +1283,7 @@ impl VisitorMut for Expander<'_> {
                 Err(e) => ControlFlow::Break(e),
             };
         }
-        let q = parse_query(query_text(&r.body)).and_then(|body| self.call(&found, r, &args.args, body)).and_then(|(q, _)| match &r.returns {
+        let q = parse_query(&crate::folded::body(query_text(&r.body))).and_then(|body| self.call(&found, r, &args.args, body)).and_then(|(q, _)| match &r.returns {
             // (RETURNS TABLE: its columns, by place, as their types)
             Some(ret) => {
                 let cols = columns_of(ret)?;
