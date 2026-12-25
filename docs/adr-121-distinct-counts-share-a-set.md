@@ -34,7 +34,8 @@ Three things that are easy to get wrong:
   DataFusion's set does, the order is lost with it, each value is a wait for memory, and four counts of 20 groups took a tenth longer than apart.) But
   then room for all of a run that is new must be there before it: else the front of the set is full while its back is empty, and each value that finds no
   place there looks for one through all of it. A run's first 1,024 values say how much of it is new, and the set grows once by that. (DataFusion's own set
-  has one group's order and not the room: a count of 10 million different values in one group, beside one of them under a FILTER, takes it 44 CPU seconds, this one 1.5.)
+  had one group's order and not the room: a count of 10 million different values in one group, beside one of them under a FILTER, took it 44 CPU seconds. Our copy
+  of its crate `datafusion-functions-aggregate-common` (ADR-099) makes the room the same way now, for the counts that don't share a set.)
 - **A state is bytes.** With many groups a state is moved between the steps a group at a time, and Arrow moves a run of bytes with the least work: a group's
   state is one LargeBinary, 12 bytes a value. Two lists, or one of structs, took a tenth to a fifth more of the whole query.
 - **The aggregate tells its whole text.** `reuse.rs` runs two subplans of one text once, and DataFusion's short text of an expression leaves out casts' types and
