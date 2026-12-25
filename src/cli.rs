@@ -488,7 +488,15 @@ fn mistyped(word: &str, c: &str) -> bool {
 
 async fn run() -> anyhow::Result<()> {
     crate::env::refuse_renamed()?; // (a setting's old name in the environment: said before anything reads one)
-    let matches = command().get_matches();
+    let matches = command().try_get_matches().unwrap_or_else(|e| {
+        // (a lake and a statement, as `duckdb file "SELECT 1"` takes them)
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let ([lake, statement], clap::error::ErrorKind::ArgumentConflict) = (&args[..], e.kind()) {
+            eprintln!("error: pondra {lake} opens the shell; one statement runs with\n\n  pondra sql --lake {lake} \"{statement}\"");
+            std::process::exit(2);
+        }
+        e.exit()
+    });
     let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.format(&mut command()).exit());
     let Some(cmd) = cli.cmd else {
         let given = cli.lake.is_some();
@@ -761,10 +769,10 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str)
     let job = url::form_urlencoded::byte_serialize(write::job().as_bytes()).collect::<String>();
     let answer = async {
         let res = node.ask("POST", &format!("/sql?format={format}&job={job}"), query.clone().into_bytes()).await?;
-        let (ok, heard, sqlstate) = (res.status().is_success(), shell::notices(res.headers()), res.headers().get("x-pondra-sqlstate").cloned());
+        let (ok, headers, sqlstate) = (res.status().is_success(), res.headers().clone(), res.headers().get("x-pondra-sqlstate").cloned());
         let position = res.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-        anyhow::Ok((ok, heard, sqlstate, position, body))
+        anyhow::Ok((ok, shell::notices(&headers, &body), sqlstate, position, body))
     }
     .await;
     let finished = node.finish().await; // (before anything prints: a guest that led waits for what it wrote to be durable)
