@@ -5970,7 +5970,7 @@ def scale():
         and sp_1 == [{"n": 10000000, "lo": "0000023f507999464aa2b78875b7e5d6", "hi": "fffffe98d0963d27015c198262d97221"}]
         and refused[0] != 200 and refused[1] == "53100" and "PONDRA_SPILL_GB" in refused[2] and "datafusion.runtime" not in refused[2]
         and after_refusal[0] == 200 and refused_rows in ([{"n": 0}], None))
-    room_rows = 1_000_000  # (the full-disk check below sorts these: a sort that spills within the room a freed tmpfs leaves)
+    room_rows = 1_600_000  # (the full-disk check below sorts these: more than a 0.25 GB node sorts in memory, 1.2 million, and a spill within the room a freed tmpfs leaves)
     reply(f"CREATE TABLE sp_room AS SELECT value AS id, md5(CAST(value AS VARCHAR)) AS k FROM generate_series(1, {room_rows})")
     for t in ("sp_2", "sp_src"):
         try:
@@ -5980,7 +5980,7 @@ def scale():
     capped.kill()
     # A node started on a full disk spills once room is freed, without a restart: a file fills a 256 MB tmpfs to within
     # 20 MB before the node starts (its cap at open is then 0), so the sort is refused; the file goes, and the same sort
-    # answers on the same node within 2 s (the query's session looks at the disk again: `store::spill_room`).
+    # answers on the same node within 3 s (the query's session looks at the disk again: `store::spill_room`).
     room = tmpfs(256)  # (None where this machine can't mount one: the check is skipped, with the reason printed)
     if room is None:
         print("(not checked: a node started on a full disk; this machine can't mount a 256 MB tmpfs)", file=sys.stderr)
@@ -5994,7 +5994,7 @@ def scale():
             os.remove(filler)
             t0 = time.time()
             full_again, full_tries = reply(sort_q), 1
-            while full_again[0] != 200 and time.time() - t0 < 2:  # (the disk is looked at again at most every 500 ms, as a query starts)
+            while full_again[0] != 200 and time.time() - t0 < 3:  # (the disk is looked at again at most every 500 ms, as a query starts)
                 sql(port, "DROP TABLE IF EXISTS sp_room_1")
                 time.sleep(0.1)
                 full_again, full_tries = reply(sort_q), full_tries + 1
@@ -6005,7 +6005,7 @@ def scale():
                                          "rows": full_rows, "files_after": full_left}
             checks["a node started on a full disk spills once room is freed, without a restart"] = (
                 full_refused[0] != 200 and full_refused[1] == "53100" and "PONDRA_SPILL_GB" in full_refused[2]
-                and full_again[0] == 200 and full_took < 2 and full_rows == [{"n": room_rows}] and full_left == 0)
+                and full_again[0] == 200 and full_took < 3 and full_rows == [{"n": room_rows}] and full_left == 0)
             sql(port, "DROP TABLE IF EXISTS sp_room_1")
             sql(port, "DROP TABLE IF EXISTS sp_room")
         finally:
@@ -16186,6 +16186,22 @@ def max_memory():
             twice = [f.result() for f in [ex.submit(as_, ann, SORT, timeout=60) for _ in range(2)]]
         info["sort_ann_twice"] = twice
         checks["ann runs the sort twice at once: both answer s 500000500000"] = twice == [[{"s": SUM}], [{"s": SUM}]]
+
+        # a nested loop join whose held side doesn't fit goes on from disk with the rows it gives in memory: a held row met in
+        # several parts of the other side was given once for each, and the side read twice said "partition not used yet"
+        as_(boss, "CREATE TABLE wide AS SELECT i, repeat('y', 150) || i AS t FROM generate_series(1, 150000) AS g(i)", timeout=60)
+        as_(boss, "GRANT SELECT ON wide TO ann, bob")
+        few = "(SELECT i / 25000 AS k FROM generate_series(1, 1000000) AS g(i) WHERE i % 25000 = 0) AS r"
+        on = "l.i % 1000 < r.k AND l.i % 7 <> r.k % 3"
+        made = "(SELECT i, repeat('y', 150) || i AS t FROM generate_series(1, 150000) AS g(i))"
+        nested = {f"{kind}{' of a series' if held is made else ''}": f"SELECT count(*) AS n, sum(length(l.t)) AS b FROM {held} AS l {rest}"
+                  for held in ("wide", made) for kind, rest in {
+                      "JOIN": f"JOIN {few} ON {on}", "LEFT JOIN": f"LEFT JOIN {few} ON {on}", "FULL JOIN": f"FULL JOIN {few} ON {on}",
+                      "EXISTS": f"WHERE EXISTS (SELECT 1 FROM {few} WHERE {on})", "NOT EXISTS": f"WHERE NOT EXISTS (SELECT 1 FROM {few} WHERE {on})",
+                      "OR EXISTS": f"WHERE l.i % 9 = 1 OR EXISTS (SELECT 1 FROM {few} WHERE {on})"}.items()}
+        info["nested loop joins, ann's and bob's"] = {k: (as_(ann, q, timeout=60), as_(bob, q, timeout=60)) for k, q in nested.items()}
+        checks["under 16 MB, a join by a condition with no equality gives ann the rows bob has without a cap: JOIN, LEFT, FULL, EXISTS, NOT EXISTS, OR EXISTS"] = \
+            all(a == b and isinstance(a, list) for a, b in info["nested loop joins, ann's and bob's"].values())
     except Exception as e:
         info["exceptions"].append(f"sort ann twice: {e}"[:300])
 

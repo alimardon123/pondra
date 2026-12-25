@@ -920,7 +920,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
     let chain = p.is_none_or(lends_node);
     let bucket = url.host_str().context("no bucket in the URL")?.to_string();
     let s3 = |endpoint: Option<String>| -> Result<Arc<dyn object_store::ObjectStore>> {
-        let mut b = if chain { AmazonS3Builder::from_env() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
+        let mut b = if chain { has_keys(url.as_str())?; AmazonS3Builder::from_env() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
         b = b.with_bucket_name(&bucket);
         if let Some(turns) = &turns {
             b = b.with_config(AmazonS3ConfigKey::Client(object_store::ClientConfigKey::PoolIdleTimeout), "15s").with_http_connector(turns.clone());
@@ -957,7 +957,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         "gs" | "gcs" if get("key_id").is_some() => s3(Some("https://storage.googleapis.com".into()))?, // (HMAC keys: GCS's S3 interface)
         "gs" | "gcs" => {
             use object_store::gcp::GoogleConfigKey as K;
-            let mut b = if chain { GoogleCloudStorageBuilder::from_env() } else { GoogleCloudStorageBuilder::new() }.with_bucket_name(&bucket);
+            let mut b = if chain { has_keys(url.as_str())?; GoogleCloudStorageBuilder::from_env() } else { GoogleCloudStorageBuilder::new() }.with_bucket_name(&bucket);
             match get("service_account_key") {
                 Some(k) => b = b.with_service_account_key(k),
                 None if !chain => b = b.with_skip_signature(true), // (a secret without a key: a public bucket)
@@ -975,7 +975,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         }
         "az" | "azure" | "abfs" | "abfss" => {
             use object_store::azure::AzureConfigKey as K;
-            let mut b = if chain { MicrosoftAzureBuilder::from_env() } else { MicrosoftAzureBuilder::new() }.with_url(url.as_str());
+            let mut b = if chain { has_keys(url.as_str())?; MicrosoftAzureBuilder::from_env() } else { MicrosoftAzureBuilder::new() }.with_url(url.as_str());
             let conn: BTreeMap<String, String> = get("connection_string").unwrap_or_default().split(';').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
             let endpoint = get("endpoint").or(conn.get("blobendpoint").cloned());
             endpoint.as_deref().map(reach).transpose()?;
@@ -1795,6 +1795,15 @@ fn made(name: &str, mut params: BTreeMap<String, String>) -> Result<Secret> {
 /// with no secret (`connect::bucket`).
 pub(crate) fn lends_node(params: &BTreeMap<String, String>) -> bool {
     params.get("provider").is_some_and(|p| p.eq_ignore_ascii_case("credential_chain"))
+}
+
+/// Refuses `at`, a cloud address about to be reached with the environment's keys, where there is no environment: on a page,
+/// where merely listing its variables (every `from_env` of object_store's does) panics in std and ends the module, with all
+/// the page holds. Asked before each `from_env` that a page's build has.
+pub(crate) fn has_keys(at: &str) -> Result<()> {
+    // (a build without doors: the page's)
+    ensure!(cfg!(feature = "doors"), crate::codes::coded("0A000", format!("{at}: a page has no cloud keys of its own: read a public file by its https:// address or through a connection to its bucket (CREATE CONNECTION), or ask a node for it")));
+    Ok(())
 }
 
 /// A database made by CLONE keeps only what signs in as itself, never the server's own cloud identity: its maker is its
