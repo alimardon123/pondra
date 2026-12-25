@@ -11475,6 +11475,40 @@ mod tests {
         .await
     }
 
+    /// A subquery that asks a table by its whole key is a plain join to it, wherever the table's rows lie: nothing is counted,
+    /// grouped or numbered, with a LIMIT 1 or not. By less than the key, or by what the key's column is turned into, it is counted.
+    #[tokio::test]
+    async fn a_subquery_by_a_key_is_a_plain_join() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| async { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            for sql in ["CREATE TABLE k (a INT, b TEXT, v INT, PRIMARY KEY (a, b))", "CREATE TABLE o (id INT, a BIGINT, b TEXT)", "INSERT INTO k VALUES (1, 'x', 5), (2, 'y', 6)", "INSERT INTO o VALUES (1, 1, 'x'), (2, 1, 'y')", "CHECKPOINT"] {
+                run(sql.into()).await;
+            }
+            let by = [
+                ("k.a = o.a AND k.b = o.b", true),
+                ("o.b = k.b AND k.v > 1 AND 2 = k.a", true),
+                ("k.b = o.b AND k.a = o.a ORDER BY k.v LIMIT 1", true),
+                ("k.a = o.a", false),
+                ("k.a::text = '1' AND k.b = o.b", false),
+                ("k.a = 1.0::float8 AND k.b = o.b", false),
+            ];
+            let through = [
+                ("k n JOIN k ON k.a = n.v AND k.b = n.b WHERE n.a = o.a AND n.b = o.b", true),
+                ("k LEFT JOIN k n ON n.a = k.v AND n.b = k.b WHERE k.a = o.a AND k.b = 'x'", true),
+                ("k LEFT JOIN k n ON k.a = o.a AND k.b = 'x'", false),
+                ("k n JOIN k ON k.a = n.v WHERE n.a = o.a AND n.b = o.b", false),
+            ];
+            for (from, joined) in by.map(|(by, joined)| (format!("k WHERE {by}"), joined)).into_iter().chain(through.map(|(from, joined)| (from.to_string(), joined))) {
+                let plan = run(format!("EXPLAIN SELECT o.id, (SELECT k.v FROM {from}) AS v FROM o")).await;
+                assert_eq!(!["pondra_one_row", "AggregateExec", "WindowAgg"].iter().any(|step| plan.contains(step)), joined, "{from}\n{plan}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// Each statement that reads tables and writes one says in its record the version it read (`pondra.history`, `pondra.lineage`):
     /// a commit there when it began or since, so `t AT (VERSION => n)` shows what it read.
     #[tokio::test]
