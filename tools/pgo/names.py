@@ -36,11 +36,15 @@ def main():
     for target in targets:
         there = ids(target)
         new = {id: there[crate] for crate, id in here.items() if crate in there}
+        said = lambda names: re.sub(b"|".join(new), lambda m: new[m[0]], names)
         out = os.path.join(os.path.dirname(counted), f"{target}.profdata")
         with tempfile.NamedTemporaryFile() as named:  # (a file: from a pipe the tool reads nothing, and doesn't say so)
-            named.write(re.sub(b"|".join(new), lambda m: new[m[0]], text))
+            named.write(said(text))
             named.flush()
             subprocess.run([*merge, named.name, "-o", out], check=True)
+        if os.path.exists(f"{counted}.start"):  # (the functions a start runs, train.py's: tools/startup_layout.rs)
+            with open(f"{counted}.start", "rb") as start, open(f"{out}.start", "wb") as of:
+                of.write(said(start.read()))
         print(f"{out}: {len(new)} of the standard library's {len(here)} crates by {target}'s names")
 
 

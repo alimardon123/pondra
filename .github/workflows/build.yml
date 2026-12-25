@@ -594,9 +594,8 @@ jobs:
           # kernel with bigger pages: arm64 kernels use 4, 16 or 64 KB (a Raspberry Pi 5, some RHEL),
           # so arm64's is built for 64 KB pages, which runs on all three)
           AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE: "16"
-          # (only builds that ship pay for the startup layout, about 45 s more a link: tools/startup_layout.rs.
-          # linux-x64's alone so far: zig's lld has linked it with the script, and arm64's hasn't been tried)
-          PONDRA_STARTUP_LAYOUT: ${{ (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true') && matrix.platform == 'linux-x64' && '1' || '' }}
+          # (only builds that ship pay for the startup layout, about 45 s more a link: tools/startup_layout.rs)
+          PONDRA_STARTUP_LAYOUT: ${{ (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true') && startsWith(matrix.platform, 'linux') && '1' || '' }}
           CARGO_PROFILE_DIST_LTO: ${{ needs.plan.outputs.lto }} # (fat for a release's packages, else thin: the plan's `lto`)
           # (the release build's root crate with rustc's parallel front end, through the crate cache's wrapper: 15.8 -> 13.9
           # min on 4 cores and the same program byte for byte, 12-19, tools/rustc_cache.sh. Not the dist builds, which ship:
