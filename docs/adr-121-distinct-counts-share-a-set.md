@@ -28,11 +28,13 @@ What stays as it was, and why:
 
 Three things that are easy to get wrong:
 
-- **One seed for all sets, and room made first.** A final aggregate gets a partial one's values in the order of that set's slots, which is the order of
-  their hashes. With one seed for both that is the order of its own slots too, so it fills them front to back, a quarter faster than in a scattered order. But
+- **One order for all sets, and room made first.** A final aggregate gets a partial one's values a group at a time, in the order of that set's slots, which is
+  the order of their hashes. All sets have one seed, and a group's number is only added to its value's hash, so that is the order of its own slots too, from
+  another place round the table: it fills them front to back. (The two steps number a group each in its own way. With the number mixed into the hash, as
+  DataFusion's set does, the order is lost with it, each value is a wait for memory, and four counts of 20 groups took a tenth longer than apart.) But
   then room for all of a run that is new must be there before it: else the front of the set is full while its back is empty, and each value that finds no
   place there looks for one through all of it. A run's first 1,024 values say how much of it is new, and the set grows once by that. (DataFusion's own set
-  has the order and not the room: a count of 10 million different values in one group, beside one of them under a FILTER, takes it 44 CPU seconds, this one 1.5.)
+  has one group's order and not the room: a count of 10 million different values in one group, beside one of them under a FILTER, takes it 44 CPU seconds, this one 1.5.)
 - **A state is bytes.** With many groups a state is moved between the steps a group at a time, and Arrow moves a run of bytes with the least work: a group's
   state is one LargeBinary, 12 bytes a value. Two lists, or one of structs, took a tenth to a fifth more of the whole query.
 - **The aggregate tells its whole text.** `reuse.rs` runs two subplans of one text once, and DataFusion's short text of an expression leaves out casts' types and

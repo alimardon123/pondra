@@ -37,7 +37,7 @@ const SET: &str = "__one_set_";
 const LEAST: usize = 4;
 /// The most FILTERs a set holds: a row's bits are one u32.
 const MAX_FILTERS: usize = 32;
-/// The golden ratio's odd constant: it spreads each group's bits over the hash.
+/// The golden ratio's odd constant: how far apart a value of two neighbouring groups lies.
 const GROUP_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 /// What a value is mixed with, so that 0 hashes too. One for all sets, as DataFusion's own have: a final step's set takes a
 /// partial step's values in the order of its own slots, front to back (`Counts::merge_batch`).
@@ -146,8 +146,10 @@ impl<T: Tag> Slot<T> {
     }
 }
 
-/// The hash of a group's value.
-fn hash(value: i64, group: u64) -> u64 { fold(value as u64 ^ SEED, (group.wrapping_mul(GROUP_MUL) ^ SEED.rotate_left(32)) | 1) }
+/// The hash of a group's value: the value's own, moved on by the group. Two steps number a group each in its own way, and so its
+/// values, in order in the one's set, are in order in the other's too, from another place round the table. (Mixed in with the
+/// value, a group's number scattered them: each was a wait for memory, and 20 groups' counts took a tenth longer than apart.)
+fn hash(value: i64, group: u64) -> u64 { fold(value as u64 ^ SEED, SEED.rotate_left(32) | 1).wrapping_add(group.wrapping_mul(GROUP_MUL)) }
 
 /// The set of (group, value) pairs. A hashbrown table, as the set of one plain distinct count is: a table of our own that looks
 /// at a slot at a time took over twice as long for a new value, since each look waits for the memory the one before it asked for.
@@ -946,6 +948,25 @@ mod tests {
         // (a third of the time, and without the room made first three times it)
         assert!(own < mixed, "{own:?} in the set's own order, {mixed:?} in another");
         Ok(())
+    }
+
+    /// A group's values lie in one order in every set, whatever number it has there, and the values of few groups and of many
+    /// spread over a set as evenly as chance would.
+    #[test]
+    fn a_groups_number_only_moves_its_values_on() {
+        let place = |v: i64, g: u64, slots: u64| hash(v, g) & (slots - 1);
+        let mut vs: Vec<i64> = (0..10_000).collect();
+        vs.sort_unstable_by_key(|&v| place(v, 3, 1 << 20));
+        for g in [0, 4, 19, 99_999, u64::from(u32::MAX)] {
+            let back = vs.windows(2).filter(|w| place(w[0], g, 1 << 20) > place(w[1], g, 1 << 20)).count();
+            assert!(back <= 1, "group {g}'s values go back {back} times");
+        }
+        for (groups, step) in [(1, 1), (20, 1), (316, 1), (5_000, 1), (100_000, 1), (20, 1 << 20), (5_000, 1 << 20)] {
+            let mut held = vec![0; 1 << 13]; // (100,000 values in 131,072 slots, by the 16 a look takes: 12 each)
+            (0..100_000 / groups).flat_map(|v| (0..groups as u64).map(move |g| (v * step, g))).for_each(|(v, g)| held[(place(v, g, 1 << 17) >> 4) as usize] += 1);
+            let most = held.iter().max().copied().unwrap_or(0);
+            assert!(most < 40, "{most} values in 16 slots, of {groups} groups");
+        }
     }
 
     /// A session with the rule, or without it (as eager.rs's tests make theirs), over 4 partitions.
