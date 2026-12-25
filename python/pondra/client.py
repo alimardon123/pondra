@@ -407,7 +407,10 @@ class Pondra:
                     raise error from None
                 cut = False  # (it answered, so it isn't cut off)
             except OSError as e:  # (a URLError is one: a connection that failed, or a read that did)
-                unrun = isinstance(getattr(e, "reason", e), ConnectionRefusedError)  # (nobody there: it ran nothing)
+                why = getattr(e, "reason", e)
+                unrun = isinstance(why, ConnectionRefusedError)  # (nobody there: it ran nothing)
+                if isinstance(why, OSError) and why.errno and why.filename is None:
+                    why.filename = url  # (so it names the address: "[Errno 111] Connection refused: 'http://…'")
                 if not (unrun or again) or not self._reached and len(self.urls) == 1:
                     raise  # (a node never reached is a wrong address or one not started: said at once)
                 error, cut = e, not unrun

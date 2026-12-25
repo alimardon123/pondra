@@ -323,8 +323,8 @@ export class Pondra {
       } catch (e) {
         if (e === error) throw e;
         const unrun = e.cause?.code === "ECONNREFUSED"; // (nobody there: it ran nothing)
-        if (!(unrun || again) || (!this.reached && this.urls.length === 1)) throw e; // (a node never reached: a wrong address, or not started)
-        error = e;
+        error = new Error(`${url} doesn't answer: ${e.cause?.message || e.cause?.code || e.message}`, { cause: e.cause ?? e }); // (fetch's own words name no address)
+        if (!(unrun || again) || (!this.reached && this.urls.length === 1)) throw error; // (a node never reached: a wrong address, or not started)
         cut = !unrun;
       }
       if (held) { // (the session's node: its transaction, temporary tables, settings and variables may have gone with it)
