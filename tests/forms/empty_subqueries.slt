@@ -1,0 +1,412 @@
+# A subquery written as a value is NULL where it gives no row, though its column never is one itself: 1, coalesce(v, 0), a
+# NOT NULL column. It was taken for as sure as its column: IS NULL of it kept no row, and its NULL was refused (23502).
+# Each answer is Postgres 16's.
+statement ok
+CREATE TABLE es_t (id INT NOT NULL, v INT, name TEXT)
+
+statement ok
+CREATE TABLE es_o (id INT, t INT)
+
+statement ok
+INSERT INTO es_t VALUES (1, 10, 'a'), (2, NULL, 'b'), (3, 30, 'c')
+
+statement ok
+INSERT INTO es_o VALUES (1, 1), (2, 2), (3, 9), (4, NULL)
+
+query IIBI
+SELECT o.id, (SELECT 1 FROM es_t WHERE id = 9) AS v, (SELECT 1 FROM es_t WHERE id = 9) IS NULL AS n, coalesce((SELECT 1 FROM es_t WHERE id = 9), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 NULL true -5
+2 NULL true -5
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT 1 FROM es_t WHERE id = 9) IS NULL ORDER BY o.id
+----
+1
+2
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT 1 FROM es_t WHERE id = 9), 3) = 3 ORDER BY o.id
+----
+1
+2
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT coalesce(v, 0) FROM es_t WHERE id = 9 LIMIT 1) AS v, (SELECT coalesce(v, 0) FROM es_t WHERE id = 9 LIMIT 1) IS NULL AS n, coalesce((SELECT coalesce(v, 0) FROM es_t WHERE id = 9 LIMIT 1), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 NULL true -5
+2 NULL true -5
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT coalesce(v, 0) FROM es_t WHERE id = 9 LIMIT 1) IS NULL ORDER BY o.id
+----
+1
+2
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT coalesce(v, 0) FROM es_t WHERE id = 9 LIMIT 1), 3) = 3 ORDER BY o.id
+----
+1
+2
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT id FROM es_t WHERE id = 9) AS v, (SELECT id FROM es_t WHERE id = 9) IS NULL AS n, coalesce((SELECT id FROM es_t WHERE id = 9), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 NULL true -5
+2 NULL true -5
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT id FROM es_t WHERE id = 9) IS NULL ORDER BY o.id
+----
+1
+2
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT id FROM es_t WHERE id = 9), 3) = 3 ORDER BY o.id
+----
+1
+2
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT count(*) FROM es_t HAVING count(*) > 5) AS v, (SELECT count(*) FROM es_t HAVING count(*) > 5) IS NULL AS n, coalesce((SELECT count(*) FROM es_t HAVING count(*) > 5), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 NULL true -5
+2 NULL true -5
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT count(*) FROM es_t HAVING count(*) > 5) IS NULL ORDER BY o.id
+----
+1
+2
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT count(*) FROM es_t HAVING count(*) > 5), 3) = 3 ORDER BY o.id
+----
+1
+2
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT count(*) FROM es_t WHERE id > 1 GROUP BY name HAVING name = 'z') AS v, (SELECT count(*) FROM es_t WHERE id > 1 GROUP BY name HAVING name = 'z') IS NULL AS n, coalesce((SELECT count(*) FROM es_t WHERE id > 1 GROUP BY name HAVING name = 'z'), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 NULL true -5
+2 NULL true -5
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT count(*) FROM es_t WHERE id > 1 GROUP BY name HAVING name = 'z') IS NULL ORDER BY o.id
+----
+1
+2
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT count(*) FROM es_t WHERE id > 1 GROUP BY name HAVING name = 'z'), 3) = 3 ORDER BY o.id
+----
+1
+2
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT 1 FROM es_t t WHERE t.id = o.t) AS v, (SELECT 1 FROM es_t t WHERE t.id = o.t) IS NULL AS n, coalesce((SELECT 1 FROM es_t t WHERE t.id = o.t), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 1 false 1
+2 1 false 1
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT 1 FROM es_t t WHERE t.id = o.t) IS NULL ORDER BY o.id
+----
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT 1 FROM es_t t WHERE t.id = o.t), 3) = 3 ORDER BY o.id
+----
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT count(*) FROM es_t t WHERE t.id = o.t HAVING count(*) > 0) AS v, (SELECT count(*) FROM es_t t WHERE t.id = o.t HAVING count(*) > 0) IS NULL AS n, coalesce((SELECT count(*) FROM es_t t WHERE t.id = o.t HAVING count(*) > 0), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 1 false 1
+2 1 false 1
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT count(*) FROM es_t t WHERE t.id = o.t HAVING count(*) > 0) IS NULL ORDER BY o.id
+----
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT count(*) FROM es_t t WHERE t.id = o.t HAVING count(*) > 0), 3) = 3 ORDER BY o.id
+----
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT id FROM (SELECT id FROM es_t UNION ALL SELECT 5) u WHERE u.id = o.t) AS v, (SELECT id FROM (SELECT id FROM es_t UNION ALL SELECT 5) u WHERE u.id = o.t) IS NULL AS n, coalesce((SELECT id FROM (SELECT id FROM es_t UNION ALL SELECT 5) u WHERE u.id = o.t), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 1 false 1
+2 2 false 2
+3 NULL true -5
+4 NULL true -5
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT id FROM (SELECT id FROM es_t UNION ALL SELECT 5) u WHERE u.id = o.t) IS NULL ORDER BY o.id
+----
+3
+4
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT id FROM (SELECT id FROM es_t UNION ALL SELECT 5) u WHERE u.id = o.t), 3) = 3 ORDER BY o.id
+----
+3
+4
+
+query IIBI
+SELECT o.id, (SELECT count(*) FROM es_t WHERE id = 9) AS v, (SELECT count(*) FROM es_t WHERE id = 9) IS NULL AS n, coalesce((SELECT count(*) FROM es_t WHERE id = 9), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 0 false 0
+2 0 false 0
+3 0 false 0
+4 0 false 0
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT count(*) FROM es_t WHERE id = 9) IS NULL ORDER BY o.id
+----
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT count(*) FROM es_t WHERE id = 9), 3) = 3 ORDER BY o.id
+----
+
+query IIBI
+SELECT o.id, (SELECT 7) AS v, (SELECT 7) IS NULL AS n, coalesce((SELECT 7), -5) AS c FROM es_o o ORDER BY o.id
+----
+1 7 false 7
+2 7 false 7
+3 7 false 7
+4 7 false 7
+
+query I
+SELECT o.id FROM es_o o WHERE (SELECT 7) IS NULL ORDER BY o.id
+----
+
+query I
+SELECT o.id FROM es_o o WHERE coalesce((SELECT 7), 3) = 3 ORDER BY o.id
+----
+
+query I
+SELECT (SELECT 1 FROM es_t WHERE id = 9)
+----
+NULL
+
+query I
+SELECT (SELECT 1 FROM es_t WHERE id = 9) + 1
+----
+NULL
+
+query I
+SELECT CASE WHEN (SELECT 1 FROM es_t WHERE id = 9) IS NULL THEN 5 ELSE 6 END
+----
+5
+
+query I
+SELECT count(*) FROM es_o WHERE id > (SELECT 1 FROM es_t WHERE id = 9)
+----
+0
+
+query I
+SELECT count((SELECT 1 FROM es_t WHERE id = 9)) FROM es_o
+----
+0
+
+query II
+SELECT coalesce((SELECT id FROM es_t WHERE id = 9), 0) AS k, count(*) FROM es_o GROUP BY 1
+----
+0 4
+
+# In every place that takes a value
+query I
+SELECT o.id FROM es_o o JOIN es_o p ON p.id = o.id AND coalesce((SELECT 1 FROM es_t WHERE id = 9), p.id) = p.id ORDER BY o.id
+----
+1
+2
+3
+4
+
+query II
+SELECT o.id, p.id FROM es_o o LEFT JOIN es_o p ON p.id = o.id AND (SELECT 1 FROM es_t WHERE id = 9) IS NULL ORDER BY o.id
+----
+1 1
+2 2
+3 3
+4 4
+
+query I
+SELECT id FROM es_o ORDER BY coalesce((SELECT 1 FROM es_t WHERE id = 9), -id), id
+----
+4
+3
+2
+1
+
+query I
+SELECT id FROM es_o ORDER BY (SELECT 1 FROM es_t WHERE id = 9) NULLS FIRST, id DESC
+----
+4
+3
+2
+1
+
+query IT
+SELECT greatest((SELECT 1 FROM es_t WHERE id = 9), 0), concat('a', (SELECT 1 FROM es_t WHERE id = 9), 'b')
+----
+0 ab
+
+query BB
+SELECT (SELECT 1 FROM es_t WHERE id = 9) = ANY (ARRAY[1, 2]), (SELECT 1 FROM es_t WHERE id = 9) IN (1, 2)
+----
+NULL NULL
+
+query BB
+SELECT (SELECT 1 FROM es_t WHERE id = 9) = ANY (SELECT id FROM es_t), (SELECT 1 FROM es_t WHERE id = 9) NOT IN (SELECT id FROM es_t)
+----
+NULL NULL
+
+query BB
+SELECT 1 = ANY (SELECT 1 FROM es_t WHERE id = 9), 1 <> ALL (SELECT 1 FROM es_t WHERE id = 9)
+----
+false true
+
+query I
+SELECT id FROM es_o WHERE id IN (SELECT coalesce((SELECT 1 FROM es_t WHERE id = 9), 2))
+----
+2
+
+query I
+SELECT id FROM es_o WHERE id BETWEEN coalesce((SELECT 1 FROM es_t WHERE id = 9), 2) AND 3 ORDER BY id
+----
+2
+3
+
+query II
+SELECT id, sum(coalesce((SELECT 1 FROM es_t WHERE id = 9), 1)) OVER (ORDER BY id) FROM es_o ORDER BY id
+----
+1 1
+2 2
+3 3
+4 4
+
+query I
+SELECT (SELECT coalesce((SELECT 1 FROM es_t WHERE id = 9), 4))
+----
+4
+
+query I
+SELECT x FROM (SELECT (SELECT 1 FROM es_t WHERE id = 9) AS x) y WHERE x IS NULL
+----
+NULL
+
+query I
+WITH w AS (SELECT (SELECT 1 FROM es_t WHERE id = 9) AS x) SELECT count(*) FROM w WHERE x IS NULL
+----
+1
+
+query II
+SELECT (SELECT 1 FROM es_t WHERE id = 9) AS x, 1 UNION ALL SELECT 2, 2 ORDER BY 2
+----
+NULL 1
+2 2
+
+# Kept in a table, by a view, by a write
+statement ok
+CREATE TABLE es_made AS SELECT o.id, (SELECT 1 FROM es_t WHERE id = 9) AS v, (SELECT coalesce(v, 0) FROM es_t WHERE id = 2) AS w FROM es_o o
+
+query III
+SELECT * FROM es_made ORDER BY id
+----
+1 NULL 0
+2 NULL 0
+3 NULL 0
+4 NULL 0
+
+query I
+SELECT count(*) FROM es_made WHERE v IS NULL
+----
+4
+
+statement ok
+INSERT INTO es_made VALUES (6, NULL, NULL)
+
+statement ok
+CREATE MATERIALIZED VIEW es_kept AS SELECT o.id, (SELECT 1 FROM es_t WHERE id = 9) AS v, coalesce((SELECT 1 FROM es_t t WHERE t.id = o.t), 0) AS w FROM es_o o
+
+query III
+SELECT * FROM es_kept ORDER BY id
+----
+1 NULL 1
+2 NULL 1
+3 NULL 0
+4 NULL 0
+
+query I
+SELECT count(*) FROM es_kept WHERE v IS NULL
+----
+4
+
+statement ok
+DROP MATERIALIZED VIEW es_kept
+
+statement ok
+UPDATE es_o SET t = (SELECT id FROM es_t WHERE id = 9) WHERE id = 1
+
+statement ok
+INSERT INTO es_o SELECT 5, (SELECT 1 FROM es_t WHERE id = 9)
+
+query II
+SELECT * FROM es_o ORDER BY id
+----
+1 NULL
+2 2
+3 9
+4 NULL
+5 NULL
+
+statement ok
+DROP TABLE es_made
+
+statement ok
+DROP TABLE es_o
+
+statement ok
+DROP TABLE es_t

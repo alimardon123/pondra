@@ -20,13 +20,17 @@
 //!   it is, and one inside another's expression is taken with it, once its columns are in scope (`inlined`).
 //!   `EXISTS (SELECT … [WHERE p])` with no FROM is `p IS TRUE` (true with no WHERE), and `NOT EXISTS` its negation.
 //!
+//! - One that may give no row, of a column that never is NULL (`(SELECT 1 FROM t WHERE …)`, `coalesce(v, 0)`): `pondra_or_null`
+//!   of it, which says it may be. DataFusion takes the subquery's value for as sure as its column is, so an `IS NULL` of it was
+//!   false whatever the rows, and its NULL was refused.
+//!
 //! A subquery that reads no outer row, or is aggregated to one group, or gives at most one row by its shape (`single`), is
 //! left as it is. (Not one whose WHERE takes the first of a `row_number()`: DataFusion takes a number for a key of the
 //! table's, and joins the subquery to the outer rows by it, once every row of the table is numbered.) What
 //! DataFusion still can't join (`c.day <= p.day`, an OFFSET) is `correlated`'s, the rule after this one.
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::compute::{is_null, nullif};
-use datafusion::arrow::datatypes::{DataType, Int64Type};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Int64Type};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{exec_err, plan_err, Column, JoinType, Result};
@@ -35,7 +39,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::logical_plan::{Aggregate, FetchType, SkipType};
 use datafusion::common::DFSchemaRef;
 use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{lit, when, BinaryExpr, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
+use datafusion::logical_expr::{lit, when, BinaryExpr, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{wants, Looks};
 use pondra_base::columnar;
@@ -52,7 +56,7 @@ pub struct OneRow;
 
 /// Whether an expression is a subquery `OneRow` rewrites (its look, and the rule's skip).
 fn finds(e: &Expr) -> bool {
-    matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some()) || outer_fromless(e).is_some()
+    matches!(e, Expr::ScalarSubquery(s) if shape(s).is_some() || unsaid(s)) || outer_fromless(e).is_some()
 }
 
 /// The subquery of a scalar subquery or an EXISTS.
@@ -97,6 +101,7 @@ impl AnalyzerRule for OneRow {
                         Expr::ScalarSubquery(s) => match shape(&s) {
                             Some(Shape::Many) => Ok(Transformed::yes(counted(s)?)),
                             Some(Shape::First) => Ok(Transformed::yes(first(s)?)),
+                            None if unsaid(&s) => Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(or_null(), vec![Expr::ScalarSubquery(s)])))),
                             None => Ok(Transformed::no(Expr::ScalarSubquery(s))),
                         },
                         e => Ok(Transformed::no(e)),
@@ -130,6 +135,23 @@ fn shape(s: &Subquery) -> Option<Shape> {
             LogicalPlan::Limit(l) if first_only(l) => return Some(Shape::First),
             _ => return Some(Shape::Many),
         };
+    }
+}
+
+/// Whether `s` may give no row, which is NULL, though its one column says it never is.
+fn unsaid(s: &Subquery) -> bool {
+    matches!(s.subquery.schema().fields().as_ref(), [f] if !f.is_nullable()) && !some(&s.subquery)
+}
+
+/// Whether `plan` gives a row whatever it reads.
+fn some(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Aggregate(a) => a.group_expr.is_empty(),
+        LogicalPlan::EmptyRelation(r) => r.produce_one_row,
+        LogicalPlan::Values(v) => !v.values.is_empty(),
+        LogicalPlan::Limit(l) => matches!(l.get_skip_type(), Ok(SkipType::Literal(0))) && matches!(l.get_fetch_type(), Ok(FetchType::Literal(None | Some(1..)))) && some(&l.input),
+        LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => plan.inputs().into_iter().all(some),
+        _ => false,
     }
 }
 
@@ -360,6 +382,27 @@ impl ScalarUDFImpl for Pick {
     }
 }
 
+/// `pondra_or_null`, built for each plan that needs it, and named in no session, as `udf`.
+fn or_null() -> Arc<ScalarUDF> { Arc::new(ScalarUDF::new_from_impl(OrNull { signature: Signature::any(1, Volatility::Immutable) })) }
+
+/// `pondra_or_null(x)`: `x`, which may be NULL whatever it says of itself (`unsaid`).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct OrNull {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for OrNull {
+    fn name(&self) -> &str { "pondra_or_null" }
+
+    fn signature(&self) -> &Signature { &self.signature }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> { Ok(args[0].clone()) }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> { Ok(Arc::new(args.arg_fields[0].as_ref().clone().with_nullable(true))) }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { Ok(args.args[0].clone()) }
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::util::display::array_value_to_string;
@@ -403,7 +446,7 @@ mod tests {
     async fn no_session_names_its_functions() {
         use datafusion::execution::FunctionRegistry;
         let ctx = session().await;
-        for name in ["pondra_one_row", crate::divide::NAME] {
+        for name in ["pondra_one_row", "pondra_or_null", crate::divide::NAME] {
             assert!(ctx.udf(name).is_err(), "{name} is in the session");
             assert!(ctx.sql(&format!("SELECT {name}(1)")).await.is_err(), "{name} is called by name");
         }
@@ -457,6 +500,28 @@ mod tests {
             assert_eq!(rows(&ctx, &format!("{sql} {z}")).await, want(want_rows), "{sql}");
         }
         assert_eq!(rows(&ctx, &format!("SELECT z.n {z} WHERE EXISTS (SELECT 1 WHERE z.n > 1)")).await, want(&["2"]));
+    }
+
+    /// A subquery that gives no row is NULL though its column never is one: read, tested, and under a function, whether it reads
+    /// the outer row or not; one that always has a row keeps its word.
+    #[tokio::test]
+    async fn no_row_is_null_whatever_the_column_says() {
+        let ctx = session().await;
+        for (value, gives) in [
+            ("(SELECT 1 FROM changes c WHERE c.product_id = 9)", ""),
+            ("(SELECT coalesce(c.list_price, 0) FROM changes c WHERE c.product_id = 9 LIMIT 1)", ""),
+            ("(SELECT count(*) FROM changes c HAVING count(*) > 100)", ""),
+            ("(SELECT 1 FROM changes c WHERE c.product_id = p.product_id)", ""),
+            ("(SELECT count(*) FROM changes c WHERE c.product_id = p.product_id HAVING count(*) > 0)", ""),
+            ("(SELECT 1 FROM changes c WHERE c.product_id = 1)", "1"),
+            ("(SELECT count(*) FROM changes c WHERE c.product_id = 9)", "0"),
+            ("(SELECT 7)", "7"),
+        ] {
+            let (none, or) = (gives.is_empty(), if gives.is_empty() { "-5" } else { gives });
+            assert_eq!(rows(&ctx, &format!("SELECT {value} AS v, {value} IS NULL AS n, coalesce({value}, -5) AS c FROM products p WHERE p.product_id = 3")).await, want(&[&format!("{gives},{none},{or}")]), "{value}");
+            assert_eq!(rows(&ctx, &format!("SELECT p.product_id FROM products p WHERE p.product_id = 3 AND {value} IS NULL")).await, want(if none { &["3"] } else { &[] }), "{value}");
+        }
+        assert!(!ctx.sql("SELECT (SELECT count(*) FROM changes) AS n").await.unwrap().schema().field(0).is_nullable());
     }
 
     /// A row whose subquery gives more than one row raises 21000 in Postgres's words, whether it reads the outer row or not.
