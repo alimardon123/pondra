@@ -746,14 +746,14 @@ async fn worked(lake: &crate::store::Lake, w: &crate::serve::worked::Worked, par
 }
 
 /// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at. `few`: only where it
-/// pays to look for them first (`by_column::few`).
+/// pays to look for them first (`Point::pays`).
 async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &crate::engine::Params, few: bool) -> Result<Option<RecordBatch>> {
     if !p.by_column() {
         return Ok(None);
     }
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
-    if few && !crate::serve::by_column::few(&p.meta, &checks) {
+    if few && !p.pays(&checks) {
         return Ok(None);
     }
     let (upto, rows) = match read_point(lake, &p.table).await? {
