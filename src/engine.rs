@@ -923,10 +923,18 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
-            match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
-                Some(true) => Box::pin(state.statement_to_plan(stmt)).await,
+            let mut planned = match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
+                Some(true) => Box::pin(state.statement_to_plan(stmt.clone())).await,
                 _ => Err(refused),
+            };
+            // (or an item and a column a `*` gives, one name a refusal: `star_names`)
+            while let Err(refused) = &planned {
+                match crate::untyped::tree(&mut stmt).map(|s| crate::star_names::apart(s, refused)).transpose()? {
+                    Some(true) => planned = Box::pin(state.statement_to_plan(stmt.clone())).await,
+                    _ => break,
+                }
             }
+            planned
         }
         // (a column beside a GROUP BY that a table's key tells: planned once more with each table's key told)
         Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {

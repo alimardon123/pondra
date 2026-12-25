@@ -82,6 +82,9 @@ fn bucket(at: &At, params: Option<&BTreeMap<String, String>>) -> Result<Store> {
     let (idle, after) = (ClientConfigKey::PoolIdleTimeout, "15s");
     // Every request to the bucket takes a turn of its budget, retries too (`budget.rs`, C5).
     let turns = || crate::budget::Budget::of(at.root);
+    if params.is_none() {
+        crate::ext::has_keys(at.root)?;
+    }
     Ok(match (params, at.scheme) {
         #[cfg(all(feature = "doors", any(test, feature = "sim")))]
         (None, "sim") => crate::sim::store::open(at)?, // (the sim's members' one bucket, each through its own faults)

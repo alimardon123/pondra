@@ -2209,15 +2209,18 @@ pub(crate) fn names_twice(stmt: &Statement) -> Result<()> {
         Statement::CreateView(v) if v.columns.is_empty() => Some(&*v.query),
         _ => None,
     };
-    if let Some(name) = made.and_then(|q| twice_seen(q, &[]).into_iter().next()) {
-        bail!(crate::codes::coded("42701", format!("column \"{name}\" specified more than once")));
-    }
+    made.map_or(Ok(()), made_twice)?;
     let mut v = Twice { ctes: Vec::new() };
     match crate::walk::visit(stmt, &mut v) {
         ControlFlow::Break(e) => Err(e),
         ControlFlow::Continue(()) => Ok(()),
     }
 }
+
+/// Refused (42701) where `q`, which a table's or a view's columns are made of, gives a name twice.
+pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().map_or(Ok(()), |name| Err(given_twice(name))) }
+
+fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
 /// A SELECT item's output name, as `distinct_aliases` reads it: its AS, or a bare column's name (the last part); a quoted
 /// name as written, any other in lower case. None for any other item (`*`, an expression, which the planner names).
@@ -2266,7 +2269,7 @@ fn twice_items(s: &Select) -> Vec<String> {
 pub(crate) fn planned_twice<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     match names.into_iter().find(|n| !seen.insert(*n)) {
-        Some(name) => bail!(crate::codes::coded("42701", format!("column \"{name}\" specified more than once"))),
+        Some(name) => Err(given_twice(name)),
         None => Ok(()),
     }
 }

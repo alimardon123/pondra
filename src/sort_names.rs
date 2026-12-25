@@ -204,6 +204,8 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
     // (a hidden key may be selected only beside the rows as q makes them: no DISTINCT, no set operation, no GROUP BY ALL,
     // which would group by it)
     let can_hide = select.is_some_and(|s| s.distinct.is_none() && !matches!(s.group_by, GroupByExpr::All(_)));
+    // (a `*` may give a column the name of an item beside it, which outside is then neither: the key is hidden, not named)
+    let starred = select.is_some_and(|s| s.projection.iter().any(|p| matches!(p, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))));
     let same = |a: &Ident, b: &Ident| ident(a) == ident(b);
     let column = |name: &Ident| match alias {
         Some(alias) => Expr::CompoundIdentifier(vec![alias.clone(), name.clone()]),
@@ -219,7 +221,7 @@ pub(crate) fn keys(q: &Query, alias: Option<&Ident>, list_reads_aliases: bool) -
             Expr::Identifier(i) if named.iter().any(|(n, _)| same(n, i)) => column(i),
             // (DuckDB's `ORDER BY ALL`, as GenericDialect reads it: a word, which a pass of its own may take; left as it is)
             Expr::Identifier(i) if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("all") => return None,
-            e => match named.iter().find(|(_, x)| *x == Some(e)) {
+            e => match named.iter().find(|(_, x)| *x == Some(e)).filter(|_| !(starred && can_hide)) {
                 Some((n, _)) => column(n),
                 None => {
                     let shadows = |e: &Expr| {

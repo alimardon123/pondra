@@ -1417,6 +1417,13 @@ const CASES = [
   ['PIVOT', 'POST', '/sql?format=csv', 'PIVOT (SELECT name, qty FROM orders) ON name USING sum(qty)', 200, null, 'a,b,c\n5,7,9\n'],
   ['SUMMARIZE', 'POST', '/sql?format=csv', 'SUMMARIZE orders', 200, null, undefined],
   ['MEASURE without a view', 'POST', '/sql', 'SELECT MEASURE(qty) FROM orders', 404, '42883', undefined],
+  // A cloud address is refused, and the page answers on (the checks after these): reading the environment's keys, which a
+  // page has none of, ended the module and all it held.
+  ['a file in a bucket', 'POST', '/sql', "SELECT * FROM 's3://nowhere/x.parquet'", 501, '0A000', undefined],
+  ['a Delta table in a bucket', 'POST', '/sql', "SELECT * FROM read_delta('gs://nowhere/x')", 501, '0A000', undefined],
+  ['ATTACH of a bucket', 'POST', '/sql', "ATTACH 'az://nowhere/lake' AS far", 501, '0A000', undefined],
+  ['BACKUP to a bucket', 'POST', '/sql', "BACKUP DATABASE TO 's3://nowhere/x'", 501, '0A000', undefined],
+  ['RESTORE from a bucket', 'POST', '/sql', "RESTORE DATABASE back FROM 's3://nowhere/x'", 501, '0A000', undefined],
   ['a path on the machine', 'POST', '/sql', "SELECT * FROM '/tmp/x.csv'", 501, '0A000', undefined],
   ['CREATE DATABASE', 'POST', '/sql', 'CREATE DATABASE other', 501, '0A000', undefined],
   ['unknown route', 'GET', '/nowhere', undefined, 404, '0A000', undefined],

@@ -122,6 +122,7 @@ pushed engine
 sifted engine
 outer_rows engine
 mixed engine
+star_names engine
 steady engine
 audit engine
 auth engine
@@ -291,6 +292,7 @@ first_values engine
 windows_by_batch engine
 windows_whole engine
 moment_format engine
+decimal_text engine
 moment_text engine
 decimal_sums engine
 undecided engine

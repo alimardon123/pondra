@@ -105,7 +105,7 @@ persistence:
   storageClass: ""        # ("" the cluster's default)
   accessModes: [ReadWriteOnce]
 
-# A node sizes its queries by its memory limit (a third of it); give one in production.
+# A node sizes its queries and caches by its memory limit (72% of it); give one in production.
 resources: {}
   # requests: {cpu: "2", memory: 8Gi}
   # limits: {memory: 8Gi}

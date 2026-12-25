@@ -19,6 +19,7 @@ pub enum Command {
     /// Start a project in DIR (default: this folder): pondra.toml, objects/, migrations/, seeds/ and tests/.
     /// `pondra export` writes one from a database instead (pondra init shop).
     Init {
+        /// The project's folder, made if it isn't there (default: this one).
         dir: Option<String>,
         /// Its name (default: the folder's).
         #[arg(long)]
@@ -27,6 +28,7 @@ pub enum Command {
     /// Keep a token for each server, for every command after. With no URL: the servers pondra.toml
     /// names (pondra login https://pondra.acme.com).
     Login {
+        /// The server (https://host).
         url: Option<String>,
         /// The project whose pondra.toml names the servers.
         #[arg(long, default_value = ".")]
@@ -124,6 +126,7 @@ pub enum Command {
     },
     /// An environment's objects as a project's files, in DIR (default: this folder) (pondra export copy --env prod).
     Export {
+        /// The folder the files go in (default: this one).
         dir: Option<String>,
         #[command(flatten)]
         at: Where,
@@ -150,8 +153,9 @@ pub enum Command {
 #[derive(clap::Subcommand)]
 pub enum Ci {
     /// Set CI up for the project: the GitHub Actions workflow, prod protected in pondra.toml, the users CI
-    /// signs in as, and GitHub's secrets and prod environment (pondra ci init).
+    /// signs in as, and GitHub's secrets and its test and prod environments (pondra ci init).
     Init {
+        /// The project's folder.
         #[arg(long, default_value = ".")]
         project: String,
         /// Write the workflow again when it differs from ours (yours is kept otherwise).

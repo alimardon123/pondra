@@ -155,8 +155,10 @@ pub(crate) enum Cmd {
     Project(project::Command),
     /// Print catalog entries whose keys start with `prefix` (t/ tables, s/ segments, p/ producers…).
     Catalog {
+        /// The lake (a folder or s3://bucket/prefix).
         #[arg(long, visible_alias = "lake")]
         dir: String,
+        /// What the keys start with: `t/`, or `''` for every entry.
         prefix: String,
     },
     /// Run SQL straight against the lake, no server needed. Queries read the bucket (and local
@@ -179,6 +181,7 @@ pub(crate) enum Cmd {
         /// Read the query as of a moment: a version (5), a time ('2026-12-01 10:00:00') or seconds back (-30).
         #[arg(long, allow_hyphen_values = true)]
         at: Option<String>,
+        /// The SQL to run.
         query: String,
     },
     /// Work out a view's measures by name: `pondra measures --lake lake sales revenue --by region`. Prints the query it
@@ -244,6 +247,7 @@ pub(crate) enum Cmd {
     /// user is `pondra` (made by a node on the network with no token, which prints its token too).
     /// `T=$(pondra token --dir lake)`.
     Token {
+        /// The lake (a folder or s3://bucket/prefix).
         #[arg(long, visible_alias = "lake")]
         dir: String,
         /// The user the token is for.
@@ -268,10 +272,12 @@ pub(crate) enum Cmd {
     /// already running (`--url http://host:8080`). `pondra run load.sql --help` lists its parameters.
     #[command(disable_help_flag = true)]
     Run {
+        /// The SQL file.
         file: Option<String>,
         /// This help, and the file's parameters (its DECLAREs: type, default, what each means).
         #[arg(short, long)]
         help: bool,
+        /// A node already running to use instead (http://host:8080).
         #[arg(long)]
         url: Option<String>,
         /// A token for that node (also PONDRA_TOKEN).
@@ -342,11 +348,16 @@ fn flags(serve: &clap::ArgMatches) -> Vec<(&'static str, String)> {
     })).collect()
 }
 
+/// `pondra run` alone, for its help: built within the whole, so that its usage says `pondra run`.
+fn run_command() -> clap::Command {
+    let mut all = command();
+    all.build();
+    all.find_subcommand("run").expect("the run command").clone()
+}
+
 /// `pondra run --help`, and with a file its parameters, as `--name` options (ADR-037).
 fn run_help(file: Option<&str>) -> anyhow::Result<()> {
-    let mut cmd = command();
-    let run = cmd.find_subcommand_mut("run").expect("the run command");
-    let Some(file) = file else { return Ok(run.print_help()?) };
+    let Some(file) = file else { return Ok(run_command().print_help()?) };
     let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
     let params = crate::workspace::parameters(file, &text)?.unwrap_or_default();
     let arg = |p: &vars::Param| format!("--{} {}", p.name, p.ty.as_deref().unwrap_or("VALUE").to_uppercase());
@@ -830,6 +841,24 @@ mod tests {
         assert_eq!(sql, "BACKUP DATABASE TO 'it''s/here' WITH (retention_days = 3)");
         let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&sql) else { panic!("a backup statement: {sql}") };
         assert!(matches!(&ds[..], [crate::ddl::Ddl::BackupDatabase { database: None, to, retention_days: Some(3) }] if to == "it's/here"), "{sql}");
+    }
+
+    /// Every argument of every command says what it is (what a person reads first: `--help`), and each command's usage
+    /// names it whole.
+    #[test]
+    fn every_argument_has_its_help() {
+        fn walk(c: &clap::Command, silent: &mut Vec<String>) {
+            let of = c.get_bin_name().unwrap_or(c.get_name());
+            silent.extend(c.get_arguments().filter(|a| !a.is_hide_set() && a.get_help().is_none()).map(|a| format!("{of}: {a}")));
+            c.get_subcommands().filter(|c| !c.is_hide_set()).for_each(|c| walk(c, silent));
+        }
+        let mut all = super::command();
+        all.build();
+        let mut silent = Vec::new();
+        walk(&all, &mut silent);
+        assert!(silent.is_empty(), "no help: {silent:#?}");
+        let run = super::run_command().render_help().to_string();
+        assert!(run.contains("Usage: pondra run "), "{run}");
     }
 
     /// `pondra --help`, `pondra serve --help` and their `-h`, and `pondra sql --help`, as `tests/fixtures/help/` holds
