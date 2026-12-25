@@ -1,4 +1,4 @@
-//! cargo's RUSTC_WRAPPER for both builds of ADR-126: a crate's functions are named for its package and version alone.
+//! cargo's RUSTC_WRAPPER for both builds of ADR-130: a crate's functions are named for its package and version alone.
 //!
 //! A profile's counts are kept by a function's name, and every name holds a hash of what Cargo says of its crate
 //! (`-C metadata`): the target, the profile, LTO and Cargo's own ways with them, so that no two builds agree. Two

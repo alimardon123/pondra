@@ -501,7 +501,7 @@ jobs:
           path: first-hour-page.json
           if-no-files-found: ignore
 
-  # What every platform's program is built from, for a release (ADR-110, ADR-126): the program built to count what runs, put
+  # What every platform's program is built from, for a release (ADR-110, ADR-130): the program built to count what runs, put
   # to work by our own benches (tools/pgo/train.py), and its counts, by each platform's names (tools/pgo/names.py). A
   # release whose profile fails is built without one, and says so.
   profile:
@@ -596,19 +596,15 @@ jobs:
           AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE: "16"
           # (only builds that ship pay for the startup layout, about 45 s more a link: tools/startup_layout.rs)
           PONDRA_STARTUP_LAYOUT: ${{ (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true') && startsWith(matrix.platform, 'linux') && '1' || '' }}
-          CARGO_PROFILE_DIST_LTO: ${{ needs.plan.outputs.lto }} # (fat for a release's packages, else thin: the plan's `lto`)
+          # (fat for a release's linux-x64, else thin: the plan's `lto`. The others' releases are thin too: with the profile a thin
+          # program is 3 to 7% faster than the fat one it replaced, in half the time to build or less, ADR-130; and on arm64 the
+          # library's fat link takes 31 GB, on a machine of 16)
+          CARGO_PROFILE_DIST_LTO: ${{ matrix.platform == 'linux-x64' && needs.plan.outputs.lto || 'thin' }}
           # (the release build's root crate with rustc's parallel front end, through the crate cache's wrapper: 15.8 -> 13.9
           # min on 4 cores and the same program byte for byte, 12-19, tools/rustc_cache.sh. Not the dist builds, which ship:
           # they don't go through the wrapper)
           PONDRA_RUSTC_FLAGS: ${{ needs.plan.outputs.profile == 'release' && '-Zthreads=4' || '' }}
         run: |
-          # (the library's fat link takes 31 GB on arm64, and GitHub's machine has 16, and 3 of swap: the link took it all, and the
-          # machine went with it, both times 0.90.0 was built. So it gets more swap, and this step a limit that leaves the
-          # machine its own: past both, the link alone is killed, and `dist` below goes on with thin)
-          if [ "${{ matrix.platform }}" = linux-arm64 ] && [ "$CARGO_PROFILE_DIST_LTO" = fat ]; then
-            sudo sh -c 'fallocate -l 24G /swap.link; chmod 600 /swap.link; mkswap /swap.link; swapon /swap.link
-              mkdir /sys/fs/cgroup/link; echo 14G > /sys/fs/cgroup/link/memory.max; echo $1 > /sys/fs/cgroup/link/cgroup.procs' - $$
-          fi
           # (a release ships rather than fails: one whose build from the profile fails is built without it, and one that fat LTO
           # doesn't fit, by memory or time, with thin from then on; the run says so)
           dist() {
@@ -767,7 +763,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.others) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ needs.plan.outputs.lto == 'fat' && 330 || 180 }}
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash # (Git Bash on Windows)
