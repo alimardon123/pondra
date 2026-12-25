@@ -73,7 +73,7 @@ refused: the record fails with `INVALID_RECORD`, and the node logs why. Appendin
 instead would bring the deleted row back. Make the table with the source's `PRIMARY KEY`.
 
 To keep whole Postgres tables this way with Debezium Server, its settings and what it carries, see
-[Change data capture](/guides/change-data-capture/).
+[Change data capture](/pondra/guides/change-data-capture/).
 
 ```sql
 CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR, score DOUBLE);
@@ -246,7 +246,7 @@ Pondra is also a Kafka *client*. A topic on any cluster is a table:
 
 ```sql norun
 CREATE SECRET kafka_prod (TYPE kafka, SECURITY_PROTOCOL 'SASL_SSL', SASL_MECHANISM 'PLAIN',
-                          USERNAME '…', PASSWORD '…', SCOPE 'kafka://broker1:9092');
+                          USERNAME '…', PASSWORD '…', SCOPE 'kafka://broker1:9092,broker2:9092');
 
 SELECT * FROM 'kafka://broker1:9092,broker2:9092/orders' LIMIT 10;
 ATTACH 'kafka://broker1:9092,broker2:9092' AS k (TYPE kafka, SECRET kafka_prod);
@@ -256,7 +256,7 @@ SELECT * FROM k.orders LIMIT 10;
 Each row has `_partition`, `_offset`, `_timestamp`, `key` and `value`, and a query is spread over the
 cluster's partitions. `SECURITY_PROTOCOL` is `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`;
 `SASL_MECHANISM` is `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. A URL needs a secret that covers
-it, and only an admin makes one.
+it, and only an admin makes one: its `SCOPE` is the whole list of brokers, as the URL writes it.
 
 You can try all of this without another cluster: Pondra's own Kafka port is a Kafka cluster.
 

@@ -20,8 +20,8 @@ INSERT INTO users VALUES (1, 'ann', 'free'), (2, 'bob', 'free');
 A plain `INSERT` of key 1 again is refused, with the same words Postgres uses:
 
 ```text
-ERROR: duplicate key value violates unique constraint "users_pkey"
-DETAIL: Key (id)=(1) already exists
+ERROR:  duplicate key value violates unique constraint "users_pkey"
+DETAIL:  Key (id)=(1) already exists.
 ```
 
 To replace the row, upsert it: `INSERT OR REPLACE` from SQL, or a client's `append`, which replaces a
@@ -115,6 +115,7 @@ key column move rows the same way.
 
 ```sql
 UPDATE users SET id = 10 WHERE id = 1;
+UPDATE users SET id = 1 WHERE id = 10;  -- and back
 ```
 
 [Change rows](/pondra/guides/change-rows/) covers `MERGE` and the change feed.
@@ -331,15 +332,16 @@ a read   a=5   b=9   c=1   d=7
 Files are written sorted by key, with a Bloom filter on the key and small row groups, so a lookup
 opens one row group instead of a file.
 
-When 8 files pile up, the newest run of files of similar size is merged: going back while each older
-file is at most twice the size of what is newer. Delete markers stay, so the merged file still hides
+Once the newest 4 files are of similar size, that run is merged: going back while each older
+file is at most twice the size of what is newer. A table that has been quiet for 30 seconds merges its
+small newest files from 2 on, and a published one waits for 8 and merges them all. Delete markers stay, so the merged file still hides
 the older versions. Only when the run reaches the oldest file is the whole table rewritten, and that
 is when deleted rows and rows past their TTL disappear. A table with one file and nothing newer in
 the log already has one row per key, so it reads like plain Parquet.
 
 The cost of a round follows the new rows, not the table's size. On a table of 2 million keys with 60
-rounds of updates, this writes 3 times less than rewriting the table every round. In the keyed
-benchmark (`tools/keyed_bench.py`), 17.9 MB were written against 53.4 MB for full rewrites.
+rounds of updates, this writes 3 times less than rewriting the table every round. That was measured on
+an earlier version with `tools/keyed_bench.py`: 17.9 MB against 53.4 MB for full rewrites.
 
 Three rounds of updating 1,000 keys leave three files and 1,000 rows:
 
@@ -405,8 +407,9 @@ pile up. `CHECKPOINT` compacts a published keyed table so they see it as it is n
 
 <Aside type="caution">
 - A change (`UPDATE`, `DELETE`, `MERGE`) to a table is refused while a view follows it that can't take
-  a row back: a window or session view that emits once, a view that keeps a `min` or `max`, a join, or
-  a streaming task. Views that add up (`sum`, `count`) do take rows back.
+  a row back: one that emits windows, sessions or matches once, a view that pairs two streams' rows, or
+  a streaming task. Other views follow the change
+  ([Views follow](/pondra/guides/change-rows/#views-follow)).
 - An `ASOF JOIN` looks up a table's rows. A keyed table keeps only its latest row per key, so the
   join gives the latest row, not the one from that moment. Keep a table's history as an append table.
 - A plain keyed table takes other engines' writes through the Iceberg REST catalog as upserts and deletes

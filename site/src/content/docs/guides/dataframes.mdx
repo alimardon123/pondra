@@ -7,7 +7,8 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 A **frame** is a query written as method calls, with Polars' names. Nothing runs until you ask
 for rows. Each step becomes a step of one SQL statement, so a frame runs, spreads over the nodes
-and is remembered exactly as its SQL would be. Frames are for Python; JavaScript writes SQL.
+and is remembered exactly as its SQL would be. These are Python's frames; JavaScript has
+[its own](/pondra/reference/javascript/#frames), with nodejs-polars' names.
 
 ## Make a frame
 
@@ -235,6 +236,5 @@ rounds halves to even, and `n_unique` counts null as a value.
 - A frame that has a sort keeps it through the steps after it, until a step groups, joins or drops
   the sort column, as in Polars.
 - `sample(n)` picks different rows each time. Give `seed=` and it picks the same ones every time.
-- The JavaScript client has parameters, `run` and `call`, but no frame builder.
 
 </Aside>

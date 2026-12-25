@@ -182,7 +182,7 @@ at the oldest one.
 A record's offset is its position in the log: `(segment << 24) + row`, the segment the commit made
 and the row within it (a segment holding more of a topic's rows than 24 bits count takes the
 numbers after it too). Offsets rise, but they are not one apart, so the gap between two offsets is
-not a count of records. They last: at a thousand commits a second, 34 years. The offset a producer gets back is the offset a consumer reads.
+not a count of records. They last: at a thousand commits a second, 17 years. The offset a producer gets back is the offset a consumer reads.
 
 ```python
 producer = KafkaProducer(bootstrap_servers="localhost:9092")
@@ -191,7 +191,7 @@ consumer = KafkaConsumer("orders", bootstrap_servers="localhost:9092", group_id=
                          auto_offset_reset="earliest")
 offsets = [message.offset for message in consumer]
 consumer.close()
-segment, row = divmod(sent.offset, 2**32)
+segment, row = divmod(sent.offset, 2**24)
 print(sent.offset in offsets, row)
 ```
 
@@ -269,7 +269,7 @@ print(read("audit", 5))
 A client asks for the versions it can use with `ApiVersions`, and current clients still speak these
 (Kafka 4's talk to brokers as old as 2.1). Anything else, such as `CreateTopics` or the admin
 requests, closes the connection: make a topic with `CREATE TABLE`. `Metadata` lists every table
-except the system tables as a topic with one partition. Not supported: transactions, more than one
+as a topic with one partition, except the system tables, a table `USING iceberg` and a `GROUP BY` view's. Not supported: transactions, more than one
 partition per topic, and the protocol's newer "flexible" request versions.
 
 The librdkafka and kafka-python clients are the ones tested here. The Java client is not tested in
@@ -281,13 +281,16 @@ this repository.
 |---|---|---|
 | 1 | `OFFSET_OUT_OF_RANGE` | a fetch beyond the end of the log |
 | 3 | `UNKNOWN_TOPIC_OR_PARTITION` | the name is not a table, or the partition is not 0 |
-| 29 | `TOPIC_AUTHORIZATION_FAILED` | a produce from a `reader` token |
+| 7 | `REQUEST_TIMED_OUT` | the commit failed, or the leader didn't answer. The client sends it again |
+| 10 | `MESSAGE_TOO_LARGE` | a batch bigger than the node takes |
+| 17 | `INVALID_TOPIC_EXCEPTION` | a table that can't be a topic: one `USING iceberg`, or a `GROUP BY` view's |
+| 29 | `TOPIC_AUTHORIZATION_FAILED` | a produce from a `reader` token, or a user without `INSERT` on the table; a consume of a table the user may not read whole |
 | 35 | `UNSUPPORTED_VERSION` | an `ApiVersions` request newer than the node's |
-| 44 | `POLICY_VIOLATION` | the node cannot take the write: it is a read-only node, or the commit failed |
+| 44 | `POLICY_VIOLATION` | the node cannot take the write: it is a read-only node |
 | 45 | `OUT_OF_ORDER_SEQUENCE_NUMBER` | an idempotent batch arrived ahead of its predecessor. The client resends |
 | 53 | `TRANSACTIONAL_ID_AUTHORIZATION_FAILED` | `transactional.id` was set: transactions are not supported |
 | 58 | `SASL_AUTHENTICATION_FAILED` | a wrong user name or password |
-| 87 | `INVALID_RECORD` | a value that is not a row of the table. The message says why |
+| 87 | `INVALID_RECORD` | a value that is not a row of the table, or a row that breaks its `CHECK`, `UNIQUE` or `FOREIGN KEY`. The message says why |
 
 kafka-python reports an unknown topic as `KafkaTimeoutError: Failed to update metadata`, because it
 keeps asking for the topic's metadata until its timeout.

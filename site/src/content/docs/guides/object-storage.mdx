@@ -155,10 +155,9 @@ pondra sql --dir s3://my-bucket/lake "INSERT INTO events VALUES (10001, 'u1', 1.
 {"rows":1}
 ```
 
-Opening a lake's catalog is about twenty sequential requests, so a serverless query has a floor. As
-measured, a new `pondra sql` process sees a write about 34 ms after its acknowledgement on local
-disk, about 3 s on a near R2 bucket, and about 6 s on a far one. The
-[freshness page](/pondra/concepts/freshness-and-guarantees/) has the table. A running node keeps the
+Each `pondra sql` run opens the lake anew, reading its catalog's snapshot and the log after it, so a
+serverless query has a floor of a few sequential requests. The
+[freshness page](/pondra/concepts/freshness-and-guarantees/) has the times measured. A running node keeps the
 catalog in memory.
 
 ## The SSD cache
@@ -167,7 +166,8 @@ Parquet files never change, so a node keeps copies of the ones it reads on its o
 them from there the next time, instead of paying a round trip and a request for each. The cache
 holds recent objects and the catalog's tables, is only for lakes on object storage, and can be
 deleted at any time. `--cache-dir` says where (default: a folder in the temp directory) and
-`--cache-gb` how much (default 20, or a quarter of the free disk if that is less; 0 turns it off).
+`--cache-gb` how much (with a `--cache-dir`, the disk's room by default, up to 80% of the disk; without one,
+a quarter of the free disk, 20 GB at most; 0 turns it off).
 
 ```python
 from pathlib import Path

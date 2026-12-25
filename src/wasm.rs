@@ -9,7 +9,7 @@ use crate::codes::coded;
 use anyhow::{bail, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
+use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -674,7 +674,7 @@ impl Loaded {
             Err(e) => return Err(stopped(&store, limits, &self.name, function, e)),
         };
         let out = out.map_err(|said| coded("38000", format!("{}'s {function}: {said}", self.name)))?;
-        let column = StreamReader::try_new(out.as_slice(), None)?.next().context("an answer with no batch")??.columns().first().cloned().context("an answer with no column")?;
+        let column = crate::sent::batches(&out, limits.mb << 20)?.next().context("an answer with no batch")??.columns().first().cloned().context("an answer with no column")?;
         if column.len() != rows || column.data_type() != &f.returns {
             bail!("{}'s {function} answered {} rows of {}, not {rows} of {}", self.name, column.len(), column.data_type(), f.returns);
         }
@@ -760,7 +760,7 @@ impl Loaded {
             Err(e) => return Err(stopped(&on.store, limits, &self.name, function, e)), // (the instance as it stopped: dropped)
         };
         let out = out.map_err(|said| coded("38000", format!("{}'s {function}: {said}", self.name)))?;
-        let columns = StreamReader::try_new(out.as_slice(), None)?.next().context("an answer with no batch")??.columns().to_vec();
+        let columns = crate::sent::batches(&out, limits.mb << 20)?.next().context("an answer with no batch")??.columns().to_vec();
         let want = if step == Fold::Finish { std::slice::from_ref(&f.returns) } else { f.state.as_slice() };
         if columns.len() != want.len() || columns.iter().zip(want).any(|(c, t)| c.len() != n || c.data_type() != t) {
             let got: Vec<String> = columns.iter().map(|c| format!("{} rows of {}", c.len(), c.data_type())).collect();
@@ -906,7 +906,7 @@ impl Reading {
         }
         let types = |s: &Schema| s.fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>();
         let mut batches = vec![];
-        for got in StreamReader::try_new(out.as_slice(), None)? {
+        for got in crate::sent::batches(&out, self.limits.mb << 20)? {
             let got = got?;
             if types(&got.schema()) != types(&self.schema) {
                 self.open = false;
@@ -1027,7 +1027,7 @@ impl Rows {
             self.close();
             return Ok(None);
         };
-        let got = StreamReader::try_new(bytes.as_slice(), None)?.next().context("a batch with no rows")??;
+        let got = crate::sent::batches(&bytes, self.limits.mb << 20)?.next().context("a batch with no rows")??;
         let types = |s: &Schema| s.fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>();
         if types(&got.schema()) != types(&self.schema) {
             bail!("{}'s {} gave columns of {:?}, not {:?}", self.name, self.function, types(&got.schema()), types(&self.schema));

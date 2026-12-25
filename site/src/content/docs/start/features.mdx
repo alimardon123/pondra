@@ -54,7 +54,7 @@ pondra run report.sql daily --min 4
 ```
 
 ### Python: pondra.connect("lake")
-`pondra.connect("lake")` opens a lake from inside your program, with its node in this process; the node stops when you call `close()` or the program ends. [Python client](/pondra/reference/python/)
+`pondra.connect("lake")` opens a lake from inside your program, with its node in this process; the node stops when you call `close()` or the program ends. With no argument, the lake is held in memory. [Python client](/pondra/reference/python/)
 
 ```python
 lake = pondra.connect("local-py")
@@ -217,7 +217,7 @@ SELECT * FROM lake.crm.customers;
 ```
 
 ### Changing columns
-`ALTER TABLE` adds, renames, drops and widens columns while rows keep arriving. No file is rewritten: old rows read a new column as null. [Tables](/pondra/guides/tables/#change-a-tables-columns)
+`ALTER TABLE` adds, renames, drops and widens columns while rows keep arriving. No file is rewritten: old rows read a new column as its `DEFAULT`, or as null. `ALTER COLUMN … TYPE … USING` takes any other type and writes the rows again. [Tables](/pondra/guides/tables/#change-a-tables-columns)
 
 ```sql
 CREATE TABLE staging (sensor VARCHAR, value INT, note VARCHAR);
@@ -250,6 +250,16 @@ SELECT * FROM crm.products;
 ```sql
 CREATE TABLE crm.signups (id BIGINT, email VARCHAR UNIQUE);
 INSERT INTO crm.signups VALUES (1, 'ann@example.com');
+```
+
+### Foreign keys
+`REFERENCES` refuses a row whose parent isn't there, and a parent's delete that would leave one behind (`23503`), with Postgres's `ON DELETE` and `ON UPDATE` actions. `NOT ENFORCED` keeps the key as a note. [SQL statements](/pondra/sql/statements/#tables)
+
+```sql
+CREATE TABLE crm.authors (id BIGINT PRIMARY KEY, name VARCHAR);
+CREATE TABLE crm.books (id BIGINT, author_id BIGINT REFERENCES crm.authors(id) ON DELETE CASCADE);
+INSERT INTO crm.authors VALUES (1, 'ann');
+INSERT INTO crm.books VALUES (10, 1);
 ```
 
 ### Sequences and identity columns
@@ -399,6 +409,19 @@ printf 'user,amount,ts\nfay,8,2026-09-29 12:10:00\n' > more.csv
 pondra shop <<'SQL'
 CREATE TABLE events AS SELECT * FROM 'more.csv';
 SELECT user, amount FROM events;
+SQL
+```
+
+### A folder of files, each once
+`COPY INTO` loads each file of a folder once: run again, it loads only the files that are new or changed. [Load data](/pondra/guides/load-data/#load-a-folder-with-copy-into)
+
+```bash
+mkdir -p landing && printf 'user,amount\nann,3\n' > landing/day1.csv
+pondra shop <<'SQL'
+CREATE TABLE landed (user VARCHAR, amount BIGINT);
+COPY INTO landed FROM 'landing/' (FORMAT csv, HEADER true);
+COPY INTO landed FROM 'landing/' (FORMAT csv, HEADER true);
+SELECT count(*) AS n FROM landed;
 SQL
 ```
 
@@ -593,6 +616,18 @@ SELECT t.id, t.qty, q.price
   ORDER BY t.id;
 ```
 
+### Patterns in rows
+
+`MATCH_RECOGNIZE` finds a pattern in ordered rows, such as a price that falls and then rises; as a materialized view it writes each match once. [Row patterns](/pondra/sql/row-patterns/)
+
+```sql
+SELECT * FROM quotes MATCH_RECOGNIZE (
+  PARTITION BY sym ORDER BY ts
+  MEASURES a.price AS before, up.price AS after
+  ONE ROW PER MATCH PATTERN (a up)
+  DEFINE up AS up.price > PREV(up.price));
+```
+
 ### Parameters
 
 Write `$name` in the SQL and pass its value with the call: the node binds the value and never pastes it into the text. [Query](/pondra/guides/query/#parameters)
@@ -623,7 +658,7 @@ SELECT count(*) AS n FROM bids;
 
 ### Transactions
 
-`BEGIN` … `COMMIT` makes several statements one commit, all or nothing. A transaction runs as `READ COMMITTED` with row locks, as in Postgres: a statement waits for a row another transaction is changing. `REPEATABLE READ` reads one snapshot and refuses a conflicting commit with `40001`. Savepoints work inside one, and DDL runs at once with a notice. [Change rows](/pondra/guides/change-rows/#transactions)
+`BEGIN` … `COMMIT` makes several statements one commit, all or nothing. A transaction runs as `READ COMMITTED` with row locks, as in Postgres: a statement waits for a row another transaction is changing. `REPEATABLE READ` reads one snapshot and refuses a conflicting commit with `40001`. Savepoints work inside one, and so does DDL: a `CREATE` or an `ALTER` goes with a `ROLLBACK`. [Change rows](/pondra/guides/change-rows/#transactions)
 
 ```sql
 CREATE TABLE accounts (id BIGINT PRIMARY KEY, owner VARCHAR, balance BIGINT);
@@ -721,7 +756,7 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.qty, 'from a list');
 
 ### Update or delete with a join
 
-`UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres, and a row that matches twice is changed once. [Change rows](/pondra/guides/change-rows/#update-or-delete-with-another-table)
+`UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres. An `UPDATE` that matches one row twice is refused. [Change rows](/pondra/guides/change-rows/#update-or-delete-with-another-table)
 
 ```sql
 UPDATE accounts SET balance = balance + d.delta
@@ -738,6 +773,14 @@ INSERT INTO accounts VALUES (3, 'cy', 20) ON CONFLICT (id) DO UPDATE
   SET balance = accounts.balance + excluded.balance;
 INSERT INTO accounts VALUES (3, 'cy', 99) ON CONFLICT (id) DO NOTHING;
 SELECT * FROM accounts ORDER BY id;
+```
+
+### Rows a write gives back
+
+`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows they wrote or took out, at every door. [SQL statements](/pondra/sql/statements/#returning)
+
+```sql
+UPDATE accounts SET balance = balance + 1 WHERE id = 3 RETURNING id, balance;
 ```
 
 ### Empty a table
@@ -771,7 +814,7 @@ for row in itertools.islice(db.watch("stock", after=0, changes=True), 3):
 
 ### A table as it was
 
-`t AT (VERSION => n)`, `AT (TIMESTAMP => '…')` or `AT (OFFSET => -3600)` reads an append table as it was then, anywhere a table is read, joins included. [A table's past](/pondra/guides/past/#read-a-table-as-it-was)
+`t AT (VERSION => n)`, `AT (TIMESTAMP => '…')` or `AT (OFFSET => -3600)` reads a table as it was then, one with a primary key too, anywhere a table is read, joins included. A merge table has no past to read. [A table's past](/pondra/guides/past/#read-a-table-as-it-was)
 
 ```sql
 DECLARE $before BIGINT = (SELECT max(_version) FROM stock);
@@ -782,7 +825,7 @@ SELECT n.sku, w.qty AS was, n.qty AS now FROM stock n
 
 ### Restore a table
 
-`RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF '…'`) puts an append table back as it was then, in one change that can itself be undone. [A table's past](/pondra/guides/past/#put-back-what-a-change-did)
+`RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF '…'`) puts a table back as it was then, in one change that can itself be undone. [A table's past](/pondra/guides/past/#put-back-what-a-change-did)
 
 ```python
 v = db.sql("SELECT max(_version) AS v FROM stock").rows()[0]["v"]
@@ -1100,6 +1143,15 @@ def slugify(title: str) -> str:
 print(db.sql("SELECT slugify('Hello, World!') AS s").rows())
 EOF
 python3 feat_fns.py
+```
+
+### Extensions
+
+`INSTALL` adds an extension's SQL functions to every node: a WebAssembly file written in Rust, run in a sandbox that reaches only what the `INSTALL` grants it. A node takes one only when it was started with `PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`. [Write an extension](/pondra/guides/extensions/)
+
+```sql norun
+INSTALL hello FROM 's3://my-bucket/hello-0.1.wasm';
+SHOW EXTENSIONS;
 ```
 
 ### SQL procedures
@@ -1543,7 +1595,7 @@ producer.flush()
 
 ### Iceberg REST catalog
 
-An Iceberg engine reaches the node's tables through `/v1/…`, and a table that publishes Iceberg is listed there. [Iceberg REST catalog](/pondra/reference/iceberg-rest/)
+An Iceberg engine reaches the node's tables through `/v1/…`, which lists every append table; a table with a primary key is there once it publishes Iceberg. [Iceberg REST catalog](/pondra/reference/iceberg-rest/)
 
 ```bash
 curl -s -X POST http://localhost:8080/sql -d "CREATE TABLE metrics (name VARCHAR, value DOUBLE) WITH (publish = 'iceberg')"
@@ -1733,12 +1785,14 @@ curl -s -H 'Authorization: Bearer admin-demo' -X POST localhost:8086/sql -d 'SEL
 
 ### Users, roles and grants
 
-A role is a set of grants, and a user who signs in gets the roles it is given, down to a table's columns. [Security](/pondra/guides/security/#users-roles-and-grants)
+A role is a set of grants, and a user who signs in gets the roles it is given, down to a table's columns and, with a `WHERE`, its rows. [Security](/pondra/guides/security/#users-roles-and-grants)
 
 ```sql
 CREATE TABLE payroll (id BIGINT, name VARCHAR, pay DOUBLE);
 CREATE ROLE analysts;
 GRANT SELECT (id, name) ON payroll TO analysts;
+CREATE ROLE clerks;
+GRANT SELECT ON payroll TO clerks WHERE pay < 5000;
 ```
 
 ### Single sign-on
@@ -1840,7 +1894,7 @@ GRANT analysts TO ann;
 
 ### Quotas
 
-A user is held to a number of statements at once, and to a time each may run, on each node. [Security](/pondra/guides/security/#quotas)
+A user is held to a number of statements at once, and to a time each may run, on each node. `MAX_ROWS` and `MAX_MEMORY` bound its answers and its memory. [Security](/pondra/guides/security/#quotas)
 
 ```sql norun
 ALTER USER ann MAX_QUERIES 2 STATEMENT_TIMEOUT '1 second';

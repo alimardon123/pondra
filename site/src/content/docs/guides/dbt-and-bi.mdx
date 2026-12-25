@@ -72,6 +72,22 @@ dbt docs generate
   `analytics.customer_totals` too.
 - **Rights:** dbt makes schemas and tables, so it needs the admin token (user `admin`).
 
+### The Pondra adapter
+
+`dbt-pondra` is dbt-postgres with Pondra's table options and views that stay current. Install it from the
+repository (dbt-core 1.9 or later), and write `type: pondra` in the profile above:
+
+```bash norun
+pip install ./python/dbt-pondra
+```
+
+- A table takes `primary_key`, `partition_by`, `cluster_by` and `order_by`:
+  `{{ config(materialized='table', primary_key='id', partition_by='day(ts)') }}`.
+- An incremental model with a `unique_key` is one `MERGE`, by default.
+- `materialized='materialized_view'` makes a [materialized view](/pondra/guides/views/), which Pondra keeps
+  current. A changed query needs `--full-refresh`.
+- A table that a materialized view reads can't be rebuilt while the view exists.
+
 What you build with dbt is a lake like any other. Its tables can be [published as Delta or
 Iceberg](/pondra/guides/other-engines/), queried over HTTP, or kept current with
 [materialized views](/pondra/guides/views/) that dbt doesn't need to rebuild.
@@ -95,6 +111,32 @@ Iceberg](/pondra/guides/other-engines/), queried over HTTP, or kept current with
 Queries run as Pondra runs any query: over the lake's Parquet files and its newest rows, and spread
 over the cluster when that is faster. A dashboard on a table that streams in sees each row as soon
 as its write is acknowledged.
+
+## SQLAlchemy and pandas
+
+`pip install pondra sqlalchemy` brings SQLAlchemy's `pondra` dialect. It opens a lake in your program, or a
+node over HTTP or its Postgres port:
+
+| URL | Opens |
+|---|---|
+| `pondra:///shop` | the lake in the folder `shop`, in your program |
+| `pondra+http://localhost:8080` | a node over HTTP |
+| `pondra+psycopg://admin@localhost:5432/lake` | a node's Postgres port, with psycopg 3 |
+
+```python norun
+import pandas as pd
+import sqlalchemy as sa
+
+engine = sa.create_engine("pondra:///shop")
+pd.DataFrame({"item": ["tea", "cake"], "amount": [7.5, 4.5]}).to_sql("sales", engine, index=False)
+print(pd.read_sql("SELECT item, amount FROM sales ORDER BY amount", engine).to_dict("list"))
+```
+
+```text
+{'item': ['cake', 'tea'], 'amount': [4.5, 7.5]}
+```
+
+`pondra.dbapi` is the plain DB-API module under it, for tools that take one.
 
 ## What the catalog holds
 

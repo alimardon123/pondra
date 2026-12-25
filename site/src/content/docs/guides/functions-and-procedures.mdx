@@ -434,7 +434,7 @@ except RuntimeError as e:
 ```
 
 ```text
-500: ZeroDivisionError: division by zero
+400: ZeroDivisionError: division by zero
   line 2: 1 / 0
 ```
 
@@ -492,8 +492,8 @@ lists the columns. A file's run is named `files/<path>@<version>`. Rows go after
 
 <Ways sql={`SELECT routine, caller, status, notices FROM pondra.runs ORDER BY started DESC LIMIT 3`} />
 
-`SHOW USER FUNCTIONS`, `SHOW PROCEDURES` and the table `pondra.routines` list the lake's own routines
-with their code.
+`SHOW USER FUNCTIONS`, `SHOW PROCEDURES` and the table `pondra.routines` list the lake's own routines.
+The `body` column of `pondra.routines` is their code, which a user sees only as a superuser.
 
 <Aside type="caution">
 

@@ -37,7 +37,7 @@ def refused(sql):
     return "ran"
 
 print(refused("CALL git_checkout('sales', repository => 'https://github.com/other/sales', branch => 'main')"))
-print(refused("SELECT * FROM pondra.git_status('sales')"))
+print(refused("CALL git_status('sales')"))
 ```
 
 ```text
