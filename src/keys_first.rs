@@ -24,6 +24,7 @@
 //! what keeps that row from it. The plan's text is as it was (`shown`). A plan run again from the start, as a recursive
 //! query's step is each round, is read as it was.
 use crate::file_formats::TableFileFormat;
+use crate::nested_rows::ForAll;
 use crate::optimize::{any_exec, rows};
 use crate::shown::{Runs, ShownExec};
 use datafusion::arrow::datatypes::Schema;
@@ -45,7 +46,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Physical
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use futures::{StreamExt, TryStreamExt};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 /// The most that may be left of a read's work for finding its rows by their keys first to be quicker: at up to this it took
@@ -86,9 +87,8 @@ struct Finds {
     first: Arc<dyn ExecutionPlan>,
     format: &'static dyn TableFileFormat,
     by: Vec<Few>,
-    /// Which of them, as it is being found. Its partitions are read one way, for they share the files; any of them takes the
-    /// finding further, for one that began it may never be asked again.
-    found: OnceLock<Shared<BoxFuture<'static, bool>>>,
+    /// Which of them, as it is being found: its partitions are read one way, for they share the files.
+    found: ForAll<bool>,
 }
 
 impl Finds {
@@ -123,13 +123,13 @@ impl Runs for First {
     fn execute(&self, scan: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let finds = self.0.clone();
         let read = async move {
-            let few = finds.found.get_or_init(|| finds.few(ctx.clone()).shared()).clone().await;
+            let few = finds.found.get(|| finds.few(ctx.clone()).map(Ok).boxed()).await?;
             (if few { &finds.first } else { &finds.scan }).execute(partition, ctx)
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(scan.schema(), futures::stream::once(read).try_flatten())))
     }
 
-    fn metrics(&self) -> Option<MetricsSet> { (if self.0.found.get().and_then(|f| f.peek()) == Some(&true) { &self.0.first } else { &self.0.scan }).metrics() }
+    fn metrics(&self) -> Option<MetricsSet> { (if self.0.found.known() == Some(&true) { &self.0.first } else { &self.0.scan }).metrics() }
 }
 
 /// A join's build side, its rows counted as the join reads them.

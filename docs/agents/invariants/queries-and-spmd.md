@@ -378,7 +378,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    changed since (`Catalog::seen`, `Catalog::still`); else it is looked up once more, then planned. It counts on 575: a commit's
    rows are readable before the version says it is there.
    `a_join_by_key_reads_its_tables_as_of_one_commit`, `a_join_by_key_answers_what_the_plan_answers`, `tests/forms/join_by_key.slt`.
-589. **A scan that finds a join's rows by their keys first leaves out only what the join would** (`keys_first`, ADR-126): it goes by the join's own
+590. **A scan that finds a join's rows by their keys first leaves out only what the join would** (`keys_first`, ADR-126): it goes by the join's own
    filter as it lies in the scan, never by one made beside it, and not where the filter or a condition beside it may fail on a row
    (`undecided::may_fail`), as a condition below the join may be what keeps that row out. Its two ways are of one scan, and all its partitions take the same.
    Whoever waits for a join's keys waits by `join_filters::complete`, which listens before it looks: DataFusion's `wait_complete` looks first, and
