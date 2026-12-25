@@ -1250,7 +1250,7 @@ pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prel
 #[allow(clippy::too_many_arguments)]
 pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &TableMeta, upstream: Option<&View>, plan: &LogicalPlan, how: Rule, why: String, nodes: Vec<String>, lag_secs: Option<u64>, mut moves: Moves, from: Vec<String>, written: Option<String>, newest: Option<Newest>, versions: Option<crate::versions::Versions>, defined: Option<String>, scope: &crate::rights::Scope) -> Result<()> {
     for a in moves.after.iter_mut() {
-        *a = crate::ddl::local(lake, a).with_context(|| format!("AFTER {a}: not this lake's"))?;
+        *a = crate::ddl::local(lake, a).ok_or_else(|| coded("0A000", format!("AFTER {a}: not this lake's: name one of its own")))?;
         if lake.cat.get::<crate::runs::Task>(&crate::runs::task_key(a)).await?.is_none() {
             return Err(coded("42704", format!("AFTER {a}: no task {a} (CREATE TASK {a} SCHEDULE … AS …)")));
         }
@@ -1291,7 +1291,7 @@ pub async fn create(lake: &Lake, name: &str, sql: &str, source: &str, src: &Tabl
             let timed = timed || changing(plan).is_some();
             (group_keys(plan), vec![], Some(Full { reads, timed }), why)
         }
-        Rule::OnChange | Rule::AddsUp | Rule::Join | Rule::Top => bail!("{name} is kept from each change: it isn't run again"),
+        Rule::OnChange | Rule::AddsUp | Rule::Join | Rule::Top => bail!(coded("55000", format!("{name} is kept from each change: it isn't run again"))),
     };
     crate::format::require(lake, 2, "a materialized view that runs its query again (median, count(DISTINCT …), ORDER BY … LIMIT, …)").await?;
     let ctx = crate::query::session_for(lake, sql, "", None, scope).await?; // (the table's columns are the types the query runs with)
@@ -1905,11 +1905,11 @@ pub fn refresh_of(sql: &str) -> Option<Result<String>> {
     let named = || -> Result<String> {
         let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql)?;
         let word = |p: &mut Parser, w: &str| crate::routines::word(p, w);
-        ensure!(word(&mut p, "refresh") && word(&mut p, "materialized") && word(&mut p, "view"), "REFRESH MATERIALIZED VIEW name");
+        ensure!(word(&mut p, "refresh") && word(&mut p, "materialized") && word(&mut p, "view"), coded("42601", "REFRESH MATERIALIZED VIEW name"));
         let _ = word(&mut p, "concurrently"); // (Postgres's: readers never wait here either)
         let name = crate::text::object(&p.parse_object_name(false)?);
         while p.consume_token(&Token::SemiColon) {}
-        ensure!(p.peek_token().token == Token::EOF, "REFRESH MATERIALIZED VIEW name: nothing after the name");
+        ensure!(p.peek_token().token == Token::EOF, coded("42601", "REFRESH MATERIALIZED VIEW name: nothing after the name"));
         Ok(name)
     };
     Some(named().map_err(|e| coded("42601", format!("{e:#}"))))
@@ -1975,7 +1975,7 @@ pub async fn suspend(lake: &Lake, name: &str, suspended: bool) -> Result<serde_j
 /// Leader: `REFRESH MATERIALIZED VIEW name`'s ask (`Ddl::RefreshView`). The view's next run starts at once, and this waits
 /// for it, outside the lake's lock (a run takes it). A view kept in each write's commit is current: nothing to wait for.
 pub async fn refresh_here(lake: &Lake, name: &str) -> Result<serde_json::Value> {
-    let name = crate::ddl::local(lake, name).with_context(|| format!("{name}: not this lake's"))?;
+    let name = crate::ddl::local(lake, name).ok_or_else(|| coded("0A000", format!("{name}: not this lake's")))?;
     let v = lake.cat.get::<View>(&crate::views::view_key(&name)).await?.with_context(|| format!("no materialized view {name}"))?;
     if v.rerun.is_none() {
         return Ok(serde_json::json!({"view": name}));

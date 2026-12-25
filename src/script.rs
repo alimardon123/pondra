@@ -387,9 +387,7 @@ impl<'a> Reader<'a> {
 
 /// A script's statements, its blocks read.
 fn parse(text: &str) -> Result<Steps> {
-    let mut r = Reader::new(text);
-    let out = r.steps(&[])?;
-    Ok(out)
+    Reader::new(text).steps(&[]).map_err(|e| crate::codes::or("42601", e))
 }
 
 static OPENER: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -528,7 +526,7 @@ pub async fn run(app: &App, sql: &str, views: &HashMap<String, String>, who: Who
             match flow {
                 Flow::Next => {}
                 Flow::Return => break,
-                Flow::Leave(l) | Flow::Iterate(l) => bail!("LEAVE or ITERATE {} outside a loop or a block of that name (give the loop a label: outer: LOOP … END LOOP, and LEAVE outer inside it)", l.unwrap_or_default()),
+                Flow::Leave(l) | Flow::Iterate(l) => bail!(crate::codes::coded("42601", format!("LEAVE or ITERATE {} outside a loop or a block of that name (give the loop a label: outer: LOOP … END LOOP, and LEAVE outer inside it)", l.unwrap_or_default()))),
             }
         }
         r.settle().await.map_err(|e| e.context(format!("line {}", line(sql, r.at))))?; // (what it started with ASYNC ends before it does)
@@ -683,9 +681,9 @@ impl<'a> Runner<'a> {
     /// stays its own); new passes stop once one fails, and the loop fails with that pass's error after
     /// the others end. A pass's statements are its place in the job, as in a loop one at a time.
     async fn parallel(&self, var: &str, batches: &[RecordBatch], width: &str, body: &Steps, path: &str, label: &Option<String>) -> Result<Flow> {
-        ensure!(!crate::txn::open(), "PARALLEL runs outside a transaction (its passes would share it): COMMIT first");
+        ensure!(!crate::txn::open(), crate::codes::coded("25001", "PARALLEL runs outside a transaction (its passes would share it): COMMIT first"));
         let width = self.texts(&[width.to_string()]).await?.pop().flatten().and_then(|w| w.parse::<usize>().ok()).filter(|w| (1..=64).contains(w));
-        let width = width.context("PARALLEL takes how many passes run at once: 1 to 64")?;
+        let width = width.ok_or_else(|| crate::codes::coded("22023", "PARALLEL takes how many passes run at once: 1 to 64"))?;
         let (mut passes, mut seen) = (vec![], HashMap::new());
         for b in batches {
             for row in 0..b.num_rows() {
@@ -708,7 +706,7 @@ impl<'a> Runner<'a> {
                 let out = match (out, child.settle().await) {
                     (Err(e), _) | (_, Err(e)) => Err(e),
                     (Ok(None), _) => Ok(()),
-                    (Ok(Some(_)), _) => Err(anyhow::anyhow!("LEAVE and RETURN can't end a PARALLEL loop: its passes run apart (ITERATE ends a pass)")),
+                    (Ok(Some(_)), _) => Err(crate::codes::coded("42601", "LEAVE and RETURN can't end a PARALLEL loop: its passes run apart (ITERATE ends a pass)")),
                 };
                 stop.fetch_or(out.is_err(), Relaxed);
                 out.with_context(|| format!("FOR {var} … PARALLEL, pass {}", n + 1))
@@ -750,7 +748,7 @@ impl<'a> Runner<'a> {
             let mut r = Reader::new(&s[m.end()..]);
             let inner = r.until(&[]);
             let close = m.end() + r.at();
-            ensure!(s[close..].starts_with(')'), "IDENTIFIER( without its )");
+            ensure!(s[close..].starts_with(')'), crate::codes::coded("42601", "IDENTIFIER( without its )"));
             let row = self.select(&format!("SELECT ({inner})")).await?;
             let name = text_of(row.column(0).as_ref())?.with_context(|| format!("IDENTIFIER({inner}) is NULL"))?;
             let quoted = name.split('.').map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".");
@@ -786,7 +784,7 @@ impl<'a> Runner<'a> {
         let rows = crate::vars::answer(self.app, &sql, &self.who.scope).await?;
         ensure!(!rows.is_empty(), "no answer");
         let row = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
-        ensure!(row.num_rows() == 1, "one value, not {} rows", row.num_rows());
+        ensure!(row.num_rows() == 1, crate::codes::coded("21000", format!("one value, not {} rows", row.num_rows())));
         Ok(row)
     }
 
@@ -1182,7 +1180,7 @@ fn async_(r: &mut Reader, handle: Option<String>) -> Result<Option<Box<dyn Step>
 impl Step for Async {
     fn run<'a>(&'a self, r: &'a mut Runner<'_>, at: usize, path: String) -> BoxFuture<'a, Result<Flow>> {
         Box::pin(async move {
-            ensure!(!crate::txn::open(), "ASYNC runs outside a transaction (it would share it): COMMIT first");
+            ensure!(!crate::txn::open(), crate::codes::coded("25001", "ASYNC runs outside a transaction (it would share it): COMMIT first"));
             let handle = self.1.as_ref().map(|_| crate::runs::new_id());
             if let (Some(name), Some(h)) = (&self.1, &handle) {
                 Box::pin(crate::vars::apply(r.app, crate::vars::Change::Set { name: name.clone(), value: format!("'{h}'") }, &r.who.scope)).await?;
@@ -1194,7 +1192,7 @@ impl Step for Async {
                 let out = match (out, child.settle().await) {
                     (Err(e), _) | (_, Err(e)) => Err(e),
                     (Ok(Flow::Next), _) => Ok(()),
-                    (Ok(_), _) => Err(anyhow::anyhow!("LEAVE, ITERATE and RETURN can't leave an ASYNC statement: it runs apart (keep the loop inside it, as ASYNC BEGIN LOOP … END LOOP; END, and RETURN after AWAIT)")),
+                    (Ok(_), _) => Err(crate::codes::coded("42601", "LEAVE, ITERATE and RETURN can't leave an ASYNC statement: it runs apart (keep the loop inside it, as ASYNC BEGIN LOOP … END LOOP; END, and RETURN after AWAIT)")),
                 };
                 (at, h, out)
             }));
@@ -1357,7 +1355,7 @@ impl Step for Say {
         Box::pin(async move {
             match self {
                 Say::Raise { level: None, args } if args.is_empty() => {
-                    let (code, said) = r.caught.last().cloned().context("RAISE; raises the error being handled, so it goes in an EXCEPTION handler")?;
+                    let (code, said) = r.caught.last().cloned().ok_or_else(|| crate::codes::coded("0Z002", "RAISE; raises the error being handled, so it goes in an EXCEPTION handler"))?;
                     return Err(crate::codes::coded(code, said));
                 }
                 Say::Raise { level, args } => {
@@ -1481,13 +1479,13 @@ impl Step for Execute {
             if !self.into.is_empty() {
                 let batches = match out.is_rows() {
                     true => &out.rows,
-                    false => bail!("INTO ${}: the statement gave no rows", self.into[0]),
+                    false => bail!(crate::codes::coded("P0002", format!("INTO ${}: the statement gave no rows", self.into[0]))),
                 };
                 let first = batches.iter().find(|b| b.num_rows() > 0);
                 for (i, name) in self.into.iter().enumerate() {
                     match first {
                         Some(b) if i < b.num_columns() => r.set(name, b.column(i).slice(0, 1).as_ref()).await?,
-                        Some(b) => bail!("INTO ${name}: the answer has {} columns (one variable per column: INTO $a, $b for two columns)", b.num_columns()),
+                        Some(b) => bail!(crate::codes::coded("42601", format!("INTO ${name}: the answer has {} columns (one variable per column: INTO $a, $b for two columns)", b.num_columns()))),
                         None => Box::pin(crate::vars::apply(r.app, crate::vars::Change::Set { name: name.clone(), value: "NULL".into() }, &r.who.scope)).await.map(|_| ())?,
                     }
                 }

@@ -24224,7 +24224,7 @@ def objects():
     kept = q("SELECT a FROM v")
     q("CREATE OR REPLACE VIEW v AS SELECT a + 1 AS a FROM t")
     both = http("CREATE OR REPLACE VIEW IF NOT EXISTS v AS SELECT 1")
-    checks["views: IF NOT EXISTS leaves it, OR REPLACE replaces it, both at once refused"] = kept == [{"a": 7}] and q("SELECT a FROM v") == [{"a": 8}] and both[0] == 500
+    checks["views: IF NOT EXISTS leaves it, OR REPLACE replaces it, both at once refused"] = kept == [{"a": 7}] and q("SELECT a FROM v") == [{"a": 8}] and both[0] == 400
     q("CREATE TABLE orders (id BIGINT, region VARCHAR, amount BIGINT)")
     q("INSERT INTO orders VALUES (1, 'eu', 10), (2, 'us', 20), (3, 'eu', 30)")
     q("CREATE MATERIALIZED VIEW eu AS SELECT id, amount FROM orders WHERE region = 'eu'")
@@ -24275,8 +24275,8 @@ def objects():
     kept = [http(f"CREATE OR REPLACE {k}") for k in ("SCHEMA s1", "DATABASE d1", "USER u1 PASSWORD 'pw-0123456789'", "ROLE r1")]
     info.update({"macros": macros, "secrets": secrets, "externals": externals, "temps": temps, "kept": [str(k[2])[:160] for k in kept]})
     checks["macros, secrets, external tables, a session's temporary tables, views and secrets: IF NOT EXISTS, OR REPLACE, both refused"] = \
-        macros == [[{"x": 2}], [{"x": 4}], 500] and secrets == [True, 409, [{"scope": "http://127.0.0.1:9/c/"}], 500] \
-        and externals == [True, 409, [{"a": 1}], [{"a": "1"}], 400] and temps == [200, 200, {"secret": "ts", "temporary": True, "exists": True}, [{"a": 1}], [{"a": 3}], 500, 500, 500, 500]
+        macros == [[{"x": 2}], [{"x": 4}], 400] and secrets == [True, 409, [{"scope": "http://127.0.0.1:9/c/"}], 400] \
+        and externals == [True, 409, [{"a": 1}], [{"a": "1"}], 400] and temps == [200, 200, {"secret": "ts", "temporary": True, "exists": True}, [{"a": 1}], [{"a": 3}], 400, 400, 400, 409]
     checks["OR REPLACE of a schema, a database, a user or a role: refused by its words (501, 0A000), saying what it would drop"] = all(k[0] == 501 for k in kept) \
         and all("everything in it" in str(k[2]) for k in kept[:2]) and all("rights given to it" in str(k[2]) for k in kept[2:])
     # DETACH: rows stay, the flow stops, what follows keeps following the table
@@ -24291,7 +24291,7 @@ def objects():
     checks["DETACH: its rows stay a table, the flow stops, it takes INSERTs, what follows it keeps following"] = \
         sorted(r["id"] for r in q("SELECT id FROM eu")) == [1, 3, 9] and sorted(r["id"] for r in q("SELECT id FROM eu_big")) == [3, 9] \
         and q("SELECT s FROM sums WHERE region = 'us'") == [{"s": 20}] and q("SELECT n FROM w WHERE region = 'us'") == [{"n": 2}] \
-        and http("ALTER MATERIALIZED VIEW t DETACH")[0] == 500
+        and http("ALTER MATERIALIZED VIEW t DETACH")[0] == 400
     # A view fed by a topic (a Pondra node's Kafka port): made again by OR REPLACE it fills again
     # (its old offsets forgotten); DETACH stops its reading and keeps its rows as a table
     other, pk = new_lake(), A.port + 70
@@ -24338,7 +24338,7 @@ def objects():
                                      "MERGE INTO orders USING t ON orders.id = t.a WHEN MATCHED THEN UPDATE SET amount = 1, amount = 2",
                                      "MERGE INTO orders o USING t AS o ON o.id = o.a WHEN MATCHED THEN DELETE")]
     interval = q("SELECT 3 * INTERVAL '37 seconds' AS a, INTERVAL '1 month' * 2.5 AS b")
-    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [500, 400, 500] and interval == [{"a": "00:01:51", "b": "2 mons 15 days"}]
+    checks["MERGE's mistakes refused; n * INTERVAL as Postgres"] = refused == [400, 400, 400] and interval == [{"a": "00:01:51", "b": "2 mons 15 days"}]
     # Other engines' spellings of what Pondra does, and what a write may say that it doesn't, refused
     # (each was read and then dropped: the table had no partitions, OR IGNORE replaced the row)
     q("CREATE TABLE laid (ts TIMESTAMP, user_id BIGINT, url VARCHAR) PARTITION BY days(ts) CLUSTER BY (user_id, url)")
@@ -24349,7 +24349,7 @@ def objects():
     engine = http("CREATE TABLE laid4 (ts TIMESTAMP) ENGINE = MergeTree")
     info["laid"] = [shape, twice[2], engine[2]]
     checks["PARTITION BY, PARTITIONED BY and CLUSTER BY are the table's options; given twice, or ENGINE =, refused"] = \
-        shape == {"laid": ("day(ts)", ["user_id", "url"]), "laid2": ("user_id", ["ts"])} and twice[0] == 500 and engine[0] == 501  # (ENGINE =: not taken, 0A000)
+        shape == {"laid": ("day(ts)", ["user_id", "url"]), "laid2": ("user_id", ["ts"])} and twice[0] == 400 and engine[0] == 501  # (ENGINE =: not taken, 0A000)
     # A table's layout as clauses, in any order and beside WITH (the SQL review's 1A, `layout.rs`)
     q("CREATE TABLE lay_s (user_id BIGINT PRIMARY KEY, seen TIMESTAMP, page VARCHAR) CLUSTER BY (page) TTL seen + INTERVAL '1 hour' "
       "PARTITION BY day(seen) SEQUENCE BY seen WITH (publish = (delta, iceberg), retention = '7 days')")
@@ -24367,7 +24367,7 @@ def objects():
     checks["SEQUENCE BY, TTL and MERGE sum are the table's options, in any order beside WITH; ALTER TABLE … TTL; mistakes refused"] = \
         laid == {"lay_s": ("day(seen)", ["page"], "seen", ["seen", 7200], {}, ["delta", "iceberg"]),
                  "lay_t": (None, [], None, None, {"amount": "sum", "n": "count"}, [])} \
-        and totals == [{"region": "eu", "amount": 8.0, "n": 2}] and wrong == [500, 500, 400]  # (the last refused as the table's definition: 42P16)
+        and totals == [{"region": "eu", "amount": 8.0, "n": 2}] and wrong == [400, 400, 400]  # (the last refused as the table's definition: 42P16)
     q("CREATE TABLE keyed (id BIGINT PRIMARY KEY, v VARCHAR)")
     q("INSERT INTO keyed VALUES (1, 'a'), (2, 'b')")
     q("INSERT OR IGNORE INTO keyed VALUES (1, 'x'), (3, 'c')")
@@ -24379,7 +24379,7 @@ def objects():
     after = q("SELECT id, v FROM keyed ORDER BY id")
     info["keyed"] = [upserted, refused, returned, after]
     checks["INSERT OR IGNORE, INSERT IGNORE and INSERT OR REPLACE as ON CONFLICT; OR ABORT and OVERWRITE refused, RETURNING answered"] = \
-        upserted == [{"id": 1, "v": "a"}, {"id": 2, "v": "B"}, {"id": 3, "v": "c"}, {"id": 4, "v": "d"}] and refused == [500, 501] \
+        upserted == [{"id": 1, "v": "a"}, {"id": 2, "v": "B"}, {"id": 3, "v": "c"}, {"id": 4, "v": "d"}] and refused == [400, 501] \
         and returned == [[{"id": 7}], [{"id": 1}]] \
         and after == [{"id": 1, "v": "h"}, {"id": 2, "v": "B"}, {"id": 3, "v": "c"}, {"id": 4, "v": "d"}, {"id": 7, "v": "g"}]
     q("CREATE TABLE past (a BIGINT)")
@@ -24761,7 +24761,7 @@ def constraints():
     q('INSERT INTO "User" VALUES (2, \'p@x\')')
     info["index"] = by_index
     checks["CREATE UNIQUE INDEX [IF NOT EXISTS] on columns is a UNIQUE (23505), DROP INDEX drops it; on an expression or with WHERE refused"] = \
-        by_index[0][1] == "23505" and "User_email_key" in by_index[0][2] and by_index[1][0] == by_index[2][0] == 500 and \
+        by_index[0][1] == "23505" and "User_email_key" in by_index[0][2] and by_index[1][0] == by_index[2][0] == 400 and \
         q('SELECT count(*) AS n FROM "User"')[0]["n"] == 2
     q("ALTER TABLE users RENAME COLUMN email TO mail")
     renamed = err("INSERT INTO users VALUES (600, 'a@x', 'renamed')")
@@ -25390,8 +25390,8 @@ def enums():
     q("CREATE TABLE people (id INT, name TEXT, feeling mood)")
     q("CREATE TABLE t2 (id INT, size ENUM('s', 'm', 'l'))")
     info["types"] = [same, again, bad_types, temp_enum]
-    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat 409, OR REPLACE by its words 501, the rest 500)"] = \
-        same[0] == 200 and again[0] == 409 and all(r[0] == 500 for r in bad_types[:2]) and bad_types[2][0] == 501 and temp_enum[0] == 500
+    checks["CREATE TYPE … AS ENUM makes a type; IF NOT EXISTS again is fine; a repeat, an empty or duplicate label list, OR REPLACE and a temporary table's enum column are refused (a repeat, of the type or a label, 409; no labels 400; what is not taken 501)"] = \
+        same[0] == 200 and again[0] == 409 and [r[0] for r in bad_types] == [400, 409, 501] and temp_enum[0] == 501
     # Labels and NULL go in from every door; SELECT reads them back as text
     q("INSERT INTO people VALUES (1, 'Ann', 'happy'), (2, 'Bo', 'sad'), (3, 'Cy', NULL)")
     q("INSERT INTO people SELECT id + 10, name, feeling FROM people WHERE id = 2")
@@ -30164,7 +30164,7 @@ def registry():
         notice[0] == 200 and "nothing is built" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
         and pg == [{"indexname": "visits_lower", "indexdef": "CREATE INDEX visits_lower ON public.visits USING brin (lower(path)) WHERE (path IS NOT NULL)"},
                    {"indexname": "visits_page_idx", "indexdef": "CREATE INDEX visits_page_idx ON public.visits USING btree (path)"}] \
-        and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 404, 500, 500, 409, 409] \
+        and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 404, 400, 400, 409, 409] \
         and "hnsw" in refused_ix[2][1] and "a view" in refused_ix[0][1] and "an index has the name" in refused_ix[4][1] \
         and after_column == ["clicks_lower_page", "orders_region_at_idx"] and after_table == after_column \
         and show("index", "sales.orders_region_at_idx") == "CREATE INDEX orders_region_at_idx ON sales.orders_2025 (region, at DESC);"
@@ -30187,7 +30187,7 @@ def registry():
     checks["CREATE OR ALTER TABLE: made, then nothing to do, a column added, options taken away, a type widened; what would lose rows refused"] = \
         first.get("created") is True and same.get("unchanged") is True and "+ note" in grown.get("altered", []) \
         and any(a.startswith("CLUSTER BY") for a in grown.get("altered", [])) and any(a.startswith("retention") for a in grown.get("altered", [])) \
-        and "n bigint" in widened2.get("altered", []) and [r[0] for r in refused] == [500, 500, 500, 400, 500] and "can only widen" in refused[3][1] \
+        and "n bigint" in widened2.get("altered", []) and [r[0] for r in refused] == [400, 400, 501, 400, 400] and "can only widen" in refused[3][1] \
         and q("SELECT id, kind, note, n FROM events") == [{"id": 1, "kind": "a"}] \
         and q("SELECT * FROM recent") == [{"id": 1, "kind": "a"}] and "CLUSTER BY" not in show("table", "events")
     q("CREATE TABLE kv (k BIGINT PRIMARY KEY, v VARCHAR)")
@@ -30482,7 +30482,7 @@ def find():
     refused = [http(s) for s in ("SELECT * FROM pondra.find('')", "SELECT * FROM pondra.find('x', kind => 'nothing')", "SELECT * FROM pondra.find(42)")]
     info["refused"] = refused
     checks["refused by name: no words, a kind there isn't, a call that isn't pondra.find('words')"] = \
-        [r[0] for r in refused] == [500, 500, 500] and "give the words" in refused[0][1] and "no kind nothing" in refused[1][1] and "pondra.find('words'" in refused[2][1]
+        [r[0] for r in refused] == [400, 400, 400] and "give the words" in refused[0][1] and "no kind nothing" in refused[1][1] and "pondra.find('words'" in refused[2][1]
 
     # never a remembered answer: a table made and a comment set are found at once
     before = [r for r in q("SELECT * FROM pondra.find('newthing')") if r["is"] == "object" and r["name"] == "newthing"]

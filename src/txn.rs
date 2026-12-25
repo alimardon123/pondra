@@ -5160,7 +5160,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         Stmt::InsertInto(t, _, q) => (t.clone(), Some(q.clone())), // (its column list placed below, on the entry stored_table reads)
         Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => (stmt.table(), None),
         Stmt::Refused(code, why) => return Err(crate::codes::coded(*code, why.clone())), // (in its own words, in a transaction or out of one: 11-30 audit L11)
-        Stmt::Invalid(why) => bail!(why.clone()), // (as `run_listed` says it)
+        Stmt::Invalid(why) => return Err(crate::write::unread(why)), // (as `run_listed` says it)
         _ => return Err(crate::codes::coded("0A000", format!("{}: not in a transaction (yet): run it outside one", stmt.table()))),
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;

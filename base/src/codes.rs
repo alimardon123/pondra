@@ -251,6 +251,22 @@ pub const IN_THE_STANDARD_BUILD: &str = "use the standard pondra program, which 
 /// `code`: an error with that SQLSTATE.
 pub fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error { anyhow::Error::new(Coded(code, message.into())) }
 
+/// `e`, with `code` where neither a typed error nor its words say one: what a reader of statements refuses is how one was
+/// written (42601), so its caller says that once, where the reading ends, and none of it is an internal error (XX000,
+/// which HTTP answers 500).
+pub fn or(code: &'static str, e: anyhow::Error) -> anyhow::Error {
+    match of(&e) {
+        "XX000" => coded(code, format!("{e:#}")),
+        _ => e,
+    }
+}
+
+/// A request's JSON body as a `T`: one that can't be read is its caller's mistake (22P02), told with the `shape` it should
+/// have.
+pub fn body<'a, T: serde::Deserialize<'a>>(json: &'a [u8], shape: &str) -> anyhow::Result<T> {
+    serde_json::from_slice(json).map_err(|e| coded("22P02", format!("the request's body can't be read: {e}; send {shape}")))
+}
+
 /// `coded`, as a function of the engine's says it.
 pub fn refused(code: &'static str, message: impl Into<String>) -> datafusion::error::DataFusionError { for_datafusion(coded(code, message)) }
 
@@ -652,7 +668,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
-        _ if has("overflow") || has("out of range") => "22003",                                 // numeric_value_out_of_range
+        _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003",                                 // numeric_value_out_of_range
         _ if has("can't cast value") || has("too large to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
         _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
         _ if nan_into_decimal(&t) => "0A000", // feature_not_supported (NaN into a decimal: the planner's own cast, as `casts::into` refuses it)
@@ -678,6 +694,14 @@ fn by_words(text: &str) -> &'static str {
         _ if has(" column: it stays") || has("one table at a time") || has("'s last column (drop table") => "0A000", // (a node's ALTER TABLE: a key, partition, TTL or order column dropped)
         _ if has("read-only") || has("read only") => "25006",                                   // read_only_sql_transaction
         _ if has("names given") => "42P10", // invalid_column_reference (a derived table's names that don't match its columns, `AS d(x, y, z)`; last, as a name of a column or table is the user's own text)
+        // (DataFusion's planner, on a statement Postgres refuses with these)
+        _ if has("schema contains duplicate unqualified") => "42701",                           // duplicate_column (`CREATE TABLE t (a INT, a INT)`)
+        _ if has("schema contains duplicate") || has("with query name") => "42712",             // duplicate_alias (`FROM a, a`, two CTEs of one name)
+        _ if has("queries have different number of columns") || has("requires a table name") => "42601", // syntax_error (a UNION's sides, `SHOW COLUMNS` of nothing)
+        _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
+        _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
+        _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
         _ => "XX000",                                                                          // internal_error
     }
 }
@@ -758,13 +782,16 @@ const KINDS: &[(&str, Kind)] = &[
     ("34000", Kind::Missing), // invalid_cursor_name: no such cursor
     ("26000", Kind::Missing), // invalid_sql_statement_name: no such prepared statement
     ("42P07", Kind::Exists),
+    ("42P04", Kind::Exists), // duplicate_database (a lake is in that place: `ddl::TAKEN`)
     ("42701", Kind::Exists),
     ("42710", Kind::Exists), // duplicate_object (a connection's name taken: `connect.rs`)
     ("23505", Kind::Exists),
     ("53300", Kind::Busy),
     ("0A000", Kind::Unsupported),
+    ("54001", Kind::Invalid), // statement_too_complex (functions, views or procedures calling each other 16 deep)
     ("54000", Kind::TooBig), // program_limit_exceeded (a page's rows past PONDRA_WEB_SEND_MB: too big to send)
     ("57014", Kind::Timeout),
+    ("58P01", Kind::Missing), // undefined_file (a file, or a folder's lake, that a statement names)
     ("58030", Kind::Unavailable), // io_error: the bucket or another node didn't answer
     ("40003", Kind::Internal), // statement_completion_unknown: a write's answer lost, which may have landed; not to send blindly again (`log::Refusal::told`): 500, Flight's Internal, Iceberg's CommitStateUnknownException
     ("40", Kind::Retry),
@@ -781,6 +808,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("42", Kind::Invalid),
     ("P0", Kind::Invalid),
     ("38", Kind::Invalid),
+    ("0Z", Kind::Invalid), // stacked_diagnostics_accessed_without_active_handler (a bare RAISE outside a handler)
     ("0L", Kind::Invalid), // invalid_grantor, invalid_grant_operation (a privilege its kind doesn't have)
 ];
 
@@ -794,7 +822,7 @@ pub fn kind(code: &str) -> Kind {
 /// The HTTP status of a SQLSTATE (ADR-036 §4), by its kind. A client's own mistake — bad SQL, a value that breaks a
 /// constraint, a name that isn't there — is a 4xx, so a proxy, a monitor or a tool reads it as the user's error, not a
 /// server fault; a transient condition (catching up, a timeout, the bucket not answering) is 503, to try again; only a
-/// real fault (XX, 58, an unknown code) is 500. The body still carries the message and `x-pondra-sqlstate` the exact
+/// real fault (XX, 58 but a file that isn't there, an unknown code) is 500. The body still carries the message and `x-pondra-sqlstate` the exact
 /// code, for a client that wants more than the class.
 pub fn http(code: &str) -> u16 {
     match kind(code) {
@@ -815,6 +843,17 @@ pub fn http(code: &str) -> u16 {
 mod tests {
     /// A place counts where a name starts there whose last part is the one the error names, in any case: `t.nope` and
     /// `"Nope"` for `nope`, `t` for `crm.t`; never inside a word, nor on another name.
+    #[test]
+    fn a_body_that_cant_be_read_is_its_callers_mistake() {
+        for json in ["", "{", "{}", "[]", "5", "{\"to\": 5}", "{\"to\": \"x\"} more"] {
+            let e = super::body::<std::collections::BTreeMap<String, String>>(json.as_bytes(), "{\"to\": \"x\"}");
+            match json {
+                "{}" => assert!(e.is_ok()),
+                _ => assert_eq!(super::of(&e.expect_err(json)), "22P02", "{json}"),
+            }
+        }
+    }
+
     #[test]
     fn a_place_is_checked_by_the_name_standing_there() {
         let sql = "SELECT t.nope, \"Nope\", nope2 FROM t";
@@ -841,19 +880,19 @@ mod tests {
     fn each_code_has_one_kind_and_each_door_reads_the_kind() {
         use super::{http, kind, Kind::*};
         // (every code Pondra sends, 11-03; the HTTP statuses are the ones before kinds, except a missing cursor, prepared
-        // statement or savepoint, which were 500, a fault, and are now the user's 404 and 400)
+        // statement or savepoint, which were 500, a fault, and are now the user's 404 and 400, as statements too deep are)
         let cases = [
             ("08001", Unavailable, 503), ("08P01", Unavailable, 503), ("0A000", Unsupported, 501), ("20000", Internal, 500),
             ("21000", Invalid, 400), ("22003", Invalid, 400), ("22P02", Invalid, 400), ("2202E", Invalid, 400),
             ("23502", Refused, 400), ("23514", Refused, 400), ("23503", Refused, 400), ("23505", Exists, 409), ("25006", Refused, 400), ("25P02", Refused, 400),
             ("26000", Missing, 404), ("28000", SignIn, 401), ("28P01", SignIn, 401), ("2BP01", State, 409), ("34000", Missing, 404),
             ("38000", Invalid, 400), ("3B001", Invalid, 400), ("3D000", Missing, 404), ("3F000", Missing, 404),
-            ("40001", Retry, 409), ("40P01", Retry, 409), ("42501", Denied, 403), ("42601", Invalid, 400), ("42701", Exists, 409), ("42710", Exists, 409), ("0LP01", Invalid, 400),
+            ("40001", Retry, 409), ("40P01", Retry, 409), ("42501", Denied, 403), ("42601", Invalid, 400), ("42701", Exists, 409), ("42710", Exists, 409), ("0LP01", Invalid, 400), ("0Z002", Invalid, 400),
             ("42703", Missing, 404), ("42704", Missing, 404), ("42723", Invalid, 400), ("42804", Invalid, 400), ("42809", Invalid, 400), ("42830", Invalid, 400), ("42883", Missing, 404), ("42P01", Missing, 404),
-            ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
-            ("54000", TooBig, 413), ("54001", Internal, 500), ("55000", State, 409), ("55P03", State, 409), ("57014", Timeout, 503),
+            ("42P04", Exists, 409), ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
+            ("54000", TooBig, 413), ("54001", Invalid, 400), ("55000", State, 409), ("55P03", State, 409), ("57014", Timeout, 503),
             ("57P01", Unavailable, 503), ("57P03", Unavailable, 503), ("58000", Internal, 500), ("58030", Unavailable, 503),
-            ("58P01", Internal, 500), ("P0001", Invalid, 400), ("XX000", Internal, 500), ("XX001", Internal, 500), ("ZZ999", Internal, 500),
+            ("58P01", Missing, 404), ("P0001", Invalid, 400), ("XX000", Internal, 500), ("XX001", Internal, 500), ("ZZ999", Internal, 500),
         ];
         for (code, k, status) in cases {
             assert_eq!((kind(code), http(code)), (k, status), "{code}");

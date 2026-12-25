@@ -38,7 +38,7 @@ pub(crate) use crate::rules::create::{definition, option, option_text};
 /// `"partition_by": "day(ts)"` (append tables; a column, or year/month/day/hour of a timestamp) so
 /// no file mixes partitions.
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "neither a list of columns nor a table's definition")]
 enum TableSpec {
     Columns(Vec<(String, String)>),
     Full {
@@ -203,7 +203,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
-    let parsed: TableSpec = serde_json::from_str(spec)?;
+    let parsed: TableSpec = crate::codes::body(spec.as_bytes(), r#"[["id", "Int64"], …] or {"columns": [["id", "Int64"], …], "key": ["id"]}"#)?;
     // (a CREATE sent again, whose first try made the table: its answer says so, `ctas`)
     let made_before = |m: &TableMeta| Def::Made(j!({"table": name, "publish": m.publish, "duplicate": true}));
     if let TableSpec::Full { table_format: Some(f), .. } = &parsed {
@@ -1502,7 +1502,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
         // `CREATE TABLE t LIKE s` takes s's columns and their types, as Postgres's does by default
         // (made with none, it was a table of no columns).
         (Some(ast::CreateTableLikeKind::Plain(l) | ast::CreateTableLikeKind::Parenthesized(l)), _) => {
-            ensure!(c.columns.is_empty() && c.query.is_none(), "CREATE TABLE {} LIKE {}: columns or a query, or LIKE, not both", c.name, l.name);
+            ensure!(c.columns.is_empty() && c.query.is_none(), crate::codes::coded("42601", format!("CREATE TABLE {} LIKE {}: columns or a query, or LIKE, not both", c.name, l.name)));
             (enums, sql_types) = crate::types::of_table(from, &object(&l.name)).await; // (its enum and uuid columns are those here too)
             let sql = format!("SELECT * FROM {} LIMIT 0", l.name);
             crate::engine::sql(&session_for(from, &sql, "", None, scope).await?, &sql).await?.schema().fields().iter().cloned().collect::<Vec<_>>()
@@ -1527,7 +1527,7 @@ async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope
                     fields
                 }
                 false => {
-                    ensure!(fields.len() == c.columns.len(), "CREATE TABLE {} names {} columns, and its query gives {}", c.name, c.columns.len(), fields.len());
+                    ensure!(fields.len() == c.columns.len(), crate::codes::coded("42601", format!("CREATE TABLE {} names {} columns, and its query gives {}", c.name, c.columns.len(), fields.len())));
                     declared().await?
                 }
             }
@@ -2791,7 +2791,7 @@ async fn settle_body(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &Ar
     use futures::StreamExt;
     let ctx = lake.session();
     let live: Vec<(&str, &str, &str)> = meta.live().collect(); // (stored name, SQL name, type)
-    let stored = |n: &str| -> Result<String> { Ok(rules.column(n).ok_or_else(|| anyhow::anyhow!("no column {n}"))?.stored.clone()) };
+    let stored = |n: &str| -> Result<String> { Ok(rules.column(n).ok_or_else(|| crate::codes::coded("42703", format!("no column {n}")))?.stored.clone()) };
     let mut seen = crate::rules::Expected::default(); // (what the parents were read as of, over every link: `Checked::add`)
     for l in crate::rules::links::in_order(rules, table).filter(|l| l.parent == table) {
         // (the files hold stored names, one column once even when a link names it on both sides)
@@ -3192,7 +3192,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
             if new_table(lake, &f.table).await? != f.table || entry.is_some() {
                 return Err(already(&f.table));
             }
-            ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), "{} is a view", f.table);
+            ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), crate::codes::coded("42809", format!("{} is a view", f.table)));
             crate::ddl::unclaimed(lake, &f.table).await?;
             if new_folder(lake, &f.table).await? != made.folder {
                 return Err(crate::codes::coded("40001", format!("could not serialize the CREATE TABLE {} … AS: its folder was taken while its rows were written. Run it again", f.table)));
@@ -3605,7 +3605,7 @@ async fn rewritten_on_node(app: &crate::app::App, stmt: &Stmt, job: &str, by: &c
 /// refused.
 async fn there(lake: &Lake, c: &ast::CreateTable, job: &str) -> Result<Option<bool>> {
     let name = object(&c.name);
-    ensure!(!(c.or_replace && c.if_not_exists), "CREATE OR REPLACE TABLE … IF NOT EXISTS: one or the other");
+    ensure!(!(c.or_replace && c.if_not_exists), crate::codes::coded("42601", "CREATE OR REPLACE TABLE … IF NOT EXISTS: one or the other"));
     let (other, table) = crate::ddl::resolve(lake, &name).await?;
     let lake = other.unwrap_or_else(|| lake.arc());
     match lake.cat.get::<TableMeta>(&table_key(&table)).await? {
@@ -4447,10 +4447,13 @@ async fn leave_mark(app: &crate::app::App, lake: &Arc<Lake>, there: bool, table:
     Ok(())
 }
 
+/// `Stmt::Invalid`'s refusal: how the statement was written, unless its words say another kind.
+pub(crate) fn unread(why: &str) -> anyhow::Error { crate::codes::or("42601", anyhow::anyhow!("{why}")) }
+
 /// `run_listed`'s statement itself, whether it was sent before or not.
 async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     if let Stmt::Invalid(why) = stmt {
-        bail!(why);
+        return Err(unread(&why));
     }
     if let Stmt::Refused(code, why) = stmt {
         return Err(crate::codes::coded(code, why));
@@ -4472,7 +4475,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     if inbox {
         not_by_inbox(&stmt)?;
     } else {
-        ensure!(!app.members.reader(), "read-only node"); // (above a view of a folder's write: a reader writes no file either)
+        ensure!(!app.members.reader(), crate::codes::coded("25006", "read-only node")); // (above a view of a folder's write: a reader writes no file either)
     }
     if let Stmt::UndropFile(path) = &stmt {
         return crate::files::undrop(&app.lake, path, &by.name, &by.scope).await; // (the lake's files: a writer's, and a `.py` an admin's, `rights::asks`)
@@ -4542,7 +4545,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
         let (names, query) = match &stmt {
             Stmt::Insert(_, query) => (None, query),
             Stmt::InsertInto(_, names, query) => (Some(names.clone()), query),
-            _ => return Err(crate::table_formats::may(&stmt.table(), &crate::ext_names::spec(&target).map(|s| s.format).unwrap_or_default(), asks(&stmt)).err().unwrap_or_else(|| anyhow::anyhow!("{}: another engine's table", stmt.table()))),
+            _ => return Err(crate::table_formats::may(&stmt.table(), &crate::ext_names::spec(&target).map(|s| s.format).unwrap_or_default(), asks(&stmt)).err().unwrap_or_else(|| crate::codes::coded("42809", format!("{}: another engine's table", stmt.table())))),
         };
         return crate::write_outside::insert(lake, &target, &stmt.table(), names, query, &job, &by.scope).await;
     }
@@ -4552,7 +4555,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
         let named = spec.urls.join(", ");
         return Err(match crate::table_formats::named(&spec.format) {
             Some(f) => crate::table_formats::refused(&named, f, asks(&stmt)),
-            None => anyhow::anyhow!("{named}: files; {} changes a table (another engine's, {}, as its format says), and files are written anew with COPY … TO", asks(&stmt).said(), crate::table_formats::names()),
+            None => crate::codes::coded("0A000", format!("{named}: files; {} changes a table (another engine's, {}, as its format says), and files are written anew with COPY … TO", asks(&stmt).said(), crate::table_formats::names())),
         });
     }
     if let Stmt::AddKey(..) | Stmt::AddFilled(..) | Stmt::Retype(..) = &stmt {
@@ -4698,8 +4701,8 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
                 recorded => recorded,
             };
         }
-        (None, _) => bail!("no table {table}"),
-        _ => bail!("UPDATE and DELETE need a keyed table (append tables only take INSERTs)"),
+        (None, _) => bail!(crate::codes::coded("42P01", format!("no table {table}"))),
+        _ => bail!(crate::codes::coded("42809", "UPDATE and DELETE need a keyed table (append tables only take INSERTs)")),
     };
     // Through the one write path (`Writer`, step 9 piece 2a): the statement's rights, its rows shaped once (each jsonb in
     // its own form, so `RETURNING` answers what is held) and held by its writer's INSERT filter, then the log, which doesn't
@@ -5725,7 +5728,7 @@ async fn prepare(query: &Lake, target: &Arc<Lake>, table: &str, named: Option<&s
             let ctx = open(crate::pg_catalog::session_for_write(query, sql, None, scope).await?);
             Ok(write_files(target, &ctx, table, sql, job, stamped).await?.map(|f| Request::Files(Files { by: author.cloned(), ..f })))
         }
-        (None, _) => bail!("no table {table}"),
+        (None, _) => bail!(crate::codes::coded("42P01", format!("no table {table}"))),
         _ => bail!("{table}: not a statement another machine's writer carries out"),
     }
 }
@@ -5801,7 +5804,7 @@ pub(crate) async fn apply_once(lake: &Lake, lock: &crate::lake_lock::LakeLock, d
 /// The refusal for a write to a lake attached here read-only, with a key that only reads it (`across`, and a guest
 /// that writes: `Node::start`).
 pub(crate) fn read_only_refused(dir: &str) -> anyhow::Error {
-    anyhow::anyhow!("{dir} is attached here read-only, with a key that only reads it: write it through its own server")
+    crate::codes::coded("25006", format!("{dir} is attached here read-only, with a key that only reads it: write it through its own server"))
 }
 
 /// A lake on another server, read here with a read-only key (ADR-058): nothing here writes its

@@ -542,10 +542,10 @@ pub fn enum_labels(t: &ast::DataType) -> Result<Option<Vec<String>>> {
 
 /// Labels an enum may have: some, each once, none empty or too long (Postgres's 63 bytes).
 pub(crate) fn labelled(labels: &[String]) -> Result<()> {
-    ensure!(!labels.is_empty(), "an enum has at least one label: ENUM ('a', 'b')");
+    ensure!(!labels.is_empty(), crate::codes::coded("42601", "an enum has at least one label: ENUM ('a', 'b')"));
     for (i, l) in labels.iter().enumerate() {
-        ensure!(!l.is_empty() && l.len() <= 63, "invalid enum label \"{l}\": labels are 1 to 63 bytes long");
-        ensure!(!labels[..i].contains(l), "enum label \"{l}\" used more than once");
+        ensure!(!l.is_empty() && l.len() <= 63, crate::codes::coded("42602", format!("invalid enum label \"{l}\": labels are 1 to 63 bytes long")));
+        ensure!(!labels[..i].contains(l), crate::codes::coded("42710", format!("enum label \"{l}\" used more than once")));
     }
     Ok(())
 }
@@ -554,12 +554,7 @@ pub(crate) fn labelled(labels: &[String]) -> Result<()> {
 
 /// A table's definition refused: invalid_table_definition (42P16) unless the error says its own
 /// code, never an internal error (XX000, which HTTP answers 500).
-pub(crate) fn definition(e: anyhow::Error) -> anyhow::Error {
-    match crate::codes::of(&e) {
-        "XX000" => crate::codes::coded("42P16", format!("{e:#}")),
-        _ => e,
-    }
-}
+pub(crate) fn definition(e: anyhow::Error) -> anyhow::Error { crate::codes::or("42P16", e) }
 
 /// An option's value as text: a string however quoted (`'op = ''D'''` is `op = 'D'`, `E'a\\b'` is `a\b`), anything
 /// else as written.

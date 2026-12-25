@@ -247,10 +247,10 @@ pub async fn load(lake: &Lake) -> Result<()> {
         // (a backup keeps its bases' files as its own, under `data/_bases` (`backup::place`): one whose catalog names a base
         // was written so, and its bases are not opened, since a read of one reads whatever path or node its catalog names)
         if !b.lakes.is_empty() && crate::backup::frozen(lake) {
-            bail!("{} is a backup, whose base files are its own (data/_bases): its catalog names bases, so it isn't opened", lake.url);
+            bail!(crate::codes::coded("0A000", format!("{} is a backup, whose base files are its own (data/_bases): its catalog names bases, so it isn't opened: make the backup again", lake.url)));
         }
         for base in b.lakes.values() {
-            ensure!(same_kind(&lake.url, &base.url), "{} can't be a base of {}: a branch lives where its base does", base.url, lake.url);
+            ensure!(same_kind(&lake.url, &base.url), crate::codes::coded("0A000", format!("{} can't be a base of {}: a branch lives where its base does, so make it there", base.url, lake.url)));
         }
         let secrets = match b.lakes.values().any(|b| b.read_only) {
             true => crate::ext::list(lake).await?,
@@ -285,10 +285,10 @@ pub async fn create(lake: &Lake, name: &str, if_not_exists: bool, dir: Option<St
     let (base, inherited) = base(lake, &of.from).await?;
     let away = lake.node.reaches.of(&base); // (a base on another server: its key and its leader's URL, ADR-058)
     let dir = crate::ddl::full(&dir.unwrap_or_else(|| crate::ddl::beside(&lake.url, name)))?;
-    ensure!(same_kind(&dir, &base), "a branch lives where its base does: {base} is {}", if crate::store::served(&base) { "a node's lake" } else if base.contains("://") { "in a bucket" } else { "a folder on this machine" });
+    ensure!(same_kind(&dir, &base), crate::codes::coded("0A000", format!("a branch lives where its base does, so give a LOCATION there: {base} is {}", if crate::store::served(&base) { "a node's lake" } else if base.contains("://") { "in a bucket" } else { "a folder on this machine" })));
     let gone = crate::ddl::let_go(&dir, name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: this one takes its place)
     if crate::ddl::has_catalog(&dir, Some(&lake.node.reaches)).await? {
-        ensure!(if_not_exists, "a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from);
+        ensure!(if_not_exists, crate::codes::coded("42P04", format!("a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name} CLONE {})", of.from)));
         let attached = attach(lake, name, dir).await?;
         if let Some(a) = &of.agent {
             crate::agent::keep(lake, name, a).await?; // (the node's own, at a sign-in: an agent's branch kept for its EXPIRING again, `agent::ready`)
@@ -366,7 +366,7 @@ fn schemas_taken(of: &CloneOf, allowed: Option<Vec<String>>) -> Result<Vec<Strin
     if of.schemas.is_empty() {
         return Ok(allowed);
     }
-    ensure!(of.schemas.iter().all(|s| allowed.contains(s)), "{} lets this server clone {} only (GRANT CLONE ON SCHEMA … there)", of.from, allowed.join(", "));
+    ensure!(of.schemas.iter().all(|s| allowed.contains(s)), crate::codes::coded("42501", format!("{} lets this server clone {} only (GRANT CLONE ON SCHEMA … there)", of.from, allowed.join(", "))));
     Ok(of.schemas.clone())
 }
 
@@ -391,7 +391,7 @@ async fn base(lake: &Lake, from: &str) -> Result<(String, Bases)> {
         return Ok((lake.url.clone(), lake.cat.get(BASES).await?.unwrap_or_default()));
     }
     let other = lake.attached.read().unwrap().iter().find(|(n, _)| *n == from).map(|(_, l)| l.clone());
-    let Some(other) = other else { bail!("no database {from} here: a clone is of this database or one attached to it") };
+    let Some(other) = other else { bail!(crate::codes::coded("3D000", format!("no database {from} here: a clone is of this database or one attached to it"))) };
     let bases = other.cat.get(BASES).await?.unwrap_or_default();
     Ok((other.url.clone(), bases))
 }
@@ -604,7 +604,7 @@ async fn drop_as(lake: &Lake, name: &str, if_exists: bool, me: &str) -> Result<(
     let attached = lake.attached.read().unwrap().iter().find(|(n, _)| *n == name).map(|(_, l)| l.url.clone());
     let url = attached.unwrap_or_else(|| crate::ddl::beside(&lake.url, name));
     if !crate::ddl::has_catalog(&url, Some(&lake.node.reaches)).await? || crate::undrop::lake_kept(&url, Some(&lake.node.reaches)).await?.is_some() {
-        ensure!(if_exists, "no database {name}");
+        ensure!(if_exists, crate::codes::coded("3D000", format!("no database {name}")));
         return Ok(());
     }
     let bases = Lake::open(&url, false, false, lake.node.clone()).await?.cat.get::<Bases>(BASES).await?;
@@ -1074,7 +1074,7 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
     if let Some(db) = database.filter(|d| *d != crate::ddl::lake_name(lake)) {
         // (another database's: its own leader does it, and this lake's lock isn't held meanwhile)
         let other = lake.attached.read().unwrap().iter().find(|(n, _)| *n == db).map(|(_, l)| l.clone());
-        let other = other.with_context(|| format!("no database {db} here"))?;
+        let other = other.ok_or_else(|| crate::codes::coded("3D000", format!("no database {db} here")))?;
         // (its base is this lake: pinned here before it is asked, as `create` does, by the node, as that leader would ask it: `may` was
         // asked of the user. A `pondra sql` leads this lake with no address: the branch's leader would wait for it to end, and it for
         // that leader's answer)
@@ -1089,7 +1089,7 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         };
         return Box::pin(crate::write::send(&other.url, Request::Ddl(Ddl::Refresh { database: None, tables, pinned }, None, None), &lake.node)).await;
     }
-    let me: Bases = lake.cat.get(BASES).await?.with_context(|| format!("{} isn't a branch: REFRESH brings a branch's tables up to its base's", crate::ddl::lake_name(lake)))?;
+    let me: Bases = lake.cat.get(BASES).await?.ok_or_else(|| crate::codes::coded("42809", format!("{} isn't a branch: REFRESH brings a branch's tables up to its base's", crate::ddl::lake_name(lake))))?;
     // A version of the base from after this statement: the pin written again (its time kept: the
     // files it lists now are newer) shows in it.
     let key = me.own().map(|(_, b)| b.key()).transpose()?.flatten();
@@ -1126,7 +1126,7 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
                 None if set.contains(&n) => {}
                 None => {
                     ensure!(took(&me.schemas, &n), "{n}: {} took only {} of {}", crate::ddl::lake_name(lake), me.schemas.join(", "), me.base);
-                    ensure!(snap.contains_key(&table_key(&n)), "{n} isn't a table of {}", me.base);
+                    ensure!(snap.contains_key(&table_key(&n)), crate::codes::coded("42P01", format!("{n} isn't a table of {}", me.base)));
                     set.push(n);
                 }
             }
@@ -1142,9 +1142,9 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
     }
     let views: Vec<&String> = set.iter().filter(|n| theirs.contains_key(*n) || ours.contains_key(*n)).collect();
     for v in &views {
-        let Some(t) = theirs.get(*v) else { bail!("{v} follows what REFRESH brings, and {} has no such view: drop it, REFRESH, then make it again", me.base) };
-        ensure!(ours.get(*v).is_none_or(|o| serde_json::to_value(o).ok() == serde_json::to_value(t).ok()), "{v} is defined here otherwise than in {}: drop it, REFRESH, then make it again", me.base);
-        ensure!(t.emit.is_none() && t.sessions.is_none() && t.join.is_none(), "{v} keeps state of its own (a window, sessions or a stream join): drop it, REFRESH, then make it again");
+        let Some(t) = theirs.get(*v) else { bail!(crate::codes::coded("55000", format!("{v} follows what REFRESH brings, and {} has no such view: drop it, REFRESH, then make it again", me.base))) };
+        ensure!(ours.get(*v).is_none_or(|o| serde_json::to_value(o).ok() == serde_json::to_value(t).ok()), crate::codes::coded("55000", format!("{v} is defined here otherwise than in {}: drop it, REFRESH, then make it again", me.base)));
+        ensure!(t.emit.is_none() && t.sessions.is_none() && t.join.is_none(), crate::codes::coded("55000", format!("{v} keeps state of its own (a window, sessions or a stream join): drop it, REFRESH, then make it again")));
     }
     // (each with its `$deleted` and the running totals of its whole-table rules, as the base has them)
     let totals = |t: &String| -> Vec<String> {

@@ -283,7 +283,7 @@ impl Provider {
 
 async fn drop_provider(lake: &Lake, name: &str, if_exists: bool) -> Result<Value> {
     if lake.cat.get::<Value>(&provider_key(name)).await?.is_none() {
-        ensure!(if_exists, "no identity provider {name}");
+        ensure!(if_exists, crate::codes::coded("42704", format!("no identity provider {name}")));
         return Ok(j!({"identity_provider": name, "dropped": false}));
     }
     lake.cat.commit(vec![], &[provider_key(name)]).await?;
@@ -481,12 +481,12 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                 }
                 if w.is("password") {
                     let p = w.string()?;
-                    ensure!(p.chars().count() >= 8, "a password has at least 8 characters");
-                    ensure!(!shaped(&p), "a password shaped like a JSON Web Token (eyJ…, three parts) is taken for an identity provider's token, so it would never sign in: choose another");
+                    ensure!(p.chars().count() >= 8, crate::codes::coded("22023", "a password has at least 8 characters"));
+                    ensure!(!shaped(&p), crate::codes::coded("22023", "a password shaped like a JSON Web Token (eyJ…, three parts) is taken for an identity provider's token, so it would never sign in: choose another"));
                     // (a token as the password signs in the token's principal whatever the name, `sign_in`: a password in a
                     // token's form would be taken for one, so the forms are the tokens' alone)
                     if let Some(t) = TOKEN_PREFIXES.iter().find(|t| p.starts_with(*t)) {
-                        bail!("a password can't begin {t}, the form of Pondra's tokens: choose another");
+                        bail!(crate::codes::coded("22023", format!("a password can't begin {t}, the form of Pondra's tokens: choose another")));
                     }
                     verifier = Some(Verifier::of(&p));
                 } else if w.is("superuser") {
@@ -738,7 +738,7 @@ fn on_database(lake: &Lake, on: On, database: Option<&str>, privileges: &[Privil
         return Ok(On::Lake);
     }
     let attached = lake.attached.read().unwrap().iter().any(|(n, _)| n == d);
-    ensure!(attached && privileges.iter().all(|p| *p == Privilege::Clone), "this is the database {here}: GRANT … ON DATABASE {d} is run on {d} (CLONE also on a database attached here)");
+    ensure!(attached && privileges.iter().all(|p| *p == Privilege::Clone), crate::codes::coded("0A000", format!("this is the database {here}: GRANT … ON DATABASE {d} is run on {d} (CLONE also on a database attached here)")));
     Ok(On::Database(d.to_string()))
 }
 
@@ -747,9 +747,9 @@ fn on_database(lake: &Lake, on: On, database: Option<&str>, privileges: &[Privil
 fn plain(name: &str) -> Result<String> {
     let word = name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
     let address = name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.@+-|".contains(c)) && name.starts_with(|c: char| c.is_ascii_alphanumeric());
-    ensure!(!name.is_empty() && (word || address), "{name}: a user's or role's name is letters, digits and _ (at most 63), or an address quoted (\"ana@acme.com\", at most 128)");
-    ensure!(word || !name.chars().any(|c| c.is_ascii_uppercase()), "\"{name}\": an address is written in lower case (\"{}\"), as an identity provider's names are compared", name.to_lowercase());
-    ensure!(!BUILT_IN.contains(&name), "{name} is the {name} token's name (`pondra serve --{}-token`): pick another", if name == "reader" { "read" } else if name == "writer" { "write" } else { "admin" });
+    ensure!(!name.is_empty() && (word || address), crate::codes::coded("42602", format!("{name}: a user's or role's name is letters, digits and _ (at most 63), or an address quoted (\"ana@acme.com\", at most 128)")));
+    ensure!(word || !name.chars().any(|c| c.is_ascii_uppercase()), crate::codes::coded("42602", format!("\"{name}\": an address is written in lower case (\"{}\"), as an identity provider's names are compared", name.to_lowercase())));
+    ensure!(!BUILT_IN.contains(&name), crate::codes::coded("42939", format!("{name} is the {name} token's name (`pondra serve --{}-token`): pick another", if name == "reader" { "read" } else if name == "writer" { "write" } else { "admin" })));
     Ok(name.to_string())
 }
 
@@ -885,13 +885,13 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::GrantRole { roles, to } => {
             for r in &roles {
                 let role = must(r, get(r).await?)?;
-                ensure!(!role.login, "{r} is a user: a user is granted roles, not other users");
+                ensure!(!role.login, crate::codes::coded("42809", format!("{r} is a user: a user is granted roles, not other users")));
             }
             let mut puts = vec![];
             for n in &to {
                 let mut u = grantee(lake, n).await?; // (public: made when first granted to, a role as a privilege)
                 for r in &roles {
-                    ensure!(r != n && !member(lake, r, n, 0).await?, "{r} would then be a member of itself");
+                    ensure!(r != n && !member(lake, r, n, 0).await?, crate::codes::coded("0LP01", format!("{r} would then be a member of itself")));
                     if !u.roles.contains(r) {
                         u.roles.push(r.clone());
                     }
@@ -913,8 +913,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         }
         Change::CreateToken { name, user, expires_secs, hash } => {
             let mut u = must(&user, get(&user).await?)?;
-            ensure!(u.login, "{user} is a role: a token is a user's");
-            ensure!(!u.tokens.iter().any(|t| t.name == name), "{user} already has a token {name} (DROP TOKEN {name} FOR {user})");
+            ensure!(u.login, crate::codes::coded("42809", format!("{user} is a role: a token is a user's")));
+            ensure!(!u.tokens.iter().any(|t| t.name == name), crate::codes::coded("42710", format!("{user} already has a token {name} (DROP TOKEN {name} FOR {user})")));
             let (token, hash) = match hash {
                 // (made by whoever asked: its hash is all this keeps, checked to be one)
                 Some(h) => {
@@ -940,7 +940,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             let mut u = must(&user, get(&user).await?)?;
             let before = u.tokens.len();
             u.tokens.retain(|t| t.name != name);
-            ensure!(u.tokens.len() < before, "{user} has no token {name}");
+            ensure!(u.tokens.len() < before, crate::codes::coded("42704", format!("{user} has no token {name}")));
             lake.cat.commit(vec![put(&user, &u)], &[]).await?;
             j!({"token": name, "user": user, "dropped": true})
         }
@@ -1117,15 +1117,15 @@ async fn resolved(lake: &Lake, on: On) -> Result<On> {
             On::Schema(s)
         }
         On::Secret(s) => {
-            ensure!(lake.cat.get::<Value>(&format!("e/{s}")).await?.is_some(), "no secret {s}"); // (`ext::secret_key`)
+            ensure!(lake.cat.get::<Value>(&format!("e/{s}")).await?.is_some(), crate::codes::coded("42704", format!("no secret {s}"))); // (`ext::secret_key`)
             On::Secret(s)
         }
         On::Lake => On::Lake,
         On::Database(d) => On::Database(d), // (checked by `on_database`, where the grant comes in)
         On::Object { kind, name } => {
-            let k = granted_kind(&kind).with_context(|| format!("{kind}: this node's build has no extension that adds it"))?;
+            let k = granted_kind(&kind).ok_or_else(|| crate::codes::coded("42704", format!("{kind}: this node's build has no extension that adds it")))?;
             if lake.cat.get::<Value>(&format!("{}{name}", k.prefix)).await?.is_none() {
-                return Err(crate::codes::coded("42704", format!("no {kind} {name}")));
+                return Err(crate::codes::or("42704", anyhow::anyhow!("no {kind} {name}")));
             }
             On::Object { kind, name }
         }
@@ -1532,7 +1532,7 @@ fn labelled(purpose: &str, data: &[u8]) -> Vec<u8> { [purpose.as_bytes(), b"\n",
 
 /// A session for `user`: `ps_<payload>.<signature>`, checked by any node with the lake's key.
 pub async fn session(lake: &Lake, user: &str) -> Result<(String, u64)> {
-    let me = lake.cat.get::<User>(&user_key(user)).await?.ok_or_else(|| anyhow::anyhow!("no user {user}"))?;
+    let me = lake.cat.get::<User>(&user_key(user)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no user {user}")))?;
     signed_session(lake, j!({"u": user, "k": password_mark(lake, user, &me).await?})).await
 }
 
@@ -1812,7 +1812,7 @@ async fn principal_with(lake: &Lake, user: &str, claimed: &[String], unmade: boo
             let me = match lake.cat.get::<User>(&user_key(user)).await? {
                 Some(u) => u,
                 None if unmade => User { login: true, ..Default::default() },
-                None => bail!("no user {user}"),
+                None => bail!(crate::codes::coded("42704", format!("no user {user}"))),
             };
             let mut grants = vec![];
             let mut seen = HashSet::new();
