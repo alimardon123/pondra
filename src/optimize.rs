@@ -2305,6 +2305,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(post, Arc::new(SetsGrouped)); // (before `Reuse`: it compares the uses with their sets grouped)
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
+    #[cfg(feature = "lake")]
+    rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
     rules
 }
 

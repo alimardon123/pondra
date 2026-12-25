@@ -39,7 +39,7 @@ fn calls(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<AsyncFuncExpr>> {
 }
 
 /// Whether `plan` runs a sequence's calls.
-fn numbers(plan: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn numbers(plan: &Arc<dyn ExecutionPlan>) -> bool {
     calls(plan).iter().any(|c| c.func.downcast_ref::<ScalarFunctionExpr>().is_some_and(|f| matches!(f.fun().name(), "nextval" | NUMBERS)))
 }
 

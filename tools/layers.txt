@@ -284,6 +284,7 @@ whole_windows engine
 whole_rows engine
 numbers_in_turn engine
 numbers_in_order engine
+slices engine
 oom engine
 checked engine
 first_rows engine
