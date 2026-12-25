@@ -393,6 +393,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
    list, stay with DataFusion's.
    `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`
+582. **Several distinct counts of one column answer as each would alone** (`one_set.rs`, ADR-121). Four or more `count(DISTINCT x)`
+   of one GROUP BY, each under a FILTER or none, are `count_distinct_by(x, filters…)`: one set of (group, value) with a bit a filter. Only a plain column's
+   values, and only filters that can't fail, since both are worked out for every row there. Its text tells every cast's type and bracket
+   (`human_display`): `reuse.rs` runs two subplans of one text once. All sets hash alike, a group only moving its values on, so a merge fills one front to
+   back, and makes room for what is new of a run first, or the merge is quadratic. `cargo test --lib one_set::`
 588. **A nested loop join reads the side it holds once** (`nested_rows.rs`). Into memory, or to disk from the batch on whose memory
    is refused; the join is given rows it may read again. From disk, a join that hands up held rows by whether they were met (LEFT,
    FULL, EXISTS, NOT EXISTS, a mark) reads its other side as one partition: DataFusion's own way there hands each such row up

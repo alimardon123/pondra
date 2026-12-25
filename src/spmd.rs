@@ -3021,7 +3021,7 @@ const BY_ROWS_OPS: &[&str] = &[
 ];
 
 /// The aggregates `by_rows` lets through with or without DISTINCT: `count`, `min`, `max` (names as the plan carries them).
-const BY_ROWS_ANY: &[&str] = &["count", "min", "max"];
+const BY_ROWS_ANY: &[&str] = &["count", "min", "max", crate::one_set::NAME]; // (the last: several distinct counts of one column)
 
 /// The aggregates `by_rows` lets through without DISTINCT: `sum` (`fsum.rs`'s, whose DOUBLE sums are order-free), `avg` (its
 /// name is a literal in `avg.rs`), the boolean and bit ones, and the variances and deviations `fvar.rs` registers, under the
