@@ -131,7 +131,8 @@ pub(crate) async fn read(side: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>) 
     let memory = MemoryConsumer::new("NestedLoopJoin").register(ctx.memory_pool());
     let (mut input, mut batches) = (side.execute(0, ctx.clone())?, vec![]);
     let (mut fits, mut counter) = (true, RecordBatchMemoryCounter::new());
-    while let (true, Some(batch)) = (fits, input.next().await.transpose()?) {
+    while fits {
+        let Some(batch) = input.next().await.transpose()? else { break };
         fits = memory.try_grow(counter.count_batch(&batch)).is_ok();
         batches.push(batch);
     }
