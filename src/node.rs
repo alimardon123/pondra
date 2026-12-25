@@ -3431,6 +3431,30 @@ mod tests {
         .await
     }
 
+    /// The plan kept for what a statement makes of the rows found starts anew at each run (`serve::worked`, `fresh::renew`): a sort's first
+    /// rows keep a bound, and one left from the last parent's small amounts would drop every row of a parent whose amounts are all larger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plan_kept_for_the_rows_found_starts_anew_at_each_run() {
+        use datafusion::scalar::ScalarValue;
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE lines (id BIGINT PRIMARY KEY, bill BIGINT, amount BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO lines SELECT i, i / 100, i FROM generate_series(100, 399) g(i)").await.unwrap();
+            for (order, first) in [("ASC", 0), ("DESC", 99)] {
+                let sql = format!("SELECT amount * 2 AS twice FROM lines WHERE bill = $1 ORDER BY twice {order} LIMIT 3");
+                for bill in [2, 3, 1, 3, 2, 1_i64] {
+                    let sent = [("1".to_string(), ScalarValue::Int64(Some(bill)))];
+                    let got = crate::statement::unplanned(&app.lake, &sql, &sent, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: worked out"));
+                    let twice = got.column(0).as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
+                    let step = if first == 0 { 1 } else { -1 };
+                    assert_eq!(twice.values().to_vec(), [0, 1, 2].map(|i| (bill * 100 + first + i * step) * 2), "{order}: bill {bill}");
+                }
+            }
+        }
+        .await
+    }
+
     /// What a text is answered by, a point by another column or none (`serve::point_of`): the statements it takes, and those it
     /// leaves to SQL: an ORDER BY of a number, of an expression, of a uuid or a float; a count with a sort or a page or by key;
     /// a negative LIMIT; OR, `<` alone or of a text, a time or another column, and a table with no key.

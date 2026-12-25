@@ -67,7 +67,8 @@ impl Worked {
 
     pub(super) fn bytes(&self) -> usize { self.rows.bytes() + super::schema_bytes(&self.read) + self.rest.len() }
 
-    /// Its answer, of the rows found. None: its working out went wrong, which a plan of the whole of it says as it would.
+    /// Its answer, of the rows found. None: its working out went wrong, which a plan of the whole of it says as it would (so a statement that
+    /// always fails, a cast of a text that is no number, is worked out twice each time).
     pub async fn over(&self, lake: &Lake, rows: RecordBatch) -> Result<Option<RecordBatch>> {
         let rests = lake.state::<Rests>()?;
         let Ok((schema, out)) = crate::fresh::run_in(&rests.0, lake, &self.rows.table, (self.read.clone(), &[rows]), &self.rest, "", Ok).await else { return Ok(None) };
