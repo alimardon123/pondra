@@ -32,8 +32,8 @@ pub(crate) const NAME: &str = "count_distinct_by";
 const RULE: &str = "pondra_one_set";
 /// The names of the sets' aggregates in the plan: `__one_set_0`, `__one_set_1`, … (with more underscores where a column has such a name)
 const SET: &str = "__one_set_";
-/// The fewest counts that share a set. Four always gain; of three or two whose FILTERs keep a row in a hundred all but one keep
-/// next to nothing, and one set for them took up to a fifth longer than one for each.
+/// The fewest counts that share a set. Four are level or gain. Of two or three whose FILTERs keep a row in a hundred, all but one
+/// keep next to nothing, and over 100,000 groups one set for them took 4 to 7% more CPU than one for each.
 const LEAST: usize = 4;
 /// The most FILTERs a set holds: a row's bits are one u32.
 const MAX_FILTERS: usize = 32;

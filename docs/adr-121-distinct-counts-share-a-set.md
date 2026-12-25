@@ -19,7 +19,7 @@ What stays as it was, and why:
 
 - **Two or three counts of a column.** What sharing saves is the sets of the counts under a FILTER, and a FILTER that keeps a row in a hundred makes a set
   that costs next to nothing. How many rows one keeps isn't known when the query is planned, and the shared set costs more than a plain one (a bit a FILTER to
-  find, keep and send): two counts, one under such a FILTER, took up to a fifth longer than apart. Four gain with FILTERs as narrow as that too.
+  find, keep and send): over 100,000 groups two counts, one under such a FILTER, took 4 to 7% more CPU than apart. Four are level or gain with FILTERs as narrow as that too.
 - **No GROUP BY:** a set for each count takes 5 to 9 bytes a slot there, so two counts, one of them selective, are smaller apart.
 - **An `x` that isn't a plain column:** without the rule it is worked out only where the FILTER keeps the row, so `count(DISTINCT 100 / x) FILTER (WHERE x > 0)`
   must not become an argument of every row. (Where several counts have one such `x`, an earlier rule has made it a column, worked out where one of their
@@ -50,17 +50,35 @@ can't add a filter's bit to an entry it holds, and its map would keep the bits a
 
 ## Measured
 
-MEASURED
+The shipped kind of build (Linux x64) of main (62bd4baef) and of this change (db202760f), in turns on one lake of 10 million rows, on 4 cores. The counts are of a column of 1.5 million
+different values (one of 300,000 where it says int). A wide FILTER is one of three that share the rows out; a narrow one keeps a row in a hundred.
+Medians of three starts; the memory is what the query adds to a fresh node's peak.
+
+| | time, main | with this | CPU, main | with this | memory, main | with this |
+|---|---:|---:|---:|---:|---:|---:|
+| 20 groups, 4 counts | 917 ms | 383 ms | 2,830 ms | 1,370 ms | 791 MB | 461 MB |
+| 20 groups, 4 of each of two columns | 1,816 ms | 848 ms | 5,820 ms | 2,720 ms | 1,374 MB | 733 MB |
+| 140 groups by two keys, 4 of each of two columns | 1,975 ms | 1,015 ms | 6,290 ms | 3,310 ms | 1,413 MB | 705 MB |
+| 100,000 groups, 4 counts, int | 688 ms | 354 ms | 2,590 ms | 1,330 ms | 499 MB | 230 MB |
+| 5 million groups, 4 counts | 1,009 ms | 635 ms | 3,870 ms | 2,450 ms | 1,404 MB | 890 MB |
+| 20 groups, 4 counts, narrow | 485 ms | 397 ms | 1,440 ms | 1,420 ms | 592 MB | 515 MB |
+| 140 groups by two keys, 4 counts, narrow | 481 ms | 471 ms | 1,500 ms | 1,480 ms | | |
+| 100,000 groups, 4 counts, narrow | 547 ms | 421 ms | 2,050 ms | 1,570 ms | | |
+| 5 million groups, 4 counts, narrow | 731 ms | 649 ms | 2,730 ms | 2,430 ms | 1,003 MB | 891 MB |
+| one group, 4 counts, narrow | 367 ms | 258 ms | 760 ms | 620 ms | | |
+
+The narrow ones again with the same query sharing and not sharing, in turns in one process of this build: 1 to 24% less CPU.
 
 ## Considered
 
 - **A table of our own**, open addressing with a slot looked at at a time: a new value took over twice as long as in hashbrown's, since each look waits for
   the memory the one before it asked for.
-- **Sharing two or three counts too, and going back to a set each where a FILTER turns out narrow.** Two ways to hold the same thing, for the queries that gain least.
+- **Sharing two or three counts too, and going back to a set each where a FILTER turns out narrow.** Two ways to hold the same thing. Better to make the shared
+  set's merge as quick as a plain one's for 100,000 groups: two counts of 20 groups took 11 to 33% less CPU shared, so there is something to win.
 - **A lone `count(DISTINCT x)` through the set too.** DataFusion makes two GROUP BYs of it, one of (group, value) and one that counts, and the set takes 13 to 94%
   more CPU than those.
 - **Asking for the memory of a value's slot 16 values before its turn.** In a set larger than the processor's cache each value is a wait for memory, and this takes
-  another 5 to 17% off a query of few groups. It is `unsafe` code for each kind of processor, which only the modules of the floors' list hold; the standard
+  another 5 to 17% off a query of few groups (measured before the sets had one order). It is `unsafe` code for each kind of processor, which only the modules of the floors' list hold; the standard
   library's own, `std::hint::prefetch_read`, needs none and isn't stable yet (Rust 1.101). It goes in with that.
 - **Counting at the end**, by a walk over the set, and not as each value comes: with 5 million groups that walk was an eighth of the query, each value's
   group being one more wait for memory.
