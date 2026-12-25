@@ -18,11 +18,12 @@ use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use datafusion::arrow::array::{Array, ArrayRef, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchReader};
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use datafusion::parquet::arrow::ProjectionMask;
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use futures::{StreamExt, TryStreamExt};
@@ -218,12 +219,17 @@ async fn entry(kept: Kept, typed: bool, lanes: usize) -> Result<(Bytes, DataFile
     Ok((kept.bytes, file))
 }
 
-/// Row groups `groups` of a kept file read back (`entry`): what their rows show, and how many they are.
+/// Row groups `groups` of a kept file read back (`entry`): what their rows show, and how many they are. The system columns, the
+/// file's last, are the copy's own, of no NULL and no sketch, their ranges its footer's: they aren't read.
 fn read_back(bytes: Bytes, md: ArrowReaderMetadata, groups: Range<usize>) -> Result<(Seen, Sketches, u64)> {
-    let schema = md.schema().clone();
-    let mut claims = Claims::new(md.metadata(), &schema, groups.clone())?;
+    let mut claims = Claims::new(md.metadata(), md.schema(), groups.clone())?;
+    let source = md.schema().fields().len() - if md.schema().index_of(ROW_ID).is_ok() { NAMES.len() } else { 0 };
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, md);
+    let read = ProjectionMask::roots(builder.parquet_schema(), 0..source);
+    let reader = builder.with_projection(read).with_row_groups(groups.collect()).with_batch_size(8192).build()?;
+    let schema = reader.schema();
     let (mut seen, mut sketches, mut rows) = (Seen::new(schema.clone()), Sketches::new(&schema), 0u64);
-    for batch in ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, md).with_row_groups(groups.collect()).with_batch_size(8192).build()? {
+    for batch in reader {
         let batch = batch?;
         claims.add(&batch)?;
         seen.add(&batch)?;
