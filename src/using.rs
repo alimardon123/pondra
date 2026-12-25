@@ -14,8 +14,8 @@
 //! l.k IN (SELECT l.k FROM l JOIN r USING (k))` lost `l.k`). So beside either of those a join says its key in an ON (`over`).
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{
-    self, BinaryOperator, Cte, Distinct, ExcludeSelectItem, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, OrderBy, OrderByExpr, OrderByKind, Query, ReplaceSelectElement, ReplaceSelectItem, Select,
-    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Visitor, WildcardAdditionalOptions,
+    self, BinaryOperator, Distinct, ExcludeSelectItem, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, OrderByExpr, Query, ReplaceSelectElement, ReplaceSelectItem, Select,
+    SelectItem, SelectItemQualifiedWildcardKind, Statement, TableAlias, TableFactor, TableWithJoins, Visitor, WildcardAdditionalOptions,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -23,6 +23,7 @@ use std::ops::ControlFlow;
 use crate::front::Front;
 use crate::pg_trace::{by_names, constraint_mut, excluded, Known};
 use crate::rules::alter::ident_for;
+use crate::scopes::{Col, Scopes, State};
 use crate::text::{ident, object, print};
 
 /// The front's look (`passes.rs`): a join by its columns' names.
@@ -182,10 +183,6 @@ fn over(s: &Statement) -> bool {
     crate::walk::visit(s, &mut Look).is_break()
 }
 
-/// A column of a relation: its name ("" for an expression, which has none here), and its type's (`type_names`; "" where it
-/// isn't known here).
-type Col = (String, String);
-
 /// What is known of the relations a statement names.
 #[derive(Default)]
 struct Told {
@@ -210,7 +207,7 @@ struct Wrote {
 /// `s` with each name a join makes of two columns written as the column it is.
 fn rewrite(s: &Statement, told: &Told) -> (Statement, Wrote) {
     let mut s = s.clone();
-    let mut r = Rewrite { told, ctes: vec![], scopes: vec![], named: 0, made: false, over: over(&s), keys: vec![], wrote: Wrote::default() };
+    let mut r = Rewrite { told, state: State { ctes: vec![], scopes: vec![] }, named: 0, made: false, over: over(&s), keys: vec![], wrote: Wrote::default() };
     r.reads(&mut s);
     (s, r.wrote)
 }
@@ -595,13 +592,10 @@ fn by_an_on(t: &mut TableWithJoins, keys: &mut dyn Iterator<Item = Option<Expr>>
     }
 }
 
-/// The rewrite's walk of one statement, a query at a time: what its FROM shows, then every name read over it.
 struct Rewrite<'k> {
     told: &'k Told,
-    /// The CTEs in scope, innermost last.
-    ctes: Vec<(String, Option<Vec<Col>>)>,
-    /// What each select around this place shows, innermost last: a subquery reads the FROMs around it too.
-    scopes: Vec<Vec<Shown>>,
+    /// The walk's CTEs, and what each select around this place shows (`scopes.rs`).
+    state: State<Shown>,
     /// How many subqueries were given a name (`name`).
     named: usize,
     /// Whether a name was read, in this query, as more than one column's: a COALESCE, a CASE.
@@ -614,14 +608,10 @@ struct Rewrite<'k> {
 }
 
 impl Rewrite<'_> {
-    /// Every bare name in `node` that a join of a FROM in scope shares, written as its column; a subquery as a query of its
-    /// own (`query`).
-    fn reads<N: ast::VisitMut>(&mut self, node: &mut N) { self.wrote.changed |= crate::friendly::read_names(node, self); }
-
     /// What the bare name `name` is here where a join shares it: in the innermost FROM that has it.
     fn read(&mut self, name: &str) -> Option<Expr> {
         let mut unsure = false;
-        for shown in self.scopes.iter().rev() {
+        for shown in self.state.scopes.iter().rev() {
             match find(shown, name) {
                 Found::No => {}
                 Found::Maybe(_) | Found::Unsure => unsure = true, // (a relation's here, or a FROM's around it)
@@ -639,143 +629,6 @@ impl Rewrite<'_> {
             }
         }
         None
-    }
-
-    /// Rewrites a query, and gives its columns (`names`).
-    fn query(&mut self, q: &mut Query) -> Option<Vec<Col>> { self.query_of(q, None) }
-
-    /// `query`; `itself`: the name a recursive CTE's own query reads it by.
-    fn query_of(&mut self, q: &mut Query, itself: Option<&TableAlias>) -> Option<Vec<Col>> {
-        let (outside, made) = (self.ctes.len(), self.made);
-        if let Some(with) = &mut q.with {
-            for Cte { alias, query, .. } in &mut with.cte_tables {
-                let cols = self.query_of(query, with.recursive.then_some(&*alias));
-                self.ctes.push((ident(&alias.name), renamed(cols, alias)));
-            }
-        }
-        let order: &mut [OrderByExpr] = match &mut q.order_by {
-            Some(OrderBy { kind: OrderByKind::Expressions(terms), .. }) => terms.as_mut_slice(),
-            _ => &mut [],
-        };
-        let cols = self.body(&mut q.body, order, itself);
-        if let Some(limit) = &mut q.limit_clause {
-            self.reads(limit);
-        }
-        self.ctes.truncate(outside);
-        self.made = made;
-        cols
-    }
-
-    fn body(&mut self, body: &mut SetExpr, order: &mut [OrderByExpr], itself: Option<&TableAlias>) -> Option<Vec<Col>> {
-        if let SetExpr::Select(s) = body {
-            return self.select(s, order);
-        }
-        // (the ORDER BY of a UNION, or of a query in parentheses, reads the answer's own columns)
-        self.scopes.push(vec![untold()]);
-        order.iter_mut().for_each(|o| self.reads(o));
-        self.scopes.pop();
-        match body {
-            SetExpr::Query(q) => self.query_of(q, itself),
-            SetExpr::SetOperation { left, right, .. } => {
-                let cols = self.body(left, &mut [], None);
-                if let Some(alias) = itself {
-                    self.ctes.push((ident(&alias.name), renamed(cols.clone(), alias))); // (the terms after its first read it, by that one's columns)
-                }
-                self.body(right, &mut [], None);
-                cols
-            }
-            SetExpr::Values(v) => {
-                self.reads(v);
-                Some((1..=v.rows.first().map_or(0, |row| row.len())).map(|i| (format!("column{i}"), String::new())).collect())
-            }
-            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => {
-                self.reads(s);
-                None
-            }
-            _ => None,
-        }
-    }
-
-    /// Rewrites a select, and its query's ORDER BY: its FROM first, then all that reads it.
-    fn select(&mut self, s: &mut Select, order: &mut [OrderByExpr]) -> Option<Vec<Col>> {
-        let mut from = std::mem::take(&mut s.from);
-        if from.iter().any(shares) {
-            from.iter_mut().for_each(|t| self.name(t));
-        }
-        let mut shown: Vec<Shown> = vec![];
-        let around = std::mem::take(&mut self.keys);
-        for t in &mut from {
-            let item = self.joined(t, &shown);
-            shown.extend(item);
-        }
-        let keys = std::mem::replace(&mut self.keys, around);
-        if !s.lateral_views.is_empty() {
-            shown.push(untold()); // (Hive's LATERAL VIEW adds columns of its own)
-        }
-        let (names, all) = names(&s.projection, &shown);
-        let shared = shown.iter().any(|s| matches!(s, Shown::Shared(..)));
-        let aliased: Vec<String> = s.projection.iter().filter_map(|i| if let SelectItem::ExprWithAlias { alias, .. } = i { Some(ident(alias)) } else { None }).collect();
-        let mut distinct = s.distinct.take();
-        let on = matches!(distinct, Some(Distinct::On(_)));
-        let mut items = std::mem::take(&mut s.projection);
-        if shared {
-            items = items.into_iter().flat_map(|item| {
-                let SelectItem::Wildcard(o) = &item else { return vec![item] };
-                let written = star(o, &shown);
-                self.wrote.wanting |= columns(&shown).is_none() && (written.is_none() || *o != WildcardAdditionalOptions::default());
-                self.wrote.changed |= written.is_some();
-                written.unwrap_or_else(|| vec![item])
-            }).collect();
-        }
-        // (a `*` that stays one takes the join's two columns for one)
-        if self.over && !keys.is_empty() && !items.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) {
-            let mut keys = keys.into_iter();
-            from.iter_mut().for_each(|t| by_an_on(t, &mut keys));
-            self.wrote.changed = true;
-        }
-        self.scopes.push(shown);
-        for item in &mut items {
-            let SelectItem::UnnamedExpr(e) = item else {
-                self.reads(item);
-                continue;
-            };
-            let was = e.clone();
-            self.made = false;
-            self.reads(e);
-            if self.made {
-                // (it keeps the name it was written by, where no table's column gives it one)
-                let alias = bare(&was).map_or_else(|| Ident::with_quote('"', print(&was)), |k| ident_for(&k));
-                *item = SelectItem::ExprWithAlias { expr: e.clone(), alias };
-            }
-        }
-        self.reads(s);
-        let keys = if let Some(Distinct::On(keys)) = &mut distinct { keys.as_mut_slice() } else { &mut [] };
-        for key in keys.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)) {
-            // (Postgres reads a bare name here as the answer's column first, and as the FROM's inside an expression. So does the
-            // planner, but for a DISTINCT ON's `k` where the list has `l.k`: there it is written as the list has it)
-            if let Some(k) = bare(key) {
-                let answers = names.iter().any(|(n, _)| *n == k);
-                if aliased.contains(&k) || answers && !on {
-                    continue;
-                }
-                if let Some(own) = self.scopes.last().filter(|_| on && shared).and_then(|shown| own_item(&items, shown, &k)) {
-                    *key = own;
-                    self.wrote.changed = true;
-                    continue;
-                }
-                self.wrote.wanting |= !answers && !all && self.read(&k).is_some(); // (a `t.*` whose columns aren't known may have it)
-            }
-            self.reads(key);
-        }
-        let shown = self.scopes.pop().unwrap_or_default();
-        if shared {
-            self.wrote.wanting |= spread(&mut items, &shown, &aliased);
-        }
-        (s.projection, s.from, s.distinct) = (items, from, distinct);
-        if shared {
-            crate::friendly::distinct_aliases(s);
-        }
-        all.then_some(names)
     }
 
     /// Names each subquery and function of a FROM that has no name, so that a column of it can be written: a subquery (Postgres
@@ -798,76 +651,6 @@ impl Rewrite<'_> {
             if alias.is_none() && !name.is_empty() {
                 *alias = Some(TableAlias { explicit: true, name: ident_for(&name), columns: vec![], at: None });
                 self.wrote.changed = true;
-            }
-        }
-    }
-
-    /// What one item of a FROM shows, its joins made from the left; `before` is what the items before it show, which a
-    /// LATERAL reads.
-    fn joined(&mut self, t: &mut TableWithJoins, before: &[Shown]) -> Vec<Shown> {
-        let mut left = self.factor(&mut t.relation, before);
-        for j in &mut t.joins {
-            let right = self.factor(&mut j.relation, &[before, &left[..]].concat());
-            left = self.join(left, right, &mut j.join_operator);
-        }
-        left
-    }
-
-    fn factor(&mut self, f: &mut TableFactor, before: &[Shown]) -> Vec<Shown> {
-        // (a join by names under a name of its own shows the one column alone, `j.k`: a subquery's `*`)
-        if let TableFactor::NestedJoin { table_with_joins, alias: alias @ Some(_) } = f {
-            if shares(table_with_joins) {
-                let all = crate::text::select_of(vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())], vec![(**table_with_joins).clone()], None);
-                *f = TableFactor::Derived { lateral: false, subquery: Box::new(crate::text::query_of(all)), alias: alias.take(), sample: None };
-                self.wrote.changed = true;
-            }
-        }
-        match f {
-            TableFactor::Table { name, alias, args: None, .. } => {
-                // (a file's name, `'x.parquet'`, is an identifier's before a column)
-                let part = |i: &Ident| if i.quote_style == Some('\'') { Ident::with_quote('"', &i.value) } else { i.clone() };
-                let parts = name.0.iter().map(|p| p.as_ident().map(part)).collect::<Option<Vec<_>>>().unwrap_or_default();
-                let called = object(name);
-                if let Some((_, cols)) = self.ctes.iter().rev().find(|(n, _)| *n == called) {
-                    return vec![relation(parts, alias.as_ref(), cols.clone())];
-                }
-                match self.told.tables.get(&called) {
-                    Some(cols) => {
-                        let shown = relation(parts, alias.as_ref(), Some(cols.clone()));
-                        self.wrote.relations.push((called, print(&*f)));
-                        vec![shown]
-                    }
-                    _ => vec![self.answered(alias.as_ref().map_or(parts, |a| vec![a.name.clone()]), called, print(&*f))],
-                }
-            }
-            TableFactor::Derived { lateral, subquery, alias, .. } => {
-                if *lateral {
-                    self.scopes.push(before.to_vec());
-                }
-                let cols = self.query(subquery);
-                if *lateral {
-                    self.scopes.pop();
-                }
-                vec![relation(vec![], alias.as_ref(), cols)]
-            }
-            TableFactor::NestedJoin { table_with_joins, alias } => {
-                let shown = self.joined(table_with_joins, before);
-                match alias {
-                    None => shown,
-                    alias => vec![relation(vec![], alias.as_ref(), columns(&shown))],
-                }
-            }
-            other => {
-                // (a function's rows, whose arguments read the items before it; a PIVOT and the like read their own table)
-                let (scope, alias) = match &*other {
-                    TableFactor::Table { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::UNNEST { alias, .. } | TableFactor::TableFunction { alias, .. } => (before.to_vec(), alias),
-                    _ => (vec![untold()], &None),
-                };
-                let shown = self.answered(alias.iter().map(|a| a.name.clone()).collect(), String::new(), print(&*other));
-                self.scopes.push(scope);
-                self.reads(other);
-                self.scopes.pop();
-                vec![shown]
             }
         }
     }
@@ -914,6 +697,156 @@ impl Rewrite<'_> {
         self.wrote.refused.get_or_insert(why);
         None
     }
+}
+
+impl Scopes for Rewrite<'_> {
+    type Shown = Shown;
+
+    fn state(&mut self) -> &mut State<Shown> { &mut self.state }
+
+    fn untold(&self) -> Shown { untold() }
+
+    fn changed(&mut self) { self.wrote.changed = true; }
+
+    fn cte(&mut self, alias: &TableAlias, cols: Option<Vec<Col>>) { self.state.ctes.push((ident(&alias.name), renamed(cols, alias))); }
+
+    fn within<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> T {
+        let made = self.made;
+        let out = walk(self);
+        self.made = made;
+        out
+    }
+
+    fn before(&mut self, f: &mut TableFactor) {
+        // (a join by names under a name of its own shows the one column alone, `j.k`: a subquery's `*`)
+        if let TableFactor::NestedJoin { table_with_joins, alias: alias @ Some(_) } = f {
+            if shares(table_with_joins) {
+                let all = crate::text::select_of(vec![SelectItem::Wildcard(WildcardAdditionalOptions::default())], vec![(**table_with_joins).clone()], None);
+                *f = TableFactor::Derived { lateral: false, subquery: Box::new(crate::text::query_of(all)), alias: alias.take(), sample: None };
+                self.wrote.changed = true;
+            }
+        }
+    }
+
+    /// Rewrites a select, and its query's ORDER BY: its FROM first, then all that reads it.
+    fn select(&mut self, s: &mut Select, order: &mut [OrderByExpr]) -> Option<Vec<Col>> {
+        let mut from = std::mem::take(&mut s.from);
+        if from.iter().any(shares) {
+            from.iter_mut().for_each(|t| self.name(t));
+        }
+        let mut shown: Vec<Shown> = vec![];
+        let around = std::mem::take(&mut self.keys);
+        for t in &mut from {
+            let item = self.joined(t, &shown);
+            shown.extend(item);
+        }
+        let keys = std::mem::replace(&mut self.keys, around);
+        if !s.lateral_views.is_empty() {
+            shown.push(untold()); // (Hive's LATERAL VIEW adds columns of its own)
+        }
+        let (names, all) = names(&s.projection, &shown);
+        let shared = shown.iter().any(|s| matches!(s, Shown::Shared(..)));
+        let aliased: Vec<String> = s.projection.iter().filter_map(|i| if let SelectItem::ExprWithAlias { alias, .. } = i { Some(ident(alias)) } else { None }).collect();
+        let mut distinct = s.distinct.take();
+        let on = matches!(distinct, Some(Distinct::On(_)));
+        let mut items = std::mem::take(&mut s.projection);
+        if shared {
+            items = items.into_iter().flat_map(|item| {
+                let SelectItem::Wildcard(o) = &item else { return vec![item] };
+                let written = star(o, &shown);
+                self.wrote.wanting |= columns(&shown).is_none() && (written.is_none() || *o != WildcardAdditionalOptions::default());
+                self.wrote.changed |= written.is_some();
+                written.unwrap_or_else(|| vec![item])
+            }).collect();
+        }
+        // (a `*` that stays one takes the join's two columns for one)
+        if self.over && !keys.is_empty() && !items.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) {
+            let mut keys = keys.into_iter();
+            from.iter_mut().for_each(|t| by_an_on(t, &mut keys));
+            self.wrote.changed = true;
+        }
+        self.state.scopes.push(shown);
+        for item in &mut items {
+            let SelectItem::UnnamedExpr(e) = item else {
+                self.reads(item);
+                continue;
+            };
+            let was = e.clone();
+            self.made = false;
+            self.reads(e);
+            if self.made {
+                // (it keeps the name it was written by, where no table's column gives it one)
+                let alias = bare(&was).map_or_else(|| Ident::with_quote('"', print(&was)), |k| ident_for(&k));
+                *item = SelectItem::ExprWithAlias { expr: e.clone(), alias };
+            }
+        }
+        self.reads(s);
+        let keys = if let Some(Distinct::On(keys)) = &mut distinct { keys.as_mut_slice() } else { &mut [] };
+        for key in keys.iter_mut().chain(order.iter_mut().map(|o| &mut o.expr)) {
+            // (Postgres reads a bare name here as the answer's column first, and as the FROM's inside an expression. So does the
+            // planner, but for a DISTINCT ON's `k` where the list has `l.k`: there it is written as the list has it)
+            if let Some(k) = bare(key) {
+                let answers = names.iter().any(|(n, _)| *n == k);
+                if aliased.contains(&k) || answers && !on {
+                    continue;
+                }
+                if let Some(own) = self.state.scopes.last().filter(|_| on && shared).and_then(|shown| own_item(&items, shown, &k)) {
+                    *key = own;
+                    self.wrote.changed = true;
+                    continue;
+                }
+                self.wrote.wanting |= !answers && !all && self.read(&k).is_some(); // (a `t.*` whose columns aren't known may have it)
+            }
+            self.reads(key);
+        }
+        let shown = self.state.scopes.pop().unwrap_or_default();
+        if shared {
+            self.wrote.wanting |= spread(&mut items, &shown, &aliased);
+        }
+        (s.projection, s.from, s.distinct) = (items, from, distinct);
+        if shared {
+            crate::friendly::distinct_aliases(s);
+        }
+        all.then_some(names)
+    }
+
+    fn table(&mut self, f: &mut TableFactor, before: &[Shown]) -> Vec<Shown> {
+        match f {
+            TableFactor::Table { name, alias, args: None, .. } => {
+                // (a file's name, `'x.parquet'`, is an identifier's before a column)
+                let part = |i: &Ident| if i.quote_style == Some('\'') { Ident::with_quote('"', &i.value) } else { i.clone() };
+                let parts = name.0.iter().map(|p| p.as_ident().map(part)).collect::<Option<Vec<_>>>().unwrap_or_default();
+                let called = object(name);
+                if let Some((_, cols)) = self.state.ctes.iter().rev().find(|(n, _)| *n == called) {
+                    return vec![relation(parts, alias.as_ref(), cols.clone())];
+                }
+                match self.told.tables.get(&called) {
+                    Some(cols) => {
+                        let shown = relation(parts, alias.as_ref(), Some(cols.clone()));
+                        self.wrote.relations.push((called, print(&*f)));
+                        vec![shown]
+                    }
+                    _ => vec![self.answered(alias.as_ref().map_or(parts, |a| vec![a.name.clone()]), called, print(&*f))],
+                }
+            }
+            other => {
+                // (a function's rows, whose arguments read the items before it; a PIVOT and the like read their own table)
+                let (scope, alias) = match &*other {
+                    TableFactor::Table { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::UNNEST { alias, .. } | TableFactor::TableFunction { alias, .. } => (before.to_vec(), alias),
+                    _ => (vec![untold()], &None),
+                };
+                let shown = self.answered(alias.iter().map(|a| a.name.clone()).collect(), String::new(), print(&*other));
+                self.state.scopes.push(scope);
+                self.reads(other);
+                self.state.scopes.pop();
+                vec![shown]
+            }
+        }
+    }
+
+    fn derived(&mut self, alias: Option<&TableAlias>, cols: Option<Vec<Col>>) -> Shown { relation(vec![], alias, cols) }
+
+    fn nested(&mut self, alias: &TableAlias, shown: Vec<Shown>) -> Shown { relation(vec![], Some(alias), columns(&shown)) }
 
     /// What two sides show once joined: the columns the join shares, in its order, then the left's others and the right's.
     fn join(&mut self, mut left: Vec<Shown>, mut right: Vec<Shown>, op: &mut JoinOperator) -> Vec<Shown> {
@@ -922,9 +855,9 @@ impl Rewrite<'_> {
         if let JoinOperator::AsOf { constraint, .. } = op {
             // (one by names makes its own one column of two: `asof.rs`)
             let more = if matches!(constraint, JoinConstraint::Using(_) | JoinConstraint::Natural) { vec![untold()] } else { vec![] };
-            self.scopes.push(apart.clone());
+            self.state.scopes.push(apart.clone());
             self.reads(op);
-            self.scopes.pop();
+            self.state.scopes.pop();
             return [apart, more].concat();
         }
         let Some(on) = constraint_mut(op) else { return [apart, vec![untold()]].concat() };
@@ -935,9 +868,9 @@ impl Rewrite<'_> {
         }
         let keys: Option<Vec<String>> = match on {
             JoinConstraint::On(e) => {
-                self.scopes.push(apart.clone());
+                self.state.scopes.push(apart.clone());
                 self.reads(e);
-                self.scopes.pop();
+                self.state.scopes.pop();
                 Some(vec![])
             }
             JoinConstraint::None => Some(vec![]),
@@ -999,7 +932,7 @@ impl Rewrite<'_> {
 /// The names of an expression, read where its query's FROMs are in scope; a query in it is read as one of its own.
 impl crate::friendly::Names for Rewrite<'_> {
     fn means(&mut self, name: &Ident) -> Option<Expr> { self.read(&ident(name)) }
-    fn query(&mut self, q: &mut Query) { Rewrite::query(self, q); }
+    fn query(&mut self, q: &mut Query) { Scopes::query(self, q); }
 }
 
 #[cfg(test)]
