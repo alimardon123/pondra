@@ -1,0 +1,176 @@
+# A name written without quotes is in lower case, whatever letters it is written in, as in Postgres: a table function's, those a
+# star leaves out or replaces, and one that is compared with another.
+
+statement ok
+CREATE TABLE fo (a INT, c INT, loc TEXT)
+
+statement ok
+INSERT INTO fo VALUES (1, 10, 'x'), (2, 20, 'y'), (3, -5, 'z')
+
+query I
+SELECT * FROM GENERATE_SERIES(1, 3) ORDER BY 1
+----
+1
+2
+3
+
+query II
+SELECT T.A, G FROM fo AS T, Generate_Series(1, T.A) AS G WHERE T.A < 3 ORDER BY 1, 2
+----
+1 1
+2 1
+2 2
+
+query IIT
+SELECT * REPLACE (C + 1 AS C) FROM fo ORDER BY A
+----
+1 11 x
+2 21 y
+3 -4 z
+
+query II
+SELECT * EXCLUDE (LOC) FROM fo ORDER BY A
+----
+1 10
+2 20
+3 -5
+
+query IT
+SELECT fo.* EXCEPT (C) FROM fo ORDER BY a
+----
+1 x
+2 y
+3 z
+
+query II
+SELECT Id, C FROM (SELECT * RENAME (A AS Id) FROM fo) ORDER BY id
+----
+1 10
+2 20
+3 -5
+
+query II
+DELETE FROM fo WHERE A = 3 RETURNING * EXCLUDE (LOC)
+----
+3 -5
+
+statement ok
+INSERT INTO fo VALUES (3, -5, 'z')
+
+query I
+SELECT DISTINCT -C AS C FROM fo ORDER BY -c
+----
+-20
+-10
+5
+
+query T
+SELECT ARRAY(SELECT DISTINCT a FROM fo ORDER BY A)
+----
+[1, 2, 3]
+
+# A quoted name is as it is written.
+statement ok
+CREATE TABLE fq ("Id" INT, id INT)
+
+statement ok
+INSERT INTO fq VALUES (1, 2)
+
+query I
+SELECT * EXCLUDE ("Id") FROM fq
+----
+2
+
+query I
+SELECT * EXCLUDE (ID) FROM fq
+----
+1
+
+# A view and a macro keep the text they were made with, and are read so.
+statement ok
+CREATE VIEW fv AS SELECT * REPLACE (C + 1 AS C) FROM fo
+
+query II
+SELECT a, c FROM fv ORDER BY a
+----
+1 11
+2 21
+3 -4
+
+statement ok
+CREATE MACRO fm(N) AS TABLE SELECT * EXCLUDE (LOC) FROM fo WHERE A = N
+
+query II
+SELECT * FROM fm(2)
+----
+2 20
+
+# A table made of a query is made of what the query answers.
+statement ok
+CREATE TABLE fc AS SELECT * REPLACE (C * 2 AS C) FROM fo
+
+query II
+SELECT a, c FROM fc ORDER BY a
+----
+1 20
+2 40
+3 -10
+
+query II
+SELECT COLUMNS(C -> c LIKE 'a%' AND Length(C) = 2) , MIN(A) OVER () FROM (SELECT 1 AS ab, 2 AS ba, 3 AS a)
+----
+1 3
+
+# A struct's keys stay as they are written.
+query T
+SELECT {Key: C} FROM fo WHERE A = 1 UNION ALL SELECT {Key: C} FROM fo WHERE A = 2 ORDER BY 1
+----
+{Key: 10}
+{Key: 20}
+
+# PIVOT and UNPIVOT.
+query III
+SELECT * FROM (SELECT A, LOC, C FROM fo) PIVOT (sum(C) FOR LOC IN ('x', 'y')) WHERE A < 3 ORDER BY A
+----
+1 10 NULL
+2 NULL 20
+
+query ITI
+SELECT A, Name, V FROM fo UNPIVOT (V FOR Name IN (C)) ORDER BY A
+----
+1 c 10
+2 c 20
+3 c -5
+
+# A key named in quotes, in a transaction: what it wrote is laid over the table by the key's name as it is stored.
+statement ok
+CREATE TABLE fk ("Id" BIGINT PRIMARY KEY, "Cu" BIGINT, v TEXT)
+
+statement ok
+INSERT INTO fk VALUES (1, 1, 'a'), (2, 2, 'b')
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE fk SET v = 'z' WHERE "Id" = 2
+
+statement ok
+INSERT INTO fk VALUES (3, 1, 'c')
+
+query IIT
+SELECT * FROM fk WHERE "Cu" < 9 ORDER BY 1
+----
+1 1 a
+2 2 z
+3 1 c
+
+statement ok
+COMMIT
+
+query IIT
+SELECT * FROM fk ORDER BY "Id"
+----
+1 1 a
+2 2 z
+3 1 c

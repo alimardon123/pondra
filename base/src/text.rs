@@ -1241,6 +1241,45 @@ pub fn numbered(sql: &str) -> Vec<(std::ops::Range<usize>, usize)> {
     out
 }
 
+/// `sql` with each name it writes without quotes in lower case, as `ident` reads it, every other letter at its place. A key of a
+/// struct (`{Key: 1}`, `struct_pack(Key := 1)`), a path after a colon (`doc:Customer.Name`) and a parameter (`$Day`) stay as
+/// written. None: it has no such name, or the tokenizer refuses it.
+pub fn folded(sql: &str) -> Option<String> {
+    // (looked for by hand first: a bulk INSERT's rows are never tokenized for this)
+    let mut named = false;
+    stretches(sql, |s, r| named |= !named && s == Stretch::Code && has_capitals(&sql[r]));
+    let tokens = named.then(|| tokens(sql)).flatten()?;
+    let (solid, mut edits) = (tokens.solid(), vec![]);
+    for (i, t) in solid.iter().enumerate() {
+        let Token::Word(w) = t.token else { continue };
+        let lower = w.value.to_lowercase();
+        let key = matches!(solid.get(i + 1).map(|n| n.token), Some(Token::Colon | Token::Assignment)) || in_path(&solid[..i]);
+        if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !key {
+            edits.push((t.start, t.end, lower));
+        }
+    }
+    if edits.is_empty() { None } else { spliced(sql, edits) }
+}
+
+/// Whether `code` has a word with a capital that may be a name: none that only a statement's own syntax is written with.
+fn has_capitals(code: &str) -> bool {
+    const SYNTAX: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "HAVING", "LIMIT", "AS", "ON", "AND", "OR", "NOT", "IN", "IS", "NULL", "JOIN", "LEFT", "INNER", "USING", "UNION", "ALL",
+        "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "VALUES", "INSERT", "INTO", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ASC", "DESC", "BETWEEN", "LIKE", "OVER", "PARTITION",
+    ];
+    code.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
+}
+
+/// Whether what follows `before` goes on a path after a colon: `doc:a`, `doc:a.b` (`{'a': b}`, a struct's value, is none).
+fn in_path(before: &[Solid]) -> bool {
+    match before {
+        [.., Solid { token: Token::SingleQuotedString(_), .. }, Solid { token: Token::Colon, .. }] => false,
+        [.., Solid { token: Token::Colon, .. }] => true,
+        [rest @ .., Solid { token: Token::Word(_), .. }, Solid { token: Token::Period, .. }] => in_path(rest),
+        _ => false,
+    }
+}
+
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
 /// Written once from its start: an INSERT's 60,000 parameters are as many edits, and one after another moved the rest of
 /// the text for each.
@@ -1392,6 +1431,20 @@ mod tests {
     use super::*;
 
     /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
+    #[test]
+    fn a_name_without_quotes_is_put_in_lower_case() {
+        for (sql, want) in [
+            ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
+            ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: Val, 'K': val}, struct_pack(Key := val), Doc:Customer.Name[id], val::int, $Day"),
+            ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
+        ] {
+            assert_eq!(super::folded(sql).as_deref(), Some(want));
+        }
+        for sql in ["SELECT a FROM t WHERE b = 'X' AND NOT c", "INSERT INTO t VALUES (1, 'It')", "select \"Id\"", "SELECT Id, 'unclosed"] {
+            assert_eq!(super::folded(sql), None, "{sql}");
+        }
+    }
+
     #[test]
     fn a_name_that_is_only_an_alias_reads_nothing() {
         for sql in ["SELECT * FROM v", "select v.a from public.V", "SELECT 1 FROM \"v\"", "TABLE v", "SELECT f('v')", "CREATE TABLE x AS TABLE v", "SELECT v.a FROM t AS v, v", "SELECT 1 FROM has v"] {

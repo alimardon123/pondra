@@ -2865,9 +2865,8 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
     use datafusion::prelude::ident;
     let ctx = lake.session();
     let orphan_df = ctx.read_batch(orphans)?;
-    let left: Vec<&str> = c_stored.iter().map(String::as_str).collect();
-    let right: Vec<String> = (0..c_stored.len()).map(|i| format!("__o{i}")).collect();
-    let right: Vec<&str> = right.iter().map(String::as_str).collect();
+    // (`ident`, a name as it is stored: DataFusion's join by names reads each as SQL, `Id` as id)
+    let on: Vec<_> = c_stored.iter().enumerate().map(|(i, c)| ident(c.as_str()).eq(ident(format!("__o{i}")))).collect();
     let own: Vec<_> = live.iter().map(|(s, _, _)| ident(*s)).collect();
     let mut left_out = vec![];
     let mut i = 0;
@@ -2879,13 +2878,13 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
         }
         let schema = crate::answer::schema(&cols)?;
         let df = crate::query::files_once(lake, &ctx, &[&f], meta, &schema).await?;
-        let gone = df.clone().join(orphan_df.clone(), JoinType::LeftSemi, &left, &right, None)?.select(own.clone())?.collect().await?;
+        let gone = df.clone().join_on(orphan_df.clone(), JoinType::LeftSemi, on.clone())?.select(own.clone())?.collect().await?;
         if gone.iter().all(|b| b.num_rows() == 0) {
             i += 1;
             continue;
         }
         left_out.extend(gone);
-        let kept = df.join(orphan_df.clone(), JoinType::LeftAnti, &left, &right, None)?.execute_stream().await?;
+        let kept = df.join_on(orphan_df.clone(), JoinType::LeftAnti, on.clone())?.execute_stream().await?;
         // (the rewritten file keeps what the writer doesn't set and the file had: its spec, and its place in the table's order)
         let written = crate::tier::write_streams_as(lake, table, Some(meta.as_ref()), [kept], 4_000_000, crate::tier::file_keys(&meta), meta.partition.as_deref()).await?;
         let replaced: Vec<DataFile> = written.into_iter().map(|nf| DataFile { spec: f.spec, ord: f.ord, whole: f.whole, until: f.until, ..nf }).collect();

@@ -428,6 +428,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
     let headings = crate::headings::Headings::of(&stmts); // (before a pass writes an item otherwise)
+    let folded = crate::folded::read(sql, &mut stmts); // (a name without quotes in lower case, before a pass compares it)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::refuses(sql);
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
@@ -450,7 +451,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)
-    let mut changed = facts.read_apart || grouped; // (a tree the fallback read, or one regrouped, is printed whatever the passes do)
+    let mut changed = facts.read_apart || grouped || folded; // (a tree the fallback read, one regrouped or one read in lower case is printed whatever the passes do)
     let trees = trees();
     for (i, pass) in trees.all().iter().enumerate() {
         // (while the tree is still the text's, a pass runs only where one of its looks finds something in the text)
