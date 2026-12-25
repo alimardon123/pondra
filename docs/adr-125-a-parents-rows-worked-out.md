@@ -14,7 +14,10 @@ dearest three lines of an order are what an application asks beside the rows the
 2. **It takes what its rows alone decide**: sums, counts, averages, least and greatest, DISTINCT, GROUP BY, HAVING, FILTER, CASE, casts, arithmetic and 24 functions named in the code. A function that isn't among them, a window, a subquery, a
    `*` beside a sum, a parameter outside the WHERE, and a session with settings or a time zone of its own are a plan's.
 3. **It looks only where few rows are to be expected** (`by_column::few`): a table of up to 1 million rows in files, of which the columns' sketches say that 1,000 or fewer hold the values asked for. A big table's sum is a plan's from the start, which shares it among the cores.
-4. **What goes wrong is the plan's to say.** An error in the rest gives up the answer, and the whole statement is planned, so a refusal reads as it always did.
+4. **A look passes over more.** Each batch of newer rows is asked by every column of the key, not its first alone, whether it may hold a key found; and where the WHERE names the key's own columns alone (a bill's lines by the first part of their key), what hides a row is among the rows
+   found, so no other is looked through. A shop's deliveries, which read the oldest bill of each district while bills come in, were looking through every line written since the last file.
+5. **A transaction's lookup by key takes the values sent with it as they are**, as one outside a transaction does: it was read from a text with the values written in.
+6. **What goes wrong is the plan's to say.** An error in the rest gives up the answer, and the whole statement is planned, so a refusal reads as it always did.
 
 ## Consequences
 

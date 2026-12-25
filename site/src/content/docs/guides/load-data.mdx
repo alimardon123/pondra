@@ -87,8 +87,8 @@ done
 ```
 
 ```text
-{"seg":8,"duplicate":false,"conflict":false,"row":0,"ms":0}
-{"seg":0,"duplicate":true,"conflict":false,"row":0,"ms":0}
+{"seg":9,"duplicate":false,"conflict":false,"row":0,"ms":0,"block":0}
+{"seg":0,"duplicate":true,"conflict":false,"row":0,"ms":0,"block":0}
 ```
 
 So a producer whose answer got lost simply sends the same batch again, to any node, until it is
@@ -333,9 +333,9 @@ with psycopg.connect("host=localhost port=5432 dbname=lake", autocommit=True) as
 ## When is a write visible?
 
 <Aside>
-A write is acknowledged once it is durable: in the object store, which is a millisecond on local disk
+A write is acknowledged once it is durable: in the object store, which is a few milliseconds on local disk
 and 0.25 to 0.7 seconds on S3 or R2. From then on every query on every node sees it, and materialized
-views already include it. `pondra serve --ack replicated` acknowledges after two nodes hold the write
-instead (about 4 ms on any storage), at the price of a small window described in
+views already include it. In a lake of three or more nodes, or with `pondra serve --ack replicated`, a write is
+acknowledged after two nodes hold it instead (about 4 ms on any storage), at the price of a small window described in
 [Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/).
 </Aside>

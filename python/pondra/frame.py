@@ -896,6 +896,7 @@ class Frame:
     def join(self, other, on=None, how="inner", left_on=None, right_on=None, suffix="_right"):
         """Polars' join: the key once (inner, left, right), both kept (full), the right side's other
         columns with `suffix` where names clash."""
+        how = "full" if how == "outer" else how  # (its other name)
         ctes, kw = self._joined(other)
         lr, rr = self._as_rel(ctes), other._as_rel(ctes)
         lk, rk = _flat([left_on or on or []]), _flat([right_on or on or []])
@@ -912,7 +913,7 @@ class Frame:
             left = [f"{l}.*"]
             keep = [c for c in rcols if how in ("full", "cross") or c not in rk]
             right = [f"{r}.{_quote(c)} AS {_quote(c + suffix if c in lcols else c)}" for c in keep]
-        kind = {"inner": "JOIN", "left": "LEFT JOIN", "right": "RIGHT JOIN", "full": "FULL JOIN", "outer": "FULL JOIN", "cross": "CROSS JOIN"}[how]
+        kind = {"inner": "JOIN", "left": "LEFT JOIN", "right": "RIGHT JOIN", "full": "FULL JOIN", "cross": "CROSS JOIN"}[how]
         on_ = "" if how == "cross" else f" ON {cond}"
         return self._with(f"SELECT {', '.join(left + right)} FROM {lr} AS {l} {kind} {rr} AS {r}{on_}", ctes, **kw)
 

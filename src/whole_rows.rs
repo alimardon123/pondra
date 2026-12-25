@@ -164,7 +164,7 @@ fn pads(op: &ast::JoinOperator) -> (bool, bool) {
 }
 
 /// The name a FROM item is known by in the statement, as the session folds it: its alias, or a table's last name.
-fn item_name(f: &ast::TableFactor) -> Option<String> {
+pub(crate) fn item_name(f: &ast::TableFactor) -> Option<String> {
     match f {
         ast::TableFactor::Table { alias: Some(a), .. } | ast::TableFactor::Derived { alias: Some(a), .. } | ast::TableFactor::UNNEST { alias: Some(a), .. } => Some(text::ident(&a.name)),
         ast::TableFactor::Table { name, alias: None, .. } => match name.0.last()? {

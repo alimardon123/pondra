@@ -368,10 +368,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WHERE customer = 77`, with an ORDER BY of stored columns and a page, or its `count(*)`, is looked up in the held columns
    with no plan. A row counts only when no newer part of the table (a newer file, the log, a later row of the log) holds its
    key, whether that newer row meets the condition or not: a row moved to another customer, deleted or written again is gone from
-   the old one's. A transaction that wrote the table reads its own rows with them (585). What isn't sure is a plan's: a column not held, a
-   row filter, a cap on rows, a transaction that altered the table or reads a snapshot of its own, a session that sorts NULLs its way. A
-   remembered answer comes first, so the same statement again costs what it did. Its columns are headed as a plan's are, `COUNT(*)` and
-   `1` by their own text (`an_answer_with_no_plan_is_headed_as_it_was_written`).
+   the old one's. Only where the key's own columns alone are asked is a newer row of a key looked for among the rows found, those that delete with them: it meets
+   the condition as the older one does. A transaction that wrote the table reads its own rows with them (585). What isn't sure is a plan's: files that took
+   rows, or let them go, after the commit it reads as of, a column not held, a row filter, a cap on rows, a transaction that altered the
+   table or reads a snapshot of its own, a session that sorts NULLs its way. A remembered answer comes first, so the same statement again
+   costs what it did. Its columns are headed as a plan's are, `COUNT(*)` and `1` by their own text (`an_answer_with_no_plan_is_headed_as_it_was_written`).
    `a_point_by_another_column_answers_what_the_plan_answers`, `tests/forms/by_column.slt`.
 584. **A join by key answers as of one commit** (`serve::joined`, ADR-122): a row found by its key, a list of keys or a parent, with
    the row each JOIN, LEFT JOIN or table after a comma finds by its whole key, is looked up a table at a time with no plan, each

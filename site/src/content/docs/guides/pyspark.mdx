@@ -94,8 +94,8 @@ spark.sql("""
 2   cy      3   ee      1
 ```
 
-It takes a query (`SELECT`, `WITH`, `VALUES`); writes and other statements are Pondra's SQL, as
-`spark.sql` sends them. In SQL from anywhere else, `spark_sql('…')` is a table of a query in Spark's
+It takes a query, or a write (`INSERT`, `CREATE TABLE … AS`, `UPDATE`, `DELETE`, `MERGE`), read as Spark SQL; Pondra's
+own statements go as written. In SQL from anywhere else, `spark_sql('…')` is a table of a query in Spark's
 grammar ([SQL](/pondra/sql/statements/#queries)), and `SET language = 'spark'` reads all of a session's statements
 in it ([settings](/pondra/sql/statements/#settings-and-prepared-statements); an `INSERT` into an `INT` column
 rounds there: see [where it differs](/pondra/reference/pyspark/#where-it-differs-from-pyspark)).

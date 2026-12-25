@@ -138,7 +138,7 @@ again, a row each time). So is each run of a view kept by key, a stream join or 
 streaming task's shard, that wrote something or failed (one that found nothing to do has none); a job's ok runs
 that a commit started are one row a minute for the job, its notices saying how many runs and rows (`3 runs, 5 rows written`).
 A user reads the runs of the views it may read, and of the streaming tasks that write a table it may read; a call's
-and a task's tick's rows are everyone's, as before.
+and a task's tick's rows are everyone's.
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -199,11 +199,11 @@ print(rows)
 | Column | Meaning |
 |---|---|
 | `name` | the routine's name |
-| `kind` | `function`, `table function` or `procedure` |
+| `kind` | `function`, `macro`, `table function` or `procedure` |
 | `language` | `sql` or `python` |
 | `arguments` | its parameters, `day VARCHAR` |
 | `returns` | its return type, or null |
-| `volatility` | `immutable`, `stable` or `volatile` |
+| `volatility` | `immutable`, `stable` or `volatile`; `as its body` for a SQL one that says none; null for a procedure |
 | `options` | its options as JSON, or null: see [table options](/pondra/sql/table-options/#functions-and-procedures) |
 | `body` | its code |
 
@@ -212,10 +212,15 @@ print(rows)
 | Column | Meaning |
 |---|---|
 | `name` | the task's name |
-| `schedule` | `5 minutes`, or `cron 0 2 * * * UTC` |
-| `statement` | what it runs, a `CALL` |
+| `schedule` | `5 minutes`, or `cron 0 2 * * * UTC`; null for one that runs `AFTER` others |
+| `after` | the tasks it follows, or null |
+| `when` | its `WHEN` condition, or null |
+| `statement` | what it runs, often a `CALL` |
+| `options` | its options as JSON, or null |
+| `state` | `started` or `suspended` |
 | `last_tick` | when it last ran |
-| `next_tick` | when it runs next |
+| `last_status`, `last_result` | how that run went (`running` while it runs), and its result |
+| `next_tick` | when it runs next; null for a suspended task, or one that follows others |
 
 ```sql
 CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL report('2026-09-27');
@@ -271,22 +276,23 @@ SHOW MATERIALIZED VIEWS LIKE 'sold%';
 ## Every object
 
 `pondra.objects` lists every object of this lake and the lakes attached to it, of every kind:
-schemas, tables, views, materialized views, external tables, functions, macros, table functions,
-procedures, tasks, secrets, users, roles, the lakes attached, shares and recipients. A user given
+schemas, tables, views, materialized views, external tables, sequences, indexes, types, functions, macros,
+table functions, procedures, tasks, secrets, connections, extensions, users, roles, identity providers, the
+lakes attached, shares and recipients. A user given
 grants sees the tables and views they may read, and no secrets, users, roles, shares or recipients.
 An attached lake's users, roles, lakes, shares and recipients are its own and aren't listed here,
 and an attached lake that signs in on its own is listed only for whoever runs the nodes.
 
 | Column | Meaning |
 |---|---|
-| `kind` | `schema`, `table`, `view`, `materialized view`, `external table`, `function`, `macro`, `table function`, `procedure`, `task`, `secret`, `user`, `role`, `database`, `share` or `recipient` |
+| `kind` | `schema`, `table`, `view`, `materialized view`, `external table`, `sequence`, `index`, `type`, `function`, `macro`, `table function`, `procedure`, `task`, `secret`, `connection`, `extension`, `user`, `role`, `identity provider`, `database`, `share` or `recipient` |
 | `lake` | the lake it is in |
 | `schema` | its schema, or null for a kind that has none (a schema, a user, a role, a lake) |
 | `name` | its name |
 | `comment` | what [`COMMENT ON`](/pondra/sql/statements/#every-kind-of-object) said about it, or null |
 | `definition` | the statement that makes it again, as `SHOW CREATE` gives it without the comments (a branch's is the `CREATE DATABASE … CLONE` that made it); null for what is never shown (a secret's values, a user's password, a recipient's token) and for an attached lake's schemas, routines and tasks, which its own nodes show |
 | `id` | its lasting id: given when it is made and kept through `ALTER … RENAME`, `CREATE OR REPLACE` and `UNDROP` (a table cloned with `CREATE TABLE … CLONE` gets its own; a database clone keeps every one), so `pondra.history` and `pondra.lineage` follow it by id; a materialized view's is its table's; null for an attached lake's objects |
-| `label`, `synonyms`, `instructions`, `hierarchy` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
+| `label`, `synonyms`, `instructions`, `hierarchy`, `binding`, `time` | what a table, a view or a schema means, as `ALTER … SET (…)` says it ([measures](/pondra/guides/measures/#say-what-it-means)): one column for each option `pondra.about_options` says of them, `synonyms` joined with `, `; null where none is said |
 
 `pondra.kinds` lists every kind of object, part, pattern and format, one row each. `is` says which one it is
 (`object`, `part`, `pattern` or `format`: a way `SHOW CREATE … WITH (format = …)` writes a thing, whose `statements` are
@@ -739,8 +745,8 @@ rows that broke it, counted in the commits that wrote the rows, and `holds`: whe
 (`EXPECT (sum(amount) >= 0)`, a condition over the table's or the view's aggregates) holds now, from the running totals
 each commit keeps (null for a rule of rows, whose `failed_rows` counts, and for a reader of only part of the table). A
 materialized view kept row by row takes them as a table does; one that replaces its rows as it works them out (a
-`GROUP BY`, `EMIT FINAL`, a history view) refuses them. It was
-`pondra.expectations` until 12-02, a name now refused with this one.
+`GROUP BY`, `EMIT FINAL`, a history view) refuses them. The older name,
+`pondra.expectations`, is refused with this one.
 
 `pondra.rejects` keeps each row a check left out (`CHECK (…) ON VIOLATION DROP ROW`) of a table or a view,
 written in the commit that wrote the other rows, so nothing dropped is lost. The two tables split by what they hold,
@@ -778,6 +784,7 @@ Its columns:
 | `row` | the row, as JSON (a `NULL` left out) |
 | `run` | the write that brought it: a statement's job (a task's is `pondra.runs.job`), an `/append`'s producer, or `fill:…` for rows already there when the view was made |
 | `time` | when it was left out |
+| `view_id` | the lasting id of the view that left it out; null for a table's |
 
 A view's rows are kept for its `retention` (7 days unless set, as for undropping it), and they are the
 view's own: a view made again under its name (dropped and made, replaced, or undropped, which makes it
@@ -795,9 +802,10 @@ SELECT name, follows, kind FROM pondra.flows WHERE name = 'sold_by_item';
 
 ## Functions
 
-`pondra.functions` lists every function a query can call, one row each: `name`, `kind` (`scalar`,
+`pondra.functions` lists the functions a query can call, one row each (not `read_csv` and the other readers, nor a few that Pondra writes as others, such as `nextval`): `name`, `kind` (`scalar`,
 `aggregate`, `window` or `table`) and `source`, which part of Pondra gives it: `datafusion` for the
-engine's built-in functions, `engine` for Pondra's own, `spark`, `postgres`, `match_recognize` or `ai`.
+engine's built-in functions, `engine` for Pondra's own, `spark`, `postgres`, `pgcrypto`, `match_recognize`,
+`ai`, or `kept` for a name kept free.
 `about` says what it does and `example` shows a call, where the function documents itself (null where
 it doesn't, and for a table function).
 Where two parts name one function, the later one's is the function, as `source` says. Your own
@@ -841,12 +849,12 @@ that aren't entries yet (`SELECT`, `INSERT`, `CREATE TABLE`) aren't listed.
 | Column | Meaning |
 |---|---|
 | `statement` | its leading words, `…` where a name goes: `CREATE TABLE … CLONE` |
-| `extension` | the part of Pondra that adds it: `core`, or an extension's name (`connections`, `kept` for 1.1's refusals, `dialect_stmts` for other databases') |
+| `extension` | the part of Pondra that adds it: `core`, or an extension's name (`connections`, `sharing`, `sso`, `kept` for 1.1's refusals, `dialect_stmts` for other databases') |
 | `about` | what it does; null for a refused one |
 | `right` | what the caller must be: `admin`, or `what it names` (the rights on the objects it names) |
 | `needs` | what a form must offer to run it (`listening`: a node started with `pondra serve`; `python`, for a statement that calls a Python function: it spreads only over the members that offer it); a form without it refuses the statement by name |
 | `refused` | for a refused one, what it says: the statement to write instead. Null for the rest |
-| `example` | for a refused one whose message reads the statement, the statement that `refused` is said of (`PRAGMA table_info('orders')`) |
+| `example` | an example of it, where it has one (`{n}` stands for a number of your own); for a refused one, the statement that `refused` is said of (`PRAGMA table_info('orders')`) |
 | `code` | a refused one's SQLSTATE (`0A000`) |
 
 ```sql
@@ -863,15 +871,16 @@ says what each node setting does, and [settings](/pondra/sql/statements/#setting
 
 | Column | Meaning |
 |---|---|
-| `name` | its short name, `memory_gb`, as `open` takes a node's setting |
+| `name` | its short name, `memory_gb`, as `connect` takes a node's setting |
 | `variable` | its name in the environment: `PONDRA_MEMORY_GB` (and `--memory-gb` where `pondra serve` has the flag); null for a session's own, which no environment holds |
 | `type` | what it takes: `bool`, `switch` (on when set to anything), `int`, `float`, a number in its unit (`secs`, `ms`, `hours`, `days`, `kb`, `mb`, `gb`), `time` (as Postgres writes one: `500ms`, `2s`, `1min`; a bare number is milliseconds), `text`, `list` (comma-separated), `path`, `paths`, `url` or `secret` (never shown) |
 | `default_value` | what it is when unset, worked out on this machine where it depends on it (the cores, the memory); null when nothing is |
 | `value` | what it is now: for a setting a session may set, what the session that reads the table set, else its node's, else the default; for a node's own, what the node that answers was given, else the default. Null for a secret, and, for who doesn't run the node, for a `path`, `paths`, `url` or `list` and for `PONDRA_KMS_COMMAND` (`SHOW` and `current_setting` refuse those, 42501) |
 | `scope` | where it holds: `node` (each node's own), `process` (every node in one process takes the same) or `session` |
 | `change` | when it may change: `start` (fixed when the node starts) or `own` (a session's `SET`) |
-| `who` | who sets it: `node` (an option, a flag or the environment), `command` (`pondra sql` and the project commands read it), `starter` (set by the program that starts a node) or `session` (`SET`, or a client's startup options) |
+| `who` | who sets it: `node` (an option, a flag or the environment), `command` (`pondra sql` and the project commands read it), `starter` (set by the program that starts a node), `standard` (a variable OpenTelemetry names, read from the environment: `OTEL_EXPORTER_OTLP_ENDPOINT`) or `session` (`SET`, or a client's startup options) |
 | `session` | true where a session may set it: a session's own, or a node's it may set by its name over its node's value: `SET default_table_format = 'pondra'` (see [settings](/pondra/sql/statements/#settings-and-prepared-statements)) |
+| `about`, `topic`, `shown_default` | what it does, the group the environment variables page lists it in, and its default in words |
 
 ```sql
 SELECT variable, type, default_value FROM pondra.settings WHERE name LIKE 'memory%';

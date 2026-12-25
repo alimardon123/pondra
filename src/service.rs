@@ -26,16 +26,19 @@ pub enum Command {
         /// Its name, before the options: several nodes on one machine need one each.
         #[arg(long, default_value = "pondra")]
         name: String,
+        /// What `pondra serve` takes: `pondra serve --help` lists it.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "SERVE OPTIONS")]
         serve: Vec<String>,
     },
     /// Stop it and remove it (the lake and its logs stay).
     Uninstall {
+        /// Its name, as it was installed.
         #[arg(long, default_value = "pondra")]
         name: String,
     },
     /// Whether it runs, what it serves, the node's role, and where its logs are.
     Status {
+        /// Its name, as it was installed.
         #[arg(long, default_value = "pondra")]
         name: String,
     },

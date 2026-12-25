@@ -35,12 +35,17 @@ Columns take these types. A list is written `type[]`, such as `REAL[]` for an em
 | `UUID` | | a uuid, kept as text written one way: lower case with hyphens; a cast to `UUID[]` reads each item as one (`id = ANY($1::UUID[])`), though no column holds such a list yet |
 | `INET` | | one IPv4 or IPv6 address, with no network's mask: `'10.0.0.1'`, `'2001:db8::1'`. Every IPv4 address sorts before every IPv6 one, and `ip::text` is the address alone, as in DuckDB (Postgres adds `/32`) |
 | `BOOLEAN` | `LOGICAL` | true or false |
-| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does. A column of `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` or `TIME(p)`, p 0 to 6, holds that many digits: each value is rounded to them as it is written (a `TIME` never to 24:00:00), and `information_schema` and `SHOW CREATE TABLE` say `p`. `ALTER TABLE t ALTER COLUMN c TYPE TIMESTAMP(3)` is taken once no row has more digits (`22008` says how many have, and the `UPDATE` that rounds them). A cast to `TIME(p)` rounds too. A `CREATE TABLE … AS` or a materialized view keeps the plain type, not the places |
+| `DATE`, `TIME`, `TIMESTAMP` | `DATETIME`, `TIMESTAMP_NTZ`; `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_NS` for `TIMESTAMP(0)`, `(3)`, `(9)` | `TIMESTAMP` is a wall-clock time with no zone, kept in microseconds: a cast or `TIMESTAMP '…'` is too, so `'9999-12-31'` and `'1500-01-01'` cast to one (only `TIMESTAMP(9)` is nanoseconds, whose years end at 1677 and 2262). A cast to `TIMESTAMP(0)` to `(5)` rounds to that many digits past the second, as Postgres's does. A column of `TIMESTAMP(p)`, `TIMESTAMPTZ(p)` or `TIME(p)`, p 0 to 6, holds that many digits: each value is rounded to them as it is written (a `TIME` never to 24:00:00), and `information_schema` and `SHOW CREATE TABLE` say `p`. `ALTER TABLE t ALTER COLUMN c TYPE TIMESTAMP(3)` writes the rows there again, each rounded to 3 digits. A cast to `TIME(p)` rounds too. A `CREATE TABLE … AS` or a materialized view keeps the plain type, not the places |
 | `TIMESTAMPTZ` | `TIMESTAMP WITH TIME ZONE` | an instant, kept and shown in UTC with its zone: `2026-09-29T05:00:00Z` |
 | `BYTEA` | `BINARY`, `VARBINARY`, `BLOB` | bytes |
-| `JSON` | `VARIANT` | JSON text, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)) |
+| `JSON` | | JSON text, kept as written, read with `json_get` and `->` (see [functions](/pondra/sql/functions/)). A text that isn't JSON is refused (`22P02`); a column declared `VARIANT` is plain text, which nothing checks |
+| `JSONB` | | JSON compared, sorted and grouped by its value, as in Postgres: `10` is over `9`, and `2.0` is `2` |
+| `INTERVAL` | | a span of time, compared by its length: `24 hours` is `1 day` |
 | `type[]` | | a list of one type |
 | `MAP(K, V)` | | a map from keys of type `K` (never NULL) to values of type `V`, as `MAP {'a': 1}` and `map(keys, values)` make one: `m['a']` is its value for `'a'`, NULL where it has none |
+| `STRUCT(name type, …)` | | named fields, read as `(s).name` |
+| `VECTOR(n)` | | exactly `n` numbers, for an embedding; another count is refused (`22000`) |
+| `FILE` | | a file a row points at: its path, version and content type, the bytes staying where they are |
 | an enum type, or `ENUM('a', 'b')` | | text, one of its labels ([enum types](#enum-types)) |
 
 A type Pondra doesn't have is refused by name (`0A000`), with what to write instead: DuckDB's `HUGEINT` and
@@ -72,7 +77,7 @@ becomes a `TIMESTAMPTZ`: in an `INSERT`, a `COPY`, a `WHERE` or a cast. A cast t
 change. A table keeps the instant, so another session reads the same row in its own zone. A materialized view's rows
 are worked out in UTC, whoever makes it, and a plain view is read in its reader's zone. A time you write in a view's
 query, a `CHECK` or a `GRANT … WHERE` after `SET TIME ZONE` is kept as the instant it is to you, and is shown as one
-(`'2024-02-29T19:00:00Z'`), so everyone gets the same rows. In a view made in UTC, write the zone in the time.
+(`'2024-02-29 19:00:00Z'`), so everyone gets the same rows. In a view made in UTC, write the zone in the time.
 
 A value that doesn't cast to its column's type is refused, and the error names the value: `'abc'` into
 a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is refused with Postgres's
@@ -80,7 +85,7 @@ a `BIGINT` is an error, never a `NULL`. A value longer than its `VARCHAR(n)` is 
 VARCHAR(m)` with an `m` above `n`, or `TEXT`, which drops it. A shorter length, or a first one on a `TEXT` column, is taken once
 its rows there fit it: a row longer than `m` refuses the ALTER with 22001, names how many rows are longer, and leaves the column as it
 was (`UPDATE t SET c = left(c, m) WHERE length(c) > m` first). A row longer only by its last spaces counts too here, though Postgres takes those. `substr`, `substring(b FROM 2 FOR 1)` and `byte_length` work
-on bytes as they do on text. A `CAST` to bytes takes `BYTEA` only.
+on bytes as they do on text.
 
 ### Enum types
 
@@ -126,6 +131,7 @@ SELECT who, feeling, array_position(enum_range(NULL::mood), feeling) AS place FR
 | `$name` | a [variable](#variables) or a parameter, bound by the node and never pasted into the text |
 | `(expr).field` | a field of a struct: `({'a': 1}).a` |
 | `x::text` of a list, a struct or a map | its text as DuckDB writes it: `[1, NULL]`, `{'a': 1, 'b': x}`, `{k=1}`. A value inside that has a comma, a quote, a bracket, `:` or `=`, is empty or reads NULL is quoted: `['a,b', '']` |
+| `FROM t MATCH_RECOGNIZE (PARTITION BY k ORDER BY ts MEASURES … PATTERN (…) DEFINE …)` | runs of ordered rows that follow a pattern ([row patterns](/pondra/sql/row-patterns/)) |
 | `SELECT … FOR UPDATE` | one table's rows, locked until the transaction ends. Outside a transaction it waits for whoever holds them, then answers ([row locks](/pondra/guides/change-rows/#waiting-for-a-row)) |
 | `FROM t AT (VERSION => n)`, `AT (TIMESTAMP => '…')`, `AT (OFFSET => -3600)` | the table as it was after commit `n`, at that time, or that many seconds ago ([below](#a-tables-past)) |
 | `FROM t VERSION AS OF n`, `FROM t TIMESTAMP AS OF '…'`, `FROM t FOR SYSTEM_TIME AS OF '…'` | the same, in Delta's, Spark's and SQL:2011's words: what follows is a number, a string, `TIMESTAMP '…'`, a variable, `(an expression)` or a call (`now()`) |
@@ -345,7 +351,7 @@ other refuses. Spark SQL's door and `pondra.spark` keep Spark's answers. `-0.0` 
 | `round(CAST(2.5 AS DOUBLE))` | `2`: a half to the even neighbour | `3`: a half away from zero | `3`, DuckDB's, as `round` of a `DECIMAL` is in all three; `round_even` takes a half to the even one |
 | `CAST(CAST(1 AS DOUBLE) AS VARCHAR)` | `'1'` | `'1.0'` | `'1.0'`, DuckDB's |
 | `1.005::DOUBLE::NUMERIC(10, 2)`, `1.1::REAL::NUMERIC` | `1.01`: a DOUBLE takes the number of its first 15 digits, a REAL of its first 6 | `1.00`: the binary value is multiplied by the scale, so `1.1` is `1.1000000238` | `1.01`, `1.1`: the number the float's text shows, as Postgres has it; every digit it shows is kept, past 15 or 6 |
-| `CAST('abc'::BYTEA AS VARCHAR)`, `'at ' \|\| b`, `concat(b)` | `\x616263`: its hex | `abc`: a byte that prints is its character, any other `\x00` | `\x616263`, Postgres's, which reads back as the same bytes; `convert_from(b, 'UTF8')` or `decode(b)` gives the text the bytes hold, and an INSERT of bytes into a text column stores that text. Spark SQL's door and `pondra.spark` read the bytes as text, as Spark does |
+| `CAST('abc'::BYTEA AS VARCHAR)`, `concat(b)` | `\x616263`: its hex | `abc`: a byte that prints is its character, any other `\x00` | `\x616263`, Postgres's, which reads back as the same bytes; `convert_from(b, 'UTF8')` or `decode(b)` gives the text the bytes hold, and an INSERT of bytes into a text column stores that text. Spark SQL's door and `pondra.spark` read the bytes as text, as Spark does |
 | `DESCRIBE t`'s `column_type` | refused (psql's `\d t` says `integer`, `text`) | `INTEGER`, `VARCHAR` | `integer`, `text`: every door names a column's type by one name, Postgres's (`SHOW COLUMNS`, `SHOW ALL TABLES`, `pondra.parts`, `SUMMARIZE`, `SHOW CREATE`, an answer's header, the errors that name a type); `information_schema.columns` says it in Postgres's own words there (`numeric` with its precision and scale in columns of their own, `ARRAY`), at every door |
 | `typeof(1::INT)` | refused (`pg_typeof` says `integer`) | `'INTEGER'` | `'INTEGER'`, DuckDB's: its function keeps its words, so a ported `typeof(x) = 'VARCHAR'` answers as it did; a `REAL` is `'REAL'`, since a `FLOAT` here is a `DOUBLE` |
 | A JSONB in a key (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`), `{"a": 1.0}` | reads back `1.0`; `{"a": 1.0}` and `{"a": 1}` are one key | refused (it has no `JSONB`) | kept with its numbers' last zeros cut, as `{"a": 1}`, so equal keys are one key, as in Postgres. A column that is no key keeps its zeros |
@@ -447,7 +453,7 @@ else settles the row.
 
 ### A table's past
 
-`t AT (VERSION => n | TIMESTAMP => '…' | OFFSET => -seconds)` reads an append table as it was,
+`t AT (VERSION => n | TIMESTAMP => '…' | OFFSET => -seconds)` reads a table as it was,
 anywhere a table goes. `RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF '…'`) puts it back in
 one change, and `CREATE TABLE c CLONE t` copies it without copying a file. What each keeps and refuses
 is in [A table's past](/pondra/guides/past/).
@@ -468,13 +474,13 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 
 | Statement | Syntax |
 |---|---|
-| Create | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (column type [NOT NULL] [DEFAULT expression] [CHECK (condition)] [PRIMARY KEY] [UNIQUE] [REFERENCES u (column) …] [MERGE sum\|count\|min\|max], … [, PRIMARY KEY (column, …)] [, [CONSTRAINT name] CHECK (condition) \| UNIQUE (column, …) \| FOREIGN KEY (column, …) REFERENCES u (column, …) [MATCH FULL] [ON DELETE \| ON UPDATE NO ACTION \| RESTRICT \| CASCADE \| SET NULL \| SET DEFAULT] [[NOT] DEFERRABLE [INITIALLY DEFERRED \| IMMEDIATE]] [NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]]]) [PARTITION BY expression] [CLUSTER BY (column, …)] [SEQUENCE BY column] [TTL column + INTERVAL '…'] [WITH (option = value, …)]`: the layout clauses in any order ([table options](/pondra/sql/table-options/)) |
+| Create | `CREATE [OR REPLACE] TABLE [IF NOT EXISTS] t (column type [NOT NULL] [DEFAULT expression] [CHECK (condition)] [PRIMARY KEY] [UNIQUE] [REFERENCES u (column) …] [MERGE sum\|count\|min\|max], … [, PRIMARY KEY (column, …)] [, [CONSTRAINT name] CHECK (condition) \| UNIQUE (column, …) \| FOREIGN KEY (column, …) REFERENCES u (column, …) [MATCH FULL] [ON DELETE \| ON UPDATE NO ACTION \| RESTRICT \| CASCADE \| SET NULL \| SET DEFAULT] [[NOT] DEFERRABLE [INITIALLY DEFERRED \| IMMEDIATE]] [NOT ENFORCED [ON VIOLATION DROP ROW \| FAIL]]]) [PARTITION BY expression] [CLUSTER BY (column, …)] [SEQUENCE BY column] [TTL column + INTERVAL '…'] [USING iceberg] [WITH (option = value, …)]`: the layout clauses in any order ([table options](/pondra/sql/table-options/)) |
 | Create like another | `CREATE TABLE t LIKE s`: an empty table with `s`'s columns and their types, as Postgres's does |
 | Create a transient table | `CREATE TRANSIENT TABLE t (…)`: the same as `CREATE TABLE`, for SQL written for Snowflake; and so is Postgres's `CREATE UNLOGGED TABLE t (…)`, whose rows are as safe as any table's |
 | Create from a query | `CREATE TABLE t AS SELECT …`, `CREATE TABLE t (a INT, b VARCHAR) AS VALUES …`, or `SELECT … INTO t FROM …` |
-| Add a column | `ALTER TABLE t ADD COLUMN [IF NOT EXISTS] c type [NOT NULL] [DEFAULT expression] [FIRST \| AFTER b]`. It comes last unless `FIRST` or `AFTER` says where. With its type alone it reads NULL in the rows there. With a `DEFAULT`, or as a `SERIAL` or an identity, it has a value in each of them ([below](#a-column-with-a-value-for-the-rows-there)). Its other constraints are added after (`ADD CONSTRAINT`). A materialized view that reads the table with a `*` keeps its own columns and rows, and `SHOW CREATE` then gives its `*` with `EXCLUDE (c)`; one that joins the table by `NATURAL JOIN` goes on joining on the columns it did, and one that says a column without its table goes on reading that one when another of its tables gets one of the same name; a task that reads the table with a `*`, or writes into it by position, does just what it did |
+| Add a column | `ALTER TABLE t ADD COLUMN [IF NOT EXISTS] c type [NOT NULL] [DEFAULT expression] [REFERENCES u (column) …] [FIRST \| AFTER b]`. It comes last unless `FIRST` or `AFTER` says where. With its type alone it reads NULL in the rows there. With a `DEFAULT`, or as a `SERIAL` or an identity, it has a value in each of them ([below](#a-column-with-a-value-for-the-rows-there)). A `CHECK`, a `UNIQUE` or a key is added after (`ADD CONSTRAINT`). A materialized view that reads the table with a `*` keeps its own columns and rows, and `SHOW CREATE` then gives its `*` with `EXCLUDE (c)`; one that joins the table by `NATURAL JOIN` goes on joining on the columns it did, and one that says a column without its table goes on reading that one when another of its tables gets one of the same name; a task that reads the table with a `*`, or writes into it by position, does just what it did |
 | Move a column | `ALTER TABLE t ALTER [COLUMN] c FIRST` or `ALTER TABLE t ALTER [COLUMN] c AFTER b`. Only the order SQL lists the columns in changes: `SELECT *`, `DESCRIBE`, `SHOW CREATE`, an `INSERT` with no column list, `COPY` and Delta and Iceberg readers all follow it, and no file is rewritten. A view or materialized view that reads the table with a `*` lists the new order too, in the same step, and a materialized view keeps its rows (one that keeps windows once, sessions or a history keeps its own order). A task that reads the table with a `*`, or writes into it by position, does just what it did: the columns it uses are written out in their old order. Nothing that reads the table stops a move, and the answer's `readers` says what each reader did |
-| Rename a column | `ALTER TABLE t RENAME COLUMN a TO b`. Its key, `UNIQUE` and `CHECK`s follow it; a dropped column takes its `UNIQUE` and `CHECK`s along. A plain view that names `a` is rewritten to read `b`, keeping its own column names (`remark AS note`) and its comments. One the rename can't tell (a join naming `a` unqualified, a subquery, `*`, an unnamed `upper(a)`) still refuses (`0A000`), as do a materialized view or streaming task over `t`, a rename kept in a transaction, and a transaction's rename of a column a grant names. Grants on `t` follow it: a column list takes the new name, and a row filter reads it. Not carried yet: grants another database holds on `t` through an attachment (they live in that database's `u/`), foreign keys' referenced columns, scheduled tasks' and functions' SQL. A view that doesn't name the column doesn't stop it |
+| Rename a column | `ALTER TABLE t RENAME COLUMN a TO b`. Its key, `UNIQUE` and `CHECK`s follow it; a dropped column takes its `UNIQUE` and `CHECK`s along. A plain view that names `a` is rewritten to read `b`, keeping its own column names (`remark AS note`) and its comments. One the rename can't tell (a join naming `a` unqualified, a subquery, `*`) still refuses (`0A000`), as do a materialized view or streaming task over `t`, a rename kept in a transaction, and a transaction's rename of a column a grant names. Grants on `t` follow it: a column list takes the new name, and a row filter reads it. Not carried yet: grants another database holds on `t` through an attachment (they live in that database's `u/`), scheduled tasks' and functions' SQL. A view that doesn't name the column doesn't stop it |
 | Rename a table | `ALTER TABLE t RENAME TO u [WITH (binding = 'object' \| 'name')]`: the views that read `t` and the grants on it follow the rename, unless a setting says otherwise. A view's own `binding` (`ALTER VIEW v SET (binding = …)`) decides for that view; else this `WITH`, then the database's (`ALTER DATABASE d SET (binding = …)`); with none, they follow, except a name another table takes in the same transaction. `'name'` keeps them on the name, `'object'` moves them ([rename a table](/pondra/guides/tables/#rename-a-table)). Another option, or the `WITH` on another statement, is `42601`; a word that isn't `'object'` or `'name'` is `22023` |
 | Drop a column | `ALTER TABLE t DROP COLUMN [IF EXISTS] c`. It is refused (`2BP01`) while a view that names `c` stands, or a materialized view or streaming task over `t` does, or a grant's row filter reads `c` (revoke it first); a view that doesn't name it doesn't stop it. An identity column's sequence goes with it, so it is refused too while another column's `DEFAULT` takes from that sequence. In a protected database it is also refused while the history holds statements that read `c`, as is a rename ([Protected production](/pondra/guides/projects/#columns-people-still-read)). A grant's column list loses `c`, and a grant left with none goes; in a transaction, a drop of a column a grant names is refused (`2BP01`) |
 | Change a column's type | `ALTER TABLE t ALTER COLUMN c TYPE BIGINT`, with `USING expr` for a value that is worked out. A type that widens writes no row (a `USING (c::BIGINT)`, which migration tools write, says the same); any other writes the rows again, each value cast to the type. A `DEFAULT` that doesn't cast to the type is refused (`42804`: drop it first). Each change of one ALTER is made by itself, in order. Refused (`0A000`) while a view that names `c` stands, or a materialized view or streaming task over `t` does; a view that doesn't name it doesn't stop it |
@@ -486,7 +492,8 @@ RESTORE TABLE prices TO TIMESTAMP AS OF $before;
 | Rename a constraint | `ALTER TABLE t RENAME CONSTRAINT a TO b`: any of the table's, its key too, whose name is the one its statement gave (`CONSTRAINT name PRIMARY KEY`), or `t_pkey` |
 | Drop a constraint | `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name`. A key is not dropped in place (`0A000`): `CREATE TABLE u AS SELECT * FROM t` makes a table without one |
 | Change the layout | `ALTER TABLE t CLUSTER BY (user)`, `ALTER TABLE t TTL ts + INTERVAL '2 hours'`, `ALTER TABLE t SEQUENCE BY ts` |
-| Change options | `ALTER TABLE t SET (publish = delta, retention = '7 days')` |
+| Change options | `ALTER TABLE t SET (publish = delta, retention = '7 days')`; on an append table, `SET (partition_by = 'day(ts)')` too, for the files written from then on |
+| Hand a table to Iceberg | `ALTER TABLE t SET USING iceberg`: Iceberg keeps its versions from then on, as for a table made with `USING iceberg`. A table with a `PRIMARY KEY` or a `CHECK` is refused (`0A000`), and it doesn't turn back yet |
 | Give an owner | `ALTER TABLE t OWNER TO role`, and `ALTER VIEW`, `ALTER SCHEMA` and the other kinds that have an owner: a notice that Pondra keeps no owners, and the statement changes nothing (what a role may do is what `GRANT` gave it), as a dump's `ALTER … OWNER TO` needs |
 | Empty | `TRUNCATE [TABLE [IF EXISTS]] t [, t2 …] [RESTART IDENTITY] [CASCADE]` (several: all of them or none, in one commit). `CASCADE` empties the tables that reference one of them by a `FOREIGN KEY` too; without it, a table an enforced `FOREIGN KEY` names is refused (`0A000`, as in Postgres), and the rows of one said `NOT ENFORCED` stay. `RESTART IDENTITY` starts the ids again in a commit after the rows' (in a transaction: for its own rows at once, for everyone's once it commits) |
 | Drop | `DROP TABLE [IF EXISTS] t [, t2 …] [CASCADE] [PURGE]` (several: all of them or none, in one commit). `CASCADE` takes the views that read any of them too |
@@ -512,7 +519,8 @@ partitions. A clause and the option it stands for, both given, are refused.
 A table without a primary key is an append table. With a key, a plain `INSERT` of a key the table holds is
 refused (`23505`, as in Postgres); an upsert (`ON CONFLICT`, `INSERT OR REPLACE`, `MERGE`) or a load replaces
 the old row. The options are on [table options](/pondra/sql/table-options/). An `ALTER TABLE`
-rewrites no file, but `ADD PRIMARY KEY`, and `ADD COLUMN` with a `DEFAULT` or an identity on a table with rows.
+rewrites no file, but `ADD PRIMARY KEY`, a `TYPE` that doesn't widen, and `ADD COLUMN` with a `DEFAULT` or an identity
+on a table with rows.
 
 `NOT NULL` and `DEFAULT` are enforced on every door: `INSERT`, `POST /append`, `COPY`, Flight,
 Kafka, a bulk `INSERT … SELECT` and `pondra sql`. A key's columns are `NOT NULL` too; a table made by an older
@@ -532,9 +540,10 @@ A `UNIQUE` column, or columns, never holds a value twice: an `INSERT`, `INSERT �
 and from `pondra sql`. The leader checks every write to the table under the lake's lock, so two
 writers on two nodes can never both add one value. A statement is checked as a whole, as the SQL
 standard has it: an `UPDATE` that swaps two values holds. `NULL`s are distinct, as by default in
-Postgres. In a table with a key, a key's new version may keep its own value. A UNIQUE table takes its
-rows through SQL: `POST /append`, `COPY … FROM STDIN`, Kafka, Flight and other engines' commits skip
-the leader's check, so they are refused for it, by name. `ALTER TABLE … ADD CONSTRAINT … UNIQUE`
+Postgres. In a table with a key, a key's new version may keep its own value. Rows that come
+through `POST /append`, `COPY … FROM STDIN`, Kafka and Flight are checked on the leader too, a batch at a time: a
+batch that gives a value a second time is refused whole. Another engine's commit skips that check, so it is refused
+for a table with a `UNIQUE`, by name. `ALTER TABLE … ADD CONSTRAINT … UNIQUE`
 checks the rows already there (`23505` if two share a value, and nothing is kept). One without a name
 is named as Postgres names it: `{table}_{columns}_key`.
 
@@ -580,8 +589,8 @@ SELECT rule, failed_rows FROM pondra.checks WHERE object = 'members';
 ```
 
 `RENAME TO` changes the name in place: no file is rewritten, rows still in the log stay the table's,
-and its Delta and Iceberg copies stay readable. A stored view reads a table by name, so after a rename
-it reads whatever takes the old name next. A materialized view that follows the table is carried with it:
+and its Delta and Iceberg copies stay readable. A stored view that reads the table follows it to the new name, unless
+its `binding` is `'name'`: then it reads whatever takes the old name next. A materialized view that follows the table is carried with it:
 it keeps its rows and reads the new name, as a plain view does. A streaming task whose source or target is the
 table is carried too: it goes on reading and writing the new name from the rename on, with no row read twice or
 missed. A task whose source is the table must have read the table's newest rows first: the rename waits a second at most
@@ -1027,8 +1036,8 @@ A script's blocks, branches, loops, handlers and parallel statements are explain
 | Statement | Syntax |
 |---|---|
 | Create a schema | `CREATE SCHEMA [IF NOT EXISTS] s [AUTHORIZATION user]`: the `AUTHORIZATION` owner is accepted and not kept. Two names are kept (42939): `pondra`, the [system's schema](/pondra/sql/system-tables/), and `extensions`, kept for what extensions keep (their files, and the tables one declares). Neither can be a database's, an attached lake's or a branch's name either |
-| Drop a schema | `DROP SCHEMA [IF EXISTS] s [CASCADE]`. CASCADE also drops the views and materialized views outside it that read it (deepest first); a streaming task outside it refuses it (`2BP01`) before anything is dropped |
-| Make a new lake | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir']`: a lake beside this one, attached. On a [folder of lakes](/pondra/guides/server/) it makes a new served database, and `DROP DATABASE name` drops one, folder and all. A name starting with `_` is refused (42602): the server keeps those for its own folder, `_pondra` |
+| Drop a schema | `DROP SCHEMA [IF EXISTS] s [CASCADE]`, and `UNDROP SCHEMA s` brings it back with what it held. CASCADE also drops the views and materialized views outside it that read it (deepest first); a streaming task outside it refuses it (`2BP01`) before anything is dropped |
+| Make a new lake | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir']`: a lake beside this one, attached. On a [folder of lakes](/pondra/guides/server/) it makes a new served database, and `DROP DATABASE name` drops one: `UNDROP DATABASE name` brings it back for 7 days, and `PURGE` deletes its folder at once. A name starting with `_` is refused (42602): the server keeps those for its own folder, `_pondra` |
 | Branch a database | `CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir'] CLONE base [WITH (schemas = (s, …))] [WITH NO DATA]`: a whole database as `base` is now, no data file copied ([branches](/pondra/guides/environments/)) |
 | Bring a branch's tables up to date | `ALTER DATABASE name REFRESH [t, …]`: those tables (a materialized view: the tables it reads; none named: every table the branch took from its base), and the views that follow them, as the base has them now, in one commit |
 | Protect a database | `ALTER DATABASE name SET (protected = true \| false)`: while protected, a project's objects change only by an apply; lifting it is an admin's and audited ([protected production](/pondra/guides/projects/#protected-production)) |
@@ -1078,14 +1087,14 @@ DROP SCHEMA sales CASCADE;
 | Move a column | `ALTER [MATERIALIZED] VIEW v ALTER [COLUMN] c FIRST` or `ALTER [MATERIALIZED] VIEW v ALTER [COLUMN] c AFTER b`. The view's query is written with its columns in the new order: each select list, every branch of a `UNION`, every row of a `VALUES`, and an `ORDER BY 2` or `GROUP BY 1` follows the column it names. It is kept only once it plans to the same columns in the new order, and `SHOW CREATE` gives it. The query as written moves too: each item takes its comments (on the lines above it, inside it, and after it on its line) where it goes; when they can't be moved, the answer's notice says so and `SHOW CREATE` gives the query as it reads. A materialized view keeps its rows and the query it runs, and so does `CREATE OR REPLACE MATERIALIZED VIEW` of the same query with only its columns in another order (and the same options); any other change works its rows out again. A view or materialized view with a `*` that reads it follows, as for a table. Refused for a view whose own `*` lists a table's columns (move the table's column instead), and for a materialized view that keeps windows once (`EMIT FINAL`), sessions, `MATCH_RECOGNIZE` matches or measures (its columns are its grain) |
 | See how it would be kept | `EXPLAIN [ANALYZE] CREATE [OR REPLACE] MATERIALIZED VIEW v … AS …`: makes nothing, and says how the view would be kept and why (from each change, by key, or run whole), its key, the change to its source it would refuse, and its checks, one `plan_type` and `plan` each. `ANALYZE` also runs its query once over the rows there are now, keeping nothing: the rows it would hold, what each check drops or would refuse, the time and the bytes read ([see how it would be kept](/pondra/guides/views/#see-how-it-would-be-kept)) |
 | Check against its query | `SELECT * FROM view_check('v')`: the rows where materialized view `v` as kept and its query run now differ, each with `_change_type` (`insert`: the query gives it, `v` lacks it; `delete`: the other way), less the rows its `ON VIOLATION DROP ROW` checks leave out; none when `v` is right. A view that keeps what is over, pairs streams, or keeps every version is refused (`0A000`) ([flows](/pondra/guides/flows/#check-a-view-against-its-query)) |
-| Refresh | `REFRESH MATERIALIZED VIEW [CONCURRENTLY] v`: a view that runs its query again (`pondra.flows` says which) runs now, past its `lag`, and the statement answers once it has, with the run's error if it fails; a view kept in each write's commit is current, so it answers at once (dbt sends it). Asking a run takes the right to define it (`DEFINE`), as Postgres asks the view's owner |
+| Refresh | `REFRESH MATERIALIZED VIEW [CONCURRENTLY] v`: a view that runs its query again (`pondra.flows` says which) runs now, whatever its `SCHEDULE`, and the statement answers once it has, with the run's error if it fails; a view kept in each write's commit is current, so it answers at once (dbt sends it). Asking a run takes the right to define it (`DEFINE`), as Postgres asks the view's owner |
 | Suspend | `ALTER MATERIALIZED VIEW v SUSPEND`, `ALTER MATERIALIZED VIEW v RESUME`: a view that runs its query again holds still until `RESUME`, as a task does; `REFRESH MATERIALIZED VIEW v` still runs it, and `pondra.flows` says `suspended`. A view kept in each write's commit moves with every commit: refused (`0A000`) ([when it moves](/pondra/guides/views/#when-it-moves)); one made with `SCHEDULE` or `AFTER` can be held |
 | Detach | `ALTER MATERIALIZED VIEW v DETACH`: its rows stop following and stay, as a table of that name (a `GROUP BY` view's a merge table, its rows combining as they are read). What follows it keeps following its table. A view that keeps windows is refused |
 | How it is kept | `ALTER MATERIALIZED VIEW v SET (lateness = '1 minute', idle = '30 seconds')` and `ALTER MATERIALIZED VIEW v RESET (lateness, idle)`: how long a view that keeps what is over (`EMIT FINAL`: windows, sessions, `MATCH_RECOGNIZE` matches) waits for rows out of order, and how long a quiet stream waits before its time moves on with the clock ([windows](/pondra/guides/windows/#late-rows)). What it kept stays; what is still open is kept by the new times. `RESET` takes lateness to none and idle off. A view that keeps its rows as they come is refused (`0A000`), and so is either beside an option of what the view means, such as a label, in one statement: change them in two |
 | Drop | `DROP VIEW [IF EXISTS] v`, `DROP MATERIALIZED VIEW [IF EXISTS] v` |
 
 A materialized view is filled from the rows already in its table, then follows every new row.
-`EMIT FINAL` and its options make windows and sessions, and other options stream joins: see
+`EMIT FINAL` makes windows and sessions, and the `join` option stream joins: see
 [table options](/pondra/sql/table-options/#materialized-views).
 `(PRIMARY KEY (id)) AS …` keeps each key's newest row of the query ([newest row per key](/pondra/guides/flows/#the-newest-row-per-key-scd-type-1)),
 and `(PRIMARY KEY (id)) WITH (scd = 2, sequence_by = at [, delete_when = '…'])` every version of
@@ -1209,6 +1218,7 @@ SELECT taxed(100) AS t;
 
 | Statement | Syntax |
 |---|---|
+| Load files, each once | `COPY INTO t FROM 'path or URL' (FORMAT csv, HEADER true [, FORCE true])`, a file, a folder or a pattern, into an append table; `pondra.loads` lists what was loaded ([load a folder](/pondra/guides/load-data/#load-a-folder-with-copy-into)) |
 | Write files | `COPY (SELECT …) TO 'url' (FORMAT parquet \| csv \| json \| delta \| iceberg, PARTITION_BY (col, …), APPEND \| OVERWRITE, HEADER true, DELIMITER ';', COMPRESSION zstd, ROW_GROUP_SIZE n)`; an installed extension's file format by its name or ending, with its own options ([Extensions](/pondra/guides/extensions/#file-formats)) |
 | Write a topic | `COPY (SELECT …) TO 'kafka://brokers/topic' (FORMAT json, KEY col)` |
 | Make a secret | `CREATE [OR REPLACE] [PERSISTENT] SECRET [IF NOT EXISTS] name (TYPE s3 \| r2 \| gcs \| azure \| http \| iceberg \| kafka \| pondra \| git \| generic, KEY value, …, SCOPE 'url')`; `TYPE pondra, TOKEN '…', SCOPE 'https://…'` is how a lake attached `READ_ONLY` asks its own server's leader to pin a branch; `TYPE git, TOKEN '…', SCOPE 'https://github.com/acme'` is a person's token for [Git folders](/pondra/guides/git/), sent only to the repositories its `SCOPE` covers and never used to read files |
@@ -1216,13 +1226,13 @@ SELECT taxed(100) AS t;
 | Drop a secret | `DROP [PERSISTENT \| TEMPORARY] SECRET [IF EXISTS] name [PURGE]`: kept sealed for 7 days for `UNDROP SECRET name`; `PURGE` keeps nothing and lets go of the copies earlier drops of the name kept, for a key that leaked |
 | Install an extension | `[FORCE] INSTALL name FROM 'path or URL' [VERSION 'v'] [WITH (network = 'host, …', secrets = 'name, …', files = 'place, …')]`: a WebAssembly component, kept in the lake by its SHA-256; `VERSION` must be the one the file says; `network` grants the hosts its requests reach, `secrets` the lake's secrets it reads, `files` the places it reads files from |
 | List and drop extensions | `SHOW EXTENSIONS [LIKE 'pattern']` (or `SELECT * FROM extensions()`), `UNINSTALL [IF EXISTS] name` |
-| Postgres's built-in extensions | `CREATE EXTENSION [IF NOT EXISTS] name`, `DROP EXTENSION [IF EXISTS] name`, `ALTER EXTENSION name UPDATE`, `COMMENT ON EXTENSION name IS …` of `plpgsql`, `pgcrypto`, `uuid-ossp` or `vector`: a notice, with nothing to install, as their functions are built in. Another name is refused (`42704`) |
+| Postgres's built-in extensions | `CREATE EXTENSION [IF NOT EXISTS] name`, `DROP EXTENSION [IF EXISTS] name`, `ALTER EXTENSION name UPDATE`, `COMMENT ON EXTENSION name IS …` of `plpgsql`, `pgcrypto`, `uuid-ossp` or `vector`: a notice, with nothing to install, as their functions are built in. `CREATE EXTENSION` of another name is refused (`0A000`) with the `INSTALL` to write, and a `DROP` or an `ALTER` of one is too (`42704`) |
 
 `COPY table TO …` is short for `COPY (SELECT * FROM table) TO …`. A URL needs a secret whose `SCOPE`
 covers it (a user's query, one it has `USAGE` on), and only an admin may write files. A path on a
 machine is written only by the program that started the node: the shell, a lake opened with `connect()` in Python or JavaScript, or `pondra sql`.
 Each secret is sealed with a key of its own, which the master key (`PONDRA_SECRET_KEY`, or a key
-service: `PONDRA_KMS_COMMAND`) wraps; `SELECT * FROM secrets()` lists their names and scopes, never
+service: `PONDRA_KMS_COMMAND`; with neither, the admin token) wraps; `SELECT * FROM secrets()` lists their names and scopes, never
 their values.
 
 Only an admin installs an extension, and a node takes one only when it runs with
@@ -1323,7 +1333,7 @@ yet, a query says so and a write makes one.
 
 `COPY … TO` takes DataFusion's words too: `STORED AS`, `PARTITIONED BY` and `OPTIONS`. `'format.has_header'`
 means `HEADER`, `'format.delimiter'` means `DELIMITER` and `'format.max_row_group_size'` means
-`ROW_GROUP_SIZE`. The DuckDB form, `(FORMAT csv, HEADER false)`, is unchanged.
+`ROW_GROUP_SIZE`. The DuckDB form, `(FORMAT csv, HEADER false)`, is taken too.
 
 ```bash
 pondra sql --dir scratch "COPY t TO 'words/' STORED AS CSV PARTITIONED BY (region) OPTIONS ('format.has_header' 'false')"
@@ -1401,7 +1411,8 @@ copied, and `information_schema` lists the table as a `VIEW`.
 - **`PARTITIONED BY (day)`,** with `day` among the declared columns: the folders `day=…/` give it, typed as
   declared.
 - **`OPTIONS`.** CSV reads `'format.has_header'` (found from the file when not given), `'format.delimiter'` (found when not given), `'format.quote'`, `'format.escape'`,
-  `'format.comment'` and `'format.terminator'`. Options about how files are written, such as Parquet's
+  `'format.comment'` and `'format.terminator'`. CSV and JSON read `'format.compression'` (`gzip`, `zstd`), which a name ending in
+  `.gz` says by itself. Options about how files are written, such as Parquet's
   `'format.compression'` and `'format.max_row_group_size'`, are accepted and ignored. Any other option is
   refused by name.
 - **Writing.** `INSERT INTO` a table whose `LOCATION` is a folder writes a new file into that folder, in the
@@ -1448,14 +1459,14 @@ a query needs no table: see [names](/pondra/reference/names/).
 ## Every kind of object
 
 Every kind of object a lake holds (schemas, tables, views, materialized views, external tables,
-sequences, functions, macros, procedures, tasks, secrets, users, roles, the lakes attached, shares and
-recipients) takes the same
+sequences, indexes, enum types, functions, macros, procedures, tasks, secrets, connections, users, roles, the lakes
+attached, shares and recipients) takes the same
 words for being listed, described and made again.
 
 | Statement | Meaning |
 |---|---|
 | `SELECT … FROM pondra.objects` | every object, of every kind: `kind`, `lake`, `schema`, `name`, `comment`, and `definition`, the statements that make it again ([system tables](/pondra/sql/system-tables/#every-object)) |
-| `SHOW CREATE TABLE t` (or `VIEW`, `MATERIALIZED VIEW`, `SEQUENCE`, `FUNCTION`, `PROCEDURE`, `TASK`, `SCHEMA`, `ROLE`, `DATABASE`, `SHARE`) | the statements that make it again, its comments included, as one `definition`; a branch's is the `CREATE DATABASE … CLONE` that made it, of its base as the base is then |
+| `SHOW CREATE TABLE t` (or `VIEW`, `MATERIALIZED VIEW`, `SEQUENCE`, `INDEX`, `TYPE`, `FUNCTION`, `PROCEDURE`, `TASK`, `CONNECTION`, `SCHEMA`, `ROLE`, `DATABASE`, `SHARE`) | the statements that make it again, its comments included, as one `definition`; a branch's is the `CREATE DATABASE … CLONE` that made it, of its base as the base is then |
 | `SHOW CREATE SCHEMA s WITH (format = 'mermaid' [, level = 'conceptual' \| 'logical'])` | the schema drawn as one Mermaid `erDiagram` in `definition`: its keyed tables and views and their links, or (`logical`) every table and view with its columns, types, keys and measures ([draw the schema](/pondra/guides/measures/#draw-the-schema)). `format = 'sql'` is the default and the statements above |
 | `SHOW CREATE SCHEMA s WITH (format = 'ossie')`, `SHOW CREATE VIEW v WITH (format = 'ossie')` | the schema, or one view, as an [Apache Ossie](https://ossie.apache.org/) semantic model, one YAML document in `definition` ([write it as an Ossie model](/pondra/guides/measures/#write-it-as-an-ossie-model)) |
 | `SELECT * FROM pondra.from_ossie('<document>' [, into => 'schema'])` | an Ossie document's statements, one row for each thing it holds: `kind`, `item`, `outcome` (`kept`, `changed` or `dropped`), `reason` and `statement`, run by you ([read a model in](/pondra/guides/measures/#read-a-model-in)) |
@@ -1633,7 +1644,7 @@ follow this table, as the node lists them.
 | `ALTER [MATERIALIZED] VIEW m RENAME TO n` or `ALTER TABLE t RENAME TO u` while a streaming task or a materialized view that follows it would stay on its name (`binding = 'name'`, or a rename inside a transaction), or a materialized view is still being filled | refused, naming the followers (drop them, or wait for the fill) |
 | `ALTER TABLE t RENAME TO u` while a streaming task whose source is `t` hasn't read `t`'s newest rows within a second | refused (`55006`), naming the task: `t is followed by task copy, still reading its newest rows: rename it again in a moment` |
 | the same rename, while a view kept by key has changes still to run, on a lake or a cluster with a node from before format 22 | refused, `0A000`, until every node knows format 22: a node from before would run the view by key and lose those changes (`REFRESH MATERIALIZED VIEW` it first, or wait for the upgrade) |
-| `ALTER TABLE t ADD COLUMN c …` with a `CHECK`, `UNIQUE`, a key or a reference beside it | refused (`0A000`): add the column, then `ADD CONSTRAINT` |
+| `ALTER TABLE t ADD COLUMN c …` with a `CHECK`, a `UNIQUE` or a `PRIMARY KEY` beside it | refused (`0A000`): add the column, then `ADD CONSTRAINT` |
 | a `NOT NULL` column given no value, or a `DEFAULT` that doesn't cast | refused, naming the column |
 | a value that doesn't cast to its column's type (`'abc'` into a `BIGINT`) | refused, naming the value; never stored as `NULL` |
 | `INDEX (a)`, `KEY k (a)`, `FULLTEXT KEY k (a)` in a `CREATE TABLE`'s list | refused (`0A000`): MySQL's; write `CREATE INDEX k ON t (a)` after it |
@@ -1655,11 +1666,10 @@ follow this table, as the node lists them.
 | `CREATE TABLE … WITH (…)` with an option name Pondra doesn't know | refused, with the name; see [table options](/pondra/sql/table-options/) |
 | `CREATE TEMPORARY EXTERNAL TABLE` | refused; use `CREATE TEMP VIEW v AS SELECT * FROM read_parquet('…')` |
 | `INSTALL x`, `LOAD x` of a DuckDB extension Pondra doesn't have built in, such as `INSTALL spatial` | refused, SQLSTATE `0A000`, naming it; the built-in names are listed in [SQL in Pondra](/pondra/sql/) |
-| `CREATE EXTERNAL TABLE … STORED AS AVRO` | refused: `Pondra reads Parquet, CSV, JSON (objects a line, a list of them, or objects over lines) and Arrow` |
+| `CREATE EXTERNAL TABLE … STORED AS AVRO` | refused (`42883`), unless an installed extension reads the format: `table function 'read_avro' not found` |
 | `CREATE TABLE t` when `t` is there | refused (`42P07`); say `IF NOT EXISTS` or `OR REPLACE` |
 | `SET datafusion.runtime.…` | refused: the node's memory and caches are set as it starts, with `--memory-gb` |
 | `MERGE` with no `WHEN` clause, a column set or inserted twice, a `SET` of the source's column, or a source named as the target | refused, saying which |
-| `CREATE EXTERNAL TABLE` over compressed CSV or JSON (`'format.compression' 'gzip'`) | refused; not read yet |
 | `CREATE EXTERNAL TABLE … OPTIONS (…)` with an option Pondra doesn't read | refused, with the name |
 | `INSERT` into an external table whose `LOCATION` is one file | refused: a view of a folder takes `INSERT`s |
 | `UPDATE`, `DELETE` and `ALTER` on an external table | refused |
@@ -1675,8 +1685,8 @@ follow this table, as the node lists them.
 | `DROP TASK x` while a task runs `AFTER` `x`, or a materialized view runs `AFTER` it | refused (`2BP01`), naming the one that runs after it: `x is waited for by task y: drop them first` |
 | `DROP SCHEMA s CASCADE` | takes the schema's views, materialized views and functions together, with no refusal among them: views in a schema may read each other. It also drops the views and materialized views outside it that read it, deepest first; a streaming task outside it refuses it (`2BP01`) before anything is dropped |
 | `EXPLAIN DROP TABLE t CASCADE` (or a view, materialized view or function) | lists the drops `DROP … CASCADE` would make, deepest first, the object last, as `plan_type` `drop` rows; drops nothing. Refused as the DROP is (`2BP01`, a task that reads `t`); `EXPLAIN DROP SCHEMA … CASCADE` lists its drops the same way |
-| a change to a table a window, session, join or min/max view follows | refused, with the view's name, because such a view cannot take a row back |
-| `UNIQUE NULLS NOT DISTINCT` | a parser error: `Expected: ',' or ')' after column definition, found: NULLS` |
+| an `UPDATE`, `DELETE` or `MERGE` of a table that a view of windows, sessions or matches kept once (`EMIT FINAL`) or a streaming task follows | refused (`2BP01`), naming it, because it cannot take a row back |
+| `UNIQUE NULLS NOT DISTINCT` | refused (`0A000`): a `UNIQUE` column holds any number of `NULL`s; write plain `UNIQUE` |
 | `DEFERRABLE` on a `UNIQUE`, a `PRIMARY KEY` or a key said `NOT ENFORCED`; a column list after `ON DELETE SET NULL` or `SET DEFAULT` (`ON DELETE SET NULL (a)`) or after `ON UPDATE` `SET NULL` or `SET DEFAULT` | refused (`0A000`), by name: leave it out. Only a `FOREIGN KEY` that Pondra enforces can wait for `COMMIT`, and a key's action sets every column of the key |
 | another engine's commit into a table with a `UNIQUE` | refused, by name: its files are not checked on the leader, as every other door's rows are |
 | `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE`; `CREATE INDEX … USING hnsw \| ivfflat \| bm25` | refused by name ([Indexes](#indexes): a unique index on columns is a `UNIQUE` constraint; any other index is kept, nothing is built) |
@@ -1684,7 +1694,7 @@ follow this table, as the node lists them.
 | `ROLLBACK TO` an unknown savepoint | refused (`3B001`) and the transaction fails until its `ROLLBACK` |
 | `SERIALIZABLE`, in `BEGIN`, `SET TRANSACTION` or a session's default | refused (`0A000`): REPEATABLE READ is snapshot isolation, which allows write skew |
 | `SKIP LOCKED` | refused (`0A000`): a locked row is waited for, or write `NOWAIT`, which refuses it at once (`55P03`) |
-| Inside `BEGIN` … `COMMIT`: `ADD COLUMN` with a `DEFAULT` (of a table of more than a million rows), `ADD PRIMARY KEY` and `RENAME TO` on a table that was there and the transaction has written, and any DDL under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. A migration's other statements are the transaction's until `COMMIT`, as in Postgres: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, a column added, renamed, dropped or given a wider type, `SET NOT NULL`, and a `CHECK`, `UNIQUE` or `FOREIGN KEY` added or dropped. The rest (views, grants, sequences) runs at once, as its own commit, with a notice, and `ROLLBACK` doesn't undo it |
+| Inside `BEGIN` … `COMMIT`: `ADD COLUMN` with a `DEFAULT` (of a table of more than a million rows), `ADD PRIMARY KEY` and `RENAME TO` on a table that was there and the transaction has written, and any DDL under `REPEATABLE READ` | refused (`0A000`): `COMMIT` first, or run it before `BEGIN`. A migration's other statements are the transaction's until `COMMIT`, as in Postgres: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, a column added, renamed, dropped or given a wider type, `SET NOT NULL`, and a `CHECK`, `UNIQUE` or `FOREIGN KEY` added or dropped. The rest (views, grants, sequences) runs at once, as its own commit, with a notice, and `ROLLBACK` doesn't undo it. When it names a table the transaction made, that table's `CREATE TABLE` runs at once too, and the table stays, empty, after a `ROLLBACK` |
 | `INSERT OR ABORT` | refused: `Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …` |
 | `CREATE TEMPORARY SEQUENCE` | refused: `isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` |
 | `CREATE SEQUENCE … OWNED BY t.c` | refused: `an identity column owns its sequence (GENERATED BY DEFAULT AS IDENTITY)`. `ALTER SEQUENCE s OWNED BY t.c`, a Postgres dump's, is taken, and a notice says what differs: `s` is kept when `t` is dropped |

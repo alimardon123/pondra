@@ -94,8 +94,8 @@ The standard's `PIVOT (… FOR … IN (…))` and `UNPIVOT (… FOR … IN (…)
 
 <Aside type="caution">
 A `PIVOT` without `IN (…)` finds its values with a query of its own when it runs; name them with `IN
-('a', 'b')` in a view whose values may change. `PIVOT` takes one column `ON`, `FETCH` takes no
-`PERCENT` or `WITH TIES`, and a JSON path is written as a literal (`'$.a.b[0]'`).
+('a', 'b')` in a view whose values may change. `PIVOT` takes one column `ON`, and `FETCH` takes no
+`PERCENT` or `WITH TIES`.
 </Aside>
 
 ## What a query sees
@@ -235,7 +235,8 @@ frame.to_arrow()              # a pyarrow Table
 
 Over HTTP, `format` picks the answer's shape: `json` (the default: an array of row objects, with
 nulls left out), `table` (text, as the shell prints it), or `arrow` (an Arrow IPC stream, which
-pyarrow, Polars and DuckDB read directly).
+pyarrow, Polars and DuckDB read directly). The [HTTP API](/pondra/reference/http/#run-sql) lists the rest, files to
+download among them.
 
 ```bash
 curl -s -X POST "http://localhost:8080/sql?format=table" -d "SELECT item, qty FROM orders ORDER BY id LIMIT 2"
@@ -289,9 +290,9 @@ logical_plan
 Aggregate: groupBy=[[orders.item]], aggr=[[sum(CAST(orders.qty AS Int64))]]
   TableScan: orders projection=[item, qty]
 physical_plan
-AggregateExec: mode=FinalPartitioned, gby=[item@0 as item], aggr=[sum(orders.qty)], expected_rows=4
-  RepartitionExec: partitioning=Hash([item@0], 4), input_partitions=1, expected_rows=4
-    AggregateExec: mode=Partial, gby=[item@0 as item], aggr=[sum(orders.qty)], expected_rows=4
+AggregateExec: mode=FinalPartitioned, gby=[item@0 as item], aggr=[sum(orders.qty)], expected_rows=3
+  RepartitionExec: partitioning=Hash([item@0], 4), input_partitions=1, expected_rows=3
+    AggregateExec: mode=Partial, gby=[item@0 as item], aggr=[sum(orders.qty)], expected_rows=3
       DataSourceExec: partitions=1, partition_sizes=[1], expected_rows=4
 ```
 
@@ -335,8 +336,8 @@ curl -s -X POST "http://localhost:8080/sql?spread=0" -d "SELECT count(*) AS n FR
 ```
 
 Answers are the same on one node and on many, and a sum over `DOUBLE` comes out the same whatever
-order its rows arrive in. Queries that need more memory than `--memory-gb` allows (a third of the
-machine's by default) spill to disk. A window over whole partitions of a table (`avg(x) OVER (PARTITION BY k)`,
+order its rows arrive in. Queries that need more memory than `--memory-gb` allows (72% of the
+machine's by default, the node's caches included) spill to disk. A window over whole partitions of a table (`avg(x) OVER (PARTITION BY k)`,
 `count(*) OVER ()`) holds no rows at all: it is answered as a `GROUP BY` joined back to the table read again.
 [Clusters](/pondra/guides/clusters/) covers running several nodes.
 

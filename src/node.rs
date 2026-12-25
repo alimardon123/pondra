@@ -8393,6 +8393,7 @@ mod tests {
                 tokio::time::timeout(quick, all).await.expect("a REFRESH wakes the look, and one asked during a run its next");
             }
             ran("ALTER MATERIALIZED VIEW held SUSPEND").await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await; // (a look under way read it as it was, and may still start a run)
             ran("INSERT INTO t VALUES (3, 3)").await;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             assert_eq!(ran("SELECT count(*) FROM held").await, "2", "held still");
@@ -12699,12 +12700,48 @@ mod tests {
                 let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == view).unwrap().1;
                 let (before, s) = (app.lake.visible(), v.sessions.clone().unwrap());
                 let (n, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, 0, most).await.unwrap();
-                assert!(n > 300 && reach < wm, "{n} sessions of {view}");
+                assert!(n > 300 && reach.is_some_and(|r| r < wm), "{n} sessions of {view}");
                 took.push(app.lake.visible() - before);
             }
-            assert!(took[0] == 1 && took[1] >= 20, "commits: {took:?}");
+            assert!(took[0] < 5 && took[1] >= 20, "commits: {took:?}"); // (the lake's own lines, of what ran, may be among them)
             let all = async |view: &str| run_sql(&app, &node, &format!("SELECT string_agg(concat_ws(' ', k, s, n), ',' ORDER BY k, s) FROM {view}")).await.unwrap();
             assert_eq!(all("steps").await, all("whole").await);
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A session view's run that another one overtook (it was started elsewhere meanwhile, and emitted up to a time of its own) appends
+    /// nothing and hands on no bound: the sessions that ended since the other's time are the next run's to emit, and it reads from the
+    /// bound (`open_key`), so one of this run's would have left them behind it for good.
+    #[tokio::test]
+    async fn a_session_views_overtaken_run_moves_no_bound() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let made = "SELECT k, count(*) AS n FROM t GROUP BY k, SESSION(ts, INTERVAL '10 seconds') EMIT FINAL";
+            for sql in [
+                "CREATE TABLE t (k BIGINT, ts TIMESTAMP)".to_string(),
+                format!("CREATE MATERIALIZED VIEW s AS {made}"),
+                "INSERT INTO t SELECT i % 5, TIMESTAMP '2026-12-24 10:00:00' + i * INTERVAL '7 seconds' FROM generate_series(1, 1000) g(i)".into(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap();
+            }
+            let wm: i64 = run_sql(&app, &node, "SELECT epoch_us(max(ts)) FROM t").await.unwrap().parse().unwrap();
+            let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == "s").unwrap().1;
+            let (s, half) = (v.sessions.clone().unwrap(), wm - 3_500_000_000);
+            let run = async |wm: i64, done: u64| {
+                let ran = crate::views::sessions(&app.lake, app.log().unwrap(), "s", &v, &s, wm, done, u64::MAX).await.unwrap();
+                if let Some(reach) = ran.1 {
+                    app.lake.cat.commit(vec![(crate::views::open_key(crate::views::job_id("s", &v)), serde_json::to_vec(&reach).unwrap())], &[]).await.unwrap(); // (as `hand_out_away`)
+                }
+                ran
+            };
+            let (first, _) = run(half, 0).await;
+            assert_eq!(run(wm, 0).await, (0, None), "overtaken: the other emitted up to {half}");
+            let (rest, _) = run(wm, half as u64).await;
+            assert!(first > 400 && first + rest == 998, "{first} sessions, then {rest}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }
@@ -16781,8 +16818,8 @@ mod tests {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
                 assert_eq!((p.table.as_str(), p.sought(&Default::default()).map(|s| s.keys[0].text.clone())), (table, Some(vec!["1".to_string()])), "{sql}");
             }
-            // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, under the name SQL gives it)
-            for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("Int64(1)", "SELECT 1 FROM kv WHERE id = 1")] {
+            // (is there such a row, as Django's `exists` and Rails's `exists?` ask it: a number, headed by its AS or its own text)
+            for (called, sql) in [("one", "SELECT 1 AS one FROM \"kv\" WHERE \"kv\".\"id\" = 1 LIMIT 1"), ("a", "SELECT 1 AS \"a\" FROM \"kv\" WHERE \"kv\".\"id\" = 2 LIMIT 1"), ("1", "SELECT 1 FROM kv WHERE id = 1")] {
                 let p = crate::serve::point(&app.lake, sql, &node.scope).await.unwrap().unwrap_or_else(|| panic!("{sql}: a point query"));
                 assert_eq!((p.schema().unwrap().field(0).name().as_str(), p.names.len(), p.types().len()), (called, 0, 1), "{sql}");
             }

@@ -59,9 +59,13 @@ below runs the same protocol with the official SDK.
 
 An agent has the rights of its token, and no more:
 
-- a **read** token: the agent lists the tables, queries them and follows changes;
+- a **read** token: the agent lists the tables, queries them, follows changes and keeps temporary tables;
 - a **write** token: also inserts, updates and deletes rows, and calls procedures;
 - an **admin** token: also creates, alters and drops tables, views and schemas.
+
+An agent can also sign in as a [user](/pondra/guides/security/#users-roles-and-grants) of its own. Then it sees only the tables, columns and rows it is
+granted, and its role can hold it further: `READ ONLY`, `MAX_ROWS`, `MAX_MEMORY`, or `WRITES TO BRANCH`,
+which sends what it writes to a branch that you review and merge ([Quotas](/pondra/guides/security/#quotas)).
 
 Start an agent with a read token. Give it a write token only for an agent that should change rows, and
 prefer a procedure to raw writes: a procedure does one job, with the rights you choose, as shown below.
@@ -137,8 +141,8 @@ A skill or prompt written for these numbers can say so in its front matter (`ups
 
 ## Query
 
-`query` runs one SQL query and answers the first 1000 rows and the total. A statement that writes is refused
-with `this is a write: use the write tool`. On an upsert table, `WHERE key = …` is a point lookup. For vector
+`query` runs one SQL query and answers its rows, up to 32,768 bytes of them, and the total; the `page` tool gives
+the rest. A statement that writes is refused with `this changes data or a transaction: use the write tool`. On an upsert table, `WHERE key = …` is a point lookup. For vector
 search, `ORDER BY cosine_distance(embedding, [0.1, …]) LIMIT k` (see [AI and files](/pondra/guides/ai-and-files/)).
 
 ## Write
@@ -225,8 +229,8 @@ asyncio.run(main())
 ```
 
 ```text
-['list_tables', 'query', 'write', 'changes', 'find', 'close_ticket']
-{'rows': 1}
+['list_tables', 'query', 'page', 'write', 'changes', 'find', 'questions', 'values', 'describe', 'measures', 'rows_behind', 'health', 'close_ticket']
+{'rows': 1, 'updated': 1, 'deleted': 0, 'inserted': 0}
 [[1, 'closed', 'closed by an agent']]
 [('open', 'upsert'), ('closed', 'upsert')]
 ```

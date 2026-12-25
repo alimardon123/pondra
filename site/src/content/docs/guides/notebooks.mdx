@@ -76,11 +76,12 @@ shell.user_ns["top"].rows(), run.result.rows()
 ```
 
 ```text
-([{'user': 'bob', 'spent': 11.5}, {'user': 'ann', 'spent': 10.5}, {'user': 'cy', 'spent': 9.0}],
- [{'id': 1, 'item': 'TEA!'}, {'id': 2, 'item': 'CAKE!'}, {'id': 3, 'item': 'TEA!'}, {'id': 4, 'item': 'COFFEE!'}, {'id': 5, 'item': 'TEA!'}])
+([{'user': 'ann', 'spent': 10.5}, {'user': 'cy', 'spent': 9.0}, {'user': 'bob', 'spent': 4.5}],
+ [{'id': 1, 'item': 'TEA!'}, {'id': 2, 'item': 'CAKE!'}, {'id': 3, 'item': 'TEA!'}, {'id': 4, 'item': 'COFFEE!'}])
 ```
 
-Each SQL cell is a session of its own: its `BEGIN … COMMIT` is one transaction, and a `SET` in it ends with the cell.
+The SQL cells share the connection's session: a `SET` or a `DECLARE` in one holds in the cells after it, and a `BEGIN`
+stays open until a cell's `COMMIT` or `ROLLBACK`.
 
 Stop the node when you're done, or let the kernel end:
 

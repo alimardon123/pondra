@@ -93,6 +93,7 @@ def pipelines():
     add("join inner", lambda c, o, u, q: o.join(u, on="user"), lambda o, u, q: o.join(u, on="user"))
     add("join left", lambda c, o, u, q: o.join(u, on="user", how="left"), lambda o, u, q: o.join(u, on="user", how="left"))
     add("join full", lambda c, o, u, q: u.join(o.select("user", "id"), on="user", how="full"), lambda o, u, q: u.join(o.select("user", "id"), on="user", how="full"))
+    add("join outer", lambda c, o, u, q: u.join(o.select("user", "id"), on="user", how="outer"), lambda o, u, q: u.join(o.select("user", "id"), on="user", how="full"))
     add("join semi / anti", lambda c, o, u, q: pondra.concat([u.join(o.filter(col("qty") == 9), on="user", how="semi"), u.join(o, on="user", how="anti")]),
         lambda o, u, q: pl.concat([u.join(o.filter(pl.col("qty") == 9), on="user", how="semi"), u.join(o, on="user", how="anti")]))
     add("join left_on/right_on, a clashing name", lambda c, o, u, q: o.select("id", "user", "item").join(u.with_columns(col("tier").alias("item")), left_on="user", right_on="user"),

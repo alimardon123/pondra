@@ -30,9 +30,11 @@ you get depends on the key:
 |---|---|---|---|
 | `publish` | `delta`, `iceberg` or `(delta, iceberg)` | all | also write the table as Delta Lake or Iceberg, for other engines. Default: none, or what `--publish` says |
 | `retention` | `'7 days'`, `'12 hours'`, `'0 seconds'` | all | how long the table's past is kept: read as it was with `t AT (…)`, and, dropped, brought back with `UNDROP TABLE`. Default: 7 days |
+| `table_format` | `pondra` or `iceberg` | `iceberg`: append | whose form the table is kept in: `iceberg` is the same as `USING iceberg` after the columns, and takes no `PRIMARY KEY`. Default: `pondra`, or what `default_table_format` says |
+| `file_format` | `parquet` | all | the format its data files are written in ([file formats](#file-formats)). Default: `parquet`, or what `default_file_format` says |
 
-An option name that isn't in this table is refused when you `CREATE` the table, and the error names
-it. In `CREATE TABLE t … AS SELECT …`, the clauses and `WITH` come before `AS`.
+An option name that is neither in this table nor one of the clauses' names below is refused when you
+`CREATE` the table, and the error names it. In `CREATE TABLE t … AS SELECT …`, the clauses and `WITH` come before `AS`.
 
 Postgres's storage parameters of a table, such as `fillfactor` and the `autovacuum_…` ones, are taken
 by `CREATE TABLE … WITH (…)` and `ALTER TABLE t SET (…)` and kept nowhere: they tune Postgres's heap,

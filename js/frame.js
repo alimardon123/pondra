@@ -786,7 +786,8 @@ export class Frame {
 
   /** Polars' join: the key once (inner, left, right), both kept (full), the right side's other columns
    * with `suffix` where names clash. `how`: inner, left, right, full, cross, semi, anti. */
-  join(other, { on = null, how = "inner", leftOn = null, rightOn = null, suffix = "_right" } = {}) {
+  join(other, { on = null, how: asked = "inner", leftOn = null, rightOn = null, suffix = "_right" } = {}) {
+    const how = asked === "outer" ? "full" : asked; // (its other name)
     const { ctes, params } = this._joined(other);
     const lr = this._asRel(ctes);
     const rr = other._asRel(ctes);
@@ -800,7 +801,7 @@ export class Frame {
     if (how === "semi" || how === "anti") {
       return this._with(`SELECT ${l}.* FROM ${lr} AS ${l} LEFT ${how.toUpperCase()} JOIN ${rr} AS ${r} ON ${cond}`, ctes, { params });
     }
-    const kinds = new Map(Object.entries({ inner: "JOIN", left: "LEFT JOIN", right: "RIGHT JOIN", full: "FULL JOIN", outer: "FULL JOIN", cross: "CROSS JOIN" }));
+    const kinds = new Map(Object.entries({ inner: "JOIN", left: "LEFT JOIN", right: "RIGHT JOIN", full: "FULL JOIN", cross: "CROSS JOIN" }));
     if (!kinds.has(how)) throw new Error(`how: ${how}: inner, left, right, full, cross, semi or anti`);
     const lcols = this._names();
     const rcols = other._names();
