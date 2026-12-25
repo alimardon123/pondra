@@ -39,7 +39,7 @@ time:
 | customer (12 MB) | 130 ms | 57 ms | 150 ms | 106 ms |
 | part (6 MB) | 120 ms | 51 ms | 126 ms | 81 ms |
 
-The CPU of a load into memory is about 0.55 of what it was (lineitem 4.1 to 2.4 s); into a folder it is the same.
+The CPU of a load into memory is about 0.55 of what it was (lineitem 4.1 to 2.4 s); into a folder it is about the same.
 
 ## Consequences
 
