@@ -6,7 +6,7 @@
 use crate::adopt::fits_as_written;
 use crate::answer;
 use crate::expander;
-use crate::keep_parquet::{self, Cut, Kept, Limits, Sys};
+use crate::keep_parquet::{self, Cut, Kept, Limits, Packing, Sys};
 use crate::log::Reserved;
 use crate::manifest::Seen;
 use crate::sketch::Sketches;
@@ -95,12 +95,13 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
     let share = usize::try_from(total / at_once as u64).unwrap_or(usize::MAX).clamp(SHARE_FLOOR, tier::FILE_BYTES);
     let limits = Limits { file: tier::FILE_BYTES, group: crate::file_formats::parquet::ROW_GROUP_BYTES };
     let shared = Limits { file: share, ..limits };
+    let packing = Packing::of(target);
     let mut jobs = vec![];
     for f in &listed.files {
         let (store, location) = source.store(&f.path).await?;
         let object = ObjectMeta { location: location.clone(), last_modified: Default::default(), size: f.bytes, e_tag: None, version: None };
         let md = DFParquetMetadata::new(store.as_ref(), &object).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await.with_context(|| format!("{}: its Parquet footer", f.path))?;
-        let cuts = match keep_parquet::plan(&md, &schema, &shared).or_else(|_| keep_parquet::plan(&md, &schema, &limits)) {
+        let cuts = match keep_parquet::plan(&md, &schema, &shared, packing).or_else(|_| keep_parquet::plan(&md, &schema, &limits, packing)) {
             Ok(cuts) => cuts,
             Err(why) => return Ok(Err(why)),
         };
@@ -169,9 +170,9 @@ async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sy
     let held = MemoryConsumer::new("a Parquet load's copy").register(&target.rt.memory_pool);
     held.grow(2 * (cut.bytes.end - cut.bytes.start) as usize);
     let piece = store.get_range(&location, cut.bytes.clone()).await?;
-    let typed = crate::format::typed(target).await?;
+    let (typed, packing) = (crate::format::typed(target).await?, Packing::of(target));
     let (bytes, file) = tier::blocking(move || {
-        let kept = keep_parquet::copy(&md, &schema, &cut, piece, Some(sys))?;
+        let kept = keep_parquet::copy(&md, &schema, &cut, piece, Some(sys), packing)?;
         entry(kept, typed)
     })
     .await?;

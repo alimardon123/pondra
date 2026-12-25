@@ -3,7 +3,7 @@
 //! recompressed in ours (`squeeze`): its values, levels, encodings and dictionary stay as the source wrote them, and the
 //! kept file is in the one codec the lake's files are: every engine reading the table reads it (Trino can't read an
 //! LZ4_RAW chunk), and it reads as a written file does (a Snappy chunk decoded slower than an LZ4 one: TPC-H from files ran
-//! 22% slower, when LZ4 was ours). On the page a Snappy chunk stays as it is (`kept_as_is`). `plan` cuts a file's row
+//! 22% slower, when LZ4 was ours). On a page and in memory a Snappy chunk stays as it is (`Packing`). `plan` cuts a file's row
 //! groups into kept files, or says why the file isn't kept (in words; the file is then written as today, and no error
 //! reaches the user). `copy` writes one cut as one file. `keep` does both for a whole file in memory, for the tests.
 
@@ -39,6 +39,47 @@ pub(crate) struct Limits {
     pub group: usize,
 }
 
+/// How a kept file's chunks are packed: each in the lake's codec, `to`, and one that is in it already (ZSTD at any level), or that is
+/// Snappy where `snappy` says so, as the source packed it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Packing {
+    to: Compression,
+    snappy: bool,
+}
+
+impl Packing {
+    /// `lake`'s. A Snappy chunk, which every engine reads, stays as it is where packing it again costs more than the bytes it saves:
+    ///
+    /// - on a page, whose only loop a load holds. TPC-H SF1's Snappy files loaded in 4.8-5.4 s kept as they are and 8.2-9.6 s recompressed
+    ///   in ZSTD, the queries the same either way, the page holding about 15% more memory after the load (12-20, ADR-081);
+    /// - in a lake in this process's memory, whose files no bucket is asked for: 1.2 s and 3.1 CPU seconds, not 2.7 and 6.6, for the same
+    ///   files on 4 cores, the queries the same, 398 MB held after the load, not 305 (12-25).
+    ///
+    /// A node's compressor is cheap, and its files go to buckets, which read fewer bytes faster: it packs them again.
+    pub(crate) fn of(lake: &crate::store::Lake) -> Packing {
+        Packing { to: crate::file_formats::parquet::codec(), snappy: crate::memory_lake::in_memory(&lake.url) || crate::machine::process().one_loop() }
+    }
+
+    /// Whether a chunk in `codec` is copied as it is.
+    fn keeps(self, codec: Compression) -> bool { std::mem::discriminant(&codec) == std::mem::discriminant(&self.to) || (self.snappy && codec == Compression::SNAPPY) }
+
+    /// About the bytes a chunk takes in a kept file: its own, or once recompressed, at most its uncompressed bytes (ZSTD at level 1
+    /// squeezes more than Snappy or LZ4, and less than GZIP or Brotli: up to a third less than a high level of Brotli, so those are taken
+    /// at twice their bytes; LZ4 a little less than Snappy, and much less than ZSTD, GZIP or Brotli).
+    fn size(self, c: &ColumnChunkMetaData) -> u64 {
+        let (packed, whole) = (c.compressed_size().max(0) as u64, c.uncompressed_size().max(0) as u64);
+        if self.keeps(c.compression()) {
+            return packed;
+        }
+        let grown = match (c.compression(), self.to) {
+            (Compression::UNCOMPRESSED, _) | (Compression::SNAPPY | Compression::LZ4_RAW, Compression::ZSTD(_)) => packed,
+            (Compression::SNAPPY | Compression::LZ4_RAW, _) => packed + packed / 8,
+            _ => packed * 2,
+        };
+        if self.to == Compression::UNCOMPRESSED { whole } else { grown.min(whole + whole / 64 + 4096) }
+    }
+}
+
 /// The row groups of one kept file, and the source's bytes they are: from the first chunk's first byte to the last
 /// chunk's last byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +101,7 @@ fn room(file: usize) -> usize { file / 64 + (64 << 10) }
 
 /// The cuts a file's row groups make, or why the file isn't kept. The table's columns are `table`: stored names and
 /// types, as `answer::schema` gives them.
-pub(crate) fn plan(md: &ParquetMetaData, table: &Schema, limits: &Limits) -> Result<Vec<Cut>, String> {
+pub(crate) fn plan(md: &ParquetMetaData, table: &Schema, limits: &Limits, packing: Packing) -> Result<Vec<Cut>, String> {
     if md.num_row_groups() == 0 {
         return Err("it has no row groups".into());
     }
@@ -93,7 +134,7 @@ pub(crate) fn plan(md: &ParquetMetaData, table: &Schema, limits: &Limits) -> Res
             return Err(format!("column {} is a decimal the file holds as bytes, which reads slower than the integers a written file holds", f.name()));
         }
     }
-    let to = crate::file_formats::parquet::codec();
+    let to = packing.to;
     let budget = limits.file.saturating_sub(room(limits.file)) as u64;
     let mut spans = Vec::with_capacity(md.num_row_groups());
     for (g, rg) in md.row_groups().iter().enumerate() {
@@ -107,11 +148,11 @@ pub(crate) fn plan(md: &ParquetMetaData, table: &Schema, limits: &Limits) -> Res
             if !matches!(codec, Compression::UNCOMPRESSED | Compression::SNAPPY | Compression::GZIP(_) | Compression::BROTLI(_) | Compression::ZSTD(_) | Compression::LZ4_RAW) {
                 return Err(format!("column {name} in row group {g} is {codec:?}, a codec that isn't kept"));
             }
-            if !as_is(chunk, to) && !squeezes(to) {
+            if !packing.keeps(codec) && !squeezes(to) {
                 return Err(format!("column {name} in row group {g} is {codec:?}, and kept files are {to:?}, which a page isn't recompressed into here"));
             }
             let (a, b) = chunk_bytes(chunk).map_err(|why| format!("column {name} in row group {g} {why}"))?;
-            (lo, hi, size) = (lo.min(a), hi.max(b), size + kept_size(chunk, to));
+            (lo, hi, size) = (lo.min(a), hi.max(b), size + packing.size(chunk));
         }
         if size > budget {
             return Err(format!("row group {g} comes to about {size} bytes, more than a kept file holds ({budget})"));
@@ -133,39 +174,9 @@ pub(crate) fn plan(md: &ParquetMetaData, table: &Schema, limits: &Limits) -> Res
     Ok(cuts)
 }
 
-/// Whether a chunk is copied as it is, not recompressed in `to` (`kept_as_is`): a page's machine runs on one loop.
-fn as_is(c: &ColumnChunkMetaData, to: Compression) -> bool { kept_as_is(c.compression(), to, crate::machine::process().one_loop()) }
-
-/// Whether a chunk in `codec` is copied as it is: it is in `to` already (ZSTD at any level), or, on a `page` (its one
-/// loop), it is Snappy, which every engine reads. There recompressing is most of a load, and it holds the page's only loop:
-/// TPC-H SF1's Snappy files loaded in 4.8-5.4 s kept as they are and 8.2-9.6 s recompressed in ZSTD, the queries the same
-/// either way, the page holding about 15% more memory after the load kept as they are (12-20, ADR-081). A node's compressor
-/// is cheap (its kept loads came out faster in ZSTD than in LZ4), and its files go to buckets, which read fewer bytes
-/// faster: it recompresses them.
-fn kept_as_is(codec: Compression, to: Compression, page: bool) -> bool {
-    std::mem::discriminant(&codec) == std::mem::discriminant(&to) || (page && codec == Compression::SNAPPY)
-}
-
 /// Whether a page is recompressed into `to` here (`squeeze`): ZSTD (ours by default), LZ4_RAW or none. A kept file in
 /// another codec (`PONDRA_CODEC=snappy`) takes only chunks already in it.
 fn squeezes(to: Compression) -> bool { matches!(to, Compression::ZSTD(_) | Compression::LZ4_RAW | Compression::UNCOMPRESSED) }
-
-/// About the bytes a chunk takes in a kept file: its own, or once recompressed in `to`, at most its uncompressed bytes
-/// (ZSTD at level 1 squeezes more than Snappy or LZ4, and less than GZIP or Brotli: up to a third less than a high level
-/// of Brotli, so those are taken at twice their bytes; LZ4 a little less than Snappy, and much less than ZSTD, GZIP or
-/// Brotli).
-fn kept_size(c: &ColumnChunkMetaData, to: Compression) -> u64 {
-    let (packed, whole) = (c.compressed_size().max(0) as u64, c.uncompressed_size().max(0) as u64);
-    if as_is(c, to) {
-        return packed;
-    }
-    let grown = match (c.compression(), to) {
-        (Compression::UNCOMPRESSED, _) | (Compression::SNAPPY | Compression::LZ4_RAW, Compression::ZSTD(_)) => packed,
-        (Compression::SNAPPY | Compression::LZ4_RAW, _) => packed + packed / 8,
-        _ => packed * 2,
-    };
-    if to == Compression::UNCOMPRESSED { whole } else { grown.min(whole + whole / 64 + 4096) }
-}
 
 /// A chunk's bytes in the source, or why they can't be copied as they are: a chunk in another file, or whose first
 /// page isn't where its offsets say (old writers', which `append_column` would copy from the wrong place).
@@ -194,7 +205,7 @@ pub(crate) struct Sys {
 /// types as the source's, field ids 1..n), then, with `sys`, the four system columns encoded as `file_formats::parquet::writer` encodes
 /// them. `piece` is the source's bytes of `cut.bytes`. Err if a chunk doesn't start with a page (encrypted, or a bad
 /// cut), or if the file comes out over what `plan` leaves room for.
-pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes, sys: Option<Sys>) -> Result<Kept> {
+pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes, sys: Option<Sys>, packing: Packing) -> Result<Kept> {
     let descr = md.file_metadata().schema_descr();
     let fields = descr.root_schema().get_fields();
     ensure!(table.fields().len() == fields.len(), "the table has {} columns, the file {}", table.fields().len(), fields.len());
@@ -214,7 +225,7 @@ pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes
             .build()?;
         ours.push(Arc::new(field));
     }
-    let to = crate::file_formats::parquet::codec();
+    let to = packing.to;
     let mut props = WriterProperties::builder().set_compression(to);
     // A source's offset index says where each page starts, in bytes and in rows, and a reader skipping pages goes by it:
     // a page said to start 20 rows early is read 20 rows off its neighbours (11-06 audit M1). A chunk's pages written
@@ -245,9 +256,9 @@ pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes
     let root: TypePtr = Arc::new(Node::group_type_builder("schema").with_fields(ours).build()?);
     let our_descr = SchemaDescriptor::new(root.clone());
     let reader = Arc::new(Piece { from: cut.bytes.start, bytes: piece });
-    // (recompressed chunks: about `kept_size`; the system columns: ids of a few bits each, versions and times one value a
+    // (recompressed chunks: about `Packing::size`; the system columns: ids of a few bits each, versions and times one value a
     // column, squeezed by the codec)
-    let size = (cut.groups.clone().flat_map(|g| md.row_group(g).columns().iter().map(|c| kept_size(c, to))).sum::<u64>() as usize).max(len);
+    let size = (cut.groups.clone().flat_map(|g| md.row_group(g).columns().iter().map(|c| packing.size(c))).sum::<u64>() as usize).max(len);
     let all: usize = cut.groups.clone().map(|g| md.row_group(g).num_rows() as usize).sum();
     let sys_room = if sys.is_some() { all / 4 + (64 << 10) } else { 0 };
     let cap = size + size / 8 + room(size) + sys_room;
@@ -257,7 +268,7 @@ pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes
         let rg = md.row_group(g);
         let mut out = w.next_row_group()?;
         for (i, chunk) in rg.columns().iter().enumerate() {
-            if as_is(chunk, to) {
+            if packing.keeps(chunk.compression()) {
                 if indexed {
                     as_indexed(md, g, i, chunk, reader.clone())?;
                 } else {
@@ -265,7 +276,7 @@ pub(crate) fn copy(md: &ParquetMetaData, table: &Schema, cut: &Cut, piece: Bytes
                 }
                 out.append_column(reader.as_ref(), column_close(md, g, i, chunk, our_descr.column(i), None, indexed)?)?;
             } else {
-                let (bytes, moved) = squeeze(md, g, i, chunk, reader.clone(), to, indexed)?;
+                let (bytes, moved) = squeeze(md, g, i, chunk, reader.clone(), packing, indexed)?;
                 out.append_column(&bytes, column_close(md, g, i, chunk, our_descr.column(i), Some(moved), indexed)?)?;
             }
         }
@@ -303,18 +314,19 @@ fn fit(mut bytes: Vec<u8>) -> Vec<u8> {
 /// file isn't kept; `Err` only when a chunk can't be read (`copy`).
 #[cfg(test)]
 pub(crate) fn keep(file: Bytes, table: &Schema, limits: &Limits) -> Result<Result<Vec<Kept>, String>> {
+    let packing = Packing { to: crate::file_formats::parquet::codec(), snappy: false };
     let md = match ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&file) {
         Ok(md) => md,
         Err(_) if file.ends_with(b"PARE") => return Ok(Err("its footer is encrypted, which this build doesn't read".into())),
         Err(e) => return Ok(Err(format!("its footer doesn't open: {e}"))),
     };
-    let cuts = match plan(&md, table, limits) {
+    let cuts = match plan(&md, table, limits, packing) {
         Ok(cuts) => cuts,
         Err(why) => return Ok(Err(why)),
     };
     let mut kept = Vec::with_capacity(cuts.len());
     for cut in &cuts {
-        let k = copy(&md, table, cut, file.slice(cut.bytes.start as usize..cut.bytes.end as usize), None)?;
+        let k = copy(&md, table, cut, file.slice(cut.bytes.start as usize..cut.bytes.end as usize), None, packing)?;
         if k.bytes.len() > limits.file {
             return Ok(Err(format!("a kept file came out at {} bytes, over the {}", k.bytes.len(), limits.file)));
         }
@@ -333,12 +345,13 @@ struct Moved {
     offset_index: Option<OffsetIndexMetaData>,
 }
 
-/// One chunk's pages, decompressed and compressed again in `to` (`squeezes`), each written as it was otherwise:
+/// One chunk's pages, decompressed and compressed again in the codec of `packing` (`squeezes`), each written as it was otherwise:
 /// its values, levels, encoding, NULL and row counts and statistics as the source has them. The chunk's bytes from
 /// offset 0, and where its pages are in them; with `indexed`, an offset index of its pages at the new offsets, each
 /// starting at the rows the pages before it hold (its leaf has no repetition: a level a row), not where the source's
 /// says.
-fn squeeze(md: &ParquetMetaData, g: usize, i: usize, src: &ColumnChunkMetaData, reader: Arc<Piece>, to: Compression, indexed: bool) -> Result<(Bytes, Moved)> {
+fn squeeze(md: &ParquetMetaData, g: usize, i: usize, src: &ColumnChunkMetaData, reader: Arc<Piece>, packing: Packing, indexed: bool) -> Result<(Bytes, Moved)> {
+    let to = packing.to;
     // (one ZSTD context for the chunk's pages, as the Parquet writer keeps one a column)
     let mut zstd = match to {
         Compression::ZSTD(level) => Some(zstd::bulk::Compressor::new(level.compression_level())?),
@@ -357,7 +370,7 @@ fn squeeze(md: &ParquetMetaData, g: usize, i: usize, src: &ColumnChunkMetaData, 
         })
     };
     let mut pages = SerializedPageReader::new(reader, src, md.row_group(g).num_rows() as usize, None)?;
-    let mut sink = TrackedWrite::new(Vec::with_capacity(kept_size(src, to) as usize + (64 << 10)));
+    let mut sink = TrackedWrite::new(Vec::with_capacity(packing.size(src) as usize + (64 << 10)));
     let (mut specs, mut levels) = (Vec::new(), Vec::new());
     {
         let mut w = SerializedPageWriter::new(&mut sink);
@@ -592,6 +605,9 @@ mod tests {
 
     const BIG: Limits = Limits { file: 1 << 30, group: 1 << 30 };
 
+    /// A node's, for its files in a bucket or a folder.
+    fn packing() -> Packing { Packing { to: crate::file_formats::parquet::codec(), snappy: false } }
+
     fn limits() -> Limits { Limits { file: tier::FILE_BYTES, group: crate::file_formats::parquet::ROW_GROUP_BYTES } }
 
     /// The file's rows, read with no schema hint, as one batch; Utf8View as Utf8, so a source that carries Arrow's
@@ -695,11 +711,11 @@ mod tests {
         }
         let file = Bytes::from(w.into_inner().unwrap());
         let md = footer_of(&file);
-        let cuts = plan(&md, &schema, &limits()).unwrap();
+        let cuts = plan(&md, &schema, &limits(), packing()).unwrap();
         assert_eq!(cuts.len(), 1);
         let reserved = crate::log::Reserved { version: 41, ms: 1_700_000_000_123, block: 5 };
         let sys = Sys { first: (5 << 32) + 7, version: 41, at_us: 1_700_000_000_123_000 };
-        let k = copy(&md, &schema, &cuts[0], file.slice(cuts[0].bytes.start as usize..cuts[0].bytes.end as usize), Some(sys)).unwrap();
+        let k = copy(&md, &schema, &cuts[0], file.slice(cuts[0].bytes.start as usize..cuts[0].bytes.end as usize), Some(sys), packing()).unwrap();
         assert_eq!(k.rows, 3000);
         let ids: Vec<i32> = k.footer.file_metadata().schema_descr().root_schema().get_fields().iter().map(|f| f.get_basic_info().id()).collect();
         assert_eq!(ids, vec![1, 2, 1_000_001, 1_000_002, 1_000_003, 1_000_004]);
@@ -755,9 +771,9 @@ mod tests {
         let file = Bytes::from(w.into_inner().unwrap());
         let md = footer_of(&file);
         assert!(md.offset_index().is_none(), "the source has no offset index");
-        let cuts = plan(&md, &schema, &limits()).unwrap();
+        let cuts = plan(&md, &schema, &limits(), packing()).unwrap();
         let sys = Sys { first: 1 << 32, version: 3, at_us: 9 };
-        let k = copy(&md, &schema, &cuts[0], file.slice(cuts[0].bytes.start as usize..cuts[0].bytes.end as usize), Some(sys)).unwrap();
+        let k = copy(&md, &schema, &cuts[0], file.slice(cuts[0].bytes.start as usize..cuts[0].bytes.end as usize), Some(sys), packing()).unwrap();
         assert_eq!((k.rows, k.footer.num_row_groups()), (1000, 2));
         assert!(footer_of(&k.bytes).offset_index().is_none());
         let got = rows(&k.bytes);
@@ -923,7 +939,8 @@ mod tests {
             let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file.clone(), options).unwrap().with_row_selection(selection).build().unwrap();
             reader.flat_map(|b| b.unwrap().column(0).as_primitive::<Int64Type>().values().to_vec()).collect()
         };
-        for codec in [Compression::SNAPPY, crate::file_formats::parquet::codec()] {
+        for (codec, snappy) in [(Compression::SNAPPY, false), (Compression::SNAPPY, true), (crate::file_formats::parquet::codec(), false)] {
+            let packing = Packing { snappy, ..packing() };
             let props = WriterProperties::builder().set_compression(codec).set_data_page_row_count_limit(1000).set_write_batch_size(1000).build();
             let mut w = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props)).unwrap();
             w.write(&batch).unwrap();
@@ -931,10 +948,11 @@ mod tests {
             let md = footer_of(&file);
             assert_eq!(starts(&md, 0), [0, 1000, 2000], "{codec:?}: three pages");
             assert!(md.row_group(0).column(0).dictionary_page_offset().is_some(), "{codec:?}: a dictionary page");
-            let cuts = plan(&md, &schema, &limits()).unwrap();
+            let cuts = plan(&md, &schema, &limits(), packing).unwrap();
             let piece = file.slice(cuts[0].bytes.start as usize..cuts[0].bytes.end as usize);
 
-            let k = copy(&md, &schema, &cuts[0], piece.clone(), None).unwrap();
+            let k = copy(&md, &schema, &cuts[0], piece.clone(), None, packing).unwrap();
+            assert_eq!(footer_of(&k.bytes).row_group(0).column(0).compression(), if snappy { codec } else { crate::file_formats::parquet::codec() });
             assert_eq!(starts(&footer_of(&k.bytes), 0), [0, 1000, 2000], "{codec:?}");
             assert_eq!(skipping(&k.bytes), (1010..1030).collect::<Vec<_>>(), "{codec:?}");
 
@@ -942,8 +960,8 @@ mod tests {
             let moved = lie(&md, |p| (p[1].offset, p[1].compressed_page_size) = (p[2].offset, p[2].compressed_page_size));
             let outside = lie(&md, |p| p[0].offset = 0);
             for (how, md) in [("early", &early), ("moved", &moved), ("outside", &outside)] {
-                let got = copy(md, &schema, &cuts[0], piece.clone(), None);
-                if codec == Compression::SNAPPY {
+                let got = copy(md, &schema, &cuts[0], piece.clone(), None, packing);
+                if !packing.keeps(codec) {
                     let k = got.unwrap();
                     let footer = footer_of(&k.bytes);
                     assert_eq!((starts(&footer, 0), starts(&footer, 1)), (vec![0, 1000, 2000], starts(&md, 1)), "{how}");
@@ -1116,19 +1134,17 @@ mod tests {
         assert!(keep(Bytes::from(bytes), &schema, &limits()).is_err());
     }
 
-    /// A chunk already in our codec is copied as it is, ZSTD at any level; on the page a Snappy one is too, which a node
-    /// recompresses; and an LZ4_RAW or GZIP one is recompressed on the page as on a node (Trino doesn't read LZ4_RAW, and
-    /// GZIP decodes slowly).
+    /// A chunk already in our codec is copied as it is, ZSTD at any level; on a page and in a lake in memory a Snappy one is too, which a
+    /// node recompresses; and an LZ4_RAW or GZIP one is recompressed there as anywhere (Trino doesn't read LZ4_RAW, and GZIP decodes
+    /// slowly).
     #[test]
-    fn a_page_keeps_a_snappy_chunk_as_it_is_and_a_node_recompresses_it() {
+    fn a_snappy_chunk_stays_as_it_is_where_no_bucket_is_asked_for_it() {
         use datafusion::parquet::basic::{GzipLevel, ZstdLevel};
-        let ours = Compression::ZSTD(ZstdLevel::try_new(1).unwrap());
-        for page in [false, true] {
-            assert!(kept_as_is(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()), ours, page));
-            assert_eq!(kept_as_is(Compression::SNAPPY, ours, page), page);
-            assert!(!kept_as_is(Compression::LZ4_RAW, ours, page));
-            assert!(!kept_as_is(Compression::GZIP(GzipLevel::default()), ours, page));
-            assert!(!kept_as_is(Compression::UNCOMPRESSED, ours, page));
+        for snappy in [false, true] {
+            let ours = Packing { to: Compression::ZSTD(ZstdLevel::try_new(1).unwrap()), snappy };
+            assert!(ours.keeps(Compression::ZSTD(ZstdLevel::try_new(3).unwrap())));
+            assert_eq!(ours.keeps(Compression::SNAPPY), snappy);
+            assert!([Compression::LZ4_RAW, Compression::GZIP(GzipLevel::default()), Compression::UNCOMPRESSED].iter().all(|c| !ours.keeps(*c)));
         }
     }
 }
