@@ -138,16 +138,21 @@ impl Look<'_> {
             let Some(held) = hot.whole(f, &read) else { return Ok(None) };
             parts.push(Part::file(f, held));
         }
+        // (where the key's columns alone are asked, a newer row of a key found meets the checks as the older does, and so does the one that
+        // deletes it: whatever hides a row is among the rows found)
+        let among = !alone && checks.iter().all(|c| meta.key.iter().any(|k| k == c.column()));
         // (with no newer part to look in, a count needs no row, and no more than enough are read)
-        let Some(found) = Found::of(&parts, &read, checks, alone && counts, enough.filter(|_| alone), most, rest)? else { return Ok(None) };
+        let Some(mut found) = Found::of(&parts, &read, checks, alone && counts, enough.filter(|_| alone), most, among, rest)? else { return Ok(None) };
         if alone && counts {
             return Ok(Some((RecordBatch::new_empty(read), found.count)));
         }
-        // (the log's parts, and those of the files newer than a row found, the keys alone)
-        parts.truncate(logs);
-        let oldest = found.places.iter().map(|(of, _)| *of).min();
         let names = columns(&whole, meta.key.iter().map(String::as_str)).context("a key's column is missing")?;
-        if !alone {
+        if among {
+            parts = found.as_parts();
+        } else if !alone {
+            // (the log's parts, and those of the files newer than a row found, the keys alone)
+            parts.truncate(logs);
+            let oldest = found.places.iter().map(|(of, _)| *of).min();
             for (f, _) in files.iter().filter(|(f, _)| oldest.is_some_and(|o| Part::place(f) > o)) {
                 let Some(held) = hot.whole(f, &names) else {
                     rest.sleep();
@@ -158,11 +163,14 @@ impl Look<'_> {
         }
         let mut rows = concat_batches(&read, &found.rows)?;
         if !alone && rows.num_rows() > 0 {
-            let Some(hidden) = hidden(&parts, &names, &rows, &found.places)? else {
+            let Some(mut gone) = hidden(&parts, &names, &rows, &found.places)? else {
                 rest.sleep();
                 return Ok(None);
             };
-            rows = filter_record_batch(&rows, &BooleanArray::new(!&hidden, None))?;
+            if let Some(deleted) = rows.column_by_name("_deleted").filter(|_| among) {
+                gone = &gone | &crate::in_turn::trues(deleted.clone().into(), rows.num_rows())?;
+            }
+            rows = filter_record_batch(&rows, &BooleanArray::new(!&gone, None))?;
         }
         let n = rows.num_rows();
         Ok(Some((rows, n)))
@@ -310,9 +318,10 @@ impl Rest {
 struct Found { rows: Vec<RecordBatch>, places: Vec<((u64, usize), usize)>, count: usize }
 
 impl Found {
-    /// The rows of `parts`, of the columns `read`, that meet `checks` and aren't deleted: their number alone (`counts`), or
-    /// `enough` of them. None: too many to compare, or more found than `most` (`rest` is told).
-    fn of(parts: &[Part], read: &SchemaRef, checks: &[Check], counts: bool, enough: Option<usize>, most: usize, rest: &Rest) -> Result<Option<Found>> {
+    /// The rows of `parts`, of the columns `read`, that meet `checks` and aren't deleted (`all`: those too): their number alone (`counts`),
+    /// or `enough` of them. None: too many to compare, or more found than `most` (`rest` is told).
+    #[allow(clippy::too_many_arguments)]
+    fn of(parts: &[Part], read: &SchemaRef, checks: &[Check], counts: bool, enough: Option<usize>, most: usize, all: bool, rest: &Rest) -> Result<Option<Found>> {
         // (each column's place in `read`, the values as its type, and their ends)
         let asked = checks.iter().filter_map(|c| match c { Check::Any(c, values) => Some((c, values)), _ => None }).map(|(c, values)| {
             let at = read.index_of(c)?;
@@ -333,7 +342,7 @@ impl Found {
             }
         }
         let mut found = Found { rows: vec![], places: vec![], count: 0 };
-        let deleted = read.index_of("_deleted").ok();
+        let deleted = read.index_of("_deleted").ok().filter(|_| !all);
         for (part, b) in batches {
             let left = enough.map_or(usize::MAX, |n| n.saturating_sub(found.count));
             if left == 0 {
@@ -358,6 +367,19 @@ impl Found {
             found.rows.push(batch.kept(Kept::At(UInt32Array::from(at)), None)?.whole(read)?);
         }
         Ok(Some(found))
+    }
+
+    /// Each batch of the rows found as a part of its own, whose newest row of a key hides the others (`hidden`): their places are in these
+    /// from now on.
+    fn as_parts(&mut self) -> Vec<Part> {
+        let mut at = 0;
+        let part = |rows: &RecordBatch| {
+            let places = &mut self.places[at..][..rows.num_rows()];
+            at += places.len();
+            places.iter_mut().enumerate().for_each(|(i, (_, row))| *row = i);
+            Part { place: places[0].0, ends: vec![None; rows.num_columns()], rows: Rows::Log(rows.clone()) }
+        };
+        self.rows.iter().map(part).collect()
     }
 }
 
@@ -493,6 +515,26 @@ mod tests {
         assert_eq!(gone.iter().collect::<Vec<_>>(), [false]);
     }
 
+    /// Where a key's columns alone are asked, what hides a row is among the rows found, however many rows beside them a look would have to
+    /// go through: a load of more than it does, in the log as one batch, and one of its rows written again.
+    #[test]
+    fn a_row_found_by_its_keys_columns_is_hidden_by_one_found_with_it() {
+        let n = LOOKED as i64 + 1;
+        let log = [batch([(1, 5), (1, 6)].into_iter()), batch((0..n).map(|i| (i % 1_000, i / 1_000))), batch((0..100).map(|o| (1, o * 6)))];
+        let read = log[0].0.schema();
+        let parts = Part::of_log(&log, &read).unwrap();
+        let one = Check::Any("w".into(), Arc::new(Int64Array::from(vec![1])));
+        let mut found = Found::of(&parts, &read, &[one], false, None, MOST, true, &Rest::default()).unwrap().unwrap();
+        let rows = concat_batches(&read, &found.rows).unwrap();
+        assert!(hidden(&parts, &read, &rows, &found.places).unwrap().is_none(), "too many rows to look through");
+        let parts = found.as_parts();
+        let gone = hidden(&parts, &read, &rows, &found.places).unwrap().unwrap();
+        let o = rows.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        // (the first batch's 5 and 6 are in the second, whose 0, 6, 12 … are in the third)
+        let want: Vec<bool> = (0..rows.num_rows()).map(|r| r < 2 || r < rows.num_rows() - 100 && o.value(r) % 6 == 0).collect();
+        assert_eq!(gone.iter().collect::<Vec<_>>(), want);
+    }
+
     /// A look that gave up lets the next askings go to a plan: one, then two, four … `LONGEST` at most; one that answers starts
     /// it over.
     #[test]
@@ -516,7 +558,7 @@ mod tests {
         let read: SchemaRef = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new("customer", DataType::Int64, true)]));
         let rows = RecordBatch::try_new(read.clone(), vec![Arc::new(Int64Array::from_iter_values((0..9_000).map(|i| i % 3)))]).unwrap();
         let parts = Part::of_log(&[(rows, None)], &read).unwrap();
-        let of = |checks: &[Check], counts: bool, enough: Option<usize>| Found::of(&parts, &read, checks, counts, enough, MOST, &Rest::default()).unwrap();
+        let of = |checks: &[Check], counts: bool, enough: Option<usize>| Found::of(&parts, &read, checks, counts, enough, MOST, false, &Rest::default()).unwrap();
         let few = of(&[customer(1)], false, Some(5)).unwrap();
         assert_eq!((few.count, few.places.iter().map(|(_, row)| *row).collect::<Vec<_>>()), (5, vec![1, 4, 7, 10, 13]));
         let counted = of(&[customer(1)], true, None).unwrap();
