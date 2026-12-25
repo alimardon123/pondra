@@ -8,15 +8,17 @@
 //! so that among those rows the ones it lets through are found without a look at the others (`Held::met`). What else the
 //! condition says is asked of the pairs left.
 //!
-//! The nested loop stays where few rows are held, which it compares quicker, and where the memory for them is refused: it goes
-//! on from disk (`nested_rows`, which reads the held side for both).
+//! Where the comparisons let most pairs of a batch through, looking them up saves nothing: each held row is then put beside the
+//! whole batch, as the nested loop does (`Asking::beside`). That loop itself stays where few rows are held, which it compares
+//! quicker, and where the memory for them is refused: it goes on from disk (`nested_rows`, which reads the held side for both).
 
 use crate::nested_rows::{self, ForAll, Side};
 use crate::order_keys::zeroed;
 use crate::packed_sort::places;
 use crate::undecided::may_fail;
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
-use datafusion::arrow::compute::{filter, filter_record_batch, not, take};
+use datafusion::arrow::buffer::BooleanBuffer;
+use datafusion::arrow::compute::{concat_batches, filter, filter_record_batch, not, prep_null_mask_filter, take};
 use datafusion::arrow::datatypes::{Decimal128Type, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
@@ -42,6 +44,9 @@ type Expr = Arc<dyn PhysicalExpr>;
 
 /// Fewer rows held than this are compared one by one, as DataFusion does.
 const FEW: usize = 16;
+
+/// How many held rows are put beside a whole batch in one turn.
+const TURN: usize = 256;
 
 /// Where DataFusion planned a nested loop whose condition holds a comparison between the sides: a join that looks its rows up.
 #[derive(Debug)]
@@ -295,6 +300,12 @@ impl Held {
         Ok(runs)
     }
 
+    /// Whether `runs` hold half of all pairs or more, for certain: what one comparison lets through less what the other keeps out.
+    fn most(&self, runs: &[(Range<u32>, u32)]) -> bool {
+        let sure: usize = runs.iter().map(|(run, least)| run.len().saturating_sub(*least as usize - 1)).sum();
+        sure * 2 >= runs.len() * self.order.len()
+    }
+
     /// Adds the rows of `run` whose second value's place is `least` or more.
     fn met(&self, run: Range<u32>, least: u32, wanted: Wanted, rows: &mut Vec<u32>) {
         let run = run.start as usize..run.end as usize;
@@ -381,7 +392,8 @@ struct Asking {
 struct Now {
     batch: RecordBatch,
     runs: Vec<(Range<u32>, u32)>,
-    next: usize, // the first of its rows not asked for yet
+    most: bool,  // whether each held row is put beside it (`beside`)
+    next: usize, // the first of its rows not asked for yet; of `order` where `most`
     pairs: (Vec<u32>, Vec<u32>), // rows of the held side, and of this one, met by the comparisons
     cut: usize, // the pairs already handed up
     met: Vec<bool>, // its rows met
@@ -412,7 +424,9 @@ impl Asking {
                 Some(batch) => {
                     let _timer = elapsed.timer();
                     let (runs, met) = (self.held.runs(&self.by, &batch)?, if self.by.kind.asked() { vec![false; batch.num_rows()] } else { vec![] });
-                    self.now = Some(Now { batch, runs, next: 0, pairs: Default::default(), cut: 0, met });
+                    // (a look at a few rows costs what one at many does)
+                    let most = batch.num_rows() * 8 >= self.rows && self.by.wanted() == Wanted::All && self.held.most(&runs);
+                    self.now = Some(Now { batch, runs, most, next: 0, pairs: Default::default(), cut: 0, met });
                 }
                 None => self.last = Some(self.unasked()),
             }
@@ -436,7 +450,13 @@ impl Asking {
     fn ask(&mut self, mut now: Now) -> Result<Option<RecordBatch>> {
         let kind = self.by.kind;
         let wanted = self.by.wanted();
-        if now.cut == now.pairs.0.len() {
+        if now.most {
+            let out = self.beside(&mut now)?;
+            if out.is_some() || now.next < self.held.order.len() {
+                self.now = Some(now);
+                return Ok(out);
+            }
+        } else if now.cut == now.pairs.0.len() {
             now.pairs.0.clear();
             now.pairs.1.clear();
             now.cut = 0;
@@ -462,14 +482,8 @@ impl Asking {
         now.cut = cut.end;
         let (mut held, mut asked) = (UInt32Array::from(now.pairs.0[cut.clone()].to_vec()), UInt32Array::from(now.pairs.1[cut].to_vec()));
         if let Some(rest) = &self.by.rest {
-            let read = |c: &ColumnIndex| match c.side {
-                JoinSide::Left => take(self.held.rows.column(c.index), &held, None),
-                _ => take(now.batch.column(c.index), &asked, None),
-            };
-            let columns = rest.column_indices().iter().map(read).collect::<Result<Vec<_>, _>>()?;
-            let read = RecordBatch::try_new_with_options(rest.schema().clone(), columns, &RecordBatchOptions::new().with_row_count(Some(held.len())))?;
-            let through = rest.expression().evaluate(&read)?.into_array(held.len())?;
-            (held, asked) = (filter(&held, through.as_boolean())?.as_primitive().clone(), filter(&asked, through.as_boolean())?.as_primitive().clone());
+            let through = self.through(rest, &held, &now.batch, Some(&asked))?;
+            (held, asked) = (filter(&held, &through)?.as_primitive().clone(), filter(&asked, &through)?.as_primitive().clone());
         }
         if kind.held() {
             held.values().iter().for_each(|&i| self.met[i as usize] = true);
@@ -480,6 +494,59 @@ impl Asking {
         let out = if kind.pairs() && !held.is_empty() { Some(self.answer(Some(&held), Some((&now.batch, Some(&asked))), None)?) } else { None };
         self.now = Some(now);
         Ok(out)
+    }
+
+    /// The next held rows each beside the whole of the batch: the pairs met, those of a few rows joined to one batch.
+    fn beside(&mut self, now: &mut Now) -> Result<Option<RecordBatch>> {
+        let (kind, n) = (self.by.kind, now.batch.num_rows());
+        let (mut out, mut rows) = (vec![], 0);
+        for at in (now.next..self.held.order.len()).take(TURN) {
+            now.next = at + 1;
+            let (row, place) = (self.held.order[at], self.held.tops.first().map_or(1, |places| places[at].load(Relaxed)));
+            let at = at as u32;
+            let met = BooleanBuffer::collect_bool(n, |i| {
+                let (run, least) = &now.runs[i];
+                (run.start <= at) & (at < run.end) & (*least <= place)
+            });
+            let met = match &self.by.rest {
+                Some(rest) => {
+                    // (asked of pairs that the comparisons don't let through as well: a part that may fail there waits for them, `undecided`)
+                    let through = self.through(rest, &UInt32Array::from_value(row, n), &now.batch, None)?;
+                    BooleanArray::new(&met & prep_null_mask_filter(&through).values(), None)
+                }
+                None => BooleanArray::new(met, None),
+            };
+            let count = met.true_count();
+            if count == 0 {
+                continue;
+            }
+            if kind.held() {
+                self.met[row as usize] = true;
+            }
+            if kind.asked() {
+                now.met.iter_mut().zip(met.values()).for_each(|(all, met)| *all |= met);
+            }
+            if kind.pairs() {
+                out.push(self.answer(Some(&UInt32Array::from_value(row, count)), Some((&filter_record_batch(&now.batch, &met)?, None)), None)?);
+                rows += count;
+                if rows * 2 >= self.rows {
+                    break;
+                }
+            }
+        }
+        Ok(if out.is_empty() { None } else { Some(concat_batches(&self.schema, &out)?) })
+    }
+
+    /// What `rest` says of rows of the held side beside rows of the other's batch (all of it where none are named).
+    fn through(&self, rest: &JoinFilter, held: &UInt32Array, batch: &RecordBatch, asked: Option<&UInt32Array>) -> Result<BooleanArray> {
+        let read = |c: &ColumnIndex| match (c.side, asked) {
+            (JoinSide::Left, _) => take(self.held.rows.column(c.index), held, None),
+            (_, Some(asked)) => take(batch.column(c.index), asked, None),
+            _ => Ok(batch.column(c.index).clone()),
+        };
+        let columns = rest.column_indices().iter().map(read).collect::<Result<Vec<_>, _>>()?;
+        let read = RecordBatch::try_new_with_options(rest.schema().clone(), columns, &RecordBatchOptions::new().with_row_count(Some(held.len())))?;
+        Ok(rest.expression().evaluate(&read)?.into_array(held.len())?.as_boolean().clone())
     }
 
     /// Rows of the held side beside rows of the other's batch (all of it where none are named); NULLs for a side not given.
@@ -621,6 +688,10 @@ mod tests {
             ("s.lo < e.at AND s.lo >= e.at - 9", 1),
             ("s.lo < e.at AND s.hi < e.k * 100 AND s.id > e.id", 1),
             ("s.lo > e.at + 5 AND s.hi <= e.at + 40 AND (s.k = e.k OR e.id % 3 = 0)", 1),
+            // (most pairs are met: `beside`)
+            ("s.lo + 900 > e.at", 40),
+            ("s.lo - 900 < e.at AND s.hi + 900 > e.at AND s.k <> e.k", 40),
+            ("s.lo + 900 > e.at AND (s.id + e.id) % 100 = 7", 20),
         ] {
             // (a range that meets many: fewer rows ask)
             let e = format!("(SELECT * FROM e WHERE id % {of} = 0) e");
@@ -646,6 +717,11 @@ mod tests {
                 }
             }
         }
+        // (a part that fails on pairs which the comparison doesn't let through, asked of whole batches)
+        let of = "SELECT s.id, e.id FROM s JOIN (SELECT * FROM e WHERE id % 40 = 0) e ON s.lo > e.at - 1000";
+        let (plan, rows) = asked(&ours, &format!("{of} AND 5000 / (s.lo - e.at + 1000) < 9")).await;
+        assert!(plan.contains("RangeJoinExec: by=["), "{plan}");
+        assert!(rows == asked(&plain, &format!("{of} AND CASE WHEN s.lo <> e.at - 1000 THEN 5000 / (s.lo - e.at + 1000) END < 9")).await.1);
     }
 
     /// Values of every type a range is found by, and the ones that are one value though their bytes differ.
