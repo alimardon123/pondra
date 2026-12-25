@@ -141,6 +141,30 @@ pub fn first_word(sql: &str) -> &str {
     }
 }
 
+/// `sql` with nothing around its statement: spaces where the comments before its first word stood, so each place in it is the
+/// one it was, and nothing where those after its last did. What reads a statement by its text reads this (the front, `write::parse`,
+/// `routines::one_of`), so a comment beside it, as dbt and other tools put there, changes no answer; the history and an object's
+/// kept text have it as it was sent. (Only a text that ends as a comment may is walked to find where its code ends.)
+pub fn uncommented(sql: &str) -> std::borrow::Cow<'_, str> {
+    let (lead, mut s) = (sql.len() - first_word(sql).len(), sql.trim_end());
+    if lead == sql.len() {
+        return sql.into(); // (no statement in it)
+    }
+    if s.ends_with("*/") || s.rsplit('\n').next().is_some_and(|line| line.contains("--")) {
+        let mut end = lead;
+        stretches(s, |stretch, r| match stretch {
+            Stretch::Quoted => end = r.end,
+            Stretch::Code if !s[r.clone()].trim().is_empty() => end = r.start + s[r].trim_end().len(),
+            Stretch::Code | Stretch::Comment => {}
+        });
+        s = &s[..end];
+    }
+    match sql[..lead].trim_start().is_empty() {
+        true => s.into(),
+        false => sql[..lead].chars().map(|c| if c == '\n' { c } else { ' ' }).chain(s[lead..].chars()).collect::<String>().into(),
+    }
+}
+
 /// Where the comment `s` starts with ends: past the `*/` that closes its first `/*`, those between nesting (the text's
 /// end, when none does).
 fn comment_end(s: &str) -> usize {
@@ -1625,6 +1649,21 @@ mod tests {
         assert_eq!(first_word("/**/SELECT 1"), "SELECT 1");
         assert_eq!(first_word("/* never closed SELECT 1"), "");
         assert_eq!(first_word("SELECT 1 /* a */"), "SELECT 1 /* a */");
+        // (`uncommented`: both ends, each place where it was, the comments inside kept)
+        for (sent, read) in [
+            ("SHOW TABLES", "SHOW TABLES"),
+            (" SHOW TABLES ;\n", " SHOW TABLES ;"),
+            ("-- \u{e9}\n/* b */ SHOW TABLES -- c", "    \n        SHOW TABLES"),
+            ("SELECT '-- x' /* a */ -- b\n/* c */", "SELECT '-- x'"),
+            ("SELECT 1 -- a\n+ 1", "SELECT 1 -- a\n+ 1"),
+            ("SELECT 1 -- a\n+ 1 -- b", "SELECT 1 -- a\n+ 1"),
+            ("SELECT '--'", "SELECT '--'"),
+            ("DO $$ -- in\n$$ /* out */", "DO $$ -- in\n$$"),
+            ("-- only this", "-- only this"),
+            ("", ""),
+        ] {
+            assert_eq!(uncommented(sent), read, "{sent}");
+        }
     }
 
     #[test]

@@ -1467,6 +1467,7 @@ pub(crate) fn one_of<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<Strin
 
 /// `one_of`'s body, as its box polls it.
 async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: bool) -> Result<Answer> {
+    let sql = &*crate::text::uncommented(sql);
     if let Some(cmd) = crate::cursors::of(sql) {
         // DECLARE, FETCH, MOVE, CLOSE: the session's cursors (cursors.rs). Before the script's check: DECLARE reads as one.
         return Ok(match crate::cursors::run(app, cmd?, who.role, &who.scope).await? {

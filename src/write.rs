@@ -950,6 +950,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         ast::TableFactor::Table { name, .. } => Some(object(name)),
         _ => None,
     };
+    let sql = &*crate::text::uncommented(sql);
     let head = head(sql);
     // A query is a write only as `SELECT … INTO t` (below): one statement that can't say INTO is none, unparsed (a SELECT
     // goes past here on every door).
