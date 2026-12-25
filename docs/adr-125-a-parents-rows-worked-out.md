@@ -33,6 +33,9 @@ dearest three lines of an order are what an application asks beside the rows the
   | `GROUP BY` of a parent's rows, the three greatest sums | 4.1 ms | 0.67 ms |
   | an expression over a parent's rows, sorted | 2.8 ms | 0.51 ms |
   | an `UPDATE` of a parent's 10 rows | 4.3 ms | 2.0 ms |
+  | an order's total by its products' prices (a join by key) | 7.9 ms | 0.68 ms |
+  | the low-stock count of the last 20 orders | 7.2 ms | 1.1 ms |
+  | lines with their stock, more asked of the joined row | 4.9 ms | 0.55 ms |
   | a lookup by key; a parent's rows; a row with its parent's columns | 0.102; 0.471; 0.473 ms | 0.105; 0.480; 0.494 ms (the second program measured is 3 to 5% slower, either way round) |
   | a sum over 300 or 30,000 rows, or over all, asked again (CPU) | 0.259; 0.233; 0.219 ms | 0.268; 0.229; 0.226 ms |
 
