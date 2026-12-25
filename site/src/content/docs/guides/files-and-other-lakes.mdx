@@ -118,7 +118,7 @@ GROUP BY region, day ORDER BY region, day
 SQL
 ```
 
-The columns of CSV and JSON files are guessed from their first 1,000 rows (and first 16 files). A later value that doesn't fit is refused, and so is, when a query reads every column, a JSON key the first rows don't have; a fraction in a column of whole numbers is cut to its whole part. Name such a column: `types => {'note': 'VARCHAR'}`, or every one with `columns`. `union_by_name => true` leaves out the JSON keys the first rows don't have, and so does a `types` with a `STRUCT` in it.
+The columns of CSV and JSON files are guessed from their first 1,000 rows (and first 16 files). A later value that doesn't fit is refused, and so is, when a query reads every column, a JSON key the first rows don't have (in JSON, a fraction in a column of whole numbers is cut to its whole part instead). Name such a column: `types => {'note': 'VARCHAR'}`, or every one with `columns`. `union_by_name => true` leaves out the JSON keys the first rows don't have, and so does a `types` with a `STRUCT` in it.
 
 Files of one folder may have their columns in another order: they are matched by the names in each file's first line, whatever their letters' case. A file without one of them is refused, or gives NULL there with `union_by_name => true`.
 
@@ -199,7 +199,7 @@ SELECT * FROM secrets();
 ```
 
 `CREATE SECRET` takes `TYPE s3` (or `r2`), `gcs`, `azure`, `http` (a bearer token), `iceberg` (a REST
-catalog), `kafka` or `generic`. An `s3` secret's `KMS_KEY_ID` encrypts what is written to the bucket with that KMS key ([Security](/pondra/guides/security/#tls)). A secret's `SCOPE` is the URL prefix it covers, and a URL uses the secret
+catalog), `kafka`, `share` (a Delta Sharing server), `pondra`, `git` or `generic`. An `s3` secret's `KMS_KEY_ID` encrypts what is written to the bucket with that KMS key ([Security](/pondra/guides/security/#tls)). A secret's `SCOPE` is the URL it covers, with what follows it after a `/`, `?` or `#`, and a URL uses the secret
 with the longest matching scope. A URL no secret covers is refused, except to the program that started
 the node (the shell, or a lake's `connect()`), which reads it with the node's own environment (`AWS_*`, Google's and
 Azure's). Secrets are kept in the lake encrypted, with a key only the nodes hold (`PONDRA_SECRET_KEY`, or
@@ -298,6 +298,18 @@ ATTACH 'https://catalog.example.com/api/catalog' AS pol (TYPE iceberg, SECRET po
 SELECT * FROM pol.sales.orders o JOIN orders p ON o.id = p.id;
 ```
 
+AWS Glue and S3 Tables are attached with an `s3` secret and its region. The first text is the account's number for
+Glue, and the table bucket's ARN for S3 Tables:
+
+```sql norun
+CREATE SECRET aws (TYPE s3, KEY_ID '…', SECRET '…', REGION 'eu-west-1');
+ATTACH '123456789012' AS glue (TYPE iceberg, ENDPOINT_TYPE glue, SECRET aws);
+ATTACH 'arn:aws:s3tables:eu-west-1:123456789012:bucket/lake' AS s3t (TYPE iceberg, ENDPOINT_TYPE s3_tables, SECRET aws);
+```
+
+A catalog that lends keys to a table's files is asked for them. `ACCESS_DELEGATION_MODE none` in the `ATTACH`
+uses your own secret for the files instead.
+
 <Aside type="caution">
 `UPDATE`, `DELETE` and `MERGE` into another engine's table aren't supported yet, and `INSERT` writes
 Iceberg v2 tables only (v1 and v3 are read, not written). Attaching Postgres and MySQL databases isn't
@@ -326,7 +338,7 @@ SQL
 ```
 
 - `PARTITION_BY` writes Hive-style folders (`day=2026-09-27/`).
-- In CSV a null is an empty field and an empty string `""` (in a file of one column both are `""`, since an empty line is no row). Bytes are written `\x00ff` in CSV and JSON, and JSON's `NaN` and infinities as text (`"NaN"`, `"Infinity"`, `"-Infinity"`). A name ending in `.tsv` is written with tabs, and a Parquet file holds an `INTERVAL` or `INET` column as its text.
+- In CSV a null is an empty field and an empty string `""` (in a file of one column both are `""`, since an empty line is no row). Bytes are written `\x00ff` in CSV and JSON, and JSON's `NaN` and infinities as text (`"NaN"`, `"Infinity"`, `"-Infinity"`). A name ending in `.tsv` is written with tabs when you give no `FORMAT`, and a Parquet file holds an `INTERVAL` or `INET` column as its text.
 - `COPY` takes DataFusion's words too, `STORED AS CSV PARTITIONED BY (day) OPTIONS ('format.has_header' 'false')`
   in place of the brackets: see [SQL statements](/pondra/sql/statements/#files-and-secrets). Its
   writers' own options pass through as DataFusion names them (`'format.compression' 'zstd(10)'`,

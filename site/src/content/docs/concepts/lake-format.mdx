@@ -30,16 +30,20 @@ lake/
 ├── catalog/              Pondra's catalog: a SlateDB key-value store
 │   ├── manifest/         which files make up the store right now
 │   ├── wal/              recent catalog commits
-│   └── compacted/        the catalog's sorted tables
+│   ├── compacted/        the catalog's sorted tables
+│   └── snapshot/         the whole catalog at one commit, for a quick open
 ├── cluster/
 │   ├── term/             leader election: one small object per term
-│   └── alive/            "the leader of this term is still here"
+│   ├── alive/            "the leader of this term is still here"
+│   └── left/             "the leader of this term stopped cleanly"
 ├── inbox/                writes from machines that can't reach the leader
 ├── log/                  the log tail: bigger flushes, as Arrow IPC + ZSTD
 ├── files/                the lake's own files (PUT /files/<path>): notebooks, SQL, data, images
+├── ext/                  installed extensions, which every node loads
 └── data/<table>/         one folder per table
     ├── <uuid>.parquet    the table's rows
     ├── _manifests/       the file list, once a table has more than 128 files
+    ├── _deletes/         the deleted rows of its files, by position
     ├── _delta_log/       only if the table publishes Delta
     └── metadata/         only if the table publishes Iceberg
 ```
@@ -97,7 +101,7 @@ other tools get in by three more.
 |---|---|---|---|
 | **A node**: `pondra serve LAKE` (`--reader` to only read) | The catalog in memory, kept current by the leader's stream of commits. Hot objects on the local SSD | Every committed write, milliseconds after the acknowledgement | Yes. `--reader`: no |
 | **`pondra sql --dir … "…"`**, no node | Opens the catalog in the bucket, reads the log tail and the Parquet files | Every write already in the bucket (in the default `--ack durable`, every acknowledged write) | `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`: this machine does the work, the leader records it |
-| **Another engine**, through Delta or Iceberg | The table's `_delta_log/` or `metadata/`, or a node's Iceberg REST catalog | The table as of the last tiering round | Appends to an append table, through the REST catalog |
+| **Another engine**, through Delta or Iceberg | The table's `_delta_log/` or `metadata/`, or a node's Iceberg REST catalog | The table as of the last tiering round | Yes, through the REST catalog ([below](#read-it-with-other-engines)) |
 | **Kafka clients**, on a node's `--kafka` port | A topic per table | Every committed write | Yes |
 | **Arrow Flight and ADBC clients**, on `--flight` | Flight SQL, or a table's log as a stream | Every committed write | Yes |
 | **Plain Parquet readers** | `data/<table>/*.parquet` | Every file, including replaced ones in their grace period and, in a keyed table, old versions of a key | Never |
@@ -148,7 +152,7 @@ is recorded by the sales lake's leader.
 <figcaption>A row is readable from the first step. It reaches other engines at the second.</figcaption>
 </figure>
 
-1. **Acknowledged.** The row is in the log: in `log/<ms>-<uuid>.seg`, or inside the catalog commit for
+1. **Acknowledged.** The row is in the log: in `log/<uuid>-<ms>.seg`, or inside the catalog commit for
    a small write. With the default `--ack durable`, the acknowledgement comes once the commit is in
    the bucket, which is one object-store write. With `--ack replicated`, it comes once the leader and
    a follower hold the write, and the bucket gets it within about a second.
@@ -159,14 +163,14 @@ is recorded by the sales lake's leader.
    `add`. Iceberg writes a snapshot without the old files. The old files are deleted after
    `--retain-secs`.
 
-Other engines see a row from step 2. Measured with `--tier-secs 2` (the default is now 10):
+Other engines see a row from step 2. Measured with `--tier-secs 2` (the default is 10):
 
 - about a second after the acknowledgement on local disk (Delta and Iceberg readers at `--tier-secs 2`, 2026-10-11);
 - 3 to 4 seconds on a nearby R2 bucket, and 7 to 10 seconds on a far one, which is a few sequential
-  round trips to the bucket (measured earlier, in round 8).
+  round trips to the bucket (measured on an early version).
 
 <Aside type="caution">
-The default is now `--tier-secs 10`, to write fewer objects. Other engines can be up to that much
+The default is `--tier-secs 10`, to write fewer objects. Other engines can be up to that much
 further behind. Lower it (`--tier-secs 0.5`) for fresher Delta and Iceberg, at the cost of more
 object-store writes. Nodes and `pondra sql` are not affected: they read the log tail.
 </Aside>
@@ -190,8 +194,8 @@ Small writes don't make small objects, on disk or in a bucket.
 Every append-table file's column ranges are kept, so a query skips whole manifests, then whole files,
 before it opens a Parquet footer. The rest of the skipping is in the Parquet files:
 
-- `partition_by` (a column, or the year, month, day or hour of a timestamp) keeps one partition value
-  per file, so a filter on it skips the other partitions.
+- `partition_by` (a column, the year, month, day or hour of a timestamp, `bucket` or `truncate`, and several of
+  these at once) keeps one partition value per file, so a filter on it skips the other partitions.
 - `cluster_by` sorts each file by those columns. Measured with 8 million rows and 100,000 users on
   local disk: a query for one user ran 6.4 times faster, a range of users 11 times faster, and a full
   scan 0.6 times as fast (it got slower, because sorted columns compress worse).
@@ -255,16 +259,16 @@ SELECT count(*) FROM iceberg_scan('s3://my-bucket/lake/data/orders/metadata/v42.
 
 Rules for outside readers:
 
-- **Write through Pondra.** Pondra owns the folder. Write through a node or `pondra sql`, or append
-  through a node's Iceberg REST catalog (Spark, PyIceberg, Trino). Never commit to the `metadata/`
+- **Write through Pondra.** Pondra owns the folder. Write through a node or `pondra sql`, or through
+  a node's Iceberg REST catalog (Spark, PyIceberg, Trino). Never commit to the `metadata/`
   folder behind its back: the catalog is the truth, and a version it didn't write is overwritten by
   the next one.
 - **Latest, plus a little history.** 100 Delta versions and 100 Iceberg snapshots are listed. Files
   replaced by compaction are deleted after `--retain-secs`, so time travel further back than that
   fails.
-- **Types.** Numbers, strings, booleans, dates, timestamps, binary, decimals and vector columns
-  publish. `INT8` and `INT16` publish to Delta only. A table with a column type a format can't hold
-  isn't published in that format.
+- **Types.** Numbers, strings, booleans, dates, timestamps, binary, decimals, lists (vector columns too) and
+  structs publish. `TINYINT` and `SMALLINT` publish to Delta only, and `TIME`, `MAP` and integers with no sign to
+  neither. Asking to publish a table with a column type the format can't hold is refused, naming the column.
 - **Keyed tables** publish in two ways. A plain upsert table (no `order_by`, no merge columns) publishes
   every tiering round: its older versions and deletes become positions, so other engines see its rows as
   they are now. A keyed table with `order_by` or merge columns (`MERGE sum`, and a GROUP BY view's table) publishes
@@ -273,7 +277,7 @@ Rules for outside readers:
   compacts a published keyed table so other engines see it as it is now.
 - **Writes through the Iceberg REST catalog** are recorded as the engine wrote them: appends, deletes,
   overwrites and schema changes on append tables, and upserts and deletes on a plain keyed table. Equality
-  deletes and a snapshot that replaces files are refused by name, and so is any write to a keyed table
+  deletes on an append table and another engine's compaction are refused by name, and so is any write to a keyed table
   with `order_by` or merge columns. See
   [Other engines](/pondra/guides/other-engines/).
 

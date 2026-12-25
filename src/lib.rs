@@ -31,6 +31,7 @@ mod held_states;
 mod quantile_sketch;
 mod string_agg;
 mod ordered_aggs;
+mod own_order;
 mod distinct;
 pub mod casts;
 pub mod intervals;
@@ -69,6 +70,7 @@ use pondra_base::ext_spec;
 mod table_formats;
 use pondra_catalog::column_types;
 // How SQL reaches a column type whose storage isn't its text: the engine's planners over the catalog's `column_types`.
+mod collations; // (COLLATE: taken where it is the order text has, else noticed or refused)
 mod column_sql;
 use pondra_catalog::file_formats;
 pub use pondra_catalog::lake_files;
@@ -79,6 +81,7 @@ mod outer_rows;
 mod outer_totals; // (an outer query's total inside a subquery, refused by name: `planned_in` asks and checks)
 mod pushed;
 mod sifted;
+mod star_names; // (an item named as a column a `*` beside it gives)
 mod steady;
 mod explain;
 #[cfg(feature = "lake")] mod explain_view;
@@ -100,6 +103,7 @@ use pondra_base::dialect;
 use pondra_base::passes;
 mod past_names;
 mod change_feed;
+mod decimal_text; // (a column of DECIMALs written as text at once)
 mod diff;
 mod redirect;
 mod diff_steps;
@@ -117,6 +121,7 @@ mod duck_structs;
 mod duck_math;
 mod date_bins;
 mod quantiles;
+mod modes; // (mode(x): each value counted once for its group, in one table of all the groups')
 mod duck_aggs;
 mod duck_names;
 mod duck_scalars;
@@ -234,6 +239,7 @@ mod late_rows;
 mod eager;
 mod morsels;
 mod median;
+mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
 mod reuse;
 mod named_once;
 use pondra_catalog::bounds;

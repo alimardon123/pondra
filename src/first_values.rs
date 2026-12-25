@@ -19,9 +19,13 @@ use datafusion::prelude::SessionContext;
 use std::sync::Arc;
 
 /// DataFusion's two under their names, their groups held here where they can be.
-pub(crate) fn register(ctx: &SessionContext) { [first_value_udaf(), last_value_udaf()].into_iter().for_each(|f| ctx.register_udaf(over(&f))) }
+pub(crate) fn register(ctx: &SessionContext) { [first(), last()].into_iter().for_each(|f| ctx.register_udaf(f)) }
 
 fn over(f: &AggregateUDF) -> AggregateUDF { AggregateUDF::from(Ordered(f.clone())) }
+
+pub(crate) fn first() -> AggregateUDF { over(&first_value_udaf()) }
+
+pub(crate) fn last() -> AggregateUDF { over(&last_value_udaf()) }
 
 /// `first_value` or `last_value`.
 #[derive(Debug, PartialEq, Eq, Hash)]

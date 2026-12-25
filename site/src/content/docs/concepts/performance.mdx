@@ -1,365 +1,219 @@
 ---
 title: Performance
-description: What Pondra measured against Spark, Flink, DuckDB and others, on what machine, and how to measure it yourself.
+description: What Pondra measured against DuckDB, Spark, Flink, Feldera, Fluss and others, when and on what machine, and how to measure it yourself.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-Every number on this page comes from Pondra's own status report and comparison notes, with what was
-measured and on what machine. Read them as ratios and shapes: your hardware will give other times.
-Where another engine is ahead, the page says so.
+Each number here says when it was measured and on what machine. Read them as ratios and shapes: your
+hardware will give other times. Where another engine is ahead, the page says so.
 
 ## How the numbers were taken
 
-- **The machine:** one 2-vCPU virtual machine with 7 GB of memory (8 GB for the single-node TPC-H runs),
-  on local disk, except the latest single-machine numbers (rounds 32 and 35), which ran on 4 cores with 15 GB.
-  Where a number says R2, it used a real Cloudflare R2 bucket. Every engine ran alone. Each section
-  says which round measured it; Pondra has changed since the older ones.
-- **The engines:** Pondra, built on Apache DataFusion 55; Spark 4.2.0 (PySpark,
-  `local[*]`); Flink 2.3.0 (PyFlink, a local MiniCluster, parallelism 2); DuckDB 2.0.0 and Polars 2.0.0
-  (round 35), DuckDB 1.5.5 and Polars 1.44.2 (earlier rounds); Daft; and Bodo. Each single-node engine ran its own published TPC-H code.
-- **Same data, same answers:** every engine read the same data with the same SQL, and the answers were
-  checked against DuckDB's, or by row counts where noted.
-- **Not run here:** Fluss and Databricks' Lakehouse//RT can't run on this machine. They are compared
-  with their published numbers.
+- **The machine:** one virtual machine with 4 cores and 15 GB of memory, on local disk, unless a
+  section says otherwise. Every engine ran alone.
+- **Same data, same answers:** every engine read the same data with the same SQL. Pondra's answers were
+  checked against DuckDB's; where another check was used, the text says so.
+- **The dates matter.** Measurements dated 12-24 are 0.90.0's own. Older ones are of an earlier
+  version, and say so by their date (all dates are in 2026).
+- **The raw results** are in the repository's [`logs/`](https://github.com/alimardon123/pondra/tree/main/logs) folder.
 
 ## SQL on one machine
 
-### Latest: TPC-H and ClickBench against DuckDB 2.0.0 and Polars 2.0
+**TPC-H, scale factor 1:** all 22 queries, each query's best of three runs, summed, in seconds.
 
-Measured on 2026-10-31 (round 35) on the same 4-core machine with 15 GB of memory as round 32 below,
-against DuckDB 2.0.0's final release and Polars 2.0.0. Each query's best of three runs, summed, with
-`tools/bench/singlenode.py`; every answer was checked against DuckDB's
-([`logs/round35/`](https://github.com/alimardon123/pondra/tree/main/logs/round35)). The 0.90.0
-release measures them again.
+| | From Parquet files | From memory | Measured |
+|---|---|---|---|
+| **Pondra 0.90.0** | 2.48 | **0.75** | 12-24 |
+| DuckDB 2.0.1 | **1.72** | 0.89, its own tables | 12-24 |
+| Polars 2.0.0, streaming engine | 1.56 | | 10-31 |
+| Polars 2.0.0, in-memory engine | 2.06 | | 10-31 |
 
-**TPC-H, scale factor 1** (all 22 queries):
+From memory, Pondra is ahead of DuckDB. From files, DuckDB is ahead. "From memory" means that Pondra
+had the columns decoded in memory, and that DuckDB had loaded its own tables.
 
-| | From files (Parquet) | From memory |
+**Inside a Python program**, over the same data (12-24):
+
+| | Pondra | DuckDB 2.0.1 |
 |---|---|---|
-| **Pondra** | 2.04 s | 0.99 s, hot columns |
-| DuckDB 2.0.0 | **1.55 s** | **0.81 s**, its own tables |
-| Polars 2.0.0, streaming engine | 1.56 s | |
-| Polars 2.0.0, in-memory engine | 2.06 s | |
+| The 22 queries, warm | **0.76 s** | 0.87 s |
+| The 22 queries, the first time | 2.08 s | **0.92 s** |
+| Loading the tables | 2.65 s | **0.90 s** |
+| First answer, from opening the library | **0.12 s** | 0.22 s |
+| Memory after the queries | **1,405 MB** | 1,455 MB |
 
-**ClickBench, the first 10 million rows of `hits`** (all 43 queries):
+**TPC-H, scale factor 10**, on one GitHub runner with 4 cores (October), against DuckDB 1.5: from memory
+12.95 s against 15.28 s, from files 19.50 s against 23.70 s.
 
-| | From files (Parquet) | From memory |
+**ClickBench, the first 10 million rows of `hits`:** all 43 queries (10-31).
+
+| | From Parquet files | From memory |
 |---|---|---|
-| **Pondra** | 11.03 s | 7.79 s, hot columns |
+| Pondra | 11.03 s | 7.79 s |
 | DuckDB 2.0.0 | **9.96 s** | **6.50 s**, its own tables |
 
-DuckDB's final 2.0.0 is faster than its preview was (TPC-H from files 1.55 s, where the preview took
-1.98 s), and Pondra is behind it on both: on TPC-H by 22% from memory and 32% from files, on ClickBench
-by 20% and 11%. Pondra is still ahead where the work is in the expressions: ClickBench's regular
-expression (q29) takes 1.56 s against DuckDB's 3.05 s. With the hot columns allowed half of the
-machine's memory, the default since 11-01, ClickBench from memory took 6.99 s
-([`logs/round36/`](https://github.com/alimardon123/pondra/tree/main/logs/round36)). Since round 35, a
-join's keys cut the rows its probe side groups (TPC-H q20 71 ms to 37 ms), an OR of ranges of one
-column is one range (q19 106 ms to 91 ms), and a partial `GROUP BY` hands its rows on sooner
-(ClickBench from memory 0.93 of the time; on one node, a spread query's nodes group first as before), each measured against the build before it on the same
-machine.
+With half of the machine's memory for the columns, which is the default, Pondra took 6.99 s from
+memory (11-01). Pondra is ahead on the query that is mostly a regular expression (q29: 1.56 s against
+3.05 s) and behind on most of the others.
 
-### Round 32: TPC-H, ClickBench and TPC-DS against DuckDB 1.5 and 2.0's preview
+**TPC-DS, scale factor 1:** all 99 answers are right. 98 are DuckDB's own. In q78 a ratio of exactly
+0.575 is rounded to 0.58, as Postgres rounds it, where DuckDB gives 0.57.
 
-Measured on 2026-10-02 (round 32) on a 4-core machine with 15 GB of memory, so these times don't
-compare with the 2-vCPU tables further down. Best of three runs, with
-`tools/bench/singlenode.py` (`--suite clickbench` for ClickBench). Every answer was checked against
-DuckDB's. DuckDB 2.0 is a preview build (`2.0.0.dev2609250715`); its stable release is 1.5.
-Pondra's rows were measured again after round 32's last changes, that evening; DuckDB 1.5.5 over
-Parquet, run beside them again, took 2.05 s on TPC-H and 11.10 s on ClickBench.
+### Against Spark
 
-**TPC-H, scale factor 1** (all 22 queries):
+TPC-H at scale factor 1 on a machine with 2 cores, best of two runs (10-01): all 22 queries took 4.5 s on
+Pondra and 56.1 s on Spark 4.2 (`local[*]`), each query 5 to 19 times faster. Pondra's queries went over
+HTTP. It loaded the files into its lake first, which took 16 s; Spark read the Parquet files.
 
-| | From files (Parquet) | From memory |
-|---|---|---|
-| **Pondra** | 2.16 s | 1.24 s, hot columns |
-| DuckDB 1.5.5 | 2.19 s | **1.05 s**, its own tables |
-| DuckDB 2.0, preview | 1.98 s | **0.92 s**, its own tables |
-| Polars 1.44.2 | 1.92 s | |
+### From a bucket, with nothing cached
 
-**ClickBench, the first 10 million rows of `hits`** (all 43 queries):
+TPC-H at scale factor 1 on Cloudflare R2, each engine started fresh (11-02):
 
-| | From files (Parquet) | From memory |
-|---|---|---|
-| **Pondra** | **10.47 s** | 6.58 s, hot columns |
-| DuckDB 1.5.5 | 11.11 s | 7.18 s, its own tables |
-| DuckDB 2.0, preview | 10.89 s | **6.22 s**, its own tables |
-
-All 43 answers are right: `tools/bench/singlenode.py` holds each against DuckDB's and proves every
-difference (`tools/answers.py`). 35 are the same. Seven are ties that a `LIMIT` cuts through: each row is
-a row of the whole answer, given once, with the sort key DuckDB has at its place. DuckDB's own tables
-differ from its files on six of them. One, q29, is Postgres's answer: its pattern's `.` takes a line's end
-too, which 266 of the rows hold, and DuckDB's stops there.
-
-Reading Parquet, Pondra is level with DuckDB 1.5 on TPC-H and ahead of both DuckDBs on ClickBench.
-With the data in memory, Pondra is ahead of DuckDB 1.5's own format on ClickBench and behind it by
-about 15% on TPC-H; 2.0's preview is ahead on both. Pondra wins where the work is in the
-expressions: ClickBench's regular expression (q29) takes 1.54 s against DuckDB's 3.02 s. Round 32
-closed most of the gap where a filter keeps a few rows of many columns: `SELECT *` of a top-N (q24)
-took 1.27 s from memory and 2.26 s from files, and now 0.42 s and 0.82 s, since a scan of many
-columns under a sort with a `LIMIT` reads the other columns only for the rows its filters keep
-(DuckDB's own tables: 0.11 s). Keeping the in-memory columns in allocations of their own lets about
-half as much again of a table stay in memory within the same limit.
-
-**TPC-DS, scale factor 1:** all 99 answers are right (`tools/tpcds_check.py`): 98 are DuckDB's, and in
-q78 a ratio of exactly 0.575 is rounded to 0.58, as Postgres rounds it, where DuckDB's `DOUBLE` gives 0.57. From
-memory, one run each, they take 12.1 s against DuckDB 1.5's 8.0 s on its own tables.
-
-### TPC-H against DuckDB, Polars, Daft and Bodo (round 12)
-
-All 22 queries at scale factor 1 (SF1: 6 million lineitem rows) and scale factor 10 (SF10: 60 million),
-on one 2-vCPU, 8 GB machine. Best of three runs. Pondra read its own lake, loaded with one `INSERT` per
-table. The others read the same Parquet files.
-
-**From files, every query** (nothing loaded into memory first):
-
-| | SF1 | SF10 |
-|---|---|---|
-| **Pondra** (`PONDRA_HOT_GB=0`) | **3.19 s** | **38.0 s** |
-| DuckDB 1.5.5 | 3.36 s | 39.8 s |
-| Polars 1.44.2, in-memory engine | 3.78 s | query 9 ran out of memory |
-| Polars, streaming engine | 3.18 s | 42.8 s |
-| Daft | 6.11 s | 89.0 s |
-
-Bodo was run too. Eight of its 21 answers differed from DuckDB's and one query crashed, so its times
-aren't a comparison.
-
-**From memory** (the load is not in the times):
-
-| | SF1 | SF10 |
-|---|---|---|
-| **Pondra**, with hot columns kept decoded (1.5 GB) | 1.96 s | 35.9 s |
-| DuckDB, its own tables | **1.80 s** | needs about 7 GB of temporary space beyond this machine's memory: no room |
-
-Reading Parquet, Pondra was the fastest of the five at SF10, and level with Polars' streaming engine at
-SF1 (3.19 s against 3.18 s is a tie, not a lead). It is the only one that also ingests, serves and
-scales out. DuckDB stays about 9% ahead when both hold the data in memory at SF1. At SF10 DuckDB
-couldn't hold it here at all, while Pondra's cache takes what fits and gives it back when queries need
-the memory.
-
-A later recheck (round 25, SF1, 2 vCPUs) kept the same standing:
-
-| Engine | Time for all 22 queries |
+| | All 22 queries |
 |---|---|
-| Pondra | 2.11 s |
-| DuckDB over the same Parquet | 3.45 s |
-| **DuckDB in its own format** | **1.65 s** |
-| Polars | 3.80 s |
-| Daft | 6.98 s |
+| **Pondra**, tables in its lake | **4.3 s** |
+| Pondra, over Parquet files | 14.1 s |
+| DuckDB 2.0.0, over the same Parquet files | 15.4 s |
 
-DuckDB in its own format is still ahead of Pondra. Pondra's ratio to DuckDB over the same Parquet was
-0.61, against 0.60 the round before.
-
-### TPC-H against Spark
-
-The 22 queries at SF1 on the same Parquet files, best of two runs (run again on 2026-10-01, round 30,
-with `tools/bench/tpch.py`). Pondra's runs went over HTTP and returned JSON, and each run was a new
-query, so the result cache never answered. All three engines returned the same row counts for every
-query.
-
-| | Pondra | Spark 4.2 (`local[*]`) | DuckDB 1.5.5 |
-|---|---|---|---|
-| All 22 queries | **4.5 s** | 56.1 s | **3.5 s** |
-| Fastest and slowest query | 0.06 and 0.42 s | 0.69 and 5.6 s | 0.03 and 0.40 s |
-| Per query against Spark | 5 to 19 times faster (median 13.6) | 1 | |
-
-That is about 12 times faster than Spark on this machine (round 7 measured 5.9 s against 58.5 to
-65.2 s). Pondra loaded the files into its lake first (16 s); DuckDB read the Parquet files as they
-are. The gates' own TPC-H run puts Pondra level with DuckDB on files (3.31 s against 3.42 s) and
-behind DuckDB's own tables from memory (2.11 s against 1.68 s). Flink couldn't take part: PyFlink
-has no Parquet reader in this setup.
-
-### Batch: 20 million rows, write then six queries
-
-Seconds, first run of Pondra, uncached.
-
-| | Pondra | Spark | Flink ¹ |
-|---|---|---|---|
-| Generate and write 20 M rows | **3.3** (Parquet, ZSTD) | 7.3 | 10.5 |
-| Q1: `count`, `sum`, `avg` | **0.05** | 0.70 | 5.2 |
-| Q2: filter, group by 1,000 | **0.14** | 0.93 | 6.5 |
-| Q3: group by 1 M users, top 10 | **0.59** | 2.20 | 8.9 |
-| Q4: `count(DISTINCT user)` | **0.51** | 1.75 | 7.5 |
-| Q5: join with a dimension | **0.26** | 2.30 | 9.4 |
-| Q6: time buckets | **0.25** | 0.52 | 4.7 |
-| Peak memory | **293 MB** | 1.5 GB | 3.1 GB |
-
-¹ Flink wrote and read CSV, because no Parquet format jar was available, so its batch numbers are
-pessimistic.
-
-Asked a second time, each of these queries returns in about 1 ms from the result cache, until the table
-changes.
+Over plain Parquet files, DuckDB was faster on 5 of the 22.
 
 ## Streaming
 
-10 million events, on the same machine.
+**Nexmark** is a benchmark of streaming queries over an auction site's events. Pondra keeps 20 of its 23
+queries as materialized views, all at once (`nexmark.py` says why three are left out). The events come in
+over HTTP and are committed to the lake as they come.
 
-| Workload | Pondra | Spark Structured Streaming | Flink |
-|---|---|---|---|
-| Keyed running aggregation (100,000 keys) | 4.2 s end to end (2.4 M/s): over HTTP, stored durably, aggregated by a view, queryable | **3.9 s**, from an in-memory backlog, `noop` sink | 13.3 s (0.75 M/s), in-memory source, `blackhole` sink |
-| Stateless ETL (project and filter) | 4.1 s end to end (2.4 M/s), output durable | 5.2 s, `noop` sink | **4.0 s**, `blackhole` sink |
+| Events | Pondra | Another engine |
+|---|---|---|
+| 10 million | **80 s**, on 4 cores (10-11) | Flink 2.3: 685 s, on the same machine, state in RocksDB |
+| 100 million | **485 s**, 8.1 GB of memory at most, on 4 cores (12-24) | Feldera 0.392: 2,270 s and 9.7 GB, on another machine with 8 cores |
 
-Spark and Flink generated their input in memory and threw their output away. Pondra took its input over
-HTTP and committed the results durably, so this comparison is tilted against Pondra. Spark was still
-faster on the keyed aggregation, and Flink on stateless ETL.
+Flink and Feldera made the events in their own process, so they had no ingest to do. With its state on
+a 10 GB heap, Flink failed after 18 minutes. When each query runs alone, Flink was faster on 10 of the
+20 (10-11).
 
-More streaming numbers:
+**A join of six tables, kept current** (TPC-H's Q5 as a materialized view), while 100 GB load in ten
+batches, on one machine with 8 cores:
 
-- **Sustained:** 60 seconds, durable, 8 producers, one node: 2.7 million events a second, and an event
-  was visible in the aggregate 0.23 s after its acknowledgement (median). Spark and Flink need Kafka or
-  Fluss and checkpoints to do this, so they weren't run on it.
-- **A 3-node cluster,** producers writing to the followers: 4.3 to 4.6 million events a second, durable
-  and exactly-once. The leader used 26 to 28% of the CPU.
-- **Nexmark** (20 of the 23 queries in Flink's suite, over 10 million events, measured on 2026-10-11
-  on the 4-core machine; `nexmark.py` says why three are left out): with every query a view at
-  once, Pondra's last answer came 80 s after the first event (the median of three runs), every
-  answer equal to DuckDB's. It took the events over HTTP and committed them to the lake as they
-  came (53 s of the 80). Flink 2.3, generating the events in its own process into blackhole sinks,
-  took 685 s for the 20 at once with RocksDB state, and failed after 18 minutes with its state on a
-  10 GB heap. Each query alone, Pondra was faster than Flink's better run on 10 of the 20; the
-  slowest of Pondra's is q18 (each bidder's latest bid on an auction), 42.6 s against Flink's 31.7.
-- **A flow** (views following views, [Flows](/pondra/guides/flows/)): 4 producers, 1,000-row
-  batches over HTTP: no view 183,000 rows a second; a filter with two expectations 156,000; then an
-  aggregate of it 135,000; then a rollup of that 131,000. At every acknowledgement each stage already
-  has the rows: a flow is one commit.
+| | Pondra | Feldera 0.392 |
+|---|---|---|
+| A batch of 77 million rows, the view current at its end | **58 s** | 379 s |
+| CPU time for a batch | **194 s** | 824 s |
+| Memory at most | **5.9 GB** | 8.3 GB |
+| The same rows with no view | **54 s**, 0.9 GB | 361 s, 1.1 GB |
+| A change of 77,000 rows after the load | **0.28 s**, 2.7 GB | 0.44 s, 6.7 GB |
 
-Flink has timers, CEP, Top-N and very large keyed state that Pondra doesn't. See
+**Patterns in rows** (`MATCH_RECOGNIZE`, 10 million rows, 1,000 tickers): 19.8 s as a query and 25.8 s
+as a view, with 1.8 GB of memory at most. Flink 2.3's CEP library found the same matches in 49.2 s with
+3.7 GB.
+
+Flink has timers and Top-N by event time, which Pondra doesn't have. See
 [Pondra compared](/pondra/concepts/compared/).
 
 ## Ingest and serving
 
-| Path | Measured |
+**Against Apache Fluss 1.0**, each on one machine through its own Python client (October):
+
+| | Pondra | Fluss 1.0 |
+|---|---|---|
+| Append | 4.6 million rows a second | 4.7 million |
+| Upsert by key | **11 million rows a second** | 0.30 million |
+| Look a key up (median) | **0.28 ms** | 102 ms |
+| Write one row (median) | 1.6 ms | **1.0 ms** |
+| A row seen after its write (median) | **2.4 ms** | 5.4 ms |
+| Memory at the end of the run | 2.0 GB | **1.0 GB** |
+| Memory 15 s later | **0.46 GB** | 1.05 GB |
+
+**Through the Kafka port**, four producers, every event exactly once (10-02): 994,000 events a second on
+one node (acknowledged in 3 ms, median), and 1,030,000 on three. Apache Kafka 4.3 took 1,140,000 from the same
+producers (1 ms).
+
+**Reads for an application:**
+
+| | Measured |
 |---|---|
-| Arrow Flight in, exactly-once | 15.7 million rows a second on one node |
-| Arrow Flight out | 9.1 million rows a second on one node |
-| Kafka protocol, 3 nodes, 4 librdkafka producers, one 2-vCPU machine | 776,000 events a second durable, 796,000 replicated, every event exactly once |
-| Kafka protocol, 4 librdkafka producers, the 4-core machine (2026-10-02) | one node 994,000 events a second (acknowledged in 3 ms median, 4 ms p99), three nodes 1,030,000; Apache Kafka 4.3.1 with the same producers 1,140,000 (1 ms median, 4 ms p99); every event exactly once in both |
-| Durable ingest through one node, no view | 5.5 million events a second, at 1.3 GB |
+| A key lookup over HTTP | 0.10 ms |
+| A key lookup over the Postgres port | 0.31 ms (Postgres itself: 0.08 ms) |
+| Lookups a second, 8 clients | 38,900, and 27,600 while rows are written every few milliseconds (10-02) |
+| A dashboard's TPC-H queries, repeating, 100 clients | 11,775 a second over HTTP, 99 in 100 within 100 ms; 7,983 over the Postgres port |
 
-Key lookups and dashboard queries, with 2 million keys (500,000 on R2), the load generator on the same
-2-vCPU machine:
-
-| | Local disk, leader | Local disk, read-only node | Real R2, read-only node |
-|---|---|---|---|
-| `/lookup`, 1 client | 0.22 ms median | 0.14 ms | 0.14 ms |
-| `/lookup`, 32 to 64 clients | 20,000 a second (p99 7.4 ms) | 35,600 a second (p99 6.4 ms) | 31,800 a second (p99 4.0 ms) |
-| SQL point query, 64 clients | 15,800 a second | 21,100 a second | 18,400 a second (32 clients) |
-| Dashboard aggregate, a new query each time | 6 to 42 ms | 43 ms | 17 ms |
-| The same dashboard, 32 clients | 23,300 a second (p99 5 ms) | 21,300 a second | 19,500 a second |
-| The same, while writes land every few ms (exact) | 230 a second | 842 a second | 12,400 a second |
-| The same, with `stale_ms=1000` | 10,900 a second | 12,400 a second | 17,100 a second |
-
-Measured again on 2026-10-02 on the 4-core machine (the leader, 8 clients): `/lookup` 38,900 a second
-(0.18 ms median), and 27,600 a second (0.22 ms) while a writer upserts 200 rows every few
-milliseconds, where it had been 1,700 (4.6 ms): a table's log tail is now indexed by key, so a
-lookup no longer reads every segment since the last tiering round. SQL point queries 13,100 a
-second. The same dashboard while writes land: 175 a second, 17,400 with `stale_ms=1000`.
-
-Databricks' Lakehouse//RT publishes "as low as 10 ms on smaller datasets" and "sub-100 millisecond
-latency at 12,000 queries per second on standard analytical benchmarks", read-only, in beta. Pondra is
-ahead on point reads, repeated dashboards and freshness: it serves rows milliseconds old, and it takes
-the writes itself. Lakehouse//RT is ahead on new, heavy analytical queries at high concurrency, which it
-claims to do on a cluster in under 100 ms. Pondra runs a new TPC-H query in 60 to 600 ms on two cores.
+The Postgres port ran pgbench's own script with four clients at 197 transactions a second, with none retried.
 
 ## Small on disk and in memory
 
-Measured on 2026-10-02 (`tools/bench/footprint.py`, two runs, on the 4-core machine): each engine
-started, its first answer, its resident memory two seconds later, and after one query over a million
-generated rows.
+Each engine started, its first answer, its memory at rest, and its memory after one query over a
+million generated rows (`tools/bench/footprint.py`, 4 cores).
 
-| | Pondra (a server) | DuckDB (in Python) | Polars (in Python) | Spark 4.2 (`local[2]`) | Flink 2.3 (MiniCluster) |
+| | Pondra (a server) | DuckDB 2.0.1 (in Python) | Polars (in Python) | Spark 4.2 | Flink 2.3 |
 |---|---|---|---|---|---|
-| What you install | one binary, 118 MB on Linux (every door, TLS, the console) | 59 MB | 181 MB | 464 MB, and a JVM | 351 MB, and a JVM |
-| Start to first answer | 0.12 to 0.14 s | **0.08 s** | 0.12 s | 6.8 to 6.9 s | 6.1 to 6.4 s |
-| Idle memory | 104 to 109 MB: about 56 MB its own, 51 MB its binary's code mapped from disk | 50 MB, Python's included | 43 MB | 538 to 549 MB | 585 to 594 MB |
-| After the query | 106 to 109 MB | 51 MB | 61 MB | 567 to 573 MB | 744 to 746 MB |
+| Measured | 12-24 | 12-24 | 10-02 | 10-02 | 10-02 |
+| What you install | one program, 135 MB on Linux, a 57.5 MB download | 66 MB | 181 MB | 464 MB, and a JVM | 351 MB, and a JVM |
+| Start to first answer | **0.03 s** (0.09 s the first time) | 0.1 s | 0.12 s | 6.8 s | 6.1 s |
+| Memory at rest | 44 MB | 62 MB, Python's included | **43 MB** | 538 MB | 585 MB |
+| After the query | **52 MB** | 64 MB | 61 MB | 567 MB | 744 MB |
 
-The table was measured with mimalloc as the allocator. Since 0.90 a node on Linux uses jemalloc (the
-packages' `pondra` and `connect()` in your process too),
-which gives back memory that has been free for ten seconds; side by side it idles about 25 MB lower,
-and under a steady stream of writes its memory levels off where mimalloc's kept growing. macOS and
-Windows keep mimalloc.
+The program holds the server, every protocol, the console and TLS.
 
-DuckDB and Polars run inside your process and are the smaller ones; Pondra is a server (with a log,
-a catalog, a lake and eight doors), and starts as fast as they do. The JVM engines take seconds to
-start and half a gigabyte to idle. In the batch and streaming runs above Pondra peaked at 293 to
-609 MB (1.3 GB at 2.7 M events a second sustained), Spark at 0.7 to 1.5 GB, Flink at 1.2 to 3.1 GB.
+Queries and caches share one budget, `--memory-gb` (unset: 72% of the machine's memory). The caches give
+way to queries, and sorts, aggregations and joins that need more spill to disk.
 
-Memory under saturation is bounded by how many rows may wait in the log for tiering (`--backlog`,
-10 million rows by default). One node, 8 producers, 60 seconds, a 100,000-key aggregating view:
+What waits in the log for its files is bounded by `--backlog` (10 million rows by default). Lower it for
+less memory and fresher views under a flood of writes; raise it to absorb longer bursts. A small write
+waits only once a quarter more rows are there, so it goes on right after a big load. This is the shape, measured
+on an early version (2 cores, one node, 8 producers, 60 seconds, a view over 100,000 keys):
 
-| `--backlog` | Throughput | Acknowledged to visible in the view (median / p99) | Peak memory |
+| `--backlog` | Events a second | Acknowledged to visible in the view (median) | Peak memory |
 |---|---|---|---|
-| 10 M (default) | 2.84 M events a second | 205 ms / 730 ms | 1.8 GB |
-| 2 M | 784,000 events a second | 49 ms / 234 ms | 1.4 GB |
-| 500,000 | 33,000 events a second | 18 ms / 36 ms | 0.35 GB |
-
-Lower it for less memory and lower latency. Raise it to absorb longer bursts. A write of a hundredth of it or
-fewer rows waits only once a quarter more rows are there, so small writes go on right after a big load. Queries and the caches have
-one budget, `--memory-gb` (unset: 72% of the machine's memory, the caches giving way to queries), and sorts, aggregations and joins
-that need more than the caches can give back spill to disk.
+| 10 million (default) | 2.84 million | 205 ms | 1.8 GB |
+| 2 million | 784,000 | 49 ms | 1.4 GB |
+| 500,000 | 33,000 | 18 ms | 0.35 GB |
 
 ## More than one machine
 
+**Three machines in one data centre:** Google Cloud, one zone, each machine with 2 vCPUs (one physical core) and
+16 GB, the lake in a Google Cloud Storage bucket, scale factor 10. Every query was spread over the nodes, and
+every answer was the same as one node's (12-19).
+
+| | One node | Three nodes | |
+|---|---|---|---|
+| TPC-H, 22 queries | 64.0 s | **28.0 s** | 2.3 times faster |
+| TPC-DS, 99 queries | 276.0 s | **98.1 s** | 2.8 times faster |
+
+**Against other clusters on machines of the same kind** (12-01, an earlier version, three nodes each):
+
+| | Pondra | The other |
+|---|---|---|
+| TPC-H, scale factor 10, tables cached | **42.6 s** | Spark 4.0: 366.5 s |
+| The 14 TPC-H queries ClickHouse's three shards answered | **24.3 s** | ClickHouse: 354.5 s |
+| Nexmark's 20 queries, 10 million events | **232.9 s** | Flink 2.3: 1,501.6 s |
+| Appends | 459,000 rows a second | Fluss 1.0: **3.11 million** |
+| Key lookups | **1,832 a second** | Fluss 1.0: 594 |
+
+Two things did not go well there. Fluss took appends almost seven times faster. And Nexmark on
+three Pondra nodes was no faster than on one (225.6 s).
+
 <Aside type="caution">
-This is the part with the least evidence. Pondra has been tested as several processes on one machine,
-and on three and six GitHub-hosted machines joined over the public internet. Nothing has run on a
-cluster in one data centre yet.
+Nothing bigger than three machines in one data centre has been measured, and no more than 10 GB of TPC-H's
+data on a cluster. Spark and Flink are proven on thousands of machines.
 </Aside>
 
-- **On one machine, simulated R2:** where I/O latency dominates, 3 nodes ran 8 of 9 queries 1.2 to 4.3
-  times faster than one.
-- **Three GitHub runners over the public internet** (TPC-H SF10, links of 17 to 54 ms and 51 to 150
-  MB/s): every answer equal to one node's, but a cluster that spread every query took 46.6 s against 23.1
-  s for one node, because the shuffles cost about 15 ms per MB moved.
-- **Since then, a query spreads only when it pays.** It compares what its plan would move, at the
-  measured speed of the slowest link, with the time it would save. On the next runs:
-
-  | | One node | As the cluster decides | Spread anyway |
-  |---|---|---|---|
-  | Round 19's run | 15.7 s | 18.0 s (5 queries spread) | 39.5 s |
-  | Round 21's run | 21.7 s | 21.5 s (3 queries spread, 9 MB moved) | 38.9 s |
-  | 0.24.0, 3 nodes | 23.8 s | 24.1 s (7 queries spread) | 49.5 s |
-  | 0.24.0, 6 nodes | 24.9 s | 22.4 s (6 queries spread) | 29.0 s |
-  | 0.27.0, 3 nodes | 25.1 s | 23.9 s (4 queries spread) | 40.0 s |
-  | 0.27.0, 6 nodes | 22.7 s | 21.1 s (2 queries spread) | 33.0 s |
-  | 0.30, 3 nodes | 23.8 s | 22.4 s | 34.5 s |
-  | 0.30, 6 nodes | 26.2 s | 24.2 s | 33.3 s |
-
-  The 0.30 runs (the owner's runs #15 and #16, TPC-H SF10 on GitHub's runners over Tailscale) gave
-  the same answers as one node. The cluster was 6% faster with three nodes and 8% faster with six.
-  Spreading every query was slower. Their numbers are in [the status notes](https://github.com/alimardon123/pondra/blob/main/docs/prototype-status.md).
-
-- **Six nodes, on 0.24.0** (GitHub runners with 4 vCPUs each, links of 32 to 54 ms and 52 to 89 MB/s): the
-  cluster ran TPC-H 10% faster than one node, with every answer the same. The queries it spread got
-  faster: q21 took 1.30 s instead of 2.95 s, q19 0.65 s instead of 1.00 s, and q6 0.26 s instead of
-  0.57 s. Spreading every query was slower overall (29.0 s), because the slow links make the small
-  queries pay more than they gain.
-- **What the cluster missed:** spread anyway, q1 took 1.04 s instead of 2.69 s, q3 0.47 s instead of
-  0.90 s, and q12 0.36 s instead of 0.87 s, but the cluster kept them on one node. It had estimated the
-  rows their aggregations move by the rows they read, not by the few groups they send. 0.26 estimates
-  them by their groups, and the next run will show it.
-
-  A cluster on the public internet is a hard case for spreading: its links take 30 to 50 ms and carry
-  under 100 MB/s, where a data centre's take under a millisecond and carry 1 GB/s or more.
+**Far-apart machines gain little.** On three GitHub runners that reach each other over the internet, TPC-H at scale
+factor 10 took 12.0 s against one node's 14.0 s (11-30). By itself, a query spreads only when that pays:
+Pondra compares what its plan would move, at the measured speed of the slowest link, with the time it
+would save.
 
 ## Other numbers
+
+These are from earlier versions, for their shape.
 
 - **`cluster_by`:** with 8 million rows and 100,000 users on local disk, a query for one user ran 6.4
   times faster and a range 11 times faster. A full scan ran at 0.6 times the speed.
 - **Two `cluster_by` columns** (Hilbert order), 4 million rows from Parquet: a filter on the second
   column took 11.4 ms, against 21.9 ms unclustered and 23.3 ms sorted by the first column alone.
-- **A table of a million files** commits an entry of about 20 KB. A query over today skips 1,000,006 of
-  them in 12.9 ms.
-- **Tiering 8 million rows** takes 1.10 to 1.16 s. A bulk `INSERT` of 6 million rows from `pondra sql`
-  takes 1.3 s.
-- **A frame is one SQL statement:** over 10 million rows, 0.063 s against 0.065 s for the same SQL
-  written by hand.
+- **A table of a million files:** a query over today skips 1,000,006 of them in 12.9 ms.
+- **100,000 tables in one lake** (12-20): a `SELECT` takes 4.8 ms at the median and a key lookup 0.13 ms.
 - **Python functions,** over 1 million rows: 15 million rows a second vectorized and 6.6 million rows a
   second per row. A warm `CALL` of a Python procedure takes 2.4 ms over HTTP.
-- **SQL conformance:** 16,646 of 24,783 records (67.2%) of DataFusion's own sqllogictest pass through
-  Pondra on one node.
 
 ## Measure it yourself
 
@@ -431,7 +285,7 @@ The repository has the benchmarks behind this page. Each prints its own numbers:
 
 ```bash norun
 python3 tools/bench/tpch.py --data sf1        # TPC-H on Pondra, DuckDB and Spark
-python3 tools/bench/singlenode.py             # TPC-H against DuckDB, Polars, Daft and Bodo
+python3 tools/bench/singlenode.py             # TPC-H and ClickBench against DuckDB and Polars
 ENGINES=pondra,spark,flink python3 tools/bench/run.py batch 20000000   # batch, streaming and ETL
 python3 tools/bench/nexmark.py                # Nexmark's 20 queries, Pondra and Flink
 python3 tools/serve_bench.py --keys 2000000   # point lookups and dashboards: p50, p99, QPS
@@ -442,5 +296,5 @@ python3 tools/cloud/bench.py --nodes …        # a cluster on several machines
 
 They live in [`tools/`](https://github.com/alimardon123/pondra/tree/main/tools) in the repository.
 [Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/) has the write and freshness
-numbers, and [the status report](https://github.com/alimardon123/pondra/blob/main/docs/prototype-status.md)
-has every round's measurements.
+numbers, and [the scorecard](https://github.com/alimardon123/pondra/blob/main/docs/roadmap.md) says what is
+proven against each engine and what isn't yet.

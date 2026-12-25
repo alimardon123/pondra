@@ -1003,8 +1003,25 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// The civil date of a day count since 1970-01-01, as (year, month, day).
+/// The civil date of a day count since 1970-01-01, as (year, month, day). By multiplications alone for the days a u32 counts
+/// (Neri and Schneider, "Euclidean affine functions and their application to calendar algorithms", 2023): a year begins in March
+/// there, so that a leap day is its last.
 pub(crate) fn civil(days: i64) -> (i64, i64, i64) {
+    /// 82 eras of 400 years, so that a day long before 1970 counts from 0 too.
+    const ERAS: i64 = 82;
+    let Some(n) = days.checked_add(719_468 + ERAS * 146_097).and_then(|n| u32::try_from(n).ok()).filter(|n| *n < 1 << 30) else { return far(days) };
+    let n = 4 * n + 3;
+    let (century, day) = (n / 146_097, n % 146_097 / 4);
+    let p = 2_939_745 * u64::from(4 * day + 3);
+    let (year, day) = ((p >> 32) as u32, p as u32 / 2_939_745 / 4);
+    let m = 2_141 * day + 197_913;
+    let (month, next) = (m >> 16, u32::from(day >= 306)); // (January and February are the next year's)
+    let year = i64::from(100 * century + year + next) - ERAS * 400;
+    (year, i64::from(month - 12 * next), i64::from((m & 0xffff) / 2_141 + 1))
+}
+
+/// `civil` of any day.
+fn far(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1020,6 +1037,17 @@ pub(crate) fn civil(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each day of 800 years around 1970, and days far off, by both ways.
+    #[test]
+    fn a_days_date_by_multiplications_is_the_calendars() {
+        let far_off = [-12_699_422, -12_699_423, -719_468, -719_469, 1_061_042_401, 1_061_042_402, 1 << 30, i64::from(i32::MIN), i64::from(i32::MAX), 106_751_991, -106_751_991];
+        for day in (-146_097..146_097).chain((-12_699_500..1_061_042_500).step_by(99_991)).chain(far_off) {
+            let (y, m, d) = civil(day);
+            assert_eq!((y, m, d), far(day), "{day}");
+            assert_eq!(days_from_civil(y, m, d), day);
+        }
+    }
 
     fn own(r: Result<Cow<'_, str>, String>) -> Result<String, String> {
         r.map(Cow::into_owned)

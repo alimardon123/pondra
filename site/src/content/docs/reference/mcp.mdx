@@ -15,7 +15,7 @@ read [AI agents (MCP)](/pondra/guides/agents/).
 | Tool | Arguments | Does |
 |---|---|---|
 | `list_tables` | none | every table and view: its name (`schema.table` outside `public`, `lake.table` for an attached lake), its columns and their types, its kind, and a view's SQL. The kind is `append`, `upsert` (a primary key: the newest row per key wins), `merge` (rows per key combine, as `sum`) or `view`; it is `null`, with no key, to a user who may not read every key column |
-| `query` | `sql` | runs one query and answers the agent format: `columns` (each name and SQL type, once), `rows` as arrays in the columns' order, and `total`. The answer is cut at the session's byte budget, `agent_answer_bytes` (32768 by default; `SET agent_answer_bytes` in a session changes it): then `next` is the position of the first row left out, and `pages` the id the whole answer is kept under: the `page` tool gives the rest, the same rows in the same order. A user whose `MAX_ROWS n` cut the answer gets `"cut": n` beside `total`: there were more rows than it may be sent. What the statement prints comes as a `notices` list. A statement that writes, calls `nextval` or `setval`, or is `BEGIN`, `COMMIT` or `ROLLBACK`, is refused (`SQLSTATE 25006`): `this changes data or a transaction: use the write tool` |
+| `query` | `sql`, `params` (optional) | runs one query, with `params` as the values of its `$name` parameters by name (`{"region": "north"}`), and answers the agent format: `columns` (each name and SQL type, once), `rows` as arrays in the columns' order, and `total`. The answer is cut at the session's byte budget, `agent_answer_bytes` (32768 by default; `SET agent_answer_bytes` in a session changes it): then `next` is the position of the first row left out, and `pages` the id the whole answer is kept under: the `page` tool gives the rest, the same rows in the same order. A user whose `MAX_ROWS n` cut the answer gets `"cut": n` beside `total`: there were more rows than it may be sent. What the statement prints comes as a `notices` list. A statement that writes, calls `nextval` or `setval`, or is `BEGIN`, `COMMIT` or `ROLLBACK`, is refused (`SQLSTATE 25006`): `this changes data or a transaction: use the write tool` |
 | `page` | `pages`, `from` | more rows of an answer `query` or `write` cut: its rows from `from` (its `next`) on, in the same budget, with `total`, and `next` while more are left. The answer is kept for 20 minutes after it was last read, for the user who asked it; past that it is an error (`SQLSTATE 55000`): run the query again |
 | `write` | `sql`, `job` (optional) | runs `INSERT`, `UPDATE`, `DELETE` (on any table) and `CALL`, `CREATE`, `ALTER` or `DROP` of tables, views, materialized views and schemas, and `BEGIN`, `COMMIT` and `ROLLBACK`. Outside a transaction, a write is committed and durable when it answers. `job` is an id for the write: sent again with the same id, it is applied once. Inside a session's transaction, it is committed at `COMMIT` ([below](#sessions-and-transactions)) |
 | `changes` | `table`, `after` (optional) | what was committed to a table after a position: every insert, update and delete, about 1000 rows at a time, in the format `query` answers (`columns` once, `rows` as arrays), and the `position` to ask from next. A user held by `MAX_ROWS` is refused it (`SQLSTATE 42501`): query the table, with a `LIMIT` |
@@ -66,16 +66,17 @@ Every request is a JSON-RPC message in a `POST`. A `GET` answers `405`.
 |---|---|
 | `initialize` | the protocol version the client asked for, `capabilities` of `{"tools": {}}`, `serverInfo` (`pondra` and its version), and `instructions` that tell the agent where to start: for a business number `questions`, then `measures`; certified objects first; `describe` before quoting; `list_tables` for the rest |
 | `ping` | `{}` |
-| `tools/list` | the tools, each with its `inputSchema`, a description, and `annotations`: `query`, `list_tables` and `changes` are `readOnlyHint`, and `write` is not (it is marked `destructiveHint` and `idempotentHint`) |
+| `tools/list` | the tools, each with its `inputSchema`, a description, and `annotations`: every tool above but `write` is `readOnlyHint`; `write` is not (it is marked `destructiveHint` and `idempotentHint`) |
 | `tools/call` | `{"content": [{"type": "text", "text": …}], "isError": false}`. The text is JSON |
 | a message with no `id` (a notification) | `202`, with no body |
+| `tools/call` of a tool that isn't there | the error `-32602`, `no tool NAME` |
 | any other method | the error `-32601`, `no method NAME` |
 | a body that is not JSON | the error `-32700`, `not JSON` |
 
 ## Errors
 
 A tool that fails is not a protocol error: it answers with `"isError": true` and the reason as the
-text, which the agent can read and act on (`no tool nosuch`, `this token may not write`, or the
+text, which the agent can read and act on (`this token may not write`, or the
 SQL error), after Postgres's code for it: `SQLSTATE 23514: new row for relation "t" violates check
 constraint …` ([error codes](/pondra/reference/postgres/#error-codes)). For a syntax error in a
 `query` or `write`, the text also shows the line it stood on and a `^` under the spot, as psql does.
@@ -98,10 +99,10 @@ mcp '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"query","arg
 
 ```text
 2025-06-18 pondra ['capabilities', 'instructions', 'protocolVersion', 'serverInfo']
-['list_tables', 'query', 'write', 'changes', 'find', 'questions', 'values', 'add_note']
+['list_tables', 'query', 'page', 'write', 'changes', 'find', 'questions', 'values', 'describe', 'measures', 'rows_behind', 'health', 'add_note']
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"rows\":1}"}],"isError":false}}
 {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"rows\":1}"}],"isError":false}}
-{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"id\",\"type\":\"BIGINT\"},{\"name\":\"body\",\"type\":\"VARCHAR\"}],\"rows\":[[1,\"hello agent\"],[2,\"none\"]],\"total\":2}"}],"isError":false}}
+{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"id\",\"type\":\"bigint\"},{\"name\":\"body\",\"type\":\"text\"}],\"rows\":[[1,\"hello agent\"],[2,\"none\"]],\"total\":2}"}],"isError":false}}
 {"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"SQLSTATE 25006: this changes data or a transaction: use the write tool"}],"isError":true}}
 ```
 
@@ -143,9 +144,9 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE localhost:8080/mcp -H "mcp-se
 ```text
 {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"transaction\":\"begin\"}"}],"isError":false}}
 {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"rows\":1,\"updated\":0,\"deleted\":0,\"inserted\":1}"}],"isError":false}}
-{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"n\",\"type\":\"BIGINT\"}],\"rows\":[[3]],\"total\":1}"}],"isError":false}}
+{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"n\",\"type\":\"bigint\"}],\"rows\":[[3]],\"total\":1}"}],"isError":false}}
 {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"transaction\":\"rollback\"}"}],"isError":false}}
-{"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"n\",\"type\":\"BIGINT\"}],\"rows\":[[2]],\"total\":1}"}],"isError":false}}
+{"jsonrpc":"2.0","id":6,"result":{"content":[{"type":"text","text":"{\"columns\":[{\"name\":\"n\",\"type\":\"bigint\"}],\"rows\":[[2]],\"total\":1}"}],"isError":false}}
 204
 404
 ```
@@ -159,9 +160,9 @@ The endpoint needs at least the `read` token (or a user). A request without one 
 
 | Role | May |
 |---|---|
-| `read` | `list_tables`, `query`, `changes` |
+| `read` | every tool above but `write`, and `write` with `CREATE TEMP TABLE` |
 | `write` | also `write` with `INSERT`, `UPDATE`, `DELETE` and `CALL`. A `read` token is refused with `this token may not write` |
-| `admin` | also `write` with `CREATE`, `ALTER` and `DROP`, and the other statements that change the lake's tables, views, schemas or routines. A `write` token is refused with `this token may not change the lake's tables, views, schemas, routines or users (an admin token, or a superuser, does)` |
+| `admin` | also `write` with `CREATE`, `ALTER` and `DROP`, and the other statements that change the lake's tables, views, schemas or routines. A `write` token is refused with `this token may not change the lake's tables, views, schemas, routines or users: it needs an admin token, or a superuser` |
 
 A procedure runs with the rights of the agent's token: a `read` token that calls one which writes
 is refused by the procedure's own statements. Which token to give an agent is in

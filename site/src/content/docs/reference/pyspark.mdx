@@ -31,9 +31,9 @@ orders.write.mode("overwrite").saveAsTable("orders")
 | `SparkSession.getActiveSession()` | the session in use, or `None` |
 | `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range`. Its numbers are typed as Spark's: `0.5` is a DECIMAL and `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column, `array`, `map` or `if` becomes a DOUBLE. A statement that isn't a query (an `INSERT`, `CREATE TABLE … AS`, `UPDATE`, `MERGE`) runs now, read as Spark SQL as a Spark session reads it (`spark_sql_text`), in the session's time zone; Pondra's own statements (`SHOW`, `SET`…) as written |
 | `spark.table(name)` | a table or view as a DataFrame |
-| `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone (`spark.sql.session.timeZone`) is Spark's: see the timestamps' row below. ANSI mode is on, as PySpark 4's is by default: an index past an array's end raises (and `elt`'s past its values), as an overflow does: `+`, `-`, `*`, a minus sign and `sum` of whole numbers raise `ARITHMETIC_OVERFLOW` past their type (an INT's or a BIGINT's) in F and in `spark.sql`, where the node's own SQL would wrap round. `size` of NULL is NULL. ANSI mode set to `false`, or a map key policy other than `EXCEPTION`, raises `NotImplementedError` |
+| `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone (`spark.sql.session.timeZone`) is Spark's: see the timestamps' row below. ANSI mode is on, as PySpark 4's is by default: an index past an array's end raises (and `elt`'s past its values), as an overflow does: `+`, `-`, `*`, a minus sign and `sum` of whole numbers raise `ARITHMETIC_OVERFLOW` past their type (an INT's or a BIGINT's) in F and in `spark.sql`. `size` of NULL is NULL. ANSI mode set to `false`, or a map key policy other than `EXCEPTION` and `LAST_WIN`, raises `NotImplementedError` |
 | `spark.range(n)`, `spark.range(start, end)` | a column `id` from `start` up to `end` minus 1 |
-| `spark.createDataFrame(rows, schema)` | a DataFrame of rows, or of an iterator of rows such as `zip(a, b)`. The schema is column names, a string such as `"id int, item string"`, or a `StructType` of simple types and lists of them (a struct or a map in a schema raises `NotImplementedError`). A dict in a row is a map, as PySpark makes it, and a `Row` in one a struct |
+| `spark.createDataFrame(rows, schema)` | a DataFrame of rows, or of an iterator of rows such as `zip(a, b)`. The schema is column names, a string such as `"id int, item string"`, or a `StructType`, which can nest structs, lists and maps (a struct or a map in a string schema raises `NotImplementedError`). A dict in a row is a map, as PySpark makes it, and a `Row` in one a struct |
 | `spark.catalog.listTables()` | the tables and views, as rows with `name`, `database`, `tableType` and `isTemporary` |
 | `spark.catalog.tableExists(name)` | `True` or `False` |
 | `spark.catalog.dropTempView(name)` | forgets a temporary view. `True` if there was one |
@@ -153,7 +153,7 @@ ann
 
 | Name | Does |
 |---|---|
-| `select(*cols)`, `selectExpr(*sql)` | the columns, as names, columns or Spark SQL: `selectExpr("qty * price AS total")`. Two columns of one name raise `NotImplementedError`: alias one of them |
+| `select(*cols)`, `selectExpr(*sql)` | the columns, as names, columns or Spark SQL: `selectExpr("qty * price AS total")`. Two columns of one name are both kept |
 | `withColumn(name, col)`, `withColumns({name: col})` | adds a column, or several |
 | `withColumnRenamed(old, new)`, `withColumnsRenamed({old: new})` | renames a column, or several |
 | `toDF(*names)` | every column's new name, in order |
@@ -181,8 +181,8 @@ cols.toDF("id", "user", "item", "units", "price", "total", "half").orderBy("id")
 ['id', 'user', 'item', 'qty', 'price'] True
 root
  |-- id: int64 (nullable = true)
- |-- user: string_view (nullable = true)
- |-- item: string_view (nullable = true)
+ |-- user: string (nullable = true)
+ |-- item: string (nullable = true)
  |-- qty: int64 (nullable = true)
  |-- price: double (nullable = true)
 [Row(id=1, loud='TEA'), Row(id=2, loud='CAKE')]
@@ -225,7 +225,7 @@ print(o.where(theirs.where(F.col("t.id") != F.col("o.id").outer()).exists()).sel
 | `transform(func, *args, **kwargs)` | `func(df, *args, **kwargs)`, so a chain of functions reads in order |
 | `sortWithinPartitions(*cols, ascending=True)` | the same as `orderBy`: there is one partition here |
 | `distinct()`, `dropDuplicates(subset)`, `drop_duplicates(subset)` | one row of each: of all the columns, or of the `subset` columns |
-| `sample(fraction)` | about `fraction` of the rows |
+| `sample(fraction, seed=None)` | about `fraction` of the rows; with a `seed`, the same ones each time |
 
 ```python
 o = spark.table("orders")
@@ -253,10 +253,10 @@ print(o.sample(fraction=1.0).count())
 | Name | Does |
 |---|---|
 | `join(other, on, how)` | joins on a column name, a list of them, or a condition. `how` is `inner` (the default), `left`, `right`, `outer` or `full`, `left_semi` or `left_anti` |
-| `alias(name)` | names a DataFrame, for a join's condition: `F.col("o.user")` |
+| `alias(name)` | names a DataFrame, so that `F.col("o.user")` is its column, in a join's condition or a step after it |
 | `crossJoin(other)` | every row with every row |
 | `union(other)`, `unionAll(other)` | the rows of both, repeats kept, as PySpark does |
-| `unionByName(other)` | the rows of both, matched by column name instead of position |
+| `unionByName(other, allowMissingColumns=False)` | the rows of both, matched by column name instead of position. A column on one side only raises `ValueError`, or is filled with NULL with `allowMissingColumns=True` |
 | `intersect(other)` | the distinct rows both have |
 | `intersectAll(other)` | the rows both have, repeats kept as many times as both have them |
 | `subtract(other)` | the distinct rows of this one that the other lacks (`EXCEPT`) |
@@ -289,7 +289,7 @@ print(o.join(F.broadcast(owners), "user").count())
 
 | Name | Does |
 |---|---|
-| `show(n)` | prints the first `n` rows as a table |
+| `show(n)` | prints the first `n` rows as a table, or a record a row with `vertical=True` |
 | `count()`, `first()` | the number of rows; the first row |
 | `head(n)`, `take(n)` | the first `n` rows, as a list |
 | `collect()` | every row, as a list of `Row`. A struct inside is a `Row` too, a map a `dict`, and binary a `bytearray` |
@@ -331,8 +331,9 @@ id user item  qty  price
 4 4 4 4 4
 Sort: orders.id ASC NULLS FIRST
   TableScan: orders projection=[id, user, item, qty, price]
-SortExec: expr=[id@0 ASC], preserve_partitioning=[false], expected_rows=4
-  DataSourceExec: partitions=1, partition_sizes=[1], expected_rows=4
+LeanExec: expected_rows=4
+  SortExec: expr=[id@0 ASC], preserve_partitioning=[false], expected_rows=4
+    DataSourceExec: partitions=1, partition_sizes=[1], expected_rows=4
 
 RDDs: use DataFrame methods, or spark.sql
 ```
@@ -409,7 +410,7 @@ print(spark.createDataFrame([(None, "b")], ["a", "b"]).select(F.coalesce("a", "b
 | `F.string_agg(col, sep)` | the values of the group joined by `sep` (by nothing, without one) |
 | `F.first_value(col)`, `F.last_value(col)`, `F.any_value(col)` | the first, last or any value of the group, nulls included as PySpark counts them; `True` as the second argument skips the nulls |
 | `F.count_if(cond)`, `F.sum_distinct(col)`, `F.every(col)`, `F.some(col)`, `F.std(col)` | the rows where `cond` holds; the sum of the distinct values; true when every (some) value is true; the sample standard deviation |
-| `F.listagg(col, sep)` | as `F.string_agg`. Bytes as `sep` raise `NotImplementedError` |
+| `F.listagg(col, sep)` | as `F.string_agg` |
 | `F.string_agg_distinct(col, sep)`, `F.listagg_distinct(col, sep)` | as `F.string_agg` and `F.listagg`, of the distinct values |
 
 ```python
@@ -455,7 +456,7 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.bround(col, scale)` | rounds half even (2.5 is 2, 3.5 is 4, -2.5 is -2) to `scale` decimals, a negative one to tens, hundreds, …; a whole number and a float keep their type, and a float rounds on its shortest decimal, as Spark's (2.675 is 2.68 to 2 places). A DECIMAL(p, s) gives DECIMAL(p - s + 1 + min(s, scale), min(s, scale)), Spark's type |
 | `F.format_number(col, d)` | the number as text with `d` places, rounded half even, its whole part grouped by commas (`1,234,567.89`), as Spark's; a negative `d` gives null |
 | `F.pow(a, b)` | `a` to the power `b` |
-| `F.log(col)` | the natural logarithm of one column |
+| `F.log(col)`, `F.log(base, col)` | the natural logarithm, or the logarithm to a base |
 | `F.greatest(*cols)`, `F.least(*cols)` | the largest and smallest of the columns in each row |
 | `F.upper`, `F.lower`, `F.length` | the text in capitals, in small letters, and its length |
 | `F.trim`, `F.ltrim`, `F.rtrim` | removes spaces from both ends, the start, or the end. A second argument, a column or `F.lit`, names the characters to remove instead |
@@ -473,8 +474,8 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.regexp_replace(col, pattern, repl)` | replaces every match of a regular expression |
 | `F.regexp_extract(col, pattern, group)` | the text of a group of the first match; group 0 is the whole match, and an empty text when there is no match or the group took no part |
 | `F.regexp_extract_all(col, pattern, group)` | the text of a group (1 without one) of each match, as an array; an empty text for a group that took no part, and group 0 is the whole match. `pattern` is a column's name, or `F.lit` of the pattern |
-| `F.hash(*cols)`, `F.xxhash64(*cols)` | Spark's Murmur3 hash of the columns as an INT, and its xxHash64 as a BIGINT, both with seed 42: the same numbers as Spark's, so a key hashes here as it does there. A NULL is passed over. `'*'` is every column of the frame. A whole-number literal is a BIGINT here, where Spark's is an INT when it fits, so `hash(1)` and `F.hash(F.lit(1))` hash a BIGINT: write `CAST(1 AS INT)` for Spark's number |
-| `F.split(col, sep)` | the text cut at each `sep`, as a list (see the caution) |
+| `F.hash(*cols)`, `F.xxhash64(*cols)` | Spark's Murmur3 hash of the columns as an INT, and its xxHash64 as a BIGINT, both with seed 42: the same numbers as Spark's, so a key hashes here as it does there. A NULL is passed over. `'*'` is every column of the frame. A whole-number literal is a BIGINT here, where Spark's is an INT when it fits, so `F.hash(F.lit(1))` hashes a BIGINT: write `F.lit(1).cast("int")` for Spark's number |
+| `F.split(col, sep)` | the text cut at each match of `sep`, a regular expression, as a list; a third argument is the most pieces |
 | `F.e()`, `F.log1p(col)`, `F.sign(col)`, `F.positive(col)`, `F.ceiling(col)` | Euler's number; the natural log of 1 + x, NULL at -1 and below; the sign as a double; the value; the whole number at or above (`ceiling(col, scale)` is `ceil` at a scale) |
 | `F.lcase(col)`, `F.ucase(col)`, `F.startswith(col, text)`, `F.endswith(col, text)`, `F.contains(col, text)` | as `lower`, `upper`, and whether the text is at the start, at the end or anywhere; of binary, the bytes |
 | `F.locate(substr, col, pos)`, `F.regexp_substr(col, pattern)` | the place of the text from `pos` on (0 when not there); the first match, whole, or NULL. `F.rlike` and `F.regexp` are a regular expression test |
@@ -491,20 +492,20 @@ pivot: write it in SQL with CASE WHEN (spark.sql)
 | `F.posexplode(col)`, `F.posexplode_outer(col)` | as explode, with the 0-based position as `pos`. It is two columns, so it goes in a `select` as one of its arguments (`select("*", F.posexplode("a"))`), and `.alias("p", "v")` names both; a map's is three, `pos`, `key` and `value`. Spark SQL's `posexplode` in a select's list, and its `LATERAL VIEW [OUTER] posexplode(a) v AS p, x` (`AS p, k, v` for a map), are the same |
 | `F.inline(col)`, `F.inline_outer(col)` | a row for each struct of an array of structs, a column for each field, named as the struct names it; a NULL or empty array drops its row (`inline_outer` keeps it, with NULLs). It goes in a `select`, and `.alias(…)` names its columns. Spark SQL's `inline` in a select's list is the same. `select("s.*")` gives a struct's fields as columns too |
 | `F.stack(n, *cols)` | the values spread over `n` rows, each row holding the next ceil(len / n) of them as `col0`, `col1`, … (NULL past the last). Like posexplode it goes in a `select`, and `.alias(…)` names its columns. Spark SQL's `stack` in a select's list is the same |
-| `F.sequence(start, stop, step)` | the integers from `start` to `stop`, both included, by `step`; without one, by 1, or by -1 when `start` is above `stop`. A step away from `stop` raises, as Spark's does. Dates and timestamps are refused. A batch's arrays are held to an eighth of a partition's share of the node's query memory: past it the query stops with "out of memory" (53200), not the node. Spark SQL's `sequence` is the same |
+| `F.sequence(start, stop, step)` | the integers from `start` to `stop`, both included, by `step`; without one, by 1, or by -1 when `start` is above `stop`. A step away from `stop` raises, as Spark's does. Dates and timestamps work too, with an interval as `step` (a day without one, for dates). A batch's arrays are held to an eighth of a partition's share of the node's query memory: past it the query stops with "out of memory" (53200), not the node. Spark SQL's `sequence` is the same |
 | `F.array_insert(arr, pos, value)` | the value inserted at a 1-based `pos`; a negative `pos` counts from the end (-1 is after the last element); past either end the array is padded with NULLs (`[5,3,2,1]` at -6 is `[v,NULL,5,3,2,1]`). Spark SQL's `array_insert` is the same |
 | `F.transform(col, f)`, `F.filter(col, f)` | each element through `f`, or the elements `f` is true for (a NULL answer drops one); `f` takes the element, or the element and its 0-based index. NULL for a NULL array |
 | `F.exists(col, f)`, `F.forall(col, f)` | whether `f` is true for an element, or for every one; three-valued as PySpark's, so NULL where a NULL element leaves the answer open |
 | `F.zip_with(a, b, f)` | `f` of the elements at each position, the shorter array's missing ones NULL; NULL where either array is |
 | `F.arrays_zip(*cols)` | the elements at each position as structs named by their columns (a column's name, else its place); the shorter array is padded with NULLs; NULL where any is |
-| `F.map_entries(map)` | the map as an array of `{key, value}` structs. It, `F.map_keys` and `F.map_concat` are refused while a `spark.conf.set` of `spark.sql.mapKeyDedupPolicy` to `LAST_WIN` stands refused (until it is set back), since the node raises on a duplicate key |
+| `F.map_entries(map)` | the map as an array of `{key, value}` structs. |
 | `F.transform_keys(map, f)`, `F.transform_values(map, f)`, `F.map_filter(map, f)` | `f(key, value)` gives each new key, or each new value, or whether an entry stays; the others are kept |
 | `F.map_zip_with(m1, m2, f)` | `f(key, v1, v2)` for each key of either map: the first map's keys in order, then the second's new ones; a value a map lacks is NULL |
-| `F.map_concat(m1, m2, …)` | the entries of the maps in one map. A key in two of them is an error, as Spark's default is; the `LAST_WIN` policy isn't here |
-| `F.aggregate`, `F.reduce` | refused by name: the node has no fold, so an accumulator can't run over the elements. Write the fold in `spark.sql` |
+| `F.map_concat(m1, m2, …)` | the entries of the maps in one map. A key in two of them is an error, as Spark's default is, and keeps its last value when `spark.sql.mapKeyDedupPolicy` is `LAST_WIN` |
+| `F.aggregate(col, start, merge, finish)`, `F.reduce(…)` | the elements folded into one value: `merge(acc, x)` from `start`, then `finish(acc)` if given |
 | `F.to_unix_timestamp(col[, format])`, `F.unix_timestamp([col[, format]])`, `F.from_unixtime(col[, format])`, `F.unix_seconds`, `F.unix_millis`, `F.unix_micros` | the epoch seconds of a timestamp, or of text in Spark's pattern (`yyyy-MM-dd HH:mm:ss` unless one is given; other text raises, as in Spark's ANSI mode) read in the session's zone; `from_unixtime` writes an epoch second as text in the pattern, the wall-clock time in the session's zone. `unix_timestamp()` is now's |
 | `F.months_between(d1, d2, roundOff=True)` | the months from `d2` to `d1`: whole when both fall on the same day of their months, or both on the last day; otherwise the whole months plus the days and seconds past over 31 days, rounded to 8 digits unless `roundOff` is `False`. Dates are read at midnight, text as a timestamp. Spark SQL's `months_between` is the same |
-| `F.to_csv(struct, options)` | a struct's fields as one CSV line, as Spark's writer puts them: NULL is nothing (or the `nullValue`), an empty text `""`, a text trimmed of the white space around it and quoted where it holds the separator, a quote or a line break (a quote in it `\"`), a DOUBLE as Java prints it (`1.0E10`), an array, struct or map as Spark's cast to text writes it (`[1, 2, null]`, `{2, Alice}`, `{a -> 1}`). A timestamp or binary field is refused by name. Spark SQL's `to_csv` is the same |
+| `F.to_csv(struct, options)` | a struct's fields as one CSV line, as Spark's writer puts them: NULL is nothing (or the `nullValue`), an empty text `""`, a text trimmed of the white space around it and quoted where it holds the separator, a quote or a line break (a quote in it `\"`), a DOUBLE as Java prints it (`1.0E10`), an array, struct or map as Spark's cast to text writes it (`[1, 2, null]`, `{2, Alice}`, `{a -> 1}`). A timestamp field needs the option `timestampFormat`, and a binary field is refused by name. Spark SQL's `to_csv` is the same |
 | `F.from_csv(col, schema, options)` | a line cut at the separator and read into a struct by a schema that is a DDL string (`"a INT, b STRING"`), a StructType or `schema_of_csv` of a literal, as Spark's reader reads it: a quoted field keeps its separators, `\"` or `""` in it is a quote, and a field that is empty, is the `nullValue`, doesn't read as its type or is past the line's end is NULL. An array, struct or map field is refused, as Spark refuses it. Spark SQL's `from_csv` is the same |
 | `F.schema_of_csv(csv, options)` | the DDL Spark infers from a literal line, `STRUCT<_c0: INT, _c1: STRING>`: each field the first of INT, BIGINT, DECIMAL (a whole number past a BIGINT), DOUBLE, DATE, TIMESTAMP and BOOLEAN that its text is, else STRING. Spark's lenient timestamp forms (`2020-1-5`, a time alone) are STRING here. The CSV functions read the options `sep` (or `delimiter`), `ignoreLeadingWhiteSpace`, `ignoreTrailingWhiteSpace`, `nullValue`, `nanValue`, `positiveInf` and `negativeInf`, and refuse others by name. Spark SQL's `schema_of_csv` is the same |
 | `F.from_json(col, schema, options)` | a JSON text read by a DDL schema (`"a INT, b STRUCT<c: STRING>"`, with INT, BIGINT, DOUBLE, BOOLEAN, STRING, `STRUCT<…>` and `ARRAY<…>`), a `StructType` or `ArrayType`, or `schema_of_json` of a literal. A field that is missing or doesn't read as its type is NULL; a text that isn't an object gives NULL fields, and a blank text is NULL. A number or `true` in a STRING field is its text as written, and an object or array is its text without the spaces outside its strings, as PySpark writes it back. A `MAP<STRING, T>` schema reads an object; a key given twice makes the text NULL, as Spark's default map key policy does, and under `LAST_WIN` the key keeps its first place and its last value. The options go to the node, which refuses one it doesn't know by name |
@@ -530,7 +531,7 @@ print(spark.createDataFrame([("  x ", "a,b.c")], ["s", "t"]).select(F.trim("s").
 ```
 
 ```text
-[Row(id=1, rounded=4.0, gap=0.5, squared=4.0, root=1.4142135623730951, down=3.0, up=4.0, big=2, small=2, e=1.0, ln=0.0), Row(id=2, rounded=5.0, gap=0.5, squared=1.0, root=1.0, down=4.0, up=5.0, big=2, small=1, e=1.0, ln=0.0)]
+[Row(id=1, rounded=4.0, gap=0.5, squared=4.0, root=1.4142135623730951, down=3, up=4, big=2, small=2, e=1.0, ln=0.0), Row(id=2, rounded=5.0, gap=0.5, squared=1.0, root=1.0, down=4, up=5, big=2, small=1, e=1.0, ln=0.0)]
 [Row(id=1, up='TEA', lo='ab', len=3, sub='ea', pair='ann-tea', who='ann/tea', starred='t**', letter='a'), Row(id=2, up='CAKE', lo='ab', len=4, sub='ake', pair='bob-cake', who='bob/cake', starred='c*k*', letter='')]
 [Row(trimmed='x', left_trim='x ', right_trim='  x', parts=['a', 'b.c'])]
 ```
@@ -591,6 +592,14 @@ print(d.select(F.date_add("day", 3).alias("plus_3"), F.date_sub("day", 3).alias(
 print(spark.range(1).select(F.current_date().alias("today"), F.current_timestamp().alias("now")).count())
 ```
 
+```text
+[Row(y=2026, m=9, dom=27, dow=1, h=10, mi=20, s=30, month_start=datetime.date(2026, 9, 1))]
+[Row(q=3, doy=270, week=39, name='Sun')]
+[Row(q=3, name='Sun')]
+[Row(plus_3=datetime.date(2026, 9, 30), minus_3=datetime.date(2026, 9, 24), days_to_oct=4)]
+1
+```
+
 Time windows group events by when they happened. A sliding window holds an event in each window it falls in, and a
 session ends when no event comes within the gap:
 
@@ -611,14 +620,6 @@ print(spark.sql("SELECT window.start, count(*) AS events FROM {ev} GROUP BY wind
 2026-09-27 10:00:07 2026-09-27 10:00:22 2
 2026-09-27 10:00:31 2026-09-27 10:00:41 1
 [Row(start=datetime.datetime(2026, 9, 27, 9, 59, 50), events=1), Row(start=datetime.datetime(2026, 9, 27, 10, 0), events=2), Row(start=datetime.datetime(2026, 9, 27, 10, 0, 10), events=1), Row(start=datetime.datetime(2026, 9, 27, 10, 0, 20), events=1), Row(start=datetime.datetime(2026, 9, 27, 10, 0, 30), events=1)]
-```
-
-```text
-[Row(y=2026, m=9, dom=27, dow=1, h=10, mi=20, s=30, month_start=datetime.date(2026, 9, 1))]
-[Row(q=3, doy=270, week=39, name='Sun')]
-[Row(q=3, name='Sun')]
-[Row(plus_3=datetime.date(2026, 9, 30), minus_3=datetime.date(2026, 9, 24), days_to_oct=4)]
-1
 ```
 
 ## Ranking and sorting functions
@@ -708,8 +709,8 @@ print(here.read.table("menu_table").count())
 
 ```text
 [Row(id='1', item='tea', price='3.5'), Row(id='2', item='cake', price='4.5')]
-[('id', 'int64'), ('item', 'string_view'), ('price', 'double')]
-[('id', 'int32'), ('item', 'string_view'), ('price', 'double')]
+[('id', 'bigint'), ('item', 'string'), ('price', 'double')]
+[('id', 'int'), ('item', 'string'), ('price', 'double')]
 2
 2 [Row(id=1, item='tea', price=3.5), Row(id=2, item='cake', price=4.5)]
 2
@@ -803,7 +804,8 @@ True
 | `types.StructField(name, type, nullable)` | one column of a schema |
 | `types.StringType()`, `IntegerType()`, `LongType()`, `ShortType()`, `ByteType()`, `FloatType()`, `DoubleType()`, `BooleanType()`, `DateType()`, `TimestampType()`, `BinaryType()` | the types, for a schema or a cast |
 | `types.DecimalType(precision, scale)` | a decimal number |
-| `types.ArrayType(elementType)` | a list column in a schema, of `IntegerType`, `LongType`, `DoubleType`, `StringType` or `BooleanType` elements |
+| `types.ArrayType(elementType)` | a list column in a schema, of elements of any of these types |
+| `types.MapType(keyType, valueType)` | a map column in a schema |
 | `TYPES` | the SQL type of each PySpark type name, such as `TYPES["bigint"]` |
 
 ```python
@@ -822,9 +824,9 @@ print(types.StructField("qty", types.IntegerType(), False).nullable, TYPES["bigi
 ```
 
 ```text
-[('id', 'int64'), ('item', 'string_view'), ('price', 'decimal128(10, 2)'), ('ok', 'bool'), ('day', 'date32[day]')]
+[('id', 'bigint'), ('item', 'string'), ('price', 'decimal(10,2)'), ('ok', 'boolean'), ('day', 'date')]
 [Row(id=1, item='tea', price=Decimal('3.50'), ok=True, day=datetime.date(2026, 9, 27))]
-[('a', 'int16'), ('b', 'int8'), ('c', 'float'), ('d', 'timestamp[ns]'), ('e', 'binary'), ('f', 'int32'), ('g', 'double')]
+[('a', 'smallint'), ('b', 'tinyint'), ('c', 'float'), ('d', 'timestamp'), ('e', 'binary'), ('f', 'int'), ('g', 'double')]
 False BIGINT VARCHAR
 ```
 
@@ -849,18 +851,16 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
 
 - What isn't covered raises `NotImplementedError` naming the way round: RDDs (use DataFrame methods
   or `spark.sql`), `pivot` (write a `CASE WHEN`), `readStream` (a materialized view),
-  `DeltaTable.forPath` (a Pondra table goes by name). So do global temporary views, `Observation`,
-  `udtf` and `spark.udtf`, `aggregate` and `reduce` (the node has no fold), `rand(seed)`
-  and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `percentile_approx` (its answers differ), `schema_of_json` of a column, `try_to_number` with a format, `array_sort` with a comparator, `to_json` of a `parse_json` (the text is kept as written),
+  `DeltaTable.forPath` (a Pondra table goes by name). So do `rand(seed)`
+  and `randn(seed)` (PySpark's seeded numbers), `shuffle(col, seed)` (its seeded order), `percentile_approx` (its answers differ), `schema_of_json` of a column, `to_json` of a `parse_json` (the text is kept as written),
   `approx_count_distinct` with an `rsd`, and the JSON functions that need a VARIANT type. Also `spark.read.text` (the
-  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), and a `select` of two columns of one name.
-- `string_agg` of binary gives text, where PySpark gives binary.
+  node's CSV reader drops a file's empty lines, which PySpark keeps as rows), and an `agg` with two results of one name (alias one of them).
 - A node's errors carry PySpark's names, from `pondra.spark.errors`: `AnalysisException` (a name
   that doesn't resolve, as `spark.table("missing")`), `ParseException` and `IllegalArgumentException`,
   picked by the SQLSTATE's class. `getSqlState()` gives the code, and `getErrorClass()` gives
   Pondra's name for the kind, not Spark's error class.
 - There is no Scala or Java client, no `SparkContext`, and no Spark Connect server.
-- `printSchema()` shows Arrow's type names (`int64`, `string_view`), not Spark's. `dtypes` gives Spark's
+- `printSchema()` shows Arrow's type names (`int64`, `list<element: int64>`), not Spark's. `dtypes` gives Spark's
   names for the plain types (`bigint`, `string`, `double`, `timestamp`, `decimal(10,2)`) and Arrow's for the rest.
 - A UDF runs in Python on the nodes with the imports, helpers and constants it uses. Anything
   else from your notebook (a DataFrame, a connection) is refused with the fix in the message.
@@ -868,14 +868,9 @@ What Pondra doesn't do, or does differently. Each is a limit you can plan around
   leaves out a column it sorts by, the rows still come in its order to `collect`, `show`, `limit`, `offset`, `first`,
   `take` and `tail`, but a `filter`, `withColumn` or second `select` after that reads them in no order: sort after it.
   A step that replaces a column the sort is by is refused: sort after the replacement.
-- Some names don't do all that PySpark's do yet. `sample` ignores its `seed`, so each run picks
-  other rows. `unionByName` takes `allowMissingColumns` but doesn't check it. `approxQuantile` answers exactly, so
+- Some names don't do all that PySpark's do yet. `approxQuantile` answers exactly, so
   its `relativeError` isn't used. `first` and `last` without a sort
   take the rows in the order the node reads them, which PySpark doesn't promise either.
-  `split` cuts at a plain text separator, not a regular expression. `F.log` takes one column (the
-  natural log), not a base. `show(vertical=True)` prints the usual table.
-- `alias` names a DataFrame in a join only. Outside one, `F.col("o.id")` and `df["id"]` in a
-  `select` are errors. In a `where` or a join, `df["id"]` and `df.id` work.
 - In a session that reads Spark SQL (`SET language = 'spark'`), an `INSERT` of `2.7` into an `INT` column
   stores 3: a table's column takes a value as Pondra's tables cast it, rounding, where Spark cuts it to 2. Write
   `CAST(x AS INT)` in the `INSERT` to cut, as Spark does (`INSERT INTO t SELECT CAST(x AS INT) FROM …`).

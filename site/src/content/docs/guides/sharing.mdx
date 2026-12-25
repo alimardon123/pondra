@@ -27,9 +27,8 @@ CHECKPOINT;   -- (the rows to files now, not at the next tiering round)
 ```
 
 A share holds tables and materialized views. The recipient reads a table as Delta, made from the
-catalog when they ask, with nothing written (the files stay where they are). A table shared `WITH
-HISTORY`, or a keyed table, publishes Delta from then on, as its older versions live only in that
-log. New rows reach the recipient once they are in files: at the next tiering round (every 10 seconds
+catalog when they ask, with nothing written (the files stay where they are). A keyed table publishes
+Delta from then on, as its older versions live only in that log. New rows reach the recipient once they are in files: at the next tiering round (every 10 seconds
 by default), or now with `CHECKPOINT`.
 
 ## Make a recipient and send the profile
@@ -127,10 +126,10 @@ Snowflake's way of saying it works too: `GRANT SELECT ON TABLE orders TO SHARE a
 
 `WITH HISTORY` lets the recipient read the table as it was at a version or a time
 (`load_as_pandas(…, version=…)`, `timestamp='…'`). Without it, only the current version is served.
-Each version is told from the table's own record in the catalog, with nothing extra written: its
+Each version of a table with no key is told from the table's own record in the catalog, with nothing extra written: its
 number is the catalog commit that made it, so versions rise but skip numbers, and a past version is
 read with the table's columns as they are now. Versions go back as far as the files they read are
-kept (the node's `--retain-secs`) and to when the table was made.
+kept (the table's `retention`, 7 days by default) and to when the table was made.
 
 <Ways sql={`ALTER SHARE acme ADD TABLE orders AS public.orders_history WITH HISTORY;`} />
 

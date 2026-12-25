@@ -85,7 +85,7 @@ console at `http://localhost:8080`.
   `read_iceberg` on S3, GCS, Azure and HTTPS. Tables are published as Delta and Iceberg for
   Spark, DuckDB and Polars to read.
 - **SQL and Python as one:** functions and procedures in Python run on the node (`connect("lake")` gives
-  it a Python with the `pondra` package if this machine has one), and frames in the Python client.
+  it a Python with the `pondra` package if this machine has one), and frames in the Python and JavaScript clients.
 - **Every client:**
   - Postgres: psql, dbt, and BI tools;
   - Arrow Flight SQL;

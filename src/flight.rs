@@ -23,6 +23,8 @@ use crate::auth::Role;
 use crate::statement::App;
 use crate::statement::{self, How, Session};
 use crate::tls::Peer;
+use crate::writer::Unpacked;
+use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::encode::FlightDataEncoderBuilder;
 use arrow_flight::error::FlightError;
 use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
@@ -651,6 +653,9 @@ const HANDLE_MAX: usize = 1 << 20;
 /// The most rows of values one prepared update holds (`do_put_prepared_statement_update`): each runs as a statement.
 const ROWS_MAX: usize = 10_000;
 
+/// The most a query's values may unpack to, sent by a sign-in that only reads: they go back in its handle (`HANDLE_MAX`).
+const VALUES_MAX: usize = 16 << 20;
+
 impl Prepared {
     /// A handle read back. One Pondra didn't give is refused by name (26000), as an EXECUTE of no such statement is.
     fn of(handle: &[u8]) -> Result<Prepared, Status> {
@@ -685,13 +690,28 @@ fn prepared_in(app: &App, user: &str, txn: Option<&[u8]>) -> Result<Option<Sessi
     in_txn(app, user, txn).map_err(|_| refused("25P01", "this statement was prepared in a transaction that has ended: prepare it again"))
 }
 
-/// The rows a DoPut binds to a prepared statement, decoded; a schema with no rows after it is a batch of none, so it is
+/// The messages a DoPut sends, each let on to be decoded once `unpacked` has room for what its columns say they unpack to.
+fn weighed(sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static, mut unpacked: Unpacked) -> impl Stream<Item = Result<FlightData, FlightError>> + Send + 'static {
+    sent.map(move |d| {
+        let d = d?;
+        unpacked.message(&d.data_header, &d.data_body).map_err(|e| PLAIN.status(e))?;
+        Ok(d)
+    })
+}
+
+/// The rows a DoPut sends for a table, decoded: each batch goes on as it comes.
+fn rows_sent(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static) -> Out<RecordBatch> {
+    let data = weighed(sent, Unpacked::rows().each());
+    Box::pin(FlightRecordBatchStream::new_from_flight_data(data).map_err(move |e| w.stream(e)))
+}
+
+/// The rows a DoPut binds to a prepared statement, decoded once `unpacked` has room for them; a schema with no rows after it is a batch of none, so it is
 /// seen (an update sent no rows binds none). A message with no data is passed over: arrow-rs's client sends its update's
 /// command alone, once it has bound its values (`PreparedStatement::execute_update`).
-fn bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static) -> Out<RecordBatch> {
+fn bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static, unpacked: Unpacked) -> Out<RecordBatch> {
     use arrow_flight::decode::{DecodedPayload, FlightDataDecoder};
-    let data = sent.try_filter(|d| futures::future::ready(!d.data_header.is_empty())).map_err(Into::into);
-    let batches = FlightDataDecoder::new(data).try_filter_map(|d| {
+    let data = sent.try_filter(|d| futures::future::ready(!d.data_header.is_empty()));
+    let batches = FlightDataDecoder::new(weighed(data, unpacked)).try_filter_map(|d| {
         futures::future::ready(Ok(match d.payload {
             DecodedPayload::Schema(schema) => Some(RecordBatch::new_empty(schema)),
             DecodedPayload::RecordBatch(batch) => Some(batch),
@@ -703,16 +723,17 @@ fn bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send 
 
 /// The values of each row a DoPut binds (`bound`), read whole, at most `ROWS_MAX`, and whether it sent a schema at all
 /// (arrow-go's client sends one with no columns and no rows for an `executemany` of none: it binds no rows).
-async fn rows_bound(w: Worded, sent: PeekableFlightDataStream) -> Result<(Vec<Given>, bool), Status> {
-    let (mut sent, mut rows, mut schema) = (bound(w, sent), vec![], false);
+async fn rows_bound(w: Worded, sent: impl Stream<Item = Result<FlightData, Status>> + Send + 'static, unpacked: Unpacked) -> Result<(Vec<Given>, bool), Status> {
+    let mut room = unpacked.most(); // (for its values, as each row holds them)
+    let (mut sent, mut rows, mut schema) = (bound(w, sent, unpacked), vec![], false);
     while let Some(b) = sent.next().await {
         let b = b?;
         schema = true;
-        if rows.len() + b.num_rows() > ROWS_MAX {
+        if rows.len().saturating_add(b.num_rows()) > ROWS_MAX {
             return Err(refused("54000", format!("a prepared statement takes at most {ROWS_MAX} rows of values at once: send them in parts, or load them as a table (ingest)")));
         }
         for at in 0..b.num_rows() {
-            rows.push(statement::arrow_params(&b, at).map_err(w.err())?);
+            rows.push(statement::arrow_params(&b, at, &mut room).map_err(w.err())?);
         }
     }
     Ok((rows, schema))
@@ -1084,7 +1105,7 @@ impl FlightSqlService for Sql {
     async fn do_put_prepared_statement_query(&self, q: CommandPreparedStatementQuery, req: Request<PeekableFlightDataStream>) -> Result<DoPutPreparedStatementResult, Status> {
         allowed(&self.0, &req, Role::Read)?;
         let (prepared, w) = (Prepared::of(&q.prepared_statement_handle)?, worded(&req));
-        let (mut rows, _) = rows_bound(w, req.into_inner()).await?;
+        let (mut rows, _) = rows_bound(w, req.into_inner(), Unpacked::within(VALUES_MAX)).await?;
         // (one row is the values a query runs with; several are an update's, which runs once for each, and a query refuses
         // them. They go back in a new handle, which the client sends with its next call: nothing is held here)
         let prepared = match rows.len() {
@@ -1105,7 +1126,7 @@ impl FlightSqlService for Sql {
         // before the work, which runs aside from this call. With autocommit on, each row commits as it runs, as autocommit
         // means; ADBC's DB-API starts with it off, and then the rows are its transaction's)
         let trace = trace_of(&req);
-        let rows = match rows_bound(w, req.into_inner()).await? {
+        let rows = match rows_bound(w, req.into_inner(), Unpacked::rows()).await? {
             (_, false) if prepared.rows.is_empty() => vec![prepared.params],
             (_, false) => prepared.rows,
             (rows, true) => rows,
@@ -1134,7 +1155,7 @@ impl FlightSqlService for Sql {
         let again = req.extensions().get::<Again>().cloned(); // (signed in again as its rights change: `append`)
         let who = caller(&req); // (its sign-in)
         let w = Worded::of(&who.scope);
-        let mut batches = arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(req.into_inner().map_err(Into::into)).map_err(move |e| w.stream(e)).peekable();
+        let mut batches = rows_sent(w, req.into_inner()).peekable();
         let mut exists = crate::objects::table_entry(&self.0.lake, &table).await.map_err(w.err())?.is_some();
         crate::writer::may(&who, &crate::auth::catalog_name(&table), None, false).map_err(|e| {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
@@ -1191,7 +1212,7 @@ impl FlightSqlService for Sql {
             crate::writer::Load::refused(&self.0, who.clone(), "Flight DoPut", &table, &e); // (in the audit log, as every refusal at a door is)
             w.denied(e)
         })?; // (the row doors' one check, before a batch is read)
-        let batches = arrow_flight::decode::FlightRecordBatchStream::new_from_flight_data(input.map_err(Into::into)).map_err(move |e| w.stream(e));
+        let batches = rows_sent(w, input);
         Ok(Response::new(append(&self.0, who, table, producer, seq, batches, again)?))
     }
 
@@ -1439,8 +1460,81 @@ mod tests {
         let row = RecordBatch::try_from_iter([("0", Arc::new(datafusion::arrow::array::Int64Array::from(vec![3])) as ArrayRef)]).expect("a row");
         let encoded: Vec<FlightData> = FlightDataEncoderBuilder::new().build(futures::stream::iter([Ok(row.clone())])).try_collect().await.expect("encoded");
         let sent = futures::stream::iter(std::iter::once(FlightData::default()).chain(encoded).map(Ok::<_, Status>));
-        let got: Vec<RecordBatch> = bound(PLAIN, sent).try_collect().await.expect("decoded");
+        let got: Vec<RecordBatch> = bound(PLAIN, sent, Unpacked::within(VALUES_MAX)).try_collect().await.expect("decoded");
         assert_eq!(got, vec![RecordBatch::new_empty(row.schema()), row]);
+    }
+
+    /// A message whose compressed columns say they unpack to more than there is room for is refused (54000) before they are
+    /// unpacked, whether it binds a statement's values, which takes no more than a right to read, or brings a table's rows.
+    #[tokio::test]
+    async fn a_message_that_would_not_fit_unpacked_is_refused_before_it_is() {
+        let ids: ArrayRef = Arc::new(datafusion::arrow::array::Int64Array::from_iter_values(0..1_000));
+        let batch = RecordBatch::try_from_iter([("0", ids)]).expect("a batch");
+        let how = arrow_ipc::writer::IpcWriteOptions::default().try_with_compression(Some(arrow_ipc::CompressionType::LZ4_FRAME)).expect("lz4");
+        let mut sent: Vec<FlightData> = FlightDataEncoderBuilder::new().with_options(how).build(futures::stream::iter([Ok(batch)])).try_collect().await.expect("encoded");
+        let read = |sent: &[FlightData], bind: bool| {
+            let sent = futures::stream::iter(sent.to_vec()).map(Ok::<_, Status>);
+            let rows = if bind { bound(PLAIN, sent, Unpacked::within(VALUES_MAX)) } else { rows_sent(PLAIN, sent) };
+            async move { rows.try_fold(0, |n, b| async move { Ok(n + b.num_rows()) }).await.map_err(|s| s.metadata().get("x-pondra-sqlstate").cloned().expect("a code")) }
+        };
+        assert_eq!((read(&sent, true).await, read(&sent, false).await), (Ok(1_000), Ok(1_000)));
+        let last = sent.last_mut().expect("the rows");
+        let at = last.data_body.windows(8).position(|w| w == 8_000i64.to_le_bytes()).expect("the column's length");
+        let mut lie = last.data_body.to_vec();
+        lie[at..at + 8].copy_from_slice(&(1i64 << 50).to_le_bytes());
+        last.data_body = lie.into();
+        for bind in [true, false] {
+            assert_eq!(read(&sent, bind).await.expect_err("refused"), "54000");
+        }
+    }
+
+    /// The values bound are counted as each row's own copies, since a dictionary or a view sends a text once for however many rows
+    /// hold it: 10,000 rows of one long text took gigabytes, sent by a sign-in that only reads. And no count of rows wraps.
+    #[tokio::test]
+    async fn bound_values_are_counted_as_the_rows_copies() {
+        use datafusion::arrow::array::{Int32Array, NullArray, StringDictionaryBuilder, StringViewArray, StringViewBuilder};
+        use datafusion::arrow::datatypes::Int32Type;
+        let dictionary = |text: &str, rows: usize| {
+            let mut b = StringDictionaryBuilder::<Int32Type>::new();
+            (0..rows).for_each(|_| b.append_value(text));
+            Arc::new(b.finish()) as ArrayRef
+        };
+        let view = |text: &str, rows: usize| -> ArrayRef {
+            let mut b = StringViewBuilder::new();
+            b.append_value(text);
+            let one = b.finish();
+            Arc::new(StringViewArray::new(vec![one.views()[0]; rows].into(), one.data_buffers().to_vec(), None))
+        };
+        let listed = |text: &str, values: usize| -> ArrayRef {
+            let field = Arc::new(Field::new("item", dictionary("", 0).data_type().clone(), true));
+            Arc::new(datafusion::arrow::array::ListArray::new(field, datafusion::arrow::buffer::OffsetBuffer::from_lengths([values]), dictionary(text, values), None))
+        };
+        let read = |column: ArrayRef, lie: bool| async move {
+            let batch = RecordBatch::try_from_iter([("0", column)]).expect("a batch");
+            let first = RecordBatch::try_from_iter([("0", batch.column(0).slice(0, 1))]).expect("a batch");
+            let encoder = FlightDataEncoderBuilder::new().with_dictionary_handling(arrow_flight::encode::DictionaryHandling::Resend);
+            let mut sent: Vec<FlightData> = encoder.build(futures::stream::iter([Ok(first), Ok(batch)])).try_collect().await.expect("encoded");
+            if lie {
+                let head = &mut sent.last_mut().expect("the rows").data_header;
+                let mut said = head.to_vec();
+                while let Some(at) = said.windows(8).position(|w| w == 7_777i64.to_le_bytes()) {
+                    said[at..at + 8].copy_from_slice(&(-1i64).to_le_bytes());
+                }
+                *head = said.into();
+            }
+            let got = rows_bound(PLAIN, futures::stream::iter(sent).map(Ok), Unpacked::within(VALUES_MAX)).await;
+            got.map(|(rows, _)| rows.len()).map_err(|s| s.metadata().get("x-pondra-sqlstate").and_then(|c| c.to_str().ok()).unwrap_or_default().to_string())
+        };
+        let (short, long) = ("a text past twelve bytes", "x".repeat(200 << 10));
+        for (of, make) in [("dictionary", &dictionary as &dyn Fn(&str, usize) -> ArrayRef), ("view", &view)] {
+            assert_eq!(read(make(short, 9_000), false).await, Ok(9_001), "{of}");
+            assert_eq!(read(make(&long, 9_000), false).await, Err("54000".to_string()), "{of}");
+        }
+        assert_eq!(read(listed(short, 9_000), false).await, Ok(2));
+        assert_eq!(read(listed(&long, 9_000), false).await, Err("54000".to_string()), "one row's list");
+        assert_eq!(read(Arc::new(Int32Array::from(vec![1; 10_000])), false).await, Err("54000".to_string()), "a row too many");
+        assert_eq!(read(Arc::new(NullArray::new(7_777)), false).await, Ok(7_778));
+        assert_eq!(read(Arc::new(NullArray::new(7_777)), true).await, Err("22P02".to_string()), "-1 rows");
     }
 
     /// `rows` rows: an integer, and a text of about 40 bytes, so a batch of several pieces of Arrow.
