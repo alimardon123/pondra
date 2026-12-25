@@ -120,7 +120,7 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
         next += j.cut.groups.clone().map(|g| j.md.row_group(g).num_rows() as u64).sum::<u64>();
         Sys { first, version: stamp.version as i64, at_us: (stamp.ms * 1000) as i64 }
     }).collect();
-    // Then each cut is copied, `at_once` at a time, in order; fewer cuts than that share the cores left over (`entry`).
+    // Then each cut is copied, `at_once` at a time, in order; fewer cuts than that share the cores left over (`copy_one`).
     let folder = meta.folder(table).to_string();
     let lanes = at_once / jobs.len().clamp(1, at_once);
     let files = futures::stream::iter(jobs.into_iter().zip(sys)).map(|(cut, sys)| copy_one(target, &folder, schema.clone(), cut, sys, lanes)).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
@@ -165,7 +165,8 @@ struct Job {
     cut: Cut,
 }
 
-/// One cut read by range (never the whole file), copied, read back on `lanes` threads, and put as one of the table's files in `folder`.
+/// One cut read by range (never the whole file), its chunks packed and read back on `lanes` threads, and put as one of the table's
+/// files in `folder`.
 async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sys: Sys, lanes: usize) -> Result<DataFile> {
     let Job { store, location, md, cut } = job;
     // (its piece and the file kept of it, reserved while they are held, so the pool counts them as it admits other work:
@@ -174,7 +175,20 @@ async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sy
     held.grow(2 * (cut.bytes.end - cut.bytes.start) as usize);
     let piece = store.get_range(&location, cut.bytes.clone()).await?;
     let (typed, packing) = (crate::format::typed(target).await?, Packing::of(target));
-    let kept = tier::blocking(move || keep_parquet::copy(&md, &schema, &cut, piece, Some(sys), packing)).await?;
+    // (packed ahead on the cores no other cut takes, held until they are written; a load with a cut a core packs each as it writes it)
+    let packed = match lanes {
+        1 => None,
+        _ => {
+            held.grow((cut.bytes.end - cut.bytes.start) as usize);
+            let (reader, chunks) = (cut.reader(piece.clone()), cut.chunks(&md));
+            let packs = futures::stream::iter(chunks).map(|at| {
+                let (md, reader) = (md.clone(), reader.clone());
+                tier::blocking(move || keep_parquet::pack(&md, at, &reader, packing))
+            });
+            Some(packs.buffered(lanes).try_collect::<Vec<_>>().await?)
+        }
+    };
+    let kept = tier::blocking(move || keep_parquet::copy(&md, &schema, &cut, piece, Some(sys), packing, packed)).await?;
     let (bytes, file) = entry(kept, typed, lanes).await?;
     let path = format!("data/{folder}/{}.parquet", uuid::Uuid::new_v4());
     target.put(&path, bytes).await?;
